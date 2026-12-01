@@ -121,7 +121,9 @@ const HttpUtils = {
     _handleMsg(msg)
     return msg
   },
-  async post<T = unknown>(url: string, data: object | null, options: AxiosRequestConfig | undefined = undefined): Promise<Msg<T>> {
+  // `silent` keeps the per-request success toast out of bulk loops; the
+  // caller shows one summary instead of N identical notifications.
+  async post<T = unknown>(url: string, data: object | null, options: AxiosRequestConfig | undefined = undefined, silent = false): Promise<Msg<T>> {
     let msg: Msg<T>
     try {
         const resp = await api.post(url, data, options)
@@ -138,7 +140,7 @@ const HttpUtils = {
         }
         msg = _objectlessMsg<T>(false, String(e))
     }
-    _handleMsg(msg)
+    if (!silent) _handleMsg(msg)
     return msg
   },
 }

@@ -566,6 +566,16 @@ const stopTimer = () => {
   }
 }
 
+// A background tab keeps the dashboard but has no reason to poll the server
+// every two seconds; the clients page already does the same.
+const onVisibility = () => {
+  if (document.hidden) {
+    stopTimer()
+  } else if (!timerId && Data().reloadItems.length != 0) {
+    startTimer()
+  }
+}
+
 onMounted(async () => {
   loading.value = true
   if (Data().reloadItems.length != 0) {
@@ -573,10 +583,12 @@ onMounted(async () => {
     startTimer()
   }
   loading.value = false
+  document.addEventListener('visibilitychange', onVisibility)
 })
 
 onBeforeUnmount(() => {
   stopTimer()
+  document.removeEventListener('visibilitychange', onVisibility)
 })
 
 const logModal = ref({ visible: false })

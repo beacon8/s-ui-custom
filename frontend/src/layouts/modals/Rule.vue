@@ -11,7 +11,16 @@
         align="center"
         style="padding-right: 24px;"
       >
-        <span>{{ $t('actions.' + title) + " " + $t('objects.rule') }}</span>
+        <span>
+          {{ $t('actions.' + title) + " " + $t('objects.rule') }}
+          <a-tag
+            v-if="dirty"
+            color="orange"
+            style="margin-left: 8px;"
+          >
+            {{ $t('ui.unsaved') }}
+          </a-tag>
+        </span>
         <DocLink section="rule" />
       </a-flex>
     </template>
@@ -351,6 +360,7 @@
       <a-button
         type="primary"
         :loading="loading"
+        :disabled="!dirty && index != -1"
         @click="saveChanges"
       >
         {{ $t('actions.save') }}
@@ -363,6 +373,7 @@
 import { PropType } from 'vue'
 import { rule, actionKeys } from '@/types/rules'
 import RuleOptions from '@/components/Rule.vue'
+import { confirmDiscard } from '@/composables/useUnsavedGuard'
 import DocLink from '@/components/DocLink.vue'
 
 interface RuleFields {
@@ -406,6 +417,7 @@ export default {
     return {
       title: 'add',
       loading: false,
+      initialSnapshot: '',
       ruleData: <RuleDraft>{
         type: 'simple',
         mode: 'and',
@@ -444,6 +456,9 @@ export default {
     }
   },
   computed: {
+    dirty(): boolean {
+      return this.initialSnapshot !== '' && this.initialSnapshot !== JSON.stringify(this.ruleData)
+    },
     logical(): boolean {
       return this.ruleData.type === 'logical'
     },
@@ -508,6 +523,7 @@ export default {
         }
         this.title = 'add'
       }
+      this.initialSnapshot = JSON.stringify(this.ruleData)
     },
     addSubRule() {
       this.ruleData.rules.push(<rule>{})
@@ -518,7 +534,11 @@ export default {
       }
     },
     closeModal() {
+      confirmDiscard(this.dirty, () => this.forceClose())
+    },
+    forceClose() {
       this.updateData()
+      this.initialSnapshot = ''
       this.$emit('close')
     },
     saveChanges() {

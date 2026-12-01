@@ -203,6 +203,24 @@
     </a-col>
     <a-col>
       <a-button
+        :disabled="selectedNames.length === 0"
+        :loading="batchToggling"
+        @click="batchToggle(true)"
+      >
+        {{ $t('ui.batchEnable') }}
+      </a-button>
+    </a-col>
+    <a-col>
+      <a-button
+        :disabled="selectedNames.length === 0"
+        :loading="batchToggling"
+        @click="batchToggle(false)"
+      >
+        {{ $t('ui.batchDisable') }}
+      </a-button>
+    </a-col>
+    <a-col>
+      <a-button
         :disabled="clients.length === 0"
         @click="exportNodesVisible = true"
       >
@@ -298,7 +316,93 @@
       </a-popover>
     </a-col>
   </a-row>
-  <a-row :gutter="[12, 12]">
+  <a-row
+    class="client-quick-filters"
+    :gutter="[8, 8]"
+  >
+    <a-space wrap>
+      <a-tag
+        checkable
+        :checked="usageFilter === 'expired'"
+        @change="toggleUsageFilter('expired')"
+      >
+        {{ $t('ui.expired') }} ({{ expiredCount }})
+      </a-tag>
+      <a-tag
+        checkable
+        :checked="usageFilter === 'expiring'"
+        @change="toggleUsageFilter('expiring')"
+      >
+        {{ $t('ui.expiring') }} ({{ expiringCount }})
+      </a-tag>
+      <a-tag
+        checkable
+        :checked="usageFilter === 'quota'"
+        @change="toggleUsageFilter('quota')"
+      >
+        {{ $t('ui.nearQuota') }} ({{ nearQuotaCount }})
+      </a-tag>
+    </a-space>
+  </a-row>
+  <div
+    v-if="isMobile"
+    class="client-cards"
+  >
+    <a-empty
+      v-if="!displayedClients.length"
+      :description="$t('ui.noDataHint')"
+    />
+    <a-card
+      v-for="row in mobileRows"
+      :key="row.name"
+      size="small"
+      class="client-card"
+    >
+      <div class="client-card-head">
+        <a-switch
+          :checked="row.enable"
+          size="small"
+          :loading="toggling[row.id]"
+          @change="(v: any) => toggleEnable(row, !!v)"
+        />
+        <span class="client-card-name">{{ row.name }}</span>
+        <a-tag v-if="row.group">
+          {{ row.group }}
+        </a-tag>
+      </div>
+      <div class="client-card-meta">
+        <span>{{ $t('stats.volume') }}: {{ HumanReadable.sizeFormat(row.up + row.down) }}</span>
+        <span>{{ $t('date.expiry') }}: {{ row.expiry > 0 ? dateTime(row.expiry) : $t('unlimited') }}</span>
+      </div>
+      <a-space>
+        <a-button
+          size="small"
+          @click="showModal(row.id)"
+        >
+          {{ $t('actions.edit') }}
+        </a-button>
+        <a-button
+          size="small"
+          @click="showQrCode(row.id)"
+        >
+          {{ $t('a11y.qrCode') }}
+        </a-button>
+      </a-space>
+    </a-card>
+    <a-pagination
+      v-if="displayedClients.length > pageSize"
+      :current="currentPage"
+      :page-size="pageSize"
+      :total="displayedClients.length"
+      simple
+      class="client-cards-pagination"
+      @change="(p: number) => { currentPage = p }"
+    />
+  </div>
+  <a-row
+    v-if="!isMobile"
+    :gutter="[12, 12]"
+  >
     <a-col :span="24">
       <a-table
         :columns="headers"
@@ -306,10 +410,14 @@
         :pagination="paginationConfig"
         :row-selection="rowSelection"
         :scroll="{ x: 'max-content' }"
+        :loading="loading"
         row-key="name"
         size="small"
         @change="onTableChange"
       >
+        <template #emptyText>
+          <a-empty :description="$t('ui.noDataHint')" />
+        </template>
         <template #footer>
           <div class="client-table-footer">
             <span>
@@ -627,6 +735,8 @@ import api from '@/plugins/api'
 import { formatSpeedPair, speedFromBytes } from '@/utils/formatSpeed'
 import { outboundAddressSortValue, outboundAddressText, outboundAddressWithPort, type OutboundAddressEntry, type OutboundAddressResponse } from '@/utils/outboundAddress'
 import { formatDateTime } from '@/utils/formatDate'
+import { useListLoading } from '@/composables/useListLoading'
+import { useRouter } from 'vue-router'
 
 // A client as it comes back from the panel: saved, so it carries the id and
 // the timestamps that only a client built in the browser is still without.
@@ -649,6 +759,8 @@ interface UserSpeedResponse {
   sampledAt: number
   users?: Record<string, { up: number, down: number }>
 }
+
+const router = useRouter()
 
 const clients = computed((): ClientRow[] => {
   return <ClientRow[]> Data().clients
@@ -819,6 +931,33 @@ const headers = [
 ]
 
 const searchQuery = ref('')
+const usageFilter = ref<'all' | 'expired' | 'expiring' | 'quota'>('all')
+
+const usedBytes = (c: ClientRow) => (c.up ?? 0) + (c.down ?? 0)
+const isExpired = (c: ClientRow) => (c.expiry ?? 0) > 0 && c.expiry * 1000 < Date.now()
+const isExpiringSoon = (c: ClientRow) => {
+  if (!c.expiry || c.expiry <= 0) return false
+  const left = c.expiry * 1000 - Date.now()
+  return left > 0 && left <= 3 * 86400 * 1000
+}
+const isNearQuota = (c: ClientRow) => (c.volume ?? 0) > 0 && usedBytes(c) >= c.volume * 0.9
+
+const expiredCount = computed(() => clients.value.filter(isExpired).length)
+const expiringCount = computed(() => clients.value.filter(isExpiringSoon).length)
+const nearQuotaCount = computed(() => clients.value.filter(isNearQuota).length)
+
+const toggleUsageFilter = (key: 'expired' | 'expiring' | 'quota') => {
+  usageFilter.value = usageFilter.value === key ? 'all' : key
+  currentPage.value = 1
+}
+
+const isMobile = ref(typeof window !== 'undefined' && window.innerWidth < 768)
+const onResize = () => {
+  isMobile.value = window.innerWidth < 768
+}
+
+const loading = useListLoading(() => clients.value)
+
 const displayedClients = computed((): ClientRow[] => {
   let list = filterSettings.value.enabled ? filterSettings.value.filteredClients : clients.value
   const query = searchQuery.value.trim().toLowerCase()
@@ -829,8 +968,52 @@ const displayedClients = computed((): ClientRow[] => {
       || (c.desc ?? '').toLowerCase().includes(query)
       || (c.remark ?? '').toLowerCase().includes(query))
   }
+  switch (usageFilter.value) {
+    case 'expired':
+      list = list.filter(isExpired)
+      break
+    case 'expiring':
+      list = list.filter(isExpiringSoon)
+      break
+    case 'quota':
+      list = list.filter(isNearQuota)
+      break
+  }
   return list
 })
+
+const mobileRows = computed(() => {
+  const start = (currentPage.value - 1) * pageSize.value
+  return displayedClients.value.slice(start, start + pageSize.value)
+})
+
+const batchToggling = ref(false)
+const batchToggle = async (enable: boolean) => {
+  const rows = clients.value.filter(c => selectedNames.value.includes(c.name))
+  if (!rows.length) return
+  batchToggling.value = true
+  let ok = 0
+  let fail = 0
+  for (const row of rows) {
+    const full = await Data().loadClients(row.id)
+    if (!full?.id) {
+      fail++
+      continue
+    }
+    full.enable = enable
+    const msg = await HttpUtils.post('api/save', {
+      object: 'clients',
+      action: 'edit',
+      data: JSON.stringify(full),
+    }, undefined, true)
+    if (msg.success) ok++
+    else fail++
+  }
+  batchToggling.value = false
+  push.success({ title: i18n.global.t('ui.batchResult', { ok, fail }) })
+  selectedNames.value = []
+  await Data().loadData()
+}
 
 const itemPerPage = ref(localStorage.getItem('items-per-page') || '10')
 
@@ -1033,11 +1216,15 @@ watch(pageNamesKey, () => scheduleAddressFetch(), { immediate: true })
 
 onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('resize', onResize)
+  const q = router.currentRoute.value.query.q
+  if (typeof q === 'string' && q) searchQuery.value = q
   scheduleSpeedRestart()
 })
 
 onUnmounted(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('resize', onResize)
   stopSpeedPolling()
   if (speedRestartTimer !== null) {
     clearTimeout(speedRestartTimer)
@@ -1339,5 +1526,39 @@ const percentColor = (c: Client) => { return (c.up+c.down) >= c.volume ? '#ff4d4
   line-height: 18px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.client-quick-filters {
+  margin-bottom: 8px;
+}
+.client-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.client-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.client-card-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.client-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-bottom: 10px;
+  color: rgba(0, 0, 0, 0.55);
+  font-size: 12px;
+}
+.client-cards-pagination {
+  margin-top: 12px;
+  text-align: center;
 }
 </style>

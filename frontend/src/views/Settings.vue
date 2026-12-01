@@ -28,7 +28,10 @@
             {{ $t(item.label) }}
           </button>
         </div>
-        <div class="settings-actions">
+        <div
+          v-if="tab !== 't5'"
+          class="settings-actions"
+        >
           <a-button
             type="default"
             @click="tokenModalVisible = true"
@@ -543,6 +546,8 @@
         v-else-if="tab === 't4'"
         :settings="settings"
       />
+
+      <BackupPanel v-else-if="tab === 't5'" />
     </div>
   </a-card>
 </template>
@@ -550,10 +555,13 @@
 <script lang="ts" setup>
 import { i18n } from '@/locales'
 import { Ref, computed, inject, onMounted, ref } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
+import { Modal } from 'ant-design-vue'
 import HttpUtils from '@/plugins/httputil'
 import { FindDiff } from '@/plugins/utils'
 import SubJsonExtVue from '@/components/SubJsonExt.vue'
 import SubClashExtVue from '@/components/SubClashExt.vue'
+import BackupPanel from '@/components/BackupPanel.vue'
 import TokenModal from '@/layouts/modals/Token.vue'
 import { push } from 'notivue'
 import Data from '@/store/modules/data'
@@ -563,8 +571,26 @@ const tabs = [
   { key: 't2', label: 'setting.sub' },
   { key: 't3', label: 'setting.jsonSub' },
   { key: 't4', label: 'setting.clashSub' },
+  { key: 't5', label: 'ui.backupTab' },
 ]
 const tab = ref("t1")
+
+// Saving is the only thing that clears this; navigating away used to drop a
+// half-edited interface/subscription form without a word.
+onBeforeRouteLeave(() => {
+  if (!stateChange.value) return true
+  return new Promise<boolean>((resolve) => {
+    Modal.confirm({
+      title: i18n.global.t('ui.unsavedTitle'),
+      content: i18n.global.t('ui.unsavedHint'),
+      okText: i18n.global.t('ui.discard'),
+      cancelText: i18n.global.t('ui.keepEditing'),
+      okType: 'danger',
+      onOk: () => resolve(true),
+      onCancel: () => resolve(false),
+    })
+  })
+})
 const tokenModalVisible = ref(false)
 const loading: Ref = inject('loading') ?? ref(false)
 const oldSettings = ref<Record<string, string>>({})

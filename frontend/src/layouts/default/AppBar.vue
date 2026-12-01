@@ -17,12 +17,27 @@
 
     <a-typography-title
       :level="4"
-      :style="{ margin: 0, flex: 1, textAlign: titleAlign }"
+      class="app-title"
+      :style="{ textAlign: titleAlign }"
     >
       {{ $t(<string>route.name) }}
     </a-typography-title>
 
     <a-space align="center">
+      <CoreStatus />
+      <a-tooltip :title="$t('ui.commandPalette')">
+        <a-button
+          type="text"
+          shape="circle"
+          :aria-label="$t('ui.commandPalette')"
+          @click="openPalette"
+        >
+          <template #icon>
+            <AppIcon name="magnify" />
+          </template>
+        </a-button>
+      </a-tooltip>
+
       <a-tooltip
         v-if="maintenance"
         :title="$t('setting.maintenanceOnHint')"
@@ -36,7 +51,7 @@
       </a-tooltip>
 
       <a-tooltip
-        v-if="update"
+        v-if="update && !isMobile"
         :title="$t('update.hint', { current: update.current })"
       >
         <a-tag
@@ -51,7 +66,10 @@
         </a-tag>
       </a-tooltip>
 
-      <a-tooltip :title="$t('donate')">
+      <a-tooltip
+        v-if="!isMobile"
+        :title="$t('donate')"
+      >
         <a-button
           type="text"
           shape="circle"
@@ -122,6 +140,9 @@
 </template>
 
 <script lang="ts" setup>
+import CoreStatus from '@/components/CoreStatus.vue'
+
+const openPalette = () => window.dispatchEvent(new Event('open-command-palette'))
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { languages } from '@/locales'
@@ -151,3 +172,21 @@ const changeLocale = (l: string) => {
 const maintenance = computed((): boolean => Data().maintenance)
 const update = computed(() => Data().update)
 </script>
+
+<style scoped>
+.app-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 767px) {
+  .app-title {
+    font-size: 16px !important;
+    padding-inline: 8px;
+  }
+}
+</style>

@@ -10,23 +10,28 @@
     :tls-configs="tlsConfigs"
     @close="closeModal"
   />
-  <a-row
-    :gutter="[12, 12]"
-    justify="center"
-    style="margin-bottom: 12px;"
-  >
-    <a-col flex="none">
-      <a-button
-        type="primary"
-        @click="showModal(0)"
-      >
-        {{ $t('actions.add') }}
-      </a-button>
-    </a-col>
-  </a-row>
+  <div class="services-toolbar">
+    <a-input
+      v-model:value="search"
+      allow-clear
+      :placeholder="$t('ui.searchPlaceholder')"
+      style="width: 260px; max-width: 100%;"
+    >
+      <template #prefix>
+        <AppIcon name="magnify" />
+      </template>
+    </a-input>
+    <span class="services-count">{{ filteredServices.length }} / {{ services.length }}</span>
+    <a-button
+      type="primary"
+      @click="showModal(0)"
+    >
+      {{ $t('actions.add') }}
+    </a-button>
+  </div>
   <a-row :gutter="[12, 12]">
     <a-col
-      v-for="item in <any[]>services"
+      v-for="item in filteredServices"
       :key="item.tag"
       :xs="24"
       :sm="8"
@@ -122,6 +127,15 @@ const ssTags = computed((): string[] => {
   return Data().inbounds?.filter(o => o.type == "shadowsocks" && !(o as { users?: unknown }).users)?.map(o => o.tag)
 })
 
+const search = ref('')
+
+const filteredServices = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  const list = <any[]>services.value
+  if (!q) return list
+  return list.filter(s => (s.tag ?? '').toLowerCase().includes(q) || (s.type ?? '').toLowerCase().includes(q))
+})
+
 const inTags = computed((): string[] => {
   return [...(Data().inbounds?.map(o => o.tag).filter(t => t != null) ?? []), ...(Data().endpoints?.filter(e => e.listen_port > 0).map(e => e.tag) ?? [])]
 })
@@ -153,3 +167,17 @@ const delSrv = async (id: number) => {
   await Data().save("services", "del", tag)
 }
 </script>
+
+<style scoped>
+.services-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+.services-count {
+  color: rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+}
+</style>

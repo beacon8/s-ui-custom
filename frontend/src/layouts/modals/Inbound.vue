@@ -10,7 +10,16 @@
         align="center"
         style="padding-right: 24px;"
       >
-        <span>{{ $t('actions.' + title) + " " + $t('objects.inbound') }}</span>
+        <span>
+          {{ $t('actions.' + title) + " " + $t('objects.inbound') }}
+          <a-tag
+            v-if="dirty"
+            color="orange"
+            style="margin-left: 8px;"
+          >
+            {{ $t('ui.unsaved') }}
+          </a-tag>
+        </span>
         <DocLink
           section="inbound"
           :type="inbound.type"
@@ -290,7 +299,7 @@
       <a-button
         type="primary"
         :loading="loading"
-        :disabled="!validate"
+        :disabled="!validate || (!dirty && id > 0)"
         @click="saveChanges"
       >
         {{ $t('actions.save') }}
@@ -327,6 +336,7 @@ import ProxyProtocolOptions from '@/components/ProxyProtocol.vue'
 import AddrVue from '@/components/Addr.vue'
 import OutJsonVue from '@/components/OutJson.vue'
 import Data from '@/store/modules/data'
+import { confirmDiscard } from '@/composables/useUnsavedGuard'
 export default {
   components: {
     DocLink,
@@ -347,6 +357,7 @@ export default {
       inbound: createInbound("direct",{ id:0, "tag": "" }),
       title: "add",
       loading: false,
+      initialSnapshot: '',
       side: "s",
       inTypes: InTypes,
       // Add-inbound dropdown order only; protocol handling still uses InTypes.
@@ -431,6 +442,9 @@ export default {
     }
   },
   computed: {
+    dirty(): boolean {
+      return this.initialSnapshot !== '' && this.initialSnapshot !== JSON.stringify(this.inbound)
+    },
     validate() {
       if (this.inbound == undefined) return false
       if (this.inbound.tag == "") return false
@@ -486,6 +500,7 @@ export default {
         this.inbound.out_json = {}
       }
       this.loading = false
+      this.initialSnapshot = JSON.stringify(this.inbound)
     },
     updateData(id: number) {
       if (id > 0) {
@@ -506,6 +521,7 @@ export default {
         this.loading = false
       }
       this.side = "s"
+      this.initialSnapshot = JSON.stringify(this.inbound)
       this.initUsers = {
         model: 'none',
         values: [],
@@ -550,7 +566,11 @@ export default {
       this.inbound.addrs.push(<Addr>{ server: location.hostname, server_port: this.inbound.listen_port })
     },
     closeModal() {
+      confirmDiscard(this.dirty, () => this.forceClose())
+    },
+    forceClose() {
       this.updateData(0) // reset
+      this.initialSnapshot = ''
       this.$emit('close')
     },
     async saveChanges() {
@@ -577,7 +597,7 @@ export default {
         }
       }
       const success = await Data().save("inbounds", this.$props.id == 0 ? "new" : "edit", this.inbound, clientIds)
-      if (success) this.closeModal()
+      if (success) this.forceClose()
       this.loading = false
     },
   }

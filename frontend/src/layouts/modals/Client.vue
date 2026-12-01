@@ -3,7 +3,7 @@
     :open="visible"
     :width="800"
     :body-style="{ padding: 0 }"
-    :title="$t('actions.' + title) + ' ' + $t('objects.client')"
+    :title="$t('actions.' + title) + ' ' + $t('objects.client') + (dirty ? ' · ' + $t('ui.unsaved') : '')"
     @cancel="closeModal"
   >
     <a-skeleton
@@ -587,6 +587,7 @@
       <a-button
         type="primary"
         :loading="loading"
+        :disabled="!dirty && id > 0"
         @click="saveChanges"
       >
         {{ $t('actions.save') }}
@@ -600,6 +601,7 @@ import { createClient, randomConfigs, updateConfigs, Link, shuffleConfigs } from
 import DatePick from '@/components/DateTime.vue'
 import { HumanReadable } from '@/plugins/utils'
 import Data from '@/store/modules/data'
+import { confirmDiscard } from '@/composables/useUnsavedGuard'
 import { locale } from '@/locales'
 import type { PropType } from 'vue'
 
@@ -627,6 +629,7 @@ export default {
       client: createClient(),
       title: "add",
       loading: false,
+      initialSnapshot: '',
       tab: "t1",
       clientConfig: <ClientConfig>{},
       links: <Link[]>[],
@@ -635,6 +638,15 @@ export default {
     }
   },
   computed: {
+    dirty(): boolean {
+      if (this.initialSnapshot === '') return false
+      return this.initialSnapshot !== JSON.stringify({
+        client: this.client,
+        config: this.clientConfig,
+        ext: this.extLinks,
+        sub: this.subLinks,
+      })
+    },
     clientInbounds: {
       get() { return this.client.inbounds.length>0 ? [...this.client.inbounds].sort() : [] },
       set(v:number[]) { this.client.inbounds = v.length == 0 ?  [] : v.sort() }
@@ -730,9 +742,19 @@ export default {
       this.subLinks = this.client.links?.filter(l => l.type == 'sub')?? []
       this.tab = "t1"
       this.loading = false
+      this.initialSnapshot = JSON.stringify({
+        client: this.client,
+        config: this.clientConfig,
+        ext: this.extLinks,
+        sub: this.subLinks,
+      })
     },
     closeModal() {
+      confirmDiscard(this.dirty, () => this.forceClose())
+    },
+    forceClose() {
       this.updateData(0) // reset
+      this.initialSnapshot = ''
       this.$emit('close')
     },
     async saveChanges() {
@@ -751,7 +773,7 @@ export default {
                         ...this.extLinks.filter(l => l.uri != ''),
                         ...this.subLinks.filter(l => l.uri != '')]
       const success = await Data().save("clients", this.$props.id == 0 ? "new" : "edit", this.client)
-      if (success) this.closeModal()
+      if (success) this.forceClose()
       this.loading = false
     },
     setDate(newDate:number){

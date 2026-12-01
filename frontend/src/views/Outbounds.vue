@@ -117,9 +117,13 @@
         :pagination="paginationConfig"
         :row-selection="rowSelection"
         :scroll="{ x: 'max-content' }"
+        :loading="loading"
         row-key="tag"
         size="small"
       >
+        <template #emptyText>
+          <a-empty :description="$t('ui.noDataHint')" />
+        </template>
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'tag'">
             {{ display(record.tag) }}
@@ -280,6 +284,7 @@ import { i18n } from '@/locales'
 import UrlTestTarget from '@/components/UrlTestTarget.vue'
 import { useUrlTestTarget } from '@/composables/useUrlTestTarget'
 import { clampPage as clampPageValue } from '@/utils/pagination'
+import { useListLoading } from '@/composables/useListLoading'
 import { matchesOutboundSearch } from '@/utils/outboundSearch'
 
 // What api/checkOutbound answers with.
@@ -322,6 +327,8 @@ const checkAllOutbounds = async () => {
     testingAll.value = false
   }
 }
+
+const loading = useListLoading(() => outbounds.value)
 
 const outbounds = computed((): Outbound[] => {
   return <Outbound[]> Data().outbounds

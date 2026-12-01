@@ -10,9 +10,11 @@
         :is-mobile="isMobile"
         @toggle-drawer="toggleDrawer"
       />
+      <core-banner />
       <default-view />
     </a-layout>
     <update-modal v-model="updateVisible" />
+    <command-palette />
   </a-layout>
 </template>
 
@@ -23,6 +25,8 @@ import Drawer from './Drawer.vue'
 import DefaultView from './View.vue'
 import Data from '@/store/modules/data'
 import UpdateModal from '@/layouts/modals/Update.vue'
+import CoreBanner from '@/components/CoreBanner.vue'
+import CommandPalette from '@/components/CommandPalette.vue'
 import { storeToRefs } from 'pinia'
 
 const isMobile = ref(typeof window !== 'undefined' ? window.innerWidth < 960 : false)

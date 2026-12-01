@@ -21,29 +21,54 @@
     :tag="sessions.tag"
     @close="closeSessions"
   />
-  <a-row
-    :gutter="[12, 12]"
-    justify="start"
-    style="margin-bottom: 12px;"
+  <ListToolbar
+    v-model="search"
+    :count="`${filteredInbounds.length} / ${inbounds.length}`"
   >
-    <a-col>
+    <template #filters>
+      <a-select
+        v-model:value="typeFilter"
+        allow-clear
+        :options="typeOptions"
+        :placeholder="$t('ui.allTypes')"
+        style="width: 150px;"
+      />
+      <a-select
+        v-model:value="stateFilter"
+        :options="stateOptions"
+        style="width: 130px;"
+      />
+    </template>
+    <template #actions>
       <a-button
         type="primary"
         @click="showModal(0)"
       >
         {{ $t('actions.add') }}
       </a-button>
-    </a-col>
-  </a-row>
+    </template>
+  </ListToolbar>
   <a-table
-    :data-source="inbounds"
+    :data-source="filteredInbounds"
     :columns="columns"
-    :pagination="false"
+    :pagination="pagination"
+    :loading="loading"
     row-key="id"
     size="middle"
     :row-class-name="rowClassName"
     :scroll="{ x: 'max-content' }"
+    @change="onTableChange"
   >
+    <template #emptyText>
+      <a-empty :description="$t('ui.noDataHint')">
+        <a-button
+          type="primary"
+          @click="showModal(0)"
+        >
+          {{ $t('ui.addFirst') }}
+        </a-button>
+      </a-empty>
+    </template>
     <template #bodyCell="{ column, record }">
       <template v-if="column.key === 'enable'">
         <a-switch
@@ -194,11 +219,13 @@ import Data from '@/store/modules/data'
 import InboundVue from '@/layouts/modals/Inbound.vue'
 import Stats from '@/layouts/modals/Stats.vue'
 import Sessions from '@/layouts/modals/Sessions.vue'
-import { computed, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { i18n } from '@/locales'
 import { createInbound, Inbound } from '@/types/inbounds'
 import { tls } from '@/types/tls'
 import RandomUtil from '@/plugins/randomUtil'
+import ListToolbar from '@/components/ListToolbar.vue'
+import { useListLoading } from '@/composables/useListLoading'
 
 const columns = computed(() => [
   { title: i18n.global.t('enable'), key: 'enable', width: 70 },
@@ -228,6 +255,50 @@ const inTags = computed((): string[] => {
 const onlines = computed(() => {
   return Data().onlines.inbound?? []
 })
+
+const loading = useListLoading(() => inbounds.value)
+
+const search = ref('')
+const typeFilter = ref<string | undefined>()
+const stateFilter = ref<'all' | 'on' | 'off'>('all')
+
+const typeOptions = computed(() => {
+  const types = [...new Set(inbounds.value.map(i => i.type))].sort()
+  return types.map(t => ({ label: t, value: t }))
+})
+
+const stateOptions = computed(() => [
+  { label: i18n.global.t('ui.allStates'), value: 'all' },
+  { label: i18n.global.t('ui.enabled'), value: 'on' },
+  { label: i18n.global.t('ui.disabled'), value: 'off' },
+])
+
+const filteredInbounds = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  return inbounds.value.filter(i => {
+    if (typeFilter.value && i.type !== typeFilter.value) return false
+    const on = i.enable !== false
+    if (stateFilter.value === 'on' && !on) return false
+    if (stateFilter.value === 'off' && on) return false
+    if (!q) return true
+    return i.tag.toLowerCase().includes(q) || i.type.toLowerCase().includes(q) || (i.listen ?? '').toLowerCase().includes(q)
+  })
+})
+
+const pagination = reactive({
+  current: 1,
+  pageSize: 10,
+  showSizeChanger: true,
+  pageSizeOptions: ['10', '20', '50'],
+  showTotal: (total: number) => `${total}`,
+})
+
+const onTableChange = (p: { current?: number, pageSize?: number }) => {
+  pagination.current = p.current ?? 1
+  pagination.pageSize = p.pageSize ?? pagination.pageSize
+}
+
+watch([search, typeFilter, stateFilter], () => { pagination.current = 1 })
 
 const modal = ref({
   visible: false,

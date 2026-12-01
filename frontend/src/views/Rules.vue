@@ -138,7 +138,7 @@
       </a-button>
       <a-button
         type="primary"
-        :loading="loading"
+        :loading="tableLoading"
         :disabled="stateChange"
         @click="saveConfig"
       >
@@ -288,12 +288,30 @@
     </a-form>
   </div>
 
+  <div class="rules-search">
+    <a-input
+      v-model:value="search"
+      allow-clear
+      :placeholder="$t('ui.searchPlaceholder')"
+      style="width: 280px; max-width: 100%;"
+    >
+      <template #prefix>
+        <AppIcon name="magnify" />
+      </template>
+    </a-input>
+    <span class="rules-search-count">
+      {{ activeTab === 'rules' ? filteredRuleRows.length + ' / ' + ruleRows.length : filteredRulesetRows.length + ' / ' + rulesetRows.length }}
+    </span>
+  </div>
+
   <div class="rules-content">
     <template v-if="activeTab === 'rules'">
       <a-table
         :columns="ruleHeaders"
-        :data-source="ruleRows"
-        :pagination="false"
+        :data-source="filteredRuleRows"
+        :pagination="rulePage"
+        :loading="tableLoading"
+        @change="onRuleTableChange"
         :scroll="{ x: 'max-content' }"
         :row-key="(record: RuleRow) => record.__key"
         :custom-row="ruleRowProps"
@@ -389,8 +407,10 @@
       <a-table
         v-if="rulesetRows.length"
         :columns="rulesetHeaders"
-        :data-source="rulesetRows"
-        :pagination="false"
+        :data-source="filteredRulesetRows"
+        :pagination="rulesetPage"
+        :loading="tableLoading"
+        @change="onRulesetTableChange"
         :scroll="{ x: 'max-content' }"
         row-key="__key"
         size="small"
@@ -463,10 +483,11 @@
 <script lang="ts" setup>
 import Data from '@/store/modules/data'
 import { httpClientTags } from '@/plugins/httpClient'
-import { computed, ref, onBeforeMount } from 'vue'
+import { computed, reactive, ref, watch, onBeforeMount } from 'vue'
 import RuleVue from '@/layouts/modals/Rule.vue'
 import RulesetVue from '@/layouts/modals/Ruleset.vue'
 import RulesetImport from '@/layouts/modals/RulesetImport.vue'
+import { useListLoading } from '@/composables/useListLoading'
 import RulesetPreset from '@/layouts/modals/RulesetPreset.vue'
 import RuleImport from '@/layouts/modals/RuleImport.vue'
 import { Config } from '@/types/config'
@@ -571,6 +592,50 @@ const ruleRows = computed((): RuleRow[] => rules.value.map((item, index) => ({
   __index: index,
   __key: index,
 })))
+
+const tableLoading = useListLoading(() => ruleRows.value)
+const search = ref('')
+
+const filteredRuleRows = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  if (!q) return ruleRows.value
+  return ruleRows.value.filter(r => JSON.stringify(r).toLowerCase().includes(q))
+})
+
+const filteredRulesetRows = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  if (!q) return rulesetRows.value
+  return rulesetRows.value.filter(r => JSON.stringify(r).toLowerCase().includes(q))
+})
+
+const rulePage = reactive({
+  current: 1,
+  pageSize: 10,
+  showSizeChanger: true,
+  pageSizeOptions: ['10', '20', '50'],
+})
+
+const rulesetPage = reactive({
+  current: 1,
+  pageSize: 10,
+  showSizeChanger: true,
+  pageSizeOptions: ['10', '20', '50'],
+})
+
+const onRuleTableChange = (p: { current?: number, pageSize?: number }) => {
+  rulePage.current = p.current ?? 1
+  rulePage.pageSize = p.pageSize ?? rulePage.pageSize
+}
+
+const onRulesetTableChange = (p: { current?: number, pageSize?: number }) => {
+  rulesetPage.current = p.current ?? 1
+  rulesetPage.pageSize = p.pageSize ?? rulesetPage.pageSize
+}
+
+watch([search, activeTab], () => {
+  rulePage.current = 1
+  rulesetPage.current = 1
+})
 
 const conditionSummary = (record: RuleRow): string =>
   summarizeRule(record as Record<string, unknown>, (key: string) => i18n.global.t(key))
@@ -722,6 +787,18 @@ function savePresetRulesets(items: ruleset[], rule: RuleEntry | null) {
 
 
 <style scoped>
+.rules-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+.rules-search-count {
+  color: rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+}
+
 .rules-toolbar {
   display: flex;
   flex-wrap: wrap;

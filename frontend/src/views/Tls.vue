@@ -19,6 +19,18 @@
   />
 
   <div class="tls-page">
+    <div class="tls-search">
+      <a-input
+        v-model:value="search"
+        allow-clear
+        :placeholder="$t('ui.searchPlaceholder')"
+        style="width: 260px; max-width: 100%;"
+      >
+        <template #prefix>
+          <AppIcon name="magnify" />
+        </template>
+      </a-input>
+    </div>
     <section class="tls-section">
       <div class="tls-section-head">
         <h2 class="tls-section-title">
@@ -34,11 +46,11 @@
       </div>
 
       <a-row
-        v-if="tlsConfigs.length > 0"
+        v-if="filteredTlsConfigs.length > 0"
         :gutter="[16, 16]"
       >
         <a-col
-          v-for="item in <any[]>tlsConfigs"
+          v-for="item in filteredTlsConfigs"
           :key="item.id"
           :xs="24"
           :sm="12"
@@ -172,11 +184,11 @@
       </div>
 
       <a-row
-        v-if="providers.length > 0"
+        v-if="filteredProviders.length > 0"
         :gutter="[16, 16]"
       >
         <a-col
-          v-for="(item, index) in <any[]>providers"
+          v-for="(item, index) in filteredProviders"
           :key="item.tag"
           :xs="24"
           :sm="12"
@@ -312,6 +324,22 @@ import { Config } from '@/types/config'
 // config is read through a view of it that adds them.
 type ConfigWithProviders = Config & { certificate_providers?: certProvider[] }
 
+const search = ref('')
+
+const filteredTlsConfigs = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  const list = tlsConfigs.value as any[]
+  if (!q) return list
+  return list.filter(t => JSON.stringify(t).toLowerCase().includes(q))
+})
+
+const filteredProviders = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  const list = providers.value as any[]
+  if (!q) return list
+  return list.filter(p => JSON.stringify(p).toLowerCase().includes(q))
+})
+
 const tlsConfigs = computed((): tls[] => {
   return Data().tlsConfigs
 })
@@ -416,6 +444,10 @@ const saveProviders = async (): Promise<boolean> => {
 </script>
 
 <style scoped>
+.tls-search {
+  margin-bottom: 12px;
+}
+
 .tls-page {
   display: flex;
   flex-direction: column;
