@@ -172,23 +172,6 @@ jobs:
             ~/cronet-go/naiveproxy/src/out/sysroot-build/
           key: chromium-toolchain-${{ matrix.arch }}-musl-${{ env.CRONET_COMMIT }}
 
-      # downloads.openwrt.org has returned 503 for hours at a time. The
-      # Tsinghua mirror carries the identical release tree, so fall back to it
-      # only when the official host is unreachable.
-      - name: Pick a reachable OpenWrt sysroot mirror
-        run: |
-          set -euo pipefail
-          official=https://downloads.openwrt.org
-          mirror=https://mirrors.tuna.tsinghua.edu.cn/openwrt
-          probe="$official/releases/23.05.5/targets/x86/64/sha256sums"
-          base="$official"
-          if ! curl -fsSL --retry 2 --retry-all-errors --max-time 30 -r 0-0 -o /dev/null "$probe"; then
-            base="$mirror"
-            echo "downloads.openwrt.org unreachable, using $base"
-          fi
-          scripts=~/cronet-go/naiveproxy/src/build/linux/sysroot_scripts
-          grep -rl -- "$official" "$scripts" | xargs -r sed -i "s#$official#$base#g"
-
       - name: Build cronet lib and set toolchain env (CC, CXX, CGO_LDFLAGS, PATH)
         run: |
           set -e
