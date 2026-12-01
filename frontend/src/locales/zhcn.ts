@@ -170,6 +170,8 @@ export default {
     invalid: "必须是 http(s) URL",
   },
   login: {
+    submit: "登录",
+    welcome: "欢迎",
     title: "登录",
     username: "用户名",
     unRules: "用户名不能为空",

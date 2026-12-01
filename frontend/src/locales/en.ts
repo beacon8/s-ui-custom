@@ -170,6 +170,8 @@ export default {
     invalid: "Must be an http(s) URL",
   },
   login: {
+    submit: "Sign in",
+    welcome: "Welcome",
     title: "Login",
     username: "Username",
     unRules: "Username can not be empty",

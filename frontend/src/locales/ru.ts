@@ -169,6 +169,8 @@ export default {
     invalid: "Нужен URL http(s)",
   },
   login: {
+    submit: "Вход",
+    welcome: "Добро пожаловать",
     title: "Вход",
     username: "Имя пользователя",
     unRules: "Имя пользователя не может быть пустым",

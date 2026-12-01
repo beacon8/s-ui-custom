@@ -170,6 +170,8 @@ export default {
     invalid: "必須是 http(s) URL",
   },
   login: {
+    submit: "登入",
+    welcome: "歡迎",
     title: "登入",
     username: "使用者名稱",
     unRules: "使用者名稱不得為空",

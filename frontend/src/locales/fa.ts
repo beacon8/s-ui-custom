@@ -169,6 +169,8 @@ export default {
     invalid: "باید یک آدرس http(s) باشد",
   },
   login: {
+    submit: "ورود",
+    welcome: "خوش آمدید",
     title: "ورود",
     username: "نام کاربری",
     unRules: "نام کاربری نمی‌تواند خالی باشد",

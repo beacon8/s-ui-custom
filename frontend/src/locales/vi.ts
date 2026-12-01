@@ -169,6 +169,8 @@ export default {
     invalid: "Phải là URL http(s)",
   },
   login: {
+    submit: "Đăng nhập",
+    welcome: "Chào mừng",
     title: "Đăng nhập",
     username: "Tên người dùng",
     unRules: "Tên người dùng không thể trống",
