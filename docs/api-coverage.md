@@ -63,6 +63,11 @@
 | 结果面板「重新应用到内核」 | 重放已提交批次 | POST | `/api/reapplyImportBatch` | `batchId` | 批次所属管理员 | ✅ 端口冲突恢复后 applied，未重复创建 |
 | 定位批次 | 批次状态 | GET | `/api/importBatch` | `batchId` | 批次所属管理员 | ✅ 200，返回脱敏请求摘要 |
 
+| 用户管理「导出节点」 | 读取本地链接与凭据 | GET | `/api/clients` | `id=1,2,3` | 管理员 | ✅ 4 个客户端 → 4 行 vless，`links[]` 含每条线路 |
+| 用户管理「导出节点」 | IP 列 | GET | `/api/outboundAddresses` | `users`（JSON 数组） | 管理员 | ✅ 4 个客户端返回 43.230.55.68 等地址；无绑定显示「直连」 |
+| 用户管理「导出节点」 | 服务编号读取/保存 | GET/POST | `/api/settings`、`/api/save` | `serviceCode` | 管理员 | ✅ JP-01 复用；改 JP-02 后回读与 PNG 页脚一致 |
+| 用户管理「导出节点」 | 下载 Excel + 二维码 ZIP | — | — | — | 管理员 | ✅ 浏览器内生成，无新增 HTTP 端点；4/8 行、4/8 图、逐张解码与 XLSX 一致 |
+
 ## 入站、出站、路由
 
 | 面板入口 | 操作 | 方法 | 路径 | 参数 | 权限 | 结果 |

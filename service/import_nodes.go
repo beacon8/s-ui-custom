@@ -1358,6 +1358,11 @@ func generateClientConfig() map[string]map[string]any {
 	ss16 := randomBase64(16)
 	ss32 := randomBase64(32)
 	uuid := randomUUID()
+	// AnyTLS authenticates with a password field, but a UUID is a valid
+	// password and gives new clients the same unguessable shape as VLESS and
+	// VMess. It is generated separately from the UUID those protocols share so
+	// one leaked value cannot authenticate two protocols.
+	anytlsPassword := randomUUID()
 	return map[string]map[string]any{
 		"mixed":         {"username": "", "password": password},
 		"socks":         {"username": "", "password": password},
@@ -1367,7 +1372,7 @@ func generateClientConfig() map[string]map[string]any {
 		"shadowtls":     {"name": "", "password": ss32},
 		"vmess":         {"name": "", "uuid": uuid, "alterId": 0},
 		"vless":         {"name": "", "uuid": uuid, "flow": "xtls-rprx-vision"},
-		"anytls":        {"name": "", "password": password},
+		"anytls":        {"name": "", "password": anytlsPassword},
 		"trojan":        {"name": "", "password": password},
 		"naive":         {"username": "", "password": password},
 		"hysteria":      {"name": "", "auth_str": password},

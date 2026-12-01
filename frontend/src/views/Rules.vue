@@ -313,7 +313,9 @@
             {{ record.outbound ?? '-' }}
           </template>
           <template v-else-if="column.key === 'conditions'">
-            {{ record.rules ? record.rules.length : Object.keys(record).filter(r => !actionKeys.includes(r) && !r.startsWith('__')).length }}
+            <a-tooltip :title="conditionSummary(record)">
+              <span class="condition-summary">{{ conditionSummary(record) }}</span>
+            </a-tooltip>
           </template>
           <template v-else-if="column.key === 'invert'">
             {{ $t((record.invert ?? false) ? 'yes' : 'no') }}
@@ -470,6 +472,7 @@ import RuleImport from '@/layouts/modals/RuleImport.vue'
 import { Config } from '@/types/config'
 import { actionKeys, logicalRule, rule, ruleset } from '@/types/rules'
 import { FindDiff } from '@/plugins/utils'
+import { summarizeRule } from '@/utils/ruleSummary'
 import { i18n } from '@/locales'
 
 // A routing rule as this page moves it around. The rule modal fills in a whole
@@ -569,6 +572,9 @@ const ruleRows = computed((): RuleRow[] => rules.value.map((item, index) => ({
   __key: index,
 })))
 
+const conditionSummary = (record: RuleRow): string =>
+  summarizeRule(record as Record<string, unknown>, (key: string) => i18n.global.t(key))
+
 const rulesetHeaders = computed(() => [
   { title: i18n.global.t('objects.tag'), dataIndex: 'tag', key: 'tag' },
   { title: i18n.global.t('type'), key: 'type' },
@@ -583,7 +589,7 @@ const ruleHeaders = computed(() => [
   { title: i18n.global.t('type'), key: 'type' },
   { title: i18n.global.t('admin.action'), key: 'action' },
   { title: i18n.global.t('objects.outbound'), key: 'outbound' },
-  { title: i18n.global.t('rule.matchConditions'), key: 'conditions' },
+  { title: i18n.global.t('rule.matchConditions'), key: 'conditions', width: 320 },
   { title: i18n.global.t('rule.invert'), key: 'invert' },
   { title: i18n.global.t('actions.operations'), key: 'actions' },
 ])
@@ -810,5 +816,13 @@ function savePresetRulesets(items: ruleset[], rule: RuleEntry | null) {
   .rules-tab {
     padding: 6px 8px;
   }
+}
+.condition-summary {
+  display: inline-block;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
 }
 </style>

@@ -191,6 +191,26 @@
           <a-col
             :xs="24"
             :sm="12"
+          >
+            <a-form-item
+              :label="$t('setting.serviceCode')"
+              style="margin-bottom: 0;"
+            >
+              <a-input
+                v-model:value="settings.serviceCode"
+                placeholder="JP-01"
+              />
+            </a-form-item>
+          </a-col>
+        </a-row>
+
+        <a-row
+          :gutter="[16, 12]"
+          class="field-row"
+        >
+          <a-col
+            :xs="24"
+            :sm="12"
             :md="12"
             :lg="8"
           >
@@ -557,6 +577,7 @@ const settings = ref({
   webKeyFile: "",
   webPath: "/app/",
   webURI: "",
+  serviceCode: "",
   sessionMaxAge: "0",
   trafficAge: "30",
   statsBucketSeconds: "60",

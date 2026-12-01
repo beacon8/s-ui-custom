@@ -93,11 +93,15 @@ export function shuffleConfigs(configs: Config, key?: string) {
       case "mixed":
       case "socks":
       case "http":
-      case "anytls":
       case "trojan":
       case "naive":
       case "hysteria2":
         configs[k].password = RandomUtil.randomSeq(10)
+        break
+      case "anytls":
+        // AnyTLS stores its credential in the password field; a UUID is a
+        // valid password and keeps new clients unpredictable by default.
+        configs[k].password = RandomUtil.randomUUID()
         break
       case "shadowsocks":
         configs[k].password = RandomUtil.randomShadowsocksPassword(32)
@@ -131,6 +135,9 @@ export function randomConfigs(user: string): Config {
   const ssPassword16 = RandomUtil.randomShadowsocksPassword(16)
   const ssPassword32 = RandomUtil.randomShadowsocksPassword(32)
   const uuid = RandomUtil.randomUUID()
+  // AnyTLS uses the password field; a separate UUID keeps one leaked value
+  // from authenticating another protocol.
+  const anytlsPassword = RandomUtil.randomUUID()
   return {
     mixed: {
       username: user,
@@ -168,7 +175,7 @@ export function randomConfigs(user: string): Config {
     },
     anytls: {
       name: user,
-      password: mixedPassword,
+      password: anytlsPassword,
     },
     trojan: {
       name: user,

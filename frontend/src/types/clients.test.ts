@@ -50,6 +50,15 @@ describe('randomConfigs', () => {
   it('does not repeat itself between calls', () => {
     expect(randomConfigs('alice')).not.toEqual(randomConfigs('alice'))
   })
+
+  // AnyTLS stores its credential in `password`; a UUID keeps a new client as
+  // unguessable as VLESS/VMess and is distinct from the UUID those two share.
+  it('gives AnyTLS a UUID password of its own', () => {
+    const configs = randomConfigs('alice')
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    expect(configs.anytls.password).toMatch(uuid)
+    expect(configs.anytls.password).not.toBe(configs.vless.uuid)
+  })
 })
 
 describe('updateConfigs', () => {
@@ -89,5 +98,13 @@ describe('shuffleConfigs', () => {
     const configs = randomConfigs('alice')
     shuffleConfigs(configs)
     expect(configs.mixed.username).toBe('alice')
+  })
+
+  it('rotates AnyTLS to a new UUID', () => {
+    const configs = randomConfigs('alice')
+    const before = configs.anytls.password
+    shuffleConfigs(configs, 'anytls')
+    expect(configs.anytls.password).not.toBe(before)
+    expect(configs.anytls.password).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
   })
 })

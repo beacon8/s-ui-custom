@@ -67,14 +67,21 @@ var protectedSettings = map[string]bool{
 }
 
 var defaultValueMap = map[string]string{
-	"webListen":          "",
-	"webDomain":          "",
-	"webPort":            "2095",
-	"secret":             common.Random(32),
-	"webCertFile":        "",
-	"webKeyFile":         "",
-	"webPath":            "/app/",
-	"webURI":             "",
+	"webListen":   "",
+	"webDomain":   "",
+	"webPort":     "2095",
+	"secret":      common.Random(32),
+	"webCertFile": "",
+	"webKeyFile":  "",
+	"webPath":     "/app/",
+	"webURI":      "",
+	// serviceCode is the short service label printed on exported QR cards
+	// (for example JP-01). It is panel-wide and reused by every export.
+	"serviceCode": "",
+	// relayAddresses is the panel-wide history of relay hosts used by the node
+	// export: a JSON array of {address, remark, lastUsedAt}. Remarks let an
+	// administrator tell two lines apart in the dropdown.
+	"relayAddresses":     "[]",
 	"sessionMaxAge":      "0",
 	"trafficAge":         "30",
 	"statsBucketSeconds": "60",

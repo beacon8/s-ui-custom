@@ -6,13 +6,15 @@
       :md="8"
     >
       <a-form-item
-        :label="$t('out.addr')"
+        :label="$t('in.exportAddr')"
         style="margin-bottom: 0;"
       >
         <a-input
           v-model:value="addr.server"
           required
+          :status="serverError ? 'error' : undefined"
         />
+        <div v-if="serverError" class="addr-error">{{ serverError }}</div>
       </a-form-item>
     </a-col>
     <a-col
@@ -21,14 +23,16 @@
       :md="8"
     >
       <a-form-item
-        :label="$t('out.port')"
+        :label="$t('in.exportPort')"
         style="margin-bottom: 0;"
       >
         <a-input-number
           v-model:value="addr.server_port"
           style="width: 100%;"
           required
+          :status="portError ? 'error' : undefined"
         />
+        <div v-if="portError" class="addr-error">{{ portError }}</div>
       </a-form-item>
     </a-col>
     <a-col
@@ -106,6 +110,8 @@ const addr = computed(() => model.value as unknown as AddrData)
 
 defineProps<{
   hasTls: boolean
+  serverError?: string
+  portError?: string
 }>()
 
 const menu = ref(false)
@@ -120,3 +126,12 @@ const optionRemark = computed({
   set: (v: boolean) => { addr.value.remark = v ? '' : undefined },
 })
 </script>
+
+<style scoped>
+.addr-error {
+  margin-top: 4px;
+  color: #ff4d4f;
+  font-size: 12px;
+  line-height: 1.4;
+}
+</style>

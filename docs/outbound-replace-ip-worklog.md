@@ -115,3 +115,16 @@
 - 出站表格当前没有可排序列，因此“排序后选择”未实测；搜索和跨页已实测。
 - 未在 386 运行本功能；未对真实 SOCKS/HTTP 流量做替换后的拨号回归。
 - 前端选择顺序由浏览器实测，未做组件级自动化测试。
+
+## 9. 发布结果（v1.8.1）
+
+- 发布提交：`1a0331c`；标签 `v1.8.1`；Release：
+  <https://github.com/beacon8/s-ui-custom/releases/tag/v1.8.1>（正式、非预发布）。
+- GitHub Actions Run `46072471738` 成功；附件恰为 `install.sh`、
+  `s-ui-linux-386.tar.gz`、`s-ui-linux-amd64.tar.gz`、`SHA256SUMS`。
+- 匿名下载校验全部 OK；SHA256：install.sh
+  `a31ae984d57e7094f8539d04d5759edb4530cf644443902fa465b81392d53e44`、
+  386 `7a14a324bec4512da75b98d5b5245ed3372cb5a119a842139e18af50fb46f96d`、
+  amd64 `bc97ccf84e0f5d4d97d7b55f2132234b0ad43bd1ca5245a623d51b81084c00e8`。
+- Alpine x86_64 测试 VM 安装 v1.8.1 成功，服务 started，`/app/` 返回 307；测试
+  VM 已关闭。

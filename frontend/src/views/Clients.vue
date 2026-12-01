@@ -32,6 +32,12 @@
     :clients="clients"
     @close="closeEditBulk"
   />
+  <ClientNodesExport
+    :visible="exportNodesVisible"
+    :clients="selectedClients"
+    :filtered-clients="displayedClients"
+    @close="exportNodesVisible = false"
+  />
   <QrCode
     :id="qrcode.id"
     v-model="qrcode.visible"
@@ -195,6 +201,17 @@
         {{ $t('actions.delbulk') }}<template v-if="selectedNames.length"> ({{ selectedNames.length }})</template>
       </a-button>
     </a-col>
+    <a-col>
+      <a-button
+        :disabled="clients.length === 0"
+        @click="exportNodesVisible = true"
+      >
+        <template #icon>
+          <AppIcon name="download" />
+        </template>
+        {{ $t('client.exportNodes') }}<template v-if="selectedNames.length"> ({{ selectedNames.length }})</template>
+      </a-button>
+    </a-col>
     <a-col class="client-search-col">
       <a-input
         v-model:value="searchQuery"
@@ -316,9 +333,49 @@
               @change="(val: any) => toggleEnable(record, !!val)"
             />
           </template>
+          <template v-else-if="column.key === 'name'">
+            <div class="name-cell">
+              <span
+                class="name-text"
+                :title="record.name"
+              >{{ record.name }}</span>
+              <a-tooltip :title="$t('a11y.qrCode')">
+                <a-button
+                  type="text"
+                  shape="circle"
+                  size="small"
+                  :aria-label="$t('a11y.qrCode')"
+                  @click="showQrCode(record.id)"
+                >
+                  <template #icon>
+                    <AppIcon name="qrcode" />
+                  </template>
+                </a-button>
+              </a-tooltip>
+              <a-tooltip :title="$t('importNodes.copyPersonalSubscription')">
+                <a-button
+                  type="text"
+                  shape="circle"
+                  size="small"
+                  :aria-label="$t('importNodes.copyPersonalSubscription')"
+                  @click="copyClientSubscription(record.id)"
+                >
+                  <template #icon>
+                    <AppIcon name="link" />
+                  </template>
+                </a-button>
+              </a-tooltip>
+            </div>
+          </template>
+          <template v-else-if="column.key === 'group'">
+            <span
+              class="group-text"
+              :title="record.group"
+            >{{ record.group }}</span>
+          </template>
           <template v-else-if="column.key === 'inbounds'">
             <a-tooltip
-              v-if="record.inbounds?.length != 0"
+              v-if="record.inbounds?.length"
               placement="left"
             >
               <template #title>
@@ -327,13 +384,13 @@
                     v-for="i in record.inbounds"
                     :key="i"
                   >
-                    {{ inbounds.find(inb => inb.id == i)?.tag }}
+                    {{ inboundTag(i) }}
                   </div>
                 </div>
               </template>
-              <span>{{ record.inbounds?.length }}</span>
+              <span class="inbound-tags">{{ inboundLabel(record) }}</span>
             </a-tooltip>
-            <span v-else>{{ record.inbounds?.length }}</span>
+            <span v-else class="inbound-empty">-</span>
           </template>
           <template v-else-if="column.key === 'address'">
             <div class="address-cell">
@@ -524,32 +581,6 @@
                   </template>
                 </a-button>
               </a-popconfirm>
-              <a-tooltip :title="$t('a11y.qrCode')">
-                <a-button
-                  type="text"
-                  shape="circle"
-                  size="small"
-                  :aria-label="$t('a11y.qrCode')"
-                  @click="showQrCode(record.id)"
-                >
-                  <template #icon>
-                    <AppIcon name="qrcode" />
-                  </template>
-                </a-button>
-              </a-tooltip>
-              <a-tooltip :title="$t('importNodes.copyPersonalSubscription')">
-                <a-button
-                  type="text"
-                  shape="circle"
-                  size="small"
-                  :aria-label="$t('importNodes.copyPersonalSubscription')"
-                  @click="copyClientSubscription(record.id)"
-                >
-                  <template #icon>
-                    <AppIcon name="link" />
-                  </template>
-                </a-button>
-              </a-tooltip>
               <a-tooltip
                 v-if="Data().enableTraffic"
                 :title="$t('stats.graphTitle')"
@@ -581,6 +612,7 @@ import ClientImportNodes from '@/layouts/modals/ClientImportNodes.vue'
 import SubscriptionsModal from '@/layouts/modals/Subscriptions.vue'
 import ClientEditBulk from '@/layouts/modals/ClientEditBulk.vue'
 import QrCode from '@/layouts/modals/QrCode.vue'
+import ClientNodesExport from '@/layouts/modals/ClientNodesExport.vue'
 import Stats from '@/layouts/modals/Stats.vue'
 import Sessions from '@/layouts/modals/Sessions.vue'
 import UserIps from '@/layouts/modals/UserIps.vue'
@@ -662,6 +694,14 @@ const ipHint = (c: ClientRow): string => i18n.global.t('client.ipHint', {
 const inbounds = computed((): Inbound[] => {
   return Data().inbounds?? []
 })
+
+const inboundTag = (id: number): string => {
+  return inbounds.value.find(inb => inb.id == id)?.tag ?? `#${id}`
+}
+
+const inboundLabel = (record: ClientRow): string => {
+  return record.inbounds?.length ? record.inbounds.map(inboundTag).join(', ') : '-'
+}
 
 // Only the inbound types that declare users are in the union, but any inbound
 // can carry one, so the field is read through a shape that only says that.
@@ -759,23 +799,23 @@ const copyAddress = async (name: string) => {
 
 const headers = [
   { title: i18n.global.t('enable'), dataIndex: 'enable', key: 'enable', width: 64, sorter: (a: ClientRow, b: ClientRow) => Number(a.enable) - Number(b.enable) },
-  { title: i18n.global.t('client.name'), dataIndex: 'name', key: 'name', width: 112, sorter: (a: ClientRow, b: ClientRow) => (a.name ?? '').localeCompare(b.name ?? '') },
-  { title: i18n.global.t('client.group'), dataIndex: 'group', key: 'group', width: 76, sorter: (a: ClientRow, b: ClientRow) => (a.group ?? '').localeCompare(b.group ?? '') },
-  { title: i18n.global.t('pages.inbounds'), dataIndex: 'inbounds', key: 'inbounds', width: 92, sorter: (a: ClientRow, b: ClientRow) => (a.inbounds?.length ?? 0) - (b.inbounds?.length ?? 0) },
-  { title: i18n.global.t('client.outboundAddress'), key: 'address', width: 190, sorter: (a: ClientRow, b: ClientRow) => outboundAddressSortValue(addressByUser.value[a.name]).localeCompare(outboundAddressSortValue(addressByUser.value[b.name])) },
+  { title: i18n.global.t('client.name'), dataIndex: 'name', key: 'name', width: 200, sorter: (a: ClientRow, b: ClientRow) => (a.name ?? '').localeCompare(b.name ?? '') },
+  { title: i18n.global.t('client.group'), dataIndex: 'group', key: 'group', width: 100, sorter: (a: ClientRow, b: ClientRow) => (a.group ?? '').localeCompare(b.group ?? '') },
+  { title: i18n.global.t('pages.inbounds'), dataIndex: 'inbounds', key: 'inbounds', width: 120, sorter: (a: ClientRow, b: ClientRow) => (a.inbounds?.length ?? 0) - (b.inbounds?.length ?? 0) },
+  { title: i18n.global.t('client.outboundAddress'), key: 'address', width: 160, sorter: (a: ClientRow, b: ClientRow) => outboundAddressSortValue(addressByUser.value[a.name]).localeCompare(outboundAddressSortValue(addressByUser.value[b.name])) },
   { title: i18n.global.t('client.createdExpiry'), key: 'dates', width: 160 },
   { title: i18n.global.t('online'), key: 'online', width: 66, sorter: (a: ClientRow, b: ClientRow) => Number(isOnline(a.name).value) - Number(isOnline(b.name).value) },
   { title: i18n.global.t('client.connections'), key: 'connections', width: 74, sorter: (a: ClientRow, b: ClientRow) => activeConns(a.name) - activeConns(b.name) },
   { title: i18n.global.t('client.ips'), key: 'ips', width: 72, sorter: (a: ClientRow, b: ClientRow) => activeIPs(a.name) - activeIPs(b.name) },
   // Sorted by what was used, not by the quota: with unlimited clients every
   // volume is 0 and the column did not sort at all (#1277).
-  { title: i18n.global.t('stats.volume'), dataIndex: 'volume', key: 'volume', width: 135, sorter: (a: ClientRow, b: ClientRow) => (a.up + a.down) - (b.up + b.down) },
-  { title: i18n.global.t('client.speed'), key: 'speed', width: 210, sorter: (a: ClientRow, b: ClientRow) => (speedValue(a.name, 'up') + speedValue(a.name, 'down')) - (speedValue(b.name, 'up') + speedValue(b.name, 'down')) },
-  { title: i18n.global.t('actions.action'), key: 'actions', width: 146 },
+  { title: i18n.global.t('stats.volume'), dataIndex: 'volume', key: 'volume', width: 125, sorter: (a: ClientRow, b: ClientRow) => (a.up + a.down) - (b.up + b.down) },
+  { title: i18n.global.t('client.speed'), key: 'speed', width: 181, sorter: (a: ClientRow, b: ClientRow) => (speedValue(a.name, 'up') + speedValue(a.name, 'down')) - (speedValue(b.name, 'up') + speedValue(b.name, 'down')) },
+  { title: i18n.global.t('actions.action'), key: 'actions', width: 100 },
   { title: i18n.global.t('date.lastOnline'), dataIndex: 'onlineAt', key: 'onlineAt', width: 125, sorter: (a: ClientRow, b: ClientRow) => a.onlineAt - b.onlineAt },
   // The description stays at the far right so the operational columns keep
   // their fixed positions.
-  { title: i18n.global.t('client.desc'), dataIndex: 'desc', key: 'desc', width: 120, sorter: (a: ClientRow, b: ClientRow) => (a.desc ?? '').localeCompare(b.desc ?? '') },
+  { title: i18n.global.t('client.desc'), dataIndex: 'desc', key: 'desc', width: 95, sorter: (a: ClientRow, b: ClientRow) => (a.desc ?? '').localeCompare(b.desc ?? '') },
 ]
 
 const searchQuery = ref('')
@@ -838,6 +878,10 @@ const paginationConfig = computed(() => {
 })
 
 const selectedNames = ref<string[]>([])
+const exportNodesVisible = ref(false)
+const selectedClients = computed((): ClientRow[] => {
+  return clients.value.filter(client => selectedNames.value.includes(client.name))
+})
 const rowSelection = computed(() => ({
   selectedRowKeys: selectedNames.value,
   preserveSelectedRowKeys: true,
@@ -1226,6 +1270,45 @@ const percentColor = (c: Client) => { return (c.up+c.down) >= c.volume ? '#ff4d4
 }
 .client-selected-count {
   color: #1677ff;
+}
+.inbound-tags {
+  display: inline-block;
+  max-width: 104px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.inbound-empty {
+  color: rgba(0, 0, 0, 0.45);
+}
+.group-text {
+  display: block;
+  width: 84px;
+  max-width: 84px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.name-cell {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 184px;
+  max-width: 184px;
+  min-width: 0;
+  overflow: hidden;
+}
+.name-text {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.name-cell .ant-btn {
+  flex: 0 0 auto;
 }
 .address-cell {
   display: flex;

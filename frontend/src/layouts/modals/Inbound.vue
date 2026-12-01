@@ -187,30 +187,36 @@
           />
           <a-card
             size="small"
-            :title="$t('in.multiDomain')"
+            :title="$t('in.exportTitle')"
             style="margin-top: 12px;"
           >
             <template #extra>
               <a-button
                 type="primary"
                 size="small"
+                :aria-label="$t('in.addExportLine')"
                 @click="add_addr"
               >
                 <template #icon>
                   <AppIcon name="plus" />
                 </template>
+                {{ $t('in.addExportLine') }}
               </a-button>
             </template>
-            <template
+            <div class="export-hint">
+              {{ $t('in.exportHint') }}
+            </div>
+            <div
               v-for="(addr, index) in inbound.addrs"
               :key="index"
+              class="export-line"
             >
               <a-flex
                 align="center"
                 gap="small"
                 style="margin-bottom: 8px;"
               >
-                <span>{{ $t('in.addr') }} #{{ index + 1 }}</span>
+                <span class="export-line-title">{{ $t('in.exportLine') }} #{{ index + 1 }}</span>
                 <a-button
                   type="text"
                   danger
@@ -226,12 +232,47 @@
                   </template>
                 </a-button>
               </a-flex>
-              <a-divider style="margin: 8px 0;" />
               <AddrVue
                 :addr="addr"
                 :has-tls="HasTls.includes(inbound.type)"
+                :server-error="addrServerError(addr)"
+                :port-error="addrPortError(addr)"
               />
-            </template>
+            </div>
+            <a-divider style="margin: 14px 0 10px;" />
+            <div class="export-preview">
+              <div class="export-preview-title">
+                {{ $t('in.exportPreview') }}
+              </div>
+              <a-alert
+                v-if="!inbound.addrs?.length"
+                type="info"
+                show-icon
+                :message="exportDefaultHint"
+              />
+              <template v-else>
+                <a-alert
+                  v-if="!addrsValid"
+                  type="warning"
+                  show-icon
+                  :message="$t('in.exportInvalidHint')"
+                  style="margin-bottom: 8px;"
+                />
+                <div
+                  v-for="(row, index) in exportPreviewRows"
+                  :key="index"
+                  class="export-preview-row"
+                  :class="{ 'is-invalid': row.error }"
+                >
+                  <span class="export-preview-index">{{ index + 1 }}.</span>
+                  <span class="export-preview-value">{{ row.value }}</span>
+                  <span
+                    v-if="row.error"
+                    class="export-preview-error"
+                  >{{ row.error }}</span>
+                </div>
+              </template>
+            </div>
           </a-card>
         </div>
       </a-form>
@@ -395,9 +436,26 @@ export default {
       if (this.inbound.tag == "") return false
       if (this.inbound.listen_port > 65535 || this.inbound.listen_port < 1) return false
       if (this.OnlyTLS.includes(this.inbound.type) && this.inbound.tls_id == 0) return false
+      if (!this.addrsValid) return false
       const proxyProtocol = this.inbound.proxyProtocol
       if (proxyProtocol?.enabled && (proxyProtocol.trustedCidrs?.length ?? 0) === 0) return false
       return true
+    },
+    addrsValid(): boolean {
+      return (this.inbound?.addrs ?? []).every(addr => !this.addrServerError(addr) && !this.addrPortError(addr))
+    },
+    exportDefaultHint(): string {
+      return this.$t('in.exportDefaultHint', { port: this.inbound?.listen_port ?? '-' })
+    },
+    exportPreviewRows(): { value: string, error: string }[] {
+      return (this.inbound?.addrs ?? []).map((addr) => {
+        const serverError = this.addrServerError(addr)
+        const portError = this.addrPortError(addr)
+        const host = this.formatExportHost(addr.server)
+        const port = Number(addr.server_port)
+        const value = serverError || portError ? '—' : `${host}:${port}`
+        return { value, error: serverError || portError }
+      })
     },
     clients() {
       return Data().clients?? []
@@ -475,8 +533,21 @@ export default {
       }
       this.side = "s"
     },
+    formatExportHost(server?: string): string {
+      const host = String(server ?? '').trim()
+      if (host.startsWith('[') && host.endsWith(']')) return host
+      return host.includes(':') ? `[${host}]` : host
+    },
+    addrServerError(addr: Addr): string {
+      return String(addr.server ?? '').trim() ? '' : this.$t('in.exportAddrRequired')
+    },
+    addrPortError(addr: Addr): string {
+      const port = Number(addr.server_port)
+      return Number.isInteger(port) && port >= 1 && port <= 65535 ? '' : this.$t('in.exportPortInvalid')
+    },
     add_addr() {
-      this.inbound.addrs?.push(<Addr>{ server: location.hostname, server_port: this.inbound.listen_port })
+      if (!this.inbound.addrs) this.inbound.addrs = []
+      this.inbound.addrs.push(<Addr>{ server: location.hostname, server_port: this.inbound.listen_port })
     },
     closeModal() {
       this.updateData(0) // reset
@@ -512,3 +583,49 @@ export default {
   }
 }
 </script>
+
+<style scoped>
+.export-hint {
+  margin: -4px 0 12px;
+  color: rgba(0, 0, 0, 0.55);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.export-line {
+  padding: 10px;
+  margin-bottom: 8px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 8px;
+}
+.export-line-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+.export-preview-title {
+  margin-bottom: 8px;
+  font-weight: 600;
+}
+.export-preview-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-height: 24px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+}
+.export-preview-index {
+  flex: none;
+  color: rgba(0, 0, 0, 0.45);
+}
+.export-preview-value {
+  word-break: break-all;
+}
+.export-preview-row.is-invalid .export-preview-value {
+  color: #ff4d4f;
+}
+.export-preview-error {
+  color: #ff4d4f;
+  font-family: inherit;
+  font-size: 12px;
+}
+</style>

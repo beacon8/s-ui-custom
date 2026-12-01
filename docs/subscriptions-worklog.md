@@ -165,3 +165,19 @@ HEAD、旧路径 400、禁用成员 9/个人 404、个人轮换、组轮换、�
   `api/apiService.go`、`sub/{json,clash,subHandler,subService}.go` 重新生成语义。
 - 结果：**1,596 节点 / 5,948 边 / 302 文件 / 9 架构层 / 12 步学习路径**；
   `meta.json` 指向 `bb5dc7f`，symbol validation 通过（无符号丢失）。
+
+## 10. 发布结果
+
+- 发布仓库 `s-ui-custom` 提交 `d0baac0`（`release: S-UI Custom v1.7.2`），注释标签
+  `v1.7.2`；开发仓库功能提交 `bb5dc7f`、前端 `ba7c0b3`。
+- GitHub Actions run `45776877728` 成功。Release：
+  <https://github.com/beacon8/s-ui-custom/releases/tag/v1.7.2>，正式、非预发布，
+  附件恰为 `install.sh`、`s-ui-linux-386.tar.gz`、`s-ui-linux-amd64.tar.gz`、
+  `SHA256SUMS`。
+- 匿名下载后 `sha256sum -c SHA256SUMS` 三包全部 OK：
+  - install.sh `a31ae984d57e7094f8539d04d5759edb4530cf644443902fa465b81392d53e44`
+  - 386 `5b945ae2d28d025c04a7bcef4a07f3128ba9896fb8001f8128ebffa36891fd7a`
+  - amd64 `aae8d3aaa41563f5b263f0610261537259b7c683faaefc539cef33c923d1348f`
+- 发布仓库版本号 `config/version`、前端 `package.json`/`package-lock.json` 均为
+  `1.7.2`；`bash -n install.sh`、`bash -n s-ui.sh`、前端 154 测试、前端构建、
+  `go test ./...` 均通过。

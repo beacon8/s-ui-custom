@@ -75,3 +75,31 @@ func TestGetAllSettingWithholdsUnknownRows(t *testing.T) {
 		t.Error("GetAllSetting handed out a row that is not an operator setting")
 	}
 }
+
+// The QR export prints a panel-wide service code (for example JP-01). It must
+// be a normal, editable setting: handed out by GetAllSetting, accepted by Save
+// and read back unchanged.
+func TestServiceCodeSettingRoundTrip(t *testing.T) {
+	db := settingTestDB(t)
+	s := &SettingService{}
+	all, err := s.GetAllSetting()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := (*all)["serviceCode"]; !ok {
+		t.Fatal("GetAllSetting does not expose serviceCode")
+	}
+	if _, ok := (*all)["relayAddresses"]; !ok {
+		t.Fatal("GetAllSetting does not expose relayAddresses")
+	}
+	if err := s.Save(db, json.RawMessage(`{"serviceCode":"JP-01"}`)); err != nil {
+		t.Fatalf("save serviceCode: %v", err)
+	}
+	all, err = s.GetAllSetting()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if (*all)["serviceCode"] != "JP-01" {
+		t.Fatalf("serviceCode = %q, want JP-01", (*all)["serviceCode"])
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -481,5 +482,37 @@ func TestImportPreviewHidesCredentials(t *testing.T) {
 	encoded, _ := json.Marshal(res)
 	if strings.Contains(string(encoded), "top-secret") {
 		t.Error("preview leaked the outbound password")
+	}
+}
+
+// New clients must not fall back to the old ten-character random string for
+// AnyTLS: the protocol stores its credential in the password field, and a
+// UUID keeps it as unguessable as the VLESS/VMess identities. The shared
+// config also has to keep the Shadowsocks 2022 key lengths Base64 encoded.
+func TestGenerateClientConfigUsesUUIDForAnyTLS(t *testing.T) {
+	config := generateClientConfig()
+	uuidPattern := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	anytls, _ := config["anytls"]["password"].(string)
+	if !uuidPattern.MatchString(anytls) {
+		t.Fatalf("anytls password = %q, want a standard UUID", anytls)
+	}
+	if anytls == config["vless"]["uuid"] || anytls == config["vmess"]["uuid"] {
+		t.Fatalf("anytls reuses the VLESS/VMess UUID: %q", anytls)
+	}
+	for _, protocol := range []string{"vless", "vmess"} {
+		value, _ := config[protocol]["uuid"].(string)
+		if !uuidPattern.MatchString(value) {
+			t.Errorf("%s uuid = %q, want a standard UUID", protocol, value)
+		}
+	}
+	for protocol, want := range map[string]int{"shadowsocks": 32, "shadowsocks16": 16} {
+		encoded, _ := config[protocol]["password"].(string)
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			t.Fatalf("%s password is not Base64: %v", protocol, err)
+		}
+		if len(decoded) != want {
+			t.Errorf("%s key length = %d, want %d", protocol, len(decoded), want)
+		}
 	}
 }
