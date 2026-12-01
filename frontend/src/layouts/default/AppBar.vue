@@ -25,19 +25,6 @@
 
     <a-space align="center">
       <CoreStatus />
-      <a-tooltip :title="$t('ui.commandPalette')">
-        <a-button
-          type="text"
-          shape="circle"
-          :aria-label="$t('ui.commandPalette')"
-          @click="openPalette"
-        >
-          <template #icon>
-            <AppIcon name="magnify" />
-          </template>
-        </a-button>
-      </a-tooltip>
-
       <a-tooltip
         v-if="maintenance"
         :title="$t('setting.maintenanceOnHint')"
@@ -142,7 +129,6 @@
 <script lang="ts" setup>
 import CoreStatus from '@/components/CoreStatus.vue'
 
-const openPalette = () => window.dispatchEvent(new Event('open-command-palette'))
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { languages } from '@/locales'
