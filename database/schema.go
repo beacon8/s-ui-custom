@@ -47,13 +47,18 @@ func schemaModels() []any {
 	return models
 }
 
+// copyBatchSize bounds both sides of a table copy: one SELECT page and one
+// INSERT. The old code read a whole table into memory and wrote it with a
+// single INSERT; past ~1300 clients that exceeded SQLite's
+// SQLITE_MAX_VARIABLE_NUMBER (25 bound columns per row) and every backup of a
+// larger panel failed with "too many SQL variables". Paging keeps each
+// statement far below the limit and peak memory flat instead of one slice per
+// table.
+const copyBatchSize = 500
+
 func copyRows[T any](src, dst *gorm.DB) error {
 	var rows []T
-	if err := src.Model(new(T)).Scan(&rows).Error; err != nil {
-		return err
-	}
-	if len(rows) == 0 {
-		return nil
-	}
-	return dst.Save(rows).Error
+	return src.Model(new(T)).FindInBatches(&rows, copyBatchSize, func(_ *gorm.DB, _ int) error {
+		return dst.CreateInBatches(rows, copyBatchSize).Error
+	}).Error
 }

@@ -2,6 +2,7 @@ package database
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -198,4 +199,52 @@ func backupTempFiles(t *testing.T, dir string) []string {
 		}
 	}
 	return found
+}
+
+// A panel bigger than SQLite's variable limit used to fail every backup. The
+// copy wrote a whole table with one INSERT, and at 25 bound columns per client
+// that tripped SQLITE_MAX_VARIABLE_NUMBER (32766) somewhere past 1300 clients;
+// a 6000-row stats table tripped it at six columns. Both are just over the old
+// per-table limits here.
+func TestBackupHandlesTablesLargerThanSQLiteVariableLimit(t *testing.T) {
+	if err := InitDB(filepath.Join(t.TempDir(), "test.db")); err != nil {
+		t.Fatal(err)
+	}
+
+	const clients = 1500
+	rows := make([]model.Client, 0, clients)
+	for i := 0; i < clients; i++ {
+		rows = append(rows, model.Client{Name: fmt.Sprintf("big-%05d", i), Enable: true})
+	}
+	if err := db.CreateInBatches(rows, 500).Error; err != nil {
+		t.Fatalf("seed clients: %v", err)
+	}
+
+	const stats = 6000
+	srows := make([]model.Stats, 0, stats)
+	for i := 0; i < stats; i++ {
+		srows = append(srows, model.Stats{
+			DateTime:  1,
+			Resource:  "client",
+			Tag:       fmt.Sprintf("big-%05d", i),
+			Direction: false,
+			Traffic:   int64(i),
+		})
+	}
+	if err := db.CreateInBatches(srows, 500).Error; err != nil {
+		t.Fatalf("seed stats: %v", err)
+	}
+
+	contents, err := GetDb("")
+	if err != nil {
+		t.Fatalf("GetDb with %d clients and %d stats rows: %v", clients, stats, err)
+	}
+
+	restored := openBackup(t, contents)
+	var gotClients, gotStats int64
+	restored.Model(&model.Client{}).Count(&gotClients)
+	restored.Model(&model.Stats{}).Count(&gotStats)
+	if gotClients != clients || gotStats != stats {
+		t.Fatalf("restored clients=%d stats=%d, want %d/%d", gotClients, gotStats, clients, stats)
+	}
 }
