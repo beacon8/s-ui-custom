@@ -1,6 +1,7 @@
 package util
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/url"
 	"strings"
@@ -390,5 +391,115 @@ func TestSetTransportHostCopies(t *testing.T) {
 	}
 	if _, changed := upgrade["host"]; changed {
 		t.Error("the shared transport was changed")
+	}
+}
+
+func TestJoinInboundRemarkKeepsOneSeparator(t *testing.T) {
+	cases := map[string]string{
+		"":           "hk",
+		"香港 01":      "hk-香港 01",
+		"-香港 01":     "hk-香港 01",
+		"  -香港 01  ": "hk-香港 01",
+	}
+	for input, want := range cases {
+		if got := JoinInboundRemark("hk", input); got != want {
+			t.Errorf("JoinInboundRemark(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func linkUserInfo(t *testing.T, link string) string {
+	t.Helper()
+	u, err := url.Parse(link)
+	if err != nil {
+		t.Fatalf("parse %q: %v", link, err)
+	}
+	value := u.User.Username()
+	if pass, ok := u.User.Password(); ok {
+		return value + ":" + pass
+	}
+	return value
+}
+
+func TestLinkGeneratorUsesIndividualCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		typ    string
+		proto  string
+		fields map[string]interface{}
+		check  func(t *testing.T, link string)
+	}{
+		{"vless", "vless", map[string]interface{}{"uuid": "vless-individual"}, func(t *testing.T, link string) {
+			if got := linkUserInfo(t, link); got != "vless-individual" {
+				t.Fatalf("vless userinfo = %q", got)
+			}
+		}},
+		{"trojan", "trojan", map[string]interface{}{"password": "trojan-individual"}, func(t *testing.T, link string) {
+			if got := linkUserInfo(t, link); got != "trojan-individual" {
+				t.Fatalf("trojan userinfo = %q", got)
+			}
+		}},
+		{"anytls", "anytls", map[string]interface{}{"password": "anytls-individual"}, func(t *testing.T, link string) {
+			if got := linkUserInfo(t, link); got != "anytls-individual" {
+				t.Fatalf("anytls userinfo = %q", got)
+			}
+		}},
+		{"hysteria", "hysteria", map[string]interface{}{"auth_str": "hysteria-individual"}, func(t *testing.T, link string) {
+			u, err := url.Parse(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := u.Query().Get("auth"); got != "hysteria-individual" {
+				t.Fatalf("hysteria auth = %q", got)
+			}
+		}},
+		{"shadowsocks", "shadowsocks", map[string]interface{}{"password": "ss-individual"}, func(t *testing.T, link string) {
+			body := strings.TrimPrefix(strings.SplitN(link, "@", 2)[0], "ss://")
+			decoded, err := base64.RawURLEncoding.DecodeString(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Split(string(decoded), ":")[1]; got != "ss-individual" {
+				t.Fatalf("plain shadowsocks password = %q", got)
+			}
+		}},
+	} {
+		options := map[string]interface{}{}
+		if tc.typ == "shadowsocks" {
+			options["method"] = "aes-256-gcm"
+		}
+		inbound := inboundFor(t, tc.typ, options)
+		links := LinkGenerator(clientConfigFor(t, tc.proto, tc.fields), inbound, "example.test", "")
+		if len(links) == 0 {
+			t.Fatalf("%s: no link", tc.typ)
+		}
+		tc.check(t, links[0])
+	}
+}
+
+func TestShadowsocks2022LinksUseDerivedUserKey(t *testing.T) {
+	uuid := "11111111-1111-4111-8111-111111111111"
+	for _, method := range []string{"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm"} {
+		inbound := inboundFor(t, "shadowsocks", map[string]interface{}{"method": method, "password": "server-key"})
+		key := ShadowsocksClientConfigKey(method)
+		links := LinkGenerator(clientConfigFor(t, key, map[string]interface{}{"password": uuid}), inbound, "example.test", "")
+		if len(links) == 0 {
+			t.Fatalf("%s: no link", method)
+		}
+		body := strings.TrimPrefix(strings.SplitN(links[0], "@", 2)[0], "ss://")
+		decoded, err := base64.RawURLEncoding.DecodeString(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := strings.Split(string(decoded), ":")
+		if len(parts) != 3 || parts[0] != method || parts[1] != "server-key" {
+			t.Fatalf("%s: unexpected userinfo %q", method, string(decoded))
+		}
+		want, err := ShadowsocksUserPassword(uuid, method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parts[2] != want {
+			t.Fatalf("%s: user key = %q, want %q", method, parts[2], want)
+		}
 	}
 }

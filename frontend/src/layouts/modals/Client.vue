@@ -3,9 +3,18 @@
     :open="visible"
     :width="800"
     :body-style="{ padding: 0 }"
-    :title="$t('actions.' + title) + ' ' + $t('objects.client') + (dirty ? ' · ' + $t('ui.unsaved') : '')"
+    wrap-class-name="client-modal"
     @cancel="closeModal"
   >
+    <template #title>
+      <div class="client-modal-title">
+        <span>{{ title === 'edit' ? $t('client.editTitle') : $t('client.addTitle') }}</span>
+        <span
+          v-if="dirty"
+          class="unsaved-chip"
+        >{{ $t('ui.unsaved') }}</span>
+      </div>
+    </template>
     <a-skeleton
       v-if="loading"
       class="client-loading"
@@ -27,13 +36,16 @@
               layout="vertical"
               class="client-form"
             >
-              <!-- 基础信息：名称、组、启用同排，描述与备注并排 -->
-              <div class="form-group">
+              <!-- 基础信息：名称占主列，组次之，启用与文字成组；描述与备注并排 -->
+              <section class="form-group">
+                <div class="form-group-title">
+                  {{ $t('client.info') }}
+                </div>
                 <a-row :gutter="[16, 16]">
                   <a-col
                     :xs="24"
-                    :sm="10"
-                    :md="11"
+                    :sm="24"
+                    :md="12"
                   >
                     <a-form-item :label="$t('client.name')">
                       <a-input v-model:value="client.name" />
@@ -41,8 +53,8 @@
                   </a-col>
                   <a-col
                     :xs="24"
-                    :sm="8"
-                    :md="8"
+                    :sm="12"
+                    :md="7"
                   >
                     <a-form-item :label="$t('client.group')">
                       <a-auto-complete
@@ -55,12 +67,19 @@
                   </a-col>
                   <a-col
                     :xs="24"
-                    :sm="6"
+                    :sm="12"
                     :md="5"
                   >
-                    <a-form-item :label="$t('enable')">
+                    <a-form-item
+                      :label="$t('enable')"
+                      class="enable-item"
+                    >
                       <div class="switch-field">
-                        <a-switch v-model:checked="client.enable" />
+                        <a-switch
+                          v-model:checked="client.enable"
+                          :aria-label="$t('enable')"
+                        />
+                        <span aria-hidden="true">{{ $t('enable') }}</span>
                       </div>
                     </a-form-item>
                   </a-col>
@@ -83,18 +102,15 @@
                     </a-form-item>
                   </a-col>
                 </a-row>
-              </div>
+              </section>
 
-              <!-- 使用限制：三项等宽，自动重置贴近流量，延迟启动贴近到期 -->
-              <div class="form-group">
+              <!-- 使用限制：桌面统一双列，开关与条件字段跟随所属主字段 -->
+              <section class="form-group">
                 <div class="form-group-title">
                   {{ $t('client.usageLimit') }}
                 </div>
-                <a-row :gutter="[16, 16]">
-                  <a-col
-                    :xs="24"
-                    :sm="8"
-                  >
+                <div class="usage-grid">
+                  <div class="usage-cell">
                     <a-form-item :label="$t('stats.volume')">
                       <a-input-number
                         v-model:value="Volume"
@@ -118,13 +134,11 @@
                         style="width: 100%"
                       />
                     </a-form-item>
-                  </a-col>
-                  <a-col
-                    :xs="24"
-                    :sm="8"
-                  >
+                  </div>
+
+                  <div class="usage-cell">
                     <DatePick
-                      v-if="!(client.delayStart && !client.autoReset)"
+                      v-if="!(delayStart && !autoReset)"
                       :label="$t('client.expiry')"
                       :expiry="expDate"
                       :placeholder="$t('unlimited')"
@@ -162,11 +176,9 @@
                     >
                       {{ $t('client.delayStartHint') }}
                     </div>
-                  </a-col>
-                  <a-col
-                    :xs="24"
-                    :sm="8"
-                  >
+                  </div>
+
+                  <div class="usage-cell">
                     <a-form-item :label="$t('client.maxConns')">
                       <a-input-number
                         v-model:value="maxConns"
@@ -175,53 +187,13 @@
                         style="width: 100%"
                       />
                     </a-form-item>
-                  </a-col>
-                </a-row>
-                <a-row :gutter="[16, 16]">
-                  <a-col
-                    :xs="24"
-                    :sm="12"
-                  >
-                    <a-form-item :label="$t('client.upRate')">
-                      <a-input-number
-                        v-model:value="upMbps"
-                        :min="0"
-                        :max="17179"
-                        :step="1"
-                        placeholder="0"
-                        addon-after="Mbps"
-                        style="width: 100%"
-                      />
-                    </a-form-item>
-                  </a-col>
-                  <a-col
-                    :xs="24"
-                    :sm="12"
-                  >
-                    <a-form-item :label="$t('client.downRate')">
-                      <a-input-number
-                        v-model:value="downMbps"
-                        :min="0"
-                        :max="17179"
-                        :step="1"
-                        placeholder="0"
-                        addon-after="Mbps"
-                        style="width: 100%"
-                      />
-                    </a-form-item>
-                  </a-col>
-                </a-row>
-                <div class="inline-hint">
-                  {{ $t('client.rateHint') }}
-                </div>
-                <a-row :gutter="[16, 16]">
-                  <a-col
-                    :xs="24"
-                    :sm="8"
-                  >
+                  </div>
+
+                  <div class="usage-cell">
                     <a-form-item
                       :label="$t('client.ipLimit')"
                       :extra="$t('client.ipLimitHint')"
+                      class="ip-limit-item"
                     >
                       <a-input-number
                         v-model:value="ipLimit"
@@ -230,8 +202,123 @@
                         style="width: 100%"
                       />
                     </a-form-item>
-                  </a-col>
-                </a-row>
+                  </div>
+
+                  <div class="usage-cell usage-cell-wide">
+                    <div class="rate-grid">
+                      <a-form-item :label="$t('client.upRate')">
+                        <a-input-number
+                          v-model:value="upMbps"
+                          :min="0"
+                          :max="17179"
+                          :step="1"
+                          placeholder="0"
+                          addon-after="Mbps"
+                          style="width: 100%"
+                        />
+                      </a-form-item>
+                      <a-form-item :label="$t('client.downRate')">
+                        <a-input-number
+                          v-model:value="downMbps"
+                          :min="0"
+                          :max="17179"
+                          :step="1"
+                          placeholder="0"
+                          addon-after="Mbps"
+                          style="width: 100%"
+                        />
+                      </a-form-item>
+                    </div>
+                    <div class="field-hint">
+                      {{ $t('client.rateHint') }}
+                    </div>
+
+                    <!-- 动态下载限速：紧邻固定下载限速 -->
+                    <div class="inline-toggle dynamic-switch">
+                      <a-switch
+                        v-model:checked="dynamicDownEnabled"
+                        :aria-label="$t('client.dynamicDown')"
+                      />
+                      <span>{{ $t('client.dynamicDown') }}</span>
+                    </div>
+
+                    <template v-if="dynamicDownEnabled">
+                      <div class="dynamic-grid">
+                        <a-form-item :label="$t('client.dynamicThreshold')">
+                          <a-input-number
+                            v-model:value="dynamicThreshold"
+                            :min="1"
+                            :max="17179"
+                            :step="1"
+                            :precision="0"
+                            addon-after="Mbps"
+                            :status="dynamicError ? 'error' : ''"
+                            style="width: 100%"
+                          />
+                        </a-form-item>
+                        <a-form-item :label="$t('client.dynamicTriggerSeconds')">
+                          <div class="duration-field">
+                            <a-input-number
+                              v-model:value="dynamicTriggerValue"
+                              :min="0"
+                              :step="1"
+                              :precision="2"
+                              :status="dynamicError ? 'error' : ''"
+                              style="flex: 1; min-width: 0;"
+                            />
+                            <a-select
+                              v-model:value="dynamicTriggerUnit"
+                              :options="durationUnits"
+                              style="width: 104px; flex: none;"
+                            />
+                          </div>
+                        </a-form-item>
+                        <a-form-item :label="$t('client.dynamicLimit')">
+                          <a-input-number
+                            v-model:value="dynamicLimit"
+                            :min="1"
+                            :max="17179"
+                            :step="1"
+                            :precision="0"
+                            addon-after="Mbps"
+                            :status="dynamicError ? 'error' : ''"
+                            style="width: 100%"
+                          />
+                        </a-form-item>
+                        <a-form-item :label="$t('client.dynamicLimitSeconds')">
+                          <div class="duration-field">
+                            <a-input-number
+                              v-model:value="dynamicLimitValue"
+                              :min="0"
+                              :step="1"
+                              :precision="2"
+                              :status="dynamicError ? 'error' : ''"
+                              style="flex: 1; min-width: 0;"
+                            />
+                            <a-select
+                              v-model:value="dynamicLimitUnit"
+                              :options="durationUnits"
+                              style="width: 104px; flex: none;"
+                            />
+                          </div>
+                        </a-form-item>
+                      </div>
+                      <div
+                        v-if="dynamicError"
+                        class="dynamic-error"
+                        role="alert"
+                      >
+                        {{ dynamicError }}
+                      </div>
+                      <div
+                        v-else
+                        class="dynamic-preview"
+                      >
+                        {{ dynamicPreview }}
+                      </div>
+                    </template>
+                  </div>
+                </div>
 
                 <!-- 已有客户端的只读用量摘要 -->
                 <div
@@ -323,39 +410,38 @@
                     </a-col>
                   </a-row>
                 </div>
-              </div>
+              </section>
 
-              <!-- 入站标签独占一行；右侧是全选，不是单个勾选 -->
-              <div class="form-group">
-                <a-form-item :label="$t('client.inboundTags')">
-                  <a-flex
-                    gap="small"
-                    align="center"
-                  >
-                    <a-select
-                      v-model:value="clientInbounds"
-                      :options="inboundTags"
-                      :field-names="{ label: 'title', value: 'value' }"
-                      mode="multiple"
-                      allow-clear
-                      style="width: 100%"
-                    />
-                    <a-tooltip :title="$t('client.selectAllHint')">
-                      <a-button
-                        :aria-label="$t('client.selectAllHint')"
-                        type="text"
-                        style="flex: none;"
-                        @click="setAllInbounds"
-                      >
-                        <template #icon>
-                          <AppIcon name="set-all" />
-                        </template>
-                        {{ $t('client.selectAll') }}
-                      </a-button>
-                    </a-tooltip>
-                  </a-flex>
-                </a-form-item>
-              </div>
+              <!-- 入站标签：选择框占剩余宽度，全选与控件垂直居中 -->
+              <section class="form-group">
+                <div class="form-group-title">
+                  {{ $t('client.inboundTags') }}
+                </div>
+                <div class="tags-row">
+                  <a-select
+                    v-model:value="clientInbounds"
+                    :options="inboundTags"
+                    :field-names="{ label: 'title', value: 'value' }"
+                    mode="multiple"
+                    allow-clear
+                    :aria-label="$t('client.inboundTags')"
+                    style="width: 100%"
+                  />
+                  <a-tooltip :title="$t('client.selectAllHint')">
+                    <a-button
+                      :aria-label="$t('client.selectAllHint')"
+                      type="text"
+                      class="tags-select-all"
+                      @click="setAllInbounds"
+                    >
+                      <template #icon>
+                        <AppIcon name="set-all" />
+                      </template>
+                      {{ $t('client.selectAll') }}
+                    </a-button>
+                  </a-tooltip>
+                </div>
+              </section>
             </a-form>
           </div>
         </a-tab-pane>
@@ -456,123 +542,218 @@
           key="t3"
           :tab="$t('client.links')"
         >
-          <div class="client-pane">
-            <a-form layout="vertical">
-              <a-row
+          <div class="client-pane links-pane">
+            <div class="links-toolbar">
+              <a-button @click="addExternalLink">
+                <template #icon>
+                  <AppIcon name="plus" />
+                </template>
+                {{ $t('client.addExternal') }}
+              </a-button>
+              <a-button @click="addSubLink">
+                <template #icon>
+                  <AppIcon name="plus" />
+                </template>
+                {{ $t('client.addSub') }}
+              </a-button>
+            </div>
+
+            <div
+              v-if="!hasAnyLink"
+              class="links-empty"
+            >
+              {{ $t('client.linksEmpty') }}
+            </div>
+
+            <section
+              v-if="links.length"
+              class="link-section"
+            >
+              <h3 class="link-section-title">
+                {{ $t('client.localLinks') }}
+              </h3>
+              <div
                 v-for="(lnk, index) in links"
-                :key="index"
-                :gutter="[16, 16]"
-                style="margin-bottom: 8px;"
+                :key="'local-' + index"
+                class="link-row"
               >
-                <a-col flex="none">
-                  {{ index + 1 }}
-                </a-col>
-                <a-col
-                  :flex="1"
-                  style="direction: ltr; overflow-y: hidden; word-break: break-all;"
+                <div class="link-summary">
+                  <div class="link-head">
+                    <a-tag class="proto-tag">
+                      {{ linkDisplay(lnk, index).protocol }}
+                    </a-tag>
+                    <span
+                      class="link-title"
+                      :title="linkDisplay(lnk, index).title"
+                    >{{ linkDisplay(lnk, index).title }}</span>
+                  </div>
+                  <div
+                    class="link-endpoint"
+                    :title="linkDisplay(lnk, index).endpoint"
+                  >
+                    {{ linkDisplay(lnk, index).endpoint }}
+                  </div>
+                </div>
+                <div class="link-actions">
+                  <a-button
+                    size="small"
+                    :aria-label="$t('client.copy')"
+                    @click="copyLink(lnk.uri)"
+                  >
+                    <template #icon>
+                      <AppIcon name="copy" />
+                    </template>
+                    {{ $t('client.copy') }}
+                  </a-button>
+                  <a-button
+                    size="small"
+                    :aria-expanded="expandedLink === 'local-' + index"
+                    @click="toggleLink('local-' + index)"
+                  >
+                    {{ expandedLink === 'local-' + index ? $t('client.collapse') : $t('client.expand') }}
+                  </a-button>
+                </div>
+                <div
+                  v-if="expandedLink === 'local-' + index"
+                  class="link-detail"
                 >
-                  {{ lnk.uri }}
-                </a-col>
-              </a-row>
+                  <a-textarea
+                    :value="lnk.uri"
+                    readonly
+                    :auto-size="{ minRows: 2, maxRows: 6 }"
+                    class="link-uri"
+                  />
+                </div>
+              </div>
+            </section>
 
-              <a-row
-                :gutter="[16, 16]"
-                style="margin-bottom: 16px;"
-              >
-                <a-col :span="24">
-                  <a-button
-                    type="primary"
-                    @click="extLinks.push({ type: 'external', uri: '' })"
-                  >
-                    {{ $t('actions.add') }} {{ $t('client.external') }}
-                  </a-button>
-                </a-col>
-              </a-row>
-
-              <a-row
+            <section
+              v-if="extLinks.length"
+              class="link-section"
+            >
+              <h3 class="link-section-title">
+                {{ $t('client.externalLinks') }}
+              </h3>
+              <div
                 v-for="(lnk, index) in extLinks"
-                :key="index"
-                :gutter="[16, 16]"
-                style="margin-bottom: 16px;"
+                :key="'ext-' + index"
+                class="link-row link-row-editable"
               >
-                <a-col :span="24">
-                  <a-form-item
-                    :label="$t('client.external') + ' ' + (index + 1)"
-                    style="margin-bottom: 0;"
+                <div class="link-summary">
+                  <div class="link-head">
+                    <a-tag class="proto-tag">
+                      {{ linkDisplay(lnk, index).protocol }}
+                    </a-tag>
+                    <span
+                      class="link-title"
+                      :title="linkDisplay(lnk, index).title"
+                    >{{ linkDisplay(lnk, index).title }}</span>
+                  </div>
+                  <div
+                    class="link-endpoint"
+                    :title="linkDisplay(lnk, index).endpoint"
                   >
-                    <a-flex
-                      gap="small"
-                      align="center"
-                    >
-                      <a-input
-                        v-model:value="lnk.uri"
-                        dir="ltr"
-                        placeholder="<protocol>://<data>"
-                      />
-                      <a-button
-                        type="text"
-                        danger
-                        style="flex: none;"
-                        @click="extLinks.splice(index, 1)"
-                      >
-                        <template #icon>
-                          <AppIcon name="delete" />
-                        </template>
-                      </a-button>
-                    </a-flex>
-                  </a-form-item>
-                </a-col>
-              </a-row>
-
-              <a-row
-                :gutter="[16, 16]"
-                style="margin-bottom: 16px;"
-              >
-                <a-col :span="24">
+                    {{ linkDisplay(lnk, index).endpoint }}
+                  </div>
+                </div>
+                <div class="link-actions">
                   <a-button
-                    type="primary"
-                    @click="subLinks.push({ type: 'sub', uri: '' })"
+                    size="small"
+                    :disabled="!lnk.uri"
+                    :aria-label="$t('client.copy')"
+                    @click="copyLink(lnk.uri)"
                   >
-                    {{ $t('actions.add') }} {{ $t('client.sub') }}
+                    <template #icon>
+                      <AppIcon name="copy" />
+                    </template>
+                    {{ $t('client.copy') }}
                   </a-button>
-                </a-col>
-              </a-row>
-
-              <a-row
-                v-for="(lnk, index) in subLinks"
-                :key="index"
-                :gutter="[16, 16]"
-                style="margin-bottom: 16px;"
-              >
-                <a-col :span="24">
-                  <a-form-item
-                    :label="$t('client.sub') + ' ' + (index + 1)"
-                    style="margin-bottom: 0;"
+                  <a-button
+                    size="small"
+                    danger
+                    :aria-label="$t('actions.del')"
+                    @click="extLinks.splice(index, 1)"
                   >
-                    <a-flex
-                      gap="small"
-                      align="center"
-                    >
-                      <a-input
-                        v-model:value="lnk.uri"
-                        dir="ltr"
-                        placeholder="http[s]://<domain>[:]<port>/<path>"
-                      />
-                      <a-button
-                        type="text"
-                        danger
-                        style="flex: none;"
-                        @click="subLinks.splice(index, 1)"
-                      >
-                        <template #icon>
-                          <AppIcon name="delete" />
-                        </template>
-                      </a-button>
-                    </a-flex>
-                  </a-form-item>
-                </a-col>
-              </a-row>
-            </a-form>
+                    <template #icon>
+                      <AppIcon name="delete" />
+                    </template>
+                  </a-button>
+                </div>
+                <div class="link-editor">
+                  <a-input
+                    :ref="setExtInputRef(index)"
+                    v-model:value="lnk.uri"
+                    dir="ltr"
+                    placeholder="<protocol>://<data>"
+                    :aria-label="$t('client.external') + ' ' + (index + 1)"
+                  />
+                </div>
+              </div>
+            </section>
+
+            <section
+              v-if="subLinks.length"
+              class="link-section"
+            >
+              <h3 class="link-section-title">
+                {{ $t('client.subLinks') }}
+              </h3>
+              <div
+                v-for="(lnk, index) in subLinks"
+                :key="'sub-' + index"
+                class="link-row link-row-editable"
+              >
+                <div class="link-summary">
+                  <div class="link-head">
+                    <a-tag class="proto-tag">
+                      {{ linkDisplay(lnk, index).protocol }}
+                    </a-tag>
+                    <span
+                      class="link-title"
+                      :title="linkDisplay(lnk, index).title"
+                    >{{ linkDisplay(lnk, index).title }}</span>
+                  </div>
+                  <div
+                    class="link-endpoint"
+                    :title="linkDisplay(lnk, index).endpoint"
+                  >
+                    {{ linkDisplay(lnk, index).endpoint }}
+                  </div>
+                </div>
+                <div class="link-actions">
+                  <a-button
+                    size="small"
+                    :disabled="!lnk.uri"
+                    :aria-label="$t('client.copy')"
+                    @click="copyLink(lnk.uri)"
+                  >
+                    <template #icon>
+                      <AppIcon name="copy" />
+                    </template>
+                    {{ $t('client.copy') }}
+                  </a-button>
+                  <a-button
+                    size="small"
+                    danger
+                    :aria-label="$t('actions.del')"
+                    @click="subLinks.splice(index, 1)"
+                  >
+                    <template #icon>
+                      <AppIcon name="delete" />
+                    </template>
+                  </a-button>
+                </div>
+                <div class="link-editor">
+                  <a-input
+                    :ref="setSubInputRef(index)"
+                    v-model:value="lnk.uri"
+                    dir="ltr"
+                    placeholder="http[s]://<domain>[:]<port>/<path>"
+                    :aria-label="$t('client.sub') + ' ' + (index + 1)"
+                  />
+                </div>
+              </div>
+            </section>
           </div>
         </a-tab-pane>
       </a-tabs>
@@ -582,7 +763,7 @@
         type="default"
         @click="closeModal"
       >
-        {{ $t('actions.close') }}
+        {{ $t('actions.cancel') }}
       </a-button>
       <a-button
         type="primary"
@@ -601,7 +782,10 @@ import { createClient, randomConfigs, updateConfigs, Link, shuffleConfigs } from
 import DatePick from '@/components/DateTime.vue'
 import { HumanReadable } from '@/plugins/utils'
 import Data from '@/store/modules/data'
+import { push } from 'notivue'
 import { confirmDiscard } from '@/composables/useUnsavedGuard'
+import { linkMeta } from '@/utils/linkMeta'
+import Clipboard from 'clipboard'
 import { locale } from '@/locales'
 import type { PropType } from 'vue'
 
@@ -635,6 +819,11 @@ export default {
       links: <Link[]>[],
       extLinks: <Link[]>[],
       subLinks: <Link[]>[],
+      dynamicTriggerUnit: 'minutes' as 'minutes' | 'hours',
+      dynamicLimitUnit: 'minutes' as 'minutes' | 'hours',
+      expandedLink: '',
+      extInputs: {} as Record<number, { focus?: () => void } | null>,
+      subInputs: {} as Record<number, { focus?: () => void } | null>,
     }
   },
   computed: {
@@ -675,6 +864,90 @@ export default {
       get() { return this.client.downMbps ?? 0 },
       set(v: number | null) { this.client.downMbps = v && v > 0 ? Math.floor(v) : 0 }
     },
+    dynamicDownEnabled: {
+      get() { return this.client.dynamicDownEnabled ?? false },
+      set(v: boolean) {
+        this.client.dynamicDownEnabled = v
+        // Freshly enabling an account with no stored rule starts from values
+        // that are already valid, so the form never opens on an error.
+        if (v && !(this.client.dynamicDownThresholdMbps && this.client.dynamicDownThresholdMbps > 0)) {
+          this.client.dynamicDownThresholdMbps = 100
+          this.client.dynamicDownTriggerSeconds = 60
+          this.client.dynamicDownLimitMbps = 30
+          this.client.dynamicDownLimitSeconds = 600
+        }
+      }
+    },
+    dynamicThreshold: {
+      get() { return this.client.dynamicDownThresholdMbps ?? 0 },
+      set(v: number | null) { this.client.dynamicDownThresholdMbps = v && v > 0 ? Math.floor(v) : 0 }
+    },
+    dynamicTriggerSeconds(): number {
+      return this.client.dynamicDownTriggerSeconds ?? 0
+    },
+    dynamicTriggerValue: {
+      get(): number { return this.secondsToUnit(this.dynamicTriggerSeconds, this.dynamicTriggerUnit) },
+      set(v: number | null) {
+        this.client.dynamicDownTriggerSeconds = this.unitToSeconds(v, this.dynamicTriggerUnit)
+      },
+    },
+    dynamicLimit: {
+      get() { return this.client.dynamicDownLimitMbps ?? 0 },
+      set(v: number | null) { this.client.dynamicDownLimitMbps = v && v > 0 ? Math.floor(v) : 0 }
+    },
+    dynamicLimitSeconds(): number {
+      return this.client.dynamicDownLimitSeconds ?? 0
+    },
+    dynamicLimitValue: {
+      get(): number { return this.secondsToUnit(this.dynamicLimitSeconds, this.dynamicLimitUnit) },
+      set(v: number | null) {
+        this.client.dynamicDownLimitSeconds = this.unitToSeconds(v, this.dynamicLimitUnit)
+      },
+    },
+    durationUnits(): { title: string, value: string }[] {
+      return [
+        { title: this.$t('client.dynamicMinutes'), value: 'minutes' },
+        { title: this.$t('client.dynamicHours'), value: 'hours' },
+      ]
+    },
+    dynamicPreview(): string {
+      return this.$t('client.dynamicPreview', {
+        trigger: this.formatDuration(this.dynamicTriggerSeconds, this.dynamicTriggerUnit),
+        threshold: this.dynamicThreshold,
+        limit: this.dynamicLimit,
+        limitDuration: this.formatDuration(this.dynamicLimitSeconds, this.dynamicLimitUnit),
+      })
+    },
+    dynamicError(): string {
+      if (!this.dynamicDownEnabled) return ''
+      for (const field of [
+        { label: this.$t('client.dynamicThreshold'), value: this.dynamicThreshold },
+        { label: this.$t('client.dynamicLimit'), value: this.dynamicLimit },
+      ]) {
+        if (!Number.isInteger(field.value) || field.value <= 0) {
+          return this.$t('client.dynamicPositive', { field: field.label })
+        }
+        if (field.value > 17179) {
+          return this.$t('client.dynamicOutOfRange', { field: field.label, max: 17179, unit: 'Mbps' })
+        }
+      }
+      for (const field of [
+        { label: this.$t('client.dynamicTriggerSeconds'), seconds: this.dynamicTriggerSeconds, unit: this.dynamicTriggerUnit },
+        { label: this.$t('client.dynamicLimitSeconds'), seconds: this.dynamicLimitSeconds, unit: this.dynamicLimitUnit },
+      ]) {
+        if (!Number.isFinite(field.seconds) || field.seconds < 1) {
+          return this.$t('client.dynamicPositive', { field: field.label })
+        }
+        if (field.seconds > 2592000) {
+          const max = field.unit === 'hours' ? 720 : 43200
+          return this.$t('client.dynamicOutOfRange', { field: field.label, max, unit: this.durationUnitLabel(field.unit) })
+        }
+      }
+      if (this.dynamicLimit >= this.dynamicThreshold) {
+        return this.$t('client.dynamicOrder')
+      }
+      return ''
+    },
     delayStart: {
       get() { return this.client.delayStart?? false },
       set(v:boolean) {
@@ -714,6 +987,9 @@ export default {
     },
     percent() :number { return this.client.volume>0 ? Math.round((this.client.up + this.client.down) *100 / this.client.volume) : 0 },
     percentColor() :string { return (this.client.up+this.client.down) >= this.client.volume ? 'error' : this.percent>90 ? 'warning' : 'success' },
+    hasAnyLink(): boolean {
+      return this.links.length > 0 || this.extLinks.length > 0 || this.subLinks.length > 0
+    },
   },
   watch: {
     visible(newValue) {
@@ -735,8 +1011,13 @@ export default {
       else {
         this.client = createClient()
         this.title = "add"
-        this.clientConfig = randomConfigs('client')
+        this.clientConfig = <ClientConfig>this.client.config
       }
+      this.dynamicTriggerUnit = this.pickDurationUnit(this.client.dynamicDownTriggerSeconds ?? 0)
+      this.dynamicLimitUnit = this.pickDurationUnit(this.client.dynamicDownLimitSeconds ?? 0)
+      this.expandedLink = ''
+      this.extInputs = {}
+      this.subInputs = {}
       this.links = this.client.links?.filter(l => l.type == 'local')?? []
       this.extLinks = this.client.links?.filter(l => l.type == 'external')?? []
       this.subLinks = this.client.links?.filter(l => l.type == 'sub')?? []
@@ -748,6 +1029,81 @@ export default {
         ext: this.extLinks,
         sub: this.subLinks,
       })
+    },
+    durationUnitLabel(unit: 'minutes' | 'hours', value?: number): string {
+      const singular = Number(value) === 1
+      if (singular) return unit === 'hours' ? this.$t('client.dynamicHour') : this.$t('client.dynamicMinute')
+      return unit === 'hours' ? this.$t('client.dynamicHours') : this.$t('client.dynamicMinutes')
+    },
+    unitSeconds(unit: 'minutes' | 'hours'): number {
+      return unit === 'hours' ? 3600 : 60
+    },
+    secondsToUnit(seconds: number, unit: 'minutes' | 'hours'): number {
+      return Number((seconds / this.unitSeconds(unit)).toFixed(2))
+    },
+    unitToSeconds(value: number | null, unit: 'minutes' | 'hours'): number {
+      if (value === null || value === undefined) return 0
+      return Math.round(Number(value) * this.unitSeconds(unit))
+    },
+    formatDuration(seconds: number, unit: 'minutes' | 'hours'): string {
+      const value = this.secondsToUnit(seconds, unit)
+      return `${value} ${this.durationUnitLabel(unit, value)}`
+    },
+    pickDurationUnit(seconds: number): 'minutes' | 'hours' {
+      return seconds >= 3600 && seconds % 3600 === 0 ? 'hours' : 'minutes'
+    },
+    setExtInputRef(index: number) {
+      return (el: unknown) => {
+        this.extInputs[index] = el as { focus?: () => void } | null
+      }
+    },
+    setSubInputRef(index: number) {
+      return (el: unknown) => {
+        this.subInputs[index] = el as { focus?: () => void } | null
+      }
+    },
+    addExternalLink() {
+      this.extLinks.push({ type: 'external', uri: '' })
+      this.$nextTick(() => this.extInputs[this.extLinks.length - 1]?.focus?.())
+    },
+    addSubLink() {
+      this.subLinks.push({ type: 'sub', uri: '' })
+      this.$nextTick(() => this.subInputs[this.subLinks.length - 1]?.focus?.())
+    },
+    toggleLink(key: string) {
+      this.expandedLink = this.expandedLink === key ? '' : key
+    },
+    linkDisplay(link: Link, index: number) {
+      const meta = linkMeta(link.uri)
+      const typeLabel = link.type === 'local'
+        ? this.$t('client.localLinks')
+        : link.type === 'sub' ? this.$t('client.sub') : this.$t('client.external')
+      const remark = (link.remark ?? '').trim() || meta.remark
+      return {
+        protocol: meta.protocol || (link.type === 'local' ? 'LOCAL' : typeLabel.toUpperCase()),
+        title: remark || `${typeLabel} ${index + 1}`,
+        endpoint: meta.endpoint || this.$t('client.linkUnknown'),
+      }
+    },
+    copyLink(uri: string) {
+      if (!uri) return
+      const hiddenButton = document.createElement('button')
+      hiddenButton.className = 'clipboard-btn'
+      document.body.appendChild(hiddenButton)
+      const clipboard = new Clipboard('.clipboard-btn', {
+        text: () => uri,
+        container: document.body,
+      })
+      clipboard.on('success', () => {
+        clipboard.destroy()
+        push.success({ message: this.$t('success') + ': ' + this.$t('copyToClipboard') })
+      })
+      clipboard.on('error', () => {
+        clipboard.destroy()
+        push.error({ message: this.$t('failed') + ': ' + this.$t('copyToClipboard') })
+      })
+      hiddenButton.click()
+      document.body.removeChild(hiddenButton)
     },
     closeModal() {
       confirmDiscard(this.dirty, () => this.forceClose())
@@ -762,6 +1118,13 @@ export default {
       // check duplicate name
       const isDuplicateName = Data().checkClientName(this.$props.id, this.client.name)
       if (isDuplicateName) return
+
+      // The server repeats this check; failing here keeps the dialog open on
+      // the offending field instead of closing after a rejected save.
+      if (this.dynamicError) {
+        push.error({ title: this.$t('failed'), message: this.dynamicError })
+        return
+      }
 
       // check if delayStart is true and autoReset is false, set expiry to 0
       if (this.client.delayStart && !this.client.autoReset) this.client.expiry = 0
@@ -783,7 +1146,8 @@ export default {
       this.client.inbounds = this.inboundTags.map(i => i.value).sort()
     },
     shuffle(k?:string) {
-      shuffleConfigs(this.clientConfig, k)
+      const uuid = shuffleConfigs(this.clientConfig, k)
+      if (!k && uuid) this.client.uuid = uuid
     },
     resetUsage(){
       this.client.totalUp = (this.client.totalUp ?? 0) + this.client.up
@@ -797,6 +1161,31 @@ export default {
 </script>
 
 <style scoped>
+.client-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.client-modal-title > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.unsaved-chip {
+  flex: none;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 20px;
+  color: #d46b08;
+  background: rgba(250, 173, 20, 0.12);
+  border: 1px solid rgba(250, 173, 20, 0.35);
+  border-radius: 10px;
+}
+
 .client-loading {
   padding: 24px;
 }
@@ -857,10 +1246,211 @@ export default {
   opacity: 0.65;
 }
 
+/* 使用限制：两列共享同一条左右边界；窄屏改为单列 */
+.usage-grid,
+.rate-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.usage-cell {
+  min-width: 0;
+}
+
+.usage-cell-wide {
+  grid-column: 1 / -1;
+}
+
+.field-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 18px;
+  opacity: 0.55;
+  text-wrap: pretty;
+}
+
+.dynamic-switch {
+  margin-top: 12px;
+}
+
+.dynamic-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.duration-field {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.dynamic-preview,
+.dynamic-error {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 18px;
+  text-wrap: pretty;
+}
+
+.dynamic-preview {
+  opacity: 0.65;
+}
+
+.dynamic-error {
+  color: #ff4d4f;
+}
+
+.links-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.links-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.links-empty {
+  padding: 32px 0;
+  font-size: 13px;
+  text-align: center;
+  opacity: 0.55;
+}
+
+.link-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.link-section-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
+  opacity: 0.65;
+}
+
+.link-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 12px;
+  align-items: center;
+  padding: 10px 0;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.14);
+}
+
+.link-row:last-child {
+  border-bottom: 0;
+}
+
+.link-row-editable {
+  padding: 12px;
+  border: 1px solid rgba(128, 128, 128, 0.16);
+  border-radius: 10px;
+}
+
+.link-summary {
+  min-width: 0;
+}
+
+.link-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.proto-tag {
+  flex: none;
+  margin-inline-end: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.link-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.link-endpoint {
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.6;
+}
+
+.link-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.link-detail,
+.link-editor {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.link-uri :deep(textarea) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.ip-limit-item :deep(.ant-form-item-extra) {
+  min-height: 0;
+  margin-top: 4px;
+  padding-top: 0;
+  font-size: 12px;
+  line-height: 18px;
+  opacity: 0.55;
+  text-wrap: pretty;
+}
+
+/* 入站标签：选择框占剩余宽度，全选按钮与选择框垂直居中 */
+.tags-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.tags-row :deep(.ant-select) {
+  min-width: 0;
+}
+
+.tags-select-all {
+  align-self: center;
+}
+
 .switch-field {
   display: flex;
   align-items: center;
+  gap: 8px;
   height: 32px;
+}
+
+.switch-field > span {
+  line-height: 22px;
+}
+
+/* 桌面：开关文字与开关同组，标签行只占位不重复显示 */
+.enable-item :deep(.ant-form-item-label) {
+  visibility: hidden;
 }
 
 .inline-toggle {
@@ -1025,6 +1615,32 @@ export default {
 @media (max-width: 575px) {
   .client-pane {
     padding-right: 16px;
+  }
+
+  .usage-grid,
+  .rate-grid,
+  .dynamic-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .usage-cell-wide {
+    grid-column: auto;
+  }
+
+  .enable-item :deep(.ant-form-item-label) {
+    visibility: visible;
+  }
+
+  .switch-field > span {
+    display: none;
+  }
+
+  .link-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .link-actions {
+    justify-content: flex-start;
   }
 
   .config-head {

@@ -9,6 +9,7 @@ package proxyproto
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -33,6 +34,8 @@ var (
 )
 
 var v2Signature = [12]byte{0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A}
+
+var v1Prefix = []byte("PROXY ")
 
 // Version is the PROXY protocol major version.
 type Version uint8
@@ -93,6 +96,42 @@ type Header struct {
 	SourcePort      uint16
 	Destination     netip.Addr
 	DestinationPort uint16
+}
+
+// PeekHeaderPrefix reports whether the buffered bytes can still begin a PROXY
+// v1 or v2 header. It never consumes anything and fails as soon as the bytes
+// cannot be a header, so a plain client is released without waiting for a
+// complete signature. complete reports that the full signature is buffered;
+// err reports a read failure while only a prefix had arrived (for example the
+// header timeout). possible stays true in that partial case so the caller can
+// decide between a bounded wait and passing the bytes through.
+func PeekHeaderPrefix(reader *bufio.Reader) (possible bool, complete bool, err error) {
+	first, err := reader.Peek(1)
+	if err != nil {
+		return false, false, err
+	}
+	var prefix []byte
+	switch first[0] {
+	case 'P':
+		prefix = v1Prefix
+	case v2Signature[0]:
+		prefix = v2Signature[:]
+	default:
+		return false, false, nil
+	}
+	for n := 1; n <= len(prefix); n++ {
+		buffered, readErr := reader.Peek(n)
+		if len(buffered) > 0 && !bytes.HasPrefix(prefix, buffered) {
+			return false, false, nil
+		}
+		if readErr != nil {
+			if len(buffered) == 0 {
+				return false, false, readErr
+			}
+			return true, false, readErr
+		}
+	}
+	return true, true, nil
 }
 
 // ReadHeader consumes exactly one PROXY header from reader. Bytes read past

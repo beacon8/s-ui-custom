@@ -3,6 +3,7 @@ package sub
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/alireza0/s-ui/logger"
@@ -19,12 +20,21 @@ type LinkService struct {
 }
 
 func (s *LinkService) GetLinks(linkJson *json.RawMessage, types string, clientInfo string) []string {
+	return s.GetLinksWithLocalReplacement(linkJson, types, clientInfo, nil)
+}
+
+// GetLinksWithLocalReplacement applies per-inbound replacement links while
+// preserving external and subscription links in their original order. A local
+// row is replaced at most once; later duplicate rows for the same imported
+// inbound are dropped.
+func (s *LinkService) GetLinksWithLocalReplacement(linkJson *json.RawMessage, types string, clientInfo string, replacements map[string][]string) []string {
 	links := []Link{}
 	var result []string
 	err := json.Unmarshal(*linkJson, &links)
 	if err != nil {
 		return nil
 	}
+	used := make(map[string]bool)
 	for _, link := range links {
 		switch link.Type {
 		case "external":
@@ -33,9 +43,35 @@ func (s *LinkService) GetLinks(linkJson *json.RawMessage, types string, clientIn
 			subLinks := util.GetExternalLink(link.Uri)
 			result = append(result, strings.Split(subLinks, "\n")...)
 		case "local":
-			if types == "all" {
-				result = append(result, s.addClientInfo(link.Uri, clientInfo))
+			if types != "all" {
+				continue
 			}
+			if replacement, ok := replacements[link.Remark]; ok {
+				if used[link.Remark] {
+					continue
+				}
+				used[link.Remark] = true
+				for _, uri := range replacement {
+					result = append(result, s.addClientInfo(uri, clientInfo))
+				}
+				continue
+			}
+			result = append(result, s.addClientInfo(link.Uri, clientInfo))
+		}
+	}
+	// An inbound can be assigned before a client's stored links are refreshed
+	// by an unrelated edit. Append the generated links rather than silently
+	// dropping the override.
+	missing := make([]string, 0, len(replacements))
+	for remark := range replacements {
+		if !used[remark] {
+			missing = append(missing, remark)
+		}
+	}
+	sort.Strings(missing)
+	for _, remark := range missing {
+		for _, uri := range replacements[remark] {
+			result = append(result, s.addClientInfo(uri, clientInfo))
 		}
 	}
 	return result

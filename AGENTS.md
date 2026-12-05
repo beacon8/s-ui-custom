@@ -1,5 +1,7 @@
 # S-UI Custom 发布规则
 
+本仓库参与 T3 Code 多 Agent 协作。在 ip_api 工作区内，角色分工与跨对话交接见[工作区协作约定](../AGENTS.md)。
+
 发布仓库为 `beacon8/s-ui-custom`，默认分支为 `main`。这里的 `frontend/` 是随主仓库提交的普通目录。首次发布为 `v1.6.9`。
 
 ## 发行范围

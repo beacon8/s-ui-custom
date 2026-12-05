@@ -65,16 +65,56 @@
       </a-button>
     </a-col>
     <a-col flex="none">
-      <a-button
-        type="default"
-        :loading="testingAll"
-        :disabled="testingAll || outbounds.length === 0"
-        @click="checkAllOutbounds"
-      >
-        <template #icon>
-          <AppIcon name="speedometer" />
+      <a-dropdown :trigger="['click']">
+        <a-button
+          type="default"
+          :loading="testRunning"
+          :disabled="testRunning || testableAll.length === 0"
+        >
+          <template #icon>
+            <AppIcon name="speedometer" />
+          </template>
+          {{ $t('out.testScope') }}
+        </a-button>
+        <template #overlay>
+          <a-menu>
+            <a-menu-item
+              key="selected"
+              :disabled="testableSelected.length === 0"
+              @click="startTest('selected')"
+            >
+              {{ $t('out.testSelected', { n: testableSelected.length }) }}
+            </a-menu-item>
+            <a-menu-item
+              key="filtered"
+              :disabled="testableFiltered.length === 0"
+              @click="startTest('filtered')"
+            >
+              {{ $t('out.testFiltered', { n: testableFiltered.length }) }}
+            </a-menu-item>
+            <a-menu-item
+              key="all"
+              :disabled="testableAll.length === 0"
+              @click="startTest('all')"
+            >
+              {{ $t('out.testAll', { n: testableAll.length }) }}
+            </a-menu-item>
+          </a-menu>
         </template>
-        {{ $t('actions.testAll') || 'Test all' }}
+      </a-dropdown>
+    </a-col>
+    <a-col
+      v-if="testRun"
+      flex="none"
+      class="outbound-test-status"
+    >
+      <span>{{ $t('out.testProgress', { done: testRun.done, total: testRun.total, failed: testRun.failed }) }}</span>
+      <a-button
+        v-if="!testRunning && lastFailed.length > 0"
+        size="small"
+        @click="retestFailed"
+      >
+        {{ $t('out.testFailedRetry', { n: lastFailed.length }) }}
       </a-button>
     </a-col>
     <UrlTestTarget />
@@ -87,26 +127,85 @@
     <a-col
       :xs="24"
       :sm="16"
-      :md="10"
-      :lg="8"
+      :md="14"
+      :lg="11"
     >
-      <a-input
-        v-model:value="searchQuery"
-        allow-clear
-        :placeholder="$t('out.searchPlaceholder')"
-      >
-        <template #prefix>
-          <AppIcon name="magnify" />
-        </template>
-      </a-input>
+      <div class="outbound-search-row">
+        <a-input
+          v-model:value="searchQuery"
+          allow-clear
+          :disabled="batchActive"
+          :placeholder="$t('out.searchPlaceholder')"
+          class="outbound-search-input"
+        >
+          <template #prefix>
+            <AppIcon name="magnify" />
+          </template>
+        </a-input>
+        <a-popover
+          v-model:open="batchOpen"
+          trigger="click"
+          placement="bottomLeft"
+        >
+          <template #content>
+            <div class="batch-search">
+              <a-textarea
+                v-model:value="batchDraft"
+                :rows="5"
+                :placeholder="$t('out.batchPlaceholder')"
+              />
+              <div class="batch-hint">
+                {{ $t('out.batchHint') }}
+              </div>
+              <div class="batch-actions">
+                <a-button
+                  size="small"
+                  @click="clearBatch"
+                >
+                  {{ $t('actions.clear') }}
+                </a-button>
+                <a-button
+                  size="small"
+                  type="primary"
+                  @click="applyBatch"
+                >
+                  {{ $t('actions.apply') }}
+                </a-button>
+              </div>
+            </div>
+          </template>
+          <a-button :type="batchActive ? 'primary' : 'default'">
+            <template #icon>
+              <AppIcon name="filter-menu-outline" />
+            </template>
+            {{ $t('out.batchSearch') }}
+            <a-tag
+              v-if="batchActive"
+              color="blue"
+              style="margin-left: 6px;"
+            >
+              {{ batchTerms.length }}
+            </a-tag>
+          </a-button>
+        </a-popover>
+      </div>
     </a-col>
     <a-col
       :xs="24"
       :sm="8"
-      :md="6"
-      :lg="4"
+      :md="10"
+      :lg="7"
     >
-      <span class="search-count">{{ filteredOutbounds.length }} / {{ outbounds.length }}</span>
+      <div class="outbound-count-row">
+        <span class="search-count">{{ filteredOutbounds.length }} / {{ outbounds.length }}</span>
+        <a-button
+          size="small"
+          :disabled="!canSelectAllMatching"
+          @click="selectAllMatching"
+        >
+          {{ $t('out.selectAllMatching', { n: selectableMatchCount }) }}
+        </a-button>
+      </div>
     </a-col>
   </a-row>
   <a-row :gutter="[12, 12]">
@@ -285,7 +384,7 @@ import UrlTestTarget from '@/components/UrlTestTarget.vue'
 import { useUrlTestTarget } from '@/composables/useUrlTestTarget'
 import { clampPage as clampPageValue } from '@/utils/pagination'
 import { useListLoading } from '@/composables/useListLoading'
-import { matchesOutboundSearch } from '@/utils/outboundSearch'
+import { matchesOutboundBatchSearch, matchesOutboundSearch, parseBatchOutboundSearch } from '@/utils/outboundSearch'
 
 // What api/checkOutbound answers with.
 interface CheckReply {
@@ -304,39 +403,112 @@ interface CheckResult {
 const checkResults = ref<Record<string, CheckResult>>({})
 const { link: testLink } = useUrlTestTarget()
 
-const checkOutbound = async (tag: string) => {
+const checkOutbound = async (tag: string, link: string = testLink.value ?? ''): Promise<boolean> => {
   checkResults.value = { ...checkResults.value, [tag]: { loading: true, success: false } }
-  const msg = await HttpUtils.get<CheckReply>('api/checkOutbound', { tag, link: testLink.value })
-  const success = msg.success && msg.obj?.OK
+  const msg = await HttpUtils.get<CheckReply>('api/checkOutbound', { tag, link })
+  const success = Boolean(msg.success && msg.obj?.OK)
   const errorMessage = success ? undefined : (msg.obj?.Error ?? msg.msg ?? '')
   checkResults.value = {
     ...checkResults.value,
     [tag]: { loading: false, success, data: msg.obj ?? null, errorMessage }
   }
+  return success
 }
 
-const testingAll = ref(false)
+// Testing dials the outbound itself, so it is independent from the socks/http
+// restriction the replace-IP action needs.
+const testable = (o: Outbound) => o.type !== 'block'
 
-const checkAllOutbounds = async () => {
-  const list = [...outbounds.value]
-  if (list.length === 0) return
-  testingAll.value = true
+interface TestRun {
+  done: number
+  total: number
+  failed: number
+  link: string
+}
+
+const testRunning = ref(false)
+const testRun = ref<TestRun | null>(null)
+const lastFailed = ref<string[]>([])
+const TEST_CONCURRENCY = 3
+
+const testableAll = computed(() => outbounds.value.filter(testable))
+const testableSelected = computed(() => outbounds.value.filter(o => testable(o) && selectedTags.value.includes(o.tag)))
+const testableFiltered = computed(() => filteredOutbounds.value.filter(testable))
+
+const runTest = async (tags: string[], link?: string) => {
+  if (testRunning.value) return
+  const unique = [...new Set(tags)].filter(tag => outbounds.value.some(o => o.tag === tag && testable(o)))
+  if (unique.length === 0) return
+  const target = link ?? testLink.value ?? ''
+  testRunning.value = true
+  lastFailed.value = []
+  testRun.value = { done: 0, total: unique.length, failed: 0, link: target }
+  const failed: string[] = []
+  let index = 0
+  let done = 0
+  const worker = async () => {
+    while (index < unique.length) {
+      const tag = unique[index++]
+      const ok = await checkOutbound(tag, target)
+      done++
+      if (!ok) failed.push(tag)
+      testRun.value = { done, total: unique.length, failed: failed.length, link: target }
+    }
+  }
   try {
-    await Promise.all(list.map((o) => checkOutbound(o.tag)))
+    await Promise.all(Array.from({ length: Math.min(TEST_CONCURRENCY, unique.length) }, worker))
   } finally {
-    testingAll.value = false
+    testRunning.value = false
+    lastFailed.value = failed
   }
 }
 
-const loading = useListLoading(() => outbounds.value)
+const startTest = (scope: 'selected' | 'filtered' | 'all') => {
+  const list = scope === 'selected' ? testableSelected.value
+    : scope === 'filtered' ? testableFiltered.value
+      : testableAll.value
+  void runTest(list.map(o => o.tag))
+}
+
+// Retrying failures keeps the address used by the previous round, so a changed
+// custom URL does not silently mix two targets in one result set.
+const retestFailed = () => {
+  if (!testRun.value) return
+  void runTest([...lastFailed.value], testRun.value.link)
+}
 
 const outbounds = computed((): Outbound[] => {
   return <Outbound[]> Data().outbounds
 })
 
+// Defined after `outbounds`: useListLoading reads the source once at setup.
+const loading = useListLoading(() => outbounds.value)
+
 const searchQuery = ref('')
+const batchOpen = ref(false)
+const batchDraft = ref('')
+// Parsed once when 应用 is clicked; while editing the draft these stay put.
+const batchTerms = ref<string[][]>([])
+const batchActive = computed(() => batchTerms.value.length > 0)
+
+const applyBatch = () => {
+  batchTerms.value = parseBatchOutboundSearch(batchDraft.value)
+  searchQuery.value = ''
+  currentPage.value = 1
+  batchOpen.value = false
+}
+
+const clearBatch = () => {
+  batchDraft.value = ''
+  batchTerms.value = []
+  currentPage.value = 1
+  batchOpen.value = false
+}
 
 const filteredOutbounds = computed((): Outbound[] => {
+  if (batchActive.value) {
+    return outbounds.value.filter((item) => matchesOutboundBatchSearch(item, batchTerms.value))
+  }
   return outbounds.value.filter((item) => matchesOutboundSearch(item, searchQuery.value))
 })
 
@@ -344,6 +516,28 @@ const selectedTags = ref<string[]>([])
 const replaceModal = ref(false)
 const replaceDone = ref(false)
 const selectable = (item: Outbound): boolean => ['socks', 'http'].includes(item.type)
+
+// Zero outside batch mode so a disabled button does not advertise a count for
+// the full list ("select everything" by accident was the caveat).
+const selectableMatchCount = computed(() => {
+  if (!batchActive.value) return 0
+  return filteredOutbounds.value.filter(selectable).length
+})
+
+// Only an applied batch query may select across pages. Clearing the search
+// restores the full list, and this must not become "select every outbound".
+const canSelectAllMatching = computed(() => {
+  if (!batchActive.value) return false
+  return filteredOutbounds.value.some((item) => selectable(item) && !selectedTags.value.includes(item.tag))
+})
+
+const selectAllMatching = () => {
+  const existing = new Set(selectedTags.value)
+  const additions = filteredOutbounds.value
+    .filter((item) => selectable(item) && !existing.has(item.tag))
+    .map((item) => item.tag)
+  selectedTags.value = [...selectedTags.value, ...additions]
+}
 const closeReplace = () => {
   replaceModal.value = false
   if (replaceDone.value) {
@@ -513,6 +707,51 @@ const closeSessions = () => {
 </script>
 
 <style scoped>
+.outbound-test-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.outbound-search-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.outbound-search-input {
+  flex: 1;
+  min-width: 180px;
+}
+
+.outbound-count-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.batch-search {
+  width: 320px;
+  max-width: 80vw;
+}
+
+.batch-hint {
+  margin: 8px 0;
+  color: rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.batch-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .search-count {
   font-size: 12px;
   opacity: 0.6;

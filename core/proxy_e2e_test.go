@@ -137,7 +137,7 @@ func TestProxyProtocolEndToEndSocks(t *testing.T) {
 	c := NewCore()
 	c.SetProxyProtocolPolicies(map[uint16]ProxyProtocolConfig{
 		uint16(port): {
-			Enabled:       true,
+			Mode:          ProxyProtocolModeStrict,
 			InboundTag:    "relay-in",
 			Trusted:       []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
 			HeaderTimeout: 2 * time.Second,
@@ -231,7 +231,7 @@ func TestProxyProtocolUntrustedPeerIsNotParsedEndToEnd(t *testing.T) {
 	c := NewCore()
 	c.SetProxyProtocolPolicies(map[uint16]ProxyProtocolConfig{
 		uint16(port): {
-			Enabled:       true,
+			Mode:          ProxyProtocolModeStrict,
 			InboundTag:    "relay-in",
 			Trusted:       []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 			HeaderTimeout: 200 * time.Millisecond,
@@ -365,7 +365,7 @@ func runProxyTransportCase(t *testing.T, serverTransport string, clientTransport
 	server := NewCore()
 	server.SetProxyProtocolPolicies(map[uint16]ProxyProtocolConfig{
 		uint16(vlessPort): {
-			Enabled:       true,
+			Mode:          ProxyProtocolModeStrict,
 			InboundTag:    "vless-in",
 			Trusted:       []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
 			HeaderTimeout: 2 * time.Second,
@@ -481,7 +481,7 @@ func startProxyTestServer(t *testing.T, headerTimeout time.Duration, route strin
 	core := NewCore()
 	core.SetProxyProtocolPolicies(map[uint16]ProxyProtocolConfig{
 		uint16(port): {
-			Enabled:       true,
+			Mode:          ProxyProtocolModeStrict,
 			InboundTag:    "relay-in",
 			Trusted:       []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
 			HeaderTimeout: headerTimeout,
@@ -765,7 +765,7 @@ func TestProxyProtocolEndToEndReality(t *testing.T) {
 	server := NewCore()
 	server.SetProxyProtocolPolicies(map[uint16]ProxyProtocolConfig{
 		uint16(vlessPort): {
-			Enabled:       true,
+			Mode:          ProxyProtocolModeStrict,
 			InboundTag:    "reality-in",
 			Trusted:       []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
 			HeaderTimeout: 2 * time.Second,
@@ -834,4 +834,234 @@ func TestProxyProtocolEndToEndReality(t *testing.T) {
 	if session.Client != "192.0.2.10:50000" {
 		t.Fatalf("client over reality = %q", session.Client)
 	}
+}
+
+func runSocksEcho(t *testing.T, conn net.Conn, target *net.TCPAddr, payload string) {
+	t.Helper()
+	socksNegotiate(t, conn, "alice", "secret")
+	if err := socksConnect(t, conn, target); err != nil {
+		t.Fatalf("socks connect: %v", err)
+	}
+	if _, err := conn.Write([]byte(payload)); err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	echoed := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, echoed); err != nil {
+		t.Fatalf("read echo: %v", err)
+	}
+	if string(echoed) != payload {
+		t.Fatalf("echo = %q, want %q", echoed, payload)
+	}
+}
+
+func waitForSessionClient(t *testing.T, c *Core, user, client string) SessionInfo {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if instance := c.GetInstance(); instance != nil {
+			for _, session := range instance.SessionTracker().Sessions() {
+				if session.User == user && session.Client == client {
+					return session
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var seen []string
+	if instance := c.GetInstance(); instance != nil {
+		for _, session := range instance.SessionTracker().Sessions() {
+			if session.User == user {
+				seen = append(seen, session.Client)
+			}
+		}
+	}
+	t.Fatalf("no live session for %q with client %q (seen %v)", user, client, seen)
+	return SessionInfo{}
+}
+
+// TestProxyProtocolAutoModeEndToEnd drives one real SOCKS request through the
+// same inbound three times: no header, PROXY v1 and PROXY v2. The inbound keeps
+// the auto default, so only the relay's behavior changes between requests.
+func TestProxyProtocolAutoModeEndToEnd(t *testing.T) {
+	echo := startEchoServer(t)
+	echoAddr := echo.Addr().(*net.TCPAddr)
+	port := freeTCPPort(t)
+	config := fmt.Sprintf(`{
+		"log": {"level": "error"},
+		"inbounds": [{
+			"type": "socks",
+			"tag": "auto-in",
+			"listen": "127.0.0.1",
+			"listen_port": %d,
+			"users": [{"username": "alice", "password": "secret"}]
+		}],
+		"outbounds": [{"type": "direct", "tag": "direct"}]
+	}`, port)
+
+	c := NewCore()
+	c.SetProxyProtocolPolicies(map[uint16]ProxyProtocolConfig{
+		uint16(port): {
+			Mode:          ProxyProtocolModeAuto,
+			InboundTag:    "auto-in",
+			Trusted:       []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+			HeaderTimeout: 2 * time.Second,
+		},
+	})
+	if err := c.Start([]byte(config)); err != nil {
+		t.Fatalf("start core: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+	address := fmt.Sprintf("127.0.0.1:%d", port)
+
+	// 1. No header: the relay does not send PROXY, the peer address stays
+	// authoritative.
+	noHeader, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatalf("dial no header: %v", err)
+	}
+	peer := noHeader.LocalAddr().String()
+	runSocksEcho(t, noHeader, echoAddr, "no-header")
+	session := waitForSessionClient(t, c, "alice", peer)
+	if session.Source != peer {
+		t.Fatalf("source = %q, want peer %q", session.Source, peer)
+	}
+	_ = noHeader.Close()
+
+	// 2. PROXY v1 from the same trusted relay port.
+	v1, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatalf("dial v1: %v", err)
+	}
+	if _, err = v1.Write([]byte("PROXY TCP4 192.0.2.10 203.0.113.1 50000 443\r\n")); err != nil {
+		t.Fatalf("write v1 header: %v", err)
+	}
+	runSocksEcho(t, v1, echoAddr, "v1")
+	session = waitForSessionClient(t, c, "alice", "192.0.2.10:50000")
+	if session.Source == session.Client {
+		t.Fatalf("source was replaced by the verified client: %q", session.Source)
+	}
+	_ = v1.Close()
+
+	// 3. PROXY v2 in front of the same handshake.
+	v2, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatalf("dial v2: %v", err)
+	}
+	if _, err = v2.Write(v2TCP4Header(netip.MustParseAddr("203.0.113.5"), 60000)); err != nil {
+		t.Fatalf("write v2 header: %v", err)
+	}
+	runSocksEcho(t, v2, echoAddr, "v2")
+	session = waitForSessionClient(t, c, "alice", "203.0.113.5:60000")
+	if session.Source == session.Client {
+		t.Fatalf("source was replaced by the verified client: %q", session.Source)
+	}
+	_ = v2.Close()
+}
+
+// Strict mode still rejects a trusted relay that connects without a header.
+func TestProxyProtocolStrictRejectsHeaderlessEndToEnd(t *testing.T) {
+	port := freeTCPPort(t)
+	config := fmt.Sprintf(`{
+		"log": {"level": "error"},
+		"inbounds": [{
+			"type": "socks",
+			"tag": "strict-in",
+			"listen": "127.0.0.1",
+			"listen_port": %d
+		}],
+		"outbounds": [{"type": "direct", "tag": "direct"}]
+	}`, port)
+	c := NewCore()
+	c.SetProxyProtocolPolicies(map[uint16]ProxyProtocolConfig{
+		uint16(port): {
+			Mode:          ProxyProtocolModeStrict,
+			InboundTag:    "strict-in",
+			Trusted:       []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+			HeaderTimeout: 500 * time.Millisecond,
+		},
+	})
+	if err := c.Start([]byte(config)); err != nil {
+		t.Fatalf("start core: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err = conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("write greeting: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	reply := make([]byte, 2)
+	if n, readErr := conn.Read(reply); readErr == nil {
+		t.Fatalf("strict mode replied to a headerless handshake: %v", reply[:n])
+	}
+}
+
+// TestProxyProtocolAutoModeDualStack checks the IPv4 and IPv6 trusted ranges
+// separately on a dual-stack listener, with and without a header.
+func TestProxyProtocolAutoModeDualStack(t *testing.T) {
+	echo := startEchoServer(t)
+	echoAddr := echo.Addr().(*net.TCPAddr)
+	port := freeTCPPort(t)
+	config := fmt.Sprintf(`{
+		"log": {"level": "error"},
+		"inbounds": [{
+			"type": "socks",
+			"tag": "dual-in",
+			"listen": "::",
+			"listen_port": %d,
+			"users": [{"username": "alice", "password": "secret"}]
+		}],
+		"outbounds": [{"type": "direct", "tag": "direct"}]
+	}`, port)
+	c := NewCore()
+	c.SetProxyProtocolPolicies(map[uint16]ProxyProtocolConfig{
+		uint16(port): {
+			Mode:       ProxyProtocolModeAuto,
+			InboundTag: "dual-in",
+			Trusted: []netip.Prefix{
+				netip.MustParsePrefix("127.0.0.1/32"),
+				netip.MustParsePrefix("::1/128"),
+			},
+			HeaderTimeout: 2 * time.Second,
+		},
+	})
+	if err := c.Start([]byte(config)); err != nil {
+		t.Fatalf("start core: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+
+	run := func(name, address, header, wantClient string) {
+		t.Run(name, func(t *testing.T) {
+			conn, err := net.Dial("tcp", address)
+			if err != nil {
+				t.Skipf("%s is not reachable here: %v", address, err)
+			}
+			defer conn.Close()
+			peer := conn.LocalAddr().String()
+			if header != "" {
+				if _, err = conn.Write([]byte(header)); err != nil {
+					t.Fatalf("write header: %v", err)
+				}
+			}
+			runSocksEcho(t, conn, echoAddr, name)
+			if wantClient == "" {
+				wantClient = peer
+			}
+			session := waitForSessionClient(t, c, "alice", wantClient)
+			if session.Source == session.Client && header != "" {
+				t.Fatalf("source was overwritten by the declared client: %q", session.Source)
+			}
+		})
+	}
+
+	run("ipv4-no-header", fmt.Sprintf("127.0.0.1:%d", port), "", "")
+	run("ipv4-v1", fmt.Sprintf("127.0.0.1:%d", port),
+		"PROXY TCP4 192.0.2.10 203.0.113.1 50000 443\r\n", "192.0.2.10:50000")
+	run("ipv6-no-header", fmt.Sprintf("[::1]:%d", port), "", "")
+	run("ipv6-v1", fmt.Sprintf("[::1]:%d", port),
+		"PROXY TCP6 2001:db8::1 2001:db8::2 50000 443\r\n", "[2001:db8::1]:50000")
 }

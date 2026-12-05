@@ -65,6 +65,32 @@ func (s *SubService) getClientLinks(client *model.Client) ([]string, error) {
 	return s.LinkService.GetLinks(&links, "all", clientInfo), nil
 }
 
+// getClientLinksForGroup uses the same effective relay entries as the JSON and
+// Clash builders. A group without assignments keeps the legacy stored links.
+func (s *SubService) getClientLinksForGroup(client *model.Client, groupID uint) ([]string, error) {
+	resolver, err := newRelayResolver(groupID)
+	if err != nil {
+		return nil, err
+	}
+	if !resolver.hasAssignments() {
+		return s.getClientLinks(client)
+	}
+	clientInfo := ""
+	subShowInfo, _ := s.SettingService.GetSubShowInfo()
+	if subShowInfo {
+		clientInfo = s.getClientInfo(client)
+	}
+	links, err := dropDisabledLinks(client.Links)
+	if err != nil {
+		return nil, err
+	}
+	replacements, err := resolver.localReplacements(client, "")
+	if err != nil {
+		return nil, err
+	}
+	return s.LinkService.GetLinksWithLocalReplacement(&links, "all", clientInfo, replacements), nil
+}
+
 // dropDisabledLinks removes the local links of disabled inbounds. They stay
 // stored on the client so that enabling the inbound again brings them back.
 func dropDisabledLinks(raw json.RawMessage) (json.RawMessage, error) {
@@ -133,31 +159,13 @@ func (s *SubService) getClientInfo(c *model.Client) string {
 	now := time.Now().Unix()
 
 	var result []string
-	if vol := c.Volume - (c.Up + c.Down); vol > 0 {
-		result = append(result, fmt.Sprintf("%s%s", s.formatTraffic(vol), "📊"))
-	}
+	// Traffic is intentionally absent: customer-facing names and subscription
+	// bodies must not reveal upload, download, quota or "unlimited" markers.
 	if c.Expiry > 0 {
 		result = append(result, fmt.Sprintf("%d%s⏳", (c.Expiry-now)/86400, "Days"))
 	}
 	if len(result) > 0 {
 		return " " + strings.Join(result, " ")
-	} else {
-		return " ♾"
 	}
-}
-
-func (s *SubService) formatTraffic(trafficBytes int64) string {
-	if trafficBytes < 1024 {
-		return fmt.Sprintf("%.2fB", float64(trafficBytes)/float64(1))
-	} else if trafficBytes < (1024 * 1024) {
-		return fmt.Sprintf("%.2fKB", float64(trafficBytes)/float64(1024))
-	} else if trafficBytes < (1024 * 1024 * 1024) {
-		return fmt.Sprintf("%.2fMB", float64(trafficBytes)/float64(1024*1024))
-	} else if trafficBytes < (1024 * 1024 * 1024 * 1024) {
-		return fmt.Sprintf("%.2fGB", float64(trafficBytes)/float64(1024*1024*1024))
-	} else if trafficBytes < (1024 * 1024 * 1024 * 1024 * 1024) {
-		return fmt.Sprintf("%.2fTB", float64(trafficBytes)/float64(1024*1024*1024*1024))
-	} else {
-		return fmt.Sprintf("%.2fEB", float64(trafficBytes)/float64(1024*1024*1024*1024*1024))
-	}
+	return ""
 }

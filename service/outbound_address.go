@@ -34,6 +34,24 @@ type OutboundAddress struct {
 	Address  string `json:"address,omitempty"`
 	Port     uint16 `json:"port,omitempty"`
 	Type     string `json:"type,omitempty"`
+	// Reason is one of rule/final/direct/selector/urltest/split/reject/
+	// missing-outbound/no-address/unbound; it says what the resolver could
+	// actually prove, not what the traffic was measured to do.
+	Reason    string              `json:"reason,omitempty"`
+	RuleIndex int                 `json:"ruleIndex"` // -1 when no single rule applies
+	Final     bool                `json:"final,omitempty"`
+	Rule      json.RawMessage     `json:"rule,omitempty"`
+	Candidates []OutboundCandidate `json:"candidates,omitempty"`
+}
+
+// OutboundCandidate is one possible exit for a split user, with the rule that
+// introduces it.
+type OutboundCandidate struct {
+	Outbound  string          `json:"outbound,omitempty"`
+	RuleIndex int             `json:"ruleIndex"`
+	Final     bool            `json:"final,omitempty"`
+	Reject    bool            `json:"reject,omitempty"`
+	Rule      json.RawMessage `json:"rule,omitempty"`
 }
 
 type OutboundAddressResponse struct {
@@ -80,33 +98,58 @@ func resolveOutboundAddresses(parsed egressRouteConfig, users []string) map[stri
 		target := targets[user]
 		switch target.kind {
 		case egressTargetSplit:
-			addresses[user] = OutboundAddress{Status: OutboundAddressStatusSplit}
+			entry := OutboundAddress{Status: OutboundAddressStatusSplit, Reason: "split", RuleIndex: -1}
+			entry.Candidates = outboundCandidates(target.candidates)
+			addresses[user] = entry
 		case egressTargetUnbound:
-			addresses[user] = OutboundAddress{Status: OutboundAddressStatusUnbound}
+			entry := OutboundAddress{Status: OutboundAddressStatusUnbound, Reason: "unbound", RuleIndex: -1}
+			if target.missing {
+				entry.Reason = "missing-outbound"
+				entry.RuleIndex = target.ruleIndex
+				entry.Rule = targetRule(target)
+			}
+			if target.reject {
+				entry.Reason = "reject"
+				entry.RuleIndex = target.ruleIndex
+				entry.Rule = targetRule(target)
+			}
+			addresses[user] = entry
 		case egressTargetOutbound:
 			outbound, ok := outbounds[target.tag]
 			if !ok {
-				addresses[user] = OutboundAddress{Status: OutboundAddressStatusUnbound}
+				addresses[user] = OutboundAddress{
+					Status: OutboundAddressStatusUnbound, Reason: "missing-outbound", RuleIndex: -1,
+				}
 				continue
 			}
-			entry := OutboundAddress{Outbound: outbound.Tag, Type: outbound.Type}
+			entry := OutboundAddress{
+				Outbound: outbound.Tag, Type: outbound.Type,
+				RuleIndex: target.ruleIndex, Final: target.final, Rule: targetRule(target),
+			}
 			switch {
 			case outbound.Type == "direct":
 				entry.Status = OutboundAddressStatusDirect
+				entry.Reason = "direct"
 			case outbound.Type == "selector" || outbound.Type == "urltest":
 				entry.Status = OutboundAddressStatusMulti
+				entry.Reason = outbound.Type
 			case outbound.Type == "block":
-				entry = OutboundAddress{Status: OutboundAddressStatusUnbound}
+				entry = OutboundAddress{Status: OutboundAddressStatusUnbound, Reason: "reject", RuleIndex: target.ruleIndex, Rule: targetRule(target)}
 			case strings.TrimSpace(outbound.Server) != "":
 				entry.Status = OutboundAddressStatusOK
 				entry.Address = strings.TrimSpace(outbound.Server)
 				entry.Port = outbound.ServerPort
+				entry.Reason = "rule"
+				if target.final || target.ruleIndex < 0 {
+					entry.Reason = "final"
+				}
 			default:
 				entry.Status = OutboundAddressStatusNone
+				entry.Reason = "no-address"
 			}
 			addresses[user] = entry
 		default:
-			addresses[user] = OutboundAddress{Status: OutboundAddressStatusUnbound}
+			addresses[user] = OutboundAddress{Status: OutboundAddressStatusUnbound, Reason: "unbound", RuleIndex: -1}
 		}
 	}
 	return addresses
@@ -136,9 +179,23 @@ const (
 	egressTargetSplit
 )
 
+type egressCandidate struct {
+	tag       string
+	ruleIndex int // 0-based config.route.rules index, -1 for route.final
+	final     bool
+	reject    bool
+	missing   bool
+	rule      json.RawMessage
+}
+
 type egressTarget struct {
-	kind egressTargetKind
-	tag  string
+	kind       egressTargetKind
+	tag        string
+	ruleIndex  int
+	final      bool
+	reject     bool
+	missing    bool
+	candidates []egressCandidate
 }
 
 type egressOutbound struct {
@@ -199,6 +256,7 @@ const (
 	egressDestinationNone egressDestinationKind = iota
 	egressDestinationRoute
 	egressDestinationReject
+	egressDestinationMissing
 )
 
 type egressDestination struct {
@@ -211,27 +269,36 @@ type egressDestination struct {
 // answer "split", because destination, protocol, inbound or an earlier rule can
 // send the same user through another outbound.
 func resolveUserEgress(rules []json.RawMessage, final string, outboundTags map[string]bool, user string) egressTarget {
-	var outcomes []egressTarget
-	seen := map[egressTarget]bool{}
-	add := func(target egressTarget) {
-		if seen[target] {
+	var outcomes []egressCandidate
+	seen := map[string]bool{}
+	add := func(candidate egressCandidate) {
+		key := candidate.tag
+		if candidate.reject {
+			key = "reject"
+		}
+		if key == "" {
+			key = "unbound"
+		}
+		if seen[key] {
 			return
 		}
-		seen[target] = true
-		outcomes = append(outcomes, target)
+		seen[key] = true
+		outcomes = append(outcomes, candidate)
 	}
 
 	decided := false
-	for _, raw := range rules {
+	for i, raw := range rules {
 		verdict, destination := evaluateEgressRule(raw, outboundTags, user)
 		if verdict == verdictNo {
 			continue
 		}
 		switch destination.kind {
 		case egressDestinationRoute:
-			add(egressTarget{kind: egressTargetOutbound, tag: destination.tag})
+			add(egressCandidate{tag: destination.tag, ruleIndex: i, rule: raw})
 		case egressDestinationReject:
-			add(egressTarget{kind: egressTargetUnbound})
+			add(egressCandidate{ruleIndex: i, reject: true, rule: raw})
+		case egressDestinationMissing:
+			add(egressCandidate{tag: destination.tag, ruleIndex: i, missing: true, rule: raw})
 		case egressDestinationNone:
 			// sniff/hijack-dns/resolve and route rules without a target do not
 			// pick an egress; keep walking.
@@ -248,18 +315,29 @@ func resolveUserEgress(rules []json.RawMessage, final string, outboundTags map[s
 		// Traffic that does not match any of the conditional rules above falls
 		// through to the default outbound, so it is another possible exit.
 		if final != "" {
-			add(egressTarget{kind: egressTargetOutbound, tag: final})
+			add(egressCandidate{tag: final, ruleIndex: -1, final: true})
 		} else {
-			add(egressTarget{kind: egressTargetUnbound})
+			add(egressCandidate{ruleIndex: -1, final: true})
 		}
 	}
 	if len(outcomes) > 1 {
-		return egressTarget{kind: egressTargetSplit}
+		return egressTarget{kind: egressTargetSplit, ruleIndex: -1, candidates: outcomes}
 	}
 	if len(outcomes) == 0 {
-		return egressTarget{kind: egressTargetUnbound}
+		return egressTarget{kind: egressTargetUnbound, ruleIndex: -1}
 	}
-	return outcomes[0]
+	only := outcomes[0]
+	if only.missing {
+		return egressTarget{kind: egressTargetUnbound, ruleIndex: only.ruleIndex, missing: true, candidates: []egressCandidate{only}}
+	}
+	if only.reject || only.tag == "" {
+		return egressTarget{kind: egressTargetUnbound, ruleIndex: only.ruleIndex, reject: only.reject, candidates: []egressCandidate{only}}
+	}
+	return egressTarget{
+		kind: egressTargetOutbound, tag: only.tag, ruleIndex: only.ruleIndex,
+		final: only.final, reject: only.reject,
+		candidates: []egressCandidate{only},
+	}
 }
 
 type ruleVerdict int
@@ -434,9 +512,9 @@ func egressRuleDestination(object map[string]json.RawMessage, outboundTags map[s
 		}
 		outbound = strings.TrimSpace(outbound)
 		if !outboundTags[outbound] {
-			// The rule points at a tag that no longer exists. Reporting an
-			// outbound would be a lie; treat it as "no usable binding".
-			return egressDestination{kind: egressDestinationReject}
+			// The rule points at a tag that no longer exists. Keep it distinct
+			// from an explicit reject so the detail can say "missing outbound".
+			return egressDestination{kind: egressDestinationMissing, tag: outbound}
 		}
 		return egressDestination{kind: egressDestinationRoute, tag: outbound}
 	case "reject":
@@ -459,4 +537,22 @@ func jsonStringList(raw json.RawMessage) ([]string, bool) {
 		return []string{single}, true
 	}
 	return nil, false
+}
+
+func targetRule(target egressTarget) json.RawMessage {
+	if len(target.candidates) == 0 {
+		return nil
+	}
+	return target.candidates[0].rule
+}
+
+func outboundCandidates(candidates []egressCandidate) []OutboundCandidate {
+	out := make([]OutboundCandidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		out = append(out, OutboundCandidate{
+			Outbound: candidate.tag, RuleIndex: candidate.ruleIndex,
+			Final: candidate.final, Reject: candidate.reject, Rule: candidate.rule,
+		})
+	}
+	return out
 }

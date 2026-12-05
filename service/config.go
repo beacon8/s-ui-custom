@@ -340,7 +340,10 @@ func (s *ConfigService) syncUserLimits() {
 	} else {
 		corePtr.SetUserLimits(limits)
 	}
-	rates, err := s.ClientService.GetRateLimitsMap(database.GetDB())
+	// The dynamic manager owns the full rate map: fixed caps plus any running
+	// temporary download cap. Passing only this tick's account would drop the
+	// limits of every other account.
+	rates, err := SyncEffectiveUserRates(database.GetDB())
 	if err != nil {
 		logger.Warning("unable to load client bandwidth limits:", err)
 	} else {

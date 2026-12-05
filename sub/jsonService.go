@@ -211,6 +211,10 @@ func (j *JsonService) getOutboundsShared(clientConfig json.RawMessage, inbounds 
 			if cfg, ok := configs[util.ShadowsocksClientConfigKey(method)].(map[string]interface{}); ok {
 				pass, _ = cfg["password"].(string)
 			}
+			pass, err = util.ShadowsocksUserPasswordForConfig(pass, method)
+			if err != nil {
+				return nil, nil, err
+			}
 			userPass = append(userPass, pass)
 			outbound["password"] = strings.Join(userPass, ":")
 		} else { // Other protocols
@@ -289,7 +293,7 @@ func (j *JsonService) getOutboundsShared(clientConfig json.RawMessage, inbounds 
 				// needs disambiguating when the addresses don't already carry
 				// distinct remarks. Numbering every one of them renamed nodes
 				// that had no conflict to begin with.
-				newTag := uniqueOutboundTag(util.JoinRemark(clientRemark, tag+remark), takenTags)
+				newTag := uniqueOutboundTag(util.JoinRemark(clientRemark, util.JoinInboundRemark(tag, remark)), takenTags)
 				takenTags[newTag] = true
 				newOut["tag"] = newTag
 				// For mixed protocol, use separated socks and http

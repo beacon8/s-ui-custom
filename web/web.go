@@ -30,6 +30,20 @@ import (
 //go:embed *
 var content embed.FS
 
+// CustomerPage is the Vite-built public subscription page. It is intentionally
+// optional: older development checkouts can start the panel before the
+// customer entry was built, in which case the server-rendered fallback is used.
+func CustomerPage() ([]byte, error) {
+	return content.ReadFile("html/customer.html")
+}
+
+// StaticAssets returns the built frontend assets. The subscription server
+// serves the same immutable files as the panel so the public page needs no
+// second origin.
+func StaticAssets() (fs.FS, error) {
+	return fs.Sub(content, "html/assets")
+}
+
 // trustedProxies are the peers whose X-Forwarded-* headers are believed: the
 // loopback and private ranges a reverse proxy in front of the panel lives in.
 var trustedProxies = []string{

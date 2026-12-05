@@ -13,6 +13,21 @@ func egressConfig(t *testing.T, body string) json.RawMessage {
 	return json.RawMessage(body)
 }
 
+func TestOutboundAddressFinalReason(t *testing.T) {
+	config := `{
+		"outbounds": [{"tag": "socks", "type": "socks", "server": "2.2.2.2", "server_port": 1080}, {"tag": "direct", "type": "direct"}],
+		"route": {"final": "socks", "rules": [{"auth_user": ["alice"], "action": "route", "outbound": "direct"}]}
+	}`
+	var parsed egressRouteConfig
+	if err := json.Unmarshal([]byte(config), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	got := resolveOutboundAddresses(parsed, []string{"gina"})["gina"]
+	if got.Reason != "final" || !got.Final || got.RuleIndex != -1 || got.Status != OutboundAddressStatusOK {
+		t.Fatalf("gina detail = %+v", got)
+	}
+}
+
 func TestResolveEgressTargetsRouteRules(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -169,8 +184,8 @@ func TestResolveEgressTargetsRouteRules(t *testing.T) {
 				t.Fatal(err)
 			}
 			for user, want := range tc.want {
-				if got[user] != want {
-					t.Fatalf("%s = %+v, want %+v (all: %+v)", user, got[user], want, got)
+				if got[user].kind != want.kind || got[user].tag != want.tag {
+					t.Fatalf("%s kind/tag = %v/%q, want %v/%q (all: %+v)", user, got[user].kind, got[user].tag, want.kind, want.tag, got)
 				}
 			}
 		})
@@ -199,7 +214,7 @@ func TestOutboundAddressesFromConfig(t *testing.T) {
 	if err := json.Unmarshal([]byte(config), &parsed); err != nil {
 		t.Fatal(err)
 	}
-	got := resolveOutboundAddresses(parsed, []string{"alice", "bob", "carol", "dave", "erin", "frank"})
+	got := resolveOutboundAddresses(parsed, []string{"alice", "bob", "carol", "dave", "erin", "frank", "gina"})
 	cases := []struct {
 		user string
 		want OutboundAddress
@@ -212,10 +227,32 @@ func TestOutboundAddressesFromConfig(t *testing.T) {
 		{"frank", OutboundAddress{Status: OutboundAddressStatusSplit}},
 	}
 	for _, tc := range cases {
-		if got[tc.user] != tc.want {
-			t.Fatalf("%s = %+v, want %+v", tc.user, got[tc.user], tc.want)
+		row := got[tc.user]
+		if row.Status != tc.want.Status || row.Outbound != tc.want.Outbound ||
+			row.Address != tc.want.Address || row.Port != tc.want.Port || row.Type != tc.want.Type {
+			t.Fatalf("%s = %+v, want %+v", tc.user, row, tc.want)
 		}
 	}
+	if row := got["alice"]; row.Reason != "rule" || row.RuleIndex != 0 || len(row.Rule) == 0 {
+		t.Fatalf("alice detail = %+v", row)
+	}
+	if row := got["bob"]; row.Reason != "direct" || row.RuleIndex != 1 {
+		t.Fatalf("bob detail = %+v", row)
+	}
+	if row := got["carol"]; row.Reason != "selector" {
+		t.Fatalf("carol detail = %+v", row)
+	}
+	if row := got["dave"]; row.Reason != "reject" || row.RuleIndex != 3 {
+		t.Fatalf("dave detail = %+v", row)
+	}
+	if row := got["erin"]; row.Reason != "no-address" || row.Outbound != "wg" {
+		t.Fatalf("erin detail = %+v", row)
+	}
+	if row := got["frank"]; row.Reason != "split" || len(row.Candidates) != 2 ||
+		row.Candidates[0].RuleIndex != 5 || !row.Candidates[1].Final {
+		t.Fatalf("frank detail = %+v", row)
+	}
+
 }
 
 func TestOutboundAddressesMissingTagIsUnbound(t *testing.T) {
@@ -232,5 +269,20 @@ func TestOutboundAddressesMissingTagIsUnbound(t *testing.T) {
 	got := resolveOutboundAddresses(parsed, []string{"alice"})
 	if got["alice"].Status != OutboundAddressStatusUnbound {
 		t.Fatalf("alice = %+v, want unbound", got["alice"])
+	}
+}
+
+func TestOutboundAddressMissingOutboundReason(t *testing.T) {
+	config := `{
+		"outbounds": [{"tag": "direct", "type": "direct"}],
+		"route": {"final": "direct", "rules": [{"auth_user": ["alice"], "action": "route", "outbound": "deleted-out"}]}
+	}`
+	var parsed egressRouteConfig
+	if err := json.Unmarshal([]byte(config), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	got := resolveOutboundAddresses(parsed, []string{"alice"})["alice"]
+	if got.Status != OutboundAddressStatusUnbound || got.Reason != "missing-outbound" || got.RuleIndex != 0 {
+		t.Fatalf("missing outbound detail = %+v", got)
 	}
 }

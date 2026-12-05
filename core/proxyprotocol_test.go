@@ -49,7 +49,7 @@ func tcpPair(t *testing.T) (net.Conn, net.Conn) {
 	}
 }
 
-func policyFor(server net.Conn, trusted ...string) *proxyPolicyStore {
+func policyForMode(server net.Conn, mode ProxyProtocolMode, trusted ...string) *proxyPolicyStore {
 	store := newProxyPolicyStore()
 	prefixes := make([]netip.Prefix, 0, len(trusted))
 	for _, cidr := range trusted {
@@ -57,13 +57,24 @@ func policyFor(server net.Conn, trusted ...string) *proxyPolicyStore {
 	}
 	store.Set(map[uint16]ProxyProtocolConfig{
 		portOf(server.LocalAddr()): {
-			Enabled:       true,
+			Mode:          mode,
 			InboundTag:    "relay-in",
 			Trusted:       prefixes,
 			HeaderTimeout: 2 * time.Second,
 		},
 	})
 	return store
+}
+
+func policyFor(server net.Conn, trusted ...string) *proxyPolicyStore {
+	return policyForMode(server, ProxyProtocolModeStrict, trusted...)
+}
+
+func setHeaderTimeout(store *proxyPolicyStore, timeout time.Duration) {
+	for port, policy := range store.byPort {
+		policy.HeaderTimeout = timeout
+		store.byPort[port] = policy
+	}
 }
 
 func v2TCP4Header(source netip.Addr, sourcePort uint16) []byte {
@@ -125,10 +136,7 @@ func TestProxyPreprocessorReadsV2(t *testing.T) {
 func TestProxyPreprocessorRejectsMissingHeader(t *testing.T) {
 	client, server := tcpPair(t)
 	store := policyFor(server, "127.0.0.1/32")
-	for port, policy := range store.byPort {
-		policy.HeaderTimeout = 100 * time.Millisecond
-		store.byPort[port] = policy
-	}
+	setHeaderTimeout(store, 100*time.Millisecond)
 	preprocessor := newProxyPreprocessor(store)
 	go func() {
 		_, _ = client.Write([]byte("GET / HTTP/1.1\r\n\r\n"))
@@ -196,4 +204,211 @@ func processNoHeader(t *testing.T, preprocessor *proxyPreprocessor, conn net.Con
 	t.Helper()
 	_, processed, addr, err := preprocessor.Process(context.Background(), conn)
 	return processed, addr, err
+}
+
+func autoPolicy(server net.Conn, timeout time.Duration) *proxyPolicyStore {
+	store := policyForMode(server, ProxyProtocolModeAuto, "127.0.0.1/32")
+	setHeaderTimeout(store, timeout)
+	return store
+}
+
+func TestProxyPreprocessorAutoReadsV1AndKeepsPayload(t *testing.T) {
+	client, server := tcpPair(t)
+	preprocessor := newProxyPreprocessor(autoPolicy(server, 2*time.Second))
+	if !preprocessor.Match(server) {
+		t.Fatal("trusted peer did not match in auto mode")
+	}
+	go func() {
+		_, _ = client.Write([]byte("PROXY TCP4 192.0.2.10 198.51.100.20 54321 443\r\nhello"))
+	}()
+	ctx, conn, addr, err := preprocessor.Process(context.Background(), server)
+	if err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if addr.String() != "192.0.2.10:54321" {
+		t.Fatalf("client = %v", addr)
+	}
+	if got := sbListener.ClientAddrFromContext(ctx); got != addr {
+		t.Fatalf("context client = %v", got)
+	}
+	payload := make([]byte, 5)
+	if _, err = io.ReadFull(conn, payload); err != nil {
+		t.Fatalf("read payload: %v", err)
+	}
+	if string(payload) != "hello" {
+		t.Fatalf("payload = %q", payload)
+	}
+}
+
+func TestProxyPreprocessorAutoReadsV2(t *testing.T) {
+	client, server := tcpPair(t)
+	preprocessor := newProxyPreprocessor(autoPolicy(server, 2*time.Second))
+	go func() {
+		_, _ = client.Write(append(v2TCP4Header(netip.MustParseAddr("203.0.113.5"), 60000), 'x'))
+	}()
+	_, conn, addr, err := preprocessor.Process(context.Background(), server)
+	if err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if addr.String() != "203.0.113.5:60000" {
+		t.Fatalf("client = %v", addr)
+	}
+	data := make([]byte, 1)
+	if _, err = io.ReadFull(conn, data); err != nil || data[0] != 'x' {
+		t.Fatalf("payload = %q, err = %v", data, err)
+	}
+}
+
+func TestProxyPreprocessorAutoPassesPlainConnection(t *testing.T) {
+	client, server := tcpPair(t)
+	preprocessor := newProxyPreprocessor(autoPolicy(server, 2*time.Second))
+	payload := []byte{0x05, 0x01, 0x00, 'h', 'i'}
+	go func() {
+		_, _ = client.Write(payload)
+	}()
+	ctx, conn, addr, err := preprocessor.Process(context.Background(), server)
+	if err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if addr.IsValid() || sbListener.ClientAddrFromContext(ctx).IsValid() {
+		t.Fatalf("plain connection got a client address: %v", addr)
+	}
+	got := make([]byte, len(payload))
+	if _, err = io.ReadFull(conn, got); err != nil {
+		t.Fatalf("read payload: %v", err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("payload = %v, want %v", got, payload)
+	}
+}
+
+// A SOCKS client sends a few bytes and waits for the server. Auto detection
+// must release those bytes immediately instead of waiting for a full PROXY
+// signature, and must clear the read deadline afterwards.
+func TestProxyPreprocessorAutoReleasesShortHandshakeAndClearsDeadline(t *testing.T) {
+	client, server := tcpPair(t)
+	preprocessor := newProxyPreprocessor(autoPolicy(server, 150*time.Millisecond))
+	greeting := []byte{0x05, 0x01, 0x00}
+	go func() {
+		_, _ = client.Write(greeting)
+	}()
+	start := time.Now()
+	ctx, conn, addr, err := preprocessor.Process(context.Background(), server)
+	if err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("short handshake waited %v for a header decision", elapsed)
+	}
+	if addr.IsValid() || sbListener.ClientAddrFromContext(ctx).IsValid() {
+		t.Fatalf("plain connection got a client address: %v", addr)
+	}
+	got := make([]byte, len(greeting))
+	if _, err = io.ReadFull(conn, got); err != nil {
+		t.Fatalf("read greeting: %v", err)
+	}
+	if string(got) != string(greeting) {
+		t.Fatalf("greeting = %v", got)
+	}
+	// The temporary header deadline must not leak into the long connection.
+	time.Sleep(250 * time.Millisecond)
+	late := []byte("late")
+	go func() { _, _ = client.Write(late) }()
+	got = make([]byte, len(late))
+	if _, err = io.ReadFull(conn, got); err != nil {
+		t.Fatalf("read after the header timeout: %v", err)
+	}
+}
+
+func TestProxyPreprocessorAutoFragmentedHeader(t *testing.T) {
+	client, server := tcpPair(t)
+	preprocessor := newProxyPreprocessor(autoPolicy(server, 2*time.Second))
+	header := []byte("PROXY TCP4 192.0.2.10 198.51.100.20 54321 443\r\n")
+	go func() {
+		for _, b := range header {
+			_, _ = client.Write([]byte{b})
+			time.Sleep(time.Millisecond)
+		}
+		_, _ = client.Write([]byte("hi"))
+	}()
+	_, conn, addr, err := preprocessor.Process(context.Background(), server)
+	if err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if addr.String() != "192.0.2.10:54321" {
+		t.Fatalf("client = %v", addr)
+	}
+	got := make([]byte, 2)
+	if _, err = io.ReadFull(conn, got); err != nil || string(got) != "hi" {
+		t.Fatalf("payload = %q, err = %v", got, err)
+	}
+}
+
+func TestProxyPreprocessorAutoRejectsBadHeader(t *testing.T) {
+	client, server := tcpPair(t)
+	preprocessor := newProxyPreprocessor(autoPolicy(server, 200*time.Millisecond))
+	go func() {
+		_, _ = client.Write([]byte("PROXY TCP4 not-an-ip 198.51.100.20 54321 443\r\n"))
+	}()
+	if _, _, _, err := preprocessor.Process(context.Background(), server); err == nil {
+		t.Fatal("a complete but invalid header must be rejected")
+	}
+}
+
+func TestProxyPreprocessorAutoRejectsTruncatedHeader(t *testing.T) {
+	client, server := tcpPair(t)
+	preprocessor := newProxyPreprocessor(autoPolicy(server, 100*time.Millisecond))
+	go func() {
+		_, _ = client.Write([]byte("PROXY TCP4 192.0.2.10 "))
+	}()
+	if _, _, _, err := preprocessor.Process(context.Background(), server); err == nil {
+		t.Fatal("a header cut off mid-line must be rejected")
+	}
+}
+
+func TestProxyPreprocessorAutoPartialSignatureTimesOutThenPassesThrough(t *testing.T) {
+	client, server := tcpPair(t)
+	preprocessor := newProxyPreprocessor(autoPolicy(server, 100*time.Millisecond))
+	go func() {
+		_, _ = client.Write([]byte("P"))
+	}()
+	start := time.Now()
+	_, conn, addr, err := preprocessor.Process(context.Background(), server)
+	if err != nil {
+		t.Fatalf("partial signature should be passed through, not rejected: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("partial signature waited %v", elapsed)
+	}
+	if addr.IsValid() {
+		t.Fatalf("partial signature produced a client address: %v", addr)
+	}
+	first := make([]byte, 1)
+	if _, err = io.ReadFull(conn, first); err != nil || first[0] != 'P' {
+		t.Fatalf("first byte = %q, err = %v", first, err)
+	}
+	go func() { _, _ = client.Write([]byte("OST / HTTP/1.1\r\n\r\n")) }()
+	rest := make([]byte, len("OST / HTTP/1.1\r\n\r\n"))
+	if _, err = io.ReadFull(conn, rest); err != nil || string(rest) != "OST / HTTP/1.1\r\n\r\n" {
+		t.Fatalf("rest = %q, err = %v", rest, err)
+	}
+}
+
+func TestProxyPreprocessorAutoIgnoresUntrustedPeer(t *testing.T) {
+	client, server := tcpPair(t)
+	store := policyForMode(server, ProxyProtocolModeAuto, "10.0.0.0/8")
+	preprocessor := newProxyPreprocessor(store)
+	if preprocessor.Match(server) {
+		t.Fatal("untrusted peer matched in auto mode")
+	}
+	ctx, conn, addr, err := preprocessor.Process(context.Background(), server)
+	if err != nil || conn != server || addr.IsValid() || sbListener.ClientAddrFromContext(ctx).IsValid() {
+		t.Fatalf("untrusted peer was not left untouched: conn=%v addr=%v err=%v", conn == server, addr, err)
+	}
+	forged := []byte("PROXY TCP4 1.2.3.4 5.6.7.8 1 2\r\n")
+	go func() { _, _ = client.Write(forged) }()
+	got := make([]byte, len(forged))
+	if _, err = io.ReadFull(conn, got); err != nil || string(got) != string(forged) {
+		t.Fatalf("forged header was consumed: %q %v", got, err)
+	}
 }

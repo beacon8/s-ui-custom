@@ -3,7 +3,6 @@ package service
 import (
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1301,7 +1300,7 @@ func cloneMap(in map[string]any) map[string]any {
 }
 
 func buildImportClient(node parsedNode, prepared *preparedBatch, template clientTemplate, inboundsJSON json.RawMessage) (*model.Client, error) {
-	config := generateClientConfig()
+	config, uuid := generateClientConfigWithUUID()
 	for protocol, overrides := range template.config {
 		fields, ok := config[protocol]
 		if !ok {
@@ -1334,6 +1333,7 @@ func buildImportClient(node parsedNode, prepared *preparedBatch, template client
 		return nil, err
 	}
 	client.Config = configJSON
+	client.UUID = uuid
 	if len(template.links) > 0 {
 		links := make([]map[string]string, 0, len(template.links))
 		for _, link := range template.links {
@@ -1354,50 +1354,33 @@ func buildImportClient(node parsedNode, prepared *preparedBatch, template client
 }
 
 func generateClientConfig() map[string]map[string]any {
+	config, _ := generateClientConfigWithUUID()
+	return config
+}
+
+func generateClientConfigWithUUID() (map[string]map[string]any, string) {
 	password := common.Random(10)
-	ss16 := randomBase64(16)
-	ss32 := randomBase64(32)
-	uuid := randomUUID()
-	// AnyTLS authenticates with a password field, but a UUID is a valid
-	// password and gives new clients the same unguessable shape as VLESS and
-	// VMess. It is generated separately from the UUID those protocols share so
-	// one leaked value cannot authenticate two protocols.
-	anytlsPassword := randomUUID()
-	return map[string]map[string]any{
+	uuid := util.NewUUID()
+	config := map[string]map[string]any{
 		"mixed":         {"username": "", "password": password},
 		"socks":         {"username": "", "password": password},
 		"http":          {"username": "", "password": password},
-		"shadowsocks":   {"name": "", "password": ss32},
-		"shadowsocks16": {"name": "", "password": ss16},
-		"shadowtls":     {"name": "", "password": ss32},
+		"shadowsocks":   {"name": "", "password": uuid},
+		"shadowsocks16": {"name": "", "password": uuid},
+		"shadowtls":     {"name": "", "password": uuid},
 		"vmess":         {"name": "", "uuid": uuid, "alterId": 0},
 		"vless":         {"name": "", "uuid": uuid, "flow": "xtls-rprx-vision"},
-		"anytls":        {"name": "", "password": anytlsPassword},
-		"trojan":        {"name": "", "password": password},
+		"anytls":        {"name": "", "password": uuid},
+		"trojan":        {"name": "", "password": uuid},
 		"naive":         {"username": "", "password": password},
-		"hysteria":      {"name": "", "auth_str": password},
+		"hysteria":      {"name": "", "auth_str": uuid},
 		"snell":         {"name": "", "userkey": common.Random(32)},
-		"tuic":          {"name": "", "uuid": uuid, "password": password},
-		"hysteria2":     {"name": "", "password": password},
+		// Tuic and Hysteria2 are deliberately outside the shared group.
+		"tuic":      {"name": "", "uuid": util.NewUUID(), "password": password},
+		"hysteria2": {"name": "", "password": password},
 	}
-}
-
-func randomBase64(n int) string {
-	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
-		return common.Random(n)
-	}
-	return base64.StdEncoding.EncodeToString(buf)
-}
-
-func randomUUID() string {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		return common.Random(32)
-	}
-	buf[6] = (buf[6] & 0x0f) | 0x40
-	buf[8] = (buf[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", buf[0:4], buf[4:6], buf[6:8], buf[8:10], buf[10:16])
+	util.ApplyUnifiedCredential(config, uuid)
+	return config, uuid
 }
 
 func importOutboundModel(outbound map[string]any) (*model.Outbound, error) {

@@ -483,7 +483,8 @@
 <script lang="ts" setup>
 import Data from '@/store/modules/data'
 import { httpClientTags } from '@/plugins/httpClient'
-import { computed, reactive, ref, watch, onBeforeMount } from 'vue'
+import { computed, reactive, ref, watch, onBeforeMount, onMounted, nextTick } from 'vue'
+import { useRoute } from 'vue-router'
 import RuleVue from '@/layouts/modals/Rule.vue'
 import RulesetVue from '@/layouts/modals/Ruleset.vue'
 import RulesetImport from '@/layouts/modals/RulesetImport.vue'
@@ -622,6 +623,26 @@ const rulesetPage = reactive({
   pageSizeOptions: ['10', '20', '50'],
 })
 
+// Deep link from the client "outbound decision" dialog: open the matching
+// rule page and highlight the rule by its position in the config.
+const routerRoute = useRoute()
+
+onMounted(async () => {
+  const raw = routerRoute.query.rule
+  const value = Array.isArray(raw) ? raw[0] : raw
+  if (value === undefined || value === null || value === '') return
+  const index = Number(value)
+  if (!Number.isInteger(index) || index < 0) return
+  activeTab.value = 'rules'
+  rulePage.current = Math.floor(index / rulePage.pageSize) + 1
+  await nextTick()
+  const row = document.querySelector(`[data-rule-index="${index}"]`) as HTMLElement | null
+  if (!row) return
+  row.scrollIntoView({ block: 'center' })
+  row.style.background = 'rgba(22, 119, 255, 0.12)'
+  window.setTimeout(() => { row.style.background = '' }, 2500)
+})
+
 const onRuleTableChange = (p: { current?: number, pageSize?: number }) => {
   rulePage.current = p.current ?? 1
   rulePage.pageSize = p.pageSize ?? rulePage.pageSize
@@ -726,6 +747,7 @@ const onDrop = (index: number) => {
 
 function ruleRowProps(record: RuleRow) {
   return {
+    'data-rule-index': String(record.__index),
     draggable: true,
     onDragstart: () => onDragStart(record.__index),
     onDragover: (event: DragEvent) => event.preventDefault(),

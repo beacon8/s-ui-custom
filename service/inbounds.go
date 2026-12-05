@@ -110,23 +110,86 @@ func (s *InboundService) FromIds(ids []uint) ([]*model.Inbound, error) {
 }
 
 // proxyProtocolOptions is the panel-side shape stored on the inbound row. It
-// is deliberately not part of the sing-box JSON.
+// is deliberately not part of the sing-box JSON. Enabled is a pointer so an
+// old caller that only knows the boolean switch is still distinguishable from
+// one that sends the new mode field.
 type proxyProtocolOptions struct {
-	Enabled       bool     `json:"enabled"`
+	Enabled       *bool    `json:"enabled,omitempty"`
+	Mode          string   `json:"mode,omitempty"`
 	TrustedCidrs  []string `json:"trustedCidrs"`
 	HeaderTimeout int      `json:"headerTimeout"`
 }
 
-func parseProxyProtocolOptions(raw json.RawMessage) (proxyProtocolOptions, []netip.Prefix, error) {
+const (
+	// New TCP inbounds default to auto detection: relays may send a header,
+	// while a direct client or a relay without the header keeps working.
+	defaultProxyTrustedCIDR          = "0.0.0.0/0"
+	defaultProxyHeaderTimeoutSeconds = 5
+)
+
+// proxyProtocolInboundTypes matches the frontend list: these protocols read
+// the PROXY header from a TCP listener before their own handshake. QUIC/UDP
+// inbounds and listenerless types are not included.
+var proxyProtocolInboundTypes = map[string]bool{
+	"mixed":       true,
+	"socks":       true,
+	"http":        true,
+	"shadowsocks": true,
+	"snell":       true,
+	"vmess":       true,
+	"trojan":      true,
+	"naive":       true,
+	"shadowtls":   true,
+	"vless":       true,
+	"anytls":      true,
+}
+
+func cleanTrustedCidrs(values []string) []string {
+	cleaned := make([]string, 0, len(values))
+	for _, cidr := range values {
+		cidr = strings.TrimSpace(cidr)
+		if cidr != "" {
+			cleaned = append(cleaned, cidr)
+		}
+	}
+	return cleaned
+}
+
+func marshalProxyProtocolOptions(mode core.ProxyProtocolMode, cidrs []string, headerTimeout int) json.RawMessage {
+	enabled := mode.Enabled()
+	encoded, err := json.Marshal(proxyProtocolOptions{
+		Enabled:       &enabled,
+		Mode:          string(mode),
+		TrustedCidrs:  cidrs,
+		HeaderTimeout: headerTimeout,
+	})
+	if err != nil {
+		return nil
+	}
+	return encoded
+}
+
+// defaultProxyProtocolOptions is applied only when a new TCP inbound omits the
+// whole policy. Existing rows are never rewritten by a migration.
+func defaultProxyProtocolOptions() json.RawMessage {
+	return marshalProxyProtocolOptions(core.ProxyProtocolModeAuto,
+		[]string{defaultProxyTrustedCIDR}, defaultProxyHeaderTimeoutSeconds)
+}
+
+// parseProxyProtocolOptions maps both the current mode field and the legacy
+// boolean switch. A missing policy is off, enabled=true without a mode stays
+// strict, and an explicit mode is authoritative.
+func parseProxyProtocolOptions(raw json.RawMessage) (proxyProtocolOptions, core.ProxyProtocolMode, []netip.Prefix, error) {
 	var options proxyProtocolOptions
+	mode := core.ProxyProtocolModeOff
 	if len(raw) == 0 || string(raw) == "null" {
-		return options, nil, nil
+		return options, mode, nil, nil
 	}
 	if err := json.Unmarshal(raw, &options); err != nil {
-		return options, nil, common.NewErrorf("proxyProtocol: %v", err)
+		return options, mode, nil, common.NewErrorf("proxyProtocol: %v", err)
 	}
 	if options.HeaderTimeout < 0 {
-		return options, nil, common.NewError("proxyProtocol.headerTimeout must not be negative")
+		return options, mode, nil, common.NewError("proxyProtocol.headerTimeout must not be negative")
 	}
 	trusted := make([]netip.Prefix, 0, len(options.TrustedCidrs))
 	for _, cidr := range options.TrustedCidrs {
@@ -136,14 +199,27 @@ func parseProxyProtocolOptions(raw json.RawMessage) (proxyProtocolOptions, []net
 		}
 		prefix, err := netip.ParsePrefix(cidr)
 		if err != nil {
-			return options, nil, common.NewErrorf("proxyProtocol: invalid trusted CIDR %q", cidr)
+			return options, mode, nil, common.NewErrorf("proxyProtocol: invalid trusted CIDR %q", cidr)
 		}
 		trusted = append(trusted, prefix.Masked())
 	}
-	if options.Enabled && len(trusted) == 0 {
-		return options, nil, common.NewError("proxyProtocol: at least one trusted CIDR is required when enabled")
+	if options.Mode != "" {
+		mode = core.ProxyProtocolMode(strings.ToLower(strings.TrimSpace(options.Mode)))
+		switch mode {
+		case core.ProxyProtocolModeOff, core.ProxyProtocolModeStrict, core.ProxyProtocolModeAuto:
+		default:
+			return options, mode, nil, common.NewErrorf("proxyProtocol: invalid mode %q", options.Mode)
+		}
+		if options.Enabled != nil && *options.Enabled != mode.Enabled() {
+			return options, mode, nil, common.NewError("proxyProtocol: mode conflicts with enabled")
+		}
+	} else if options.Enabled != nil && *options.Enabled {
+		mode = core.ProxyProtocolModeStrict
 	}
-	return options, trusted, nil
+	if mode.Enabled() && len(trusted) == 0 {
+		return options, mode, nil, common.NewError("proxyProtocol: at least one trusted CIDR is required when enabled")
+	}
+	return options, mode, trusted, nil
 }
 
 func proxyProtocolFieldPresent(data json.RawMessage) bool {
@@ -171,12 +247,12 @@ func (s *InboundService) GetProxyProtocolPolicies(db *gorm.DB) (map[uint16]core.
 		if len(inbound.ProxyProtocol) == 0 {
 			continue
 		}
-		options, trusted, err := parseProxyProtocolOptions(inbound.ProxyProtocol)
+		options, mode, trusted, err := parseProxyProtocolOptions(inbound.ProxyProtocol)
 		if err != nil {
 			logger.Warning("inbound ", inbound.Tag, ": ", err)
 			continue
 		}
-		if !options.Enabled {
+		if !mode.Enabled() {
 			continue
 		}
 		var rawOptions map[string]json.RawMessage
@@ -196,7 +272,7 @@ func (s *InboundService) GetProxyProtocolPolicies(db *gorm.DB) (map[uint16]core.
 			continue
 		}
 		policies[uint16(listenPort)] = core.ProxyProtocolConfig{
-			Enabled:       true,
+			Mode:          mode,
 			InboundTag:    inbound.Tag,
 			Trusted:       trusted,
 			HeaderTimeout: time.Duration(options.HeaderTimeout) * time.Second,
@@ -222,6 +298,7 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			}
 		}
 		var oldTag string
+		preservedProxyProtocol := false
 		if act == "edit" {
 			err = tx.Model(model.Inbound{}).Select("tag").Where("id = ?", inbound.Id).Find(&oldTag).Error
 			if err != nil {
@@ -231,10 +308,24 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 				var existing model.Inbound
 				if err = tx.Select("proxy_protocol").First(&existing, inbound.Id).Error; err == nil {
 					inbound.ProxyProtocol = existing.ProxyProtocol
+					preservedProxyProtocol = true
 				}
 			}
 		}
-		if _, _, err = parseProxyProtocolOptions(inbound.ProxyProtocol); err != nil {
+		if act == "new" && !proxyProtocolFieldPresent(data) && proxyProtocolInboundTypes[inbound.Type] {
+			// Only a brand-new TCP inbound gets the auto default. Historical
+			// rows are read with their old semantics and never backfilled.
+			inbound.ProxyProtocol = defaultProxyProtocolOptions()
+		}
+		proxyOptions, proxyMode, _, err := parseProxyProtocolOptions(inbound.ProxyProtocol)
+		if err != nil {
+			return err
+		}
+		if !preservedProxyProtocol && len(inbound.ProxyProtocol) > 0 && string(inbound.ProxyProtocol) != "null" {
+			inbound.ProxyProtocol = marshalProxyProtocolOptions(proxyMode,
+				cleanTrustedCidrs(proxyOptions.TrustedCidrs), proxyOptions.HeaderTimeout)
+		}
+		if err = ValidateInboundAddrs(inbound.Addrs); err != nil {
 			return err
 		}
 
@@ -319,6 +410,9 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 		}
 		err = s.ClientService.UpdateClientsOnInboundDelete(tx, id, tag)
 		if err != nil {
+			return err
+		}
+		if err = CleanupRelayBindingsForInbound(tx, id); err != nil {
 			return err
 		}
 		err = tx.Where("tag = ?", tag).Delete(model.Inbound{}).Error
@@ -409,9 +503,26 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 		}
 		stripVision = inbound["tls"] == nil || transportType != ""
 	}
+	method, _ := inbound["method"].(string)
 
 	var usersJson []json.RawMessage
 	for _, user := range users {
+		if method != "" && util.IsShadowsocks2022(method) {
+			var fields map[string]interface{}
+			if json.Unmarshal([]byte(user), &fields) == nil {
+				stored, _ := fields["password"].(string)
+				derived, err := util.ShadowsocksUserPasswordForConfig(stored, method)
+				if err != nil {
+					return nil, err
+				}
+				fields["password"] = derived
+				encoded, err := json.Marshal(fields)
+				if err != nil {
+					return nil, err
+				}
+				user = string(encoded)
+			}
+		}
 		if stripVision {
 			user = strings.ReplaceAll(user, "xtls-rprx-vision", "")
 		}

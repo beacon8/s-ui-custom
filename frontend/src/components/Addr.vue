@@ -6,6 +6,27 @@
       :md="8"
     >
       <a-form-item
+        :label="$t('in.lineName')"
+        style="margin-bottom: 0;"
+      >
+        <a-input
+          v-model:value="addr.remark"
+          required
+          :status="nameError ? 'error' : undefined"
+          :placeholder="$t('in.lineNamePlaceholder')"
+        />
+        <div
+          v-if="nameError"
+          class="addr-error"
+        >{{ nameError }}</div>
+      </a-form-item>
+    </a-col>
+    <a-col
+      :xs="24"
+      :sm="12"
+      :md="8"
+    >
+      <a-form-item
         :label="$t('in.exportAddr')"
         style="margin-bottom: 0;"
       >
@@ -35,57 +56,28 @@
         <div v-if="portError" class="addr-error">{{ portError }}</div>
       </a-form-item>
     </a-col>
-    <a-col
-      v-if="optionRemark"
-      :xs="24"
-      :sm="12"
-      :md="8"
-    >
-      <a-form-item
-        :label="$t('in.remark')"
-        style="margin-bottom: 0;"
-      >
-        <a-input v-model:value="addr.remark" />
-      </a-form-item>
-    </a-col>
   </a-row>
   <OutTLS
     v-if="optionTLS"
     :outbound="addr"
   />
   <a-flex
+    v-if="hasTls"
     justify="end"
     style="margin-top: 12px;"
   >
-    <a-popover
-      v-model:open="menu"
-      trigger="click"
-      placement="left"
+    <a-button
+      type="default"
+      size="small"
+      @click="toggleTLS"
     >
-      <template #content>
-        <a-flex
-          vertical
-          gap="small"
-        >
-          <a-space>
-            <a-switch v-model:checked="optionRemark" />
-            <span>{{ $t('in.remark') }}</span>
-          </a-space>
-          <a-space v-if="hasTls">
-            <a-switch v-model:checked="optionTLS" />
-            <span>{{ $t('objects.tls') }}</span>
-          </a-space>
-        </a-flex>
-      </template>
-      <a-button type="default">
-        {{ $t('in.mdOption') }}
-      </a-button>
-    </a-popover>
+      {{ optionTLS ? $t('in.disableAddrTls') : $t('in.enableAddrTls') }}
+    </a-button>
   </a-flex>
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { computed } from 'vue'
 import OutTLS from '@/components/tls/OutTLS.vue'
 import { Addr } from '@/types/inbounds'
 import { oTls } from '@/types/tls'
@@ -112,19 +104,18 @@ defineProps<{
   hasTls: boolean
   serverError?: string
   portError?: string
+  nameError?: string
 }>()
 
-const menu = ref(false)
+const optionTLS = computed(() => addr.value.tls != undefined)
 
-const optionTLS = computed({
-  get: (): boolean => addr.value.tls != undefined,
-  set: (v: boolean) => { addr.value.tls = v ? { enabled: true } : undefined },
-})
-
-const optionRemark = computed({
-  get: (): boolean => addr.value.remark != undefined,
-  set: (v: boolean) => { addr.value.remark = v ? '' : undefined },
-})
+function toggleTLS() {
+  if (optionTLS.value) {
+    addr.value.tls = undefined
+  } else {
+    addr.value.tls = { enabled: true }
+  }
+}
 </script>
 
 <style scoped>

@@ -82,14 +82,34 @@ const data = defineModel<UsersSelection>('data', { required: true })
 
 const props = defineProps<{
   clients: Client[]
+  // Only the bulk-edit dialog offers the table selection as a target scope.
+  showPreselected?: boolean
+  preselectedCount?: number
 }>()
 
-const initUsersModels = [
-  { title: i18n.global.t('none'), value: 'none' },
-  { title: i18n.global.t('all'), value: 'all' },
-  { title: i18n.global.t('client.group'), value: 'group' },
-  { title: i18n.global.t('pages.clients'), value: 'client' },
-]
+interface UsersModelOption {
+  title: string
+  value: string
+  disabled?: boolean
+}
+
+const initUsersModels = computed((): UsersModelOption[] => {
+  const models: UsersModelOption[] = [
+    { title: i18n.global.t('none'), value: 'none' },
+    { title: i18n.global.t('all'), value: 'all' },
+    { title: i18n.global.t('client.group'), value: 'group' },
+    { title: i18n.global.t('pages.clients'), value: 'client' },
+  ]
+  if (props.showPreselected) {
+    const count = props.preselectedCount ?? 0
+    models.push({
+      title: i18n.global.t('bulk.selectedScope', { n: count }),
+      value: 'preselected',
+      disabled: count === 0,
+    })
+  }
+  return models
+})
 
 const clientNames = computed(() => props.clients.map(c => { return { title: c.name, value: c.id } }))
 

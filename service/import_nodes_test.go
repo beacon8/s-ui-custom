@@ -12,6 +12,7 @@ import (
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
+	"github.com/alireza0/s-ui/util"
 )
 
 func setupImportTest(t *testing.T) *model.Inbound {
@@ -103,6 +104,7 @@ func TestImportNodesCreatesNumberedBatch(t *testing.T) {
 		t.Fatalf("clients = %d, want 3", len(clients))
 	}
 	passwords := map[string]bool{}
+	uuids := map[string]bool{}
 	for _, client := range clients {
 		if client.Group != "US-1-3" {
 			t.Errorf("%s group = %q", client.Name, client.Group)
@@ -123,6 +125,16 @@ func TestImportNodesCreatesNumberedBatch(t *testing.T) {
 		_ = json.Unmarshal(client.Inbounds, &inbounds)
 		if len(inbounds) != 1 || inbounds[0] != inbound.Id {
 			t.Errorf("%s inbounds = %v", client.Name, inbounds)
+		}
+		if client.UUID == "" || uuids[client.UUID] {
+			t.Errorf("%s uuid = %q, want a distinct value", client.Name, client.UUID)
+		}
+		uuids[client.UUID] = true
+		for _, protocol := range util.SharedCredentialProtocols {
+			field := util.SharedCredentialField(protocol)
+			if configs[protocol] == nil || configs[protocol][field] != client.UUID {
+				t.Errorf("%s %s.%s does not use the client uuid", client.Name, protocol, field)
+			}
 		}
 	}
 	if len(passwords) != 3 {
@@ -485,34 +497,25 @@ func TestImportPreviewHidesCredentials(t *testing.T) {
 	}
 }
 
-// New clients must not fall back to the old ten-character random string for
-// AnyTLS: the protocol stores its credential in the password field, and a
-// UUID keeps it as unguessable as the VLESS/VMess identities. The shared
-// config also has to keep the Shadowsocks 2022 key lengths Base64 encoded.
-func TestGenerateClientConfigUsesUUIDForAnyTLS(t *testing.T) {
-	config := generateClientConfig()
+// New clients get one shared UUID for the eight protocols; Tuic stays outside
+// the shared group, and Shadowsocks stores the UUID (the method-specific key is
+// derived when the core config and links are generated).
+func TestGenerateClientConfigUsesUnifiedUUID(t *testing.T) {
+	config, uuid := generateClientConfigWithUUID()
 	uuidPattern := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
-	anytls, _ := config["anytls"]["password"].(string)
-	if !uuidPattern.MatchString(anytls) {
-		t.Fatalf("anytls password = %q, want a standard UUID", anytls)
+	if !uuidPattern.MatchString(uuid) {
+		t.Fatalf("uuid = %q, want a standard UUID", uuid)
 	}
-	if anytls == config["vless"]["uuid"] || anytls == config["vmess"]["uuid"] {
-		t.Fatalf("anytls reuses the VLESS/VMess UUID: %q", anytls)
-	}
-	for _, protocol := range []string{"vless", "vmess"} {
-		value, _ := config[protocol]["uuid"].(string)
-		if !uuidPattern.MatchString(value) {
-			t.Errorf("%s uuid = %q, want a standard UUID", protocol, value)
+	for _, protocol := range util.SharedCredentialProtocols {
+		field := util.SharedCredentialField(protocol)
+		if config[protocol][field] != uuid {
+			t.Errorf("%s.%s = %v, want %s", protocol, field, config[protocol][field], uuid)
 		}
 	}
-	for protocol, want := range map[string]int{"shadowsocks": 32, "shadowsocks16": 16} {
-		encoded, _ := config[protocol]["password"].(string)
-		decoded, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil {
-			t.Fatalf("%s password is not Base64: %v", protocol, err)
-		}
-		if len(decoded) != want {
-			t.Errorf("%s key length = %d, want %d", protocol, len(decoded), want)
-		}
+	if config["vless"]["flow"] != "xtls-rprx-vision" {
+		t.Errorf("vless flow changed: %v", config["vless"]["flow"])
+	}
+	if config["tuic"]["uuid"] == uuid {
+		t.Errorf("tuic joined the shared group")
 	}
 }

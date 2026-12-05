@@ -24,8 +24,11 @@ export default defineConfig({
     outDir: 'dist',
     chunkSizeWarningLimit: 2500,
     rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL('./index.html', import.meta.url)),
+        customer: fileURLToPath(new URL('./customer.html', import.meta.url)),
+      },
       output: {
-        codeSplitting: false,
         entryFileNames: getUniqueFileName('assets/[name].js'),
         chunkFileNames: getUniqueFileName('assets/[name].js'),
         assetFileNames: (assetInfo) => {

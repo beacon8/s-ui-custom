@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ func (s *ClientService) getById(id string) (*[]model.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	enrichClientRuntime(client)
 
 	return &client, nil
 }
@@ -41,11 +43,12 @@ func (s *ClientService) GetAll() (*[]model.Client, error) {
 	db := database.GetDB()
 	var clients []model.Client
 	err := db.Model(model.Client{}).
-		Select("`id`, `enable`, `name`, `desc`, `group`, `remark`, `inbounds`, `up`, `down`, `volume`, `expiry`, `created_at`, `online_at`, `max_conns`, `ip_limit`, `up_mbps`, `down_mbps`").
+		Select("`id`, `enable`, `name`, `desc`, `group`, `remark`, `inbounds`, `up`, `down`, `volume`, `expiry`, `created_at`, `online_at`, `max_conns`, `ip_limit`, `up_mbps`, `down_mbps`, `uuid`, `dynamic_down_enabled`, `dynamic_down_threshold_mbps`, `dynamic_down_trigger_seconds`, `dynamic_down_limit_mbps`, `dynamic_down_limit_seconds`").
 		Scan(&clients).Error
 	if err != nil {
 		return nil, err
 	}
+	enrichClientRuntime(clients)
 	return &clients, nil
 }
 
@@ -240,6 +243,77 @@ func (s *ClientService) preserveMissingRatesBulk(tx *gorm.DB, clients []*model.C
 	}
 }
 
+// clientDynamicFieldsPresent reports whether the request carried any field of
+// the dynamic download policy. The policy is one group: callers that predate it
+// omit all five fields and must keep the stored rule, while a caller that sends
+// one of them owns the whole rule.
+func clientDynamicFieldsPresent(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return true
+	}
+	for _, key := range []string{
+		"dynamicDownEnabled",
+		"dynamicDownThresholdMbps",
+		"dynamicDownTriggerSeconds",
+		"dynamicDownLimitMbps",
+		"dynamicDownLimitSeconds",
+	} {
+		if _, ok := fields[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ClientService) preserveMissingDynamicRule(tx *gorm.DB, client *model.Client, raw json.RawMessage) {
+	if clientDynamicFieldsPresent(raw) {
+		return
+	}
+	var existing model.Client
+	if err := tx.Select("id", "dynamic_down_enabled", "dynamic_down_threshold_mbps", "dynamic_down_trigger_seconds", "dynamic_down_limit_mbps", "dynamic_down_limit_seconds").First(&existing, client.Id).Error; err != nil {
+		return
+	}
+	applyDynamicRule(client, dynamicRuleOf(&existing))
+}
+
+func (s *ClientService) preserveMissingDynamicRuleBulk(tx *gorm.DB, clients []*model.Client, data json.RawMessage) {
+	var raws []json.RawMessage
+	if err := json.Unmarshal(data, &raws); err != nil || len(raws) != len(clients) {
+		return
+	}
+	missing := make([]uint, 0, len(clients))
+	missingSet := make(map[uint]bool, len(clients))
+	for i, client := range clients {
+		if !clientDynamicFieldsPresent(raws[i]) {
+			missing = append(missing, client.Id)
+			missingSet[client.Id] = true
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	var rows []model.Client
+	if err := tx.Select("id", "dynamic_down_enabled", "dynamic_down_threshold_mbps", "dynamic_down_trigger_seconds", "dynamic_down_limit_mbps", "dynamic_down_limit_seconds").Where("id IN ?", missing).Find(&rows).Error; err != nil {
+		return
+	}
+	old := make(map[uint]model.Client, len(rows))
+	for _, row := range rows {
+		old[row.Id] = row
+	}
+	for _, client := range clients {
+		if !missingSet[client.Id] {
+			continue
+		}
+		if existing, ok := old[client.Id]; ok {
+			applyDynamicRule(client, dynamicRuleOf(&existing))
+		}
+	}
+}
+
 // validateClientName rejects empty names and globally duplicate names,
 // then stores the trimmed name back on the client.
 func (s *ClientService) validateClientName(tx *gorm.DB, client *model.Client) error {
@@ -278,6 +352,18 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		}
 		if act == "edit" {
 			s.preserveMissingRates(tx, &client, data)
+			s.preserveMissingDynamicRule(tx, &client, data)
+			s.preserveMissingUUID(tx, &client, data)
+		} else if strings.TrimSpace(client.UUID) == "" {
+			client.UUID = util.NewUUID()
+		}
+		if err = normalizeUnifiedUUID(&client); err != nil {
+			return nil, err
+		}
+		if act == "new" {
+			if err = fillMissingUnifiedCredential(&client); err != nil {
+				return nil, err
+			}
 		}
 		if client.MaxConns < 0 {
 			client.MaxConns = 0
@@ -289,6 +375,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			s.preserveMissingIPLimit(tx, &client, data)
 		}
 		if err = validateClientRates(&client); err != nil {
+			return nil, err
+		}
+		if err = validateDynamicRule(dynamicRuleOf(&client)); err != nil {
 			return nil, err
 		}
 		if err = setConfigIdentity(&client); err != nil {
@@ -340,6 +429,18 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			if err = validateClientRates(client); err != nil {
 				return nil, err
 			}
+			if err = validateDynamicRule(dynamicRuleOf(client)); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(client.UUID) == "" {
+				client.UUID = util.NewUUID()
+			}
+			if err = normalizeUnifiedUUID(client); err != nil {
+				return nil, err
+			}
+			if err = fillMissingUnifiedCredential(client); err != nil {
+				return nil, err
+			}
 			if seen[client.Name] {
 				return nil, common.NewErrorf("duplicate client name %q in request", client.Name)
 			}
@@ -363,14 +464,39 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			return nil, err
 		}
 	case "editbulk":
+		// The limits dialog sends a field-level object; older callers (and the
+		// inbound add/remove actions) still send a full client array.
+		if trimmed := bytes.TrimSpace(data); len(trimmed) > 0 && trimmed[0] == '{' {
+			return s.bulkEditPartial(tx, trimmed)
+		}
 		var clients []*model.Client
 		err = json.Unmarshal(data, &clients)
 		if err != nil {
 			return nil, err
 		}
 		s.preserveMissingRatesBulk(tx, clients, data)
+		s.preserveMissingDynamicRuleBulk(tx, clients, data)
+		s.preserveMissingUUIDBulk(tx, clients, data)
 		seen := make(map[string]bool, len(clients))
+		seenIds := make(map[uint]bool, len(clients))
 		for _, client := range clients {
+			// GORM's Save would insert a missing row. A bulk edit must only
+			// touch clients that still exist, otherwise a user deleted in
+			// another tab would be resurrected by a stale selection.
+			if client.Id == 0 {
+				return nil, common.NewErrorf("client id is required for bulk edit")
+			}
+			if seenIds[client.Id] {
+				return nil, common.NewErrorf("duplicate client id %d in request", client.Id)
+			}
+			seenIds[client.Id] = true
+			var exists int64
+			if err = tx.Model(&model.Client{}).Where("id = ?", client.Id).Count(&exists).Error; err != nil {
+				return nil, err
+			}
+			if exists == 0 {
+				return nil, common.NewErrorf("client %q no longer exists", client.Name)
+			}
 			if err = s.validateClientName(tx, client); err != nil {
 				return nil, err
 			}
@@ -381,6 +507,12 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 				client.IPLimit = 0
 			}
 			if err = validateClientRates(client); err != nil {
+				return nil, err
+			}
+			if err = validateDynamicRule(dynamicRuleOf(client)); err != nil {
+				return nil, err
+			}
+			if err = normalizeUnifiedUUID(client); err != nil {
 				return nil, err
 			}
 			if seen[client.Name] {
@@ -414,6 +546,152 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 	}
 
 	return inboundIds, nil
+}
+
+// bulkClientEdit is the field-level editbulk payload. Absent limit fields keep
+// the stored value, an explicit 0 clears the limit, and addDays/addVolume are
+// applied to the value read inside the same transaction.
+type bulkClientEdit struct {
+	Ids         []uint           `json:"ids"`
+	AddDays     int64            `json:"addDays"`
+	AddVolume   int64            `json:"addVolume"` // GB
+	MaxConns    *int             `json:"maxConns"`
+	IPLimit     *int             `json:"ipLimit"`
+	UpMbps      *int             `json:"upMbps"`
+	DownMbps    *int             `json:"downMbps"`
+	Enable      *bool            `json:"enable"`
+	DynamicDown *bulkDynamicDown `json:"dynamicDown"`
+}
+
+// bulkDynamicDown expresses the three intents of the bulk dialog: omitted means
+// keep each client's policy; enabled=true replaces it with the given full rule;
+// enabled=false releases any running temporary cap.
+type bulkDynamicDown struct {
+	Enabled        bool `json:"enabled"`
+	ThresholdMbps  int  `json:"thresholdMbps"`
+	TriggerSeconds int  `json:"triggerSeconds"`
+	LimitMbps      int  `json:"limitMbps"`
+	LimitSeconds   int  `json:"limitSeconds"`
+}
+
+func (d *bulkDynamicDown) rule() DynamicDownRule {
+	return DynamicDownRule{
+		Enabled:        d.Enabled,
+		ThresholdMbps:  d.ThresholdMbps,
+		TriggerSeconds: d.TriggerSeconds,
+		LimitMbps:      d.LimitMbps,
+		LimitSeconds:   d.LimitSeconds,
+	}
+}
+
+const (
+	maxBulkAddDays = 36500     // 100 years
+	maxBulkAddGB   = 1_000_000 // keeps the byte conversion inside int64
+)
+
+// bulkEditPartial updates only the fields the administrator filled in. Reading
+// and writing each row inside one transaction means a renewal saved by another
+// window between opening the dialog and saving is kept, instead of being
+// overwritten by a stale full-record copy.
+func (s *ClientService) bulkEditPartial(tx *gorm.DB, data json.RawMessage) ([]uint, error) {
+	var req bulkClientEdit
+	if err := json.Unmarshal(data, &req); err != nil {
+		return nil, err
+	}
+	if len(req.Ids) == 0 {
+		return nil, common.NewErrorf("no clients selected for bulk edit")
+	}
+	if req.AddDays > maxBulkAddDays || req.AddDays < -maxBulkAddDays {
+		return nil, common.NewErrorf("addDays must be between -%d and %d", maxBulkAddDays, maxBulkAddDays)
+	}
+	if req.AddVolume > maxBulkAddGB || req.AddVolume < -maxBulkAddGB {
+		return nil, common.NewErrorf("addVolume must be between -%d and %d GB", maxBulkAddGB, maxBulkAddGB)
+	}
+	clampLimit := func(v *int) *int {
+		if v == nil {
+			return nil
+		}
+		n := *v
+		if n < 0 {
+			n = 0
+		}
+		return &n
+	}
+	req.MaxConns = clampLimit(req.MaxConns)
+	req.IPLimit = clampLimit(req.IPLimit)
+	req.UpMbps = clampLimit(req.UpMbps)
+	req.DownMbps = clampLimit(req.DownMbps)
+	if req.UpMbps != nil && int64(*req.UpMbps) > rateconv.MaxMbps {
+		return nil, common.NewErrorf("upMbps must not exceed %d", rateconv.MaxMbps)
+	}
+	if req.DownMbps != nil && int64(*req.DownMbps) > rateconv.MaxMbps {
+		return nil, common.NewErrorf("downMbps must not exceed %d", rateconv.MaxMbps)
+	}
+	// The whole batch shares one policy, so it is validated once before any
+	// row is touched. A nil pointer means "keep"; enabled=false is a valid
+	// explicit release.
+	if req.DynamicDown != nil {
+		if err := validateDynamicRule(req.DynamicDown.rule()); err != nil {
+			return nil, err
+		}
+	}
+
+	seen := make(map[uint]bool, len(req.Ids))
+	clients := make([]*model.Client, 0, len(req.Ids))
+	for _, id := range req.Ids {
+		if id == 0 {
+			return nil, common.NewErrorf("client id is required for bulk edit")
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		var client model.Client
+		if err := tx.First(&client, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, common.NewErrorf("client #%d no longer exists", id)
+			}
+			return nil, err
+		}
+		if req.MaxConns != nil {
+			client.MaxConns = *req.MaxConns
+		}
+		if req.IPLimit != nil {
+			client.IPLimit = *req.IPLimit
+		}
+		if req.UpMbps != nil {
+			client.UpMbps = *req.UpMbps
+		}
+		if req.DownMbps != nil {
+			client.DownMbps = *req.DownMbps
+		}
+		if req.Enable != nil {
+			client.Enable = *req.Enable
+		}
+		if req.DynamicDown != nil {
+			if req.DynamicDown.Enabled {
+				applyDynamicRule(&client, req.DynamicDown.rule())
+			} else {
+				// Keep the parameters for a later re-enable, but release the
+				// running cap on the next runtime sync.
+				client.DynamicDownEnabled = false
+			}
+		}
+		if req.AddDays != 0 && client.Expiry > 0 {
+			client.Expiry += req.AddDays * 86400
+		}
+		if req.AddVolume != 0 && client.Volume > 0 {
+			client.Volume += req.AddVolume * (1024 * 1024 * 1024)
+		}
+		if err := validateClientRates(&client); err != nil {
+			return nil, err
+		}
+		clients = append(clients, &client)
+	}
+	if err := tx.Save(clients).Error; err != nil {
+		return nil, err
+	}
+	return nil, nil
 }
 
 // clientDeleteIDs normalizes the single-id and bulk-id payloads used by the

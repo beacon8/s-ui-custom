@@ -94,6 +94,16 @@ func (a *APIv2Handler) postHandler(c *gin.Context) {
 		a.ApiService.RenameSubscriptionGroup(c)
 	case "removeSubscriptionMember":
 		a.ApiService.RemoveSubscriptionMember(c)
+	case "setSubscriptionCustomerName":
+		a.ApiService.SetSubscriptionCustomerName(c)
+	case "saveRelayPlan":
+		a.ApiService.SaveRelayPlan(c)
+	case "deleteRelayPlan":
+		a.ApiService.DeleteRelayPlan(c)
+	case "saveInboundRelay":
+		a.ApiService.SaveInboundRelay(c)
+	case "assignRelayPlan":
+		a.ApiService.AssignRelayPlan(c)
 	case "enableClientSubscription":
 		a.ApiService.EnableClientSubscription(c)
 	default:
@@ -151,8 +161,14 @@ func (a *APIv2Handler) getHandler(c *gin.Context) {
 		a.ApiService.GetImportBatch(c, a.tokenUsername(c))
 	case "subscriptionGroups":
 		a.ApiService.GetSubscriptionGroups(c)
+	case "searchSubscriptionMembers":
+		a.ApiService.SearchSubscriptionMembers(c)
 	case "subscriptionGroup":
 		a.ApiService.GetSubscriptionGroup(c)
+	case "relayPlans":
+		a.ApiService.GetRelayPlans(c)
+	case "relayBindings":
+		a.ApiService.GetRelayBindings(c)
 	default:
 		jsonMsg(c, "failed", common.NewError("unknown action: ", action))
 	}

@@ -42,11 +42,22 @@ func (a *APP) Init() error {
 	// Init Setting
 	a.SettingService.GetAllSetting()
 
+	// Older subscription rows predate the 22-character capability URL. Fill
+	// their short codes once, before any page or subscription link is served.
+	if err := service.EnsureSubscriptionShortCodes(); err != nil {
+		return err
+	}
+
 	a.core = core.NewCore()
 
 	a.cronJob = cronjob.NewCronJob()
 	a.webServer = web.NewServer()
 	a.subServer = sub.NewServer()
+	if page, err := web.CustomerPage(); err == nil {
+		if assets, err := web.StaticAssets(); err == nil {
+			a.subServer.SetCustomerAssets(page, assets)
+		}
+	}
 
 	a.configService = service.NewConfigService(a.core)
 

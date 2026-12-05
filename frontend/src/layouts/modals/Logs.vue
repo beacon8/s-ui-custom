@@ -7,11 +7,11 @@
     :footer="null"
     @cancel="model.visible = false"
   >
-    <a-form layout="vertical">
-      <a-row
-        :gutter="[12, 12]"
-        align="bottom"
-      >
+    <a-form
+      layout="vertical"
+      class="log-filter"
+    >
+      <a-row :gutter="[12, 12]">
         <a-col
           :xs="24"
           :sm="12"
@@ -55,16 +55,19 @@
           </a-form-item>
         </a-col>
         <a-col flex="none">
-          <a-button
-            type="default"
-            :aria-label="$t('actions.update')"
-            :loading="loading"
-            @click="loadData"
-          >
-            <template #icon>
-              <AppIcon name="refresh" />
-            </template>
-          </a-button>
+          <!-- 占位的标签行让刷新按钮与下拉框按控件本身对齐，而不是按整列底部对齐 -->
+          <a-form-item label=" ">
+            <a-button
+              type="default"
+              :aria-label="$t('actions.update')"
+              :loading="loading"
+              @click="loadData"
+            >
+              <template #icon>
+                <AppIcon name="refresh" />
+              </template>
+            </a-button>
+          </a-form-item>
         </a-col>
       </a-row>
     </a-form>
@@ -130,6 +133,10 @@ async function loadData() {
 </script>
 
 <style scoped>
+.log-filter :deep(.ant-form-item) {
+  margin-bottom: 0;
+}
+
 .log-lines {
   margin: 0;
   padding: .5rem;

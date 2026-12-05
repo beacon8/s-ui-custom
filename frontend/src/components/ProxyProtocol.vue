@@ -4,17 +4,38 @@
     :title="$t('in.proxyProtocol')"
     style="margin-top: 12px;"
   >
-    <a-flex
-      align="center"
-      gap="small"
+    <a-form-item
+      :label="$t('in.proxyProtocolMode')"
+      style="margin-bottom: 12px;"
     >
-      <a-switch v-model:checked="enabled" />
-      <span>{{ $t('in.proxyProtocolEnable') }}</span>
-    </a-flex>
-    <div
-      v-if="enabled"
-      style="margin-top: 12px;"
-    >
+      <a-radio-group
+        v-model:value="mode"
+        button-style="solid"
+      >
+        <a-radio-button value="off">
+          {{ $t('in.proxyProtocolModeOff') }}
+        </a-radio-button>
+        <a-radio-button value="strict">
+          {{ $t('in.proxyProtocolModeStrict') }}
+        </a-radio-button>
+        <a-radio-button value="auto">
+          {{ $t('in.proxyProtocolModeAuto') }}
+        </a-radio-button>
+      </a-radio-group>
+      <div
+        v-if="mode === 'auto'"
+        class="proxy-hint"
+      >
+        {{ $t('in.proxyProtocolAutoHint') }}
+      </div>
+      <div
+        v-else-if="mode === 'strict'"
+        class="proxy-hint"
+      >
+        {{ $t('in.proxyProtocolStrictHint') }}
+      </div>
+    </a-form-item>
+    <template v-if="mode !== 'off'">
       <a-form-item
         :label="$t('in.proxyProtocolTrusted')"
         :extra="$t('in.proxyProtocolTrustedHint')"
@@ -26,6 +47,12 @@
           :token-separators="[',', ' ']"
           style="width: 100%;"
         />
+        <div
+          v-if="trustsAllSources"
+          class="proxy-hint is-warning"
+        >
+          {{ $t('in.proxyProtocolTrustAllHint') }}
+        </div>
       </a-form-item>
       <a-form-item
         :label="$t('in.proxyProtocolTimeout')"
@@ -47,7 +74,7 @@
         :message="$t('in.proxyProtocolEmpty')"
         style="margin-top: 12px;"
       />
-    </div>
+    </template>
   </a-card>
 </template>
 
@@ -55,13 +82,8 @@
 /* eslint-disable vue/no-mutating-props -- the inbound form is one object edited in place by every section, like Listen/Transport */
 import { defineComponent } from 'vue'
 import type { PropType } from 'vue'
-import type { Inbound, ProxyProtocol } from '@/types/inbounds'
-
-const defaults = (source?: ProxyProtocol): ProxyProtocol => ({
-  enabled: source?.enabled ?? false,
-  trustedCidrs: source?.trustedCidrs ?? [],
-  headerTimeout: source?.headerTimeout && source.headerTimeout > 0 ? source.headerTimeout : 5,
-})
+import type { Inbound, ProxyProtocolMode } from '@/types/inbounds'
+import { proxyProtocolDefaults, proxyProtocolMode, trustsAllIPv4 } from '@/utils/proxyProtocol'
 
 export default defineComponent({
   name: 'ProxyProtocolOptions',
@@ -69,12 +91,16 @@ export default defineComponent({
     data: { type: Object as PropType<Inbound>, required: true },
   },
   computed: {
-    enabled: {
-      get(): boolean {
-        return this.data.proxyProtocol?.enabled ?? false
+    mode: {
+      get(): ProxyProtocolMode {
+        return proxyProtocolMode(this.data.proxyProtocol)
       },
-      set(value: boolean) {
-        this.data.proxyProtocol = { ...defaults(this.data.proxyProtocol), enabled: value }
+      set(value: ProxyProtocolMode) {
+        this.data.proxyProtocol = {
+          ...proxyProtocolDefaults(this.data.proxyProtocol),
+          mode: value,
+          enabled: value !== 'off',
+        }
       },
     },
     trustedCidrs: {
@@ -82,18 +108,35 @@ export default defineComponent({
         return this.data.proxyProtocol?.trustedCidrs ?? []
       },
       set(value: string[]) {
-        this.data.proxyProtocol = { ...defaults(this.data.proxyProtocol), trustedCidrs: value }
+        this.data.proxyProtocol = { ...proxyProtocolDefaults(this.data.proxyProtocol), trustedCidrs: value }
       },
     },
     headerTimeout: {
       get(): number {
-        return this.data.proxyProtocol?.headerTimeout && this.data.proxyProtocol.headerTimeout > 0 ? this.data.proxyProtocol.headerTimeout : 5
+        return this.data.proxyProtocol?.headerTimeout && this.data.proxyProtocol.headerTimeout > 0
+          ? this.data.proxyProtocol.headerTimeout
+          : 5
       },
       set(value: number | null) {
         const timeout = value && value > 0 ? Math.floor(value) : 5
-        this.data.proxyProtocol = { ...defaults(this.data.proxyProtocol), headerTimeout: timeout }
+        this.data.proxyProtocol = { ...proxyProtocolDefaults(this.data.proxyProtocol), headerTimeout: timeout }
       },
+    },
+    trustsAllSources(): boolean {
+      return trustsAllIPv4(this.trustedCidrs)
     },
   },
 })
 </script>
+
+<style scoped>
+.proxy-hint {
+  margin-top: 6px;
+  color: rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.proxy-hint.is-warning {
+  color: #b45309;
+}
+</style>

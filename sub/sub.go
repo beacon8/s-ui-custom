@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"strconv"
@@ -28,6 +29,9 @@ type Server struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 
+	customerPage   []byte
+	customerAssets fs.FS
+
 	service.SettingService
 }
 
@@ -39,6 +43,14 @@ func NewServer() *Server {
 	}
 }
 
+// SetCustomerAssets installs the Vite-built public page. The page is optional
+// so `go test ./sub` and a source-only run still work; production builds call
+// this from app.Init.
+func (s *Server) SetCustomerAssets(page []byte, assets fs.FS) {
+	s.customerPage = page
+	s.customerAssets = assets
+}
+
 func (s *Server) initRouter() (*gin.Engine, error) {
 	if config.IsDebug() {
 		gin.SetMode(gin.DebugMode)
@@ -48,7 +60,9 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		gin.SetMode(gin.ReleaseMode)
 	}
 
-	engine := gin.Default()
+	engine := gin.New()
+	engine.Use(gin.Recovery())
+	engine.Use(subscriptionLogger())
 	engine.Use(gzip.Gzip(gzip.DefaultCompression))
 
 	customHeadersStr, err := s.SettingService.GetSubCustomHeaders()
@@ -78,8 +92,16 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		engine.Use(middleware.DomainValidator(subDomain))
 	}
 
+	if s.customerAssets != nil {
+		engine.StaticFS(strings.TrimRight(subPath, "/")+"/assets", http.FS(s.customerAssets))
+	}
+
 	g := engine.Group(subPath)
-	NewSubHandler(g)
+	if s.customerPage != nil && s.customerAssets != nil {
+		NewSubHandler(g, CustomerAssets{Page: s.customerPage, Assets: s.customerAssets})
+	} else {
+		NewSubHandler(g)
+	}
 
 	return engine, nil
 }

@@ -33,6 +33,20 @@ export interface Client {
   ipLimit?: number
   upMbps?: number
   downMbps?: number
+  // Common credential for the eight shared protocols. Empty means a legacy
+  // client that still keeps its per-protocol credentials.
+  uuid?: string
+  // Dynamic download policy. All four parameters are stored even while the
+  // feature is off, so turning it back on does not need the numbers retyped.
+  dynamicDownEnabled?: boolean
+  dynamicDownThresholdMbps?: number
+  dynamicDownTriggerSeconds?: number
+  dynamicDownLimitMbps?: number
+  dynamicDownLimitSeconds?: number
+  // Read-only runtime view: the temporary cap currently in force.
+  dynamicDownActive?: boolean
+  dynamicDownRemaining?: number
+  effectiveDownMbps?: number
 }
 
 const defaultClient: Client = {
@@ -60,6 +74,15 @@ const defaultClient: Client = {
   ipLimit: 0,
   upMbps: 0,
   downMbps: 0,
+  uuid: "",
+  dynamicDownEnabled: false,
+  dynamicDownThresholdMbps: 0,
+  dynamicDownTriggerSeconds: 0,
+  dynamicDownLimitMbps: 0,
+  dynamicDownLimitSeconds: 0,
+  dynamicDownActive: false,
+  dynamicDownRemaining: 0,
+  effectiveDownMbps: 0,
 }
 
 // Per-protocol client credentials, keyed by protocol. Which fields a protocol
@@ -70,6 +93,39 @@ type Config = {
     username?: string
     [key: string]: unknown
   }
+}
+
+export const UNIFIED_CREDENTIAL_PROTOCOLS = [
+  "shadowsocks",
+  "shadowsocks16",
+  "shadowtls",
+  "vmess",
+  "vless",
+  "anytls",
+  "trojan",
+  "hysteria",
+] as const
+
+export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+export function isCanonicalUuid(value: string): boolean {
+  return UUID_PATTERN.test(value.trim().toLowerCase())
+}
+
+// applyUnifiedUuid writes the one shared credential into the eight protocol
+// configs. Names, VLESS Flow, Tuic and Hysteria2 are intentionally untouched.
+export function applyUnifiedUuid(configs: Config, uuid: string): Config {
+  for (const protocol of UNIFIED_CREDENTIAL_PROTOCOLS) {
+    const fields = configs[protocol] ?? (configs[protocol] = {})
+    if (protocol === "vmess" || protocol === "vless") {
+      fields.uuid = uuid
+    } else if (protocol === "hysteria") {
+      fields.auth_str = uuid
+    } else {
+      fields.password = uuid
+    }
+  }
+  return configs
 }
 
 export function updateConfigs(configs: Config, newUserName: string): Config {
@@ -86,59 +142,71 @@ export function updateConfigs(configs: Config, newUserName: string): Config {
   return configs
 }
 
-export function shuffleConfigs(configs: Config, key?: string) {
-  const keys = key ? [key] : Object.keys(configs)
-  keys.forEach(k => {
-    switch (k) {
-      case "mixed":
-      case "socks":
-      case "http":
-      case "trojan":
-      case "naive":
-      case "hysteria2":
-        configs[k].password = RandomUtil.randomSeq(10)
-        break
-      case "anytls":
-        // AnyTLS stores its credential in the password field; a UUID is a
-        // valid password and keeps new clients unpredictable by default.
-        configs[k].password = RandomUtil.randomUUID()
-        break
-      case "shadowsocks":
-        configs[k].password = RandomUtil.randomShadowsocksPassword(32)
-        break
-      case "shadowsocks16":
-        configs[k].password = RandomUtil.randomShadowsocksPassword(16)
-        break
-      case "shadowtls":
-        configs[k].password = RandomUtil.randomShadowsocksPassword(32)
-        break
-      case "hysteria":
-        configs[k].auth_str = RandomUtil.randomSeq(10)
-        break
-      case "snell":
-        configs[k].userkey = RandomUtil.randomSeq(32)
-        break
-      case "tuic":
-        configs[k].password = RandomUtil.randomSeq(10)
-        configs[k].uuid = RandomUtil.randomUUID()
-        break
-      case "vmess":
-      case "vless":
-        configs[k].uuid = RandomUtil.randomUUID()
-        break
+export function shuffleConfigs(configs: Config, key?: string): string | undefined {
+  // "Reset all" unifies the eight UUID protocols on one fresh value while
+  // still rotating every unrelated protocol. A per-protocol reset stays local.
+  if (!key) {
+    const uuid = RandomUtil.randomUUID()
+    applyUnifiedUuid(configs, uuid)
+    for (const k of Object.keys(configs)) {
+      if ((UNIFIED_CREDENTIAL_PROTOCOLS as readonly string[]).includes(k)) continue
+      switch (k) {
+        case "mixed":
+        case "socks":
+        case "http":
+        case "naive":
+        case "hysteria2":
+          configs[k].password = RandomUtil.randomSeq(10)
+          break
+        case "snell":
+          configs[k].userkey = RandomUtil.randomSeq(32)
+          break
+        case "tuic":
+          configs[k].password = RandomUtil.randomSeq(10)
+          configs[k].uuid = RandomUtil.randomUUID()
+          break
+      }
     }
-  })
+    return uuid
+  }
+
+  switch (key) {
+    case "mixed":
+    case "socks":
+    case "http":
+    case "naive":
+    case "hysteria2":
+      configs[key].password = RandomUtil.randomSeq(10)
+      break
+    case "shadowtls":
+    case "trojan":
+    case "anytls":
+    case "shadowsocks":
+    case "shadowsocks16":
+      configs[key].password = RandomUtil.randomUUID()
+      break
+    case "hysteria":
+      configs[key].auth_str = RandomUtil.randomUUID()
+      break
+    case "snell":
+      configs[key].userkey = RandomUtil.randomSeq(32)
+      break
+    case "tuic":
+      configs[key].password = RandomUtil.randomSeq(10)
+      configs[key].uuid = RandomUtil.randomUUID()
+      break
+    case "vmess":
+    case "vless":
+      configs[key].uuid = RandomUtil.randomUUID()
+      break
+  }
 }
 
 export function randomConfigs(user: string): Config {
   const mixedPassword = RandomUtil.randomSeq(10)
-  const ssPassword16 = RandomUtil.randomShadowsocksPassword(16)
-  const ssPassword32 = RandomUtil.randomShadowsocksPassword(32)
   const uuid = RandomUtil.randomUUID()
-  // AnyTLS uses the password field; a separate UUID keeps one leaked value
-  // from authenticating another protocol.
-  const anytlsPassword = RandomUtil.randomUUID()
-  return {
+  const tuicUuid = RandomUtil.randomUUID()
+  const configs: Config = {
     mixed: {
       username: user,
       password: mixedPassword,
@@ -153,15 +221,15 @@ export function randomConfigs(user: string): Config {
     },
     shadowsocks: {
       name: user,
-      password: ssPassword32,
+      password: uuid,
     },
     shadowsocks16: {
       name: user,
-      password: ssPassword16,
+      password: uuid,
     },
     shadowtls: {
       name: user,
-      password: ssPassword32,
+      password: uuid,
     },
     vmess: {
       name: user,
@@ -175,11 +243,11 @@ export function randomConfigs(user: string): Config {
     },
     anytls: {
       name: user,
-      password: anytlsPassword,
+      password: uuid,
     },
     trojan: {
       name: user,
-      password: mixedPassword,
+      password: uuid,
     },
     naive: {
       username: user,
@@ -187,7 +255,7 @@ export function randomConfigs(user: string): Config {
     },
     hysteria: {
       name: user,
-      auth_str: mixedPassword,
+      auth_str: uuid,
     },
     snell: {
       name: user,
@@ -195,7 +263,7 @@ export function randomConfigs(user: string): Config {
     },
     tuic: {
       name: user,
-      uuid: uuid,
+      uuid: tuicUuid,
       password: mixedPassword,
     },
     hysteria2: {
@@ -203,6 +271,7 @@ export function randomConfigs(user: string): Config {
       password: mixedPassword,
     },
   }
+  return applyUnifiedUuid(configs, uuid)
 }
 
 export function createClient<T extends Client>(json?: Partial<T>): Client {
@@ -212,6 +281,15 @@ export function createClient<T extends Client>(json?: Partial<T>): Client {
 
   // Add missing config
   defaultObject.config = { ...randomConfigs(defaultObject.name), ...defaultObject.config }
-  
+
+  // Existing clients must keep their legacy credentials until the operator
+  // explicitly unifies them. A new client gets one UUID for the shared group.
+  const existing = json?.id !== undefined && Number(json.id) > 0
+  if (!existing && !defaultObject.uuid) {
+    const candidate = String(defaultObject.config.vmess?.uuid ?? "")
+    const uuid = isCanonicalUuid(candidate) ? candidate.toLowerCase() : RandomUtil.randomUUID()
+    defaultObject.uuid = uuid
+    applyUnifiedUuid(defaultObject.config, uuid)
+  }
   return defaultObject
 }

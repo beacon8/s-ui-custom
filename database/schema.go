@@ -34,6 +34,8 @@ func schema() []table {
 		{"import_batches", &model.ImportBatch{}, copyRows[model.ImportBatch]},
 		{"subscription_groups", &model.SubscriptionGroup{}, copyRows[model.SubscriptionGroup]},
 		{"subscription_members", &model.SubscriptionMember{}, copyRows[model.SubscriptionMember]},
+		{"relay_plans", &model.RelayPlan{}, copyRows[model.RelayPlan]},
+		{"subscription_relay_bindings", &model.SubscriptionRelayBinding{}, copyRows[model.SubscriptionRelayBinding]},
 	}
 }
 

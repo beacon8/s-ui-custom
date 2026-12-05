@@ -228,6 +228,20 @@
                 <span class="export-line-title">{{ $t('in.exportLine') }} #{{ index + 1 }}</span>
                 <a-button
                   type="text"
+                  size="small"
+                  :disabled="index === 0"
+                  :aria-label="$t('in.moveUp')"
+                  @click="moveAddr(index, -1)"
+                >↑</a-button>
+                <a-button
+                  type="text"
+                  size="small"
+                  :disabled="index === (inbound.addrs?.length ?? 1) - 1"
+                  :aria-label="$t('in.moveDown')"
+                  @click="moveAddr(index, 1)"
+                >↓</a-button>
+                <a-button
+                  type="text"
                   danger
                   size="small"
                   :aria-label="$t('actions.del')"
@@ -244,6 +258,7 @@
               <AddrVue
                 :addr="addr"
                 :has-tls="HasTls.includes(inbound.type)"
+                :name-error="addrNameError(addr)"
                 :server-error="addrServerError(addr)"
                 :port-error="addrPortError(addr)"
               />
@@ -282,6 +297,29 @@
                 </div>
               </template>
             </div>
+            <a-divider style="margin: 14px 0 10px;" />
+            <a-flex
+              v-if="id > 0"
+              justify="end"
+              gap="small"
+              wrap
+            >
+              <a-button
+                :loading="relaySaving"
+                :disabled="!addrsValid"
+                @click="saveAsRelayPlan"
+              >
+                {{ $t('in.saveRelayPlan') }}
+              </a-button>
+              <a-button
+                type="primary"
+                :loading="relaySaving"
+                :disabled="!addrsValid"
+                @click="saveInboundRelayDefaults"
+              >
+                {{ $t('in.saveInboundRelay') }}
+              </a-button>
+            </a-flex>
           </a-card>
         </div>
       </a-form>
@@ -311,6 +349,7 @@
 <script lang="ts">
 import { PropType } from 'vue'
 import { InTypes, createInbound, Addr, ShadowTLS } from '@/types/inbounds'
+import { newInboundProxyProtocol, proxyProtocolDefaults, proxyProtocolMode } from '@/utils/proxyProtocol'
 import { tls } from '@/types/tls'
 import DocLink from '@/components/DocLink.vue'
 import RandomUtil from '@/plugins/randomUtil'
@@ -336,6 +375,9 @@ import ProxyProtocolOptions from '@/components/ProxyProtocol.vue'
 import AddrVue from '@/components/Addr.vue'
 import OutJsonVue from '@/components/OutJson.vue'
 import Data from '@/store/modules/data'
+import HttpUtils from '@/plugins/httputil'
+import { i18n } from '@/locales'
+import { push } from 'notivue'
 import { confirmDiscard } from '@/composables/useUnsavedGuard'
 export default {
   components: {
@@ -357,6 +399,7 @@ export default {
       inbound: createInbound("direct",{ id:0, "tag": "" }),
       title: "add",
       loading: false,
+      relaySaving: false,
       initialSnapshot: '',
       side: "s",
       inTypes: InTypes,
@@ -452,11 +495,11 @@ export default {
       if (this.OnlyTLS.includes(this.inbound.type) && this.inbound.tls_id == 0) return false
       if (!this.addrsValid) return false
       const proxyProtocol = this.inbound.proxyProtocol
-      if (proxyProtocol?.enabled && (proxyProtocol.trustedCidrs?.length ?? 0) === 0) return false
+      if (proxyProtocolMode(proxyProtocol) !== 'off' && (proxyProtocol?.trustedCidrs?.length ?? 0) === 0) return false
       return true
     },
     addrsValid(): boolean {
-      return (this.inbound?.addrs ?? []).every(addr => !this.addrServerError(addr) && !this.addrPortError(addr))
+      return (this.inbound?.addrs ?? []).every(addr => !this.addrNameError(addr) && !this.addrServerError(addr) && !this.addrPortError(addr))
     },
     exportDefaultHint(): string {
       return this.$t('in.exportDefaultHint', { port: this.inbound?.listen_port ?? '-' })
@@ -496,8 +539,17 @@ export default {
       this.loading = true
       const inboundArray = await Data().loadInbounds([id])
       this.inbound = inboundArray[0]
+      this.inbound.addrs = (this.inbound.addrs ?? []).map((addr, index) => ({
+        ...addr,
+        remark: String(addr.remark ?? '').trim().replace(/^-/, '') || `${i18n.global.t('in.lineName')} ${index + 1}`,
+      }))
       if (this.HasInData.includes(this.inbound.type) && this.inbound.out_json == null) {
         this.inbound.out_json = {}
+      }
+      // Normalize legacy enabled-only rows for display. This does not rewrite
+      // the database until the admin saves the form.
+      if (this.inbound.proxyProtocol) {
+        this.inbound.proxyProtocol = proxyProtocolDefaults(this.inbound.proxyProtocol)
       }
       this.loading = false
       this.initialSnapshot = JSON.stringify(this.inbound)
@@ -530,6 +582,8 @@ export default {
     changeType() {
       if (!this.inbound.listen_port) this.inbound.listen_port = RandomUtil.randomIntRange(10000, 60000)
       const noListen = this.NoListen.includes(this.inbound.type)
+      const supportsProxy = this.ProxyProtocolTypes.includes(this.inbound.type)
+      const previousProxy = this.inbound.proxyProtocol
       // Tag change only in add inbound
       const tag = this.$props.id > 0
         ? this.inbound.tag
@@ -547,6 +601,15 @@ export default {
         delete this.inbound.addrs
         delete this.inbound.out_json
       }
+      if (supportsProxy) {
+        // Only a new inbound starts from auto + 0.0.0.0/0. Editing keeps the
+        // stored policy (or its absence) when the protocol changes.
+        if (this.$props.id === 0) {
+          this.inbound.proxyProtocol = newInboundProxyProtocol()
+        } else if (previousProxy) {
+          this.inbound.proxyProtocol = proxyProtocolDefaults(previousProxy)
+        }
+      }
       this.side = "s"
     },
     formatExportHost(server?: string): string {
@@ -554,8 +617,18 @@ export default {
       if (host.startsWith('[') && host.endsWith(']')) return host
       return host.includes(':') ? `[${host}]` : host
     },
+    addrNameError(addr: Addr): string {
+      return String(addr.remark ?? '').trim() ? '' : this.$t('in.lineNameRequired')
+    },
     addrServerError(addr: Addr): string {
-      return String(addr.server ?? '').trim() ? '' : this.$t('in.exportAddrRequired')
+      const server = String(addr.server ?? '').trim()
+      if (!server) return this.$t('in.exportAddrRequired')
+      const bare = server.replace(/^\[|\]$/g, '')
+      const ipv6 = bare.includes(':') && /^[0-9a-fA-F:.]+$/.test(bare) && (bare.match(/:/g)?.length ?? 0) >= 2
+      if (ipv6) return ''
+      if (bare === 'localhost') return ''
+      const domain = /^(?=.{1,253}$)([a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?\.)*[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?$/
+      return domain.test(bare) ? '' : this.$t('in.exportAddrInvalid')
     },
     addrPortError(addr: Addr): string {
       const port = Number(addr.server_port)
@@ -563,7 +636,57 @@ export default {
     },
     add_addr() {
       if (!this.inbound.addrs) this.inbound.addrs = []
-      this.inbound.addrs.push(<Addr>{ server: location.hostname, server_port: this.inbound.listen_port })
+      this.inbound.addrs.push(<Addr>{ server: location.hostname, server_port: this.inbound.listen_port, remark: `${i18n.global.t('in.lineName')} ${this.inbound.addrs.length + 1}` })
+    },
+    moveAddr(index: number, delta: number) {
+      if (!this.inbound.addrs) return
+      const target = index + delta
+      if (target < 0 || target >= this.inbound.addrs.length) return
+      const rows = this.inbound.addrs
+      ;[rows[index], rows[target]] = [rows[target], rows[index]]
+    },
+    async saveInboundRelayDefaults() {
+      if (!this.addrsValid || this.$props.id <= 0) return
+      this.relaySaving = true
+      try {
+        const msg = await HttpUtils.post('api/saveInboundRelay', {
+          inboundId: this.$props.id,
+          addrs: JSON.stringify(this.inbound.addrs ?? []),
+        })
+        if (msg.success) {
+          push.success({ title: i18n.global.t('success'), message: i18n.global.t('in.savedInboundRelay') })
+          // Mark only the address table as saved; other unsaved fields keep the
+          // dialog dirty instead of being silently treated as persisted.
+          const saved = JSON.parse(this.initialSnapshot || '{}')
+          saved.addrs = this.inbound.addrs
+          this.initialSnapshot = JSON.stringify(saved)
+        }
+      } finally {
+        this.relaySaving = false
+      }
+    },
+    async saveAsRelayPlan() {
+      if (!this.addrsValid) return
+      const suggested = i18n.global.t('in.relayPlanName')
+      const name = window.prompt(i18n.global.t('in.relayPlanPrompt'), suggested)
+      if (!name || !name.trim()) return
+      const entries = (this.inbound.addrs ?? []).map((addr, index) => ({
+        name: String(addr.remark ?? '').trim() || `${i18n.global.t('in.lineName')} ${index + 1}`,
+        server: String(addr.server ?? '').trim(),
+        server_port: Number(addr.server_port),
+      }))
+      this.relaySaving = true
+      try {
+        const msg = await HttpUtils.post('api/saveRelayPlan', {
+          name: name.trim(),
+          entries: JSON.stringify(entries),
+        })
+        if (msg.success) {
+          push.success({ title: i18n.global.t('success'), message: i18n.global.t('in.savedRelayPlan') })
+        }
+      } finally {
+        this.relaySaving = false
+      }
     },
     closeModal() {
       confirmDiscard(this.dirty, () => this.forceClose())

@@ -37,6 +37,8 @@ func seedEveryTable(t *testing.T) {
 		&model.ImportBatch{BatchId: "imp_test", Actor: "admin", IdemKey: "key", Group: "US-1-1", Count: 1, Status: "applied", Request: "{}", Result: "{}"},
 		&model.SubscriptionGroup{SubID: "g_test", Name: "US-1-1", BatchId: "imp_test", TokenEnc: "enc", CreatedAt: 1},
 		&model.SubscriptionMember{GroupId: 1, ClientId: 1, SubID: "c_test", TokenEnc: "enc", CreatedAt: 1},
+		&model.RelayPlan{Name: "relay_test", Entries: json.RawMessage(`[{"name":"line 1","server":"relay.example.com","server_port":20001}]`), CreatedAt: 1, UpdatedAt: 1},
+		&model.SubscriptionRelayBinding{GroupId: 1, InboundId: 1, PlanId: 1, CreatedAt: 1, UpdatedAt: 1},
 	}
 	for _, row := range rows {
 		if err := db.Create(row).Error; err != nil {

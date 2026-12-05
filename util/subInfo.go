@@ -10,7 +10,14 @@ import (
 
 func GetHeaders(client *model.Client, updateInterval int) []string {
 	var headers []string
-	headers = append(headers, fmt.Sprintf("upload=%d; download=%d; total=%d; expire=%d", client.Up, client.Down, client.Volume, client.Expiry))
+	// Customer-facing subscriptions must not disclose upload, download or
+	// quota. Only an explicitly configured expiry is safe to send, and even
+	// then without zero-filled traffic fields that would imply usage data.
+	userinfo := ""
+	if client.Expiry > 0 {
+		userinfo = fmt.Sprintf("expire=%d", client.Expiry)
+	}
+	headers = append(headers, userinfo)
 	headers = append(headers, fmt.Sprintf("%d", updateInterval))
 	// Profile-Title: client remark when set, otherwise the client name.
 	// Neither has any character restriction on the way in, but the title

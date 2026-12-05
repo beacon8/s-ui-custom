@@ -2,12 +2,26 @@ export type OutboundAddressStatus = 'ok' | 'direct' | 'multi' | 'none' | 'split'
 
 // The configured server of the outbound a client is routed to. This is read
 // from the current config, never measured, so it can render immediately.
+export interface OutboundAddressCandidate {
+  outbound?: string
+  ruleIndex: number
+  final?: boolean
+  reject?: boolean
+  rule?: unknown
+}
+
 export interface OutboundAddressEntry {
   status: OutboundAddressStatus
   outbound?: string
   address?: string
   port?: number
   type?: string
+  // Explanation fields from the resolver.
+  reason?: string
+  ruleIndex?: number
+  final?: boolean
+  rule?: unknown
+  candidates?: OutboundAddressCandidate[]
 }
 
 export interface OutboundAddressResponse {

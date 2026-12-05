@@ -101,6 +101,35 @@ func newSubscriptionToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
+// newSubscriptionShortCode returns the 22-character, unpadded Base64URL
+// capability used in customer-facing URLs. It is independent from the token:
+// a short code is the path credential, while older links keep using
+// /<subid>?token= and remain valid until the object is rotated.
+func newSubscriptionShortCode() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func uniqueShortCode(db *gorm.DB, table string) (string, error) {
+	for i := 0; i < 8; i++ {
+		code, err := newSubscriptionShortCode()
+		if err != nil {
+			return "", err
+		}
+		var count int64
+		if err := db.Table(table).Where("short_code = ?", code).Count(&count).Error; err != nil {
+			return "", err
+		}
+		if count == 0 {
+			return code, nil
+		}
+	}
+	return "", common.NewError("unable to allocate a unique subscription short code")
+}
+
 // CreateImportSubscriptions creates the group identity and one personal
 // identity per imported client in the import transaction. It is called once
 // per batch; replay loads the stored IDs instead of creating new rows.
@@ -117,8 +146,12 @@ func CreateImportSubscriptions(tx *gorm.DB, aead cipher.AEAD, batchID, name stri
 	if err != nil {
 		return nil, nil, err
 	}
+	shortCode, err := uniqueShortCode(tx, "subscription_groups")
+	if err != nil {
+		return nil, nil, err
+	}
 	group := &model.SubscriptionGroup{
-		SubID: groupID, Name: name, BatchId: batchID, TokenEnc: enc, CreatedAt: nowUnix(),
+		SubID: groupID, ShortCode: shortCode, Name: name, BatchId: batchID, TokenEnc: enc, CreatedAt: nowUnix(),
 	}
 	if err := tx.Create(group).Error; err != nil {
 		return nil, nil, err
@@ -137,8 +170,12 @@ func CreateImportSubscriptions(tx *gorm.DB, aead cipher.AEAD, batchID, name stri
 		if err != nil {
 			return nil, nil, err
 		}
+		memberShortCode, err := uniqueShortCode(tx, "subscription_members")
+		if err != nil {
+			return nil, nil, err
+		}
 		member := &model.SubscriptionMember{
-			GroupId: group.Id, ClientId: client.Id, SubID: memberID, TokenEnc: memberEnc, CreatedAt: nowUnix(),
+			GroupId: group.Id, ClientId: client.Id, SubID: memberID, ShortCode: memberShortCode, TokenEnc: memberEnc, CreatedAt: nowUnix(),
 		}
 		if err := tx.Create(member).Error; err != nil {
 			return nil, nil, err
@@ -164,6 +201,49 @@ func LoadSubscriptionGroupBySubID(db *gorm.DB, subID string) (*model.Subscriptio
 	var group model.SubscriptionGroup
 	err := db.Where("sub_id = ?", subID).First(&group).Error
 	return &group, err
+}
+
+func LoadSubscriptionGroupByShortCode(db *gorm.DB, shortCode string) (*model.SubscriptionGroup, error) {
+	if db == nil {
+		db = database.GetDB()
+	}
+	var group model.SubscriptionGroup
+	err := db.Where("short_code = ?", shortCode).First(&group).Error
+	return &group, err
+}
+
+// LoadSubscriptionGroupForAccess accepts the new 22-character path code, or
+// the legacy subscription id plus its token. An empty token is never treated
+// as permission to read an arbitrary group.
+func LoadSubscriptionGroupForAccess(db *gorm.DB, credential, token string) (*model.SubscriptionGroup, error) {
+	if token == "" {
+		return LoadSubscriptionGroupByShortCode(db, credential)
+	}
+	group, err := LoadSubscriptionGroupBySubID(db, credential)
+	if err != nil || !CheckSubscriptionToken(group.TokenEnc, token) {
+		return nil, common.NewError("subscription not found")
+	}
+	return group, nil
+}
+
+func LoadSubscriptionMemberByShortCode(db *gorm.DB, shortCode string) (*model.SubscriptionMember, error) {
+	if db == nil {
+		db = database.GetDB()
+	}
+	var member model.SubscriptionMember
+	err := db.Where("short_code = ?", shortCode).First(&member).Error
+	return &member, err
+}
+
+func LoadSubscriptionMemberForAccess(db *gorm.DB, credential, token string) (*model.SubscriptionMember, error) {
+	if token == "" {
+		return LoadSubscriptionMemberByShortCode(db, credential)
+	}
+	member, err := LoadSubscriptionMemberBySubID(db, credential)
+	if err != nil || !CheckSubscriptionToken(member.TokenEnc, token) {
+		return nil, common.NewError("subscription not found")
+	}
+	return member, nil
 }
 
 func LoadSubscriptionMemberBySubID(db *gorm.DB, subID string) (*model.SubscriptionMember, error) {
@@ -238,7 +318,13 @@ func rotateSubscriptionToken(db *gorm.DB, table string, id uint) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if err := db.Table(table).Where("id = ?", id).Update("token_enc", enc).Error; err != nil {
+	shortCode, err := uniqueShortCode(db, table)
+	if err != nil {
+		return "", err
+	}
+	if err := db.Table(table).Where("id = ?", id).Updates(map[string]any{
+		"token_enc": enc, "short_code": shortCode,
+	}).Error; err != nil {
 		return "", err
 	}
 	return token, nil
@@ -312,7 +398,11 @@ func EnsureClientSubscription(clientID uint) (*model.SubscriptionMember, *model.
 		if err != nil {
 			return err
 		}
-		group = &model.SubscriptionGroup{SubID: groupID, Name: client.Name, BatchId: "", TokenEnc: enc, CreatedAt: nowUnix()}
+		shortCode, err := uniqueShortCode(tx, "subscription_groups")
+		if err != nil {
+			return err
+		}
+		group = &model.SubscriptionGroup{SubID: groupID, ShortCode: shortCode, Name: client.Name, BatchId: "", TokenEnc: enc, CreatedAt: nowUnix()}
 		if err := tx.Create(group).Error; err != nil {
 			return err
 		}
@@ -328,7 +418,11 @@ func EnsureClientSubscription(clientID uint) (*model.SubscriptionMember, *model.
 		if err != nil {
 			return err
 		}
-		member = &model.SubscriptionMember{GroupId: group.Id, ClientId: client.Id, SubID: memberID, TokenEnc: memberEnc, CreatedAt: nowUnix()}
+		memberShortCode, err := uniqueShortCode(tx, "subscription_members")
+		if err != nil {
+			return err
+		}
+		member = &model.SubscriptionMember{GroupId: group.Id, ClientId: client.Id, SubID: memberID, ShortCode: memberShortCode, TokenEnc: memberEnc, CreatedAt: nowUnix()}
 		return tx.Create(member).Error
 	})
 	return member, group, err
@@ -347,6 +441,9 @@ func GroupSubscriptionLink(base string, group *model.SubscriptionGroup) (string,
 	if group == nil || group.Revoked {
 		return "", nil
 	}
+	if group.ShortCode != "" {
+		return base + "g/" + group.ShortCode, nil
+	}
 	token, err := DecryptSubscriptionToken(group.TokenEnc)
 	if err != nil {
 		return "", err
@@ -354,15 +451,92 @@ func GroupSubscriptionLink(base string, group *model.SubscriptionGroup) (string,
 	return base + "g/" + group.SubID + "?token=" + token, nil
 }
 
+// GroupViewLink is the browser page for a whole group. It shares the group
+// token with the subscription link, so holding either grants the same scope.
+func GroupViewLink(base string, group *model.SubscriptionGroup) (string, error) {
+	if group == nil || group.Revoked {
+		return "", nil
+	}
+	if group.ShortCode != "" {
+		return base + "view/g/" + group.ShortCode, nil
+	}
+	token, err := DecryptSubscriptionToken(group.TokenEnc)
+	if err != nil {
+		return "", err
+	}
+	return base + "view/g/" + group.SubID + "?token=" + token, nil
+}
+
+// MemberViewLink is the browser page for one client. It only carries that
+// member's token and therefore cannot reveal the rest of the group.
+func MemberViewLink(base string, member *model.SubscriptionMember) (string, error) {
+	if member == nil || member.Revoked {
+		return "", nil
+	}
+	if member.ShortCode != "" {
+		return base + "view/c/" + member.ShortCode, nil
+	}
+	token, err := DecryptSubscriptionToken(member.TokenEnc)
+	if err != nil {
+		return "", err
+	}
+	return base + "view/c/" + member.SubID + "?token=" + token, nil
+}
+
 func MemberSubscriptionLink(base string, member *model.SubscriptionMember) (string, error) {
 	if member == nil || member.Revoked {
 		return "", nil
+	}
+	if member.ShortCode != "" {
+		return base + "c/" + member.ShortCode, nil
 	}
 	token, err := DecryptSubscriptionToken(member.TokenEnc)
 	if err != nil {
 		return "", err
 	}
 	return base + "c/" + member.SubID + "?token=" + token, nil
+}
+
+// EnsureSubscriptionShortCodes backfills rows created before capability URLs
+// existed. It is idempotent and only allocates a code for an empty column.
+func EnsureSubscriptionShortCodes() error {
+	db := database.GetDB()
+	if db == nil {
+		return nil
+	}
+	for _, table := range []string{"subscription_groups", "subscription_members"} {
+		var ids []uint
+		if err := db.Table(table).Where("short_code IS NULL OR short_code = ''").Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		for _, id := range ids {
+			code, err := uniqueShortCode(db, table)
+			if err != nil {
+				return err
+			}
+			if err := db.Table(table).Where("id = ? AND (short_code IS NULL OR short_code = '')", id).
+				Update("short_code", code).Error; err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func SetSubscriptionGroupCustomerName(groupID uint, name string) error {
+	name = strings.TrimSpace(name)
+	if len([]rune(name)) > 80 {
+		return common.NewError("customer name is too long")
+	}
+	return database.GetDB().Model(&model.SubscriptionGroup{}).Where("id = ?", groupID).Update("customer_name", name).Error
+}
+
+func SetSubscriptionMemberCustomerName(memberID uint, name string) error {
+	name = strings.TrimSpace(name)
+	if len([]rune(name)) > 80 {
+		return common.NewError("customer name is too long")
+	}
+	return database.GetDB().Model(&model.SubscriptionMember{}).Where("id = ?", memberID).Update("customer_name", name).Error
 }
 
 // EnrichImportResult adds subscription IDs and (when includeLinks is set) the
@@ -445,9 +619,17 @@ func DeleteClientSubscriptions(tx *gorm.DB, clientIDs []uint) error {
 		if end > len(ids) {
 			end = len(ids)
 		}
-		if err := tx.Where("id in ?", ids[start:end]).
+		var removed []uint
+		if err := tx.Model(model.SubscriptionGroup{}).
+			Where("id IN ?", ids[start:end]).
 			Where("NOT EXISTS (SELECT 1 FROM subscription_members WHERE subscription_members.group_id = subscription_groups.id)").
-			Delete(&model.SubscriptionGroup{}).Error; err != nil {
+			Pluck("id", &removed).Error; err != nil {
+			return err
+		}
+		if err := CleanupRelayBindingsForGroups(tx, removed); err != nil {
+			return err
+		}
+		if err := tx.Where("id IN ?", removed).Delete(&model.SubscriptionGroup{}).Error; err != nil {
 			return err
 		}
 	}

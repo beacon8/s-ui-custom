@@ -28,6 +28,21 @@ func JoinRemark(clientRemark, inboundRemark string) string {
 	return inboundRemark
 }
 
+// JoinInboundRemark appends one export line's name to the inbound tag. Older
+// rows stored the separator inside remark ("-Hong Kong 01"); newer UI saves a
+// plain line name, so both spellings produce one separator, never two and
+// never none.
+func JoinInboundRemark(tag, remark string) string {
+	remark = strings.TrimSpace(remark)
+	if remark == "" {
+		return tag
+	}
+	if strings.HasPrefix(remark, "-") {
+		return tag + remark
+	}
+	return tag + "-" + remark
+}
+
 func LinkGenerator(clientConfig json.RawMessage, i *model.Inbound, hostname string, clientRemark string) []string {
 	inbound, err := i.MarshalFull()
 	if err != nil {
@@ -64,7 +79,7 @@ func LinkGenerator(clientConfig json.RawMessage, i *model.Inbound, hostname stri
 	} else {
 		for index, addr := range Addrs {
 			addrRemark, _ := addr["remark"].(string)
-			Addrs[index]["remark"] = JoinRemark(clientRemark, i.Tag+addrRemark)
+			Addrs[index]["remark"] = JoinRemark(clientRemark, JoinInboundRemark(i.Tag, addrRemark))
 			if i.TlsId > 0 {
 				newTls := map[string]interface{}{}
 				for k, v := range tls {
@@ -206,6 +221,11 @@ func shadowsocksLink(
 	}
 	var pass string
 	pass, _ = userConfig[ShadowsocksClientConfigKey(method)]["password"].(string)
+	pass, err := ShadowsocksUserPasswordForConfig(pass, method)
+	if err != nil {
+		logger.Warning("unable to derive Shadowsocks user key: ", err)
+		return nil
+	}
 	userPass = append(userPass, pass)
 
 	// SIP002 specifies base64url without padding for the userinfo. Standard

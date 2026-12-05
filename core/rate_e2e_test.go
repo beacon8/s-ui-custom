@@ -1190,3 +1190,80 @@ func TestRateLimitE2EQueuedUnlimitedLatency(t *testing.T) {
 	}
 	t.Logf("queued connections reached >20 Mbps %.1f ms after SetUserRates(0)", float64(latency.Microseconds())/1000)
 }
+
+// TestRateLimitE2EDynamicCombinedConnections is the real-transfer check for the
+// dynamic download limit: two established connections of one account share a
+// single temporary cap, while each one alone stays below it.
+func TestRateLimitE2EDynamicCombinedConnections(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long rate-limit E2E test")
+	}
+	core, proxy1, proxy2 := startE2ECore(t)
+	source := startTCPSource(t)
+	defer source.Close()
+
+	var first, second atomic.Int64
+	open := func(proxy string, counter *atomic.Int64) net.Conn {
+		conn, err := socksDial(proxy, "alice", "secret", source.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			buffer := make([]byte, 32*1024)
+			for {
+				n, err := conn.Read(buffer)
+				if n > 0 {
+					counter.Add(int64(n))
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+		return conn
+	}
+	conn1 := open(proxy1, &first)
+	defer conn1.Close()
+	conn2 := open(proxy2, &second)
+	defer conn2.Close()
+	waitForUserSession(t, core, "alice")
+
+	measure := func(label string, seconds int) (float64, float64, float64) {
+		time.Sleep(500 * time.Millisecond)
+		start1, start2 := first.Load(), second.Load()
+		time.Sleep(time.Duration(seconds) * time.Second)
+		r1 := float64(first.Load()-start1) * 8 / float64(seconds) / 1e6
+		r2 := float64(second.Load()-start2) * 8 / float64(seconds) / 1e6
+		t.Logf("%s: conn1=%.3f Mbps conn2=%.3f Mbps total=%.3f Mbps", label, r1, r2, r1+r2)
+		return r1, r2, r1 + r2
+	}
+
+	_, _, unlimited := measure("before trigger (unlimited)", 3)
+	if unlimited < 20 {
+		t.Fatalf("baseline was unexpectedly slow: %.3f Mbps", unlimited)
+	}
+
+	// A dynamic trigger would install this cap while both connections are open.
+	core.SetUserRates(map[string]UserRate{"alice": {DownMbps: 8}})
+	c1, c2, total := measure("dynamic cap 8 Mbps", 6)
+	if total < 6.4 || total > 9.6 {
+		t.Fatalf("combined throughput outside 8 Mbps tolerance: %.3f Mbps", total)
+	}
+	if c1 > 7.5 || c2 > 7.5 {
+		t.Fatalf("one connection exceeded the shared cap: %.3f / %.3f Mbps", c1, c2)
+	}
+
+	// Lowering the cap again proves the already-open connections pick it up.
+	core.SetUserRates(map[string]UserRate{"alice": {DownMbps: 2}})
+	_, _, slow := measure("cap lowered to 2 Mbps", 4)
+	if slow < 1.5 || slow > 2.5 {
+		t.Fatalf("lowered cap outside tolerance: %.3f Mbps", slow)
+	}
+
+	// Expiry restores the fixed configuration; here the fixed cap is 0.
+	core.SetUserRates(map[string]UserRate{})
+	_, _, restored := measure("after expiry (fixed 0 = unlimited)", 3)
+	if restored < 20 {
+		t.Fatalf("limit was not released after expiry: %.3f Mbps", restored)
+	}
+}

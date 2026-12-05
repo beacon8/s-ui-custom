@@ -51,13 +51,16 @@ describe('randomConfigs', () => {
     expect(randomConfigs('alice')).not.toEqual(randomConfigs('alice'))
   })
 
-  // AnyTLS stores its credential in `password`; a UUID keeps a new client as
-  // unguessable as VLESS/VMess and is distinct from the UUID those two share.
-  it('gives AnyTLS a UUID password of its own', () => {
+  // The eight shared protocols carry one UUID; Tuic stays independent.
+  it('gives the eight shared protocols one UUID', () => {
     const configs = randomConfigs('alice')
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-    expect(configs.anytls.password).toMatch(uuid)
-    expect(configs.anytls.password).not.toBe(configs.vless.uuid)
+    expect(configs.vless.uuid).toMatch(uuid)
+    for (const key of ['shadowsocks', 'shadowsocks16', 'shadowtls', 'vmess', 'vless', 'anytls', 'trojan']) {
+      expect(configs[key].uuid ?? configs[key].password, key).toBe(configs.vless.uuid)
+    }
+    expect(configs.hysteria.auth_str).toBe(configs.vless.uuid)
+    expect(configs.tuic.uuid).not.toBe(configs.vless.uuid)
   })
 })
 
@@ -84,6 +87,19 @@ describe('shuffleConfigs', () => {
     shuffleConfigs(configs)
     expect(configs.mixed.password).not.toBe(before.mixed.password)
     expect(configs.vmess.uuid).not.toBe(before.vmess.uuid)
+  })
+
+  it('unifies the eight UUID protocols on reset all', () => {
+    const configs = randomConfigs('alice')
+    const before = structuredClone(configs)
+    const uuid = shuffleConfigs(configs)
+    expect(uuid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    for (const key of ['shadowsocks', 'shadowsocks16', 'shadowtls', 'vmess', 'vless', 'anytls', 'trojan']) {
+      expect(configs[key].uuid ?? configs[key].password, key).toBe(uuid)
+    }
+    expect(configs.hysteria.auth_str).toBe(uuid)
+    expect(configs.tuic.uuid).not.toBe(before.tuic.uuid)
+    expect(configs.mixed.password).not.toBe(before.mixed.password)
   })
 
   it('touches only the protocol it was given', () => {

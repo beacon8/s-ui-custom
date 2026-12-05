@@ -16,10 +16,15 @@ type SubHandler struct {
 	JsonService
 	ClashService
 	GroupSubService
+
+	customer *CustomerAssets
 }
 
-func NewSubHandler(g *gin.RouterGroup) {
+func NewSubHandler(g *gin.RouterGroup, customer ...CustomerAssets) {
 	a := &SubHandler{}
+	if len(customer) > 0 && len(customer[0].Page) > 0 {
+		a.customer = &customer[0]
+	}
 	a.initRouter(g)
 }
 
@@ -33,6 +38,11 @@ func (s *SubHandler) initRouter(g *gin.RouterGroup) {
 	g.HEAD("/g/:subid", s.groupSubHeaders)
 	g.GET("/c/:subid", s.memberSubs)
 	g.HEAD("/c/:subid", s.memberSubHeaders)
+	// Browser-facing pages for the same token-protected identities. They never
+	// replace the software subscription endpoints above.
+	g.GET("/view/g/:subid", s.groupView)
+	g.GET("/view/g/:subid/member/:memberId", s.groupMemberData)
+	g.GET("/view/c/:subid", s.clientView)
 }
 
 func (s *SubHandler) subs(c *gin.Context) {

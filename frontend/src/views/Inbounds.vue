@@ -98,18 +98,18 @@
       </template>
       <template v-else-if="column.key === 'proxy'">
         <a-tooltip
-          v-if="record.proxyProtocol?.enabled"
+          v-if="proxyMode(record) !== 'off'"
           :title="proxyProtocolHint(record)"
         >
-          <a-tag color="blue">
-            {{ $t('enable') }}
+          <a-tag :color="proxyMode(record) === 'auto' ? 'green' : 'blue'">
+            {{ proxyProtocolLabel(record) }}
           </a-tag>
         </a-tooltip>
         <a-tag
           v-else
           color="default"
         >
-          {{ $t('disable') }}
+          {{ proxyProtocolLabel(record) }}
         </a-tag>
       </template>
       <template v-else-if="column.key === 'users'">
@@ -222,6 +222,7 @@ import Sessions from '@/layouts/modals/Sessions.vue'
 import { computed, reactive, ref, watch } from 'vue'
 import { i18n } from '@/locales'
 import { createInbound, Inbound } from '@/types/inbounds'
+import { proxyProtocolMode } from '@/utils/proxyProtocol'
 import { tls } from '@/types/tls'
 import RandomUtil from '@/plugins/randomUtil'
 import ListToolbar from '@/components/ListToolbar.vue'
@@ -314,6 +315,19 @@ const closeModal = () => {
 }
 
 const rowClassName = (record: Inbound) => record.enable === false ? 'inbound-disabled' : ''
+
+const proxyMode = (item: Inbound) => proxyProtocolMode(item.proxyProtocol)
+
+const proxyProtocolLabel = (item: Inbound) => {
+  switch (proxyMode(item)) {
+    case 'auto':
+      return i18n.global.t('in.proxyProtocolModeAuto')
+    case 'strict':
+      return i18n.global.t('in.proxyProtocolModeStrict')
+    default:
+      return i18n.global.t('in.proxyProtocolModeOff')
+  }
+}
 
 const proxyProtocolHint = (item: Inbound) => {
   const trusted = item.proxyProtocol?.trustedCidrs ?? []

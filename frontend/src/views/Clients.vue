@@ -30,6 +30,7 @@
     :visible="editBulkModal"
     :inbound-tags="inboundTags"
     :clients="clients"
+    :selected-ids="selectedClientIds"
     @close="closeEditBulk"
   />
   <ClientNodesExport
@@ -230,6 +231,28 @@
         {{ $t('client.exportNodes') }}<template v-if="selectedNames.length"> ({{ selectedNames.length }})</template>
       </a-button>
     </a-col>
+    <a-col class="client-quick-filters-col">
+      <a-space wrap>
+      <a-checkable-tag
+        :checked="usageFilter === 'expired'"
+        @change="toggleUsageFilter('expired')"
+      >
+        {{ $t('ui.expired') }} ({{ expiredCount }})
+      </a-checkable-tag>
+      <a-checkable-tag
+        :checked="usageFilter === 'expiring'"
+        @change="toggleUsageFilter('expiring')"
+      >
+        {{ $t('ui.expiring') }} ({{ expiringCount }})
+      </a-checkable-tag>
+      <a-checkable-tag
+        :checked="usageFilter === 'quota'"
+        @change="toggleUsageFilter('quota')"
+      >
+        {{ $t('ui.nearQuota') }} ({{ nearQuotaCount }})
+      </a-checkable-tag>
+      </a-space>
+    </a-col>
     <a-col class="client-search-col">
       <a-input
         v-model:value="searchQuery"
@@ -302,47 +325,19 @@
                 danger
                 @click="clearFilter"
               >
-                {{ $t('actions.del') }}
+                {{ $t('client.clearFilter') }}
               </a-button>
               <a-button
                 type="primary"
                 @click="doFilter"
               >
-                {{ $t('actions.update') }}
+                {{ $t('client.applyFilter') }}
               </a-button>
             </a-flex>
           </a-form>
         </template>
       </a-popover>
     </a-col>
-  </a-row>
-  <a-row
-    class="client-quick-filters"
-    :gutter="[8, 8]"
-  >
-    <a-space wrap>
-      <a-tag
-        checkable
-        :checked="usageFilter === 'expired'"
-        @change="toggleUsageFilter('expired')"
-      >
-        {{ $t('ui.expired') }} ({{ expiredCount }})
-      </a-tag>
-      <a-tag
-        checkable
-        :checked="usageFilter === 'expiring'"
-        @change="toggleUsageFilter('expiring')"
-      >
-        {{ $t('ui.expiring') }} ({{ expiringCount }})
-      </a-tag>
-      <a-tag
-        checkable
-        :checked="usageFilter === 'quota'"
-        @change="toggleUsageFilter('quota')"
-      >
-        {{ $t('ui.nearQuota') }} ({{ nearQuotaCount }})
-      </a-tag>
-    </a-space>
   </a-row>
   <div
     v-if="isMobile"
@@ -372,7 +367,29 @@
       </div>
       <div class="client-card-meta">
         <span>{{ $t('stats.volume') }}: {{ HumanReadable.sizeFormat(row.up + row.down) }}</span>
-        <span>{{ $t('date.expiry') }}: {{ row.expiry > 0 ? dateTime(row.expiry) : $t('unlimited') }}</span>
+        <span class="client-card-expiry">
+          {{ $t('date.expiry') }}:
+          <a-tag
+            v-if="row.expiry > 0"
+            class="expiry-tag"
+            :color="expiryView(row.expiry).color"
+          >
+            {{ dateTime(row.expiry) }}
+            <span
+              v-if="expiryView(row.expiry).remaining"
+              class="expiry-remaining"
+              :class="{ 'is-bold': expiryView(row.expiry).bold }"
+            >
+              · {{ expiryView(row.expiry).remaining }}
+            </span>
+          </a-tag>
+          <a-tag
+            v-else
+            color="green"
+          >
+            {{ $t('unlimited') }}
+          </a-tag>
+        </span>
       </div>
       <a-space>
         <a-button
@@ -504,22 +521,22 @@
             <div class="address-cell">
               <template v-if="addressEntry(record.name)?.status === 'split'">
                 <a-tooltip :title="$t('client.outboundSplitHint')">
-                  <a-tag>{{ $t('client.outboundSplit') }}</a-tag>
+                  <a-tag class="address-click" @click="openAddressDetail(record.name)">{{ $t('client.outboundSplit') }}</a-tag>
                 </a-tooltip>
               </template>
               <template v-else-if="addressEntry(record.name)?.status === 'unbound'">
                 <a-tooltip :title="$t('client.outboundUnboundHint')">
-                  <span class="address-muted">{{ $t('client.outboundUnbound') }}</span>
+                  <span class="address-muted address-click" @click="openAddressDetail(record.name)">{{ $t('client.outboundUnbound') }}</span>
                 </a-tooltip>
               </template>
               <template v-else-if="addressEntry(record.name)?.status === 'direct'">
                 <a-tooltip :title="addressEntry(record.name)?.outbound">
-                  <a-tag>{{ $t('client.outboundDirect') }}</a-tag>
+                  <a-tag class="address-click" @click="openAddressDetail(record.name)">{{ $t('client.outboundDirect') }}</a-tag>
                 </a-tooltip>
               </template>
               <template v-else-if="addressEntry(record.name)?.status === 'multi'">
                 <a-tooltip :title="addressEntry(record.name)?.outbound">
-                  <a-tag>{{ $t('client.outboundMulti') }}</a-tag>
+                  <a-tag class="address-click" @click="openAddressDetail(record.name)">{{ $t('client.outboundMulti') }}</a-tag>
                 </a-tooltip>
               </template>
               <template v-else-if="addressEntry(record.name)?.status === 'ok'">
@@ -528,14 +545,14 @@
                     <div>{{ $t('client.outboundLabel') }}: {{ addressEntry(record.name)?.outbound }}</div>
                     <div>{{ $t('client.outboundEndpoint') }}: {{ addressWithPort(record.name) }}</div>
                   </template>
-                  <span class="address-text">{{ addressEntry(record.name)?.address }}</span>
+                  <span class="address-text address-click" @click="openAddressDetail(record.name)">{{ addressEntry(record.name)?.address }}</span>
                 </a-tooltip>
                 <a-tooltip :title="$t('client.outboundCopy')">
                   <a-button
                     type="text"
                     size="small"
                     :aria-label="$t('client.outboundCopy')"
-                    @click="copyAddress(record.name)"
+                    @click.stop="copyAddress(record.name)"
                   >
                     <AppIcon name="content-copy" />
                   </a-button>
@@ -543,7 +560,7 @@
               </template>
               <template v-else>
                 <a-tooltip :title="addressEntry(record.name)?.outbound">
-                  <span class="address-muted">—</span>
+                  <span class="address-muted address-click" @click="openAddressDetail(record.name)">—</span>
                 </a-tooltip>
               </template>
             </div>
@@ -567,10 +584,17 @@
               <a-tooltip :title="$t('date.expiry')">
                 <a-tag
                   v-if="record.expiry > 0"
-                  class="date-tag"
-                  :color="record.expiry <= Date.now() / 1000 ? 'red' : undefined"
+                  class="date-tag expiry-tag"
+                  :color="expiryView(record.expiry).color"
                 >
                   {{ dateTime(record.expiry) }}
+                  <span
+                    v-if="expiryView(record.expiry).remaining"
+                    class="expiry-remaining"
+                    :class="{ 'is-bold': expiryView(record.expiry).bold }"
+                  >
+                    · {{ expiryView(record.expiry).remaining }}
+                  </span>
                 </a-tag>
                 <a-tag
                   v-else
@@ -637,11 +661,20 @@
             </a-tooltip>
           </template>
           <template v-else-if="column.key === 'speed'">
-            <a-tag
-              style="margin-inline-end: 0; font-variant-numeric: tabular-nums; white-space: nowrap;"
-            >
-              {{ speedPair(record.name) }}
-            </a-tag>
+            <div class="speed-cell">
+              <a-tag
+                style="margin-inline-end: 0; font-variant-numeric: tabular-nums; white-space: nowrap;"
+              >
+                {{ speedPair(record.name) }}
+              </a-tag>
+              <div
+                v-if="record.dynamicDownActive"
+                class="dynamic-limit"
+                :title="dynamicLimitText(record)"
+              >
+                {{ dynamicLimitText(record) }}
+              </div>
+            </div>
           </template>
           <template v-else-if="column.key === 'onlineAt'">
             <a-tooltip
@@ -711,6 +744,81 @@
       </a-table>
     </a-col>
   </a-row>
+  <a-modal
+    :open="addressDetailUser !== null"
+    :title="$t('client.outboundDetail')"
+    :footer="null"
+    @cancel="addressDetailUser = null"
+  >
+    <template v-if="addressDetailEntry">
+      <p class="address-detail-hint">
+        {{ $t('client.outboundDetailHint') }}
+      </p>
+      <a-descriptions
+        :column="1"
+        size="small"
+        bordered
+      >
+        <a-descriptions-item :label="$t('client.outboundStatus')">
+          {{ outboundStatusLabel(addressDetailEntry) }}
+        </a-descriptions-item>
+        <a-descriptions-item :label="$t('client.outboundReason')">
+          {{ outboundReasonText(addressDetailEntry) }}
+        </a-descriptions-item>
+        <a-descriptions-item
+          v-if="addressDetailEntry.outbound"
+          :label="$t('client.outboundLabel')"
+        >
+          {{ addressDetailEntry.outbound }}
+        </a-descriptions-item>
+        <a-descriptions-item
+          v-if="addressDetailEntry.address"
+          :label="$t('client.outboundEndpoint')"
+        >
+          {{ addressDetailEntry.address }}:{{ addressDetailEntry.port }}
+        </a-descriptions-item>
+        <a-descriptions-item :label="$t('client.outboundRule')">
+          <template v-if="addressDetailEntry.ruleIndex !== undefined && addressDetailEntry.ruleIndex >= 0">
+            <span>#{{ addressDetailEntry.ruleIndex + 1 }}</span>
+            <code class="rule-json">{{ ruleText(addressDetailEntry.rule) }}</code>
+          </template>
+          <template v-else-if="addressDetailEntry.final">
+            {{ $t('client.outboundFinalRule') }}
+          </template>
+          <template v-else>
+            {{ $t('client.outboundNoRule') }}
+          </template>
+        </a-descriptions-item>
+      </a-descriptions>
+      <div
+        v-if="addressDetailEntry.candidates?.length"
+        class="address-candidates"
+      >
+        <div class="address-candidates-title">
+          {{ $t('client.outboundCandidates') }}
+        </div>
+        <ul>
+          <li
+            v-for="(candidate, index) in addressDetailEntry.candidates"
+            :key="index"
+          >
+            <strong>{{ candidate.outbound || $t('client.outboundUnbound') }}</strong>
+            <span v-if="candidate.final"> · {{ $t('client.outboundFinalRule') }}</span>
+            <span v-else-if="candidate.ruleIndex >= 0"> · {{ $t('client.outboundRuleIndex', { n: candidate.ruleIndex + 1 }) }}</span>
+            <span v-if="candidate.reject"> · {{ $t('client.outboundReject') }}</span>
+          </li>
+        </ul>
+      </div>
+      <a-button
+        v-if="addressDetailEntry.ruleIndex !== undefined && addressDetailEntry.ruleIndex >= 0"
+        type="primary"
+        size="small"
+        @click="viewAddressRule"
+      >
+        {{ $t('client.outboundViewRule') }}
+      </a-button>
+    </template>
+  </a-modal>
 </template>
 <script lang="ts" setup>
 import Data from '@/store/modules/data'
@@ -736,6 +844,7 @@ import { formatSpeedPair, speedFromBytes } from '@/utils/formatSpeed'
 import { outboundAddressSortValue, outboundAddressText, outboundAddressWithPort, type OutboundAddressEntry, type OutboundAddressResponse } from '@/utils/outboundAddress'
 import { formatDateTime } from '@/utils/formatDate'
 import { useListLoading } from '@/composables/useListLoading'
+import { expiresWithinWeek, expiryInfo, sortByExpiryAsc } from '@/utils/expiry'
 import { useRouter } from 'vue-router'
 
 // A client as it comes back from the panel: saved, so it carries the id and
@@ -824,8 +933,7 @@ const inboundTags = computed((): { title: string, value: number }[] => {
 
 const groups = computed((): string[] => {
   if (!clients.value) return []
-  if (filterSettings?.value.enabled) return Array.from(new Set(filterSettings.value.filteredClients?.map(c => c.group)))
-  return Array.from(new Set(clients.value?.map(c => c.group)))
+  return Array.from(new Set(clients.value.map(c => c.group)))
 })
 
 const actionMenu = ref(false)
@@ -837,13 +945,13 @@ const filterSettings = ref({
   state: '',
   group: '-',
   text: '',
-  filteredClients: <ClientRow[]>[]
 })
 
 const filterItems = [
   { title: i18n.global.t('none'), value: '' },
   { title: i18n.global.t('disable'), value: 'disable' },
   { title: i18n.global.t('date.expired'), value: 'expired' },
+  { title: i18n.global.t('date.expiringWithinDays', { days: 7 }), value: 'expiring7' },
   { title: i18n.global.t('online'), value: 'online' },
 ]
 
@@ -853,11 +961,85 @@ const speedRates = ref<Record<string, SpeedSample>>({})
 const speedValue = (name: string, direction: 'up' | 'down'): number => speedRates.value[name]?.[direction] ?? -1
 const speedPair = (name: string): string => formatSpeedPair(speedRates.value[name]?.up ?? null, speedRates.value[name]?.down ?? null)
 
+// During a dynamic-limit window the row shows the cap in force and how long it
+// has left, rather than only the configured fixed rate.
+const dynamicLimitText = (record: ClientRow): string => {
+  const mbps = record.effectiveDownMbps ?? record.downMbps ?? 0
+  const remaining = Math.max(0, Math.round(record.dynamicDownRemaining ?? 0))
+  const left = remaining >= 60
+    ? i18n.global.t('client.dynamicRemainingMinutes', { n: Math.ceil(remaining / 60) })
+    : i18n.global.t('client.dynamicRemainingSeconds', { n: remaining })
+  return i18n.global.t('client.dynamicLimitActive', { mbps, remaining: left })
+}
+
 // The outbound address is read from the current config, not measured. It is
 // fetched once per visible page and rendered immediately; there is no polling
 // and no network probe.
 const addressByUser = ref<Record<string, OutboundAddressEntry>>({})
 const addressEntry = (name: string): OutboundAddressEntry | undefined => addressByUser.value[name]
+
+const addressDetailUser = ref<string | null>(null)
+const addressDetailEntry = computed((): OutboundAddressEntry | undefined =>
+  addressDetailUser.value ? addressEntry(addressDetailUser.value) : undefined)
+
+const openAddressDetail = (name: string) => {
+  addressDetailUser.value = name
+}
+
+const outboundStatusLabel = (entry: OutboundAddressEntry): string => {
+  switch (entry.status) {
+    case 'ok': return addressWithPortName(entry)
+    case 'direct': return i18n.global.t('client.outboundDirect')
+    case 'multi': return i18n.global.t('client.outboundMulti')
+    case 'split': return i18n.global.t('client.outboundSplit')
+    case 'unbound': return i18n.global.t('client.outboundUnbound')
+    default: return '—'
+  }
+}
+
+const addressWithPortName = (entry: OutboundAddressEntry): string => {
+  if (!entry.address) return '—'
+  return entry.port ? `${entry.address}:${entry.port}` : entry.address
+}
+
+const outboundReasonText = (entry: OutboundAddressEntry): string => {
+  const n = (entry.ruleIndex ?? -1) + 1
+  switch (entry.reason) {
+    case 'rule': return i18n.global.t('client.outboundReasonRule', { n })
+    case 'final': return i18n.global.t('client.outboundReasonFinal')
+    case 'direct': return i18n.global.t('client.outboundReasonDirect')
+    case 'selector': return i18n.global.t('client.outboundReasonSelector')
+    case 'urltest': return i18n.global.t('client.outboundReasonUrltest')
+    case 'split': return i18n.global.t('client.outboundReasonSplit')
+    case 'reject': return i18n.global.t('client.outboundReasonReject')
+    case 'missing-outbound': return i18n.global.t('client.outboundReasonMissing')
+    case 'no-address': return i18n.global.t('client.outboundReasonNoAddress')
+    default: return i18n.global.t('client.outboundReasonUnbound')
+  }
+}
+
+const ruleText = (rule: unknown): string => {
+  if (!rule) return ''
+  try {
+    const parsed = typeof rule === 'string' ? JSON.parse(rule) : rule
+    if (parsed && typeof parsed === 'object') {
+      const copy = { ...(parsed as Record<string, unknown>) }
+      delete copy.action
+      delete copy.outbound
+      return JSON.stringify(copy)
+    }
+    return String(rule)
+  } catch {
+    return String(rule)
+  }
+}
+
+const viewAddressRule = () => {
+  const index = addressDetailEntry.value?.ruleIndex
+  if (index === undefined || index < 0) return
+  addressDetailUser.value = null
+  router.push({ path: '/rules', query: { rule: String(index) } })
+}
 const addressWithPort = (name: string): string => outboundAddressWithPort(addressEntry(name))
 const dateTime = (unixSeconds?: number): string => formatDateTime(unixSeconds) || '-'
 
@@ -915,7 +1097,7 @@ const headers = [
   { title: i18n.global.t('client.group'), dataIndex: 'group', key: 'group', width: 100, sorter: (a: ClientRow, b: ClientRow) => (a.group ?? '').localeCompare(b.group ?? '') },
   { title: i18n.global.t('pages.inbounds'), dataIndex: 'inbounds', key: 'inbounds', width: 120, sorter: (a: ClientRow, b: ClientRow) => (a.inbounds?.length ?? 0) - (b.inbounds?.length ?? 0) },
   { title: i18n.global.t('client.outboundAddress'), key: 'address', width: 160, sorter: (a: ClientRow, b: ClientRow) => outboundAddressSortValue(addressByUser.value[a.name]).localeCompare(outboundAddressSortValue(addressByUser.value[b.name])) },
-  { title: i18n.global.t('client.createdExpiry'), key: 'dates', width: 160 },
+  { title: i18n.global.t('client.createdExpiry'), key: 'dates', width: 250 },
   { title: i18n.global.t('online'), key: 'online', width: 66, sorter: (a: ClientRow, b: ClientRow) => Number(isOnline(a.name).value) - Number(isOnline(b.name).value) },
   { title: i18n.global.t('client.connections'), key: 'connections', width: 74, sorter: (a: ClientRow, b: ClientRow) => activeConns(a.name) - activeConns(b.name) },
   { title: i18n.global.t('client.ips'), key: 'ips', width: 72, sorter: (a: ClientRow, b: ClientRow) => activeIPs(a.name) - activeIPs(b.name) },
@@ -934,13 +1116,38 @@ const searchQuery = ref('')
 const usageFilter = ref<'all' | 'expired' | 'expiring' | 'quota'>('all')
 
 const usedBytes = (c: ClientRow) => (c.up ?? 0) + (c.down ?? 0)
-const isExpired = (c: ClientRow) => (c.expiry ?? 0) > 0 && c.expiry * 1000 < Date.now()
-const isExpiringSoon = (c: ClientRow) => {
-  if (!c.expiry || c.expiry <= 0) return false
-  const left = c.expiry * 1000 - Date.now()
-  return left > 0 && left <= 3 * 86400 * 1000
-}
+
+// The tag, the "expiring in 7 days" chip and the filter popover all read the
+// same clock and the same predicate, so a row highlighted orange is always a
+// row the filter would keep.
+const now = ref(Date.now())
+const isExpired = (c: ClientRow) => expiryInfo(c.expiry ?? 0, now.value).state === 'expired'
+// Same predicate as the orange expiry tag and the "expiring within 7 days"
+// type filter, so the chip and the highlight never disagree at the boundary.
+const isExpiringSoon = (c: ClientRow) => expiresWithinWeek(c.expiry ?? 0, now.value)
 const isNearQuota = (c: ClientRow) => (c.volume ?? 0) > 0 && usedBytes(c) >= c.volume * 0.9
+
+const expiryView = (expiry: number) => {
+  const info = expiryInfo(expiry, now.value)
+  switch (info.state) {
+    case 'unlimited':
+      return { color: 'green' as const, remaining: '', bold: false }
+    case 'expired':
+      return { color: 'red' as const, remaining: i18n.global.t('date.expired'), bold: false }
+    case 'withinWeek':
+      return { color: 'orange' as const, remaining: i18n.global.t('date.remainingDays', { n: info.days }), bold: false }
+    case 'lastDay':
+      return { color: 'orange' as const, remaining: i18n.global.t('date.remainingHours', { n: info.hours }), bold: true }
+    case 'lastHour':
+      return {
+        color: 'orange' as const,
+        remaining: info.underHour ? i18n.global.t('date.lessThanHour') : i18n.global.t('date.remainingHours', { n: 1 }),
+        bold: true,
+      }
+    default:
+      return { color: undefined, remaining: '', bold: false }
+  }
+}
 
 const expiredCount = computed(() => clients.value.filter(isExpired).length)
 const expiringCount = computed(() => clients.value.filter(isExpiringSoon).length)
@@ -958,8 +1165,42 @@ const onResize = () => {
 
 const loading = useListLoading(() => clients.value)
 
+// Criteria, not a snapshot: a renewal or api/load refresh must drop the client
+// out of the 7-day view without re-applying the popover.
+const filteredBySettings = computed((): ClientRow[] => {
+  if (!filterSettings.value.enabled) return clients.value
+  const { state, group, text } = filterSettings.value
+  let list = clients.value.slice()
+  if (group && group !== '-') {
+    list = list.filter(c => c.group === group)
+  }
+  const q = text.trim().toLowerCase()
+  if (q) {
+    list = list.filter(c =>
+      (c.name ?? '').toLowerCase().includes(q)
+      || (c.desc ?? '').toLowerCase().includes(q)
+      || (c.remark ?? '').toLowerCase().includes(q))
+  }
+  switch (state) {
+    case 'disable':
+      list = list.filter(c => c.enable === false)
+      break
+    case 'expired':
+      list = list.filter(isExpired)
+      break
+    case 'expiring7':
+      list = list.filter(c => expiresWithinWeek(c.expiry ?? 0, now.value))
+      break
+    case 'online':
+      list = list.filter(c => onlineNow(c.name))
+      break
+  }
+  if (state === 'expiring7') list = sortByExpiryAsc(list)
+  return list
+})
+
 const displayedClients = computed((): ClientRow[] => {
-  let list = filterSettings.value.enabled ? filterSettings.value.filteredClients : clients.value
+  let list = filteredBySettings.value
   const query = searchQuery.value.trim().toLowerCase()
   if (query) {
     list = list.filter(c =>
@@ -1214,9 +1455,14 @@ watch(pageNamesKey, () => scheduleSpeedRestart())
 // the rows the table now shows. Cached outbounds answer without probing.
 watch(pageNamesKey, () => scheduleAddressFetch(), { immediate: true })
 
+let nowTimer: ReturnType<typeof setInterval> | null = null
+
 onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('resize', onResize)
+  // Re-evaluate expiry colours while the page stays open: a client can cross
+  // the 7-day, 24-hour or expiry boundary without any list refresh.
+  nowTimer = setInterval(() => { now.value = Date.now() }, 30000)
   const q = router.currentRoute.value.query.q
   if (typeof q === 'string' && q) searchQuery.value = q
   scheduleSpeedRestart()
@@ -1225,6 +1471,10 @@ onMounted(() => {
 onUnmounted(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('resize', onResize)
+  if (nowTimer !== null) {
+    clearInterval(nowTimer)
+    nowTimer = null
+  }
   stopSpeedPolling()
   if (speedRestartTimer !== null) {
     clearTimeout(speedRestartTimer)
@@ -1356,32 +1606,9 @@ const closeSessions = () => {
 const ipUser = ref<string | null>(null)
 
 const doFilter = () => {
-  let filteredClients = clients.value.slice()
-  if (filterSettings.value.group != '-') {
-    filteredClients = filteredClients.filter(c => c.group == filterSettings.value.group)
-  }
-  if (filterSettings.value.text.length>0) {
-    // includes, not search: String.search compiles its argument as a regular
-    // expression, so typing "a.b" matched anything with a character between a
-    // and b, and an unbalanced "(" threw out of the filter entirely.
-    const txt = filterSettings.value.text.toLowerCase()
-    filteredClients = filteredClients.filter(c =>
-      (c.name ?? '').toLowerCase().includes(txt) || (c.desc ?? '').toLowerCase().includes(txt))
-  }
-  switch (filterSettings.value.state) {
-    case "disable":
-      filteredClients = filteredClients.filter(c => c.enable == false)
-      break
-    case "expired":
-      filteredClients = filteredClients.filter(c => c.expiry > 0 && c.expiry < (Date.now()/1000) )
-      break
-    case "online":
-      filteredClients = filteredClients.filter(c => onlineNow(c.name))
-      break
-  }
-  filterSettings.value.filteredClients = filteredClients
   filterSettings.value.enabled = true
   filterMenu.value = false
+  currentPage.value = 1
 }
 
 const clearFilter = () => {
@@ -1390,9 +1617,9 @@ const clearFilter = () => {
     state: '',
     group: '-',
     text: '',
-    filteredClients: <ClientRow[]>[]
   }
   filterMenu.value = false
+  currentPage.value = 1
 }
 
 const addBulkModal = ref(false)
@@ -1407,6 +1634,16 @@ const closeAddBulk = () => {
 }
 
 const editBulkModal = ref(false)
+
+// Stable ids of the ticked clients; names are the table's key, ids are what
+// the API uses.
+const selectedClientIds = computed((): number[] => {
+  const names = new Set(selectedNames.value)
+  return clients.value
+    .filter(c => names.has(c.name))
+    .map(c => c.id)
+    .filter((id): id is number => id !== undefined)
+})
 
 const editBulk = () => {
   editBulkModal.value = true
@@ -1442,8 +1679,9 @@ const percentColor = (c: Client) => { return (c.up+c.down) >= c.volume ? '#ff4d4
 
 <style scoped>
 .client-search-col {
-  flex: 1 1 220px;
-  max-width: 360px;
+  flex: 1 1 200px;
+  min-width: 180px;
+  max-width: 300px;
 }
 .client-search {
   width: 100%;
@@ -1497,6 +1735,20 @@ const percentColor = (c: Client) => { return (c.up+c.down) >= c.volume ? '#ff4d4
 .name-cell .ant-btn {
   flex: 0 0 auto;
 }
+.speed-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.dynamic-limit {
+  overflow: hidden;
+  color: #d46b08;
+  font-size: 11px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .address-cell {
   display: flex;
   align-items: center;
@@ -1527,8 +1779,44 @@ const percentColor = (c: Client) => { return (c.up+c.down) >= c.volume ? '#ff4d4
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.client-quick-filters {
-  margin-bottom: 8px;
+/* The expiry tag carries the remaining time, so it may wrap on a narrow
+   column instead of overflowing it. */
+.date-cell :deep(.expiry-tag) {
+  height: auto;
+  white-space: nowrap;
+  line-height: 18px;
+}
+.expiry-tag {
+  white-space: nowrap;
+}
+/* Narrow screens may wrap the remaining time instead of clipping it. */
+@media (max-width: 767px) {
+  .expiry-tag,
+  .date-cell :deep(.expiry-tag),
+  .expiry-remaining {
+    white-space: normal;
+  }
+}
+.expiry-remaining {
+  white-space: nowrap;
+}
+.expiry-remaining.is-bold {
+  font-weight: 600;
+}
+.client-card-expiry {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.client-quick-filters-col {
+  flex: none;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.client-quick-filters-col :deep(.ant-space) {
+  row-gap: 4px;
 }
 .client-cards {
   display: flex;

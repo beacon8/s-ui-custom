@@ -40,6 +40,9 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 
 	// Start stats job
 	addJob("@every 10s", NewStatsJob(trafficAge > 0, statsBucketSeconds), "stats job")
+	// Sample dynamic download policies on the same rhythm. Runs even when
+	// historical traffic storage is off: it only reads the live counters.
+	addJob("@every 10s", NewDynamicLimitJob(), "dynamic download limit job")
 	// Start expiry job
 	addJob("@every 1m", NewDepleteJob(), "deplete job")
 	// Periodic global traffic reset. Polled rather than scheduled on the spec

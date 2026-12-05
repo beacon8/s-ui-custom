@@ -67,8 +67,15 @@ interface InboundBasics extends Listen {
   proxyProtocol?: ProxyProtocol
 }
 
+// Off never parses; strict requires a header from trusted sources; auto uses
+// the header when present and otherwise keeps the TCP peer address.
+export type ProxyProtocolMode = "off" | "strict" | "auto"
+
 export interface ProxyProtocol {
+  // Kept in sync with mode; rows written before modes existed only had this.
   enabled: boolean
+  // Absent on rows written by the legacy boolean-only form.
+  mode?: ProxyProtocolMode
   trustedCidrs: string[]
   // Seconds; 0 asks the backend for its default (5s).
   headerTimeout: number

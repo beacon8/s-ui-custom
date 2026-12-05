@@ -506,6 +506,9 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 	}
 	defer file.Close()
 	err = database.ImportDB(file)
+	if err == nil {
+		err = service.EnsureSubscriptionShortCodes()
+	}
 	jsonMsg(c, "", err)
 }
 
@@ -674,6 +677,21 @@ func (a *ApiService) GetSubscriptionGroups(c *gin.Context) {
 	jsonObj(c, groups, err)
 }
 
+// SearchSubscriptionMembers searches members across all groups by client name
+// and effective status. Only display fields are read: no tokens or links.
+func (a *ApiService) SearchSubscriptionMembers(c *gin.Context) {
+	page, _ := strconv.Atoi(c.Query("page"))
+	size, _ := strconv.Atoi(c.Query("pageSize"))
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 || size > 100 {
+		size = 10
+	}
+	items, total, err := (&sub.GroupSubService{}).SearchMembers(c.Query("q"), c.Query("status"), page, size)
+	jsonObj(c, map[string]any{"items": items, "total": total, "page": page, "pageSize": size}, err)
+}
+
 func (a *ApiService) GetSubscriptionGroup(c *gin.Context) {
 	id, err := strconv.ParseUint(c.Query("groupId"), 10, 64)
 	if err != nil || id == 0 {
@@ -759,6 +777,25 @@ func (a *ApiService) RenameSubscriptionGroup(c *gin.Context) {
 	jsonObj(c, summary, err)
 }
 
+func (a *ApiService) SetSubscriptionCustomerName(c *gin.Context) {
+	kind := c.Request.FormValue("kind")
+	id, err := strconv.ParseUint(c.Request.FormValue("id"), 10, 64)
+	if err != nil || id == 0 {
+		jsonMsg(c, "", common.NewError("missing or invalid id"))
+		return
+	}
+	name := c.Request.FormValue("customerName")
+	switch kind {
+	case "group":
+		err = service.SetSubscriptionGroupCustomerName(uint(id), name)
+	case "member":
+		err = service.SetSubscriptionMemberCustomerName(uint(id), name)
+	default:
+		err = common.NewError("kind must be group or member")
+	}
+	jsonMsg(c, "save", err)
+}
+
 func (a *ApiService) RemoveSubscriptionMember(c *gin.Context) {
 	id, err := strconv.ParseUint(c.Request.FormValue("memberId"), 10, 64)
 	if err != nil || id == 0 {
@@ -766,6 +803,79 @@ func (a *ApiService) RemoveSubscriptionMember(c *gin.Context) {
 		return
 	}
 	jsonMsg(c, "save", service.RemoveSubscriptionMember(uint(id)))
+}
+
+// Relay plans are administrator-only. Customer token routes live under /sub
+// and never reach these handlers, so no subscription token can edit them.
+func (a *ApiService) SaveRelayPlan(c *gin.Context) {
+	planID, _ := strconv.ParseUint(c.Request.FormValue("planId"), 10, 64)
+	var entries []service.RelayEntry
+	if raw := strings.TrimSpace(c.Request.FormValue("entries")); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+			jsonMsg(c, "", common.NewError("entries must be a JSON array"))
+			return
+		}
+	}
+	plan, err := service.SaveRelayPlan(uint(planID), c.Request.FormValue("name"), entries)
+	jsonObj(c, plan, err)
+}
+
+func (a *ApiService) DeleteRelayPlan(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Request.FormValue("planId"), 10, 64)
+	if err != nil || id == 0 {
+		jsonMsg(c, "", common.NewError("missing or invalid planId"))
+		return
+	}
+	jsonMsg(c, "save", service.DeleteRelayPlan(uint(id)))
+}
+
+func (a *ApiService) SaveInboundRelay(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Request.FormValue("inboundId"), 10, 64)
+	if err != nil || id == 0 {
+		jsonMsg(c, "", common.NewError("missing or invalid inboundId"))
+		return
+	}
+	raw := strings.TrimSpace(c.Request.FormValue("addrs"))
+	if raw == "" {
+		raw = "[]"
+	}
+	if !json.Valid([]byte(raw)) {
+		jsonMsg(c, "", common.NewError("addrs must be a JSON array"))
+		return
+	}
+	err = service.SaveInboundRelayAddrs(uint(id), json.RawMessage(raw), getHostname(c))
+	jsonMsg(c, "save", err)
+}
+
+func (a *ApiService) AssignRelayPlan(c *gin.Context) {
+	groupID, err := strconv.ParseUint(c.Request.FormValue("groupId"), 10, 64)
+	if err != nil || groupID == 0 {
+		jsonMsg(c, "", common.NewError("missing or invalid groupId"))
+		return
+	}
+	inboundID, err := strconv.ParseUint(c.Request.FormValue("inboundId"), 10, 64)
+	if err != nil || inboundID == 0 {
+		jsonMsg(c, "", common.NewError("missing or invalid inboundId"))
+		return
+	}
+	planID, _ := strconv.ParseUint(c.Request.FormValue("planId"), 10, 64)
+	err = service.AssignRelayPlan(uint(groupID), uint(inboundID), uint(planID))
+	jsonMsg(c, "save", err)
+}
+
+func (a *ApiService) GetRelayPlans(c *gin.Context) {
+	plans, err := service.ListRelayPlans(nil)
+	jsonObj(c, plans, err)
+}
+
+func (a *ApiService) GetRelayBindings(c *gin.Context) {
+	groupID, err := strconv.ParseUint(c.Query("groupId"), 10, 64)
+	if err != nil || groupID == 0 {
+		jsonMsg(c, "", common.NewError("missing or invalid groupId"))
+		return
+	}
+	bindings, err := service.ListRelayBindings(uint(groupID))
+	jsonObj(c, bindings, err)
 }
 
 // EnableClientSubscription is the explicit opt-in for older clients. It is

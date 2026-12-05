@@ -64,6 +64,29 @@ type Client struct {
 	// Per-client bandwidth limits in Mbps (0 = unlimited)
 	UpMbps   int `json:"upMbps" form:"upMbps" gorm:"default:0;not null"`
 	DownMbps int `json:"downMbps" form:"downMbps" gorm:"default:0;not null"`
+
+	// UUID is the common credential shared by the eight protocols listed in
+	// util.SharedCredentialProtocols. Empty means the client predates the
+	// unified credential and keeps its per-protocol values untouched.
+	UUID string `json:"uuid" form:"uuid" gorm:"default:'';not null"`
+
+	// Dynamic download limit: when the account's aggregate download speed
+	// stays above the trigger threshold for the trigger window, the download
+	// cap is temporarily lowered to DynamicDownLimitMbps. All four parameters
+	// are stored with the client; only the enabled flag and the trigger state
+	// decide whether they apply.
+	DynamicDownEnabled        bool `json:"dynamicDownEnabled" form:"dynamicDownEnabled" gorm:"default:false;not null"`
+	DynamicDownThresholdMbps  int  `json:"dynamicDownThresholdMbps" form:"dynamicDownThresholdMbps" gorm:"default:0;not null"`
+	DynamicDownTriggerSeconds int  `json:"dynamicDownTriggerSeconds" form:"dynamicDownTriggerSeconds" gorm:"default:0;not null"`
+	DynamicDownLimitMbps      int  `json:"dynamicDownLimitMbps" form:"dynamicDownLimitMbps" gorm:"default:0;not null"`
+	DynamicDownLimitSeconds   int  `json:"dynamicDownLimitSeconds" form:"dynamicDownLimitSeconds" gorm:"default:0;not null"`
+
+	// Runtime-only view for the client list. It is never persisted: the
+	// temporary cap and its deadline live in the panel process and are
+	// recomputed on every request.
+	DynamicDownActive    bool  `json:"dynamicDownActive" gorm:"-"`
+	DynamicDownRemaining int64 `json:"dynamicDownRemaining" gorm:"-"`
+	EffectiveDownMbps    int   `json:"effectiveDownMbps" gorm:"-"`
 }
 
 type Stats struct {

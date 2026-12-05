@@ -54,6 +54,7 @@ func TestXHTTPSubscriptionHTTPPipeline(t *testing.T) {
 	for index := range clients {
 		clients[index].Enable = true
 		clients[index].Remark = "HTTP smoke test"
+		clients[index].Expiry = 1_900_000_000
 		clients[index].Config = json.RawMessage(`{}`)
 		clients[index].Inbounds = json.RawMessage(`[]`)
 		if err := db.Create(&clients[index]).Error; err != nil {
@@ -76,6 +77,10 @@ func TestXHTTPSubscriptionHTTPPipeline(t *testing.T) {
 			if response.Header().Get(header) == "" {
 				t.Errorf("%s%s: missing %s", name, query, header)
 			}
+		}
+		userinfo := response.Header().Get("Subscription-Userinfo")
+		if strings.Contains(userinfo, "upload=") || strings.Contains(userinfo, "download=") || strings.Contains(userinfo, "total=") {
+			t.Errorf("%s%s: traffic leaked in Subscription-Userinfo: %q", name, query, userinfo)
 		}
 		return response.Body.Bytes()
 	}
