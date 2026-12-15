@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/alireza0/s-ui/util/rateconv"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type ClientApply struct {
@@ -29,6 +31,11 @@ type ClientWriteResult struct {
 	Changes map[string]any `json:"changes"`
 	Apply   ClientApply    `json:"apply"`
 }
+
+// Test seams for lock-order and name coordination regressions.
+var clientSingleAfterLoadHook func()
+var clientSingleNameRaceHook func()
+var clientSingleAfterNameCheckHook func()
 
 var clientMutableFields = map[string]bool{
 	"enable": true, "name": true, "config": true, "inbounds": true, "links": true,
@@ -44,6 +51,34 @@ var clientMutableFields = map[string]bool{
 var clientMetadataFields = map[string]bool{
 	"desc": true, "remark": true, "group": true, "links": true,
 	"delayStart": true, "autoReset": true, "resetDays": true, "nextReset": true,
+}
+
+// LockClientName serializes name validation/writes for PostgreSQL, where no
+// unique index exists on clients.name. It uses a transaction-scoped advisory
+// lock keyed by the trimmed name. Old import/05 write paths still need to call
+// this shared helper (or a shared name coordination mechanism) before their
+// own validate+write; this commit only wires the new resource create/patch
+// paths and does not add a schema unique index.
+func LockClientName(tx *gorm.DB, name string) error {
+	if tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strings.TrimSpace(name)))
+	return tx.Exec("SELECT pg_advisory_xact_lock(?)", int64(h.Sum64())).Error
+}
+
+func lockClientResourceRow(tx *gorm.DB, id uint, columns ...string) (*model.Client, error) {
+	var client model.Client
+	q := tx.Where("id = ?", id)
+	if len(columns) > 0 {
+		q = q.Select(columns)
+	}
+	if tx.Dialector.Name() == "postgres" {
+		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	err := q.First(&client).Error
+	return &client, err
 }
 
 func parseClientObject(raw []byte) (map[string]json.RawMessage, *ClientResourceError) {
@@ -384,14 +419,23 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 			tx.Rollback()
 		}
 	}()
+	if clientSingleNameRaceHook != nil {
+		clientSingleNameRaceHook()
+	}
 	if ce := validateClientInboundAccess(tx, inbounds); ce != nil {
 		return nil, ce
+	}
+	if err := LockClientName(tx, client.Name); err != nil {
+		return nil, clientDBError("name lock", err)
 	}
 	name, ce := validateClientNameUnique(tx, 0, client.Name)
 	if ce != nil {
 		return nil, ce
 	}
 	client.Name = name
+	if clientSingleAfterNameCheckHook != nil {
+		clientSingleAfterNameCheckHook()
+	}
 	client.Inbounds = json.RawMessage(`[]`)
 	if err := tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Create(&client).Error; err != nil {
 		return nil, clientDBError("create client", err)
@@ -759,13 +803,14 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 			tx.Rollback()
 		}
 	}()
-	var client model.Client
-	if err := tx.Where("id = ?", id).First(&client).Error; err != nil {
+	clientPtr, err := lockClientResourceRow(tx, id)
+	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
 		return nil, clientDBError("patch load", err)
 	}
+	client := *clientPtr
 	oldInboundsMap, err := loadClientInboundIDs(tx, []uint{id})
 	if err != nil {
 		return nil, clientDBError("patch inbounds", err)
@@ -779,6 +824,9 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 		return nil, clientDBError("patch bindings", err)
 	}
 	oldBinding, hasOldBinding := oldBindings[id]
+	if clientSingleAfterLoadHook != nil {
+		clientSingleAfterLoadHook()
+	}
 
 	updates := map[string]any{}
 	changes := map[string]any{}
@@ -793,9 +841,18 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 		if e != nil {
 			return nil, e
 		}
+		if clientSingleNameRaceHook != nil {
+			clientSingleNameRaceHook()
+		}
+		if err := LockClientName(tx, v); err != nil {
+			return nil, clientDBError("name lock", err)
+		}
 		name, e := validateClientNameUnique(tx, id, v)
 		if e != nil {
 			return nil, e
+		}
+		if clientSingleAfterNameCheckHook != nil {
+			clientSingleAfterNameCheckHook()
 		}
 		if name != client.Name {
 			candidate.Name = name
@@ -1157,13 +1214,14 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 			tx.Rollback()
 		}
 	}()
-	var client model.Client
-	if err := tx.Select("id", "name").Where("id = ?", id).First(&client).Error; err != nil {
+	clientPtr, err := lockClientResourceRow(tx, id, "id", "name")
+	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
 		return nil, clientDBError("delete load", err)
 	}
+	client := *clientPtr
 	if _, _, err := (&ClientService{}).DeleteClients(tx, []uint{id}); err != nil {
 		return nil, clientDBError("delete client", err)
 	}
@@ -1340,13 +1398,14 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	if len(params) != 0 {
 		return nil, clientFieldErr("INVALID_PARAMS", "params", action+" params must be {}")
 	}
-	var client model.Client
-	if err := tx.Where("id = ?", id).First(&client).Error; err != nil {
+	clientPtr, err := lockClientResourceRow(tx, id)
+	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
 		return nil, clientDBError("action load", err)
 	}
+	client := *clientPtr
 	changes := map[string]any{}
 	apply := ClientApply{State: "notRequired"}
 	switch action {
