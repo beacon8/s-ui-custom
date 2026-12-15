@@ -154,6 +154,17 @@ func PreflightEgressBindings(db *gorm.DB) (*DataMigrationReport, []EgressBinding
 	}
 
 	routeIndex := BuildRouteIndex(route.Rules, route.Final)
+	implicitDefaultTag := ""
+	if route.Final == "" {
+		var first model.Outbound
+		res := db.Model(&model.Outbound{}).Limit(1).Scan(&first)
+		if res.Error != nil {
+			return nil, nil, res.Error
+		}
+		if first.Id != 0 {
+			implicitDefaultTag = first.Tag
+		}
+	}
 	type claim struct {
 		item    EgressBindingPlan
 		verdict string
@@ -242,6 +253,10 @@ func PreflightEgressBindings(db *gorm.DB) (*DataMigrationReport, []EgressBinding
 				}
 				if boundClient, ok := existingByOutbound[outbound.ID]; ok && boundClient != item.ClientID {
 					addConflict("warning", "outbound_conflict", item.ClientID, outbound.ID, "outboundId", "outbound is already bound to another client", 1)
+					continue
+				}
+				if implicitDefaultTag != "" && implicitDefaultTag == item.OutboundTag {
+					addConflict("warning", "outbound_shared", item.ClientID, outbound.ID, "route", "route.final is unset and this outbound is the implicit default shared with unbound users; old rules preserved", 1)
 					continue
 				}
 				_, reason, ok := routeIndex.Exclusive(currentName, item.OutboundTag)

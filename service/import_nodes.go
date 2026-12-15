@@ -1569,6 +1569,9 @@ func prospectiveConfig(db *gorm.DB, baseConfig json.RawMessage, extraOutbounds [
 	if err != nil {
 		return nil, err
 	}
+	if err := ensureNoBoundImplicitDefault(db, singbox.Route, singbox.Outbounds); err != nil {
+		return nil, err
+	}
 	if err := ensureDefaultHTTPClient(&singbox); err != nil {
 		return nil, err
 	}

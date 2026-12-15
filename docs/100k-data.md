@@ -186,3 +186,11 @@
 - 删除仅测试调用的重复记账逻辑 `persistUserTraffic`/`statsTraffic`；`TestStatsStableIDAcrossRenameAndSameNameReuse` 改为直接走实际 `saveStatsDrained` 链路（改名快照后落库、删除后同名重建不串账），保留 `TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError` 的 ID 重试、commit 错误传播与回滚断言。
 - 新增 `TestOnlineAggregationOrderAndBidirectionalDedup`（聚合顺序 + 实际 `GetOnlines` 顺序，双库）与门控 `TestOnlineAggregationScale` 单独量化在线列表聚合（不含落库）：`SUI_STATS_AGG_N=10000` 20k 行 1.64ms，`100000` 200k 行 11.73ms（线性）。
 - 定向 race：`go test -race ./service -run '^(TestStatsStableIDAcrossRenameAndSameNameReuse|TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError|TestOnlineAggregationOrderAndBidirectionalDedup|TestUsageConcurrentAccountingAndReset)$'`（SQLite+PG 私有 socket）通过。未测/遗留：完整 10 万活跃落库吞吐与持久批次仍由阶段 06 负责，本项不冒充实测。
+
+### 02BC 复审返修 3：受管出口 edit/new 与隐式默认出口安全（独立提交）
+
+- 复现三类风险并修复业务路径（不改 core、不改现场路由、不猜默认）：
+  1. `OutboundService.Save` edit/new 原先在 core/DB 副作用前无校验：受管出口可被改成 `direct`/`block`，且 `new` 携带已有 `id` 会绕过 edit 直接覆盖受管行。现统一在核心/DB 修改前校验：拒绝 `new` 带非零 `id`；非空 type/tag；标签唯一；受管绑定出口禁止改成 direct/block；所有拒绝均无先行副作用。
+  2. 受管出口改 tag：先在 stored config 的 route 规则/`route.final` 引用集合中检查旧 tag 与新 tag，任一被手工路由/final 引用即明确拒绝（旧手工路由保持可用）；无冲突改名/合法换地址仍可用，binding 按 outbound ID 保持。
+  3. `route.final` 未设置时首个出站隐式成为默认：`OutboundService` 校验若受管出口当前为首个有效出站则拒绝修改，直到显式配置 `route.final`；`ConfigService.Save(config)`/`validateBindingsAgainstManualRules` 拒绝保存后首个出站为受管且 final 为空；`ImportService.prospectiveConfig` 导入整批校验拒绝并回滚，不留下 clients/outbounds/bindings；迁移预检 `PreflightEgressBindings` 同样把 final 为空且为首个出站的受管候选判 `outbound_shared` 并保留旧规则。
+- 测试（SQLite+PG 双库）：`TestManagedOutboundEditAndNewSafety` 覆盖 direct/block 拒绝、new 带 id 拒绝、旧 tag 手工引用拒绝、新 tag 命中 route.final 拒绝、无冲突改名与合法换地址成功、隐式默认场景拒绝直到显式 final；`TestImportRejectedWhenImplicitDefaultWouldBeBound` 覆盖导入整批回滚；`TestEgressBindingPreflightRejectsImplicitDefaultOutbound` 覆盖迁移预检冲突与规则保留。合法手工未绑定出口编辑/删除仍保持原行为。

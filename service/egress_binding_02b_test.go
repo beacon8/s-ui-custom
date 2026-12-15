@@ -754,3 +754,201 @@ func TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound(t *testing.T) {
 		}
 	})
 }
+
+func TestManagedOutboundEditAndNewSafety(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = core.NewCore()
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		applyImportCore = func() error { return nil }
+		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.60:1080:u:p"), "admin", "outbound-safety", "panel.example")
+		if ierr != nil {
+			t.Fatalf("import: %+v", ierr)
+		}
+		item := res.Items[0]
+		var outbound model.Outbound
+		if err := db.Where("tag = ?", item.OutboundTag).First(&outbound).Error; err != nil {
+			t.Fatal(err)
+		}
+		editJSON := func(typ, tag, server string) json.RawMessage {
+			raw, _ := json.Marshal(map[string]any{
+				"id": outbound.Id, "type": typ, "tag": tag, "server": server, "server_port": 1080,
+				"username": "u", "password": "p",
+			})
+			return raw
+		}
+		attemptEdit := func(payload json.RawMessage) error {
+			tx := db.Begin()
+			if tx.Error != nil {
+				t.Fatal(tx.Error)
+			}
+			err := (&OutboundService{}).Save(tx, "edit", payload)
+			tx.Rollback()
+			return err
+		}
+		// Direct/block type changes on a managed outbound are rejected before
+		// core or DB side effects.
+		for _, badType := range []string{"direct", "block"} {
+			err := attemptEdit(editJSON(badType, item.OutboundTag, "203.0.2.60"))
+			if err == nil || !strings.Contains(err.Error(), "cannot be changed to type") {
+				t.Fatalf("bound outbound -> %s err = %v", badType, err)
+			}
+			var after model.Outbound
+			db.First(&after, outbound.Id)
+			if after.Type != "socks" || after.Tag != item.OutboundTag {
+				t.Fatalf("rejected type change touched row: %+v", after)
+			}
+		}
+		// new with a non-zero id cannot overwrite a bound outbound.
+		newWithID, _ := json.Marshal(map[string]any{
+			"id": outbound.Id, "type": "direct", "tag": item.OutboundTag,
+		})
+		tx := db.Begin()
+		err := (&OutboundService{}).Save(tx, "new", newWithID)
+		tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "must not carry an id") {
+			t.Fatalf("new with id err = %v", err)
+		}
+		var after model.Outbound
+		db.First(&after, outbound.Id)
+		if after.Type != "socks" {
+			t.Fatalf("new with id changed bound outbound: %+v", after)
+		}
+		// Rename hits a manual reference to the old tag.
+		var cfgRow model.Setting
+		db.Where("key = ?", "config").First(&cfgRow)
+		var baseCfg map[string]json.RawMessage
+		_ = json.Unmarshal([]byte(cfgRow.Value), &baseCfg)
+		var routeMap map[string]json.RawMessage
+		_ = json.Unmarshal(baseCfg["route"], &routeMap)
+		var baseRules []json.RawMessage
+		_ = json.Unmarshal(routeMap["rules"], &baseRules)
+		manualRef, _ := json.Marshal(map[string]any{"domain_suffix": []string{"manual-ref.example"}, "action": "route", "outbound": item.OutboundTag})
+		encodedRules, _ := json.Marshal(append(baseRules, manualRef))
+		routeMap["rules"] = encodedRules
+		baseCfg["route"], _ = json.Marshal(routeMap)
+		encodedCfg, _ := json.Marshal(baseCfg)
+		if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encodedCfg)).Error; err != nil {
+			t.Fatal(err)
+		}
+		err = attemptEdit(editJSON("socks", "renamed-blocked", "203.0.2.60"))
+		if err == nil || !strings.Contains(err.Error(), "old tag is referenced") {
+			t.Fatalf("rename with old manual ref err = %v", err)
+		}
+		var still model.Outbound
+		db.First(&still, outbound.Id)
+		if still.Tag != item.OutboundTag {
+			t.Fatalf("rejected rename changed tag: %+v", still)
+		}
+		// Rename hits route.final referencing the new tag.
+		baseCfg = map[string]json.RawMessage{}
+		_ = json.Unmarshal([]byte(cfgRow.Value), &baseCfg)
+		routeMap = map[string]json.RawMessage{}
+		_ = json.Unmarshal(baseCfg["route"], &routeMap)
+		oldRules := routeMap["rules"]
+		routeMap["final"] = json.RawMessage(`"future-tag"`)
+		baseCfg["route"], _ = json.Marshal(routeMap)
+		encodedCfg, _ = json.Marshal(baseCfg)
+		db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encodedCfg))
+		err = attemptEdit(editJSON("socks", "future-tag", "203.0.2.60"))
+		if err == nil || !strings.Contains(err.Error(), "new tag is referenced") {
+			t.Fatalf("rename to route.final tag err = %v", err)
+		}
+		// Safe rename with explicit final direct and no manual reference works.
+		routeMap = map[string]json.RawMessage{}
+		_ = json.Unmarshal(baseCfg["route"], &routeMap)
+		routeMap["rules"] = oldRules
+		routeMap["final"] = json.RawMessage(`"direct"`)
+		baseCfg["route"], _ = json.Marshal(routeMap)
+		encodedCfg, _ = json.Marshal(baseCfg)
+		db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encodedCfg))
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "edit", editJSON("socks", "renamed-ok", "203.0.2.60")); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		db.First(&still, outbound.Id)
+		if still.Tag != "renamed-ok" {
+			t.Fatalf("safe rename failed: %+v", still)
+		}
+		// Legal address change via OutboundService.Save still works.
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "edit", editJSON("socks", "renamed-ok", "203.0.2.61")); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		addresses, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{item.ClientName})
+		if err != nil || addresses.Users[item.ClientName].Address != "203.0.2.61" || addresses.Users[item.ClientName].Outbound != "renamed-ok" {
+			t.Fatalf("address after legal edit = %+v %v", addresses, err)
+		}
+		// Implicit default scenario: remove default direct, clear route.final,
+		// so the bound outbound becomes the first outbound/default. Editing it
+		// must be rejected until route.final is set explicitly.
+		db.Where("tag = ?", "direct").Delete(&model.Outbound{})
+		routeMap = map[string]json.RawMessage{}
+		_ = json.Unmarshal(baseCfg["route"], &routeMap)
+		routeMap["rules"] = oldRules
+		delete(routeMap, "final")
+		baseCfg["route"], _ = json.Marshal(routeMap)
+		encodedCfg, _ = json.Marshal(baseCfg)
+		db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encodedCfg))
+		err = attemptEdit(editJSON("socks", "renamed-ok", "203.0.2.62"))
+		if err == nil || !strings.Contains(err.Error(), "implicit default") {
+			t.Fatalf("implicit default edit err = %v", err)
+		}
+		var unchanged model.Outbound
+		db.First(&unchanged, outbound.Id)
+		if unchanged.Options == nil || !strings.Contains(string(unchanged.Options), "203.0.2.61") {
+			t.Fatalf("rejected implicit-default edit touched row: %s", unchanged.Options)
+		}
+		// Setting route.final explicitly makes the address change safe again.
+		routeMap["final"] = json.RawMessage(`"direct"`)
+		baseCfg["route"], _ = json.Marshal(routeMap)
+		encodedCfg, _ = json.Marshal(baseCfg)
+		db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encodedCfg))
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "edit", editJSON("socks", "renamed-ok", "203.0.2.62")); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		var afterFinal model.Outbound
+		db.First(&afterFinal, outbound.Id)
+		if !strings.Contains(string(afterFinal.Options), "203.0.2.62") {
+			t.Fatalf("explicit-final edit not saved: %s", afterFinal.Options)
+		}
+	})
+}
+
+func TestImportRejectedWhenImplicitDefaultWouldBeBound(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = nil
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		applyImportCore = nil
+		// Remove the default direct outbound and leave route.final unset.
+		db.Where("tag = ?", "direct").Delete(&model.Outbound{})
+		req := importTestRequest(inbound.Id, "203.0.2.70:1080:u:p")
+		_, ierr := (&ImportService{}).Import(req, "admin", "implicit-key", "panel.example")
+		if ierr == nil || !strings.Contains(ierr.Message, "route.final") {
+			t.Fatalf("expected implicit-default rejection, got %+v", ierr)
+		}
+		var clients, outbounds, bindings int64
+		db.Model(&model.Client{}).Count(&clients)
+		db.Model(&model.Outbound{}).Count(&outbounds)
+		db.Model(&model.ClientEgressBinding{}).Count(&bindings)
+		if clients != 0 || outbounds != 0 || bindings != 0 {
+			t.Fatalf("failed import left rows clients=%d outbounds=%d bindings=%d", clients, outbounds, bindings)
+		}
+	})
+}

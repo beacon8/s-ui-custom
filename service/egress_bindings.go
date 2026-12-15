@@ -319,6 +319,17 @@ func validateBindingsAgainstManualRules(db *gorm.DB, data json.RawMessage) error
 	if owner, exists := tagOwner[strings.TrimSpace(route.Final)]; exists {
 		return common.NewErrorf("route.final %q is exclusively bound to client %q; change the binding or route.final before saving", route.Final, owner)
 	}
+	if strings.TrimSpace(route.Final) == "" {
+		first, ok, err := firstEffectiveOutbound(db)
+		if err != nil {
+			return err
+		}
+		if ok {
+			if owner, bound := tagOwner[first.Tag]; bound {
+				return common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound to client %q; set route.final before saving", first.Tag, owner)
+			}
+		}
+	}
 	for i, raw := range route.Rules {
 		action, outbound, ok := database.RouteRuleSummary(raw)
 		if !ok {
@@ -584,4 +595,122 @@ func GetBindingByClientIDs(db *gorm.DB, clientIDs []uint) (map[uint]uint, error)
 		}
 	}
 	return out, nil
+}
+
+// firstEffectiveOutbound returns the outbound that sing-box would treat as the
+// implicit default when route.final is unset. It uses the same DB scan order as
+// OutboundService.GetAllConfig; it never guesses or rewrites route.final.
+func firstEffectiveOutbound(db *gorm.DB) (model.Outbound, bool, error) {
+	var outbound model.Outbound
+	res := db.Model(&model.Outbound{}).Limit(1).Scan(&outbound)
+	if res.Error != nil {
+		return model.Outbound{}, false, res.Error
+	}
+	if res.RowsAffected == 0 || outbound.Id == 0 {
+		return model.Outbound{}, false, nil
+	}
+	return outbound, true, nil
+}
+
+func isBoundOutbound(tx *gorm.DB, outboundID uint) (bool, error) {
+	var count int64
+	if err := tx.Model(&model.ClientEgressBinding{}).Where("outbound_id = ?", outboundID).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+func routeFinalFromStoredConfig(tx *gorm.DB) (string, error) {
+	var row model.Setting
+	if err := tx.Where("key = ?", "config").Limit(1).Find(&row).Error; err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(row.Value) == "" {
+		return "", nil
+	}
+	var cfg struct {
+		Route struct {
+			Final string `json:"final"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal([]byte(row.Value), &cfg); err != nil {
+		return "", common.NewError("cannot read stored route config: ", err.Error())
+	}
+	return strings.TrimSpace(cfg.Route.Final), nil
+}
+
+// validateManagedOutboundChange rejects changes that would turn an exclusively
+// bound outbound into direct/block, break manual references/route.final by a
+// tag rename, or leave it as the implicit default while route.final is unset.
+func validateManagedOutboundChange(tx *gorm.DB, existing model.Outbound, edited model.Outbound, tagChanged bool) error {
+	bound, err := isBoundOutbound(tx, existing.Id)
+	if err != nil {
+		return err
+	}
+	if !bound {
+		return nil
+	}
+	kind := strings.ToLower(strings.TrimSpace(edited.Type))
+	if kind == "direct" || kind == "block" {
+		return common.NewErrorf("outbound %q is exclusively bound; it cannot be changed to type %q", existing.Tag, edited.Type)
+	}
+	if tagChanged {
+		refs, err := storedConfigReferencedOutboundTags(tx)
+		if err != nil {
+			return err
+		}
+		if refs[existing.Tag] {
+			return common.NewErrorf("cannot rename exclusively bound outbound %q: the old tag is referenced by a manual route or route.final", existing.Tag)
+		}
+		if refs[edited.Tag] {
+			return common.NewErrorf("cannot rename exclusively bound outbound to %q: the new tag is referenced by a manual route or route.final", edited.Tag)
+		}
+	}
+	final, err := routeFinalFromStoredConfig(tx)
+	if err != nil {
+		return err
+	}
+	if final == "" {
+		first, ok, err := firstEffectiveOutbound(tx)
+		if err != nil {
+			return err
+		}
+		if ok && first.Id == edited.Id {
+			return common.NewErrorf("route.final is unset and outbound %q would remain the implicit default; set route.final before changing an exclusively bound outbound", edited.Tag)
+		}
+	}
+	return nil
+}
+
+// ensureNoBoundImplicitDefault rejects a prospective config where route.final
+// is unset and the first declared outbound is exclusively bound: sing-box would
+// use it as the default for every unbound user, sharing an exclusive exit.
+func ensureNoBoundImplicitDefault(db *gorm.DB, routeRaw json.RawMessage, outboundsJSON []json.RawMessage) error {
+	var route struct {
+		Final string `json:"final"`
+	}
+	if len(bytes.TrimSpace(routeRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(routeRaw), []byte("null")) {
+		if err := json.Unmarshal(routeRaw, &route); err != nil {
+			return common.NewError("cannot read route: ", err.Error())
+		}
+	}
+	if strings.TrimSpace(route.Final) != "" || len(outboundsJSON) == 0 {
+		return nil
+	}
+	var first struct {
+		Tag string `json:"tag"`
+	}
+	if err := json.Unmarshal(outboundsJSON[0], &first); err != nil || first.Tag == "" {
+		return nil
+	}
+	rows, err := loadBindingRules(db)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.OutboundTag == first.Tag {
+			return common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound to client %q; configure route.final before this change", first.Tag, row.ClientName)
+		}
+	}
+	return nil
 }
