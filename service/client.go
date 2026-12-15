@@ -52,7 +52,14 @@ func (s *ClientService) GetAll() (*[]model.Client, error) {
 	db := database.GetDB()
 	var clients []model.Client
 	err := db.Model(model.Client{}).
-		Select("`id`, `enable`, `name`, `desc`, `group`, `remark`, `inbounds`, `up`, `down`, `volume`, `expiry`, `created_at`, `online_at`, `max_conns`, `ip_limit`, `up_mbps`, `down_mbps`, `uuid`, `dynamic_down_enabled`, `dynamic_down_threshold_mbps`, `dynamic_down_trigger_seconds`, `dynamic_down_limit_mbps`, `dynamic_down_limit_seconds`, `total_up`, `total_down`").
+		Select(
+			"id", "enable", "name", "desc", "group", "remark", "inbounds",
+			"up", "down", "volume", "expiry", "created_at", "online_at",
+			"max_conns", "ip_limit", "up_mbps", "down_mbps", "uuid",
+			"dynamic_down_enabled", "dynamic_down_threshold_mbps",
+			"dynamic_down_trigger_seconds", "dynamic_down_limit_mbps",
+			"dynamic_down_limit_seconds", "total_up", "total_down",
+		).
 		Scan(&clients).Error
 	if err != nil {
 		return nil, err

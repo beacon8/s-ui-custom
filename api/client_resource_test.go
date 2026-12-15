@@ -13,8 +13,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/config"
+	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/middleware"
@@ -113,15 +115,6 @@ func clientResourceServer(t *testing.T) (*httptest.Server, string, *APIv2Handler
 	apiv2 := NewAPIv2Handler(engine.Group("/apiv2"))
 	NewAPIHandler(engine.Group("/api", middleware.SameOrigin()), apiv2)
 	apiv2.ReloadTokens()
-	// Baseline UserService.LoadTokens uses "expiry == 0", which PostgreSQL
-	// rejects (sql syntax error), so real token loading is only exercised on
-	// SQLite. For the PostgreSQL route test seed the already-authenticated
-	// token slice directly without touching the out-of-scope user service.
-	if database.GetDB().Dialector.Name() == "postgres" {
-		apiv2.tokensMu.Lock()
-		apiv2.tokens = []TokenInMemory{{Token: token, Expiry: 0, Username: "admin"}}
-		apiv2.tokensMu.Unlock()
-	}
 	srv := httptest.NewServer(engine)
 	t.Cleanup(srv.Close)
 	return srv, token, apiv2
@@ -202,6 +195,9 @@ func TestClientResourceReadRoutesPanelAndToken(t *testing.T) {
 		if err := db.Where("tag = ?", "direct").FirstOrCreate(&model.Outbound{Type: "direct", Tag: "direct", Options: json.RawMessage(`{}`)}).Error; err != nil {
 			t.Fatal(err)
 		}
+		if err := db.Create(&model.ClientUsage{ClientId: client.Id, TotalUp: 130, TotalDown: 240, BaseUp: 100, BaseDown: 200, OnlineAt: 77}).Error; err != nil {
+			t.Fatal(err)
+		}
 
 		// Authentication: new paths never inherit the old suffix exemption.
 		anon := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}
@@ -219,23 +215,29 @@ func TestClientResourceReadRoutesPanelAndToken(t *testing.T) {
 		}
 
 		panel := loginClientResource(t, srv)
-		// Still-online legacy routes preserve their old shape on SQLite. The
-		// baseline PostgreSQL GetAll projection is pre-existing and outside this
-		// task's write area; assert routing still reaches the old handler.
+		// Still-online legacy routes preserve their old shape and projections on
+		// both backends (GetAll portable column selection + usage projection).
 		resp, legacyMsg := doClientResourceReq(t, panel, http.MethodGet, srv.URL+"/api/clients", "", "", true)
-		if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode != http.StatusOK || !legacyMsg.Success {
 			t.Fatalf("legacy /api/clients status=%d msg=%+v", resp.StatusCode, legacyMsg)
 		}
-		if db.Dialector.Name() == "sqlite" {
-			if !legacyMsg.Success {
-				t.Fatalf("legacy /api/clients failed: %+v", legacyMsg)
-			}
-			legacyRaw, _ := json.Marshal(legacyMsg.Obj)
-			if !strings.Contains(string(legacyRaw), `"clients"`) || !strings.Contains(string(legacyRaw), `"page-user"`) {
-				t.Fatalf("legacy clients shape changed: %s", legacyRaw)
-			}
-		} else if strings.Contains(legacyMsg.Msg, "unknown action") {
-			t.Fatalf("legacy /api/clients route was shadowed: %+v", legacyMsg)
+		legacyRaw, _ := json.Marshal(legacyMsg.Obj)
+		var legacyShape struct {
+			Clients []map[string]any `json:"clients"`
+		}
+		if err := json.Unmarshal(legacyRaw, &legacyShape); err != nil || len(legacyShape.Clients) != 1 {
+			t.Fatalf("legacy clients shape changed: %s err=%v", legacyRaw, err)
+		}
+		row := legacyShape.Clients[0]
+		if row["name"] != "page-user" || row["id"] == nil {
+			t.Fatalf("legacy client row = %+v", row)
+		}
+		inb, _ := row["inbounds"].([]any)
+		if len(inb) != 1 || inb[0].(float64) != float64(inbound.Id) {
+			t.Fatalf("legacy client inbounds = %v", row["inbounds"])
+		}
+		if row["up"].(float64) != 30 || row["down"].(float64) != 40 || row["totalUp"].(float64) != 100 || row["totalDown"].(float64) != 200 || row["onlineAt"].(float64) != 77 {
+			t.Fatalf("legacy client usage projection = %v", row)
 		}
 
 		// New reads over both authenticated routes.
@@ -555,6 +557,250 @@ func TestClientResourceSelectionBatchExportRoutes(t *testing.T) {
 		expRaw, _ := json.Marshal(expMsg.Obj)
 		if !strings.Contains(string(expRaw), `"items"`) || !strings.Contains(string(expRaw), `"links"`) || !strings.Contains(string(expRaw), `"outboundAddress"`) || strings.Contains(string(expRaw), `"config"`) {
 			t.Fatalf("export payload = %s", expRaw)
+		}
+	})
+}
+
+func TestClientLegacyRoutesAndRealTokenLifecycle(t *testing.T) {
+	clientResourceForEachBackend(t, func(t *testing.T) {
+		srv, permanentToken, apiv2 := clientResourceServer(t)
+		service.NewConfigService(core.NewCore())
+		t.Cleanup(func() { service.NewConfigService(nil) })
+		db := database.GetDB()
+		if _, err := (&service.SettingService{}).GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Where("key = ?", "config").Delete(&model.Setting{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.Setting{Key: "config", Value: `{"route":{"final":"direct","rules":[{"action":"sniff"}]}}`}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Where("tag = ?", "direct").FirstOrCreate(&model.Outbound{Type: "direct", Tag: "direct", Options: json.RawMessage(`{}`)}).Error; err != nil {
+			t.Fatal(err)
+		}
+		var admin model.User
+		if err := db.Where("username = ?", "admin").First(&admin).Error; err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().Unix()
+		// Real DB tokens covering permanent, future and expired expiry.
+		validToken := "valid-future-token-for-real-load!!"
+		expiredToken := "expired-token-for-real-load!!!!!"
+		deletedToken := "deleted-token-for-real-load!!!!"
+		if err := db.Create(&model.Tokens{Token: validToken, Desc: "valid", Expiry: now + 3600, UserId: admin.Id}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.Tokens{Token: expiredToken, Desc: "expired", Expiry: now - 1, UserId: admin.Id}).Error; err != nil {
+			t.Fatal(err)
+		}
+		deletedRow := &model.Tokens{Token: deletedToken, Desc: "deleted", Expiry: 0, UserId: admin.Id}
+		if err := db.Create(deletedRow).Error; err != nil {
+			t.Fatal(err)
+		}
+		apiv2.ReloadTokens()
+
+		// Fourth real user signed in by panel login and issued a real token.
+		operator := &model.User{Username: "operator2", Password: "pw2"}
+		if err := db.Create(operator).Error; err != nil {
+			t.Fatal(err)
+		}
+		operatorToken := "operator2-real-token-32-chars!!!!"
+		if err := db.Create(&model.Tokens{Token: operatorToken, Desc: "operator", Expiry: 0, UserId: operator.Id}).Error; err != nil {
+			t.Fatal(err)
+		}
+		apiv2.ReloadTokens()
+
+		// Unauthenticated / invalid token / expired token are all rejected.
+		anon := &http.Client{}
+		for _, tc := range []struct {
+			token string
+			want  int
+		}{
+			{"", http.StatusUnauthorized},
+			{"not-a-real-token", http.StatusUnauthorized},
+			{expiredToken, http.StatusUnauthorized},
+		} {
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/apiv2/clients/page", nil)
+			if tc.token != "" {
+				req.Header.Set("Token", tc.token)
+			}
+			resp, err := anon.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("token %q status=%d want=%d", tc.token, resp.StatusCode, tc.want)
+			}
+		}
+
+		// Permanent and future tokens load through ReloadTokens and reach old
+		// and new token routes.
+		for _, tok := range []string{permanentToken, validToken, deletedToken, operatorToken} {
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/apiv2/clients/page?limit=10", nil)
+			req.Header.Set("Token", tok)
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var msg Msg
+			_ = json.NewDecoder(resp.Body).Decode(&msg)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !msg.Success {
+				t.Fatalf("real loaded token %q page status=%d msg=%+v", tok, resp.StatusCode, msg)
+			}
+			req, _ = http.NewRequest(http.MethodGet, srv.URL+"/apiv2/clients", nil)
+			req.Header.Set("Token", tok)
+			resp, err = srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var oldMsg Msg
+			_ = json.NewDecoder(resp.Body).Decode(&oldMsg)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !oldMsg.Success {
+				t.Fatalf("legacy /apiv2/clients with token %q status=%d msg=%+v", tok, resp.StatusCode, oldMsg)
+			}
+			oldRaw, _ := json.Marshal(oldMsg.Obj)
+			if !strings.Contains(string(oldRaw), `"clients"`) {
+				t.Fatalf("legacy token clients shape = %s", oldRaw)
+			}
+		}
+
+		// Delete then reload revokes the token immediately.
+		if err := db.Delete(deletedRow).Error; err != nil {
+			t.Fatal(err)
+		}
+		apiv2.ReloadTokens()
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/apiv2/status", nil)
+		req.Header.Set("Token", deletedToken)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("deleted token status=%d, want 401", resp.StatusCode)
+		}
+
+		// Old load works through real token (both backends).
+		req, _ = http.NewRequest(http.MethodGet, srv.URL+"/apiv2/load", nil)
+		req.Header.Set("Token", permanentToken)
+		resp, err = srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var loadMsg Msg
+		_ = json.NewDecoder(resp.Body).Decode(&loadMsg)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !loadMsg.Success {
+			t.Fatalf("legacy /apiv2/load status=%d msg=%+v", resp.StatusCode, loadMsg)
+		}
+		loadRaw, _ := json.Marshal(loadMsg.Obj)
+		if !strings.Contains(string(loadRaw), `"clients"`) || !strings.Contains(string(loadRaw), `"config"`) || !strings.Contains(string(loadRaw), `"subURI"`) {
+			t.Fatalf("legacy load missing fields: %.200s", loadRaw)
+		}
+
+		// Old POST /save reachable through real token and writes through the
+		// original ConfigService path, then projects via portable GetAll.
+		form := url.Values{
+			"object": {"clients"},
+			"action": {"new"},
+			"data":   {`{"name":"legacy-save-token","enable":true,"config":{"mixed":{"username":"legacy-save-token","password":"pw"}}}`},
+		}
+		req, _ = http.NewRequest(http.MethodPost, srv.URL+"/apiv2/save", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Token", permanentToken)
+		resp, err = srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saveMsg Msg
+		_ = json.NewDecoder(resp.Body).Decode(&saveMsg)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !saveMsg.Success {
+			t.Fatalf("legacy /apiv2/save status=%d msg=%+v", resp.StatusCode, saveMsg)
+		}
+		var saved model.Client
+		if err := db.Where("name = ?", "legacy-save-token").First(&saved).Error; err != nil {
+			t.Fatalf("legacy token save did not create client: %v", err)
+		}
+
+		// Second real user: panel login (Cookie) reaches old/new routes and old
+		// POST /save; same for its real Token.
+		jar, _ := cookiejar.New(nil)
+		panel := &http.Client{Jar: jar}
+		loginForm := url.Values{"user": {"operator2"}, "pass": {"pw2"}}
+		req, _ = http.NewRequest(http.MethodPost, srv.URL+"/api/login", strings.NewReader(loginForm.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", srv.URL)
+		resp, err = panel.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("operator2 login status=%d", resp.StatusCode)
+		}
+		for _, path := range []string{"/api/clients", "/api/load", "/api/clients/page?limit=10"} {
+			req, _ = http.NewRequest(http.MethodGet, srv.URL+path, nil)
+			req.Header.Set("X-Requested-With", "XMLHttpRequest")
+			resp, err = panel.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var msg Msg
+			_ = json.NewDecoder(resp.Body).Decode(&msg)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !msg.Success {
+				t.Fatalf("operator2 cookie GET %s status=%d msg=%+v", path, resp.StatusCode, msg)
+			}
+		}
+		cookieForm := url.Values{
+			"object": {"clients"},
+			"action": {"new"},
+			"data":   {`{"name":"legacy-save-cookie","enable":true,"config":{"mixed":{"username":"legacy-save-cookie","password":"pw"}}}`},
+		}
+		req, _ = http.NewRequest(http.MethodPost, srv.URL+"/api/save", strings.NewReader(cookieForm.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", srv.URL)
+		resp, err = panel.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cookieSave Msg
+		_ = json.NewDecoder(resp.Body).Decode(&cookieSave)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !cookieSave.Success {
+			t.Fatalf("operator2 cookie POST /api/save status=%d msg=%+v", resp.StatusCode, cookieSave)
+		}
+		saved = model.Client{}
+		if err := db.Where("name = ?", "legacy-save-cookie").First(&saved).Error; err != nil {
+			t.Fatalf("legacy cookie save did not create client: %v", err)
+		}
+		// Operator2 token old POST /save too.
+		opForm := url.Values{
+			"object": {"clients"},
+			"action": {"new"},
+			"data":   {`{"name":"legacy-save-operator-token","enable":true,"config":{"mixed":{"username":"legacy-save-operator-token","password":"pw"}}}`},
+		}
+		req, _ = http.NewRequest(http.MethodPost, srv.URL+"/apiv2/save", strings.NewReader(opForm.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Token", operatorToken)
+		resp, err = srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var opSave Msg
+		_ = json.NewDecoder(resp.Body).Decode(&opSave)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !opSave.Success {
+			t.Fatalf("operator2 token POST /apiv2/save status=%d msg=%+v", resp.StatusCode, opSave)
+		}
+		saved = model.Client{}
+		if err := db.Where("name = ?", "legacy-save-operator-token").First(&saved).Error; err != nil {
+			t.Fatalf("operator2 token save did not create client: %v", err)
 		}
 	})
 }

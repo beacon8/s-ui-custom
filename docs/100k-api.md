@@ -16,6 +16,7 @@
 | `2ffb1fbc8821074fcf9a6ad2509d484cc5abb61a` | 冻结筛选 selection、原子集合批量 create/patch/renew/resetUsage/delete、`addInbounds`/`removeInbounds`、export、批量幂等与双库测试 |
 | `04231466d6c2df819e44b803af7281c1a229c9be` | `clients/page` 用量改为有界 LEFT JOIN（消除每行相关子查询），补敏感字段 PATCH 审计/apply 测试 |
 | `68d165f7ff3bd7a393a57f75d552f94a982611f6` | 串行化 `LastUpdate` 更新，修复定向 race 下的并发写竞态 |
+| 本次续作首个提交（完整 SHA 见 worker_done） | 修复 `ClientService.GetAll` 反引号与 `UserService.LoadTokens` 的 `expiry == 0`，双库真实 Token/旧新路由与专用回归；删除测试注入绕过；修订文档 |
 
 ## 路由与兼容
 
@@ -114,9 +115,9 @@
 - 已执行（两库，除注明外）：
   - `go test ./database -run TestClientIdempotencySchemaUniqueRollbackAndBackup -count=1 -v`：SQLite + PG PASS（表名、唯一冲突、回滚、并发同键、`.suibak` 备份恢复）。
   - `go test ./service -run 'TestClientPagePaginationFilterProjectionAndSQL|TestClientPageOnlineAtUsesUsageAuthority|TestClientRuntimeNullOnRunningCoreAndOldOnlineName|TestClientSingleCreatePatchDeleteAndActions|TestClientPatchSensitiveFieldsApplyAndAudit|TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency|TestClientBatchCreateAndExport|TestClientSelectionLimitsExpiryAndConcurrentBatchKey' -count=1 -v`：SQLite + PG PASS。
-  - `go test ./api -run 'TestClientResourceReadRoutesPanelAndToken|TestClientResourceWriteRoutesPanelAndToken|TestClientResourceSelectionBatchExportRoutes' -count=1 -v`：SQLite + PG PASS（真实登录 Cookie、统一处理器 Token 路由、精确登录豁免、旧路由保留）。
+  - `go test ./api -run 'TestClientResourceReadRoutesPanelAndToken|TestClientLegacyRoutesAndRealTokenLifecycle|TestClientResourceWriteRoutesPanelAndToken|TestClientResourceSelectionBatchExportRoutes' -count=1 -v`：SQLite + PG PASS（真实登录 Cookie、真实 DB Token→ReloadTokens→旧/新 Cookie/Token 路由、永久/有效/过期/删除再加载/非法/未认证、旧 GET clients 形状/用量/关联、旧 load、POST save；无任何 token 内存注入绕过）。红/绿证据：`tmp/api-evidence/subtask1_red_pg.log`（修复前 PG 旧 `/api/clients` 语法错误、真实 Token 401）与 `tmp/api-evidence/subtask1_green_pg.log`。
   - `go test ./api -count=1`：PASS（含现有登录/同源/Token/路由覆盖断言）。
-  - `go test ./service -run 'TestImport|TestBulkEdit|TestDeleteClients|TestResetUsage|TestOutboundAddress|TestClientPage|TestClientSelection|TestClientBatch|TestClientSingle|TestClientRuntime' -count=1`：PASS（双库）。
+  - `go test ./service -run 'TestLegacyGetAllAndLoadTokensPortableDialect|TestImport|TestBulkEdit|TestDeleteClients|TestResetUsage|TestOutboundAddress|TestClientPage|TestClientSelection|TestClientBatch|TestClientSingle|TestClientRuntime' -count=1`：PASS（双库）。
   - `go test -race` 定向、`go build ./...`、`go vet ./api ./service`、`git diff --check`：见最终提交前复跑记录（本节下方）。
 - 未运行（本线范围外/另行授权）：全仓 `go test ./...`（含真实协议/集成全套）、前端测试/构建、Linux 安装/升级、5 万/10 万门控矩阵、真实公网出口/压测。
 
@@ -160,11 +161,12 @@ SUI_CLIENT_BATCH_SCALE=1000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/po
 - 定向 race（SQLite 与 PG，实测 PASS）：`go test -race ./service -run 'TestClientPageOnlineAtUsesUsageAuthority|TestClientRuntimeNullOnRunningCoreAndOldOnlineName|TestClientSelectionLimitsExpiryAndConcurrentBatchKey|TestClientSingleCreatePatchDeleteAndActions|TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency' -count=1` 与 `go test -race ./api -run 'TestClientResourceReadRoutesPanelAndToken|TestClientResourceWriteRoutesPanelAndToken|TestClientResourceSelectionBatchExportRoutes' -count=1`。
 - 未测项：真实 50k/100k 矩阵、真实协议/公网出口、Linux 安装/升级、前端构建、全仓 `go test ./...`；旧 PostgreSQL 基线问题见下。
 
-## 已知基线问题（写区外，未修）
+## 已修复的既有跨库阻塞（本次续作授权写区）
 
-1. `service/client.go` 既有 `GetAll` 的 `Select` 使用反引号列名，PostgreSQL 执行 `GET /api/clients` 报 SQL 语法错误；本任务禁止改该函数，旧路径保持原样，SQLite 形状测试通过，PG 测试仅断言旧路由未被新静态路径遮蔽。新 `clients/page` 使用跨库引号与批量投影，不受影响。
-2. `service/user.go` 既有 `LoadTokens` 使用 `expiry == 0`，PostgreSQL 语法错误导致 Token 列表为空；本任务禁止改该文件，因此 SQLite 测试走真实 Token 加载，PostgreSQL 路由测试在同一认证中间件下直接注入已认证 Token 内存项，未修改 Token 业务；生产 PG Token 认证需后续在写区外修复。
-3. `service/client.go` 的旧 `bulkEditPartial` 仍为既有实现；新 `POST clients/batch` 使用独立集合 SQL，不调用旧入口、不改旧路由行为与断言。
+1. `service/client.go:GetAll` 反引号列名改为 GORM 可移植字段列选择（不改列集合/顺序语义），PostgreSQL `GET /api/clients`、旧 `/load` 与旧 `POST /save` 随即可用；SQLite 形状与用量/关联投影保持。
+2. `service/user.go:LoadTokens` 的 `expiry == 0` 改为标准比较 `(expiry = ? OR expiry > ?)`，不改变永久/到期语义或用户关联；PostgreSQL 真实 Token→`ReloadTokens` 加载恢复，删除/过期/孤儿 Token 按原语义过滤。
+3. 测试已删除 `api/client_resource_test.go` 中对 PostgreSQL 的 `apiv2.tokens` 内存注入绕过与旧接口跳过；双库均走真实 DB 用户/Token 与真实登录/旧新路由验证（红绿日志见测试证据）。
+4. `service/client.go` 的旧 `bulkEditPartial` 仍待下一独立提交改为集合写；`LastUpdate` 三行属 05 写区，未改。
 
 ## 复现入口
 
