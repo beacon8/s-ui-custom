@@ -103,3 +103,14 @@ git diff --check                                               # PASS
 1. V2 独立复现确认「`new` 带 ID 劫持既有客户/绑定/用量」「`new` 带显式主键落库」「隐式默认（无 final 时首出站为独占绑定）泄漏」三项真实红灯，已保留用例与证据，待 data 返修；不弱化断言。
 2. V3 服务端旧值/重置/增长/失败重试/提交错误/旧列不覆盖/备份恢复均双库通过；订阅基线同步保留，待精确订阅适配后按合同修正自身用例断言并复验订阅整包。
 3. 未测：真实公网出口/真实协议外联、5 万/10 万规模、Linux 安装/升级、前端构建、sessions 身份采集与持久重放；候选未放行，未合 main、未推送/发布/打标签。
+
+## 订阅终点 53d9c7c 合入复验（c9f2ba1）
+
+- 先提交基线 `eb93f8408d73dbd687270fb01ea9c0e5196ecb81`（从 8b89dd5 起独立 V2/V3 用例与基线记录，保留三项 V2 红灯与旧行为日志），确认工作区干净且无其他合并后，只按精确 SHA `git merge --no-ff --no-edit 53d9c7cf3febcd5f4db0a803dd0cdc36ea2022f9`；父链 `35b5fae → 8594aca → 91caf81 → 53d9c7c` 已核验：`35b5fae` 是 `857df74` 与 `77e5b11` 的合并，相比 `8b89dd5` 仅缺 `docs/100k-integration.md`、`docs/100k-progress.md` 与 `sub/integration_02a_projection_test.go`（合入后均保留）；`35b5fae..53d9c7c` 仅订阅写区/测试/`docs/100k-subs.md`，无 `35ecba9`、sessions、dbadmin。合并提交 `c9f2ba16fa0c8b42df78c393595d38ffe6b75c07`。
+- 测试契约修正（仅改自己新增的 `sub/integration_02c_usage_test.go`，未改 V1 原用例/他人测试/生产代码）：只变用量时不再要求重渲染，改为热请求 Hits 增加且 Renders 不增加，正文/Header 不变且不含流量；管理/组/个人实时投影与未缓存视图 `online_at` 更新；并保留真实依赖变化首请求重渲染与撤权首请求失败断言。实测两库一致：旧值变化 `hits 0→2 renders 2→2`、增长 `hits 2→4 renders 4→4`；日志 `tmp/v1-evidence/v3_sub_baseline.log`（旧基线）与 `v3_sub_after53d9c7c.log`（修正后）。
+- 隔离 SQLite + 私有 Unix socket PG17（禁 TCP）复验：
+  - `SUI_TEST_PG_DSN=... go test ./sub -count=1 -v` → **PASS（两库整包）**，含 V1 三用例、V3 独立用量用例、`TestSubscription02CUsageProjectionCacheAndInvalidation`、`TestSubscription02CGroupColdHotSQLAndUsageOnBothBackends`、`TestSubscriptionExpiryAvailabilityOnBothBackends`、`TestSubscriptionHotCacheCrossesExpiryAndRenewalOnBothBackends`、`TestSubscriptionBatchMatrixOnBothBackends` 全部通过；10/100/1000 组冷/热 SQL 实际 `8/8/14`（两库相同），个人 `7`；正文/透传协议无用量展示。日志 `tmp/v1-evidence/v2v3_sub_full_after53d9c7c.log`。
+  - `go test -race ./sub -run 'TestV1Integration|TestIntegrationV3|TestSubscription02CUsageProjectionCacheAndInvalidation|TestSubscriptionExpiryAvailabilityOnBothBackends' -count=1` → PASS；日志 `v2v3_sub_race_after53d9c7c.log`。
+  - 服务端 `TestIntegrationV2*`/`TestIntegrationV3*`：正向用例与 V3 用例两库 PASS；三个 V2 红灯复现仍 FAIL（见下节，data 尚未合入返修）；日志 `v2v3_service_after53d9c7c.log`。
+  - 相关既有定向用例（非全仓）：`go test ./service -run 'TestImportBindings|TestImportBindingConflict|TestBinding|TestExplicitOutbound|TestConfigSaveRejects|TestUsageProjection|TestStatsStableID|TestUsageConcurrent|TestDepleteUses|TestStatsRetry|TestClientInboundOccurrencesAreOrderedAndProjected' -count=1` 双库 PASS；`go test ./database -run 'TestOldSampleUpgradeTwicePreservesMembershipAndOrder|TestBackupRestoreCompositeMembershipAcross500|TestEgress|TestClientUsage|TestOldSample' -count=1` 双库 PASS。
+- 当前 c9f2ba1 仍非最终通过：V2 三项红灯（new 携已有 ID 劫持、new 显式主键落库、删除 direct 后隐式默认落到独占绑定）未修复，等待 data 返修候选合并；sessions/dbadmin/02D 尚未引入；不标验收、不合 main、不推送/发布。

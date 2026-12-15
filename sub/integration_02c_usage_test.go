@@ -215,20 +215,27 @@ func TestIntegrationV3SubscriptionUsageCoherence(t *testing.T) {
 			t.Fatalf("LoadSubscriptionClientProjection old usage = %+v %v", directProj, err)
 		}
 
-		// Real subscription requests after the usage projection changes must
-		// still expose only protocol content (no usage added) and use the fresh
-		// projection rather than a stale render.
-		rendersBefore := subscriptionCache.stats().Renders
+		// Real subscription requests after a usage-only change must keep the
+		// unchanged protocol body/header from the warm cache: Hits increase,
+		// Renders do not increase (usage is not part of the subscription
+		// contract, so evicting the body would be wasted work). Admin/group/
+		// personal projections and the uncached view still read the fresh
+		// client_usage row.
+		statsBefore := subscriptionCache.stats()
 		groupPlain, groupHeaders := iv3FetchPlain(t, gs, group.ShortCode, "", false)
 		personalPlain, personalHeaders := iv3FetchPlain(t, gs, member.ShortCode, "", true)
-		rendersAfter := subscriptionCache.stats().Renders
+		statsAfter := subscriptionCache.stats()
 		if groupPlain != groupPlainBefore || personalPlain != personalPlainBefore {
 			t.Fatalf("subscription body changed when only usage changed:\nold=%q\nnew=%q", groupPlainBefore, groupPlain)
 		}
 		iv3AssertNoUsageDisplay(t, "usage-changed group", groupHeaders)
 		iv3AssertNoUsageDisplay(t, "usage-changed personal", personalHeaders)
-		if rendersAfter <= rendersBefore {
-			t.Fatalf("usage projection change did not invalidate render key: renders %d -> %d", rendersBefore, rendersAfter)
+		t.Logf("usage-old-value-only: hits %d->%d renders %d->%d", statsBefore.Hits, statsAfter.Hits, statsBefore.Renders, statsAfter.Renders)
+		if statsAfter.Hits <= statsBefore.Hits {
+			t.Fatalf("usage-only change did not serve warm cache hits: hits %d -> %d", statsBefore.Hits, statsAfter.Hits)
+		}
+		if statsAfter.Renders != statsBefore.Renders {
+			t.Fatalf("usage-only change forced unnecessary re-render: renders %d -> %d", statsBefore.Renders, statsAfter.Renders)
 		}
 
 		// View page online_at must come from client_usage.
@@ -335,17 +342,21 @@ func TestIntegrationV3SubscriptionUsageCoherence(t *testing.T) {
 		if html := viewOnline(); !strings.Contains(html, wantOnlineNew) {
 			t.Fatalf("client view missing updated usage online_at %q", wantOnlineNew)
 		}
-		rendersBefore = subscriptionCache.stats().Renders
+		statsBefore = subscriptionCache.stats()
 		groupPlain, groupHeaders = iv3FetchPlain(t, gs, group.ShortCode, "", false)
 		personalPlain, personalHeaders = iv3FetchPlain(t, gs, member.ShortCode, "", true)
-		rendersAfter = subscriptionCache.stats().Renders
+		statsAfter = subscriptionCache.stats()
 		if groupPlain != groupPlainBefore || personalPlain != personalPlainBefore {
 			t.Fatalf("growth changed subscription body: group=%q personal=%q", groupPlain, personalPlain)
 		}
 		iv3AssertNoUsageDisplay(t, "growth group", groupHeaders)
 		iv3AssertNoUsageDisplay(t, "growth personal", personalHeaders)
-		if rendersAfter <= rendersBefore {
-			t.Fatalf("usage growth did not invalidate render key: renders %d -> %d", rendersBefore, rendersAfter)
+		t.Logf("usage-growth-only: hits %d->%d renders %d->%d", statsBefore.Hits, statsAfter.Hits, statsBefore.Renders, statsAfter.Renders)
+		if statsAfter.Hits <= statsBefore.Hits {
+			t.Fatalf("usage growth did not serve warm cache hits: hits %d -> %d", statsBefore.Hits, statsAfter.Hits)
+		}
+		if statsAfter.Renders != statsBefore.Renders {
+			t.Fatalf("usage growth forced unnecessary re-render: renders %d -> %d", statsBefore.Renders, statsAfter.Renders)
 		}
 		// Legacy columns remain untouched by usage accounting and must not be
 		// consulted by any projection.
@@ -355,6 +366,40 @@ func TestIntegrationV3SubscriptionUsageCoherence(t *testing.T) {
 		}
 		if raw.Up != 555 || raw.Down != 666 || raw.TotalUp != 777 || raw.TotalDown != 888 {
 			t.Fatalf("usage growth wrote legacy columns: %+v", raw)
+		}
+
+		// A real render dependency change must still invalidate the warm cache
+		// on the very first request and update the body.
+		statsBefore = subscriptionCache.stats()
+		if err := db.Model(&model.Inbound{}).Where("id = ?", inbound.Id).Update("addrs",
+			json.RawMessage(`[{"server":"v3b.example","server_port":443,"remark":"edge-v3b"}]`)).Error; err != nil {
+			t.Fatal(err)
+		}
+		groupPlain, groupHeaders = iv3FetchPlain(t, gs, group.ShortCode, "", false)
+		statsAfter = subscriptionCache.stats()
+		if !strings.Contains(groupPlain, "v3b.example") || strings.Contains(groupPlain, "v3.example") {
+			t.Fatalf("inbound dependency change not applied on first request: %q", groupPlain)
+		}
+		if statsAfter.Renders <= statsBefore.Renders {
+			t.Fatalf("real dependency change did not re-render: renders %d -> %d", statsBefore.Renders, statsAfter.Renders)
+		}
+		iv3AssertNoUsageDisplay(t, "dependency-changed group", groupHeaders)
+
+		// Revocation remains first-request effective even with a warm cache.
+		if err := service.SetGroupSubscriptionRevoked(group.Id, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := gs.GroupContent(group.ShortCode, "", ""); err == nil {
+			t.Fatal("revoked group served from warm cache")
+		}
+		if _, headers := iv3FetchPlain(t, gs, member.ShortCode, "", true); len(headers) == 0 {
+			t.Fatal("group revocation affected personal content")
+		}
+		if err := service.SetGroupSubscriptionRevoked(group.Id, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := gs.GroupContent(group.ShortCode, "", ""); err != nil {
+			t.Fatalf("restored group failed: %v", err)
 		}
 		_ = fmt.Sprint(raw.Id)
 	})

@@ -73,3 +73,13 @@
 - 订阅独立用例 `TestIntegrationV3SubscriptionUsageCoherence`：验证管理读取、组/个人服务投影一致，旧列污染不覆盖，视图 `/sub/view/c/<code>` 的 `online_at` 来自 `client_usage`，正文与 Header 维持原协议不含流量。**基线 8b89dd5 上该用例通过但基于旧行为（纯用量变化触发重渲染）**；按最新合同，待精确订阅适配合入后将两处断言修正为“只变用量时热请求 Hits 增加且 Renders 不增加，正文/Header 不变”，并保留渲染依赖变化/过期/撤权首请求生效的既有断言。
 - 订阅整包基线：`go test ./sub -count=1` 仅旧断言 `TestSubscriptionBatchMatrixOnBothBackends` 双库 FAIL：组冷 SQL 10/100/1000 = `8/8/14`、个人 `7`，旧 `+5` 增长断言失败；原 V1 用例 `TestV1Integration*` 双库保持 PASS。旧测试未修改，等待授权合入精确订阅终点 53d9c7c 后复验。
 - 未测：sessions 身份采集/持久重放、5 万/10 万规模、真实协议/公网出口、Linux 安装/升级、前端构建；未合 main/未推送/未发布/未打标签。
+
+## 订阅 53d9c7c 合入复验（c9f2ba1）
+
+- 基线提交：`eb93f8408d73dbd687270fb01ea9c0e5196ecb81`（8b89dd5 上的 V2/V3 独立用例与首轮基线，保留 V2 三红灯与 V3 旧行为日志）。精确 `git merge --no-ff --no-edit 53d9c7cf3febcd5f4db0a803dd0cdc36ea2022f9` 得 `c9f2ba16fa0c8b42df78c393595d38ffe6b75c07`；父链 `35b5fae → 8594aca → 91caf81 → 53d9c7c` 与范围已核验，未引入 `35ecba9`/sessions/dbadmin，文档与 V1 测试保留。
+- 仅修订自己新增 `sub/integration_02c_usage_test.go` 的两处用量缓存契约：只变用量时 `Hits` 增加、`Renders` 不增加（两库实际 `0→2 / 2→2` 与 `2→4 / 4→4`），正文/Header 不变且不含流量；管理/组/个人投影与视图 `online_at` 实时更新；真实入站依赖变化触发首请求重渲染、撤权首请求失败仍保留。
+- 双库（SQLite + 私有 Unix socket PG17 禁 TCP）结果：
+  - `go test ./sub -count=1 -v`：**两库整包 PASS**，日志 `tmp/v1-evidence/v2v3_sub_full_after53d9c7c.log`；10/100/1000 组 SQL `8/8/14`、个人 `7`，有效期/续期/撤权/缓存/视图/V1/V3 全部通过。
+  - 定向 `-race`（V1、V3 独立、订阅 02C 缓存/投影、有效期）：**PASS**，日志 `v2v3_sub_race_after53d9c7c.log`。
+  - 服务端 V2/V3 独立套件：正向用例 PASS，三个 V2 缺陷复现仍 FAIL（两库实际值与上节一致），日志 `v2v3_service_after53d9c7c.log`；既有 02B/02C 服务与 database 定向用例双库 PASS。
+- 结论：订阅侧 53d9c7c 复验通过；整体候选仍因 data 三项缺陷未通过，未放行；未测项同前（真实公网/协议外联、5 万/10 万规模、Linux 安装升级、前端构建、sessions 06A 采集/持久重放）。
