@@ -20,9 +20,11 @@ import (
 	"github.com/alireza0/s-ui/util/rateconv"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/bufio/deadline"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/time/rate"
@@ -81,6 +83,46 @@ type UserRuntimeSnapshot struct {
 	Instance  string        `json:"instance"`
 	SampledAt int64         `json:"sampledAt"`
 	Users     []UserRuntime `json:"users"`
+}
+
+// ClientRuntime is the stable-id runtime view for one managed client. Traffic
+// is cumulative from the id's captured-name buckets (old and new names of the
+// same id); connections and IPs come from stable-id indexes, never a current
+// display-name lookup. Unmanaged same-name traffic is excluded.
+type ClientRuntime struct {
+	ClientID    uint64       `json:"clientId"`
+	Connections int          `json:"connections"`
+	IPCount     int          `json:"ipCount"`
+	IPs         []UserIPInfo `json:"ips"`
+	Up          int64        `json:"up"`
+	Down        int64        `json:"down"`
+}
+
+// ClientRuntimeSnapshot is the batch response for stable client ids. Running
+// is the availability flag (false when the core/tracker is not running; then
+// SampledAt is zero and Clients is empty). When running, SampledAt is Unix
+// milliseconds, Instance identifies the tracker generation, and Clients keeps
+// the requested order with one zero-valued entry for unknown ids (ClientID 0
+// is not addressable and is omitted). Rate is computed by callers from two
+// snapshots of Up/Down with the same Instance and real elapsed time.
+type ClientRuntimeSnapshot struct {
+	Running   bool            `json:"running"`
+	Instance  string          `json:"instance"`
+	SampledAt int64           `json:"sampledAt"`
+	Clients   []ClientRuntime `json:"clients"`
+}
+
+// ClientSessionPage is one bounded page of a stable client id's live routed
+// sessions, newest first. Running follows the same availability convention as
+// ClientRuntimeSnapshot; Running=false has zero SampledAt and no sessions.
+// NextCursor is passed back as beforeID/cursor for the next page.
+type ClientSessionPage struct {
+	ClientID   uint64        `json:"clientId"`
+	Running    bool          `json:"running"`
+	Total      int           `json:"total"`
+	Sessions   []SessionInfo `json:"sessions"`
+	NextCursor uint64        `json:"nextCursor,omitempty"`
+	SampledAt  int64         `json:"sampledAt"`
 }
 
 // UserRate is a client's bandwidth cap in Mbps. Zero means unlimited.
@@ -188,10 +230,11 @@ type Session struct {
 	ClientID     uint64
 	IdentityName string
 
-	closer   io.Closer
-	rate     *userRate
-	ipKey    netip.Prefix
-	listElem *list.Element
+	closer         io.Closer
+	rate           *userRate
+	ipKey          netip.Prefix
+	listElem       *list.Element
+	clientListElem *list.Element
 }
 
 // SessionInfo is the snapshot handed to the API; the live atomics stay inside.
@@ -256,6 +299,35 @@ type userSessionIndex struct {
 	order *list.List
 }
 
+func takeSessionPage(index *userSessionIndex, beforeID uint64, limit int, elemOf func(*Session) *list.Element) ([]*Session, uint64) {
+	var start *list.Element
+	if beforeID > 0 {
+		if cursor := index.live[beforeID]; cursor != nil {
+			if elem := elemOf(cursor); elem != nil {
+				start = elem.Next()
+			}
+		}
+		if start == nil {
+			start = index.order.Front()
+			for start != nil && start.Value.(*Session).ID >= beforeID {
+				start = start.Next()
+			}
+		}
+	} else {
+		start = index.order.Front()
+	}
+	picked := make([]*Session, 0, limit)
+	var next uint64
+	for elem := start; elem != nil; elem = elem.Next() {
+		if len(picked) == limit {
+			next = picked[len(picked)-1].ID
+			break
+		}
+		picked = append(picked, elem.Value.(*Session))
+	}
+	return picked, next
+}
+
 // identityBuckets keeps the primary captured-name counter inline and only
 // allocates a slice for rename history, so a 100k-client index stays compact.
 type identityBucket struct {
@@ -275,18 +347,20 @@ var _ adapter.ConnectionTracker = (*SessionTracker)(nil)
 // per connection that both counts traffic and keeps the session closable, so a
 // user who was just removed from an inbound can actually be cut off.
 type SessionTracker struct {
-	access       sync.Mutex
-	inbounds     map[string]Counter
-	outbounds    map[string]Counter
-	users        map[string]Counter
-	sessions     map[uint64]*Session
-	userSessions map[string]*userSessionIndex
-	userLimits   map[string]int
-	userConns    map[string]int
-	userRates    map[string]*userRate
+	access         sync.Mutex
+	inbounds       map[string]Counter
+	outbounds      map[string]Counter
+	users          map[string]Counter
+	sessions       map[uint64]*Session
+	userSessions   map[string]*userSessionIndex
+	clientSessions map[uint64]*userSessionIndex
+	userLimits     map[string]int
+	userConns      map[string]int
+	userRates      map[string]*userRate
 
 	userIPLimits  map[string]int
 	userIPs       map[string]map[netip.Prefix]*userIPState
+	clientIPs     map[uint64]map[netip.Prefix]*userIPState
 	ipv4PrefixLen int
 	ipv6PrefixLen int
 	ipLimitDryRun bool
@@ -324,11 +398,13 @@ func NewSessionTracker() *SessionTracker {
 		users:          make(map[string]Counter),
 		sessions:       make(map[uint64]*Session),
 		userSessions:   make(map[string]*userSessionIndex),
+		clientSessions: make(map[uint64]*userSessionIndex),
 		userLimits:     make(map[string]int),
 		userConns:      make(map[string]int),
 		userRates:      make(map[string]*userRate),
 		userIPLimits:   make(map[string]int),
 		userIPs:        make(map[string]map[netip.Prefix]*userIPState),
+		clientIPs:      make(map[uint64]map[netip.Prefix]*userIPState),
 		ipv4PrefixLen:  32,
 		ipv6PrefixLen:  64,
 		instanceID:     fmt.Sprintf("%d-%d", time.Now().UnixNano(), trackerInstanceSeq.Add(1)),
@@ -885,41 +961,67 @@ func (t *SessionTracker) ipKeyLocked(addr M.Socksaddr) netip.Prefix {
 	return netip.PrefixFrom(ip, prefixLen).Masked()
 }
 
-func (t *SessionTracker) trackIPLocked(session *Session) {
-	if session.User == "" || !session.ipKey.IsValid() {
-		return
-	}
-	ips := t.userIPs[session.User]
-	if ips == nil {
-		ips = make(map[netip.Prefix]*userIPState)
-		t.userIPs[session.User] = ips
-	}
-	state := ips[session.ipKey]
+func trackIPEntry(ips map[netip.Prefix]*userIPState, prefix netip.Prefix) {
+	state := ips[prefix]
 	if state == nil {
 		state = &userIPState{since: time.Now()}
-		ips[session.ipKey] = state
+		ips[prefix] = state
 	}
 	state.sessions++
 }
 
-func (t *SessionTracker) releaseIPLocked(session *Session) {
-	if session.User == "" || !session.ipKey.IsValid() {
-		return
-	}
-	ips := t.userIPs[session.User]
-	if ips == nil {
-		return
-	}
-	state := ips[session.ipKey]
+func releaseIPEntry(ips map[netip.Prefix]*userIPState, prefix netip.Prefix) {
+	state := ips[prefix]
 	if state == nil {
 		return
 	}
 	state.sessions--
 	if state.sessions <= 0 {
-		delete(ips, session.ipKey)
+		delete(ips, prefix)
 	}
-	if len(ips) == 0 {
-		delete(t.userIPs, session.User)
+}
+
+func (t *SessionTracker) trackIPLocked(session *Session) {
+	if !session.ipKey.IsValid() {
+		return
+	}
+	if session.User != "" {
+		ips := t.userIPs[session.User]
+		if ips == nil {
+			ips = make(map[netip.Prefix]*userIPState)
+			t.userIPs[session.User] = ips
+		}
+		trackIPEntry(ips, session.ipKey)
+	}
+	if session.ClientID > 0 {
+		ips := t.clientIPs[session.ClientID]
+		if ips == nil {
+			ips = make(map[netip.Prefix]*userIPState)
+			t.clientIPs[session.ClientID] = ips
+		}
+		trackIPEntry(ips, session.ipKey)
+	}
+}
+
+func (t *SessionTracker) releaseIPLocked(session *Session) {
+	if !session.ipKey.IsValid() {
+		return
+	}
+	if session.User != "" {
+		if ips := t.userIPs[session.User]; ips != nil {
+			releaseIPEntry(ips, session.ipKey)
+			if len(ips) == 0 {
+				delete(t.userIPs, session.User)
+			}
+		}
+	}
+	if session.ClientID > 0 {
+		if ips := t.clientIPs[session.ClientID]; ips != nil {
+			releaseIPEntry(ips, session.ipKey)
+			if len(ips) == 0 {
+				delete(t.clientIPs, session.ClientID)
+			}
+		}
 	}
 }
 
@@ -1020,7 +1122,11 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 		if limit := t.userLimits[session.User]; limit > 0 && t.userConns[session.User] >= limit {
 			return nil, nil, nil
 		}
+	}
+	if session.User != "" || clientID > 0 {
 		session.ipKey = t.ipKeyLocked(session.Client)
+	}
+	if session.User != "" {
 		if limit := t.userIPLimits[session.User]; limit > 0 && session.ipKey.IsValid() {
 			ips := t.userIPs[session.User]
 			if _, exists := ips[session.ipKey]; !exists && len(ips) >= limit {
@@ -1057,7 +1163,6 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 		_ = t.loadOrCreateCounter(t.users, session.User)
 		t.userConns[session.User]++
 		session.rate = t.rateStateLocked(session.User)
-		t.trackIPLocked(session)
 	}
 	if clientID > 0 {
 		// Track the newest authenticated id/name pair only for standalone
@@ -1096,6 +1201,16 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 		index.live[session.ID] = session
 		session.listElem = index.order.PushFront(session)
 	}
+	if session.ClientID > 0 {
+		index := t.clientSessions[session.ClientID]
+		if index == nil {
+			index = &userSessionIndex{live: make(map[uint64]*Session), order: list.New()}
+			t.clientSessions[session.ClientID] = index
+		}
+		index.live[session.ID] = session
+		session.clientListElem = index.order.PushFront(session)
+	}
+	t.trackIPLocked(session)
 	return session, readCounter, writeCounter
 }
 
@@ -1123,8 +1238,20 @@ func (t *SessionTracker) removeSessionLocked(session *Session) bool {
 		} else {
 			delete(t.userConns, session.User)
 		}
-		t.releaseIPLocked(session)
 	}
+	if session.ClientID > 0 {
+		if index := t.clientSessions[session.ClientID]; index != nil {
+			delete(index.live, session.ID)
+			if session.clientListElem != nil {
+				index.order.Remove(session.clientListElem)
+				session.clientListElem = nil
+			}
+			if len(index.live) == 0 {
+				delete(t.clientSessions, session.ClientID)
+			}
+		}
+	}
+	t.releaseIPLocked(session)
 	return true
 }
 
@@ -1134,12 +1261,433 @@ func (t *SessionTracker) leave(session *Session) {
 	t.removeSessionLocked(session)
 }
 
+// cachedStreamConn owns the initial sniff buffers detached from one or more
+// upstream bufio.CachedConn wrappers before any copy goroutine starts. The
+// upstream CachedConn mutates a plain buffer field in both Read and Close,
+// which races session close (reboot/kick/apply) against connectionCopy reads.
+// The mutex here protects only bounded memory copies (never blocking network
+// I/O or the underlying Close), so Close can still interrupt a blocked Read.
+type cachedStreamConn struct {
+	net.Conn
+	mu          sync.Mutex
+	buffers     []*buf.Buffer
+	hasBuffered atomic.Bool
+}
+
+var _ N.ExtendedConn = (*cachedStreamConn)(nil)
+
+func isTransparentStreamWrapper(current any) bool {
+	switch current.(type) {
+	case *bufio.CounterConn, trafficcontrol.Tracker:
+		return true
+	}
+	replaceable, ok := current.(interface {
+		ReaderReplaceable() bool
+		WriterReplaceable() bool
+	})
+	return ok && replaceable.ReaderReplaceable() && replaceable.WriterReplaceable()
+}
+
+func isTransparentPacketWrapper(current any) bool {
+	switch current.(type) {
+	case *bufio.CounterPacketConn, trafficcontrol.Tracker:
+		return true
+	}
+	replaceable, ok := current.(interface {
+		ReaderReplaceable() bool
+		WriterReplaceable() bool
+	})
+	return ok && replaceable.ReaderReplaceable() && replaceable.WriterReplaceable()
+}
+
+// retargetCachedStreamBuffers replaces the route's contiguous cached chain in
+// place: the outer CachedConn's embedded Conn becomes a safe cachedStreamConn
+// serving all detached buffers in order before the original bottom conn. The
+// CachedConn itself stays in the wrapper chain, so outer counters, rate
+// limiters and non-transparent transforms still see every cached byte exactly
+// once, and the mutable CachedConn.buffer field is never touched again.
+func retargetCachedStreamBuffers(conn net.Conn) {
+	current := any(conn)
+	for depth := 0; depth < 64 && current != nil; depth++ {
+		switch current.(type) {
+		case *deadline.Conn, *deadline.SerialConn:
+			return
+		case *bufio.CachedConn:
+			retargetCachedConnChain(current.(*bufio.CachedConn))
+			return
+		}
+		if !isTransparentStreamWrapper(current) {
+			return
+		}
+		upstream, ok := current.(interface{ Upstream() any })
+		if !ok {
+			return
+		}
+		next := upstream.Upstream()
+		if next == nil {
+			return
+		}
+		current = next
+	}
+}
+
+func retargetCachedConnChain(outer *bufio.CachedConn) {
+	var buffers []*buf.Buffer
+	current := outer
+	var bottom net.Conn
+	for current != nil {
+		if buffer := current.ReadCached(); buffer != nil {
+			if buffer.Len() > 0 {
+				buffers = append(buffers, buffer)
+			} else {
+				buffer.Release()
+			}
+		}
+		next := current.Conn
+		if next == nil {
+			break
+		}
+		if nextCached, ok := next.(*bufio.CachedConn); ok {
+			current = nextCached
+			continue
+		}
+		bottom = next
+		break
+	}
+	if bottom == nil || len(buffers) == 0 {
+		for _, buffer := range buffers {
+			buffer.Release()
+		}
+		return
+	}
+	c := &cachedStreamConn{Conn: bottom, buffers: buffers}
+	c.hasBuffered.Store(true)
+	outer.Conn = c
+}
+
+func (c *cachedStreamConn) popBufferLocked() *buf.Buffer {
+	for len(c.buffers) > 0 {
+		buffer := c.buffers[0]
+		c.buffers = c.buffers[1:]
+		c.hasBuffered.Store(len(c.buffers) > 0)
+		if buffer.Len() > 0 {
+			return buffer
+		}
+		buffer.Release()
+	}
+	return nil
+}
+
+func (c *cachedStreamConn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		c.mu.Lock()
+		if len(c.buffers) == 0 {
+			c.mu.Unlock()
+			return c.Conn.Read(p)
+		}
+		buffer := c.buffers[0]
+		if buffer.Len() == 0 {
+			c.buffers = c.buffers[1:]
+			c.hasBuffered.Store(len(c.buffers) > 0)
+			c.mu.Unlock()
+			buffer.Release()
+			continue
+		}
+		n, err := buffer.Read(p)
+		exhausted := buffer.Len() == 0
+		if exhausted {
+			c.buffers = c.buffers[1:]
+			c.hasBuffered.Store(len(c.buffers) > 0)
+		}
+		c.mu.Unlock()
+		if exhausted {
+			buffer.Release()
+		}
+		if n > 0 {
+			return n, nil
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return n, err
+		}
+	}
+}
+
+func (c *cachedStreamConn) ReadBuffer(buffer *buf.Buffer) error {
+	if c.hasBuffered.Load() {
+		return (&bufio.ExtendedReaderWrapper{Reader: c}).ReadBuffer(buffer)
+	}
+	if reader, ok := c.Conn.(N.ExtendedReader); ok {
+		return reader.ReadBuffer(buffer)
+	}
+	return (&bufio.ExtendedReaderWrapper{Reader: c.Conn}).ReadBuffer(buffer)
+}
+
+type shortWriteGuard struct {
+	writer io.Writer
+}
+
+func (w shortWriteGuard) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	if err == nil && n != len(p) {
+		return n, io.ErrShortWrite
+	}
+	return n, err
+}
+
+func (c *cachedStreamConn) WriteBuffer(buffer *buf.Buffer) error {
+	if writer, ok := c.Conn.(N.ExtendedWriter); ok {
+		return writer.WriteBuffer(buffer)
+	}
+	// Reuse the installed adapter: it defers buffer.Release until Write
+	// returns, and shortWriteGuard turns a short nil-error write into an error.
+	return (&bufio.ExtendedWriterWrapper{Writer: shortWriteGuard{writer: c.Conn}}).WriteBuffer(buffer)
+}
+
+func (c *cachedStreamConn) ReadCached() *buf.Buffer {
+	c.mu.Lock()
+	buffer := c.popBufferLocked()
+	c.mu.Unlock()
+	return buffer
+}
+
+func (c *cachedStreamConn) WriteTo(w io.Writer) (int64, error) {
+	c.mu.Lock()
+	buffers := c.buffers
+	c.buffers = nil
+	c.hasBuffered.Store(false)
+	c.mu.Unlock()
+	var written int64
+	for i, buffer := range buffers {
+		if buffer.Len() > 0 {
+			n, err := w.Write(buffer.Bytes())
+			written += int64(n)
+			if err != nil {
+				for _, rest := range buffers[i:] {
+					rest.Release()
+				}
+				return written, err
+			}
+			if n != buffer.Len() {
+				for _, rest := range buffers[i:] {
+					rest.Release()
+				}
+				return written, io.ErrShortWrite
+			}
+		}
+		buffer.Release()
+	}
+	if wt, ok := c.Conn.(io.WriterTo); ok {
+		n, err := wt.WriteTo(w)
+		return written + n, err
+	}
+	n, err := bufio.Copy(w, c.Conn)
+	return written + n, err
+}
+
+func (c *cachedStreamConn) ReadFrom(r io.Reader) (int64, error) {
+	return bufio.Copy(c.Conn, r)
+}
+
+func (c *cachedStreamConn) Close() error {
+	c.mu.Lock()
+	buffers := c.buffers
+	c.buffers = nil
+	c.hasBuffered.Store(false)
+	c.mu.Unlock()
+	for _, buffer := range buffers {
+		buffer.Release()
+	}
+	return c.Conn.Close()
+}
+
+func (c *cachedStreamConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *cachedStreamConn) ReaderReplaceable() bool {
+	return !c.hasBuffered.Load()
+}
+
+func (c *cachedStreamConn) WriterReplaceable() bool {
+	return true
+}
+
+func (c *cachedStreamConn) UpstreamReader() any {
+	return c.Conn
+}
+
+func (c *cachedStreamConn) UpstreamWriter() any {
+	return c.Conn
+}
+
+type cachedPacketEntry struct {
+	buffer      *buf.Buffer
+	destination M.Socksaddr
+}
+
+// cachedPacketConn owns initial sniffed packet buffers detached from upstream
+// bufio.CachedPacketConn wrappers, avoiding the same mutable-buffer Close/read
+// race as cachedStreamConn. The mutex protects only buffer ownership, never
+// blocking packet I/O or underlying Close.
+type cachedPacketConn struct {
+	N.PacketConn
+	mu          sync.Mutex
+	packets     []cachedPacketEntry
+	hasBuffered atomic.Bool
+}
+
+// retargetCachedPacketBuffers is the packet counterpart: replace the
+// contiguous CachedPacketConn chain in place below outer counters/transforms.
+func retargetCachedPacketBuffers(conn N.PacketConn) {
+	current := any(conn)
+	for depth := 0; depth < 64 && current != nil; depth++ {
+		switch current.(type) {
+		case *deadline.PacketConn, *deadline.SerialPacketConn:
+			return
+		case *bufio.CachedPacketConn:
+			retargetCachedPacketChain(current.(*bufio.CachedPacketConn))
+			return
+		}
+		if !isTransparentPacketWrapper(current) {
+			return
+		}
+		upstream, ok := current.(interface{ Upstream() any })
+		if !ok {
+			return
+		}
+		next := upstream.Upstream()
+		if next == nil {
+			return
+		}
+		current = next
+	}
+}
+
+func retargetCachedPacketChain(outer *bufio.CachedPacketConn) {
+	var entries []cachedPacketEntry
+	current := outer
+	var bottom N.PacketConn
+	for current != nil {
+		if packet := current.ReadCachedPacket(); packet != nil {
+			if packet.Buffer != nil && packet.Buffer.Len() > 0 {
+				entries = append(entries, cachedPacketEntry{buffer: packet.Buffer, destination: packet.Destination})
+			} else if packet.Buffer != nil {
+				packet.Buffer.Release()
+			}
+			N.PutPacketBuffer(packet)
+		}
+		next := current.PacketConn
+		if next == nil {
+			break
+		}
+		if nextCached, ok := next.(*bufio.CachedPacketConn); ok {
+			current = nextCached
+			continue
+		}
+		bottom = next
+		break
+	}
+	if bottom == nil || len(entries) == 0 {
+		for _, entry := range entries {
+			entry.buffer.Release()
+		}
+		return
+	}
+	c := &cachedPacketConn{PacketConn: bottom, packets: entries}
+	c.hasBuffered.Store(true)
+	outer.PacketConn = c
+}
+
+func (c *cachedPacketConn) popPacketLocked() *cachedPacketEntry {
+	if len(c.packets) == 0 {
+		return nil
+	}
+	entry := c.packets[0]
+	c.packets = c.packets[1:]
+	c.hasBuffered.Store(len(c.packets) > 0)
+	return &entry
+}
+
+func (c *cachedPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	c.mu.Lock()
+	entry := c.popPacketLocked()
+	c.mu.Unlock()
+	if entry == nil {
+		return c.PacketConn.ReadPacket(buffer)
+	}
+	_, err := buffer.ReadOnceFrom(entry.buffer)
+	entry.buffer.Release()
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	return entry.destination, nil
+}
+
+func (c *cachedPacketConn) ReadCachedPacket() *N.PacketBuffer {
+	c.mu.Lock()
+	entry := c.popPacketLocked()
+	c.mu.Unlock()
+	if entry == nil {
+		return nil
+	}
+	packet := N.NewPacketBuffer()
+	*packet = N.PacketBuffer{Buffer: entry.buffer, Destination: entry.destination}
+	return packet
+}
+
+func (c *cachedPacketConn) Close() error {
+	c.mu.Lock()
+	packets := c.packets
+	c.packets = nil
+	c.hasBuffered.Store(false)
+	c.mu.Unlock()
+	for _, entry := range packets {
+		entry.buffer.Release()
+	}
+	return c.PacketConn.Close()
+}
+
+func (c *cachedPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
+func (c *cachedPacketConn) ReaderReplaceable() bool {
+	return !c.hasBuffered.Load()
+}
+
+func (c *cachedPacketConn) WriterReplaceable() bool {
+	return true
+}
+
+func (c *cachedPacketConn) UpstreamReader() any {
+	return c.PacketConn
+}
+
+// attachSessionCloser publishes the closer only while the session is still
+// live after its pre-copy setup (absorb/build) completed outside the lock. If a
+// revoke already removed the session, the caller closes the late connection
+// before handing it to copy.
+func (t *SessionTracker) attachSessionCloser(session *Session, closer io.Closer) bool {
+	t.access.Lock()
+	defer t.access.Unlock()
+	current, ok := t.sessions[session.ID]
+	if !ok || current != session {
+		return false
+	}
+	session.closer = closer
+	return true
+}
+
 func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
 	session, readCounter, writeCounter := t.newSessionWithContext(ctx, metadata, matchedRule, matchOutbound, N.NetworkTCP)
 	if session == nil {
 		_ = conn.Close()
 		return conn
 	}
+	retargetCachedStreamBuffers(conn)
 	var cancel context.CancelFunc
 	extended := bufio.NewExtendedConn(conn)
 	if session.rate != nil {
@@ -1156,7 +1704,9 @@ func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, me
 		session:      session,
 		cancel:       cancel,
 	}
-	session.closer = tracked
+	if !t.attachSessionCloser(session, tracked) {
+		_ = tracked.Close()
+	}
 	return tracked
 }
 
@@ -1166,6 +1716,7 @@ func (t *SessionTracker) RoutedPacketConnection(ctx context.Context, conn N.Pack
 		_ = conn.Close()
 		return conn
 	}
+	retargetCachedPacketBuffers(conn)
 	var cancel context.CancelFunc
 	extended := conn
 	if session.rate != nil {
@@ -1179,7 +1730,9 @@ func (t *SessionTracker) RoutedPacketConnection(ctx context.Context, conn N.Pack
 		session:    session,
 		cancel:     cancel,
 	}
-	session.closer = tracked
+	if !t.attachSessionCloser(session, tracked) {
+		_ = tracked.Close()
+	}
 	return tracked
 }
 
@@ -1303,16 +1856,22 @@ func (t *SessionTracker) unmanagedTrafficLocked(name string) UserTraffic {
 	return total
 }
 
-func (t *SessionTracker) userTrafficLocked(user string) UserTraffic {
+func (t *SessionTracker) acquireIdentitySnapshot() *identity.Snapshot {
+	if registry := t.identityRegistry.Load(); registry != nil {
+		return registry.Acquire()
+	}
+	return nil
+}
+
+func (t *SessionTracker) userTrafficLocked(snap *identity.Snapshot, user string) UserTraffic {
 	if user == "" {
 		return UserTraffic{}
 	}
-	registry := t.identityRegistry.Load()
-	if registry != nil {
-		if currentID, ok := registry.Lookup(user); ok {
+	if snap != nil {
+		if currentID, ok := snap.Lookup(user); ok {
 			return t.identityTrafficByIDLocked(currentID)
 		}
-		// Name is not a current managed client under the authorization snapshot:
+		// Name is not a current managed client under this immutable snapshot:
 		// old managed sessions and renamed-away names are excluded; only
 		// unmanaged/legacy no-ID traffic can belong to this display name.
 	} else if currentID, ok := t.activeIdentity[user]; ok {
@@ -1324,16 +1883,17 @@ func (t *SessionTracker) userTrafficLocked(user string) UserTraffic {
 // fullUserTrafficLocked builds the unfiltered speed map in one linear pass:
 // managed buckets are attributed through id -> current display name, never by
 // scanning all identities for each requested name.
-func (t *SessionTracker) fullUserTrafficLocked(users map[string]UserTraffic) {
-	registry := t.identityRegistry.Load()
-	if registry != nil {
-		// Visit the current authorized names once and sum that id's captured
-		// buckets (including rename history) through the direct by-id index.
-		registry.ForEachName(func(currentName string, id uint64) {
+func (t *SessionTracker) fullUserTrafficLocked(snap *identity.Snapshot, users map[string]UserTraffic) {
+	if snap != nil {
+		// Visit the current authorized names once from the one immutable
+		// snapshot acquired for this call, and sum that id's captured buckets
+		// (including rename history) through the direct by-id index.
+		snap.ForEachName(func(currentName string, id uint64) {
 			users[currentName] = t.identityTrafficByIDLocked(id)
 		})
 		// unmanaged/legacy names: skip any name that maps to a current managed
-		// client; ensure a known current name exists even with zero traffic.
+		// client in this same snapshot; ensure a known current name exists even
+		// with zero traffic.
 		names := make(map[string]struct{}, len(t.unmanaged)+len(t.users))
 		for name := range t.unmanaged {
 			names[name] = struct{}{}
@@ -1342,7 +1902,7 @@ func (t *SessionTracker) fullUserTrafficLocked(users map[string]UserTraffic) {
 			names[name] = struct{}{}
 		}
 		for name := range names {
-			if _, ok := registry.Lookup(name); ok {
+			if _, ok := snap.Lookup(name); ok {
 				if _, exists := users[name]; !exists {
 					users[name] = UserTraffic{}
 				}
@@ -1404,8 +1964,9 @@ func (t *SessionTracker) UserSpeedSnapshot(users []string) UserSpeedSnapshot {
 		SampledAt: time.Now().UnixMilli(),
 		Users:     make(map[string]UserTraffic, len(users)),
 	}
+	identitySnapshot := t.acquireIdentitySnapshot()
 	if len(users) == 0 {
-		t.fullUserTrafficLocked(snapshot.Users)
+		t.fullUserTrafficLocked(identitySnapshot, snapshot.Users)
 		return snapshot
 	}
 	seen := make(map[string]struct{}, len(users))
@@ -1417,7 +1978,7 @@ func (t *SessionTracker) UserSpeedSnapshot(users []string) UserSpeedSnapshot {
 			continue
 		}
 		seen[user] = struct{}{}
-		snapshot.Users[user] = t.userTrafficLocked(user)
+		snapshot.Users[user] = t.userTrafficLocked(identitySnapshot, user)
 	}
 	return snapshot
 }
@@ -1447,12 +2008,13 @@ func (t *SessionTracker) UserRuntimeSnapshot(users []string) UserRuntimeSnapshot
 	t.access.Lock()
 	snapshot.Instance = t.instanceID
 	snapshot.SampledAt = time.Now().UnixMilli()
+	identitySnapshot := t.acquireIdentitySnapshot()
 	rawIPs, limits := t.copyUserIPsLocked(unique)
 	traffic := make(map[string]UserTraffic, len(unique))
 	connections := make(map[string]int, len(unique))
 	for _, user := range unique {
 		connections[user] = t.userConns[user]
-		traffic[user] = t.userTrafficLocked(user)
+		traffic[user] = t.userTrafficLocked(identitySnapshot, user)
 	}
 	t.access.Unlock()
 
@@ -1540,33 +2102,144 @@ func (t *SessionTracker) UserSessions(user string, beforeID uint64, limit int) U
 	}
 	page.Total = len(index.live)
 	page.SampledAt = time.Now().UnixMilli()
-	var start *list.Element
-	if beforeID > 0 {
-		if cursor := index.live[beforeID]; cursor != nil && cursor.listElem != nil {
-			start = cursor.listElem.Next()
-		} else {
-			start = index.order.Front()
-			for start != nil && start.Value.(*Session).ID >= beforeID {
-				start = start.Next()
-			}
-		}
-	} else {
-		start = index.order.Front()
-	}
-	picked := make([]*Session, 0, limit)
-	for elem := start; elem != nil; elem = elem.Next() {
-		if len(picked) == limit {
-			page.NextCursor = picked[len(picked)-1].ID
-			break
-		}
-		picked = append(picked, elem.Value.(*Session))
-	}
+	picked, next := takeSessionPage(index, beforeID, limit, func(session *Session) *list.Element {
+		return session.listElem
+	})
+	page.NextCursor = next
 	t.access.Unlock()
 
 	for _, session := range picked {
 		page.Sessions = append(page.Sessions, sessionInfo(session))
 	}
 	return page
+}
+
+// ClientSessions returns one bounded page of a stable client id's live routed
+// sessions, newest first (descending ID). It uses the stable-id session index,
+// so old credentials/ids and unmanaged same-name sessions are never included.
+// ClientID 0 is unmanaged and returns an empty available page.
+func (t *SessionTracker) ClientSessions(clientID uint64, beforeID uint64, limit int) ClientSessionPage {
+	if limit <= 0 {
+		limit = DefaultSessionPageLimit
+	}
+	if limit > MaxSessionPageLimit {
+		limit = MaxSessionPageLimit
+	}
+	page := ClientSessionPage{
+		ClientID:  clientID,
+		Running:   true,
+		Sessions:  []SessionInfo{},
+		SampledAt: time.Now().UnixMilli(),
+	}
+	if clientID == 0 {
+		return page
+	}
+	t.access.Lock()
+	index := t.clientSessions[clientID]
+	if index == nil {
+		page.SampledAt = time.Now().UnixMilli()
+		t.access.Unlock()
+		return page
+	}
+	page.Total = len(index.live)
+	page.SampledAt = time.Now().UnixMilli()
+	picked, next := takeSessionPage(index, beforeID, limit, func(session *Session) *list.Element {
+		return session.clientListElem
+	})
+	page.NextCursor = next
+	t.access.Unlock()
+	for _, session := range picked {
+		page.Sessions = append(page.Sessions, sessionInfo(session))
+	}
+	return page
+}
+
+// ClientRuntimeSnapshot returns live connections, distinct client IPs with
+// details and cumulative traffic for a bounded batch of stable client ids. It
+// is read-only and never touches the batch accounting consumer. Requested
+// nonzero ids are returned in request order (deduplicated); an id with no data
+// has zero fields and an empty IP slice. ClientID 0 is not addressable and is
+// omitted. List/page polling should prefer ClientRuntimeSummarySnapshot when
+// only IPCount is needed.
+func (t *SessionTracker) ClientRuntimeSnapshot(clientIDs []uint64) ClientRuntimeSnapshot {
+	return t.clientRuntimeSnapshot(clientIDs, true)
+}
+
+// ClientRuntimeSummarySnapshot returns the same stable-id runtime sample as
+// ClientRuntimeSnapshot (same Instance/SampledAt/connections/traffic) but
+// computes IPCount with len() only: no per-IP copy or sort. IPs is an empty
+// slice. Use this for list/page polling; use ClientRuntimeSnapshot only when
+// the client's IP details are actually displayed.
+func (t *SessionTracker) ClientRuntimeSummarySnapshot(clientIDs []uint64) ClientRuntimeSnapshot {
+	return t.clientRuntimeSnapshot(clientIDs, false)
+}
+
+func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bool) ClientRuntimeSnapshot {
+	unique := make([]uint64, 0, len(clientIDs))
+	seen := make(map[uint64]struct{}, len(clientIDs))
+	for _, id := range clientIDs {
+		if id == 0 {
+			continue
+		}
+		if _, loaded := seen[id]; loaded {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	type rawEntry struct {
+		id          uint64
+		connections int
+		ipCount     int
+		rawIPs      []rawUserIP
+		traffic     UserTraffic
+	}
+	entries := make([]rawEntry, 0, len(unique))
+	snapshot := ClientRuntimeSnapshot{
+		Running: true,
+		Clients: make([]ClientRuntime, 0, len(unique)),
+	}
+	t.access.Lock()
+	snapshot.Instance = t.instanceID
+	snapshot.SampledAt = time.Now().UnixMilli()
+	for _, id := range unique {
+		entry := rawEntry{id: id}
+		if index := t.clientSessions[id]; index != nil {
+			entry.connections = len(index.live)
+		}
+		entry.traffic = t.identityTrafficByIDLocked(id)
+		if ips := t.clientIPs[id]; includeIPs {
+			entry.ipCount = len(ips)
+			if len(ips) > 0 {
+				entry.rawIPs = make([]rawUserIP, 0, len(ips))
+				for prefix, state := range ips {
+					entry.rawIPs = append(entry.rawIPs, rawUserIP{prefix: prefix, sessions: state.sessions, since: state.since})
+				}
+			}
+		} else {
+			entry.ipCount = len(t.clientIPs[id])
+		}
+		entries = append(entries, entry)
+	}
+	t.access.Unlock()
+	for _, entry := range entries {
+		ipCount := entry.ipCount
+		ips := []UserIPInfo{}
+		if includeIPs {
+			summary := formatUserIPSummary(entry.rawIPs, 0)
+			ipCount = summary.Count
+			ips = summary.IPs
+		}
+		snapshot.Clients = append(snapshot.Clients, ClientRuntime{
+			ClientID:    entry.id,
+			Connections: entry.connections,
+			IPCount:     ipCount,
+			IPs:         ips,
+			Up:          entry.traffic.Up,
+			Down:        entry.traffic.Down,
+		})
+	}
+	return snapshot
 }
 
 // CloseSession closes one routed connection belonging to user. It returns
@@ -1600,12 +2273,14 @@ func (t *SessionTracker) CloseSession(user string, id uint64) (bool, error) {
 	return true, closer.Close()
 }
 
-// takeSessions removes every session matching the predicate and returns their
-// closers. Closing happens outside the lock: a closer runs leave(), which takes
-// the same lock.
-func (t *SessionTracker) takeSessions(match func(*Session) bool) []io.Closer {
+// takeSessions removes every matching session and returns the number removed.
+// Closing happens outside the lock: a closer runs leave(), which takes the same
+// lock. Matching sessions with no closer yet (locked setup in progress) are
+// still counted; their attach step will close the late connection before copy.
+func (t *SessionTracker) takeSessions(match func(*Session) bool) int {
 	t.access.Lock()
 	var closers []io.Closer
+	closed := 0
 	for _, session := range t.sessions {
 		if !match(session) {
 			continue
@@ -1613,6 +2288,7 @@ func (t *SessionTracker) takeSessions(match func(*Session) bool) []io.Closer {
 		if !t.removeSessionLocked(session) {
 			continue
 		}
+		closed++
 		if session.closer != nil {
 			closers = append(closers, session.closer)
 		}
@@ -1622,27 +2298,27 @@ func (t *SessionTracker) takeSessions(match func(*Session) bool) []io.Closer {
 	for _, closer := range closers {
 		_ = closer.Close()
 	}
-	return closers
+	return closed
 }
 
 // CloseByInbound closes every session of an inbound, for a restart or a config
 // change that invalidates all of them.
 func (t *SessionTracker) CloseByInbound(inbound string) int {
-	return len(t.takeSessions(func(session *Session) bool {
+	return t.takeSessions(func(session *Session) bool {
 		return session.Inbound == inbound
-	}))
+	})
 }
 
 // CloseByInboundUsers closes the sessions of an inbound whose user is no longer
 // in keepUsers, i.e. users just disabled or removed.
 func (t *SessionTracker) CloseByInboundUsers(inbound string, keepUsers map[string]struct{}) int {
-	return len(t.takeSessions(func(session *Session) bool {
+	return t.takeSessions(func(session *Session) bool {
 		if session.Inbound != inbound {
 			return false
 		}
 		_, keep := keepUsers[session.User]
 		return !keep
-	}))
+	})
 }
 
 // CloseByUser closes every routed connection of a user across all inbounds.
@@ -1657,6 +2333,68 @@ func (t *SessionTracker) CloseByUser(user string) int {
 	index := t.userSessions[user]
 	closed := 0
 	if index != nil {
+		sessions := make([]*Session, 0, len(index.live))
+		for _, session := range index.live {
+			sessions = append(sessions, session)
+		}
+		for _, session := range sessions {
+			if !t.removeSessionLocked(session) {
+				continue
+			}
+			closed++
+			if session.closer != nil {
+				closers = append(closers, session.closer)
+			}
+		}
+	}
+	t.access.Unlock()
+	for _, closer := range closers {
+		_ = closer.Close()
+	}
+	return closed
+}
+
+// CloseClientSession closes one routed connection only when it belongs to the
+// stable clientID. A session of an old id, a same-name new id or an unmanaged
+// session with the same name is rejected without side effects. Repeated or
+// cross-id closes are harmless. Protocol-level multiplex carrier sessions are
+// still indexed by name in core/usersession and are not addressed here.
+func (t *SessionTracker) CloseClientSession(clientID uint64, sessionID uint64) (bool, error) {
+	if clientID == 0 || sessionID == 0 {
+		return false, nil
+	}
+	t.access.Lock()
+	var session *Session
+	if index := t.clientSessions[clientID]; index != nil {
+		session = index.live[sessionID]
+	}
+	if session == nil {
+		t.access.Unlock()
+		return false, nil
+	}
+	removed := t.removeSessionLocked(session)
+	closer := session.closer
+	t.access.Unlock()
+	if !removed {
+		return false, nil
+	}
+	if closer == nil {
+		return true, nil
+	}
+	return true, closer.Close()
+}
+
+// CloseClientSessions closes every routed connection of one stable client id
+// across all captured display names without touching old ids, same-name
+// recreated ids or unmanaged sessions with the same name.
+func (t *SessionTracker) CloseClientSessions(clientID uint64) int {
+	if clientID == 0 {
+		return 0
+	}
+	t.access.Lock()
+	var closers []io.Closer
+	closed := 0
+	if index := t.clientSessions[clientID]; index != nil {
 		sessions := make([]*Session, 0, len(index.live))
 		for _, session := range index.live {
 			sessions = append(sessions, session)
