@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { ExportCancelledError, zipExportVolumes, type ZipExportVolume } from './exportVolumes'
+import { ExportCancelledError, htmlExportVolumes, zipExportVolumes, type HtmlExportVolume, type ZipExportVolume } from './exportVolumes'
 import { createZip, type ZipEntry } from '@/utils/zip'
 
 const readU16 = (b: Uint8Array, o: number) => b[o] | (b[o + 1] << 8)
@@ -40,8 +40,8 @@ const buildEntries = (list: Array<{ id: number, name: string }>, pngs: Uint8Arra
 ]
 const png = (size: number, fill = 1) => new Uint8Array(size).fill(fill)
 
-const collect = async (gen: AsyncGenerator<ZipExportVolume<{ id: number, name: string }>>) => {
-  const out: ZipExportVolume<{ id: number, name: string }>[] = []
+const collect = async <V,>(gen: AsyncGenerator<V>): Promise<V[]> => {
+  const out: V[] = []
   for await (const volume of gen) out.push(volume)
   return out
 }
@@ -214,5 +214,88 @@ describe('export volume build reuse and real volume-number byte boundary', () =>
       expect(volume.zip.length).toBeLessThanOrEqual(maxBytes)
       expect(unzipEntries(volume.zip)).toHaveLength(volume.rows.length + 1)
     }
+  })
+})
+
+
+describe('htmlExportVolumes final UTF-8 Blob byte limits', () => {
+  const buildHtml = (list: Array<{ id: number, name: string }>, urls: string[], suffix: string): string =>
+    `<html data-suffix="${suffix}"><body>${list.map((row, i) => `<p>${row.name}:${urls[i]}</p>`).join('')}</body></html>`
+
+  it('limits by actual UTF-8 bytes of the finished HTML, splits and reuses each build', async () => {
+    const calls: string[] = []
+    const list = [
+      { id: 1, name: '客户一' },
+      { id: 2, name: '客户二' },
+      { id: 3, name: '客户三' },
+      { id: 4, name: '客户四' },
+    ]
+    // Chinese names + wrapper overhead make character count underestimate bytes.
+    const sampleBytes = new TextEncoder().encode(buildHtml(list.slice(0, 1), ['data:image/png;base64,AAAA'], '-part00')).length
+    const limits = { maxRows: 10, maxBytes: sampleBytes + 4 }
+    const out: HtmlExportVolume<{ id: number, name: string }>[] = []
+    for await (const volume of htmlExportVolumes(list, {
+      baseName: 'nodes',
+      limits,
+      renderEntry: async () => 'data:image/png;base64,AAAA',
+      buildHtml: (rows, urls, suffix) => {
+        calls.push(suffix)
+        return buildHtml(rows, urls, suffix)
+      },
+    })) out.push(volume)
+    expect(out.length).toBeGreaterThan(1)
+    expect(calls.every(suffix => suffix === '' || suffix.startsWith('-part'))).toBe(true)
+    for (const volume of out) {
+      const suffix = volume.name.replace(/^nodes/, '').replace(/\.html$/, '')
+      const expected = new TextEncoder().encode(buildHtml(
+        volume.rows,
+        volume.rows.map(() => 'data:image/png;base64,AAAA'),
+        suffix,
+      ))
+      expect(volume.bytes.length).toBeLessThanOrEqual(limits.maxBytes)
+      expect(volume.bytes.length).toBe(expected.length)
+      expect(new TextDecoder().decode(volume.bytes)).toContain(volume.rows[0].name)
+    }
+    expect(out.flatMap(v => v.rows.map(r => r.id))).toEqual([1, 2, 3, 4])
+  })
+
+  it('builds each normal HTML volume once and reuses its bytes', async () => {
+    const calls: string[] = []
+    const out: HtmlExportVolume<{ id: number, name: string }>[] = []
+    for await (const volume of htmlExportVolumes(rows(4), {
+      baseName: 'nodes',
+      limits: { maxRows: 2, maxBytes: 1024 * 1024 },
+      renderEntry: async () => 'data:image/png;base64,AAAA',
+      buildHtml: (list, urls, suffix) => {
+        calls.push(suffix)
+        return buildHtml(list, urls, suffix)
+      },
+    })) out.push(volume)
+    expect(out.map(v => v.name)).toEqual(['nodes-part01.html', 'nodes-part02.html'])
+    expect(calls).toEqual(['-part01', '-part02'])
+  })
+
+  it('rejects a single row whose final UTF-8 HTML exceeds the byte limit', async () => {
+    await expect(collect(htmlExportVolumes([{ id: 1, name: '超大客户' }], {
+      baseName: 'nodes',
+      limits: { maxRows: 5, maxBytes: 20 },
+      renderEntry: async () => 'data:image/png;base64,AAAA',
+      buildHtml,
+    }))).rejects.toThrow(/byte|size|volume/i)
+  })
+
+  it('cancels stale HTML runs and reports progress', async () => {
+    let rendered = 0
+    const gen = htmlExportVolumes(rows(3), {
+      baseName: 'nodes',
+      limits: { maxRows: 1, maxBytes: 1024 * 1024 },
+      renderEntry: async () => { rendered++; return 'data:image/png;base64,AAAA' },
+      buildHtml,
+      isCancelled: () => rendered >= 2,
+    })
+    const first = await gen.next()
+    expect(first.done).toBe(false)
+    expect(first.value!.rows.map((r: { id: number }) => r.id)).toEqual([1])
+    await expect(gen.next()).rejects.toBeInstanceOf(ExportCancelledError)
   })
 })

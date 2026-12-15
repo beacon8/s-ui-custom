@@ -457,7 +457,7 @@ import api from '@/plugins/api'
 import clientApi, { buildClientFilter, clientError, isSelectionUnavailable } from '@/clients/api'
 import { i18n } from '@/locales'
 import { push } from 'notivue'
-import type { ClientExportItem, ClientFilter, ClientSelection, ClientTarget, Link } from '@/types/clients'
+import type { ClientExportItem, ClientFilter, ClientSelection, Link } from '@/types/clients'
 import {
   formatNodeAddress,
   isValidNodePort,
@@ -493,18 +493,21 @@ import { type ZipEntry } from '@/utils/zip'
 import {
   DEFAULT_EXPORT_VOLUME_LIMITS,
   ExportCancelledError,
+  htmlExportVolumes,
   zipExportVolumes,
 } from '@/clients/exportVolumes'
+import {
+  createExportPageState,
+  ExportPageValidationError,
+  ExportRequestError,
+  validateExportPage,
+  validateExportPreviewPage,
+  type ExportTargetSpec,
+} from '@/clients/exportPages'
 import { drawQrCard, QR_CARD_HEIGHT, QR_CARD_SCALE, QR_CARD_WIDTH } from '@/utils/qrCard'
 
 interface ExportSelectionInput extends ClientSelection {
   excludeIds?: number[]
-}
-
-interface ExportTargetSpec {
-  target: ClientTarget
-  expectedTotal: number
-  label: string
 }
 
 const props = defineProps<{
@@ -957,6 +960,7 @@ const prepareScope = async (): Promise<boolean> => {
     currentSpecs.value = chunks.map(ids => ({
       target: { ids },
       expectedTotal: ids.length,
+      expectedIds: [...ids],
       label: `ids:${ids[0]}`,
     }))
     previewTotal.value = chunks.reduce((sum, ids) => sum + ids.length, 0)
@@ -997,15 +1001,6 @@ const prepareScope = async (): Promise<boolean> => {
   return true
 }
 
-const verifyPageCount = (spec: ExportTargetSpec, total: number, nextCursor: string): void => {
-  if (Number(total) !== spec.expectedTotal) {
-    throw new Error(i18n.global.t('client.selectionExpired'))
-  }
-  if (nextCursor === '' && Number(total) !== spec.expectedTotal) {
-    throw new Error(i18n.global.t('client.selectionExpired'))
-  }
-}
-
 const fetchExportPage = async (spec: ExportTargetSpec, cursor: string, limit = 100) => {
   const msg = await clientApi.exportPage({
     target: spec.target,
@@ -1013,11 +1008,25 @@ const fetchExportPage = async (spec: ExportTargetSpec, cursor: string, limit = 1
     limit,
   })
   if (!msg.success || !msg.obj) {
-    throw new Error(selectionErrorText(msg))
+    const detail = clientError(msg, 'export')
+    throw new ExportRequestError(selectionErrorText(msg), detail.code, detail.raw)
   }
-  const data = msg.obj
-  verifyPageCount(spec, data.total, data.nextCursor ?? '')
-  return data
+  return msg.obj
+}
+
+const exportErrorMessage = (error: unknown): string => {
+  if (error instanceof ExportPageValidationError) {
+    return i18n.global.t('client.exportPageInvalid', { reason: error.message })
+  }
+  return error instanceof Error ? error.message : String(error)
+}
+
+const isSelectionExportError = (error: unknown): boolean => {
+  if (error instanceof ExportRequestError) {
+    return isSelectionUnavailable({ success: false, msg: error.message, obj: error.raw })
+      || error.code.toUpperCase().includes('SELECTION')
+  }
+  return false
 }
 
 const fetchPreview = async (): Promise<void> => {
@@ -1031,14 +1040,15 @@ const fetchPreview = async (): Promise<void> => {
   loadError.value = ''
   try {
     const data = await fetchExportPage(spec, previewCursor.value, 100)
+    const previewCheck = validateExportPreviewPage(spec, data)
     rows.value = buildRowsFromItems(data.items ?? [], true)
-    previewNextCursor.value = data.nextCursor ?? ''
+    previewNextCursor.value = previewCheck.nextCursor
     if (previewPageNumber.value === 1) previewTotal.value = spec.expectedTotal
   } catch (error) {
     rows.value = []
     previewNextCursor.value = ''
-    loadError.value = error instanceof Error ? error.message : String(error)
-    if (scope.value === 'filtered' && loadError.value.includes(i18n.global.t('client.selectionExpired'))) {
+    loadError.value = exportErrorMessage(error)
+    if (scope.value === 'filtered' && isSelectionExportError(error)) {
       frozenFiltered.value = null
     }
   } finally {
@@ -1200,43 +1210,64 @@ const buildZipEntries = (volumeRows: ExportRow[], pngs: Uint8Array[], suffix: st
 }
 
 // Read the whole export scope (not only the preview page) in bounded pages,
-// yielding lightweight rows and releasing each raw page. Preview edits and
-// SOCKS choices are keyed by stable client id + original link identity.
-async function* iterateScopeRows(): AsyncGenerator<ExportRow> {
+// validating each target cumulatively before any row on that page is handed to
+// rendering. Preview pages use separate per-page validation and never feed
+// these counters.
+async function* iterateScopeRows(
+  isCancelled?: () => boolean,
+  specs: ExportTargetSpec[] = currentSpecs.value,
+): AsyncGenerator<ExportRow> {
   let yielded = 0
-  for (const spec of currentSpecs.value) {
+  const checkCancelled = (): void => {
+    if (isCancelled?.()) throw new ExportCancelledError()
+  }
+  for (const spec of specs) {
+    const state = createExportPageState(spec)
     let cursor = ''
-    const seenCursors = new Set<string>()
     do {
+      checkCancelled()
       const data = await fetchExportPage(spec, cursor, 100)
+      checkCancelled()
+      // Validate the full page and terminal target set BEFORE rendering rows.
+      const check = validateExportPage(spec, data, state)
       const pageRows = buildRowsFromItems(data.items ?? [], false)
       for (const row of pageRows) {
+        checkCancelled()
         yielded++
         yield row
       }
       await yieldToUi()
-      const next = data.nextCursor ?? ''
-      if (next && seenCursors.has(next)) throw new Error(i18n.global.t('client.selectionExpired'))
-      if (next) seenCursors.add(next)
-      cursor = next
+      checkCancelled()
+      cursor = check.nextCursor
     } while (cursor !== '')
   }
   if (yielded === 0) throw new Error(i18n.global.t('client.exportNoNodes'))
 }
 
-async function* exportRowsForScope(): AsyncGenerator<ExportRow> {
+async function* exportRowsForScope(
+  isCancelled?: () => boolean,
+  protocols: string[] = selectedProtocols.value,
+  specs: ExportTargetSpec[] = currentSpecs.value,
+): AsyncGenerator<ExportRow> {
   let yielded = 0
-  for await (const row of iterateScopeRows()) {
-    if (selectedProtocols.value.length && !selectedProtocols.value.includes(row.protocol)) continue
+  const checkCancelled = (): void => {
+    if (isCancelled?.()) throw new ExportCancelledError()
+  }
+  for await (const row of iterateScopeRows(isCancelled, specs)) {
+    // Check cancellation even for rows/pages removed by the protocol filter.
+    checkCancelled()
+    if (protocols.length && !protocols.includes(row.protocol)) continue
     const invalid = rowError(row)
     if (invalid) throw new Error(invalid)
     const socks = (row as ExportRow & { socksEntries?: SocksEntry[] }).socksEntries ?? []
     if (socks.length > 0 && !isValidSocksHost(normalizedSocksHost.value)) {
       throw new Error(i18n.global.t('client.exportSocksInvalid'))
     }
+    checkCancelled()
     yielded++
     yield row
   }
+  checkCancelled()
   if (yielded === 0) throw new Error(i18n.global.t('client.exportNoNodes'))
 }
 
@@ -1286,8 +1317,10 @@ img{width:180px;height:180px}
 <body><h1>${escapeHtml(i18n.global.t('client.exportTitle'))}</h1>${sections}</body></html>`
 }
 
-const downloadHtmlBlob = (html: string, name: string): void => {
-  const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
+const downloadHtmlBlob = (bytes: Uint8Array, name: string): void => {
+  const body = new Uint8Array(bytes.length)
+  body.set(bytes)
+  const blob = new Blob([body], { type: 'text/html;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -1303,63 +1336,71 @@ const downloadHtml = async (): Promise<void> => {
   exportCancelled.value = false
   exporting.value = true
   exportProgress.value = 0
+  exportVolume.value = 1
   let volumes = 0
+  let processed = 0
   try {
     const baseName = `s-ui-nodes-${exportDate()}`
     const limits = DEFAULT_EXPORT_VOLUME_LIMITS
     const relayServers = new Set<string>()
-    let currentRows: ExportRow[] = []
-    let currentUrls: Record<string, string> = {}
-    let currentBytes = 0
-    let processed = 0
-    const flushVolume = async (finalFlush: boolean): Promise<void> => {
-      if (!currentRows.length) return
-      if (exportCancelled.value || runId !== exportRunId) throw new ExportCancelledError()
-      const multi = volumes > 0 || !finalFlush
-      const suffix = multi ? `-part${String(volumes + 1).padStart(2, '0')}` : ''
-      downloadHtmlBlob(buildHtmlDocument(currentRows, currentUrls), `${baseName}${suffix}.html`)
+    const isCancelled = (): boolean => exportCancelled.value || runId !== exportRunId
+    const stream = htmlExportVolumes(exportRowsForScope(isCancelled), {
+      baseName,
+      limits,
+      renderEntry: async (row) => {
+        if (isCancelled()) throw new ExportCancelledError()
+        const source = await renderQrSource(row)
+        if (isCancelled()) throw new ExportCancelledError()
+        return source.toDataURL('image/png')
+      },
+      buildHtml: (volumeRows, urls) => {
+        const urlMap: Record<string, string> = {}
+        volumeRows.forEach((row, index) => { urlMap[row.key] = urls[index] })
+        return buildHtmlDocument(volumeRows, urlMap)
+      },
+      isCancelled,
+      onProgress: (progress) => {
+        processed = progress.rows
+        exportProgress.value = progress.rows
+        exportVolume.value = progress.phase === 'volume' ? progress.volumes : progress.volumes + 1
+      },
+    })
+    for await (const volume of stream) {
+      if (isCancelled()) throw new ExportCancelledError()
+      downloadHtmlBlob(volume.bytes, volume.name)
       volumes++
       exportVolume.value = volumes
-      currentRows = []
-      currentUrls = {}
-      currentBytes = 0
+      for (const row of volume.rows) relayServers.add(row.server)
       await yieldToUi()
     }
-    for await (const row of exportRowsForScope()) {
-      if (exportCancelled.value || runId !== exportRunId) throw new ExportCancelledError()
-      if (currentRows.length >= limits.maxRows) await flushVolume(false)
-      const source = await renderQrSource(row)
-      if (exportCancelled.value || runId !== exportRunId) throw new ExportCancelledError()
-      const dataUrl = source.toDataURL('image/png')
-      if (currentRows.length > 0 && currentBytes + dataUrl.length > limits.maxBytes) {
-        await flushVolume(false)
-      }
-      relayServers.add(row.server)
-      currentRows.push(row)
-      currentUrls[row.key] = dataUrl
-      currentBytes += dataUrl.length + row.uri.length + row.credential.length
-      processed++
-      exportProgress.value = processed
-      await yieldToUi()
-    }
-    await flushVolume(true)
+    if (isCancelled()) throw new ExportCancelledError()
     await rememberRelayServers(relayServers)
-    push.success({ title: i18n.global.t('success'), message: i18n.global.t('client.exportDone') })
+    push.success({
+      title: i18n.global.t('success'),
+      message: i18n.global.t('client.exportHtmlDownloadStarted', { volumes, rows: processed }),
+    })
   } catch (error) {
-    const cancelled = error instanceof ExportCancelledError
+    const cancelled = error instanceof ExportCancelledError && runId === exportRunId
     if (cancelled) {
-      push.error({ title: i18n.global.t('failed'), message: i18n.global.t('client.exportCancelled') })
+      push.error({
+        title: i18n.global.t('failed'),
+        message: volumes > 0
+          ? i18n.global.t('client.exportCancelledVolumes', { volumes })
+          : i18n.global.t('client.exportCancelled'),
+      })
     } else {
       const partial = volumes > 0 ? ` · ${i18n.global.t('client.exportPartialVolumes', { volumes })}` : ''
       push.error({
         title: i18n.global.t('failed'),
-        message: `${i18n.global.t('client.exportLoadFailed')}: ${error instanceof Error ? error.message : String(error)}${partial}`,
+        message: `${i18n.global.t('client.exportLoadFailed')}: ${exportErrorMessage(error)}${partial}`,
       })
     }
   } finally {
-    exporting.value = false
-    exportProgress.value = 0
-    exportVolume.value = 0
+    if (runId === exportRunId) {
+      exporting.value = false
+      exportProgress.value = 0
+      exportVolume.value = 0
+    }
   }
 }
 
@@ -1436,24 +1477,28 @@ const downloadZip = async (): Promise<void> => {
     await persistServiceCode()
     const baseName = `s-ui-nodes-${exportDate()}`
     const relayServers = new Set<string>()
+    const isCancelled = (): boolean => exportCancelled.value || runId !== exportRunId
     async function* sourceRows(): AsyncGenerator<ExportRow> {
-      for await (const row of exportRowsForScope()) {
+      for await (const row of exportRowsForScope(isCancelled)) {
+        if (isCancelled()) throw new ExportCancelledError()
         relayServers.add(row.server)
         processed++
         exportRows.value = processed
         yield row
       }
+      if (isCancelled()) throw new ExportCancelledError()
     }
     const stream = zipExportVolumes(sourceRows(), {
       baseName,
       limits: DEFAULT_EXPORT_VOLUME_LIMITS,
       renderEntry: async (row) => {
-        if (exportCancelled.value || runId !== exportRunId) throw new ExportCancelledError()
+        if (isCancelled()) throw new ExportCancelledError()
         const canvas = await renderQrCanvas(row)
+        if (isCancelled()) throw new ExportCancelledError()
         return canvasToBytes(canvas)
       },
       buildEntries: (volumeRows, pngs, suffix) => buildZipEntries(volumeRows, pngs, suffix, baseName),
-      isCancelled: () => exportCancelled.value || runId !== exportRunId,
+      isCancelled,
       onProgress: (progress) => {
         exportRows.value = progress.rows
         exportProgress.value = progress.rows
@@ -1462,34 +1507,41 @@ const downloadZip = async (): Promise<void> => {
     })
     let images = 0
     for await (const volume of stream) {
+      if (isCancelled()) throw new ExportCancelledError()
+      downloadBytes(volume.name, volume.zip, 'application/zip')
       volumes++
       images += volume.rows.length
       exportVolume.value = volumes
-      downloadBytes(volume.name, volume.zip, 'application/zip')
       await yieldToUi()
     }
+    if (isCancelled()) throw new ExportCancelledError()
     await rememberRelayServers(relayServers)
     push.success({
       title: i18n.global.t('success'),
-      message: volumes > 1
-        ? i18n.global.t('client.exportZipVolumesDone', { rows: processed, images, volumes })
-        : i18n.global.t('client.exportZipDone', { rows: processed, images }),
+      message: i18n.global.t('client.exportZipDownloadStarted', { rows: processed, images, volumes }),
     })
   } catch (error) {
-    if (error instanceof ExportCancelledError) {
-      push.error({ title: i18n.global.t('failed'), message: i18n.global.t('client.exportCancelled') })
-    } else {
+    if (error instanceof ExportCancelledError && runId === exportRunId) {
+      push.error({
+        title: i18n.global.t('failed'),
+        message: volumes > 0
+          ? i18n.global.t('client.exportCancelledVolumes', { volumes })
+          : i18n.global.t('client.exportCancelled'),
+      })
+    } else if (runId === exportRunId) {
       const partial = volumes > 0 ? ` · ${i18n.global.t('client.exportPartialVolumes', { volumes })}` : ''
       push.error({
         title: i18n.global.t('failed'),
-        message: `${i18n.global.t('client.exportZipFailed')}: ${error instanceof Error ? error.message : String(error)}${partial}`,
+        message: `${i18n.global.t('client.exportZipFailed')}: ${exportErrorMessage(error)}${partial}`,
       })
     }
   } finally {
-    exporting.value = false
-    exportProgress.value = 0
-    exportRows.value = 0
-    exportVolume.value = 0
+    if (runId === exportRunId) {
+      exporting.value = false
+      exportProgress.value = 0
+      exportRows.value = 0
+      exportVolume.value = 0
+    }
   }
 }
 

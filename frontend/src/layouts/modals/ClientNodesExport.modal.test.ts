@@ -96,11 +96,11 @@ describe('ClientNodesExport frozen scope and pagination', () => {
     expect(transport.find('POST', 'api/clients/export')).toHaveLength(3)
     expect(transport.find('POST', 'api/clients/export')[2].data).toEqual({ target: { selectionId: 'sel-100k' }, limit: 100 })
 
-    // Actual export collection reads every page and releases raw items per page.
-    const rows: Array<{ clientId: number }> = []
-    for await (const row of vm.iterateScopeRows()) rows.push(row)
-    expect(rows.map((r) => r.clientId)).toEqual([1, 2])
-    expect(transport.find('POST', 'api/clients/export')).toHaveLength(5)
+    // Actual export validation rejects the incomplete 100000-client fixture
+    // instead of reporting a partial scope as complete.
+    await expect(async () => {
+      for await (const _row of vm.iterateScopeRows()) { /* invalid fixture must not yield a complete result */ }
+    }).rejects.toThrow(/terminal|total/i)
     expect(transport.requests.some(r => r.url === 'api/clients' || r.url === 'api/load')).toBe(false)
   })
 
@@ -109,7 +109,7 @@ describe('ClientNodesExport frozen scope and pagination', () => {
       if (req.url === 'api/settings') return ok({ serviceCode: '', relayAddresses: '[]', webDomain: 'panel.example' })
       if (req.url === 'api/clients/export') {
         const ids = ((req.data as { target: { ids?: number[] } }).target.ids ?? [])
-        return ok({ items: ids.slice(0, 1).map(exportItem), total: ids.length, nextCursor: '' })
+        return ok({ items: [...ids].sort((a, b) => a - b).map(exportItem), total: ids.length, nextCursor: '' })
       }
       return ok({})
     })
@@ -124,7 +124,7 @@ describe('ClientNodesExport frozen scope and pagination', () => {
     transport.reset()
     const rows: unknown[] = []
     for await (const row of vm.iterateScopeRows()) rows.push(row)
-    expect(rows).toHaveLength(3)
+    expect(rows).toHaveLength(250)
     const targets = transport.find('POST', 'api/clients/export').map(r => (r.data as { target: { ids: number[] } }).target.ids)
     expect(targets).toHaveLength(3)
     expect(targets[0]).toHaveLength(100)
@@ -168,7 +168,7 @@ describe('ClientNodesExport frozen scope and pagination', () => {
     })
     wrapper = await mountExport({ selectedIds: [1, 2, 3] })
     const vm = wrapper.vm as unknown as Record<string, any>
-    expect(vm.loadError).toContain('expired')
+    expect(vm.loadError).toContain('does not match target total')
   })
 
   it('maps export selection conflicts to a visible error and never silently skips clients', async () => {
@@ -290,5 +290,190 @@ describe('ClientNodesExport preview edits, socks choices and failures', () => {
     await expect(iterator.next()).resolves.toMatchObject({ done: false })
     await expect(iterator.next()).rejects.toThrow()
     expect(successSpy).not.toHaveBeenCalled()
+  })
+})
+
+
+describe('ClientNodesExport cumulative validation and count semantics', () => {
+  const link = (id: number, n = 0) => ({
+    type: 'local' as const,
+    remark: `in-${n}`,
+    uri: `vless://11111111-1111-4111-8111-${String(id).padStart(12, '0')}@h${id}.example:443?security=tls#c${id}-${n}`,
+  })
+  const itemWithLinks = (id: number, linkCount: number): ClientExportItem => ({
+    id,
+    name: `c-${id}`,
+    links: Array.from({ length: linkCount }, (_, n) => link(id, n)),
+    outboundAddress: { status: 'ok', outbound: `o-${id}`, address: '203.0.113.5', port: 443 },
+  })
+
+  it('counts zero-link and multi-link clients as clients while yielding node rows; accepts arbitrary input order', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/settings') return ok({ serviceCode: '', relayAddresses: '[]', webDomain: 'panel.example' })
+      if (req.url === 'api/clients/export') {
+        const target = (req.data as { target: { ids?: number[] } }).target
+        // Explicit input is [3,1,2]; server always returns ascending stable IDs.
+        expect(target.ids).toEqual([3, 1, 2])
+        return ok({
+          items: [itemWithLinks(1, 0), itemWithLinks(2, 2), itemWithLinks(3, 0)],
+          total: 3,
+          nextCursor: '',
+        })
+      }
+      return ok({})
+    })
+    wrapper = await mountExport({ selectedIds: [3, 1, 2] })
+    const vm = wrapper.vm as unknown as Record<string, any>
+    const rows: any[] = []
+    for await (const row of vm.iterateScopeRows()) rows.push(row)
+    expect(rows.map(r => [r.clientId, r.protocol])).toEqual([[2, 'vless'], [2, 'vless']])
+    expect(vm.scopeCount).toBe(3)
+    expect(vm.buildSheetRows(rows)).toHaveLength(2)
+    expect(rows.every(r => r.server === 'h2.example' || r.server === 'relay.example')).toBe(true)
+  })
+
+  it('rejects all-zero-link explicit target with no-nodes rather than a count mismatch after full validation', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/settings') return ok({ serviceCode: '', relayAddresses: '[]', webDomain: 'panel.example' })
+      if (req.url === 'api/clients/export') {
+        return ok({ items: [itemWithLinks(1, 0), itemWithLinks(2, 0)], total: 2, nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = await mountExport({ selectedIds: [1, 2] })
+    const vm = wrapper.vm as unknown as Record<string, any>
+    await expect(async () => {
+      for await (const _row of vm.iterateScopeRows()) { /* no local nodes */ }
+    }).rejects.toThrow(/no local nodes/i)
+  })
+
+  it('counts explicit multi-batch target across chunks while filtered node rows may be fewer', async () => {
+    const ids = Array.from({ length: 120 }, (_, i) => 120 - i) // arbitrary order
+    transport.setHandler((req) => {
+      if (req.url === 'api/settings') return ok({ serviceCode: '', relayAddresses: '[]', webDomain: 'panel.example' })
+      if (req.url === 'api/clients/export') {
+        const chunk = ((req.data as { target: { ids?: number[] } }).target.ids ?? [])
+        return ok({
+          items: [...chunk].sort((a, b) => a - b).map(id => itemWithLinks(id, id % 3 === 0 ? 0 : id % 3 === 1 ? 1 : 3)),
+          total: chunk.length,
+          nextCursor: '',
+        })
+      }
+      return ok({})
+    })
+    wrapper = await mountExport({ selectedIds: ids })
+    const vm = wrapper.vm as unknown as Record<string, any>
+    const rows: any[] = []
+    for await (const row of vm.iterateScopeRows()) rows.push(row)
+    // 120 clients counted; node rows only from links (0/1/2 per client), not 120.
+    expect(vm.scopeCount).toBe(120)
+    expect(rows.length).not.toBe(120)
+    expect(rows.length).toBe(ids.reduce((sum, id) => sum + (id % 3 === 0 ? 0 : id % 3 === 1 ? 1 : 3), 0))
+  })
+
+  it('validates before rendering and rejects excluded/missing/out-of-order/wrong-ID pages', async () => {
+    const selected = { selectionId: 's-ex', count: 3, excludeIds: [2], expiresAt: Math.floor(Date.now() / 1000) + 300 }
+    transport.setHandler((req) => {
+      if (req.url === 'api/settings') return ok({ serviceCode: '', relayAddresses: '[]', webDomain: 'panel.example' })
+      if (req.url === 'api/clients/export') {
+        return ok({ items: [itemWithLinks(1, 1), itemWithLinks(2, 1)], total: 2, nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = await mountExport({ selectedIds: [], selection: selected })
+    let vm = wrapper.vm as unknown as Record<string, any>
+    expect(vm.loadError).toMatch(/excluded/i)
+    await expect(async () => {
+      for await (const _row of vm.iterateScopeRows()) { /* must reject before rendering */ }
+    }).rejects.toThrow(/excluded/i)
+    wrapper.unmount(); wrapper = null
+
+    // Second page out-of-order must not yield page 2 rows.
+    let cursorCalls = 0
+    transport.setHandler((req) => {
+      if (req.url === 'api/settings') return ok({ serviceCode: '', relayAddresses: '[]', webDomain: 'panel.example' })
+      if (req.url === 'api/clients/export') {
+        const cursor = (req.data as { cursor?: string }).cursor
+        cursorCalls++
+        if (!cursor) return ok({ items: [itemWithLinks(1, 1)], total: 3, nextCursor: 'c2' })
+        return ok({ items: [itemWithLinks(1, 1)], total: 3, nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = await mountExport({ selectedIds: [1, 2, 3] })
+    vm = wrapper.vm as unknown as Record<string, any>
+    const yielded: number[] = []
+    await expect(async () => {
+      for await (const row of vm.iterateScopeRows()) yielded.push(row.clientId)
+    }).rejects.toThrow(/ascending|order|duplicate/i)
+    expect(yielded).toEqual([1])
+    expect(cursorCalls).toBeGreaterThanOrEqual(2)
+  })
+
+  it('rejects empty non-terminal pages and incomplete terminal pages before reporting success', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/settings') return ok({ serviceCode: '', relayAddresses: '[]', webDomain: 'panel.example' })
+      if (req.url === 'api/clients/export') {
+        const cursor = (req.data as { cursor?: string }).cursor
+        if (!cursor) return ok({ items: [itemWithLinks(1, 1)], total: 2, nextCursor: 'c2' })
+        return ok({ items: [], total: 2, nextCursor: 'c3' })
+      }
+      return ok({})
+    })
+    wrapper = await mountExport({ selectedIds: [1, 2] })
+    const vm = wrapper.vm as unknown as Record<string, any>
+    await expect(async () => {
+      for await (const _row of vm.iterateScopeRows()) { /* empty non-terminal page */ }
+    }).rejects.toThrow(/empty/i)
+    wrapper.unmount(); wrapper = null
+
+    transport.setHandler((req) => {
+      if (req.url === 'api/settings') return ok({ serviceCode: '', relayAddresses: '[]', webDomain: 'panel.example' })
+      if (req.url === 'api/clients/export') {
+        const cursor = (req.data as { cursor?: string }).cursor
+        if (!cursor) return ok({ items: [itemWithLinks(1, 1)], total: 2, nextCursor: 'c2' })
+        return ok({ items: [], total: 2, nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = await mountExport({ selectedIds: [1, 2] })
+    const vm2 = wrapper.vm as unknown as Record<string, any>
+    await expect(async () => {
+      for await (const _row of vm2.iterateScopeRows()) { /* terminal missing client */ }
+    }).rejects.toThrow(/terminal|total/i)
+  })
+
+  it('keeps cancellation signal when a whole page is filtered out by protocol selection', async () => {
+    let cancelled = false
+    let resolveLate: ((value: any) => void) | null = null
+    const socksLink = { type: 'local' as const, remark: 'socks', uri: 'socks5://u:p@socks.example:1080#s' }
+    transport.setHandler((req) => {
+      if (req.url === 'api/settings') return ok({ serviceCode: '', relayAddresses: '[]', webDomain: 'panel.example' })
+      if (req.url === 'api/clients/export') {
+        const cursor = (req.data as { cursor?: string }).cursor
+        if (!cursor) return ok({ items: [{ ...itemWithLinks(1, 0), links: [socksLink] }], total: 2, nextCursor: 'c2' })
+        return new Promise(resolve => { resolveLate = resolve })
+      }
+      return ok({})
+    })
+    wrapper = await mountExport({ selectedIds: [1, 2] })
+    const vm = wrapper.vm as unknown as Record<string, any>
+    vm.selectedProtocols = ['vless']
+    const iterator = vm.exportRowsForScope(() => cancelled)
+    const first = iterator.next()
+    await vi.waitFor(() => expect(resolveLate).not.toBeNull())
+    cancelled = true
+    resolveLate!(ok({ items: [itemWithLinks(2, 1)], total: 2, nextCursor: '' }))
+    await expect(first).rejects.toMatchObject({ name: 'ExportCancelledError' })
+  })
+
+  it('uses explicit initiated-download wording instead of saved/export complete', () => {
+    const zip = i18n.global.t('client.exportZipDownloadStarted', { volumes: 2, rows: 5, images: 5 })
+    const html = i18n.global.t('client.exportHtmlDownloadStarted', { volumes: 2, rows: 5 })
+    const cancelled = i18n.global.t('client.exportCancelledVolumes', { volumes: 3 })
+    expect(zip).toContain('2')
+    expect(zip).toContain('multiple file downloads')
+    expect(html).toContain('multiple file downloads')
+    expect(cancelled).toContain('3')
   })
 })
