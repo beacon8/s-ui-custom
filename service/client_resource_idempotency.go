@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/database/model"
@@ -113,4 +114,15 @@ func insertClientIdempotency(tx *gorm.DB, actorID uint, key, hash, kind string, 
 		Result:      string(raw),
 		CreatedAt:   time.Now().Unix(),
 	}).Error
+}
+
+var clientResourceLastUpdateMu sync.Mutex
+
+// touchClientResourceLastUpdate advances the panel change marker without
+// racing concurrent committed client writes. ConfigService remains the
+// long-term owner of this shared variable.
+func touchClientResourceLastUpdate() {
+	clientResourceLastUpdateMu.Lock()
+	LastUpdate = time.Now().Unix()
+	clientResourceLastUpdateMu.Unlock()
 }

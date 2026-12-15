@@ -972,7 +972,7 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 		return nil, clientDBError("batch commit", err)
 	}
 	committed = true
-	LastUpdate = time.Now().Unix()
+	touchClientResourceLastUpdate()
 	return &result, nil
 }
 

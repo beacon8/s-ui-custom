@@ -438,7 +438,7 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 		return nil, clientDBError("create commit", err)
 	}
 	committed = true
-	LastUpdate = time.Now().Unix()
+	touchClientResourceLastUpdate()
 	return &ClientWriteResult{ID: client.Id, Changes: changes, Apply: apply}, nil
 }
 
@@ -1119,7 +1119,7 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 		return nil, clientDBError("patch commit", err)
 	}
 	committed = true
-	LastUpdate = time.Now().Unix()
+	touchClientResourceLastUpdate()
 	if changes == nil {
 		changes = map[string]any{}
 	}
@@ -1176,7 +1176,7 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 		return nil, clientDBError("delete commit", err)
 	}
 	committed = true
-	LastUpdate = time.Now().Unix()
+	touchClientResourceLastUpdate()
 	return &ClientWriteResult{ID: id, Changes: map[string]any{"deleted": true}, Apply: ClientApply{State: "pending"}}, nil
 }
 
@@ -1413,6 +1413,6 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 		return nil, clientDBError("action commit", err)
 	}
 	committed = true
-	LastUpdate = time.Now().Unix()
+	touchClientResourceLastUpdate()
 	return result, nil
 }
