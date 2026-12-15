@@ -308,3 +308,35 @@ npm run build   # vue-tsc + vite build passed
 - 本轮明确不接入尚未合入的 `InvalidateClientSelections`，未改 core/全局缓存/前端。
 - 恢复成功时：API 仍按既有路径在 `RestoreConfirm` 成功后调用延迟 SIGHUP `triggerRestart` 重载面板；CLI 打印 `restore completed` 与安全备份路径，需由运维重启/重载服务以读取新库。`InvalidateClientSelections` 合入后，应在确认恢复成功且新库可读后（API 在重启/重载前或重启初始化时、CLI 在退出前提示/服务启动时）清空 client selection 与其他库派生缓存，避免旧库选择继续服务；核心重载仍走既有 SIGHUP/服务重启，不由本确认包装直接启动核心。
 - 结果未知/失败时：本确认包装在任何文件替换/校验/导入失败时返回明确非成功，事务回滚或未进入，不自动重试、不切换；调用方不得据此清空 selection 缓存或假定新库生效。若未来出现“已提交但响应丢失”的不确定结果，应先按既有安全备份/源库核对实际状态，再人工决定是否重载核心/清缓存；在拿到确定成功前不得自动清 selection 或执行第二套切换。
+
+## 九、确认清单空排除数组复制修正（`slices.Clone` 保持 nil/空原状）
+
+### 1. 复审红灯与根因
+
+- 规划在 `backups/s-ui-custom-dbadmin-review-871b2f0/empty-excluded.log` 复现：把校验过的 `01f-16.suibak` 私有副本清单仅加显式 `"excluded":[]`、payload 原样，预览成功，但未换包 `restore -yes` 报 `backup file changed after confirmation; refusing to restore`；原缺省清单 rc=0。
+- 根因：`database/suibak.go` 的确认清单复制使用 `append([]string(nil), confirmed.Excluded...)`，把非 nil 空切片（JSON `[]` 反序列化结果）复制成 nil；随后 `InspectBackup` 重新解析得到非 nil 空切片，`reflect.DeepEqual` 因 nil/空表示差异误判为换包。`Tables` 使用同类 `append([]BackupTableInfo(nil), ...)` 存在相同隐患。
+- 本轮先在 `/tmp/v5-confirm-evidence`（本树忽略目录）复现红灯：
+  - `red-db-explicit-empty.log`：当前包与旧 16 表包显式空 `excluded:[]` 均误拒；缺省 nil、非空 `["stats"]` 正常。
+  - `red-cli-explicit-empty.log`：实际独立 CLI 子进程对 `01f-16.suibak` 私有副本加显式 `"excluded":[]`（payload 校验未变）未换包恢复失败；缺省与非空排除成功。
+  - `red-api-explicit-empty.log`：真实 Cookie HTTP 登录预览成功、确认显式空 `excluded:[]` 报 `backup file changed after confirmation`。
+- 私有夹具：再次校验 `tmp/dbadmin-v5-fixtures/VERIFY.txt` 三份原件 SHA256 均 OK（`tmp/v5-confirm-evidence/fixture-verify.log`），生成仅清单含显式 `"excluded":[]` 且 payload 字节/SHA256 不变的私有副本（`tmp/v5-confirm-evidence/explicit-empty-fixture.log`、`01f-16-explicit-empty-excluded.suibak`）；未修改历史原件。
+
+### 2. 修复（仅 `database/suibak.go` 确认清单复制）
+
+- 使用 Go 标准库 `slices.Clone` 增加 `cloneBackupManifestForRestore(confirmed *BackupManifest)`：
+  - `slices.Clone(nil)` 返回 nil，`slices.Clone([]T{})` 返回非 nil 空切片，保持 JSON 缺省与显式空数组的原始表示；`Excluded` 与 `Tables` 均使用 `slices.Clone`，深拷贝独立 backing array。
+- `restoreBackup` 以该 helper 替换原来的 `append(nil, ...)` 复制；不改 `reflect.DeepEqual` 比较、不放宽实际比较、不拒绝空数组、不改 hash/清单/归一化/旧接口与预览/API/CLI 接线，不做多余校验。当前包与旧 16–19 表包仍绑定原确认清单并走既有单次归一化/导入流复验。
+- 新增 `database/restore_confirmed_clone_internal_test.go`：直接覆盖 nil、空非 nil、非空 `Excluded`/`Tables` 的 nilness 与独立复制；扩展 `database/restore_confirmed_test.go`、`api/restore_confirmed_http_test.go`、`cmd/restore_confirmed_cli_test.go` 覆盖缺省 nil、显式 `[]`、非空 `["stats"]` 的数据库/实际 CLI/真实 Cookie HTTP 正向路径，保留原 A→B 替换拒绝（内外层）、当前/旧包、busy/取消/目标不变/安全备份/一次性用例断言不变。
+
+### 3. 复测证据（umask 077、临时 SQLite、私有 PG17 socket 禁 TCP）
+
+- 绿日志均在树忽略目录 `tmp/v5-confirm-evidence/`：
+  - `green-db-umask077-pg.log`：`TestRestoreBackupConfirmedExcludedManifestRepresentations`（SQLite+PG：当前/旧包、缺省 nil、显式 `[]`、非空排除）、`TestCloneBackupManifest...`、`TestRestoreBackupConfirmedBindsCurrentAndLegacyManifest`（A→B 前后替换拒绝 + 原包成功安全备份）、`TestSchemaCompatRestoreTOCTOUAfterValidation`、`TestSchemaCompatLegacyLayoutRestoreAndNormalization` 全通过。
+  - `green-cli-umask077.log` / `green-api-umask077.log`：实际独立 CLI 子进程与真实 Cookie HTTP 的缺省/显式空/非空排除恢复全部成功（含 legacy 16 fixture、安全备份）；原替换拒绝/busy/取消/当前成功用例继续通过。
+  - `race-db.log`、`race-api.log`、`race-cli.log` 定向 `-race` 全通过。
+  - `go build ./database/... ./api/... ./cmd/... ./service/...`、`go vet ./database ./api ./cmd ./service`、`git diff --check` 通过。
+- 未重复整包矩阵、前端与全仓构建；未改 API/CLI/05/schema/其他工作树/历史原件；API PG Token 在本树仍不计通过。
+
+### 4. 恢复结果未知与旧快照交接补充
+
+- 明确：恢复结果未知或失败时，不可把旧快照/旧库缓存当作有效状态继续写入。后续组合树须先隔离旧库相关的可写选择（client selection/路由选择等）和缓存，核实实际数据库状态（成功/失败/安全备份）后再恢复服务；本轮不改接线、API/CLI、05、schema 或其他工作树。
