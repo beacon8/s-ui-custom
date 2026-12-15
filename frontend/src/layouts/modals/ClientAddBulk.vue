@@ -377,15 +377,15 @@ export default {
     },
     onInboundSearch(q: string) { this.inboundRemote.search(q) },
     onGroupSearch(q: string) { this.groupRemote.search(q) },
-    onInboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
-      const el = event?.target
+    onInboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target ?? event?.currentTarget
       if (!el || !this.inboundRemote.hasMore) return
       if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
         void this.inboundRemote.loadMore()
       }
     },
-    onGroupPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
-      const el = event?.target
+    onGroupPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target ?? event?.currentTarget
       if (!el || !this.groupRemote.hasMore) return
       if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
         void this.groupRemote.loadMore()

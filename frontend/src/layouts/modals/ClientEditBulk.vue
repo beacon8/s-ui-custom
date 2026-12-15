@@ -333,6 +333,7 @@
             :loading="clientSearchLoading"
             style="width: 100%"
             @search="searchClients"
+            @popup-scroll="onClientPopupScroll"
             @change="onTargetIdsChange"
           />
         </a-form-item>
@@ -383,6 +384,7 @@
               :loading="clientSearchLoading"
               style="width: 100%"
               @search="searchClients"
+              @popup-scroll="onClientPopupScroll"
               @change="onExcludeChange"
             />
           </a-form-item>
@@ -509,6 +511,10 @@ export default {
       groupRemote: useRemoteOptions('group'),
       clientSearchOptions: [] as { value: number, label: string }[],
       clientSearchLoading: false,
+      clientSearchLoadingMore: false,
+      clientSearchNextCursor: '',
+      clientSearchCursor: '',
+      lastClientQuery: '',
       knownClients: {} as Record<number, string>,
       inboundRemote: useRemoteOptions('inbound'),
       idemGuard: new IdempotencyGuard(),
@@ -678,6 +684,12 @@ export default {
         this.snapshotError = ''
         this.snapshotLoading = false
         this.pendingReplay = null
+        this.clientSearchOptions = []
+        this.clientSearchNextCursor = ''
+        this.clientSearchCursor = ''
+        this.lastClientQuery = ''
+        this.clientSearchLoading = false
+        this.clientSearchLoadingMore = false
         this.selectedClientIds = []
         this.selectedGroups = []
         this.excludeIdsLocal = [...(this.excludeIds ?? [])]
@@ -704,6 +716,10 @@ export default {
         if (this.targetMode === 'snapshot' && this.snapshot && this.isSnapshotExpired(this.snapshot as ClientSelection)) {
           this.snapshotError = this.$t('client.selectionExpired')
         }
+      } else {
+        this.closedByUser = true
+        this.snapshotSeq++
+        this.snapshotLoading = false
       }
     },
   },
@@ -720,15 +736,15 @@ export default {
     },
     onInboundSearch(q: string) { this.inboundRemote.search(q) },
     onGroupSearch(q: string) { this.groupRemote.search(q) },
-    onInboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
-      const el = event?.target
+    onInboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target ?? event?.currentTarget
       if (!el || !this.inboundRemote.hasMore) return
       if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
         void this.inboundRemote.loadMore()
       }
     },
-    onGroupPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
-      const el = event?.target
+    onGroupPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target ?? event?.currentTarget
       if (!el || !this.groupRemote.hasMore) return
       if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
         void this.groupRemote.loadMore()
@@ -879,11 +895,42 @@ export default {
         if (seq === this.snapshotSeq) this.snapshotLoading = false
       }
     },
+    onClientPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target ?? event?.currentTarget
+      if (!el || !this.clientSearchNextCursor) return
+      if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+        void this.loadMoreClients()
+      }
+    },
+    async loadMoreClients() {
+      if (this.clientSearchLoading || this.clientSearchLoadingMore || !this.clientSearchNextCursor) return
+      this.clientSearchLoadingMore = true
+      try {
+        const msg = await clientApi.page({
+          limit: 50,
+          q: this.lastClientQuery,
+          cursor: this.clientSearchNextCursor,
+        })
+        if (!msg.success || !msg.obj) return
+        const seen = new Set(this.clientSearchOptions.map(option => option.value))
+        for (const row of msg.obj.items ?? []) {
+          this.knownClients[row.id] = row.name
+          if (seen.has(row.id)) continue
+          seen.add(row.id)
+          this.clientSearchOptions.push({ value: row.id, label: row.name })
+        }
+        this.clientSearchNextCursor = msg.obj.nextCursor ?? ''
+      } finally {
+        this.clientSearchLoadingMore = false
+      }
+    },
     searchClients(q: string) {
       if (this.searchTimer !== null) clearTimeout(this.searchTimer)
       this.searchTimer = setTimeout(async () => {
         this.searchTimer = null
+        this.lastClientQuery = q
         this.clientSearchLoading = true
+        this.clientSearchNextCursor = ''
         try {
           const msg = await clientApi.page({ limit: 50, q })
           if (!msg.success || !msg.obj) return
@@ -891,6 +938,7 @@ export default {
             this.knownClients[row.id] = row.name
             return { value: row.id, label: row.name }
           })
+          this.clientSearchNextCursor = msg.obj.nextCursor ?? ''
         } finally {
           this.clientSearchLoading = false
         }

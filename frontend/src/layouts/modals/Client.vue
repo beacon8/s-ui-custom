@@ -1121,22 +1121,22 @@ export default {
     onInboundSearch(q: string) { this.inboundRemote.search(q) },
     onOutboundSearch(q: string) { this.outboundRemote.search(q) },
     onGroupSearch(q: string) { this.groupRemote.search(q) },
-    onInboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
-      const el = event?.target
+    onInboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target ?? event?.currentTarget
       if (!el || !this.inboundRemote.hasMore) return
       if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
         void this.inboundRemote.loadMore()
       }
     },
-    onOutboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
-      const el = event?.target
+    onOutboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target ?? event?.currentTarget
       if (!el || !this.outboundRemote.hasMore) return
       if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
         void this.outboundRemote.loadMore()
       }
     },
-    onGroupPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
-      const el = event?.target
+    onGroupPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target ?? event?.currentTarget
       if (!el || !this.groupRemote.hasMore) return
       if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
         void this.groupRemote.loadMore()

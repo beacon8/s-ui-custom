@@ -252,6 +252,9 @@ describe('ClientNodesExport preview edits, socks choices and failures', () => {
     const sheet = vm.buildSheetRows([exportedVless])
     expect(sheet[0].link).toContain('relay.edited:9443')
     expect(sheet[0].socks).toContain('panel.example:1081:u2:p2')
+    const html = vm.buildHtmlDocument([exportedVless], { [exportedVless.key]: 'data:image/png;base64,AAA' })
+    expect(html).toContain('relay.edited:9443')
+    expect(html).toContain('panel.example:1081:u2:p2')
 
     // Changing the source link invalidates both edits and the old socks choice.
     version.value = 2
