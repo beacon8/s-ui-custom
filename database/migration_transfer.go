@@ -1488,8 +1488,6 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if err != nil {
 			return fail(err)
 		}
-		restorePath := opts.Source.Path
-		restoreManifest := originalManifest
 		normPath, normManifest, normCleanup, err := normalizeLegacyBackup(opts.Source.Path, originalManifest, specs)
 		if err != nil {
 			return fail(err)
@@ -1497,9 +1495,7 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if normCleanup != nil {
 			defer normCleanup()
 		}
-		restorePath = normPath
-		restoreManifest = normManifest
-		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, restorePath, restoreManifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
+		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, normPath, normManifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
 			return fail(fmt.Errorf("staging source backup: %w", err))
 		}
 		if err := runDataMigration(workDB, config.DBSQLite); err != nil {

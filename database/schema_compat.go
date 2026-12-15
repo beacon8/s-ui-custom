@@ -1,8 +1,6 @@
 package database
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -255,10 +253,20 @@ func normalizeLegacyBackup(path string, manifest *BackupManifest, specs []backup
 		cleanup()
 		return "", nil, nil, err
 	}
-	defer closeGorm(stagingDB)
-	if _, err := restoreBackupInTransactionOnDB(stagingDB, config.DBSQLite, path, manifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
+	stagingClosed := false
+	closeStaging := func() {
+		if !stagingClosed {
+			closeGorm(stagingDB)
+			stagingClosed = true
+		}
+	}
+	fail := func(err error) (string, *BackupManifest, func(), error) {
+		closeStaging()
 		cleanup()
-		return "", nil, nil, fmt.Errorf("staging legacy backup for upgrade: %w", err)
+		return "", nil, nil, err
+	}
+	if _, err := restoreBackupInTransactionOnDB(stagingDB, config.DBSQLite, path, manifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
+		return fail(fmt.Errorf("staging legacy backup for upgrade: %w", err))
 	}
 	// Clear markers for steps whose table did not exist in the legacy layout so
 	// the existing controlled backfill runs; markers for present tables remain
@@ -275,85 +283,46 @@ func normalizeLegacyBackup(path string, manifest *BackupManifest, specs []backup
 	}
 	if len(clearMarkers) > 0 {
 		if err := stagingDB.Where("key IN ?", clearMarkers).Delete(&model.Setting{}).Error; err != nil {
-			cleanup()
-			return "", nil, nil, fmt.Errorf("clearing legacy migration markers: %w", err)
+			return fail(fmt.Errorf("clearing legacy migration markers: %w", err))
 		}
 	}
 	if err := ensureDataSchema(stagingDB); err != nil {
-		cleanup()
-		return "", nil, nil, err
+		return fail(err)
 	}
 	if err := runDataMigration(stagingDB, config.DBSQLite); err != nil {
-		cleanup()
-		return "", nil, nil, fmt.Errorf("upgrading legacy backup in isolated staging: %w", err)
+		return fail(fmt.Errorf("upgrading legacy backup in isolated staging: %w", err))
 	}
 	exclude := strings.Join(manifest.Excluded, ",")
+	manifestDBType := manifest.DBType
+	if manifestDBType == "" {
+		manifestDBType = config.DBSQLite
+	}
 	normPath := filepath.Join(workDir, "normalized.suibak")
 	f, err := os.OpenFile(normPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
-		cleanup()
-		return "", nil, nil, err
+		return fail(err)
 	}
-	normManifest, err := BuildBackupFromDB(stagingDB, config.DBSQLite, exclude, f)
+	normManifest, err := buildBackupFromDBTypes(stagingDB, config.DBSQLite, manifestDBType, exclude, f)
 	closeErr := f.Close()
 	if err != nil || closeErr != nil {
-		cleanup()
 		if err != nil {
-			return "", nil, nil, err
+			return fail(err)
 		}
-		return "", nil, nil, closeErr
+		return fail(closeErr)
 	}
-	// Preserve the original backup backend tag in the normalized container.
-	if manifest.DBType != "" && manifest.DBType != normManifest.DBType {
-		if err := setBackupManifestField(normPath, "dbType", manifest.DBType); err != nil {
-			cleanup()
-			return "", nil, nil, err
-		}
-		normManifest.DBType = manifest.DBType
-	}
-	// Validate the normalized stream and ensure it is a current-layout backup.
-	if _, err := InspectBackupFile(normPath); err != nil {
+	closeStaging()
+	// Validate the normalized stream and use its exact manifest for restore.
+	inspected, err := InspectBackupFile(normPath)
+	if err != nil {
 		cleanup()
 		return "", nil, nil, fmt.Errorf("validating normalized backup: %w", err)
 	}
-	closeGorm(stagingDB)
-	stagingDB = nil
-	if normManifest.SchemaLayout != currentBackupLayout {
+	if inspected.SchemaLayout != currentBackupLayout {
 		cleanup()
 		return "", nil, nil, errors.New("normalized backup did not receive the current layout marker")
 	}
+	normManifest = *inspected
 	return normPath, &normManifest, cleanup, nil
-}
-
-func setBackupManifestField(path, key string, value any) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	first := bytes.IndexByte(data, '\n')
-	if first < 0 {
-		return errors.New("invalid backup container")
-	}
-	rest := data[first+1:]
-	second := bytes.IndexByte(rest, '\n')
-	if second < 0 {
-		return errors.New("invalid backup manifest")
-	}
-	var manifest map[string]any
-	if err := json.Unmarshal(rest[:second], &manifest); err != nil {
-		return err
-	}
-	manifest[key] = value
-	line, err := json.Marshal(manifest)
-	if err != nil {
-		return err
-	}
-	var out bytes.Buffer
-	out.Write(data[:first+1])
-	out.Write(line)
-	out.WriteByte('\n')
-	out.Write(rest[second+1:])
-	return os.WriteFile(path, out.Bytes(), 0o600)
 }
 
 // verifyRestoreTargetSchema protects same-library restore from writing a

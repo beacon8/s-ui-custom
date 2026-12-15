@@ -172,6 +172,10 @@ func BuildBackup(w io.Writer, exclude string) (BackupManifest, error) {
 // handle. Cross-database migration and tests use it on isolated source handles
 // without touching the globally configured database.
 func BuildBackupFromDB(db *gorm.DB, dbType, exclude string, w io.Writer) (BackupManifest, error) {
+	return buildBackupFromDBTypes(db, dbType, dbType, exclude, w)
+}
+
+func buildBackupFromDBTypes(db *gorm.DB, snapshotType, manifestDBType, exclude string, w io.Writer) (BackupManifest, error) {
 	specs, err := backupTableSpecs(db)
 	if err != nil {
 		return BackupManifest{}, err
@@ -186,8 +190,8 @@ func BuildBackupFromDB(db *gorm.DB, dbType, exclude string, w io.Writer) (Backup
 		return BackupManifest{}, err
 	}
 	var manifest BackupManifest
-	if err := withBackupSnapshot(dbType, db, func(tx *gorm.DB) error {
-		m, err := buildBackupWithTx(tx, dbType, specs, excluded, w)
+	if err := withBackupSnapshot(snapshotType, db, func(tx *gorm.DB) error {
+		m, err := buildBackupWithTxManifest(tx, manifestDBType, specs, excluded, w)
 		if err != nil {
 			return err
 		}
@@ -203,6 +207,10 @@ func BuildBackupFromDB(db *gorm.DB, dbType, exclude string, w io.Writer) (Backup
 // through tx. Restore uses it inside its own locked transaction so the safety
 // backup and the data being replaced share one consistency boundary.
 func buildBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec, excluded map[string]bool, w io.Writer) (BackupManifest, error) {
+	return buildBackupWithTxManifest(tx, dbType, specs, excluded, w)
+}
+
+func buildBackupWithTxManifest(tx *gorm.DB, manifestDBType string, specs []backupTableSpec, excluded map[string]bool, w io.Writer) (BackupManifest, error) {
 	payload, err := os.CreateTemp("", "s-ui-backup-*.payload")
 	if err != nil {
 		return BackupManifest{}, err
@@ -241,7 +249,7 @@ func buildBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec, excl
 		FormatVersion: suibakFormatVersion,
 		SchemaVersion: config.GetVersion(),
 		SchemaLayout:  currentBackupLayout,
-		DBType:        dbType,
+		DBType:        manifestDBType,
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 		Tables:        make([]BackupTableInfo, 0, len(specs)),
 		PayloadSHA256: hex.EncodeToString(hasher.Sum(nil)),
