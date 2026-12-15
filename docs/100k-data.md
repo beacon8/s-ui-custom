@@ -246,3 +246,10 @@
 - 新增内部测试 `TestVerifySubscriptionTokensBatchGrowthAndDecryptErrors`：1k/10k 订阅密文核对通过且 SQL 数有界线性（chunk 500，上限断言），目标密文损坏与非空非法密文双侧均报错。
 - 清理 `RunMigration` 中 verify 回调尚未执行就检查 `verifyErr` 的无效代码；目标耗时字段区分：`StopWriteDurationMs`/`TargetSwitchDurationMs` 仅表示目标事务/切换窗口，新增 `SourceWriteStopMeasured=false` 与 `OfflineSwitchRequired=true`，Note 明确源停写未测量未强制、不得将目标写入耗时当作源停写证明，需离线停写/停面板后切换。
 - 保留 01F 同库恢复回归：数据库包既有 `TestSuibakRoundTripBothBackends`、恢复边界/晚失败回滚/序列与预览清理测试继续通过；本轮新增/回归的 SQLite↔PG 双库、旧库、中断回退与 01F 恢复测试除已知交给 integration 的 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes` 夹具红灯（本人未改该文件）外均通过。
+
+### 02D 切换复审返修 1：SQLite 最终切换锁/原子创建、源侧车与临时权限（独立提交）
+
+- 已有 SQLite 目标不再 `validateTarget → 复制备份 → rename` 覆盖：改为打开真实目标连接（`_txlock=immediate&_busy_timeout=10000`）在**单一一致性写事务**内完成目标表/内容复验、`suibak.go` 锁内持久 `.suibak` 安全备份（校验和/行数验证 + fsync）、切换、序列/计数校验与提交；不再替换 inode，已打开的写句柄仍指向同一文件，提交前其他写连接被真实写锁阻止。安全备份由 01F 路径生成并已实际恢复到新 SQLite 证明旧标记数据可用；成功后 checkpoint/关闭并检查无热 sidecar。
+- 预检时不存在的新 SQLite 目标：临时库先以 0600 创建再打开（消除明文权限窗口），最终用 `os.Link(temp, target)` 原子创建目标名，目标已出现（并发或 hook 新建）返回 EEXIST 拒绝覆盖，不 rename 覆盖；成功后清理临时文件并 fsync 目录；目标权限 0600。
+- `MigrationBeforeTargetSwitchHook` 移到锁内实际切换前；新增测试在 hook 用独立连接提交目标 UPDATE（被写锁 BUSY 阻止）以及 hook 新建同路径目标（链接失败拒绝且新目标保留）。源库：显式检查/拒绝热 `-journal`、孤立 `-wal/-shm`、非普通文件/不可读旁文件、非空 WAL 缺 SHM；复制前记录主库与 sidecar 哈希/摘要并连同 sidecar 复制，验证工作副本哈希与确认快照一致；复制后再次检查主库与 sidecar（覆盖初始无 WAL、复制期间首次生成非空 WAL 的情形），变更即拒绝且不产生目标/不修改源。
+- 测试新增/更新：`TestSQLiteLateTargetWriteAtSwitchHookAndNewTargetRace`、`TestSQLiteSourceSidecarsAndFirstWALDuringCopy`、`TestMigrationNewSQLiteTargetPermissions`、`TestMigrationTargetChangeDuringApplyAndSafetyBackups`（安全备份改为可校验 `.suibak` 并经 `RestoreBackup` 恢复旧标记行）；既有迁移/恢复/中断用例双库通过。

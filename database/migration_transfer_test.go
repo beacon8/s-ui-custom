@@ -992,19 +992,31 @@ func TestMigrationTargetChangeDuringApplyAndSafetyBackups(t *testing.T) {
 		if res.SafetyBackup == "" || !strings.HasPrefix(res.SafetyBackup, safetyDir) {
 			t.Fatalf("safety backup not persistent: %q", res.SafetyBackup)
 		}
-		if _, err := database.InspectBackupFile(res.SafetyBackup); err == nil {
-			t.Fatalf("sqlite raw safety backup unexpectedly inspected as suibak")
+		if _, err := database.InspectBackupFile(res.SafetyBackup); err != nil {
+			t.Fatalf("sqlite safety backup is not a valid suibak: %v", err)
 		}
-		safetyDB, err := gorm.Open(sqlite.Open(res.SafetyBackup), &gorm.Config{Logger: gormlogger.Discard})
-		if err != nil {
-			t.Fatalf("open sqlite safety backup: %v", err)
+		if info, err := os.Stat(res.SafetyBackup); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("sqlite safety backup mode/metadata: %v %v", info, err)
+		}
+		// Prove the persistent safety backup actually restores the old target.
+		restoreDir := t.TempDir()
+		t.Setenv("SUI_DB_FOLDER", restoreDir)
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		closeGlobalIfOpen()
+		if err := database.InitDB(filepath.Join(restoreDir, "s-ui.db")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.RestoreBackup(res.SafetyBackup); err != nil {
+			t.Fatalf("restore sqlite safety backup: %v", err)
 		}
 		var marker int64
-		safetyDB.Model(&model.Client{}).Where("name = ?", "old-target-marker").Count(&marker)
-		closeGormTest(safetyDB)
+		database.GetDB().Model(&model.Client{}).Where("name = ?", "old-target-marker").Count(&marker)
+		closeGlobalIfOpen()
 		if marker != 1 {
 			t.Fatalf("safety backup missing old target data: %d", marker)
 		}
+		t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
 	})
 	t.Run("concurrent-target-change-during-apply", func(t *testing.T) {
 		sourcePath := buildMigrationOldSource(t)
@@ -1392,5 +1404,315 @@ func TestMigrationSourceBackupExclusions(t *testing.T) {
 	}
 	if _, err := database.PreflightMigration(opts2); err == nil || !strings.Contains(err.Error(), "unsupported table") {
 		t.Fatalf("unsupported source backup exclusion accepted: %v", err)
+	}
+}
+
+func TestSQLiteLateTargetWriteAtSwitchHookAndNewTargetRace(t *testing.T) {
+	t.Run("existing-target-late-write", func(t *testing.T) {
+		sourcePath := buildMigrationOldSource(t)
+		tgtDir, tgtPath := newTargetSQLitePath(t)
+		t.Setenv("SUI_DB_FOLDER", tgtDir)
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		closeGlobalIfOpen()
+		if err := database.InitDB(tgtPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (&service.SettingService{}).GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.GetDB().Create(&model.Client{Name: "old-late-marker", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}).Error; err != nil {
+			t.Fatal(err)
+		}
+		closeGlobalIfOpen()
+		t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+		opts := database.MigrationOptions{
+			Source:    database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target:    database.MigrationTarget{Type: "sqlite", Path: tgtPath},
+			SafetyDir: t.TempDir(),
+			StateDir:  t.TempDir(),
+		}
+		pre, err := database.PreflightMigration(opts)
+		if err != nil || !pre.Valid || !pre.TargetExists {
+			t.Fatalf("preflight: %+v %v", pre, err)
+		}
+		var hookErr error
+		database.MigrationBeforeTargetSwitchHook = func() error {
+			// Independent connection attempts to commit an UPDATE at the last
+			// switch hook. It must either be blocked by the target write lock,
+			// or if it commits the migration must not lose it.
+			db, err := gorm.Open(sqlite.Open(tgtPath+"?_busy_timeout=50&_txlock=immediate"), &gorm.Config{Logger: gormlogger.Discard})
+			if err != nil {
+				hookErr = err
+				return nil
+			}
+			defer closeGormTest(db)
+			hookErr = db.Model(&model.Client{}).Where("name = ?", "old-late-marker").Update("remark", "late-write").Error
+			return nil
+		}
+		res, runErr := database.RunMigration(opts, pre.ConfirmToken)
+		database.MigrationBeforeTargetSwitchHook = nil
+		if hookErr != nil {
+			// Blocked by our write lock: migration should succeed and the old
+			// target state is backed up; no unbacked late write was lost.
+			if runErr != nil || res == nil || !res.Verified {
+				t.Fatalf("late write blocked (%v) but migration failed: %v", hookErr, runErr)
+			}
+			if _, err := database.InspectBackupFile(res.SafetyBackup); err != nil {
+				t.Fatalf("safety backup invalid: %v", err)
+			}
+			db := reopenSQLiteTarget(t, tgtDir, tgtPath)
+			var marker, alice int64
+			db.Model(&model.Client{}).Where("name = ?", "old-late-marker").Count(&marker)
+			db.Model(&model.Client{}).Where("name = ?", "alice").Count(&alice)
+			if marker != 0 || alice != 1 {
+				t.Fatalf("target after blocked late write: marker=%d alice=%d", marker, alice)
+			}
+		} else {
+			// Late write committed: migration must refuse and preserve it.
+			if runErr == nil {
+				t.Fatal("late target write committed but migration still overwrote it")
+			}
+			db, err := gorm.Open(sqlite.Open(tgtPath), &gorm.Config{Logger: gormlogger.Discard})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeGormTest(db)
+			var late model.Client
+			if err := db.Where("name = ?", "old-late-marker").First(&late).Error; err != nil || late.Remark != "late-write" {
+				t.Fatalf("late target write lost: %+v %v", late, err)
+			}
+			var alice int64
+			db.Model(&model.Client{}).Where("name = ?", "alice").Count(&alice)
+			if alice != 0 {
+				t.Fatal("migration overwrote target despite committed late write")
+			}
+		}
+		closeGlobalIfOpen()
+	})
+	t.Run("new-target-created-at-switch-hook", func(t *testing.T) {
+		sourcePath := buildMigrationOldSource(t)
+		_, tgtPath := newTargetSQLitePath(t)
+		t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		closeGlobalIfOpen()
+		opts := database.MigrationOptions{
+			Source:   database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target:   database.MigrationTarget{Type: "sqlite", Path: tgtPath},
+			StateDir: t.TempDir(),
+		}
+		pre, err := database.PreflightMigration(opts)
+		if err != nil || !pre.Valid || pre.TargetExists {
+			t.Fatalf("preflight absent target: %+v %v", pre, err)
+		}
+		sourceHashBefore, _, _ := hashFileTest(sourcePath)
+		database.MigrationBeforeTargetSwitchHook = func() error {
+			// Another writer creates the target path right at the final switch.
+			db, err := gorm.Open(sqlite.Open(tgtPath+"?_busy_timeout=1000"), &gorm.Config{Logger: gormlogger.Discard})
+			if err != nil {
+				return err
+			}
+			defer closeGormTest(db)
+			if err := db.Exec(`CREATE TABLE IF NOT EXISTS late_created (id INTEGER PRIMARY KEY, note TEXT)`).Error; err != nil {
+				return err
+			}
+			return db.Exec(`INSERT INTO late_created (note) VALUES (?)`, "created-at-switch").Error
+		}
+		_, runErr := database.RunMigration(opts, pre.ConfirmToken)
+		database.MigrationBeforeTargetSwitchHook = nil
+		if runErr == nil {
+			t.Fatal("migration overwrote target created at switch hook")
+		}
+		db, err := gorm.Open(sqlite.Open(tgtPath), &gorm.Config{Logger: gormlogger.Discard})
+		if err != nil {
+			t.Fatalf("hook-created target lost: %v", err)
+		}
+		var note string
+		if err := db.Raw(`SELECT note FROM late_created LIMIT 1`).Scan(&note).Error; err != nil || note != "created-at-switch" {
+			closeGormTest(db)
+			t.Fatalf("hook-created target content lost: %q %v", note, err)
+		}
+		var sourceTables int64
+		db.Raw(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='clients'`).Scan(&sourceTables)
+		closeGormTest(db)
+		if sourceTables != 0 {
+			t.Fatal("migration replaced hook-created target with source database")
+		}
+		sourceHashAfter, _, _ := hashFileTest(sourcePath)
+		if sourceHashAfter != sourceHashBefore {
+			t.Fatal("migration modified source on rejected new-target switch")
+		}
+	})
+}
+
+func TestSQLiteSourceSidecarsAndFirstWALDuringCopy(t *testing.T) {
+	t.Run("first-wal-generated-during-copy", func(t *testing.T) {
+		sourcePath := buildMigrationOldSource(t)
+		t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		_, tgtPath := newTargetSQLitePath(t)
+		opts := database.MigrationOptions{
+			Source:   database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target:   database.MigrationTarget{Type: "sqlite", Path: tgtPath},
+			StateDir: t.TempDir(),
+		}
+		if err := checkNoHiddenSidecars(sourcePath); err != nil {
+			t.Fatal(err)
+		}
+		var writer *gorm.DB
+		database.MigrationAfterSourceCopyHook = func() error {
+			var err error
+			writer, err = gorm.Open(sqlite.Open(sourcePath+"?_journal_mode=WAL&_busy_timeout=5000&_txlock=immediate"), &gorm.Config{Logger: gormlogger.Discard})
+			if err != nil {
+				return err
+			}
+			if err := writer.Exec("PRAGMA wal_autocheckpoint=0").Error; err != nil {
+				return err
+			}
+			return writer.Create(&model.Client{Name: "wal-created-during-copy", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}).Error
+		}
+		_, err := database.PreflightMigration(opts)
+		database.MigrationAfterSourceCopyHook = nil
+		if writer != nil {
+			closeGormTest(writer)
+		}
+		if err == nil || !strings.Contains(err.Error(), "changed while copying") && !strings.Contains(err.Error(), "sidecars changed") {
+			t.Fatalf("first WAL during copy not rejected: %v", err)
+		}
+		if _, statErr := os.Stat(tgtPath); !os.IsNotExist(statErr) {
+			t.Fatal("rejected source copy created target")
+		}
+	})
+	t.Run("source-journal-and-orphan-sidecars", func(t *testing.T) {
+		t.Setenv("SUI_DB_FOLDER", t.TempDir())
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		for _, tc := range []struct {
+			name  string
+			setup func(src string) error
+			want  string
+		}{
+			{"hot-journal", func(src string) error { return os.WriteFile(src+"-journal", []byte("journal"), 0o600) }, "rollback journal"},
+			{"orphan-shm", func(src string) error { return os.WriteFile(src+"-shm", []byte("shm"), 0o600) }, "orphan"},
+			{"incomplete-wal", func(src string) error {
+				if err := os.WriteFile(src+"-wal", []byte("wal"), 0o600); err != nil {
+					return err
+				}
+				return os.WriteFile(src+"-shm", nil, 0o600)
+			}, "incomplete"},
+			{"nonregular-wal", func(src string) error {
+				if err := os.Mkdir(src+"-wal", 0o700); err != nil {
+					return err
+				}
+				return os.WriteFile(src+"-shm", []byte("shm"), 0o600)
+			}, "not regular"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				src := filepath.Join(t.TempDir(), "old.db")
+				rawBytes, err := os.ReadFile(buildMigrationOldSource(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = src
+				srcPath := filepath.Join(t.TempDir(), "s-ui.db")
+				if err := os.WriteFile(srcPath, rawBytes, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := tc.setup(srcPath); err != nil {
+					t.Fatal(err)
+				}
+				before, _, _ := hashFileTest(srcPath)
+				_, tgtPath := newTargetSQLitePath(t)
+				opts := database.MigrationOptions{
+					Source:   database.MigrationSource{Type: "sqlite", Path: srcPath},
+					Target:   database.MigrationTarget{Type: "sqlite", Path: tgtPath},
+					StateDir: t.TempDir(),
+				}
+				_, err = database.PreflightMigration(opts)
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("got err %v, want %q", err, tc.want)
+				}
+				after, _, _ := hashFileTest(srcPath)
+				if after != before {
+					t.Fatal("failed source validation modified the source file")
+				}
+			})
+		}
+	})
+	t.Run("target-journal-and-orphan-sidecars", func(t *testing.T) {
+		sourcePath := buildMigrationOldSource(t)
+		t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			t.Run(suffix, func(t *testing.T) {
+				dir, tgtPath := newTargetSQLitePath(t)
+				if err := os.WriteFile(tgtPath, []byte("SQLite format 3\x00"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(tgtPath+suffix, []byte("sidecar"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				opts := database.MigrationOptions{
+					Source:   database.MigrationSource{Type: "sqlite", Path: sourcePath},
+					Target:   database.MigrationTarget{Type: "sqlite", Path: tgtPath},
+					StateDir: t.TempDir(),
+				}
+				if _, err := database.PreflightMigration(opts); err == nil || !strings.Contains(err.Error(), "sidecar") {
+					t.Fatalf("target sidecar %s accepted: %v", suffix, err)
+				}
+				_ = dir
+			})
+		}
+	})
+}
+
+func checkNoHiddenSidecars(path string) error {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(path + suffix); err == nil {
+			return errors.New("unexpected source sidecar " + suffix)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestMigrationNewSQLiteTargetPermissions(t *testing.T) {
+	sourcePath := buildMigrationOldSource(t)
+	dir, tgtPath := newTargetSQLitePath(t)
+	t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+	t.Setenv("SUI_DB_TYPE", "")
+	t.Setenv("SUI_DB_DSN", "")
+	closeGlobalIfOpen()
+	opts := database.MigrationOptions{
+		Source:   database.MigrationSource{Type: "sqlite", Path: sourcePath},
+		Target:   database.MigrationTarget{Type: "sqlite", Path: tgtPath},
+		StateDir: t.TempDir(),
+	}
+	_, err := func() (*database.MigrationResult, error) {
+		pre, err := database.PreflightMigration(opts)
+		if err != nil {
+			return nil, err
+		}
+		return database.RunMigration(opts, pre.ConfirmToken)
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(tgtPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("new target mode = %v, want 0600 (%v)", info.Mode().Perm(), err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".s-ui-migrate-") {
+			t.Fatalf("temporary migration file left behind: %s", entry.Name())
+		}
 	}
 }

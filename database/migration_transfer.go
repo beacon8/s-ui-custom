@@ -12,12 +12,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/alireza0/s-ui/cmd/migration"
@@ -125,15 +127,39 @@ type preparedSource struct {
 }
 
 type targetState struct {
-	Type          string
-	Path          string
-	Display       string
-	Exists        bool
-	Overwrite     bool
-	Fingerprint   string
-	SafeDir       string
-	PresentTables []string
+	Type               string
+	Path               string
+	Display            string
+	Exists             bool
+	Overwrite          bool
+	Fingerprint        string
+	ContentFingerprint string
+	FileIdentity       string
+	SafeDir            string
+	PresentTables      []string
 }
+
+type migrationApplyError struct {
+	Err          error
+	SafetyBackup string
+	Retryable    bool
+	Uncertain    bool
+}
+
+func (e *migrationApplyError) Error() string {
+	msg := e.Err.Error()
+	if e.Uncertain {
+		msg += " (outcome uncertain: target may have been changed; token will not be retried)"
+	} else if e.Retryable {
+		msg += " (target proven unchanged; failed attempt may be retried with the same token)"
+	}
+	if e.SafetyBackup != "" {
+		msg += "; safety backup: " + e.SafetyBackup
+	}
+	return msg
+}
+
+func (e *migrationApplyError) Unwrap() error { return e.Err }
 
 func migrationOptionsHash(opts MigrationOptions, stateDir string) string {
 	parts := []string{
@@ -453,6 +479,129 @@ func sqliteQuickCheck(path string) error {
 	return nil
 }
 
+func sqliteReadOnlyDSN(path string) string {
+	u := url.URL{Scheme: "file", Path: path}
+	q := u.Query()
+	q.Set("mode", "ro")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func sqliteWriteLockDSN(path string) string {
+	return path + "?_txlock=immediate&_busy_timeout=10000"
+}
+
+// checkSQLiteTargetSidecars validates target sidecars explicitly instead of
+// treating them as absent. A cleanly closed WAL-mode SQLite database may leave
+// a zero-size -wal/-shm pair; that is allowed, but non-empty WAL, a rollback
+// journal, orphan sidecars, symlinks or unreadable entries are rejected.
+func checkSQLiteTargetSidecars(path string, targetExists bool) error {
+	if info, err := os.Lstat(path + "-journal"); err == nil {
+		return fmt.Errorf("target SQLite has rollback journal sidecar (mode=%s size=%d); stop writers/recover before migration", info.Mode(), info.Size())
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("cannot inspect target SQLite -journal sidecar: %w", err)
+	}
+	walInfo, walErr := os.Lstat(path + "-wal")
+	shmInfo, shmErr := os.Lstat(path + "-shm")
+	if walErr != nil && !os.IsNotExist(walErr) {
+		return fmt.Errorf("cannot inspect target SQLite -wal sidecar: %w", walErr)
+	}
+	if shmErr != nil && !os.IsNotExist(shmErr) {
+		return fmt.Errorf("cannot inspect target SQLite -shm sidecar: %w", shmErr)
+	}
+	walExists := walErr == nil
+	shmExists := shmErr == nil
+	if !targetExists {
+		if walExists || shmExists {
+			return errors.New("target SQLite path is absent but has orphan -wal/-shm sidecar; clean the sidecars before migration")
+		}
+		return nil
+	}
+	if !walExists && !shmExists {
+		return nil
+	}
+	if walExists != shmExists {
+		return errors.New("target SQLite has an orphan -wal/-shm sidecar; stop writers and clean it before migration")
+	}
+	if !walInfo.Mode().IsRegular() || !shmInfo.Mode().IsRegular() {
+		return errors.New("target SQLite -wal/-shm sidecars are not regular files")
+	}
+	if walInfo.Size() > 0 {
+		return fmt.Errorf("target SQLite has a non-empty -wal sidecar (wal=%d shm=%d); stop writers and checkpoint the target first", walInfo.Size(), shmInfo.Size())
+	}
+	return nil
+}
+
+func sqliteFileIdentity(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", errors.New("cannot determine SQLite file identity")
+	}
+	return fmt.Sprintf("dev:%d:ino:%d:size:%d", uint64(st.Dev), uint64(st.Ino), info.Size()), nil
+}
+
+type sqliteSourceSidecars struct {
+	hasWAL  bool
+	walSize int64
+	walHash string
+	shmHash string
+	digest  string
+}
+
+func readSQLiteSourceSidecars(path string) (*sqliteSourceSidecars, error) {
+	res := &sqliteSourceSidecars{}
+	if info, err := os.Lstat(path + "-journal"); err == nil {
+		return nil, fmt.Errorf("source SQLite has rollback journal %s (size=%d); recover/checkpoint the source before migration", path+"-journal", info.Size())
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("cannot inspect source SQLite journal sidecar: %w", err)
+	}
+	walInfo, walErr := os.Lstat(path + "-wal")
+	shmInfo, shmErr := os.Lstat(path + "-shm")
+	if walErr != nil && !os.IsNotExist(walErr) {
+		return nil, fmt.Errorf("cannot inspect source SQLite -wal sidecar: %w", walErr)
+	}
+	if shmErr != nil && !os.IsNotExist(shmErr) {
+		return nil, fmt.Errorf("cannot inspect source SQLite -shm sidecar: %w", shmErr)
+	}
+	walExists := walErr == nil
+	shmExists := shmErr == nil
+	if !walExists && !shmExists {
+		res.digest = "no-sidecars"
+		return res, nil
+	}
+	if walExists != shmExists {
+		return nil, errors.New("source SQLite has an orphan -wal/-shm sidecar; checkpoint/clean the source before migration")
+	}
+	if !walInfo.Mode().IsRegular() || !shmInfo.Mode().IsRegular() {
+		return nil, errors.New("source SQLite -wal/-shm sidecars are not regular files")
+	}
+	if walInfo.Size() == 0 {
+		res.digest = "zero-wal-pair"
+		return res, nil
+	}
+	if shmInfo.Size() <= 0 {
+		return nil, errors.New("source SQLite WAL snapshot is incomplete (non-empty -wal requires non-empty -shm); stop writers and checkpoint or use a consistent snapshot")
+	}
+	walHash, walSize, err := hashFile(path + "-wal")
+	if err != nil {
+		return nil, fmt.Errorf("cannot read source SQLite -wal sidecar: %w", err)
+	}
+	shmHash, _, err := hashFile(path + "-shm")
+	if err != nil {
+		return nil, fmt.Errorf("cannot read source SQLite -shm sidecar: %w", err)
+	}
+	res.hasWAL = true
+	res.walSize = walSize
+	res.walHash = walHash
+	res.shmHash = shmHash
+	res.digest = fmt.Sprintf("wal:%s:%d:shm:%s", walHash, walSize, shmHash)
+	return res, nil
+}
+
 func createEmptyCurrentSQLite(path string) (*gorm.DB, error) {
 	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: gormlogger.Discard})
 	if err != nil {
@@ -749,30 +898,35 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 		if active {
 			return nil, errors.New("target is the currently configured SQLite database; stop the service or choose a separate target")
 		}
-		info, statErr := os.Stat(absPath)
-		if statErr == nil {
-			if info.IsDir() {
-				return nil, errors.New("sqlite target path is a directory")
+		linfo, lerr := os.Lstat(absPath)
+		if lerr == nil {
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				return nil, errors.New("sqlite target path is a symlink; use a regular file path")
 			}
-			if info, err := os.Stat(absPath + "-wal"); err == nil && info.Size() > 0 {
-				return nil, errors.New("sqlite target has a non-empty -wal sidecar; stop the service and checkpoint the target first")
+			if !linfo.Mode().IsRegular() {
+				return nil, errors.New("sqlite target path is not a regular file")
 			}
-			if info, err := os.Stat(absPath + "-shm"); err == nil && info.Size() > 0 {
-				return nil, errors.New("sqlite target has a non-empty -shm sidecar; stop the service and checkpoint the target first")
+			if err := checkSQLiteTargetSidecars(absPath, true); err != nil {
+				return nil, err
 			}
 			state.Exists = true
 			state.Overwrite = true
-			if info.Size() > 0 {
+			fileIdentity, err := sqliteFileIdentity(absPath)
+			if err != nil {
+				return nil, err
+			}
+			state.FileIdentity = fileIdentity
+			if linfo.Size() > 0 {
 				if err := sqliteQuickCheck(absPath); err != nil {
 					return nil, fmt.Errorf("existing sqlite target is invalid: %w", err)
 				}
-				targetDB, err := gorm.Open(sqlite.Open(absPath), &gorm.Config{Logger: gormlogger.Discard})
+				targetDB, err := gorm.Open(sqlite.Open(sqliteReadOnlyDSN(absPath)), &gorm.Config{Logger: gormlogger.Discard})
 				if err != nil {
 					return nil, err
 				}
 				tables, err := targetDB.Migrator().GetTables()
-				closeGorm(targetDB)
 				if err != nil {
+					closeGorm(targetDB)
 					return nil, err
 				}
 				known := make(map[string]bool)
@@ -781,14 +935,17 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 				}
 				userTables := 0
 				hasSettings, hasClients, hasInbounds := false, false, false
+				var present []string
 				for _, table := range tables {
 					if strings.HasPrefix(table, "sqlite_") {
 						continue
 					}
 					userTables++
 					if !known[table] {
+						closeGorm(targetDB)
 						return nil, fmt.Errorf("existing sqlite target contains unknown table %q; refusing to overwrite a non-s-ui or foreign database", table)
 					}
+					present = append(present, table)
 					switch table {
 					case "settings":
 						hasSettings = true
@@ -799,20 +956,51 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 					}
 				}
 				if userTables > 0 && !(hasSettings && hasClients && hasInbounds) {
+					closeGorm(targetDB)
 					return nil, errors.New("existing sqlite target is not a complete s-ui database (settings/clients/inbounds required)")
 				}
+				sort.Strings(present)
+				specs, err := backupTableSpecs(targetDB)
+				if err != nil {
+					closeGorm(targetDB)
+					return nil, err
+				}
+				presentSet := make(map[string]bool, len(present))
+				for _, t := range present {
+					presentSet[t] = true
+				}
+				digests := make(map[string]tableDigest, len(present))
+				for _, spec := range specs {
+					if !presentSet[spec.name] {
+						continue
+					}
+					d, err := digestTable(targetDB, spec)
+					if err != nil {
+						closeGorm(targetDB)
+						return nil, fmt.Errorf("existing sqlite target table %s is not schema-compatible: %w", spec.name, err)
+					}
+					digests[spec.name] = d
+				}
+				closeGorm(targetDB)
+				state.PresentTables = present
+				if userTables == 0 {
+					state.ContentFingerprint = "empty"
+				} else {
+					state.ContentFingerprint = digestTablesFingerprint(digests)
+				}
+			} else {
+				state.ContentFingerprint = "empty"
 			}
-			digest, _, err := hashFile(absPath)
-			if err != nil {
+			state.Fingerprint = "sqlite:" + fileIdentity + ":" + state.ContentFingerprint
+		} else if os.IsNotExist(lerr) {
+			if err := checkSQLiteTargetSidecars(absPath, true); err != nil {
 				return nil, err
 			}
-			state.Fingerprint = "sqlite:" + digest
-		} else if os.IsNotExist(statErr) {
 			state.Exists = false
 			state.Overwrite = false
 			state.Fingerprint = "sqlite:absent"
 		} else {
-			return nil, statErr
+			return nil, lerr
 		}
 		return state, nil
 	}
@@ -961,30 +1149,23 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if err != nil {
 			return fail(err)
 		}
-		origDigest := origDigestMain
+		origMainInfo, err := os.Lstat(opts.Source.Path)
+		if err != nil {
+			return fail(err)
+		}
+		if !origMainInfo.Mode().IsRegular() {
+			return fail(errors.New("source SQLite path is not a regular file"))
+		}
+		sidecars, err := readSQLiteSourceSidecars(opts.Source.Path)
+		if err != nil {
+			return fail(err)
+		}
+		origDigest := origDigestMain + ":" + sidecars.digest
 		walPath := opts.Source.Path + "-wal"
 		shmPath := opts.Source.Path + "-shm"
-		hasWAL := false
-		walHash := ""
-		shmHash := ""
-		if walInfo, walErr := os.Stat(walPath); walErr == nil && walInfo.Size() > 0 {
-			shmInfo, shmErr := os.Stat(shmPath)
-			if shmErr != nil || shmInfo.Size() == 0 {
-				return fail(errors.New("source SQLite WAL snapshot is incomplete (non-empty -wal without non-empty -shm); stop writers and checkpoint or use a consistent snapshot"))
-			}
-			var hErr error
-			var walSize int64
-			walHash, walSize, hErr = hashFile(walPath)
-			if hErr != nil {
-				return fail(hErr)
-			}
-			shmHash, _, hErr = hashFile(shmPath)
-			if hErr != nil {
-				return fail(hErr)
-			}
-			origDigest = fmt.Sprintf("%s:wal:%s:%d:shm:%s", origDigest, walHash, walSize, shmHash)
-			hasWAL = true
-		}
+		hasWAL := sidecars.hasWAL
+		walHash := sidecars.walHash
+		shmHash := sidecars.shmHash
 		src.DBType = config.DBSQLite
 		src.Digest = "file:" + origDigest
 		workPath := filepath.Join(workDir, "source-upgraded.db")
@@ -999,13 +1180,36 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 				return fail(err)
 			}
 		}
+		// Verify the working copy itself matches the confirmed snapshot before
+		// any upgrade or failure can touch it.
+		workMainHash, _, err := hashFile(workPath)
+		if err != nil {
+			return fail(err)
+		}
+		if workMainHash != origDigestMain {
+			return fail(errors.New("source SQLite working copy does not match the confirmed snapshot"))
+		}
+		if hasWAL {
+			workWALHash, _, err := hashFile(workPath + "-wal")
+			if err != nil {
+				return fail(err)
+			}
+			workSHMHash, _, err := hashFile(workPath + "-shm")
+			if err != nil {
+				return fail(err)
+			}
+			if workWALHash != walHash || workSHMHash != shmHash {
+				return fail(errors.New("source SQLite WAL working copy does not match the confirmed snapshot"))
+			}
+		}
 		if MigrationAfterSourceCopyHook != nil {
 			if err := MigrationAfterSourceCopyHook(); err != nil {
 				return fail(err)
 			}
 		}
-		// Re-hash the source after copying: any write during the copy means the
-		// snapshot may mix pages from different commits, so refuse it.
+		// Re-hash the source and re-read sidecars after copying: any write
+		// during the copy (including the first appearance of a WAL) makes the
+		// snapshot unstable and must be refused.
 		postMain, _, err := hashFile(opts.Source.Path)
 		if err != nil {
 			return fail(err)
@@ -1013,18 +1217,12 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if postMain != origDigestMain {
 			return fail(errors.New("source SQLite database changed while copying; stop writers and use an offline stable copy or consistent snapshot"))
 		}
-		if hasWAL {
-			postWAL, _, err := hashFile(walPath)
-			if err != nil {
-				return fail(err)
-			}
-			postSHM, _, err := hashFile(shmPath)
-			if err != nil {
-				return fail(err)
-			}
-			if postWAL != walHash || postSHM != shmHash {
-				return fail(errors.New("source SQLite WAL changed while copying; stop writers and copy a stable snapshot"))
-			}
+		postSidecars, err := readSQLiteSourceSidecars(opts.Source.Path)
+		if err != nil {
+			return fail(fmt.Errorf("source SQLite sidecars changed while copying: %w", err))
+		}
+		if postSidecars.digest != sidecars.digest {
+			return fail(errors.New("source SQLite WAL/sidecars changed while copying; stop writers and copy a stable snapshot"))
 		}
 		if err := sqliteQuickCheck(workPath); err != nil {
 			return fail(fmt.Errorf("source SQLite integrity check failed: %w", err))
@@ -1304,6 +1502,13 @@ func PreflightMigration(opts MigrationOptions) (*MigrationPreflight, error) {
 	return report, nil
 }
 
+func safetySuffix(path string) string {
+	if path == "" {
+		return ""
+	}
+	return "; safety backup: " + path
+}
+
 func sampleMemPeak(peak *uint64) {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -1465,37 +1670,84 @@ func RunMigration(opts MigrationOptions, confirmToken string) (*MigrationResult,
 			return nil, err
 		}
 	}
+	// Re-check state freshness immediately before any target mutation/switch:
+	// catches expiry or external state tampering near the switch.
+	switchGuard := func() error {
+		freshState, err := readMigrationConfirmState(statePath)
+		if err != nil {
+			return err
+		}
+		if freshState.TokenHash != state.TokenHash || freshState.OptionsHash != state.OptionsHash ||
+			freshState.SourceHash != state.SourceHash || freshState.TargetHash != state.TargetHash {
+			return errors.New("migration confirmation state changed during run; refusing to switch")
+		}
+		if freshState.Status != "in_progress" {
+			return fmt.Errorf("migration confirmation token status is %s before target switch; refusing to switch", freshState.Status)
+		}
+		if time.Now().Unix() > freshState.ExpiresAt {
+			return errors.New("migration confirmation token expired before target switch; run preflight again")
+		}
+		return nil
+	}
 	// Consume the confirmation state atomically under the lock before target
 	// writes. Failures proven to have left the target unchanged revert to
-	// pending so the operator may retry; success marks consumed permanently.
+	// pending so the operator may retry; uncertain/applied outcomes never reopen
+	// the token.
 	state.Status = "in_progress"
 	if err := writeMigrationConfirmState(statePath, state); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("recording in-progress confirmation state: %w", err)
 	}
 	var safetyBackup string
 	var stopDuration time.Duration
 	var tempTargetBytes int64
 	switch target.Type {
 	case "sqlite":
-		safetyBackup, stopDuration, tempTargetBytes, err = applySQLiteMigration(opts, target, src, backupPath, &manifest, specs, excludedSet, verify)
+		safetyBackup, stopDuration, tempTargetBytes, err = applySQLiteMigration(opts, target, src, backupPath, &manifest, specs, excludedSet, verify, switchGuard)
 	case "postgres":
-		safetyBackup, stopDuration, tempTargetBytes, err = applyPostgresMigration(opts, target, src, backupPath, &manifest, specs, verify)
+		safetyBackup, stopDuration, tempTargetBytes, err = applyPostgresMigration(opts, target, src, backupPath, &manifest, specs, verify, switchGuard)
 	default:
 		err = fmt.Errorf("unsupported target type %q", target.Type)
 	}
 	if err != nil {
-		// Revert to pending only when the target still matches its preflight
-		// state, proving this attempt did not switch any data.
-		if fresh, vErr := validateTarget(opts, opts.Source.Path); vErr == nil && fresh.Exists == target.Exists && fresh.Fingerprint == target.Fingerprint {
-			state.Status = "pending"
-			_ = writeMigrationConfirmState(statePath, state)
+		if safetyBackup != "" {
+			log.Printf("migration failed after creating persistent safety backup %s; token is not retryable unless error states target proven unchanged", safetyBackup)
+		}
+		var applyErr *migrationApplyError
+		if !errors.As(err, &applyErr) {
+			applyErr = &migrationApplyError{Err: err, SafetyBackup: safetyBackup, Retryable: false, Uncertain: true}
+			err = applyErr
+		} else if applyErr.SafetyBackup == "" && safetyBackup != "" {
+			applyErr.SafetyBackup = safetyBackup
+			err = applyErr
+		}
+		if applyErr.Retryable && !applyErr.Uncertain {
+			fresh, vErr := validateTarget(opts, opts.Source.Path)
+			if vErr == nil && fresh.Exists == target.Exists && fresh.Fingerprint == target.Fingerprint {
+				state.Status = "pending"
+				if wErr := writeMigrationConfirmState(statePath, state); wErr != nil {
+					// Do not swallow state write failures: disk still holds
+					// in_progress, so retries will reject and the operator must
+					// preflight again; include both errors and rollback clue.
+					return nil, fmt.Errorf("%w; failed to restore pending confirmation state (%v); safety backup: %s", err, wErr, safetyBackup)
+				}
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w; target could not be proven unchanged after failure, token remains in_progress%s", err, safetySuffix(safetyBackup))
 		}
 		return nil, err
+	}
+	if MigrationBeforeApplyHook != nil {
+		// hook was already called before state in_progress; kept for ordering
 	}
 	state.Status = "consumed"
 	state.ConsumedAt = time.Now().Unix()
 	if err := writeMigrationConfirmState(statePath, state); err != nil {
-		return nil, fmt.Errorf("migration applied but confirmation state could not be marked consumed: %w", err)
+		return nil, &migrationApplyError{
+			Err:          fmt.Errorf("migration applied but confirmation state could not be marked consumed: %w", err),
+			SafetyBackup: safetyBackup,
+			Retryable:    false,
+			Uncertain:    false,
+		}
 	}
 	_ = tokenID
 	sampleMemPeak(&peak)
@@ -1522,140 +1774,268 @@ func RunMigration(opts MigrationOptions, confirmToken string) (*MigrationResult,
 	return result, nil
 }
 
-func applySQLiteMigration(opts MigrationOptions, target *targetState, src *preparedSource, backupPath string, manifest *BackupManifest, specs []backupTableSpec, excludedSet map[string]bool, verify func(tx *gorm.DB) error) (string, time.Duration, int64, error) {
+func applySQLiteMigration(opts MigrationOptions, target *targetState, src *preparedSource, backupPath string, manifest *BackupManifest, specs []backupTableSpec, excludedSet map[string]bool, verify func(tx *gorm.DB) error, switchGuard func() error) (string, time.Duration, int64, error) {
+	if target.Exists {
+		return applySQLiteExistingMigration(opts, target, backupPath, manifest, specs, verify, switchGuard)
+	}
+	return applySQLiteNewMigration(opts, target, src, backupPath, manifest, specs, verify, switchGuard)
+}
+
+func sqliteTargetVerifyInTx(tx *gorm.DB, target *targetState, checkPresence bool) error {
+	tables, err := tx.Migrator().GetTables()
+	if err != nil {
+		return err
+	}
+	known := make(map[string]bool)
+	for _, spec := range schema() {
+		known[spec.name] = true
+	}
+	var present []string
+	for _, table := range tables {
+		if strings.HasPrefix(table, "sqlite_") {
+			continue
+		}
+		if !known[table] {
+			return fmt.Errorf("target SQLite contains unknown table %q", table)
+		}
+		present = append(present, table)
+	}
+	sort.Strings(present)
+	expected := append([]string(nil), target.PresentTables...)
+	sort.Strings(expected)
+	if checkPresence {
+		if strings.Join(present, ",") != strings.Join(expected, ",") {
+			return errors.New("target SQLite tables changed after preflight; refusing to switch")
+		}
+	} else {
+		presentSet := make(map[string]bool, len(present))
+		for _, table := range present {
+			presentSet[table] = true
+		}
+		for _, table := range expected {
+			if !presentSet[table] {
+				return fmt.Errorf("target SQLite table %s disappeared after preflight", table)
+			}
+		}
+	}
+	if len(expected) == 0 {
+		if target.ContentFingerprint != "empty" && target.ContentFingerprint != "" {
+			return errors.New("target SQLite content fingerprint mismatch")
+		}
+		return nil
+	}
+	specs, err := backupTableSpecs(tx)
+	if err != nil {
+		return err
+	}
+	expectedSet := make(map[string]bool, len(expected))
+	for _, table := range expected {
+		expectedSet[table] = true
+	}
+	digests := make(map[string]tableDigest, len(expected))
+	for _, spec := range specs {
+		if !expectedSet[spec.name] {
+			continue
+		}
+		d, err := digestTable(tx, spec)
+		if err != nil {
+			return fmt.Errorf("digesting target SQLite table %s: %w", spec.name, err)
+		}
+		digests[spec.name] = d
+	}
+	if digestTablesFingerprint(digests) != target.ContentFingerprint {
+		return errors.New("target SQLite content changed after preflight; refusing to switch")
+	}
+	return nil
+}
+
+func applySQLiteExistingMigration(opts MigrationOptions, target *targetState, backupPath string, manifest *BackupManifest, specs []backupTableSpec, verify func(tx *gorm.DB) error, switchGuard func() error) (string, time.Duration, int64, error) {
+	fresh, err := validateTarget(opts, opts.Source.Path)
+	if err != nil {
+		return "", 0, 0, &migrationApplyError{Err: fmt.Errorf("revalidating existing SQLite target: %w", err), Retryable: true}
+	}
+	if !fresh.Exists || fresh.Fingerprint != target.Fingerprint || fresh.Type != target.Type {
+		return "", 0, 0, &migrationApplyError{Err: errors.New("target SQLite database changed after preflight; refusing to switch"), Retryable: true}
+	}
+	targetDB, err := gorm.Open(sqlite.Open(sqliteWriteLockDSN(target.Path)), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		return "", 0, 0, &migrationApplyError{Err: err, Retryable: true}
+	}
+	closed := false
+	closeTarget := func() {
+		if !closed {
+			closeGorm(targetDB)
+			closed = true
+		}
+	}
+	defer closeTarget()
+	checkIdentity := func() error {
+		current, err := sqliteFileIdentity(target.Path)
+		if err != nil {
+			return err
+		}
+		if current != target.FileIdentity {
+			return errors.New("target SQLite file identity changed after preflight; refusing to switch")
+		}
+		return nil
+	}
+	preVerify := func(tx *gorm.DB) error {
+		if err := checkIdentity(); err != nil {
+			return err
+		}
+		if switchGuard != nil {
+			if err := switchGuard(); err != nil {
+				return err
+			}
+		}
+		return sqliteTargetVerifyInTx(tx, target, true)
+	}
+	afterLock := func(tx *gorm.DB) error {
+		if err := checkIdentity(); err != nil {
+			return err
+		}
+		if err := sqliteTargetVerifyInTx(tx, target, false); err != nil {
+			return err
+		}
+		if MigrationBeforeTargetSwitchHook != nil {
+			if err := MigrationBeforeTargetSwitchHook(); err != nil {
+				return err
+			}
+		}
+		if switchGuard != nil {
+			if err := switchGuard(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	restoreStart := time.Now()
+	safetyPath, err := restoreBackupInTransactionOnDB(targetDB, config.DBSQLite, backupPath, manifest, specs, target.SafeDir, true, true, verify, preVerify, afterLock)
+	stopDuration := time.Since(restoreStart)
+	if err != nil {
+		var commitErr *migrationCommitUncertainError
+		if errors.As(err, &commitErr) {
+			return safetyPath, stopDuration, 0, &migrationApplyError{Err: err, SafetyBackup: safetyPath, Retryable: false, Uncertain: true}
+		}
+		return safetyPath, stopDuration, 0, &migrationApplyError{Err: err, SafetyBackup: safetyPath, Retryable: true}
+	}
+	// Checkpoint/close so no uncheckpointed WAL remains in the switched target.
+	_ = targetDB.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error
+	closeTarget()
+	if err := checkSQLiteTargetSidecars(target.Path, true); err != nil {
+		return safetyPath, stopDuration, 0, &migrationApplyError{Err: err, SafetyBackup: safetyPath, Retryable: false, Uncertain: true}
+	}
+	if err := os.Chmod(target.Path, 0o600); err != nil {
+		return safetyPath, stopDuration, 0, &migrationApplyError{Err: err, SafetyBackup: safetyPath, Retryable: false, Uncertain: true}
+	}
+	info, err := os.Stat(target.Path)
+	if err != nil {
+		return safetyPath, stopDuration, 0, &migrationApplyError{Err: err, SafetyBackup: safetyPath, Retryable: false, Uncertain: true}
+	}
+	return safetyPath, stopDuration, info.Size(), nil
+}
+
+func applySQLiteNewMigration(opts MigrationOptions, target *targetState, src *preparedSource, backupPath string, manifest *BackupManifest, specs []backupTableSpec, verify func(tx *gorm.DB) error, switchGuard func() error) (string, time.Duration, int64, error) {
 	dir := filepath.Dir(target.Path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", 0, 0, err
+		return "", 0, 0, &migrationApplyError{Err: err, Retryable: true}
+	}
+	if err := checkSQLiteTargetSidecars(target.Path, false); err != nil {
+		return "", 0, 0, &migrationApplyError{Err: err, Retryable: true}
 	}
 	tmpFile, err := os.CreateTemp(dir, ".s-ui-migrate-*.db")
 	if err != nil {
-		return "", 0, 0, err
+		return "", 0, 0, &migrationApplyError{Err: err, Retryable: true}
 	}
 	tempPath := tmpFile.Name()
-	tmpFile.Close()
-	if err := os.Remove(tempPath); err != nil {
-		return "", 0, 0, err
+	if err := tmpFile.Chmod(0o600); err != nil {
+		tmpFile.Close()
+		os.Remove(tempPath)
+		return "", 0, 0, &migrationApplyError{Err: err, Retryable: true}
+	}
+	if err := tmpFile.Close(); err != nil {
+		os.Remove(tempPath)
+		return "", 0, 0, &migrationApplyError{Err: err, Retryable: true}
 	}
 	defer func() {
 		os.Remove(tempPath)
 		os.Remove(tempPath + "-wal")
 		os.Remove(tempPath + "-shm")
+		os.Remove(tempPath + "-journal")
 	}()
 	tempDB, err := createEmptyCurrentSQLite(tempPath)
 	if err != nil {
-		return "", 0, 0, err
-	}
-	// Excluded tables in an existing target are preserved, matching restore
-	// exclude semantics; for a new target they start empty.
-	if target.Exists && len(excludedSet) > 0 {
-		existingDB, err := gorm.Open(sqlite.Open(target.Path), &gorm.Config{Logger: gormlogger.Discard})
-		if err != nil {
-			closeGorm(tempDB)
-			return "", 0, 0, err
-		}
-		tableByName := make(map[string]table)
-		for _, t := range schema() {
-			tableByName[t.name] = t
-		}
-		for name := range excludedSet {
-			if !existingDB.Migrator().HasTable(name) {
-				continue
-			}
-			t, ok := tableByName[name]
-			if !ok {
-				continue
-			}
-			if err := t.copyRows(existingDB, tempDB); err != nil {
-				closeGorm(existingDB)
-				closeGorm(tempDB)
-				return "", 0, 0, fmt.Errorf("preserving excluded target table %s: %w", name, err)
-			}
-		}
-		closeGorm(existingDB)
+		return "", 0, 0, &migrationApplyError{Err: err, Retryable: true}
 	}
 	restoreStart := time.Now()
 	_, err = restoreBackupInTransactionOnDB(tempDB, config.DBSQLite, backupPath, manifest, specs, src.workDir, false, false, verify, nil, nil)
 	stopDuration := time.Since(restoreStart)
 	if err != nil {
 		closeGorm(tempDB)
-		return "", 0, 0, err
+		var commitErr *migrationCommitUncertainError
+		if errors.As(err, &commitErr) {
+			return "", stopDuration, 0, &migrationApplyError{Err: err, Retryable: false, Uncertain: true}
+		}
+		return "", stopDuration, 0, &migrationApplyError{Err: err, Retryable: true}
 	}
+	_ = tempDB.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error
 	closeGorm(tempDB)
-	os.Remove(tempPath + "-wal")
-	os.Remove(tempPath + "-shm")
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if info, err := os.Lstat(tempPath + suffix); err == nil {
+			if info.Size() > 0 {
+				return "", stopDuration, 0, &migrationApplyError{Err: fmt.Errorf("staged SQLite target has non-empty sidecar %s", suffix), Retryable: true}
+			}
+			if err := os.Remove(tempPath + suffix); err != nil {
+				return "", stopDuration, 0, &migrationApplyError{Err: err, Retryable: true}
+			}
+		} else if !os.IsNotExist(err) {
+			return "", stopDuration, 0, &migrationApplyError{Err: err, Retryable: true}
+		}
+	}
 	if err := os.Chmod(tempPath, 0o600); err != nil {
-		return "", 0, 0, err
+		return "", stopDuration, 0, &migrationApplyError{Err: err, Retryable: true}
 	}
 	info, err := os.Stat(tempPath)
 	if err != nil {
-		return "", 0, 0, err
+		return "", stopDuration, 0, &migrationApplyError{Err: err, Retryable: true}
 	}
 	tempTargetBytes := info.Size()
-	// Revalidate the actual target right before switching. This catches a
-	// target created/changed after preflight or during the staging work.
 	fresh, err := validateTarget(opts, opts.Source.Path)
 	if err != nil {
-		return "", 0, 0, fmt.Errorf("revalidating target before switch: %w", err)
+		return "", stopDuration, 0, &migrationApplyError{Err: fmt.Errorf("revalidating absent SQLite target: %w", err), Retryable: true}
 	}
-	if fresh.Exists != target.Exists || fresh.Fingerprint != target.Fingerprint || fresh.Type != target.Type {
-		return "", 0, 0, errors.New("target database changed during migration; refusing to switch")
-	}
-	var safetyPath string
-	if target.Exists {
-		backupDir := target.SafeDir
-		if backupDir == "" {
-			backupDir = dir
-		}
-		if err := os.MkdirAll(backupDir, 0o700); err != nil {
-			return "", 0, 0, fmt.Errorf("preparing safety backup directory: %w", err)
-		}
-		safetyPath = filepath.Join(backupDir, filepath.Base(target.Path)+".pre-migrate-"+time.Now().UTC().Format("20060102-150405.000000000"))
-		if err := copyFileMode(target.Path, safetyPath, 0o600); err != nil {
-			return "", 0, 0, fmt.Errorf("writing safety backup of existing SQLite target: %w", err)
-		}
-		safetyHash, _, err := hashFile(safetyPath)
-		if err != nil {
-			os.Remove(safetyPath)
-			return "", 0, 0, fmt.Errorf("verifying safety backup: %w", err)
-		}
-		expectedTargetHash := strings.TrimPrefix(target.Fingerprint, "sqlite:")
-		if safetyHash != expectedTargetHash {
-			os.Remove(safetyPath)
-			return "", 0, 0, errors.New("safety backup checksum does not match the preflight target")
-		}
-		if err := sqliteQuickCheck(safetyPath); err != nil {
-			os.Remove(safetyPath)
-			return "", 0, 0, fmt.Errorf("safety backup failed integrity check: %w", err)
-		}
+	if fresh.Exists || fresh.Fingerprint != target.Fingerprint || fresh.Type != target.Type {
+		return "", stopDuration, 0, &migrationApplyError{Err: errors.New("target SQLite path appeared after preflight; refusing to overwrite"), Retryable: true}
 	}
 	if MigrationBeforeTargetSwitchHook != nil {
 		if err := MigrationBeforeTargetSwitchHook(); err != nil {
-			if safetyPath != "" {
-				os.Remove(safetyPath)
-			}
-			return "", 0, 0, err
+			return "", stopDuration, 0, &migrationApplyError{Err: err, Retryable: true}
 		}
 	}
-	// Atomic rename replaces the existing target in one directory operation:
-	// there is no window where the target path is absent. The persistent safety
-	// backup above is the rollback source if the new file later proves bad.
-	if err := os.Rename(tempPath, target.Path); err != nil {
-		if safetyPath != "" {
-			os.Remove(safetyPath)
+	if switchGuard != nil {
+		if err := switchGuard(); err != nil {
+			return "", stopDuration, 0, &migrationApplyError{Err: err, Retryable: true}
 		}
-		return "", 0, 0, fmt.Errorf("activating migrated SQLite target: %w", err)
+	}
+	// Hard link atomically creates the target name only if it does not exist.
+	// A concurrent or hook-created path yields EEXIST and is never overwritten.
+	if err := os.Link(tempPath, target.Path); err != nil {
+		if os.IsExist(err) {
+			return "", stopDuration, 0, &migrationApplyError{Err: errors.New("target SQLite path appeared before atomic switch; refusing to overwrite"), Retryable: true}
+		}
+		return "", stopDuration, 0, &migrationApplyError{Err: fmt.Errorf("activating new SQLite target: %w", err), Retryable: true}
+	}
+	if err := os.Remove(tempPath); err != nil {
+		return "", stopDuration, tempTargetBytes, &migrationApplyError{Err: fmt.Errorf("target activated but temporary link could not be removed: %w", err), Retryable: false, Uncertain: true}
 	}
 	_ = os.Chmod(target.Path, 0o600)
-	if safetyPath != "" {
-		_ = os.Chmod(safetyPath, 0o600)
-	}
 	if err := syncDirectory(dir); err != nil {
-		return "", 0, 0, fmt.Errorf("syncing target directory after switch: %w", err)
+		return "", stopDuration, tempTargetBytes, &migrationApplyError{Err: fmt.Errorf("target activated but directory sync failed: %w", err), Retryable: false, Uncertain: true}
 	}
-	return safetyPath, stopDuration, tempTargetBytes, nil
+	return "", stopDuration, tempTargetBytes, nil
 }
 
-func applyPostgresMigration(opts MigrationOptions, target *targetState, src *preparedSource, backupPath string, manifest *BackupManifest, specs []backupTableSpec, verify func(tx *gorm.DB) error) (string, time.Duration, int64, error) {
+func applyPostgresMigration(opts MigrationOptions, target *targetState, src *preparedSource, backupPath string, manifest *BackupManifest, specs []backupTableSpec, verify func(tx *gorm.DB) error, switchGuard func() error) (string, time.Duration, int64, error) {
 	tgtDB, err := gorm.Open(postgres.Open(opts.Target.DSN), &gorm.Config{
 		Logger: gormlogger.Discard, DisableForeignKeyConstraintWhenMigrating: true,
 	})

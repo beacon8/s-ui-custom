@@ -854,12 +854,26 @@ func writeSafetyBackupWithTxDir(tx *gorm.DB, dbType string, specs []backupTableS
 		return "", err
 	}
 	name := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", err
+	}
 	if _, err := buildBackupWithTx(tx, dbType, specs, map[string]bool{}, f); err != nil {
 		f.Close()
 		os.Remove(name)
 		return "", err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", err
+	}
 	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	if err := syncDirectory(dir); err != nil {
 		os.Remove(name)
 		return "", err
 	}
@@ -944,6 +958,10 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		safetyPath, err = writeSafetyBackupWithTxDir(tx, targetType, specs, safetyDir)
 		if err != nil {
 			return "", fmt.Errorf("writing safety backup: %w", err)
+		}
+		if _, err := inspectBackupWithSpecs(safetyPath, specs); err != nil {
+			os.Remove(safetyPath)
+			return "", fmt.Errorf("validating safety backup: %w", err)
 		}
 	}
 	if afterSafetyBackupHook != nil {
@@ -1099,11 +1117,16 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		}
 	}
 	if err := tx.Commit().Error; err != nil {
-		return safetyPath, err
+		return safetyPath, &migrationCommitUncertainError{err: err}
 	}
 	committed = true
 	return safetyPath, nil
 }
+
+type migrationCommitUncertainError struct{ err error }
+
+func (e *migrationCommitUncertainError) Error() string { return e.err.Error() }
+func (e *migrationCommitUncertainError) Unwrap() error { return e.err }
 
 func insertBackupRows(tx *gorm.DB, stagingTable string, spec backupTableSpec, rows [][]any) error {
 	if len(rows) == 0 {
