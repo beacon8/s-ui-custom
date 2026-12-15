@@ -9,7 +9,9 @@
   - 共享进程间维护锁 `090dcc9`
   - 面板跨库迁移接线 `015649d`
   - 维护锁私有目录与 CLI restore 预览/加锁顺序修正 `b1bf91c`
-- 范围：03D 数据库管理、定时备份、受控跨库迁移管理端与共享维护互斥；未改 `database/`、`cmd/dbmigrate.go`、`cmd/migration/`、全局设置/核心、版本号、main，未 push/发布，未操作现场库、2095 或真实凭据。
+  - 合入 data `1517644f5c00fe513cb89d891885ec3c22da0ae9`：`81b377a`（`--no-ff --no-edit`，共同祖先 `35ecba9`，目标父链 `dd4844e→74df63b→be82573→5d78f17→b220fc7→d537da9→aeb76b6→23c5a14→c8e051a→1517644`，两侧文件交集为空）
+  - v4 管理端兼容/复测整改：`b3ad28a`（稳定管理员 ID 绑定、私有目录/孤儿清理、耗时/失败语义与真实双库复测）、`135a72e`（面板/类型/三语文案）、本文件
+- 范围：03D 数据库管理、定时备份、受控跨库迁移管理端与共享维护互斥；未改 `database/`、`cmd/dbmigrate.go`、`cmd/migration/`、全局 API 路由 `initRouter`、客户页面、`client` 文案、全局设置/核心、版本号、main，未 push/发布，未操作现场库、2095 或真实凭据。
 
 ## 一、交付能力
 
@@ -57,7 +59,7 @@
     - 返回安全 DTO (`MigrationPreflightView`)：`migrationId`、`valid`、来源类型/引擎/版本/大小、目标类型/安全标签/受控 `targetId`（仅 SQLite）、`targetExists/overwrite`、`excluded`、`tables`、脱敏 `conflicts`（severity/kind/table/objectId/relatedId/count/message）、`estimatedTempBytes`、`issuedAt/expiresAt`、`snapshotMigration=true`、`autoSwitch=false`、`autoCatchUp=false`、`stopWriteImpact`/`switchInstructions`/`rollbackInstructions`。不返回 data 原始报告、`targetDisplay`、路径、`confirmToken`、DSN 或原始异常。
   - `POST databaseMigrationConfirm`：字段 `migrationId`（表单或 JSON）；重新校验管理员身份与会话绑定管理员；加维护锁后才校验/消费会话；`busy` 返回忙且会话保留可重试；成功、失败、过期、重复、跨管理员或取消后按一次性规则拒绝；执行 `RunMigration` 后清理快照/上传暂存。成功/失败结果均落安全 DTO（失败信息脱敏），持久化到设置内部键 `databaseAdminLastMigration` 并在 `databaseAdmin` 状态返回。
   - `POST databaseMigrationCancel`：仅发起管理员可取消未使用会话；停止定时器、清除暂存文件并使确认 ID 失效；过期/不存在/他人会话拒绝。
-- 结果 DTO (`MigrationResultView`)：状态/时间/脱敏错误、`verified`、来源与目标安全字段、`targetId`、`excluded`、`tables`、`totalDurationMs`、`stopWriteDurationMs`、`peakMemoryBytes`、`tempDiskBytes`、脱敏 `verification`、快照/不自动切换/不自动追平标志、停写/手工切换/回退说明；不返回 `SafetyBackup`/`TargetDisplay`/临时路径/异常。
+- 结果 DTO (`MigrationResultView`)：状态/时间/安全错误、`verified`、来源与目标安全字段、`targetId`、`excluded`、`tables`、`totalDurationMs`、`targetSwitchDurationMs`、`sourceWriteStopMeasured`、`offlineSwitchRequired`、`targetMayHaveChanged`、`peakMemoryBytes`、`tempDiskBytes`、脱敏 `verification`、快照/不自动切换/不自动追平标志、停写/手工切换/回退说明；不返回 `SafetyBackup`/`TargetDisplay`/临时路径/内部异常。`stopWriteDurationMs` 不再对外作为“源停写耗时”，详见第六节。
 - `GET databaseAdmin` 的 `restore.crossDatabaseMigration` 已改为 `true`，`restore.migrationTargets` 返回 `sqlite`（始终可用）与 `postgres`（依据服务端 `SUI_MIGRATE_TARGET_DSN` 是否配置）及提示；`lastMigration` 返回最近一次安全结果。同库 `restorePreview/restoreConfirm` 行为保留。
 - 前端：新增 `frontend/src/components/DatabaseMigrationPanel.vue` 并嵌入 `DatabaseAdminPanel.vue`（替换原“待集成”提示，不再有假按钮/死按钮），提供来源快照/受管备份/`.suibak` 上传、目标选择、包含历史选项、预检、冲突与拒绝显示、源/目标引擎/版本/大小/覆盖风险/表范围/排除/预计临时磁盘、停写/手工切换/回退说明、显式 Modal 二次确认、取消、结果与错误显示、PG 未配置提示；无可用目标/非法输入时按钮禁用且服务端仍独立拒绝。新增 `frontend/src/utils/databaseAdmin.ts` 迁移类型与 `buildMigrationConfirmText` 及测试。
 - 明文/回退说明：迁移与备份均默认不加密，备份/快照包含管理员密码哈希、Token、订阅密文、用户凭据、TLS；运维层用目录权限/加密卷/`gpg --symmetric` 保护；失败保留源库，切换只能手工改服务配置并验证后开放流量。
@@ -124,7 +126,7 @@ GOOS=windows GOARCH=amd64 go test -c -o /tmp/...test ./cmd              # ok
 
 cd frontend
 npm ci
-npm test        # 25 test files / 248 tests passed
+npm test        # 25 test files / 249 tests passed（v4 整改后）
 npm run build   # vue-tsc + vite build passed
 ```
 
@@ -146,7 +148,7 @@ npm run build   # vue-tsc + vite build passed
 - `cmd/cli_lock_test.go`、`cmd/restore_cli_test.go`：真实独立 `go test` 子进程调用 CLI backup/restore/dbmigrate，父进程持锁时 busy 且不产生备份/目标、不在取锁前初始化当前库；restore 提示确认期间不持锁；restore busy 不创建 DB 文件、不迁移空 SQLite 文件、不改已有数据；确认期间替换备份文件被拒绝、目标数据与文件摘要不变、不生成 `pre-restore-*` 安全备份；交互取消（`n`）不建库/不改已有库；解锁后 CLI restore 正常恢复。
 - 前端：`DatabaseMigrationPanel.test.ts`（预检参数/安全展示、取消、冲突禁用确认、显式确认一次、busy 错误内联保持可重试）、`DatabaseAdminPanel.test.ts`（迁移面板接入与状态）、`databaseAdmin.test.ts`（迁移确认摘要、字节/时区/校验/受控 ID）、`restoreBackup.test.ts`、i18n 编译测试。
 
-## 五、与 data 修复的最终重测项（待集成）
+## 五、与 data 修复的最终重测项（历史记录；1517644 已合入，见第六节）
 
 - 35ecba9 的 PG 既有目标保护仍在 data 返修；本分支面板已独立拒绝 `TargetExists/Overwrite` 并只生成空 SQLite/空目标策略，不依赖前端禁用。data 最终修复合并后必须重跑：
   1. 本文件全部 `TestDatabaseAdminMigration*`、CLI/API 迁移流程，确认 data 预检/执行字段与错误语义未变（尤其 `TargetExists/Overwrite`、`ExpiresAt`、`ConfirmToken`、`MigrationCommitHook` 测试 seam）。
@@ -158,3 +160,59 @@ npm run build   # vue-tsc + vite build passed
   - `TestPostgresNativeBackupRestore` 等 data 原生 `pg_dump` 测试未在私有 socket-only 夹具下执行（既有 fixture 需 TCP/本地工具行为），不属于本分支改动；已执行双库受控 `.suibak`/迁移定向用例。
   - 面板不自动切换服务后端、不自动追平快照后的新写入；须停写并重新预检获取新鲜数据，手工切换/回退步骤见状态与指导文案。
   - `cmd/cmd.go` 仅获授权包裹 `dbmigrate`；`admin/setting/migrate/healthcheck` 等未加维护锁、未改动（`ParseCmd` 分发前无数据库初始化）；如需覆盖须由集成另行授权。
+
+
+## 六、v4 续作：合入 1517644 的管理端兼容、身份绑定与安全整改
+
+### 1. 合入核对与变动前原测结果
+
+- 起点 `9da9b84cb30263869e9dcb6159f57ee867610aaf` 干净；仅执行 `git merge --no-ff --no-edit 1517644f5c00fe513cb89d891885ec3c22da0ae9`，合并提交 `81b377a`。
+- 核对共同祖先 `35ecba9e4852d362dc76c2417e1365f5481d5d7e`；目标父链逐项匹配 `dd4844e→74df63b→be82573→5d78f17→b220fc7→d537da9→aeb76b6→23c5a14→c8e051a→1517644`；从共同祖先到两侧改动路径交集为空。未跟随 data 分支或合其它 SHA；未改 `database/`、`cmd/dbmigrate.go`。
+- 变动前（仅合入 data、未改管理端）在隔离私有 PG17 socket + 临时 SQLite 重跑并保留结果：
+  - `go test ./api ./service ./cmd ./cronjob -count=1`：api/service/cmd 通过，cronjob 无测试文件（日志 `/tmp/pre-adaptation-test.log`）。
+  - `go test ./database -count=1`：仅 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes`（sqlite/postgres）失败，为原 data 树缺少 V2 预检正例夹具；按派单说明 integration 已修，本分支不改 `database/`（日志 `/tmp/pre-adaptation-database-test.log`）。
+
+### 2. 稳定管理员 ID 绑定（`b3ad28a`）
+
+- `api/database_admin.go:requireDatabaseAdmin` 复用既有会话/Token 鉴权用户名，再按 `users` 表当前行解析并返回稳定 `databaseAdminIdentity{ID, Username}`；不接收浏览器传来的 ID，不改登录/Token 核心。已删除/同名重建会得到新的 `users.id`。
+- 跨库迁移：`MigrationPreflightRequest.ActorID`、`migrationSession.ActorID`、`ConfirmMigration(actorID, migrationID)`、`CancelMigration(actorID, migrationID)` 全部使用稳定 ID；预检绑定当时 ID，确认与取消按当前真实主体重验。同名重建账号不能确认/取消前人的预览，且拒绝不消费原会话与原暂存工作目录；原 ID 仍可用于测试/过期清理。
+- 同库恢复预览：`api/restore.go` 的 `pendingRestore` 增加发起管理员 `actorID`；`RestorePreview` 绑定当前稳定 ID，`RestoreConfirm` 仅允许同一当前 ID，同名重建/他人确认被拒且不消费原预览/原文件，不执行还原。
+- 测试：`TestDatabaseAdminMigrationBindsStableAdminIDAcrossSameNameRebuild`（服务层）、`TestDatabaseAdminMigrationRejectsSameNameRebuiltAdmin`、`TestDatabaseAdminRestorePreviewRejectsSameNameRebuiltAdmin`（API Token/真实预览上传流程），确认同名重建 ID 不同、确认/取消拒绝、目标未创建、原预览未消费。
+
+### 3. 私有工作/目标目录与孤儿预览清理（`b3ad28a`）
+
+- `service/database_admin_migration.go:ensurePrivateDirectory` 不再 `MkdirAll + Chmod` 既有目录且不跟随符号链接：仅当目标不存在时以 `0700` 创建并复核真实目录/属主/模式；已存在目录必须是当前用户拥有的真实 `0700` 目录，否则拒绝且不 chmod/不修改父数据目录模式（运维传入 0750/0755 数据目录保持原模式）。
+- 每次预检（含受控备份来源）建立独立 `<SUI_DB_FOLDER>/migration-work/work-<48hex>` 私有目录；快照/上传文件 0600、数据层确认状态目录 `work/state`（0700）、过期标记 `.preview-expiry`（0600）均在该工作目录内；确认/取消/过期/失败清理整个私有工作目录，不再在数据根目录遗留 `.migration-state`。
+- 进程重启丢失内存 timer 后：`cleanupOrphanMigrationPreviewDirs(now)` 仅清理同时满足以下条件的预览：直接位于当前安装 `migration-work` 下的 `work-<48hex>` 真实目录、属主为当前用户、目录 0700、含 0600 普通文件 `.preview-expiry`、标记 expiry 已过期超过 1 小时宽限、且不在活动会话集合；不扫描/不删除 `migration-targets`、`pre-restore-*` 安全备份、活动会话、无/损坏/宽松权限/符号链接标记目录、非匹配名称或其它文件。
+- 测试：`TestDatabaseAdminMigrationPrivateDirectories` 覆盖既有父目录 0755 保持、新建 work/target/state root 0700、标记/快照 0600、既有 0755 work/target root 拒绝且不 chmod、work/target symlink 拒绝且不跟随；`TestDatabaseAdminMigrationOrphanCleanupOnlyExpiredOwnedPreviews` 模拟重启删除内存会话后仅清理已过期自有预览，验证目标、`pre-restore-*`、无关文件、无标记/损坏/不安全标记/symlink 标记目录和活动预览全部保留。
+
+### 4. 真实耗时语义与保守执行失败（`b3ad28a` + `135a72e`）
+
+- 适配 data 新字段：`MigrationPreflightView` 与 `MigrationResultView` 传递并暴露 `sourceWriteStopMeasured`、`offlineSwitchRequired`；结果以 `targetSwitchDurationMs` 取代误导性的“停写耗时”展示，保留旧 data 结果 `StopWriteDurationMs` 仅在服务端不使用，不再把目标写入/切换时间当作源停写证明。
+- 三语（en/zhcn/zhtw）文案与面板更新：明确源停写未实测/未强制、需要离线停面板/所有写入后手工切换；预检快照不追平后续写入、不自动切换；确认弹窗摘要与预检/结果区均显示这两个真实字段。
+- 确认执行错误不再假定目标未变：因 data 错误分类类型未导出，本管理端不解析英文错误串，任何 `database.RunMigration` 执行错误/未校验结果一律按保守不确定处理：`MigrationResultView{status:"failed", verified:false, targetMayHaveChanged:true, offlineSwitchRequired:true, targetId:<保留受控标识>, error:<固定安全提示>}`；不把原始内部错误、路径、DSN、安全备份路径或账号凭据回传浏览器，持久化到 `lastMigration` 并在刷新后继续提示“目标可能已写入，请先核对受控目标和源库，不自动重试/不自动切换”。失败/过期/跨管理员在预检阶段仍返回明确拒绝；只有维护锁 busy 保留原预览。
+- busy 改为结构化响应：`MigrationConfirmBusy{busy:true, retryable:true}`（仍通过既有 `Msg` 封装），面板仅在 `obj.busy === true` 时保留原预览，不再解析英文文案猜测 busy/提交状态。
+- 测试：`TestDatabaseAdminMigrationExecutionFailuresAreConservative` 覆盖 PG 提交响应丢失（实际已提交且目标有数据、返回失败且 `targetMayHaveChanged=true`、保留 targetId、原始哨兵/路径/密码不泄露）、SQLite 目标已切换后 consumed 状态写入失败（目标数据存在、保守失败、非重放、无内部错误泄露）；`TestDatabaseAdminMigrationExecutionErrorNeverLeaksRawInternalError` 通过 API 注入内部哨兵错误验证响应与 `lastMigration` 均脱敏、保留 targetId、面板显示“可能已写入”警示；前端组件测试覆盖结构化 busy 保留预览、失败结果警示与 targetId 显示。
+
+### 5. 真实双库迁移与 CLI 进程锁复测
+
+- 在隔离临时 SQLite + PG17.10 私有 socket（`-h ''` 禁 TCP）实际重跑并新增：
+  - SQLite→空 PG（含统计排除、目标/源核对、非空目标再次拒绝）、PG→独立 SQLite、SQLite→独立 SQLite 快照、PG→独立空 PG 同引擎快照。
+  - 受控备份 ID 来源、`.suibak` 受限上传、旧 `.db`/SQL/损坏上传拒绝、取消清理、重复/过期/跨管理员、并发确认只一次、busy 保留会话。
+  - 拒绝活跃配置 PG 目标（同现役 DSN）、异构未知表 PG 目标、既有非空 s-ui 目标；错误不泄露 DSN/路径。
+  - 预检后目标被占用（SQLite 路径被写入）不覆盖、PG 同 DSN 删除重建（新库身份）确认拒绝且目标空/源不变；预检后快照被替换为另一合法 `.suibak` 时确认拒绝、无目标、源不变。
+  - 失败回退：data `MigrationCommitHook`/`MigrationBeforeTargetSwitchHook` 注入失败时源库不变、目标未激活/已应用按保守提示；原有排除统计/用量保留/双向数据校验继续通过。
+- CLI 进程锁语义未改变并经复测：独立子进程 CLI backup/restore/dbmigrate 与面板/定时维护锁互斥；restore 预览阶段不初始化数据库、确认期间不持锁、取锁前不写库、busy/取消/文件改变无副作用；锁目录私有权限及异常路径保护测试继续通过。
+- 命令与结果（隔离 PG17 socket，已停止并清理临时集群）：
+  - `SUI_TEST_PG_DSN=... go test ./api ./service ./cmd ./cronjob -count=1` → api/service/cmd ok，cronjob 无测试文件（日志 `/tmp/final-go-test.log`）。
+  - `SUI_TEST_PG_DSN=... go test ./database -run 'TestMigration|TestOldSample|TestBackupRestoreComposite|TestSuibak' -count=1` → database ok（日志 `/tmp/final-database-targeted.log`）。
+  - `go test -race` 定向：service 迁移并发/过期/busy/同名重建/孤儿清理/进程锁；api 同名重建/执行错误脱敏/恢复预览同名校验/维护锁；cmd CLI busy/文件改变/进程锁 → 全部通过。
+  - `go vet ./api ./service ./cmd ./cronjob`、`git diff --check` 通过；`GOOS=linux GOARCH=amd64|386 CGO_ENABLED=0 go test -c ./cmd` 均通过。
+  - `cd frontend && npm test` → 25 文件 / 249 用例通过；`npm run build`（vue-tsc + vite）通过。
+
+### 6. 遗留与边界
+
+- 合入的 data 树仍缺 integration 已修的 V2 预检正例夹具，`go test ./database` 全量仅该已知用例失败；本分支未改 `database/`，集成合并 integration 修复后重跑该用例及全套迁移/恢复。
+- Windows 编译受 data 侧 `syscall.Stat_t`/`O_NOFOLLOW` 限制，已知不在定制 Linux 发行范围，未修；Linux amd64/386 已编译检查。
+- 真实浏览器 Ego Lite 页面、Linux systemd/OpenRC 面板+CLI 联调与 10 万规模迁移实盘仍未在本轮执行；沿用第三节隔离配置步骤复验，面板不自动切换/不追平，需停写后手工切换与回退。
+- 跨主机不提供分布式互斥（flock 仅同主机同安装数据目录）；执行失败因 data 未导出可靠错误分类而一律按“目标可能已写入”保守提示，可能对确实未触碰目标的失败也提示核对（按派单要求不解析英文错误串猜测）；如 data 后续导出稳定类型，可在不改变浏览器语义前提下细化提示并补测。
