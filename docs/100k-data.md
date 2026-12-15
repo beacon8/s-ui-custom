@@ -171,3 +171,107 @@
   - 损坏输入：截断 `.suibak` 与损坏 SQLite 均在预检拒绝且目标不变；目标替换事务内注入 `MigrationCommitHook` 失败后已有 SQLite/PG 目标文件/数据完全不变、源不变，清除故障后用同一 token 重试成功（SQLite 生成安全备份）；预检后篡改目标使旧 token 被拒绝；成功后再用旧 token 被拒绝。
   - `cmd/dbmigrate_test.go`：CLI `preflight` 输出有效 token，`run --confirm` 成功写入目标，重复 token 非零退出并提示目标已变化。
 - 未测/遗留：真实大库（10 万行）迁移的磁盘峰值、空间不足精确注入、PG 原生 dump 路径（仅可信运维）、面板 03D UI 接线与真实面板停写切换/回退流程待集成；`Exclude` 目前只支持 `stats`（符合排除历史统计要求，其他表排除会明确拒绝）。
+
+### 02BC 复审返修 1：预检手工规则收录去除平方扫描（独立提交）
+
+- `database/egress_binding.go:PreflightEgressBindings` 手工规则清单原先对每条规则遍历 `plans` 找 `covered`（一一命中时为 O(规则数×绑定数)）；改为在已确定、排序后的 `plans` 上构建 `coveredClients` ID 集合并 O(1) 查询；冲突/歧义/未批准候选不进入集合，冲突报告、手工路由保留与移除顺序不变。原 `TestOldSampleEgressBindingMigration`、`TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes`、`TestEgressBindingPreflightRejectsSharedFinalAndEarlierReject` 双库通过。
+- 复用 `TestDataScaleSynthetic`（先建空 `client_egress_bindings` 后单独计时 `PreflightEgressBindings`，再走完整升级）实测 1k/10k/50k/100k（同机同夹具，单次观测）：
+  - SQLite：preflight 7ms / 45ms / 230ms / 470ms；完整升级 19ms / 103ms / 502ms / 1.08s。
+  - PG17：preflight 6ms / 46ms / 248ms / 522ms；完整升级 89ms / 281ms / 1.31s / 2.57s。
+- 规模增长近似线性（100k 预检约 0.47–0.52s）；未测真实生产分布中的大量复杂/条件规则比例。
+
+### 02BC 复审返修 2：在线列表线性去重与单一记账链（独立提交）
+
+- `service/stats.go:saveStatsDrained` 移除 `appendUnique` 的逐行线性扫描，改为 `aggregateOnlineFromStats` 每类一个 `seen` map，按首次出现顺序 O(n) 去重（inbound/outbound/user 各自独立，双向重复只保留一次）。
+- 删除仅测试调用的重复记账逻辑 `persistUserTraffic`/`statsTraffic`；`TestStatsStableIDAcrossRenameAndSameNameReuse` 改为直接走实际 `saveStatsDrained` 链路（改名快照后落库、删除后同名重建不串账），保留 `TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError` 的 ID 重试、commit 错误传播与回滚断言。
+- 新增 `TestOnlineAggregationOrderAndBidirectionalDedup`（聚合顺序 + 实际 `GetOnlines` 顺序，双库）与门控 `TestOnlineAggregationScale` 单独量化在线列表聚合（不含落库）：`SUI_STATS_AGG_N=10000` 20k 行 1.64ms，`100000` 200k 行 11.73ms（线性）。
+- 定向 race：`go test -race ./service -run '^(TestStatsStableIDAcrossRenameAndSameNameReuse|TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError|TestOnlineAggregationOrderAndBidirectionalDedup|TestUsageConcurrentAccountingAndReset)$'`（SQLite+PG 私有 socket）通过。未测/遗留：完整 10 万活跃落库吞吐与持久批次仍由阶段 06 负责，本项不冒充实测。
+
+### 02BC 复审返修 3：受管出口 edit/new 与隐式默认出口安全（独立提交）
+
+- 复现三类风险并修复业务路径（不改 core、不改现场路由、不猜默认）：
+  1. `OutboundService.Save` edit/new 原先在 core/DB 副作用前无校验：受管出口可被改成 `direct`/`block`，且 `new` 携带已有 `id` 会绕过 edit 直接覆盖受管行。现统一在核心/DB 修改前校验：拒绝 `new` 带非零 `id`；非空 type/tag；标签唯一；受管绑定出口禁止改成 direct/block；所有拒绝均无先行副作用。
+  2. 受管出口改 tag：先在 stored config 的 route 规则/`route.final` 引用集合中检查旧 tag 与新 tag，任一被手工路由/final 引用即明确拒绝（旧手工路由保持可用）；无冲突改名/合法换地址仍可用，binding 按 outbound ID 保持。
+  3. `route.final` 未设置时首个出站隐式成为默认：`OutboundService` 校验若受管出口当前为首个有效出站则拒绝修改，直到显式配置 `route.final`；`ConfigService.Save(config)`/`validateBindingsAgainstManualRules` 拒绝保存后首个出站为受管且 final 为空；`ImportService.prospectiveConfig` 导入整批校验拒绝并回滚，不留下 clients/outbounds/bindings；迁移预检 `PreflightEgressBindings` 同样把 final 为空且为首个出站的受管候选判 `outbound_shared` 并保留旧规则。
+- 测试（SQLite+PG 双库）：`TestManagedOutboundEditAndNewSafety` 覆盖 direct/block 拒绝、new 带 id 拒绝、旧 tag 手工引用拒绝、新 tag 命中 route.final 拒绝、无冲突改名与合法换地址成功、隐式默认场景拒绝直到显式 final；`TestImportRejectedWhenImplicitDefaultWouldBeBound` 覆盖导入整批回滚；`TestEgressBindingPreflightRejectsImplicitDefaultOutbound` 覆盖迁移预检冲突与规则保留。合法手工未绑定出口编辑/删除仍保持原行为。
+
+### 02B 复审返修：无运行核心时不再调度异步重启（独立提交）
+
+- `service/config.go:ConfigService.Save` 在提交后的 defer 中原本无条件 `go restartCoreWithConfig / go RestartCore`；无运行核心（如测试/CLI/已停核心）时仍会异步读取全局 `corePtr` 和 `settings.maintenance`，与用例恢复 `corePtr`/清理临时库交错产生 DATA RACE，并让 50 人地址页多出无意义的 maintenance 查询。现仅当 `corePtr != nil && corePtr.IsRunning()` 时才调度重启协程，并以拷贝后的 config 数据传入；无运行核心时保存完成后直接返回，停止的核心仍由 watchdog 负责启动。保留真实配置保存、拒绝/回滚断言与运行核心路径。
+- 验证：`go test -race ./service -run '^(TestBindingRenameReplaceDeleteAndManualPreservation|TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound)$/^sqlite$' -count=3` 通过；相邻双库 postgres 定向 race 通过。
+
+### V2 双库复现实证返修 1：客户创建拒绝非零 ID/不 upsert 覆盖（独立提交）
+
+- `service/client.go:ClientService.Save`：`new` 拒绝携带非零 `id`（原经 GORM `Save` 会覆盖既有客户并沿用旧绑定/用量，或占用未建 ID）；`edit` 要求非零 id 且不存在的 ID 仍走读取旧行报错，不会转成创建；`addbulk` 在写入前校验批内所有项，任意非零 id 立即整批报错并回滚，混合批不落任何行。合法 `ClientService` 创建（id 缺省/0）、编辑、`ImportService.writeBatch` 的 addbulk/重放与受控迁移/恢复（直接 DB 保留 ID）不经过该创建限制。
+- 双库回归 `TestClientCreateRejectsNonZeroIDAndEditNeverCreates`：覆盖 new 带既有 ID/未使用 ID 拒绝、edit 缺失 ID 不创建、addbulk 混合异常整批回滚、原客户/关联/绑定/配置/用量不变、正常 addbulk 与 edit 仍成功；并复跑 `TestImportBindingsDryRunReplayAndApplyFailure`、`TestImportNodesCreatesNumberedBatch`、`TestImportDryRunWritesNothing` 双库通过。
+
+### V2 双库复现实证返修 2：删除/编辑未绑定默认出口不得让受管出口成为隐式默认（独立提交）
+
+- 新增 `validateNoBoundImplicitDefaultAfterChange` 并在 `OutboundService.Save` 的 `new`/`edit`/`del` 全部路径调用：当 stored config 的 `route.final` 未设置时，模拟变更后的有效出站顺序（与 `GetAllConfig` 同扫描顺序），若首个有效出站为独占绑定出口则明确拒绝（错误列出该 tag 与绑定客户，不猜默认、不自动改 `route.final`）。删除未绑定首个 `direct`、把未绑定/受管出口编辑成首个默认等路径都被拦截；显式设置 `route.final` 后删除安全，实际 `GetConfig` 与地址页展示/解析一致。
+- 双库测试 `TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault`：删首个 direct 被拒且 direct/受管出口/有效配置不变；删绑定出口仍被拒；显式 `route.final=manual-default` 后删除 direct 成功，绑定客户仍走 binding 出口、未绑定用户走 manual-default。
+
+### 02B 同根因收口：默认首项确定性、删除保护复用与导入预检一致（独立提交）
+
+- 默认首个出站（`route.final` 未设置时）统一按主键升序：`OutboundService.GetAllConfig`、`firstEffectiveOutbound`、删除/编辑后模拟首项、`database.PreflightEgressBindings` 均使用 `ORDER BY id ASC`，不再依赖 PG UPDATE 后无 ORDER BY 的物理顺序；有疑义/冲突继续保留手工规则并报告。
+- 删除/编辑后模拟首项改为 `WHERE id <> removed ORDER BY id ASC LIMIT 1` 只取首行 id/tag + 绑定查询，不再加载十万出站完整 options；`validateBindingsAgainstManualRules` 即使 `route` 缺失或为 null 也不再跳过隐式默认检查，空路由/无 route/删除 direct 后受管首项均拒绝（不改变核心/数据）；合法手工默认出口与显式 final 保持可用。
+- `ImportService.prospectiveConfig` 的 dry-run 传入本批新增出站 tag 集合，与写事务内已有 binding 一起判断首项，空出站/无 final 时 dry-run 与真实导入一致拒绝且不落行；`ClientService.Save` 的 `addbulk`/`editbulk` 对 null 元素返回业务错误并整批回滚，无 panic。
+- 双库回归：`TestImportRejectedWhenImplicitDefaultWouldBeBound`（新增强制 dry-run 一致性）、`TestConfigSaveWithoutRouteStillRejectsImplicitDefault`、`TestClientCreateRejectsNonZeroIDAndEditNeverCreates`（新增 null 元素整批失败）、`TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault`、`TestManagedOutboundEditAndNewSafety`、`TestEgressBindingPreflightRejectsImplicitDefaultOutbound` 全通过。
+
+### 02D 复审返修 1：目标保护、DSN 脱敏与 CLI 错误传播（独立提交）
+
+- `isConfiguredActiveTarget` 读取配置错误不再返回 false：`SUI_DB_ENV_FILE` 不可读等直接报错（`TestMigrationTargetProtectionAndRedaction/config-read-error-propagates`）。
+- 源/目标同一性：SQLite 用 `Abs+Clean+EvalSymlinks` 与 `os.SameFile` 拒绝路径别名/同文件；PostgreSQL 用 `pg_control_system().system_identifier + pg_database.oid` 判定同库（不同连接参数也拒绝，不同实例同名库不误拒），无法查询身份时拒绝；两侧均要求 `current_schema()=public`，避免按 public 校验却写入其他 schema。
+- SQLite 已有目标必须先证明是完整 s-ui 库（settings/clients/inbounds 同时存在）且所有用户表均在 schema 白名单，拒绝其他应用或含未知业务表的目标。
+- PG 目标指纹从表行数升级为逐表规范化内容摘要（同数 UPDATE 也会变化）。`redactDSN` 仅保留 `scheme://host/path`，去除 userinfo/query/fragment；错误信息替换 URL 密码、查询参数值及 key=value 敏感值；合成哨兵 `SENTINEL_PW_123`/`SENTINEL_QUERY_456` 验证成功与失败路径均不回显。
+- CLI `dbmigrate` 的 JSON Encode 错误不再忽略，返回非零并通过测试 `failingWriter` 验证。
+- 新增 `TestMigrationSourceWALCopyConsistency` 覆盖源 WAL 中包含已提交行的迁移、预检后源变更 token 失效。双库迁移测试及 CLI 测试通过。
+
+### 02D 复审返修 2：目标复验、持久安全备份、原子切换与稳定源副本（独立提交）
+
+- PostgreSQL 目标：已有目标在覆盖前用 `BuildBackupFromDB` 生成持久 `.suibak` 安全备份（默认配置数据目录或 `SafetyDir`，0600，`InspectBackupFile` 校验，不放在结束删除的 workDir），备份后再次校验目标摘要；恢复事务新增 `preSwitchVerify`（任何 DDL 前）和 `afterLockVerify`（`LOCK TABLE ACCESS EXCLUSIVE` 后、切换前）在**同一写事务内**复验实际目标表集合与逐表内容摘要，等行数 UPDATE/并发写会在覆盖前中止并回滚，安全备份随失败清理。
+- SQLite 目标：不再“旧库移走→新库改名”留无目标间隙；在原目标仍在时复制校验持久安全备份（哈希/`quick_check` 匹配预检指纹），再用 `os.Rename` 原子覆盖；切换前重新 `validateTarget` 并比对预检指纹（覆盖预检后新建/同路径变更），安全备份目录错误、切换失败（`MigrationBeforeTargetSwitchHook`）均不改动原目标且清理未生效备份；成功后 fsync 目录。新增 `MigrationBeforeApplyHook` 模拟并发写，SQLite/PG 均拒绝且不覆盖。
+- 源 SQLite：复制主库时同时复制并哈希校验 `-wal`/`-shm`；非空 WAL 缺少非空 SHM 明确拒绝不完整副本；复制前后再次哈希主库/WAL/SHM，检测到复制期间变更即拒绝（`MigrationAfterSourceCopyHook` 测试）；哈希不一致或快速检查失败不产生目标。
+- 新增 `TestMigrationTargetChangeDuringApplyAndSafetyBackups`（SQLite 切换失败/安全目录失败/并发写/源变更期间拒绝、PG 已有目标安全备份有效且含旧标记行、同数 UPDATE 后拒绝覆盖；旧目标在失败后仍为操作者最新内容而非被迁移覆盖）；原迁移/往返/中断测试继续通过。
+
+### 02D 复审返修 3：一次性确认状态与源备份排除范围（独立提交）
+
+- 移除公开常量摘要式 token；`PreflightMigration` 生成随机一次性确认（`id.secret`），在受限本地目录（`opts.StateDir` / `SUI_MIGRATE_STATE_DIR` / 配置数据目录下 `.migration-state`，目录 0700、文件 0600）保存仅含哈希与元数据的 JSON 状态（无 DSN/明文凭据、无敏感选项值）。状态绑定 `optionsHash`（含源/目标配置、排除项、SafetyDir/StateDir 哈希）、源摘要、目标摘要、签发/过期时间（默认 30 分钟）。
+- `RunMigration` 用 `O_CREATE|O_EXCL` 锁文件保证跨 CLI 进程原子互斥：并发请求或已消费/中断中的 token 立即拒绝；校验 secret、pending 状态、过期、选项/源/目标摘要；在目标写入前将状态改为 `in_progress`；若失败且重新校验证明目标仍与预检状态一致（事务/临时库已回滚、未切换）才恢复 `pending` 允许重试，否则保留 `in_progress`（需重新预检）；成功后持久标记 `consumed`，即使目标内容与预检完全相同也拒绝同内容重放。CLI 新增 `--state-dir`；dbadmin 可将返回的不透明 token 绑定本进程管理员会话内部持有，无需改业务签名。
+- `.suibak` 来源排除项：读取 manifest.Excluded，仅允许 `stats`；其他排除（如 `changes`）在预检明确拒绝；仅排除 stats 时自动并入本次有效排除集并在预检/结果 `Excluded` 展示，目标不把未包含的 stats 当空表清空已有统计，`client_usage` 始终保留并验证。
+- 新测试 `TestMigrationConfirmationStateOneTimeAndBinding`（状态文件权限、选项变更拒绝、过期拒绝、同内容目标成功后重放拒绝、并发同 token 仅一次成功）、`TestMigrationSourceBackupExclusions`（源备份排除 stats 透传且用量保留、源备份排除 changes 预检拒绝）；双库通过。
+
+### 02D 复审返修 4：订阅密文批量核验与耗时语义（独立提交）
+
+- `verifySubscriptionTokens` 改为按主键 keyset 每 500 行批量读取源/目标两侧订阅组与成员，不再逐成员 SELECT；对每个非空 `token_enc` 在源、目标两侧都用面板 secret 实际 AES-GCM 解密，任一侧解密失败明确报错，不再允许“两边都解密失败也算通过”，并比对 SubID/短码/吊销/密文与明文；空 `token_enc` 按合法旧语义处理。
+- 新增内部测试 `TestVerifySubscriptionTokensBatchGrowthAndDecryptErrors`：1k/10k 订阅密文核对通过且 SQL 数有界线性（chunk 500，上限断言），目标密文损坏与非空非法密文双侧均报错。
+- 清理 `RunMigration` 中 verify 回调尚未执行就检查 `verifyErr` 的无效代码；目标耗时字段区分：`StopWriteDurationMs`/`TargetSwitchDurationMs` 仅表示目标事务/切换窗口，新增 `SourceWriteStopMeasured=false` 与 `OfflineSwitchRequired=true`，Note 明确源停写未测量未强制、不得将目标写入耗时当作源停写证明，需离线停写/停面板后切换。
+- 保留 01F 同库恢复回归：数据库包既有 `TestSuibakRoundTripBothBackends`、恢复边界/晚失败回滚/序列与预览清理测试继续通过；本轮新增/回归的 SQLite↔PG 双库、旧库、中断回退与 01F 恢复测试除已知交给 integration 的 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes` 夹具红灯（本人未改该文件）外均通过。
+
+### 02D 切换复审返修 1：SQLite 最终切换锁/原子创建、源侧车与临时权限（独立提交）
+
+- 已有 SQLite 目标不再 `validateTarget → 复制备份 → rename` 覆盖：改为打开真实目标连接（`_txlock=immediate&_busy_timeout=10000`）在**单一一致性写事务**内完成目标表/内容复验、`suibak.go` 锁内持久 `.suibak` 安全备份（校验和/行数验证 + fsync）、切换、序列/计数校验与提交；不再替换 inode，已打开的写句柄仍指向同一文件，提交前其他写连接被真实写锁阻止。安全备份由 01F 路径生成并已实际恢复到新 SQLite 证明旧标记数据可用；成功后 checkpoint/关闭并检查无热 sidecar。
+- 预检时不存在的新 SQLite 目标：临时库先以 0600 创建再打开（消除明文权限窗口），最终用 `os.Link(temp, target)` 原子创建目标名，目标已出现（并发或 hook 新建）返回 EEXIST 拒绝覆盖，不 rename 覆盖；成功后清理临时文件并 fsync 目录；目标权限 0600。
+- `MigrationBeforeTargetSwitchHook` 移到锁内实际切换前；新增测试在 hook 用独立连接提交目标 UPDATE（被写锁 BUSY 阻止）以及 hook 新建同路径目标（链接失败拒绝且新目标保留）。源库：显式检查/拒绝热 `-journal`、孤立 `-wal/-shm`、非普通文件/不可读旁文件、非空 WAL 缺 SHM；复制前记录主库与 sidecar 哈希/摘要并连同 sidecar 复制，验证工作副本哈希与确认快照一致；复制后再次检查主库与 sidecar（覆盖初始无 WAL、复制期间首次生成非空 WAL 的情形），变更即拒绝且不产生目标/不修改源。
+- 测试新增/更新：`TestSQLiteLateTargetWriteAtSwitchHookAndNewTargetRace`、`TestSQLiteSourceSidecarsAndFirstWALDuringCopy`、`TestMigrationNewSQLiteTargetPermissions`、`TestMigrationTargetChangeDuringApplyAndSafetyBackups`（安全备份改为可校验 `.suibak` 并经 `RestoreBackup` 恢复旧标记行）；既有迁移/恢复/中断用例双库通过。
+
+### 02D 切换复审返修 2：PostgreSQL 锁内同源备份/身份绑定与失败结果分类（独立提交）
+
+- `applyPostgresMigration` 不再在业务事务外 `BuildBackupFromDB`；已有目标的安全备份在目标事务取得 `ACCESS EXCLUSIVE` 锁后、切换前由 `suibak.go` 既有的 `writeSafetyBackupWithTxDir` 从同一 tx 快照生成到持久安全目录（默认配置数据目录或 `SafetyDir`），落盘 `fsync` 并立即 `inspectBackupWithSpecs` 校验后再读取/暂存/切换，安全备份路径仅在成功结果或失败错误中给出；新目标失败依赖单事务回滚（DDL+数据）不残留表。
+- 同一锁定边界顺序：事务内 `SET LOCAL search_path TO public` → 锁前核对身份/表集/内容摘要 → `AutoMigrate` + 显式约束 → 对包含表 `LOCK ACCESS EXCLUSIVE` → 锁后复核摘要 → 锁内备份+校验 → 可选 `MigrationBeforeTargetSwitchHook` 再核对状态/摘要（另一连接在锁内被阻塞）→ 切换/序列/校验/提交。`verifyTargetDigestsInTx` 同时校验 PostgreSQL `system_identifier + pg_database.oid`，同 DSN 删除重建后的空库/同内容库会使旧确认失效；目标 schema 严格 public，查询/校验/事务写入一致；PG 目标表校验要求 settings/clients/inbounds 全在、拒绝任何未知持久表（包括遗留 `sui_restore_*` 前缀）。
+- 失败语义：`restoreBackupInTransactionOnDB` 提交错误包裹为 `migrationCommitUncertainError`；`migrationApplyError` 区分 `Retryable`（事务/校验/备份前失败且重新校验目标指纹仍等于预检状态才恢复 `pending`）与 `Uncertain`（提交结果未知/已切换后失败：保留唯一持久安全备份、状态留在 `in_progress`、不回退 token、错误与日志给出安全备份路径与不确定说明）。状态写失败不再被吞：in_progress 写失败在触碰目标前返回；consumed 写失败返回“已应用但状态未持久化”并附安全备份路径，磁盘保持 in_progress 拒绝重投。
+- 双库/定向测试：`TestMigrationPGLockedSafetyAndUncertainOutcome`（锁内安全备份后并发 UPDATE 被 `ACCESS EXCLUSIVE` 阻塞；安全备份经迁移恢复到新 SQLite 找回旧标记；新 PG 目标注入失败回滚无表并可同 token 重试；模拟提交响应丢失后安全备份保留、目标已应用、token 不可重放）、`TestMigrationPGSchemaAndIdentityBinding`（部分同名表/未知表/`sui_restore_` 表拒绝；`search_path` 指向其他 schema 仍只读写 public；同 DSN 删除重建空库旧 token 拒绝）、既有 PG 中断用例检查失败后安全备份有效；`TestMigrationStateDirSecurityAndCleanup` 与 `TestMigrationStateWriteErrorsPropagate`（见下）；双库迁移/恢复/排除/序列回滚测试全通过。
+
+### 02D 切换复审返修 3：确认状态目录私有化、异常文件拒绝、清理与切换前复查（独立提交）
+
+- `resolveMigrationStateDir` 不再对已有目录 `os.Chmod`：显式/默认目录必须已是当前用户所有、真实目录（拒绝 symlink/文件）、权限恰为 0700；不存在时以 0700 创建并复核。已有 0755 运维目录只报错不修改权限。状态文件读取校验 `Lstat`（拒 symlink/非普通文件/非当前用户/权限非 0600/大小异常/JSON 异常/字段畸形/状态非法），用 `O_NOFOLLOW` 打开；写入用同目录 0600 临时文件 `fsync` + rename + 目录 `fsync`，并校验旧文件类型/权限/属主。
+- `pruneMigrationStateDir` 仅清理命名匹配的过期 pending（过期且重写/修改时间超过 1 小时宽限）和已消费超过 24 小时的文件；不删除 in_progress、未过期 pending、锁文件、无关文件/目录；不修改异常条目（读取时拒绝）。`RunMigration` 在进入 apply 前写入 `in_progress` 后，通过 `switchGuard` 在每个实际目标写入/切换点（DDL 前、加锁后、备份后 hook 后、新 SQLite 链接前）重读状态并核对哈希/状态/**临近过期**；临近过期/状态被改动返回不可重试错误，不重开 token。
+- 测试：状态目录 0755 不改权限、symlink/文件拒绝、状态文件权限/symlink/损坏拒绝且目标不被触碰、hook 在切换前把状态改成过期后拒绝且 source/target 不变、旧过期/旧 consumed 清理且 active/in_progress/无关文件保留、CLI 跨进程（子进程 `TestDBMigrateCLIHelperProcess`）preflight→run 成功且重复 token 被拒、in_progress/consumed 状态写失败错误传播；原 CLI 同进程过期/并发/重复/参数变更/同内容重放测试继续通过。
+
+### 02D 切换复审最终状态与边界（提交 23c5a14、c8e051a）
+
+- 失败注入真实状态：
+  - 已有 SQLite 目标在锁内 hook 尝试独立连接 UPDATE 被写锁 BUSY 阻止；迁移成功，目标为源数据，持久 `.suibak` 安全备份可经 `RestoreBackup` 完整恢复旧标记行。新 SQLite 目标在 hook 被新建时硬链接返回 EEXIST，迁移拒绝、hook 目标保持原内容、源不变。
+  - 新 PostgreSQL 目标在提交前注入失败后事务回滚，public 表数=0、无残留数据；同 token 因目标指纹仍等于预检状态而恢复 pending 并重试成功。已有 PG 目标切入失败后目标旧标记仍在、安全备份有效；并发写 hook 在 `ACCESS EXCLUSIVE` 锁内尝试 UPDATE 被 `lock_timeout` 阻塞；模拟提交响应丢失（实际已提交）时目标为新数据、状态留 in_progress、不重试该 token，错误与日志含持久 `.suibak` 安全备份路径且备份可校验恢复。
+  - 状态文件损坏/symlink/权限异常、状态目录 0755/symlink/文件、临近切换过期、状态 in_progress/consumed 写失败均明确失败；目标未污染或已应用时磁盘保持 in_progress 拒绝重投。
+- 边界/未测：真实 10 万行大库的磁盘空间不足与断电（kill -9）时间点仅由事务/链接/同步顺序和失败 hook 覆盖，未在真实电源故障下实测；跨平台 Windows 文件锁/硬链接语义未适配；源 SQLite 复制仍要求离线稳定快照（写入期间的复制被哈希/侧车检查拒绝而非使用 SQLite 在线 backup API）；面板外层跨进程互斥和 UI 路径由 dbadmin/集成负责，`MigrationResult` 业务签名未改。
+- 已知红灯：`database/egress_binding_test.go` 的 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes` 正例夹具归 integration 修正，data 树未改该文件；除它之外的 `go test ./database ./cmd/...` 与全部 01F 同库恢复、02D 双向/旧备份/排除/序列回滚/中断用例通过。
