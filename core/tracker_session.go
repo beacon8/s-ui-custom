@@ -1300,62 +1300,69 @@ func isTransparentPacketWrapper(current any) bool {
 	return ok && replaceable.ReaderReplaceable() && replaceable.WriterReplaceable()
 }
 
-// absorbCachedStreamBuffers claims only the route's contiguous CachedConn
-// chain (possibly wrapped by known transparent counters/trackers above it)
-// before copy starts. It never walks through arbitrary Upstream transforms or
-// below the cache chain (protocol/deadline layers), so cached bytes cannot
-// bypass decoding, counting/rate limits, or read semantics.
-func absorbCachedStreamBuffers(conn net.Conn) []*buf.Buffer {
-	var buffers []*buf.Buffer
+// retargetCachedStreamBuffers replaces the route's contiguous cached chain in
+// place: the outer CachedConn's embedded Conn becomes a safe cachedStreamConn
+// serving all detached buffers in order before the original bottom conn. The
+// CachedConn itself stays in the wrapper chain, so outer counters, rate
+// limiters and non-transparent transforms still see every cached byte exactly
+// once, and the mutable CachedConn.buffer field is never touched again.
+func retargetCachedStreamBuffers(conn net.Conn) {
 	current := any(conn)
-	seenCached := false
 	for depth := 0; depth < 64 && current != nil; depth++ {
 		switch current.(type) {
 		case *deadline.Conn, *deadline.SerialConn:
-			return buffers
+			return
 		case *bufio.CachedConn:
-			cached := current.(*bufio.CachedConn)
-			if buffer := cached.ReadCached(); buffer != nil {
-				if buffer.Len() > 0 {
-					buffers = append(buffers, buffer)
-				} else {
-					buffer.Release()
-				}
-			}
-			seenCached = true
-			next := cached.Upstream()
-			if next == nil {
-				return buffers
-			}
-			current = next
-			continue
-		}
-		if seenCached {
-			return buffers
+			retargetCachedConnChain(current.(*bufio.CachedConn))
+			return
 		}
 		if !isTransparentStreamWrapper(current) {
-			break
+			return
 		}
 		upstream, ok := current.(interface{ Upstream() any })
 		if !ok {
-			break
+			return
 		}
 		next := upstream.Upstream()
 		if next == nil {
-			break
+			return
 		}
 		current = next
 	}
-	return buffers
 }
 
-func wrapCachedStreamConn(conn net.Conn, buffers []*buf.Buffer) net.Conn {
-	if len(buffers) == 0 {
-		return conn
+func retargetCachedConnChain(outer *bufio.CachedConn) {
+	var buffers []*buf.Buffer
+	current := outer
+	var bottom net.Conn
+	for current != nil {
+		if buffer := current.ReadCached(); buffer != nil {
+			if buffer.Len() > 0 {
+				buffers = append(buffers, buffer)
+			} else {
+				buffer.Release()
+			}
+		}
+		next := current.Conn
+		if next == nil {
+			break
+		}
+		if nextCached, ok := next.(*bufio.CachedConn); ok {
+			current = nextCached
+			continue
+		}
+		bottom = next
+		break
 	}
-	c := &cachedStreamConn{Conn: conn, buffers: buffers}
+	if bottom == nil || len(buffers) == 0 {
+		for _, buffer := range buffers {
+			buffer.Release()
+		}
+		return
+	}
+	c := &cachedStreamConn{Conn: bottom, buffers: buffers}
 	c.hasBuffered.Store(true)
-	return c
+	outer.Conn = c
 }
 
 func (c *cachedStreamConn) popBufferLocked() *buf.Buffer {
@@ -1532,58 +1539,66 @@ type cachedPacketConn struct {
 	hasBuffered atomic.Bool
 }
 
-func absorbCachedPacketBuffers(conn N.PacketConn) []cachedPacketEntry {
-	var entries []cachedPacketEntry
+// retargetCachedPacketBuffers is the packet counterpart: replace the
+// contiguous CachedPacketConn chain in place below outer counters/transforms.
+func retargetCachedPacketBuffers(conn N.PacketConn) {
 	current := any(conn)
-	seenCached := false
 	for depth := 0; depth < 64 && current != nil; depth++ {
 		switch current.(type) {
 		case *deadline.PacketConn, *deadline.SerialPacketConn:
-			return entries
+			return
 		case *bufio.CachedPacketConn:
-			cached := current.(*bufio.CachedPacketConn)
-			if packet := cached.ReadCachedPacket(); packet != nil {
-				if packet.Buffer != nil && packet.Buffer.Len() > 0 {
-					entries = append(entries, cachedPacketEntry{buffer: packet.Buffer, destination: packet.Destination})
-				} else if packet.Buffer != nil {
-					packet.Buffer.Release()
-				}
-				N.PutPacketBuffer(packet)
-			}
-			seenCached = true
-			next := cached.Upstream()
-			if next == nil {
-				return entries
-			}
-			current = next
-			continue
-		}
-		if seenCached {
-			return entries
+			retargetCachedPacketChain(current.(*bufio.CachedPacketConn))
+			return
 		}
 		if !isTransparentPacketWrapper(current) {
-			break
+			return
 		}
 		upstream, ok := current.(interface{ Upstream() any })
 		if !ok {
-			break
+			return
 		}
 		next := upstream.Upstream()
 		if next == nil {
-			break
+			return
 		}
 		current = next
 	}
-	return entries
 }
 
-func wrapCachedPacketConn(conn N.PacketConn, entries []cachedPacketEntry) N.PacketConn {
-	if len(entries) == 0 {
-		return conn
+func retargetCachedPacketChain(outer *bufio.CachedPacketConn) {
+	var entries []cachedPacketEntry
+	current := outer
+	var bottom N.PacketConn
+	for current != nil {
+		if packet := current.ReadCachedPacket(); packet != nil {
+			if packet.Buffer != nil && packet.Buffer.Len() > 0 {
+				entries = append(entries, cachedPacketEntry{buffer: packet.Buffer, destination: packet.Destination})
+			} else if packet.Buffer != nil {
+				packet.Buffer.Release()
+			}
+			N.PutPacketBuffer(packet)
+		}
+		next := current.PacketConn
+		if next == nil {
+			break
+		}
+		if nextCached, ok := next.(*bufio.CachedPacketConn); ok {
+			current = nextCached
+			continue
+		}
+		bottom = next
+		break
 	}
-	c := &cachedPacketConn{PacketConn: conn, packets: entries}
+	if bottom == nil || len(entries) == 0 {
+		for _, entry := range entries {
+			entry.buffer.Release()
+		}
+		return
+	}
+	c := &cachedPacketConn{PacketConn: bottom, packets: entries}
 	c.hasBuffered.Store(true)
-	return c
+	outer.PacketConn = c
 }
 
 func (c *cachedPacketConn) popPacketLocked() *cachedPacketEntry {
@@ -1672,7 +1687,7 @@ func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, me
 		_ = conn.Close()
 		return conn
 	}
-	conn = wrapCachedStreamConn(conn, absorbCachedStreamBuffers(conn))
+	retargetCachedStreamBuffers(conn)
 	var cancel context.CancelFunc
 	extended := bufio.NewExtendedConn(conn)
 	if session.rate != nil {
@@ -1701,7 +1716,7 @@ func (t *SessionTracker) RoutedPacketConnection(ctx context.Context, conn N.Pack
 		_ = conn.Close()
 		return conn
 	}
-	conn = wrapCachedPacketConn(conn, absorbCachedPacketBuffers(conn))
+	retargetCachedPacketBuffers(conn)
 	var cancel context.CancelFunc
 	extended := conn
 	if session.rate != nil {
