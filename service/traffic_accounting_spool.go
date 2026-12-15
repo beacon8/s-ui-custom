@@ -296,7 +296,7 @@ func (s *trafficAccountingSpool) readInstallation(path string) (string, error) {
 		return "", fmt.Errorf("%w: installation file is oversized", ErrTrafficSpoolUnsafe)
 	}
 	raw := make([]byte, info.Size())
-	if _, err := f.Read(raw); err != nil {
+	if _, err := io.ReadFull(f, raw); err != nil {
 		return "", err
 	}
 	id := strings.TrimSpace(string(raw))
@@ -346,7 +346,7 @@ func (s *trafficAccountingSpool) loadLedger() (*trafficSpoolLedger, error) {
 		return nil, fmt.Errorf("%w: ledger file has invalid size", ErrTrafficSpoolUnsafe)
 	}
 	raw := make([]byte, info.Size())
-	if _, err := f.Read(raw); err != nil {
+	if _, err := io.ReadFull(f, raw); err != nil {
 		return nil, err
 	}
 	var ledger trafficSpoolLedger
@@ -597,7 +597,7 @@ func (s *trafficAccountingSpool) readEntryFile(path string) (*trafficSpoolEntry,
 		return nil, 0, fmt.Errorf("%w: entry size %d exceeds limit or is empty", ErrTrafficEntryCorrupt, info.Size())
 	}
 	raw := make([]byte, info.Size())
-	if _, err := f.Read(raw); err != nil {
+	if _, err := io.ReadFull(f, raw); err != nil {
 		return nil, 0, fmt.Errorf("%w: read entry: %v", ErrTrafficEntryCorrupt, err)
 	}
 	var entry trafficSpoolEntry
@@ -632,9 +632,12 @@ func (s *trafficAccountingSpool) loadEntriesWithLedger(ledger *trafficSpoolLedge
 	}
 	names := make([]string, 0, len(dirEntries))
 	for _, item := range dirEntries {
-		if item.IsDir() || !strings.HasSuffix(item.Name(), trafficSpoolEntrySuffix) {
+		if !strings.HasSuffix(item.Name(), trafficSpoolEntrySuffix) {
 			continue
 		}
+		// Anything carrying the persistent entry suffix must be inspected as
+		// an entry even if it is a directory/symlink; never treat a bad type as
+		// an empty queue.
 		names = append(names, item.Name())
 	}
 	sort.Strings(names)
@@ -770,12 +773,15 @@ func (s *trafficAccountingSpool) checkQueueCapacity(newBytes int64) error {
 	count := 0
 	var total int64
 	for _, item := range dirEntries {
-		if item.IsDir() || !strings.HasSuffix(item.Name(), trafficSpoolEntrySuffix) {
+		if !strings.HasSuffix(item.Name(), trafficSpoolEntrySuffix) {
 			continue
 		}
-		info, err := item.Info()
+		info, err := os.Lstat(filepath.Join(s.pendingDir, item.Name()))
 		if err != nil {
 			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: pending path %s is not a regular file", ErrTrafficSpoolUnsafe, item.Name())
 		}
 		count++
 		total += info.Size()
