@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/alireza0/s-ui/database/model"
@@ -234,7 +235,14 @@ func PreflightEgressBindings(db *gorm.DB) (*DataMigrationReport, []EgressBinding
 					addConflict("warning", "outbound_conflict", item.ClientID, outbound.ID, "outboundId", "outbound is already bound to another client", 1)
 					continue
 				}
-				_, reason, ok := ExclusiveRouteRule(route.Rules, currentName, item.OutboundTag)
+				finalTag := ""
+				var finalRaw json.RawMessage
+				if raw, okFinal := route.Route["final"]; okFinal {
+					_ = json.Unmarshal(raw, &finalTag)
+				} else {
+					_ = finalRaw
+				}
+				_, reason, ok := ExclusiveRouteRule(route.Rules, strings.TrimSpace(finalTag), currentName, item.OutboundTag)
 				if !ok {
 					addConflict("warning", reason, item.ClientID, outbound.ID, "route", "route evidence does not prove an exclusive first-match route; old rules preserved", 1)
 					continue

@@ -180,9 +180,11 @@ func injectManagedRouteRules(db *gorm.DB, routeRaw json.RawMessage) (json.RawMes
 	return encodedRoute, nil
 }
 
-// stripManagedRouteRules removes exact generated rules owned by current
-// bindings before a full base-config save is stored. Unknown top-level keys
-// and manual rules are preserved raw.
+// stripManagedRouteRules removes the canonical generated managed block before
+// a full base-config save is stored. If a managed rule was moved out of the
+// leading block, duplicated, or partially removed, the save is rejected with an
+// explicit error instead of silently reordering the operator's rules. Unknown
+// top-level keys and manual rules are preserved raw.
 func stripManagedRouteRules(db *gorm.DB, data json.RawMessage) (json.RawMessage, error) {
 	rows, err := loadBindingRules(db)
 	if err != nil {
@@ -209,26 +211,67 @@ func stripManagedRouteRules(db *gorm.DB, data json.RawMessage) (json.RawMessage,
 			return nil, common.NewError("cannot read route rules: ", err.Error())
 		}
 	}
-	pairs := bindingPairSet(rows)
-	kept := make([]json.RawMessage, 0, len(rules))
-	removed := 0
+	expected := make(map[string]bool, len(rows))
+	owner := make(map[string]string, len(rows))
+	for _, row := range rows {
+		key := row.ClientName + "\x00" + row.OutboundTag
+		expected[key] = true
+		owner[key] = row.ClientName
+	}
+	hasManaged := false
 	for _, rule := range rules {
-		managed := false
-		for _, pair := range pairs {
-			if database.IsExactManagedRule(rule, pair[0], pair[1]) {
-				managed = true
+		if user, tag, ok := database.ExactManagedRulePair(rule); ok {
+			if expected[user+"\x00"+tag] {
+				hasManaged = true
 				break
 			}
 		}
-		if managed {
-			removed++
-			continue
-		}
-		kept = append(kept, rule)
 	}
-	if removed == 0 {
+	if !hasManaged {
 		return data, nil
 	}
+	insertAt := 0
+	for insertAt < len(rules) {
+		action, _, ok := database.RouteRuleSummary(rules[insertAt])
+		if !ok {
+			break
+		}
+		if action == "sniff" || action == "hijack-dns" {
+			insertAt++
+			continue
+		}
+		break
+	}
+	if insertAt+len(expected) > len(rules) {
+		return nil, common.NewError("the managed route block is incomplete or was moved; keep the generated auth_user rules together after sniff/hijack-dns")
+	}
+	seen := make(map[string]bool, len(expected))
+	for i := insertAt; i < insertAt+len(expected); i++ {
+		user, tag, ok := database.ExactManagedRulePair(rules[i])
+		if !ok {
+			return nil, common.NewErrorf("managed route rules were moved or modified at rule #%d; rebind through the exclusive binding instead of editing generated rules", i+1)
+		}
+		key := user + "\x00" + tag
+		if !expected[key] {
+			return nil, common.NewErrorf("managed route rule for client %q is not part of the current binding set (rule #%d)", user, i+1)
+		}
+		if seen[key] {
+			return nil, common.NewErrorf("duplicate managed route rule for client %q at rule #%d", user, i+1)
+		}
+		seen[key] = true
+	}
+	if len(seen) != len(expected) {
+		return nil, common.NewError("the managed route block is incomplete; all exclusive bindings must keep their generated rules together")
+	}
+	for i := insertAt + len(expected); i < len(rules); i++ {
+		user, tag, ok := database.ExactManagedRulePair(rules[i])
+		if ok && expected[user+"\x00"+tag] {
+			return nil, common.NewErrorf("managed route rule for client %q was moved after manual rules (rule #%d); update the binding instead", user, i+1)
+		}
+	}
+	kept := make([]json.RawMessage, 0, len(rules)-len(expected))
+	kept = append(kept, rules[:insertAt]...)
+	kept = append(kept, rules[insertAt+len(expected):]...)
 	encodedRules, err := json.Marshal(kept)
 	if err != nil {
 		return nil, err
@@ -246,51 +289,53 @@ func stripManagedRouteRules(db *gorm.DB, data json.RawMessage) (json.RawMessage,
 	return encoded, nil
 }
 
-// validateBindingsAgainstManualRules checks that no manual rule can shadow a
-// managed binding. Generated managed rules always precede manual rules, so a
-// rule that appears before them (for example an operator rule with action
-// sniff rewritten to route) is rejected explicitly rather than silently
-// changing behaviour.
-func validateBindingsAgainstManualRules(db *gorm.DB, routeRaw json.RawMessage) error {
+// validateBindingsAgainstManualRules rejects a config save that would break an
+// exclusive binding: a manual rule using a bound outbound tag, route.final
+// pointing at it, or a manual rule explicitly naming a bound client. Global
+// manual rules (domain/port/etc.) and rules for unbound users stay legal.
+func validateBindingsAgainstManualRules(db *gorm.DB, data json.RawMessage) error {
 	rows, err := loadBindingRules(db)
 	if err != nil || len(rows) == 0 {
 		return err
 	}
+	var config map[string]json.RawMessage
+	if err := json.Unmarshal(data, &config); err != nil {
+		return common.NewError("cannot read config: ", err.Error())
+	}
+	rawRoute, ok := config["route"]
+	if !ok || len(bytes.TrimSpace(rawRoute)) == 0 || bytes.Equal(bytes.TrimSpace(rawRoute), []byte("null")) {
+		return nil
+	}
 	var route struct {
 		Rules []json.RawMessage `json:"rules"`
+		Final string            `json:"final"`
 	}
-	if len(bytes.TrimSpace(routeRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(routeRaw), []byte("null")) {
-		if err := json.Unmarshal(routeRaw, &route); err != nil {
-			return common.NewError("cannot read route: ", err.Error())
-		}
+	if err := json.Unmarshal(rawRoute, &route); err != nil {
+		return common.NewError("cannot read route: ", err.Error())
 	}
-	// The generated block is inserted after leading sniff/hijack-dns actions.
-	insertAt := 0
-	for insertAt < len(route.Rules) {
-		var probe struct {
-			Action string `json:"action"`
+	tagOwner := make(map[string]string, len(rows))
+	for _, row := range rows {
+		tagOwner[row.OutboundTag] = row.ClientName
+	}
+	if owner, exists := tagOwner[strings.TrimSpace(route.Final)]; exists {
+		return common.NewErrorf("route.final %q is exclusively bound to client %q; change the binding or route.final before saving", route.Final, owner)
+	}
+	for i, raw := range route.Rules {
+		action, outbound, ok := database.RouteRuleSummary(raw)
+		if !ok {
+			return common.NewErrorf("manual rule #%d is not a JSON object", i+1)
 		}
-		if err := json.Unmarshal(route.Rules[insertAt], &probe); err != nil {
-			break
-		}
-		if probe.Action == "sniff" || probe.Action == "hijack-dns" {
-			insertAt++
+		if action != "" && action != "route" && action != "reject" {
 			continue
 		}
-		break
-	}
-	for _, row := range rows {
-		for i := 0; i < insertAt; i++ {
-			// Leading rules are sniff/hijack-dns by construction; anything that
-			// can route would break the managed precedence proof.
-			var object map[string]json.RawMessage
-			if json.Unmarshal(route.Rules[i], &object) != nil {
-				continue
+		if outbound != "" {
+			if owner, exists := tagOwner[outbound]; exists {
+				return common.NewErrorf("manual rule #%d references exclusively bound outbound %q of client %q; rebind or remove the binding first", i+1, outbound, owner)
 			}
-			var action string
-			_ = json.Unmarshal(object["action"], &action)
-			if action == "" || action == "route" || action == "reject" {
-				return common.NewErrorf("manual rule #%d changes routing precedence for bound client %q; update or remove the bound client before saving", i+1, row.ClientName)
+		}
+		for _, row := range rows {
+			if database.RouteRuleMentionsUser(raw, row.ClientName) {
+				return common.NewErrorf("manual rule #%d targets client %q whose egress is exclusively bound to %q; update the binding or remove the manual rule first", i+1, row.ClientName, row.OutboundTag)
 			}
 		}
 	}

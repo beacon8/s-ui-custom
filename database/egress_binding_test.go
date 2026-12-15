@@ -230,3 +230,58 @@ func TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes(t *testing.T
 		})
 	}
 }
+
+func TestEgressBindingPreflightRejectsSharedFinalAndEarlierReject(t *testing.T) {
+	for _, backend := range []string{config.DBSQLite, config.DBPostgres} {
+		t.Run(backend, func(t *testing.T) {
+			dsn, _ := buildIsolatedOldSample(t, backend)
+			raw := openRawOldDatabase(t, backend, dsn)
+			cfg := `{"route":{"final":"out-alice","rules":[
+				{"action":"sniff"},
+				{"protocol":["dns"],"action":"hijack-dns"},
+				{"auth_user":["alice"],"action":"route","outbound":"out-alice"},
+				{"auth_user":["bob"],"action":"reject"}
+			]}}`
+			if err := raw.Model(&model.Setting{}).Where("key = ?", "config").Update("value", cfg).Error; err != nil {
+				t.Fatal(err)
+			}
+			// Also add an import for bob whose earlier rule is a reject.
+			bobOut := &model.Outbound{Id: 23, Type: "socks", Tag: "out-bob", Options: json.RawMessage(`{"server":"203.0.113.23"}`)}
+			if err := raw.Create(bobOut).Error; err != nil {
+				t.Fatal(err)
+			}
+			bobBatch := &model.ImportBatch{Id: 2, BatchId: "imp-bob", Actor: "admin", IdemKey: "idem-bob", RequestHash: "h", Count: 1, Status: "applied", Request: "{}", Result: `{"items":[{"clientId":2,"clientName":"bob","outboundTag":"out-bob"}]}`}
+			if err := raw.Create(bobBatch).Error; err != nil {
+				t.Fatal(err)
+			}
+			// Bob's earlier rule is reject, not route to out-bob; exclusive route
+			// cannot be proven because the reject applies first.
+			sqlDB, _ := raw.DB()
+			_ = sqlDB.Close()
+			upgradeOldSample(t, backend, dsn)
+			defer closeDB(t)
+			db := database.GetDB()
+			var bindings []model.ClientEgressBinding
+			db.Find(&bindings)
+			if len(bindings) != 0 {
+				t.Fatalf("shared final / earlier reject must not bind: %+v", bindings)
+			}
+			var row model.Setting
+			db.Where("key = ?", "migration_02b_conflicts").First(&row)
+			var conflicts []database.DataConflict
+			_ = json.Unmarshal([]byte(row.Value), &conflicts)
+			kinds := map[string]bool{}
+			for _, c := range conflicts {
+				kinds[c.Kind] = true
+			}
+			if !kinds["outbound_shared"] || !kinds["route_override"] {
+				t.Fatalf("conflicts = %+v, want outbound_shared and route_override", conflicts)
+			}
+			var cfgRow model.Setting
+			db.Where("key = ?", "config").First(&cfgRow)
+			if !strings.Contains(cfgRow.Value, `"out-alice"`) || !strings.Contains(cfgRow.Value, `"reject"`) {
+				t.Fatalf("manual/final rules changed: %s", cfgRow.Value)
+			}
+		})
+	}
+}

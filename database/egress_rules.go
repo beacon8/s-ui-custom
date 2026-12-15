@@ -209,8 +209,11 @@ func ruleIsSimpleUserRoute(raw json.RawMessage, user, tag string) bool {
 // ExclusiveRouteRule proves that rule index idx is the first rule that can
 // route or reject any traffic of this user, and that it sends all of that
 // user's traffic to outboundTag. Any earlier conditional/overriding rule is a
-// conflict; conditional rules after it are unreachable for this user.
-func ExclusiveRouteRule(rules []json.RawMessage, user, outboundTag string) (int, string, bool) {
+// conflict; a shared route.final also breaks exclusivity.
+func ExclusiveRouteRule(rules []json.RawMessage, final, user, outboundTag string) (int, string, bool) {
+	if outboundTag != "" && final == outboundTag {
+		return -1, "outbound_shared", false
+	}
 	candidate := -1
 	for i, raw := range rules {
 		object, verdict, ok := decodeRouteRule(raw, user)
@@ -279,4 +282,92 @@ func ManagedRuleIndices(rules []json.RawMessage, user, outboundTag string) []int
 // the pair (used to strip managed rules before regenerating at config build).
 func IsExactManagedRule(raw json.RawMessage, user, outboundTag string) bool {
 	return ruleIsSimpleUserRoute(raw, user, outboundTag)
+}
+
+// RouteRuleSummary returns a rule's routing action and outbound without
+// exposing its condition details.
+func RouteRuleSummary(raw json.RawMessage) (action string, outbound string, ok bool) {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil {
+		return "", "", false
+	}
+	return ruleAction(object), ruleOutbound(object), true
+}
+
+// ExactManagedRulePair returns the single auth_user/outbound pair when raw is
+// exactly the generated managed rule signature, and ok=false otherwise.
+func ExactManagedRulePair(raw json.RawMessage) (user, outbound string, ok bool) {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil {
+		return "", "", false
+	}
+	action := ruleAction(object)
+	if action != "" && action != "route" {
+		return "", "", false
+	}
+	var ruleType string
+	_ = json.Unmarshal(object["type"], &ruleType)
+	if ruleType == "logical" {
+		return "", "", false
+	}
+	var invert bool
+	if json.Unmarshal(object["invert"], &invert) == nil && invert {
+		return "", "", false
+	}
+	for key := range object {
+		if key != "auth_user" && key != "action" && key != "outbound" {
+			return "", "", false
+		}
+	}
+	users, okUsers := jsonStringList(object["auth_user"])
+	if !okUsers || len(users) != 1 || users[0] == "" {
+		return "", "", false
+	}
+	tag := ruleOutbound(object)
+	if tag == "" {
+		return "", "", false
+	}
+	return users[0], tag, true
+}
+
+// RouteRuleMentionsUser reports whether a rule (including nested logical
+// rules) explicitly names the user in auth_user.
+func RouteRuleMentionsUser(raw json.RawMessage, user string) bool {
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return false
+	}
+	return valueMentionsUser(value, user)
+}
+
+func valueMentionsUser(value any, user string) bool {
+	switch typed := value.(type) {
+	case map[string]any:
+		for k, v := range typed {
+			if k == "auth_user" {
+				switch users := v.(type) {
+				case string:
+					if users == user {
+						return true
+					}
+				case []any:
+					for _, item := range users {
+						if name, ok := item.(string); ok && name == user {
+							return true
+						}
+					}
+				}
+			}
+			if valueMentionsUser(v, user) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range typed {
+			if valueMentionsUser(item, user) {
+				return true
+			}
+		}
+	}
+	return false
 }

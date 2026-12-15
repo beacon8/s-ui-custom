@@ -334,8 +334,10 @@ func TestBindingRenameReplaceDeleteAndManualPreservation(t *testing.T) {
 		routeMap["rules"], _ = json.Marshal(baseRules)
 		baseMap["route"], _ = json.Marshal(routeMap)
 		encodedBase, _ := json.Marshal(baseMap)
-		if _, err := (&ConfigService{}).Save("config", "edit", encodedBase, "", "admin", "panel.example"); err != nil {
-			t.Fatalf("save manual reference: %v", err)
+		// Simulate a legacy/manual config row created outside the new save guard:
+		// client deletion must still conservatively keep a referenced outbound.
+		if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encodedBase)).Error; err != nil {
+			t.Fatal(err)
 		}
 		tx = db.Begin()
 		_, changed, err := (&ClientService{}).DeleteClients(tx, []uint{itemB.ClientID})
@@ -607,6 +609,148 @@ func TestBindingSurvivesOutboundTagRename(t *testing.T) {
 		addresses, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{item.ClientName})
 		if err != nil || addresses.Users[item.ClientName].Outbound != "out-renamed" || addresses.Users[item.ClientName].Address != "203.0.2.40" {
 			t.Fatalf("address after tag rename = %+v %v", addresses, err)
+		}
+	})
+}
+
+func TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = nil
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		applyImportCore = nil
+		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.50:1080:u:p"), "admin", "config-guard", "panel.example")
+		if ierr != nil {
+			t.Fatalf("import: %+v", ierr)
+		}
+		item := res.Items[0]
+		// Use manual-only stored config as the starting point; Save("config")
+		// stores the base config (managed rules are generated on build).
+		stored := model.Setting{}
+		db.Where("key = ?", "config").First(&stored)
+		baseRaw := stored.Value
+		rawEffective, err := (&ConfigService{}).GetConfig("")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		trySave := func(payload any) error {
+			encoded, _ := json.Marshal(payload)
+			_, err := (&ConfigService{}).Save("config", "edit", encoded, "", "admin", "panel.example")
+			return err
+		}
+		assertUnchanged := func() {
+			row := model.Setting{}
+			db.Where("key = ?", "config").First(&row)
+			if row.Value != baseRaw {
+				t.Fatalf("rejected save changed stored config:\n%s", row.Value)
+			}
+			eff, err := (&ConfigService{}).GetConfig("")
+			if err != nil || string(*eff) != string(*rawEffective) {
+				t.Fatalf("rejected save changed effective config: %v", err)
+			}
+		}
+
+		var cfg map[string]any
+		_ = json.Unmarshal([]byte(baseRaw), &cfg)
+		route, _ := cfg["route"].(map[string]any)
+		rules, _ := route["rules"].([]any)
+
+		// 1) route.final points at the exclusively bound outbound.
+		sharedFinal := map[string]any{"route": map[string]any{"final": item.OutboundTag, "rules": rules}}
+		if err := trySave(sharedFinal); err == nil || !strings.Contains(err.Error(), "route.final") {
+			t.Fatalf("shared final err = %v", err)
+		}
+		assertUnchanged()
+
+		// 2) another user's manual rule claims the bound outbound tag.
+		otherUser := map[string]any{"route": map[string]any{"final": "direct", "rules": append(append([]any{}, rules...), map[string]any{
+			"auth_user": []string{"someone-else"}, "action": "route", "outbound": item.OutboundTag,
+		})}}
+		if err := trySave(otherUser); err == nil || !strings.Contains(err.Error(), "exclusively bound outbound") {
+			t.Fatalf("shared outbound rule err = %v", err)
+		}
+		assertUnchanged()
+
+		// 3) manual rule explicitly names the bound client.
+		userRule := map[string]any{"route": map[string]any{"final": "direct", "rules": append(append([]any{}, rules...), map[string]any{
+			"auth_user": []string{item.ClientName}, "action": "route", "outbound": "direct",
+		})}}
+		if err := trySave(userRule); err == nil || !strings.Contains(err.Error(), "targets client") {
+			t.Fatalf("bound user manual rule err = %v", err)
+		}
+		assertUnchanged()
+
+		// 4) Saving the effective config and moving the managed rule after a
+		// manual rule must be rejected instead of silently moved back.
+		var effectiveMap map[string]any
+		_ = json.Unmarshal(*rawEffective, &effectiveMap)
+		effRoute := effectiveMap["route"].(map[string]any)
+		effRules := effRoute["rules"].([]any)
+		manual := map[string]any{"domain_suffix": []string{"moved.example"}, "action": "route", "outbound": "direct"}
+		moved := append([]any{}, effRules...)
+		// Find the managed rule index and move it to the end.
+		managedIdx := -1
+		for i, r := range moved {
+			rm, _ := r.(map[string]any)
+			if rm != nil && rm["outbound"] == item.OutboundTag {
+				if _, ok := rm["auth_user"]; ok {
+					managedIdx = i
+					break
+				}
+			}
+		}
+		if managedIdx < 0 {
+			t.Fatalf("generated managed rule not found in effective config: %v", effRules)
+		}
+		rule := moved[managedIdx]
+		moved = append(append(append([]any{}, moved[:managedIdx]...), moved[managedIdx+1:]...), manual, rule)
+		sharedEffective := map[string]any{"route": map[string]any{"final": "direct", "rules": moved}}
+		if err := trySave(sharedEffective); err == nil || !strings.Contains(err.Error(), "moved") && !strings.Contains(err.Error(), "managed route") {
+			t.Fatalf("moved managed rule err = %v", err)
+		}
+		assertUnchanged()
+
+		// 5) Editing the generated managed rule's outbound is also rejected.
+		modified := map[string]any{"route": map[string]any{"final": "direct", "rules": append(append([]any{}, rules...), map[string]any{
+			"auth_user": []string{item.ClientName}, "action": "route", "outbound": "direct",
+		})}}
+		if err := trySave(modified); err == nil || !strings.Contains(err.Error(), "targets client") {
+			t.Fatalf("modified managed rule err = %v", err)
+		}
+		assertUnchanged()
+
+		// 6) A valid global manual rule not sharing the bound outbound saves.
+		valid := map[string]any{"route": map[string]any{"final": "direct", "rules": append(append([]any{}, rules...), map[string]any{
+			"domain_suffix": []string{"valid.example"}, "action": "route", "outbound": "direct",
+		})}}
+		if err := trySave(valid); err != nil {
+			t.Fatalf("valid manual rule rejected: %v", err)
+		}
+		// Effective config now contains the manual rule and still exactly one
+		// managed rule for the client.
+		after, _ := (&ConfigService{}).GetConfig("")
+		if !strings.Contains(string(*after), "valid.example") {
+			t.Fatalf("valid manual rule missing from effective config")
+		}
+		matches := 0
+		for _, line := range strings.Split(string(*after), `"auth_user"`) {
+			_ = line
+		}
+		var afterSB struct {
+			Route struct {
+				Rules []json.RawMessage `json:"rules"`
+			} `json:"route"`
+		}
+		_ = json.Unmarshal(*after, &afterSB)
+		for _, raw := range afterSB.Route.Rules {
+			if database.RouteRuleMentionsUser(raw, item.ClientName) {
+				matches++
+			}
+		}
+		if matches != 1 {
+			t.Fatalf("managed rules for bound client = %d, want 1", matches)
 		}
 	})
 }

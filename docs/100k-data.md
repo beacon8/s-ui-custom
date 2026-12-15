@@ -100,3 +100,9 @@
 ### 02B 审核返修：受管出站删除安全（独立提交）
 
 - 复现：旧实现先 `corePtr.RemoveOutbound(tag)` 再清理 binding/outbound；配置有 `route.final="direct"` 时，仍可认证的受管客户会回落到默认 direct，无阻断。`TestExplicitOutboundDeleteAndRecreateDoesNotInheritBinding` 已改为先断言拒绝：错误包含 `exclusively bound`、事务回滚后 outbound/binding/有效配置字节不变、地址快捷查询仍为该客户独占出口；再经删除客户的安全路径清理，随后同 tag 重建无绑定/无受管路由，未绑定手工出站仍可删除。双库通过。
+
+### 02B 审核返修：配置保存校验与 route.final/共享出口（独立提交）
+
+- 修复 `validateBindingsAgainstManualRules` 曾把整份 config 误当 `route.rules` 解码、且只检查 sniff/hijack 前缀导致永远无法命中 route/reject 的问题：现在解析 `config.route.rules` 与 `route.final`，在事务内拒绝以下变更并回滚：`route.final` 指向独占绑定出站、其他用户手工规则引用独占出站 tag、手工/逻辑规则显式点名独占客户、移动/修改/部分删除生成的受管规则块。拒绝时返回明确错误，stored 与有效配置保持原样。
+- `stripManagedRouteRules` 要求受管规则块完整且紧接 sniff/hijack-dns 前缀，检测重复/缺失/被移动到手工规则之后；不再静默重排或丢弃操作者规则。合法全局手工规则（domain 等）与其他未绑定用户规则仍保留。
+- 迁移预检 `ExclusiveRouteRule` 增加 `route.final` 检查（final 占用专属 tag 判 `outbound_shared`），保留受管前条件拒绝/优先级冲突 `route_override` / `conditional_or_priority_conflict`；测试 `TestEgressBindingPreflightRejectsSharedFinalAndEarlierReject` 与 `TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound` 双库通过。客户端删除时若存在旧手工引用仍保守保留出站（测试改为直接构造历史配置行以覆盖该路径）。
