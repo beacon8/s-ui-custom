@@ -51,3 +51,25 @@
 - 回归与构建：`go test ./sub -count=1`（订阅整包，双库）PASS；`go test -race ./sub -run 'TestV1Integration' -count=1` PASS；`database` 旧库升级/复合键 >500 恢复 PASS；`service` 02A 投影 PASS；`go build ./...` PASS；`go vet ./sub ./service ./database` PASS；`git diff --check` PASS。证据日志在 `tmp/v1-evidence/green_*.log`（忽略目录）。
 - 未发现产品失败或夹具错误，未弱化断言、未改生产逻辑。V1 绿灯终点 bundle 保存于 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v1-<最终短SHA>/`，包含以 `refs/heads/beacon8/sui100k-integration` 引用的完整分支 bundle 与 `git bundle verify`/SHA256 校验记录。
 - 未测：真实协议流量、5 万/10 万规模、Linux 安装/升级链路、前端构建、真实公网出口、全仓 `go test ./...`（均超出本轮 V1 范围或需额外环境）；未合入 main、未推送/发布/打标签。
+
+## V2/V3 联合候选首轮基线（8b89dd5）
+
+- 合并：干净起点 `c0d4043` 上按精确链核验并 `git merge --no-ff --no-edit 77e5b11763854ed25597e1a11c6ccaaa302edfd2`，合并提交 `8b89dd5c5ad4ccb7e61ed6d5f7cd711435e688eb`；2A/订阅祖先保留，无 sessions/dbadmin/02D。候选仍为联合候选，已有已知规模缺陷退回 data，不标记最终通过。
+- 新增：`service/integration_02b_egress_test.go`、`sub/integration_02c_usage_test.go`（独立于原单元测试；只使用回环自建 SOCKS/echo mock，不访问真实外部）。
+- 两库环境同上（SQLite 临时库 + 本树私有 Unix socket PG17 禁 TCP `tmp/v1pg/sock:55439`）；原始日志：`tmp/v1-evidence/v2v3_service_baseline.log`、`v3_sub_baseline.log`、`v3_sub_full_baseline.log`、`v3_sub_v1_baseline.log` 与 `v2_page.log`。
+
+### V2（02B 出口）结果
+
+- 正向通过（两库）：真实 `ImportService.Import` 两个受管用户 + `ClientService.Save` 未受管用户；GetConfig 出站/首条有效规则/重复构建不重复；地址页 `binding` 与手工 `split`/`reject`/优先级候选；冲突保存回滚（final 指向绑定出口、他用户规则引用绑定出口、规则点名绑定用户）、导入冲突整批回滚、删除仍绑定出口拒绝；改名保绑定、删除后同名重建与同 tag 出站重建不继承；`ReplaceServers` 单用户改地址不影响他人。真实回环核心路由：受管 A/B 分别经 mock SOCKS 出口得到 `EXIT-A`/`EXIT-B`，未受管共享 final `direct` 经本地 echo 得到 `DIRECT-ECHO`，`reject` 无数据；替换 B 地址后第二次启动核心实测 A→`EXIT-A`、B→`EXIT-C`。50 受管页 SQL=1（10 人=1），混合页 SQL=8 且条件用户保持 `split` 候选。
+- 独立复现红灯（两库，保留真实失败）：
+  1. `new` 带既有客户 ID 被接受，原名称被覆盖为 `iv2-id-hijack`，原绑定与用量仍挂在原 ID（身份/出口/用量劫持）。
+  2. `new` 带显式未用 ID `90001` 被接受并写入该主键。
+  3. 无 `route.final` 时删除默认 `direct` 后，首个剩余出站为独占绑定 `out-IV2DEF-001`，未受管用户地址解析落到该独占出口（隐式默认共享）。
+- 其余实测：`client.go` 与 `egress_binding_02b_test.go` 的已知 `-race` 由规划另交 data，本轮未重复排查、未改原断言。
+
+### V3（02C 用量）结果
+
+- 服务端两库通过：旧值 `30/40 + 70/80 → total 100/120 base 70/80`，旧列污染不覆盖，真实前端重置信号推进基线，`+7` 后当前 7/累计 107 历史 100；stats 提交失败错误传播、按稳定 ID 保留 pending，改名/同名重建失败重试后旧量不丢且不转给新 ID；`.suibak` 恢复（排除 stats 仍保留 `client_usage`）与绑定/序列恢复均通过。
+- 订阅独立用例 `TestIntegrationV3SubscriptionUsageCoherence`：验证管理读取、组/个人服务投影一致，旧列污染不覆盖，视图 `/sub/view/c/<code>` 的 `online_at` 来自 `client_usage`，正文与 Header 维持原协议不含流量。**基线 8b89dd5 上该用例通过但基于旧行为（纯用量变化触发重渲染）**；按最新合同，待精确订阅适配合入后将两处断言修正为“只变用量时热请求 Hits 增加且 Renders 不增加，正文/Header 不变”，并保留渲染依赖变化/过期/撤权首请求生效的既有断言。
+- 订阅整包基线：`go test ./sub -count=1` 仅旧断言 `TestSubscriptionBatchMatrixOnBothBackends` 双库 FAIL：组冷 SQL 10/100/1000 = `8/8/14`、个人 `7`，旧 `+5` 增长断言失败；原 V1 用例 `TestV1Integration*` 双库保持 PASS。旧测试未修改，等待授权合入精确订阅终点 53d9c7c 后复验。
+- 未测：sessions 身份采集/持久重放、5 万/10 万规模、真实协议/公网出口、Linux 安装/升级、前端构建；未合 main/未推送/未发布/未打标签。

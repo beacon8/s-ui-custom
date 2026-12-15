@@ -74,3 +74,32 @@ git diff --check                                               # PASS
 1. 上一轮记录“协调者在回答前停止且无在跑 worker”已过时且不准确：当时 subs 与 data 仍在开发，并非无在跑 worker；本轮已收到规划核验通过的唯一适配 SHA `857df74...` 并完成双库绿灯复验。
 2. 本 V1 终点未合入 main、未推送、未发布、未打标签；保留实际分支与历史合并。
 3. 未测（V1 范围外）：真实协议连接、5 万/10 万压测、Linux 安装/升级链路、前端构建、端到端公网出口，以及全仓 `go test ./...`（本轮完成订阅整包、相关 `database`/`service` 定向用例、`go build ./...` 与 race 定向检查）。
+
+## V2/V3 联合候选首轮基线（8b89dd5，未放行）
+
+- 基线：`8b89dd5c5ad4ccb7e61ed6d5f7cd711435e688eb`（`c0d4043` 上按精确链 `4e839a8 → da5d104 → 9e19fc6 → 3bb8258 → 84131d1 → ffc1cb2 → 77e5b11` 用 `merge --no-ff` 合入 `77e5b11`；无 sessions/dbadmin/02D）。当前仅联合候选，存在已知规模缺陷与下列红灯，**不是最终验收通过**。
+- 新增独立用例：`service/integration_02b_egress_test.go`、`sub/integration_02c_usage_test.go`；未改生产代码、已有测试或其他工作树。
+- 环境：隔离 SQLite + 本树私有 Unix socket PG17（`tmp/v1pg/sock:55439`，`listen_addresses=''` 禁 TCP），`SUI_TEST_PG_DSN=postgres://yuzai@localhost:55439/postgres?host=$PWD/tmp/v1pg/sock&sslmode=disable`。
+
+### 首轮实测（两库分列，日志 `tmp/v1-evidence/*baseline*.log`）
+
+| 套件 | SQLite | PostgreSQL | 说明 |
+|---|---|---|---|
+| `go test ./service -run 'TestIntegrationV2\|TestIntegrationV3'` | 正向用例 PASS；3 个缺陷复现 FAIL | 同 SQLite | 真实保存/导入、回环 mock 出口核心路由、地址页 SQL、02C 旧值/重置/+7/旧列/失败重试/备份恢复均实测 |
+| `TestIntegrationV2ManagedEgressLifecycle` | PASS | PASS | 真实 import 2 受管 + Save 3 未受管；零外网回环 mock SOCKS 出口实测核心路由：受管 A→EXIT-A、B→EXIT-B，共享 final direct 下未受管→DIRECT-ECHO，`reject` 无数据；ReplaceServers 后第二次回环核心实测仅 B→EXIT-C、A 仍 EXIT-A；顺序/条件 split/优先级/冲突回滚/禁止删除仍绑定出口/改名/同名重建均通过 |
+| `TestIntegrationV2PageSQLAndMixedSemantics` | PASS | PASS | 50 受管页冷查询 SQL=1（10 人=1，两库相同），无 inbounds/tls/services/endpoints 全配置查询；混合页 SQL=8，受管仍 `binding`，未受管条件用户保留 `split` 候选 `[page-manual direct]` 不误标绑定 |
+| `TestIntegrationV2ReproNewWithExistingIDBypass` | FAIL | FAIL | `ClientService.Save(new)` 携已有 `id=1` 被接受：原客户名 `IV2ID-001` → `iv2-id-hijack`，原 `binding outbound=2` 保留，原用量 `total_up=50` 保留，形成身份/绑定/用量劫持（红灯） |
+| `TestIntegrationV2ReproNewWithExplicitUnusedID` | FAIL | FAIL | `Save(new)` 携显式未用 `id=90001` 被接受并落库 id=90001；客户稳定主键未由服务端分配（红灯） |
+| `TestIntegrationV2ReproImplicitDefaultSharedBound` | FAIL | FAIL | `route.final` 未设且删除默认 `direct` 后，首个出站为独占绑定 `out-IV2DEF-001`；未受管 `iv2-loose` 地址解析落到该独占出口（reason=final），隐式默认共享未拦截（红灯） |
+| `TestIntegrationV3UsageLegacyResetGrowthOldColumns` | PASS | PASS | 旧值 `70/80 + 30/40 → total 100/120 base 70/80`；旧列污染 555/666/777/888/999 不覆盖；前端重置信号 → base=total、cycle=1；`+7` → up=7/totalUp=100；旧列未被写回 |
+| `TestIntegrationV3StatsCommitFailureRetryIdentity` | PASS | PASS | 注入 commit 失败返回错误且用量/stats 不落库、pending 按稳定 ID 保留；期间改名 alice、删除并同名重建 bob、新增 charlie；重试后 alice=139（130+9），新 bob 仅 11，旧 bob 无行，charlie=13，管理/订阅投影一致 |
+| `TestIntegrationV2V3BackupRestoreBindingsUsage` | PASS | PASS | `.suibak` 排除 `stats` 后 manifest 仍含 `client_egress_bindings=2`、`client_usage>=3`；恢复后绑定/用量（total 107/base 100/cycle 1）/有效受管路由/地址投影/序列全部恢复 |
+| `go test ./sub -run TestV1Integration` | PASS | PASS | 原 V1 三个用例保持不变，双库通过 |
+| `go test ./sub -run TestIntegrationV3SubscriptionUsageCoherence` | PASS（基线旧行为） | PASS（基线旧行为） | 原测试在 8b89dd5 上通过：旧实现把用量纳入渲染键，纯用量变化时发生重渲染；该断言与 08 合同不符，待订阅适配合入后改为热请求 Hits 增加且 Renders 不增加（正文/Header 不变且不含用量，管理/组/个人投影与视图 online_at 更新） |
+| `go test ./sub -count=1`（订阅整包） | FAIL | FAIL | 仅旧断言 `TestSubscriptionBatchMatrixOnBothBackends` 失败：10/100/1000 组冷 SQL 实际 `8/8/14`（个人 7），旧 `+5` 增长断言失败；其余现有用例与本轮新增 V1/V3 用例通过 |
+
+### 结论与下一步
+
+1. V2 独立复现确认「`new` 带 ID 劫持既有客户/绑定/用量」「`new` 带显式主键落库」「隐式默认（无 final 时首出站为独占绑定）泄漏」三项真实红灯，已保留用例与证据，待 data 返修；不弱化断言。
+2. V3 服务端旧值/重置/增长/失败重试/提交错误/旧列不覆盖/备份恢复均双库通过；订阅基线同步保留，待精确订阅适配后按合同修正自身用例断言并复验订阅整包。
+3. 未测：真实公网出口/真实协议外联、5 万/10 万规模、Linux 安装/升级、前端构建、sessions 身份采集与持久重放；候选未放行，未合 main、未推送/发布/打标签。
