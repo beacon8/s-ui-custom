@@ -75,6 +75,9 @@ func (h *Inbound) PrepareRebuild(users []option.VLESSUser, identities *identity.
 		identities = h.identities.Acquire()
 	}
 	next, retired := h.service.prepareRebuild(users, identities, nil)
+	if next == nil {
+		return nil, nil
+	}
 	return &RebuildPlan{
 		tag:        h.Tag(),
 		snapshot:   next,

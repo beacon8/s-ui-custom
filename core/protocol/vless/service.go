@@ -50,6 +50,8 @@ type authSnapshot struct {
 // or public errors. Non-auth protocol/read errors keep their own diagnostics.
 var errVLESSAuthRejected = E.New("vless authentication rejected")
 
+var errVLESSAuthSealed = E.New("vless inbound authentication table is sealed for structural handover")
+
 // updateHooks is unexported test instrumentation for deterministic barriers;
 // production UpdateUsers always passes nil and takes no hooks.
 type updateHooks struct {
@@ -71,6 +73,7 @@ type service struct {
 	mu           sync.Mutex
 	snapshot     atomic.Pointer[authSnapshot]
 	pendingStale []*identity.AuthGeneration
+	sealed       bool
 }
 
 func newService(logger logger.Logger, handler singvless.Handler, inbound string, identities *identity.Registry) *service {
@@ -101,6 +104,9 @@ func (s *service) updateUsers(users []option.VLESSUser, hooks *updateHooks) erro
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.sealed {
+		return errVLESSAuthSealed
+	}
 	identities := s.identities.Acquire()
 	oldSnapshot := s.snapshot.Load()
 	var oldByUUID map[[16]byte]authRecord
@@ -196,6 +202,9 @@ func buildTargetSnapshot(users []option.VLESSUser, identities *identity.Snapshot
 func (s *service) prepareRebuild(users []option.VLESSUser, identities *identity.Snapshot, afterFirst func()) (*authSnapshot, []*identity.AuthGeneration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.sealed {
+		return nil, nil
+	}
 	oldSnapshot := s.snapshot.Load()
 	var oldByUUID map[[16]byte]authRecord
 	if oldSnapshot != nil {
@@ -215,6 +224,7 @@ func (s *service) prepareRebuild(users []option.VLESSUser, identities *identity.
 	}
 	s.pendingStale = nil
 	s.snapshot.Store(&authSnapshot{byUUID: map[[16]byte]authRecord{}})
+	s.sealed = true
 	return next, retired
 }
 
@@ -238,6 +248,7 @@ func (s *service) retireAllGenerations() []*identity.AuthGeneration {
 	}
 	s.pendingStale = nil
 	s.snapshot.Store(&authSnapshot{byUUID: map[[16]byte]authRecord{}})
+	s.sealed = true
 	return retired
 }
 
@@ -245,6 +256,7 @@ func (s *service) adoptSnapshot(snapshot *authSnapshot) {
 	s.mu.Lock()
 	s.snapshot.Store(snapshot)
 	s.pendingStale = nil
+	s.sealed = false
 	s.mu.Unlock()
 }
 
