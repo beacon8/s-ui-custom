@@ -139,10 +139,10 @@ SUI_CLIENT_PAGE_SCALE=10000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/po
 
 | 后端 | 50 行样例（120 个样本） | 全用例 P50 / P95 / P99 | 每页 SQL | 响应字节 | 计划摘要 |
 |---|---|---|---|---|---|
-| SQLite | 首/中/末、name、volume desc、onlineAt desc、address asc、q 过滤 | `4.385ms / 7.490ms / 7.586ms` | 7（address 排序 8） | 36,448–36,973 B | `SCAN clients` / 左连接 `SEARCH client_usage USING INTEGER PRIMARY KEY` / `USE TEMP B-TREE FOR ORDER BY`；无每行相关子查询 |
-| PostgreSQL | 同上 | `6.437ms / 17.270ms / 17.340ms` | 7（address 排序 8） | 36,448–36,973 B | overview：`Aggregate -> Seq Scan on clients`；volume 排序：`Hash Right Join (client_usage cu)` + `Sort` + `Limit`；无相关子查询 |
+| SQLite | 首/中/末、name、volume desc、onlineAt desc、address asc、q 过滤 | `4.327ms / 7.560ms / 7.724ms` | 7（address 排序 8） | 36,448–36,973 B | `SCAN clients` / 左连接 `SEARCH client_usage USING INTEGER PRIMARY KEY` / `USE TEMP B-TREE FOR ORDER BY`；无每行相关子查询 |
+| PostgreSQL | 同上 | `6.833ms / 17.934ms / 18.694ms` | 7（address 排序 8） | 36,448–36,973 B | overview：`Aggregate -> Seq Scan on clients`；volume 排序：`Hash Right Join (client_usage cu)` + `Sort` + `Limit`；无相关子查询 |
 
-- 分 case 范围：SQLite P95 2.08–7.64 ms；PostgreSQL P95 2.84–17.34 ms（address 排序最慢，10k 合成含 10k 绑定出站仍 P95 17.3ms；PG onlineAt-desc 次之 11.28ms）。目标 P95 ≤250ms 目前仅 10k 合成、未到 50k/100k；50k/100k 门控计划需运行 `SUI_CLIENT_PAGE_SCALE=50000/100000`（本线只做定向 10k，不声称大矩阵通过）。
+- 分 case 范围：SQLite P95 2.04–7.85 ms；PostgreSQL P95 3.54–24.71 ms（address 排序最慢，10k 合成含 10k 绑定出站 P95 24.7ms；PG last-volume 次之 9.57ms）。目标 P95 ≤250ms 目前仅 10k 合成、未到 50k/100k；50k/100k 门控计划需运行 `SUI_CLIENT_PAGE_SCALE=50000/100000`（本线只做定向 10k，不声称大矩阵通过）。
 - 该探针也覆盖 `address` 全绑定全局排序游标、跨页 `filter-q`、`volume`/`onlineAt` 排序，并打印 SQL 计划；当前 10k 下每页 SQL 恒 7/8，不随页大小增长。
 
 ### 1 / 100 / 1000 合成批对照（门控）
@@ -156,10 +156,10 @@ SUI_CLIENT_BATCH_SCALE=1000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/po
 
 | 后端 | target=1 | target=100 | target=1000 | 50 行分页 P50/P95 |
 |---|---|---|---|---|
-| SQLite | matched/changed 1/1，SQL 7，53 B，~0.58ms | 100/100，SQL 7，57 B，~0.67ms | 1000/1000，SQL 17，59 B，~4.53ms | ~0.73ms / 1.09ms |
-| PostgreSQL | 1/1，SQL 7，53 B，~1.06ms | 100/100，SQL 7，57 B，~1.22ms | 1000/1000，SQL 17，59 B，~6.86ms | ~1.13ms / 1.39ms |
+| SQLite | matched/changed 1/1，SQL 6，53 B，~2.96ms | 100/100，SQL 6，57 B，~0.66ms | 1000/1000，SQL 14，59 B，~4.17ms | ~0.87ms / 1.26ms |
+| PostgreSQL | 1/1，SQL 6，53 B，~0.99ms | 100/100，SQL 6，57 B，~1.15ms | 1000/1000，SQL 14，59 B，~6.48ms | ~1.12ms / 1.51ms |
 
-- 批量 SQL 按分块增长：1/100 各 7 条（含幂等查询、存在性分块、单条 UPDATE、审计、幂等写入），1000 条 17 条（客户端 ID 分 7 个 400 块校验 + 7 个 150 块 UPDATE 等），响应字节 53–59 B；无逐人 SELECT/Save、无逐人旧入口调用。
+- 批量 SQL 按分块增长：1/100 各 6 条（含幂等查询、单次遍目标校验/锁行、单条 UPDATE、审计、幂等写入），1000 条 14 条（客户端 ID 分 3 个 400 块锁定校验 + 7 个 150 块 UPDATE 等），响应字节 53–59 B；无逐人 SELECT/Save、无逐人旧入口调用。
 - 1/100/1000 为合成小样对照，不代表 50k/100k 全量矩阵；门控大矩阵另排。
 
 ### 定向竞态/构建/校验
