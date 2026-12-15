@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -34,6 +33,9 @@ func (s *SubService) getSubs(subId string, transform func([]string) []string) (*
 // client. Group and personal token routes use it too, so all three paths share
 // the same enable/disabled-inbound/encoding rules.
 func (s *SubService) getSubsForClient(client *model.Client, transform func([]string) []string) (*string, []string, error) {
+	if service.SubscriptionClientExpired(client, subscriptionNowUnix()) {
+		return nil, nil, common.NewError("subscription not found")
+	}
 	linksArray, err := s.getClientLinks(client)
 	if err != nil {
 		return nil, nil, err
@@ -102,6 +104,9 @@ func (j *SubService) getClientBySubId(subId string) (*model.Client, error) {
 	if legacySubscriptionBlocked(client) {
 		return nil, common.NewError("this client uses a protected subscription link")
 	}
+	if service.SubscriptionClientExpired(client, subscriptionNowUnix()) {
+		return nil, common.NewError("this client subscription has expired")
+	}
 	return client, nil
 }
 
@@ -112,6 +117,9 @@ func (j *SubService) getClientByID(id uint) (*model.Client, error) {
 	client := &model.Client{}
 	if err := db.Model(model.Client{}).Where("enable = true and id = ?", id).First(client).Error; err != nil {
 		return nil, err
+	}
+	if service.SubscriptionClientExpired(client, subscriptionNowUnix()) {
+		return nil, common.NewError("this client subscription has expired")
 	}
 	return client, nil
 }
@@ -136,7 +144,7 @@ func (s *SubService) getClientHeaders(client *model.Client) []string {
 }
 
 func (s *SubService) getClientInfo(c *model.Client) string {
-	now := time.Now().Unix()
+	now := subscriptionNowUnix()
 
 	var result []string
 	// Traffic is intentionally absent: customer-facing names and subscription

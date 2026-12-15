@@ -50,12 +50,16 @@ func (s *GroupSubService) GroupContent(subID, token, format string) (*string, []
 	if err != nil || group.Revoked {
 		return nil, nil, common.NewError("subscription not found")
 	}
-	batch, err := service.LoadSubscriptionGroupBatch(database.GetDB(), group)
+	now := subscriptionNowUnix()
+	batch, err := service.LoadSubscriptionGroupBatchAt(database.GetDB(), group, now)
 	if err != nil {
 		return nil, nil, err
 	}
+	if len(batch.Clients) == 0 && batch.ExpiredClients > 0 {
+		return nil, nil, common.NewError("subscription not found")
+	}
 	snapshot := newSubscriptionRenderSnapshot(batch, 0)
-	key := subscriptionRenderKey("group:"+strconv.FormatUint(uint64(group.Id), 10), format, snapshot)
+	key := subscriptionRenderKey("group:"+strconv.FormatUint(uint64(group.Id), 10), format, snapshot, now)
 	return subscriptionCache.getOrRender(key, func() (*string, []string, error) {
 		return s.renderGroupContent(snapshot, format)
 	})
@@ -142,7 +146,8 @@ func (s *GroupSubService) PersonalContent(subID, token, format string) (*string,
 	if err != nil || member.Revoked {
 		return nil, nil, common.NewError("subscription not found")
 	}
-	batch, err := service.LoadSubscriptionMemberBatch(database.GetDB(), member)
+	now := subscriptionNowUnix()
+	batch, err := service.LoadSubscriptionMemberBatchAt(database.GetDB(), member, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -151,6 +156,7 @@ func (s *GroupSubService) PersonalContent(subID, token, format string) (*string,
 		"member:"+strconv.FormatUint(uint64(member.Id), 10)+":"+strconv.FormatUint(uint64(member.GroupId), 10)+":"+strconv.FormatUint(uint64(member.ClientId), 10),
 		format,
 		snapshot,
+		now,
 	)
 	return subscriptionCache.getOrRender(key, func() (*string, []string, error) {
 		return s.renderPersonalContent(snapshot, format)
