@@ -169,7 +169,24 @@ func BuildBackup(w io.Writer, exclude string) (BackupManifest, error) {
 		return BackupManifest{}, err
 	}
 	excluded := parseBackupExclude(exclude, specs)
+	var manifest BackupManifest
+	if err := withBackupSnapshot(dbType, db, func(tx *gorm.DB) error {
+		m, err := buildBackupWithTx(tx, dbType, specs, excluded, w)
+		if err != nil {
+			return err
+		}
+		manifest = m
+		return nil
+	}); err != nil {
+		return BackupManifest{}, err
+	}
+	return manifest, nil
+}
 
+// buildBackupWithTx writes the .suibak container reading every included table
+// through tx. Restore uses it inside its own locked transaction so the safety
+// backup and the data being replaced share one consistency boundary.
+func buildBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec, excluded map[string]bool, w io.Writer) (BackupManifest, error) {
 	payload, err := os.CreateTemp("", "s-ui-backup-*.payload")
 	if err != nil {
 		return BackupManifest{}, err
@@ -184,22 +201,16 @@ func BuildBackup(w io.Writer, exclude string) (BackupManifest, error) {
 	gz := gzip.NewWriter(io.MultiWriter(payload, hasher))
 
 	counts := make(map[string]int64, len(specs))
-	snapshotErr := withBackupSnapshot(dbType, db, func(tx *gorm.DB) error {
-		for _, spec := range specs {
-			if excluded[spec.name] {
-				continue
-			}
-			n, err := exportBackupTable(tx, spec, gz)
-			if err != nil {
-				return fmt.Errorf("backing up %s: %w", spec.name, err)
-			}
-			counts[spec.name] = n
+	for _, spec := range specs {
+		if excluded[spec.name] {
+			continue
 		}
-		return nil
-	})
-	if snapshotErr != nil {
-		gz.Close()
-		return BackupManifest{}, snapshotErr
+		n, err := exportBackupTable(tx, spec, gz)
+		if err != nil {
+			gz.Close()
+			return BackupManifest{}, fmt.Errorf("backing up %s: %w", spec.name, err)
+		}
+		counts[spec.name] = n
 	}
 	if err := gz.Close(); err != nil {
 		return BackupManifest{}, err
@@ -617,25 +628,40 @@ func validateManifestTables(manifest *BackupManifest, specs []backupTableSpec) (
 	for _, s := range specs {
 		specByName[s.name] = s
 	}
+	excluded := make(map[string]bool, len(manifest.Excluded))
 	for _, name := range manifest.Excluded {
 		if _, ok := specByName[name]; !ok {
 			return nil, fmt.Errorf("backup excludes unknown table %q", name)
 		}
+		if excluded[name] {
+			return nil, fmt.Errorf("backup excludes table %q twice", name)
+		}
+		excluded[name] = true
 	}
-	seen := make(map[string]bool, len(manifest.Tables))
-	expected := make(map[string]int64, len(manifest.Tables))
+	included := make(map[string]bool, len(manifest.Tables))
 	for _, table := range manifest.Tables {
 		if _, ok := specByName[table.Name]; !ok {
 			return nil, fmt.Errorf("backup contains unknown table %q", table.Name)
 		}
-		if seen[table.Name] {
+		if included[table.Name] {
 			return nil, fmt.Errorf("backup lists table %q twice", table.Name)
+		}
+		if excluded[table.Name] {
+			return nil, fmt.Errorf("backup table %q is both included and excluded", table.Name)
 		}
 		if table.Rows < 0 {
 			return nil, fmt.Errorf("backup lists a negative row count for %q", table.Name)
 		}
-		seen[table.Name] = true
-		expected[table.Name] = table.Rows
+		included[table.Name] = true
+	}
+	var missing []string
+	for _, spec := range specs {
+		if !included[spec.name] && !excluded[spec.name] {
+			missing = append(missing, spec.name)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("backup manifest is missing tables: %s", strings.Join(missing, ", "))
 	}
 	return specByName, nil
 }
@@ -748,6 +774,21 @@ type RestoreResult struct {
 // backend and version, writes a safety backup of the current database, then
 // restores inside one transaction through temporary staging tables. Any error
 // rolls the transaction back, leaving the live data untouched.
+func quoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// afterSafetyBackupHook is a test seam used to verify that concurrent writes
+// are blocked between the safety backup and the switch. Nil in production.
+var afterSafetyBackupHook func()
+
+// RestoreBackup validates the file, checks it belongs to the configured
+// backend and version, then restores inside one transaction. The restored
+// tables are locked before the safety backup is written, so the safety backup
+// and the data being replaced share one consistency boundary: every committed
+// write is either in the safety backup or executed after the restore commits,
+// never silently overwritten. Any error rolls the transaction back and keeps
+// the live data untouched.
 func RestoreBackup(path string) (RestoreResult, error) {
 	manifest, err := InspectBackup(path)
 	if err != nil {
@@ -756,17 +797,14 @@ func RestoreBackup(path string) (RestoreResult, error) {
 	if err := CheckRestoreCompatibility(manifest); err != nil {
 		return RestoreResult{}, err
 	}
-	safety, err := writeSafetyBackup()
+	safety, err := restoreBackupInTransaction(path, manifest)
 	if err != nil {
-		return RestoreResult{}, fmt.Errorf("writing safety backup: %w", err)
-	}
-	if err := applyBackupInTransaction(path, manifest); err != nil {
 		return RestoreResult{Manifest: *manifest, SafetyBackup: safety}, err
 	}
 	return RestoreResult{Manifest: *manifest, SafetyBackup: safety}, nil
 }
 
-func writeSafetyBackup() (string, error) {
+func writeSafetyBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec) (string, error) {
 	dir := backupArtifactDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -776,7 +814,7 @@ func writeSafetyBackup() (string, error) {
 		return "", err
 	}
 	name := f.Name()
-	if _, err := BuildBackup(f, ""); err != nil {
+	if _, err := buildBackupWithTx(tx, dbType, specs, map[string]bool{}, f); err != nil {
 		f.Close()
 		os.Remove(name)
 		return "", err
@@ -788,35 +826,34 @@ func writeSafetyBackup() (string, error) {
 	return name, nil
 }
 
-func quoteIdentifier(name string) string {
-	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
-}
-
-func applyBackupInTransaction(path string, manifest *BackupManifest) error {
+func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, error) {
 	db := GetDB()
+	dbType, err := config.GetDBType()
+	if err != nil {
+		return "", err
+	}
 	specs, err := backupTableSpecs(db)
 	if err != nil {
-		return err
+		return "", err
 	}
 	specByName, err := validateManifestTables(manifest, specs)
 	if err != nil {
-		return err
+		return "", err
 	}
 	expected := make(map[string]int64, len(manifest.Tables))
 	for _, t := range manifest.Tables {
 		expected[t.Name] = t.Rows
 	}
 
-	f, header, payloadReader, err := openBackupPayload(path)
+	f, _, payloadReader, err := openBackupPayload(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer f.Close()
-	_ = header
 
 	tx := db.Begin()
 	if tx.Error != nil {
-		return tx.Error
+		return "", tx.Error
 	}
 	committed := false
 	defer func() {
@@ -824,6 +861,26 @@ func applyBackupInTransaction(path string, manifest *BackupManifest) error {
 			tx.Rollback()
 		}
 	}()
+
+	postgres := db.Dialector.Name() == "postgres"
+	// Lock the tables being replaced before the safety backup is written.
+	// SQLite already holds the write lock from BEGIN IMMEDIATE in this
+	// transaction; PostgreSQL needs the explicit lock here.
+	if postgres {
+		for _, table := range manifest.Tables {
+			if err := tx.Exec("LOCK TABLE " + quoteIdentifier(table.Name) + " IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+				return "", fmt.Errorf("locking %s: %w", table.Name, err)
+			}
+		}
+	}
+
+	safetyPath, err := writeSafetyBackupWithTx(tx, dbType, specs)
+	if err != nil {
+		return "", fmt.Errorf("writing safety backup: %w", err)
+	}
+	if afterSafetyBackupHook != nil {
+		afterSafetyBackupHook()
+	}
 
 	suffix := strconv.FormatInt(time.Now().UnixNano()&0xffffff, 16)
 	staging := make(map[string]string, len(manifest.Tables))
@@ -839,13 +896,13 @@ func applyBackupInTransaction(path string, manifest *BackupManifest) error {
 		createSQL := fmt.Sprintf("CREATE TEMP TABLE %s AS SELECT %s FROM %s WHERE 1=0",
 			quoteIdentifier(tmp), colList, quoteIdentifier(spec.name))
 		if err := tx.Exec(createSQL).Error; err != nil {
-			return fmt.Errorf("creating staging table for %s: %w", spec.name, err)
+			return safetyPath, fmt.Errorf("creating staging table for %s: %w", spec.name, err)
 		}
 	}
 
 	gz, err := gzip.NewReader(payloadReader)
 	if err != nil {
-		return fmt.Errorf("backup payload is corrupt: %w", err)
+		return safetyPath, fmt.Errorf("backup payload is corrupt: %w", err)
 	}
 	dec := json.NewDecoder(gz)
 	imported := make(map[string]int64, len(manifest.Tables))
@@ -856,37 +913,37 @@ func applyBackupInTransaction(path string, manifest *BackupManifest) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("backup payload is corrupt: %w", err)
+			return safetyPath, fmt.Errorf("backup payload is corrupt: %w", err)
 		}
 		if !manifestHasTable(manifest, chunk.Table) {
-			return fmt.Errorf("backup payload contains unexpected table %q", chunk.Table)
+			return safetyPath, fmt.Errorf("backup payload contains unexpected table %q", chunk.Table)
 		}
 		if len(chunk.Rows) > maxBackupChunkRows {
-			return fmt.Errorf("backup payload chunk for %q is too large", chunk.Table)
+			return safetyPath, fmt.Errorf("backup payload chunk for %q is too large", chunk.Table)
 		}
 		spec := specByName[chunk.Table]
 		imported[chunk.Table] += int64(len(chunk.Rows))
 		if imported[chunk.Table] > expected[chunk.Table] {
-			return fmt.Errorf("backup payload has more rows than declared for %q", chunk.Table)
+			return safetyPath, fmt.Errorf("backup payload has more rows than declared for %q", chunk.Table)
 		}
 		rows := make([][]any, 0, len(chunk.Rows))
 		for _, rawRow := range chunk.Rows {
 			vals, err := decodeBackupRow(spec, rawRow)
 			if err != nil {
-				return fmt.Errorf("backup payload row for %q: %w", chunk.Table, err)
+				return safetyPath, fmt.Errorf("backup payload row for %q: %w", chunk.Table, err)
 			}
 			rows = append(rows, vals)
 		}
 		if err := insertBackupRows(tx, staging[spec.name], spec, rows); err != nil {
-			return fmt.Errorf("importing %s: %w", chunk.Table, err)
+			return safetyPath, fmt.Errorf("importing %s: %w", chunk.Table, err)
 		}
 	}
 	if err := gz.Close(); err != nil {
-		return fmt.Errorf("backup payload is corrupt: %w", err)
+		return safetyPath, fmt.Errorf("backup payload is corrupt: %w", err)
 	}
 	for name, want := range expected {
 		if imported[name] != want {
-			return fmt.Errorf("backup payload has %d rows for %q, manifest says %d", imported[name], name, want)
+			return safetyPath, fmt.Errorf("backup payload has %d rows for %q, manifest says %d", imported[name], name, want)
 		}
 	}
 
@@ -894,21 +951,10 @@ func applyBackupInTransaction(path string, manifest *BackupManifest) error {
 	for _, table := range manifest.Tables {
 		var count int64
 		if err := tx.Raw("SELECT COUNT(*) FROM " + quoteIdentifier(staging[table.Name])).Scan(&count).Error; err != nil {
-			return err
+			return safetyPath, err
 		}
 		if count != expected[table.Name] {
-			return fmt.Errorf("staged %s has %d rows, wrote %d", table.Name, count, expected[table.Name])
-		}
-	}
-
-	postgres := db.Dialector.Name() == "postgres"
-	if postgres {
-		// Switch phase: block concurrent writers on every restored table until
-		// the transaction commits, so readers never see a half-switched state.
-		for _, table := range manifest.Tables {
-			if err := tx.Exec("LOCK TABLE " + quoteIdentifier(table.Name) + " IN ACCESS EXCLUSIVE MODE").Error; err != nil {
-				return fmt.Errorf("locking %s: %w", table.Name, err)
-			}
+			return safetyPath, fmt.Errorf("staged %s has %d rows, wrote %d", table.Name, count, expected[table.Name])
 		}
 	}
 
@@ -922,33 +968,35 @@ func applyBackupInTransaction(path string, manifest *BackupManifest) error {
 		tableName := quoteIdentifier(spec.name)
 		tmpName := quoteIdentifier(staging[spec.name])
 		if err := tx.Exec("DELETE FROM " + tableName).Error; err != nil {
-			return fmt.Errorf("clearing %s: %w", spec.name, err)
+			return safetyPath, fmt.Errorf("clearing %s: %w", spec.name, err)
 		}
 		if err := tx.Exec(fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s", tableName, colList, colList, tmpName)).Error; err != nil {
-			return fmt.Errorf("switching %s: %w", spec.name, err)
+			return safetyPath, fmt.Errorf("switching %s: %w", spec.name, err)
 		}
 		if postgres {
 			if err := resetPostgresSequence(tx, spec.name); err != nil {
-				return fmt.Errorf("resetting sequence for %s: %w", spec.name, err)
+				return safetyPath, fmt.Errorf("resetting sequence for %s: %w", spec.name, err)
 			}
 		}
 	}
 	if !postgres {
-		// DELETE FROM sqlite_sequence drops the row for tables that were
-		// restored; the explicit ids inserted above recreate it at MAX(id).
 		for _, table := range manifest.Tables {
 			spec := specByName[table.Name]
 			var maxID sql.NullInt64
 			if err := tx.Raw("SELECT MAX(\"id\") FROM " + quoteIdentifier(spec.name)).Row().Scan(&maxID); err != nil {
-				return err
+				return safetyPath, err
 			}
-			if maxID.Valid {
-				if err := tx.Exec("UPDATE sqlite_sequence SET seq = ? WHERE name = ?", maxID.Int64, spec.name).Error; err != nil {
-					return err
+			if !maxID.Valid {
+				if err := tx.Exec("DELETE FROM sqlite_sequence WHERE name = ?", spec.name).Error; err != nil {
+					return safetyPath, err
 				}
-				if err := tx.Exec("INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)", spec.name, maxID.Int64, spec.name).Error; err != nil {
-					return err
-				}
+				continue
+			}
+			if err := tx.Exec("UPDATE sqlite_sequence SET seq = ? WHERE name = ?", maxID.Int64, spec.name).Error; err != nil {
+				return safetyPath, err
+			}
+			if err := tx.Exec("INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)", spec.name, maxID.Int64, spec.name).Error; err != nil {
+				return safetyPath, err
 			}
 		}
 	}
@@ -956,23 +1004,23 @@ func applyBackupInTransaction(path string, manifest *BackupManifest) error {
 	for _, table := range manifest.Tables {
 		var count int64
 		if err := tx.Raw("SELECT COUNT(*) FROM " + quoteIdentifier(table.Name)).Scan(&count).Error; err != nil {
-			return err
+			return safetyPath, err
 		}
 		if count != expected[table.Name] {
-			return fmt.Errorf("restored %s has %d rows, manifest says %d", table.Name, count, expected[table.Name])
+			return safetyPath, fmt.Errorf("restored %s has %d rows, manifest says %d", table.Name, count, expected[table.Name])
 		}
 	}
 
 	for _, tmp := range staging {
 		if err := tx.Exec("DROP TABLE " + quoteIdentifier(tmp)).Error; err != nil {
-			return err
+			return safetyPath, err
 		}
 	}
 	if err := tx.Commit().Error; err != nil {
-		return err
+		return safetyPath, err
 	}
 	committed = true
-	return nil
+	return safetyPath, nil
 }
 
 func insertBackupRows(tx *gorm.DB, stagingTable string, spec backupTableSpec, rows [][]any) error {
@@ -1017,22 +1065,29 @@ func insertBackupRows(tx *gorm.DB, stagingTable string, spec backupTableSpec, ro
 	return nil
 }
 
+// resetPostgresSequence makes the next generated id follow the restored rows.
+// setval() is not transactional in PostgreSQL (a later rollback would leave the
+// sequence ahead or behind the real rows); ALTER SEQUENCE ... RESTART WITH is
+// transactional and rolls back with the restore.
 func resetPostgresSequence(tx *gorm.DB, table string) error {
 	qualified := `public.` + quoteIdentifier(table)
-	var seq sql.NullString
-	if err := tx.Raw("SELECT pg_get_serial_sequence(?, 'id')", qualified).Row().Scan(&seq); err != nil {
-		return err
-	}
-	if !seq.Valid || seq.String == "" {
+	var nsp, seq string
+	err := tx.Raw(`SELECT n.nspname, c.relname
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.oid = pg_get_serial_sequence(?, 'id')::regclass`, qualified).Row().Scan(&nsp, &seq)
+	if err == sql.ErrNoRows {
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	var maxID sql.NullInt64
 	if err := tx.Raw("SELECT MAX(\"id\") FROM " + quoteIdentifier(table)).Row().Scan(&maxID); err != nil {
 		return err
 	}
-	var newVal int64
+	next := int64(1)
 	if maxID.Valid {
-		return tx.Raw("SELECT setval(?::regclass, ?, true)", seq.String, maxID.Int64).Row().Scan(&newVal)
+		next = maxID.Int64 + 1
 	}
-	return tx.Raw("SELECT setval(?::regclass, 1, false)", seq.String).Row().Scan(&newVal)
+	return tx.Exec("ALTER SEQUENCE " + quoteIdentifier(nsp) + "." + quoteIdentifier(seq) + " RESTART WITH " + strconv.FormatInt(next, 10)).Error
 }

@@ -162,6 +162,15 @@ func TestSuibakRoundTripBothBackends(t *testing.T) {
 			t.Fatalf("sequence not advanced: next id = %d, restored alice id = %d", next.Id, alice.Id)
 		}
 
+		// Empty restored tables restart their sequence at 1.
+		svc := &model.Service{Type: "derp", Tag: "svc-after", Options: json.RawMessage(`{}`)}
+		if err := db.Create(svc).Error; err != nil {
+			t.Fatalf("insert into restored empty table: %v", err)
+		}
+		if svc.Id != 1 {
+			t.Fatalf("empty table sequence restarted at %d, want 1", svc.Id)
+		}
+
 		// Excluding stats keeps the current stats rows while restoring the rest.
 		statsBefore := tableCount(t, "stats")
 		excludePath, excludeManifest := writeSuibakToFile(t, "stats")
@@ -197,8 +206,57 @@ func mustDBType(t *testing.T) string {
 	return dbType
 }
 
+var allBackupTables = []string{
+	"settings", "tls", "inbounds", "outbounds", "services", "endpoints",
+	"users", "tokens", "stats", "clients", "changes", "import_batches",
+	"subscription_groups", "subscription_members", "relay_plans",
+	"subscription_relay_bindings",
+}
+
 func writeCraftedBackup(t *testing.T, manifest map[string]any, ndjson string) string {
 	t.Helper()
+	return writeCraftedBackupOpt(t, manifest, ndjson, true)
+}
+
+func writeCraftedBackupRaw(t *testing.T, manifest map[string]any, ndjson string) string {
+	t.Helper()
+	return writeCraftedBackupOpt(t, manifest, ndjson, false)
+}
+
+func writeCraftedBackupOpt(t *testing.T, manifest map[string]any, ndjson string, fillExcluded bool) string {
+	t.Helper()
+	if fillExcluded {
+		included := map[string]bool{}
+		if tables, ok := manifest["tables"].([]map[string]any); ok {
+			for _, row := range tables {
+				if name, ok := row["name"].(string); ok {
+					included[name] = true
+				}
+			}
+		}
+		excluded := map[string]bool{}
+		var excludedList []string
+		switch ex := manifest["excluded"].(type) {
+		case []string:
+			for _, name := range ex {
+				excluded[name] = true
+				excludedList = append(excludedList, name)
+			}
+		case []any:
+			for _, v := range ex {
+				if name, ok := v.(string); ok {
+					excluded[name] = true
+					excludedList = append(excludedList, name)
+				}
+			}
+		}
+		for _, name := range allBackupTables {
+			if !included[name] && !excluded[name] {
+				excludedList = append(excludedList, name)
+			}
+		}
+		manifest["excluded"] = excludedList
+	}
 	var compressed bytes.Buffer
 	gz := gzip.NewWriter(&compressed)
 	if _, err := gz.Write([]byte(ndjson)); err != nil {
@@ -377,6 +435,25 @@ func TestSuibakRejectsBrokenOrForeignBackups(t *testing.T) {
 			}
 		})
 
+		t.Run("table both excluded and included", func(t *testing.T) {
+			bad := writeCraftedBackup(t, map[string]any{
+				"tables":   []map[string]any{{"name": "settings", "rows": 0}},
+				"excluded": []string{"settings"},
+			}, "")
+			if _, err := database.InspectBackup(bad); err == nil || !strings.Contains(err.Error(), "both included and excluded") {
+				t.Fatalf("excluded+included table accepted: %v", err)
+			}
+		})
+
+		t.Run("manifest missing tables", func(t *testing.T) {
+			bad := writeCraftedBackupRaw(t, map[string]any{
+				"tables": []map[string]any{{"name": "users", "rows": 0}},
+			}, "")
+			if _, err := database.InspectBackup(bad); err == nil || !strings.Contains(err.Error(), "missing tables") {
+				t.Fatalf("manifest with missing tables accepted: %v", err)
+			}
+		})
+
 		t.Run("failure rolls back live data", func(t *testing.T) {
 			// Two rows with the same primary key pass the staging table (no
 			// constraints) and fail while switching into users, which must roll
@@ -408,6 +485,65 @@ func TestSuibakRejectsBrokenOrForeignBackups(t *testing.T) {
 		}
 		if string(alice.Config) != aliceHash {
 			t.Fatalf("alice config changed by rejected restores")
+		}
+	})
+}
+
+func TestSuibakLateFailureRollsBackSequences(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		defer closeDB(t)
+		db := database.GetDB()
+		if _, err := (&service.SettingService{}).GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&service.UserService{}).UpdateFirstUser("root", "s3cret"); err != nil {
+			t.Fatal(err)
+		}
+		var settingsBefore int64
+		var maxSettingID int64
+		if err := db.Model(&model.Setting{}).Count(&settingsBefore).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Model(&model.Setting{}).Select("COALESCE(MAX(id),0)").Scan(&maxSettingID).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		// First table (settings) switches and resets its sequence, then the
+		// second table (users) fails while switching on duplicate primary keys.
+		// The error must come from the switch stage, the rollback must keep the
+		// original settings and users rows, and the settings sequence must be
+		// usable immediately for an insert without an explicit id.
+		bad := writeCraftedBackup(t, map[string]any{
+			"tables": []map[string]any{
+				{"name": "settings", "rows": 1},
+				{"name": "users", "rows": 2},
+			},
+		}, `{"table":"settings","rows":[{"id":1,"key":"crafted","value":"x"}]}
+{"table":"users","rows":[{"id":1,"username":"dup1","password":"x","last_logins":""},{"id":1,"username":"dup2","password":"y","last_logins":""}]}
+`)
+		if _, err := database.RestoreBackup(bad); err == nil || !strings.Contains(err.Error(), "switching users") {
+			t.Fatalf("late switch failure: %v", err)
+		}
+
+		var settingsAfter int64
+		if err := db.Model(&model.Setting{}).Count(&settingsAfter).Error; err != nil {
+			t.Fatal(err)
+		}
+		if settingsAfter != settingsBefore {
+			t.Fatalf("settings rows after rollback = %d, want %d", settingsAfter, settingsBefore)
+		}
+		if (&service.UserService{}).CheckUser("root", "s3cret", "127.0.0.1") == nil {
+			t.Fatal("original admin lost after late-failure rollback")
+		}
+		inserted := &model.Setting{Key: "after-failed-restore", Value: "ok"}
+		if err := db.Create(inserted).Error; err != nil {
+			t.Fatalf("insert after rolled-back restore failed (sequence not rolled back): %v", err)
+		}
+		if inserted.Id <= uint(maxSettingID) {
+			t.Fatalf("inserted setting id = %d, want > %d", inserted.Id, maxSettingID)
 		}
 	})
 }
