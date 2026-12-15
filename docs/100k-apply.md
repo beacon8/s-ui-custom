@@ -177,3 +177,46 @@ func RetryCoreApply() (CoreApplyResult, error)
 - 03/04/06 的 API/批量/到期调用方与 06B 停核前批次结清仍未接线；导入/Replace 的 API 审计 actor 目前为空（API 分支负责传入登录主体或后续窄方法），不影响文件/方法兼容。
 - 真实连接 `-race` 上游 `CachedConn.Close/Read` 竞争仍存在（原规划已复现并派 sessions 修复）；本轮未重复运行已知红灯，真实连接用例均在双库非 `-race` 下通过。
 - 规模 P99/10 万真实连接、旧备份无状态行迁移、跨进程并发应用（除注册行锁）仍未测。
+
+---
+
+# 第三轮返修（合并 sessions 稳定 ID 载体入口后的 05 接线）
+
+## 起点、授权合并与提交
+
+- 起点：`3e2a80ba337c14ae3182e557c2c77cc28b7f8838`（干净）。
+- 按授权仅合并 `b35365c20385e3923bf56d93bf1a2b72f6a9fde7`：`git merge --no-ff --no-edit` 无冲突，合并提交 `f98596cd718e6133b3900bd0e77a75c796b7d753`，双亲为 `3e2a80ba337c14ae3182e557c2c77cc28b7f8838`（本线）与 `b35365c20385e3923bf56d93bf1a2b72f6a9fde7`（sessions）。已核对共同祖先 `8942f5545e274ffead3abbbbda1c8ee5950c77c6`；sessions `d4b83f35045d6561bf0bfa3a00b8d1ee5295cd7e` 双亲为 `6998f0acaa006e916389bc0e4c1197e62f710aac` 与 `8942f5545e274ffead3abbbbda1c8ee5950c77c6`，后继 `b95fd83→ffb1abd→2275e7e→9ed9fa1→b3ccef2→b35365c`；`8942f55..b35365c` 与本线 `8942f55..3e2a80b` 差异文件交集为空。未合其他 SHA。
+- 本线代码提交：`e5a4c5aa60c7df67846ffea4039043c2a8682931` `fix(core-apply): wire stable-id revocation and harden merged failure recovery`；本文件所在提交为文档提交。仅改 `service/core_apply.go` 与本线新增测试 `service/core_apply_round3_test.go`、`service/core_apply_round3_boundary_test.go`、`docs/100k-apply.md`；未改 tracker、协议、session_index、identity、API、数据库、原集成或他人测试。
+- 合并基线先跑（改动前）双库 `-race`（SQLite + 私有 PG17 Unix socket 禁 TCP）：`TestCoreApplyVlessTCPProductionLifecycle`、`TestCoreApplyVlessSmuxProductionLifecycle`、`TestCoreApplyApplyFailureRevokesAndRetryRestores` 原真实三例 + `TestCoreApplyTwoInboundsRevocationFailureStillBlocksSecond`、`TestCoreApplyEarlierIndependentTaskFailureDoesNotBlockRevocation` 新两入口 + `TestCoreApplySameNameRecreateMergedCutsOldSmuxCarrier`、`TestCoreApplySameNameRecreateMergedRoundCutsOldSession` 共 14 子项 PASS、0 DATA RACE，原始结果 `tmp/05-apply/round3_baseline_race.log`。
+
+## 1. 稳定 ID 批量撤权接线（替换全量扫描与按名兜底）
+
+- `closeRevokedClientSessions` 已移除 `tracker.Sessions()` 全量遍历与 `KickUserSessions(name)`；改为一次批量调用合并后的 `(&SessionIndexService{}).RevokeClientSessions(ids)`（永久撤权语义、按唯一稳定 `ClientID` 索引关闭路由连接并在单次 inbound 遍历中关闭 ID-indexed 协议载体；忽略 0/重复，不按最新名字反查）。hook `revoke_client_sessions` 仅作为可暂停/故障同步点，撤权调用始终执行。
+- 仅在确有认证更新/删除/停用等身份范围变化时执行：`revokedIDs` 来自提交前旧 identity 快照与提交后快照的差集（旧 ID 不再存在）以及调用方显式 `CoreApplyRequest.RevokeClientIDs`（新增窄字段，供 03/06 显式登记凭据撤销类变更；当前 ConfigService 身份删除/停用/同名重建由快照差集产生）。手工主动踢下线仍走 `SessionIndexService.CloseClientSessions`（临时 kick 语义），apply 不调用；纯备注/限额/出站保存不触发撤权（`TestCoreApplyRevocationNotCalledForNonRevocationChanges` 断言撤权调用 0 次）。
+- 同名新 ID / 非受管保护与可控交错：`TestCoreApplySameNameInterleavedNewCarrierSurvivesRevoke` 在 apply 完成 auth 表更新后、旧 ID 关闭前的 `revoke_client_sessions` 同步点暂停，先建立同名新 ID 的 smux 载体与多条流，再释放撤权：旧连接切断、旧凭据无法新开流/新载体，新 ID 复用载体继续开流、无关 bob 长连接持续；重复 `RetryCoreApply`/发布不再触发撤权/误关（revoke hook 计数=1）；用 `ClientRuntimeSnapshot` 精确核对旧 ID 撤权后无新增字节、新 ID 只含自身字节、计费不串 ID。原同名 TCP/smux 用例继续通过。
+- 已知边界保持明确不伪报：AnyTLS 与外部仅名协议无稳定 ID 载体入口，不再用全局同名踢兜底；QUIC 无法定位载体按 sessions 的永久 block 语义；`TestCoreApplyCredentialRotationOldMuxBoundary` 实测并记录凭据轮换边界——同一稳定 ID/同名/不同凭据时，旧凭据不能新建载体，但**撤权前已认证的旧 mux 载体仍可按捕获 Principal 继续开流**。`usersession.ClientCloser` 只按捕获 `ClientID` 索引，没有凭据代际/指纹；要精确只关旧凭据载体而不误断同 ID 新凭据已建载体，最小依赖是 sessions 在认证时把凭据代际/指纹纳入 Principal/注册表并提供按 `(ClientID, generation)` 关闭入口；已按任务 ask 协调者裁决（不假称已解决，不按名字兜底）。
+
+## 2. 合并待办与准备失败的真实故障路径
+
+- 先红后绿（双库 SQLite + PG17）：
+  - `TestCoreApplyMergedReloadConfigFailureStillRevokes`（修前失败日志 `tmp/05-apply/round3_req2_before.log`）：同一待办合并 `ReloadConfig` 与客户撤权，故意使 reload 失败；修前直接 return 导致旧凭据仍可用/旧连接不断。修后 `applyPreparedLocked` 先计算 `revokedIDs`；reload 失败且旧 core 仍在运行时，执行入站撤权/用户更新阶段（含 `RevokeClientSessions`），旧连接/凭据被撤而 bob 无关连接保留，任务保持 failed 不标 applied；清故障重试成功后整核重载生效（bob 重新建连，alice 仍拒）。
+  - `TestCoreApplyMergedRestartInboundFailureStillRevokes` 与 `TestCoreApplyMergedRestartInboundTaskFailureStillRevokes`：同一入站同时有待更新的 `InboundIDs` 与 upsert/restart 结构任务，故意使结构任务失败；修前 `UsersOnly` 被跳过、旧凭据仍可认证。修后 `preparedInbound.NeedsUsers` 独立于 Upsert/Restart，结构失败未完成时仍对该入站执行 `applyInboundUsersLocked`（in-place 或回退重建/停监听撤权），其他入站继续；bob 长连接保留，失败不标 applied，清理故障重试成功。
+  - `TestCoreApplyPrepareFailureBoundedByWatchdog`（修前失败日志 `tmp/05-apply/round3_req2_prepare_before.log`）：损坏入站 options 使 `loadPreparedCoreApply` 每次失败；修前 5 次 watchdog 调用均返回错误且 attempts 永远 0，无重试上限。修后 `loadPreparedCoreApply` 在已加载 state 后失败返回 `prepared+err`，由 apply 层按 state.Version 记录脱敏失败摘要/attempts；state 本身不可读时用内存 prepare 失败计数同样封顶 `maxCoreApplyTries=3`，达到上限后自动调用静默跳过（不再每 5s 空转查询），新版本登记/Run 事务或 `RetryCoreApply` 重置计数。修复数据后手动重试恢复 applied。
+  - `TestCoreApplyPrepareFailureMaintenanceAndNewVersion`：旧失败任务 attempts=1 后开启维护模式并提交新版本，新任务 attempts=0/LastError 为空不被旧故障覆盖；修复数据后新 Core 启动完整快照对账清除全部 pending 并 applied，维护模式与后续版本不被旧故障阻塞。
+- 原诊断脱敏/统一登记不退化：`loadPreparedCoreApply` 失败只写 `coreApplyErrorSummary` 安全类别；`recordCoreApplyFailure` 仍仅更新 `Version <= 失败快照版本` 的任务且保留写回失败可观察/内存封顶逻辑；`RegisterCoreApplyTx` 单行/advisory lock/统一提交前校验未改。
+
+## 第三轮验证与证据
+
+- 环境：本树临时 SQLite、`SUI_DB_ENV_FILE`、`SUI_DB_FOLDER`；私有 PG17 Unix socket 临时集群 `-h '' -c listen_addresses=''` 禁 TCP；应用仅本地回环 VLESS TCP/smux；未触碰现场库、2095、真实凭据、其他工作树、main 或发布。
+- 日志（`tmp/05-apply/`，不提交）：`round3_baseline_race.log`（改动前基线双库 `-race`）、`round3_req2_before.log`/`round3_req2_prepare_before.log`（修前红灯）、`round3_sqlite_full.log`、`round3_pg_full.log`、`round3_race_dual.log`（修后全量/定向）、`round3_cred_rotation_boundary.log`、`round3_build.log`、`round3_vet.log`、`round3_gofmt.txt`、`round3_diff_check.txt`。
+- 命令与结果：
+  - `go test ./service ./core ./core/identity ./core/usersession -count=1`（SQLite）：PASS。
+  - `SUI_TEST_PG_DSN=<私有 socket> go test ./service -count=1`（全部 service 含合并后的 sessions 测试、V2/V3、本线新旧用例）：PASS。
+  - `SUI_TEST_PG_DSN=<私有 socket> go test ./service -run '<原真实三例+新两入口+同名smux+交错/故障/准备失败等>' -count=1 -race -timeout 240s -v`：双库全部 PASS、0 DATA RACE（`round3_race_dual.log`）。
+  - `go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check`：通过。
+- 新增测试覆盖：稳定 ID 批量撤权替换全量/按名；可控交错同名新 ID 载体存活、重复撤权不重发、计费精确归 ID；非撤权变更不调用撤权、手工踢不触发永久撤权；凭据轮换旧 mux 边界显式探针；合并 ReloadConfig/upsert/restart 失败仍撤权；prepare 失败状态级/内存级重试上限与维护/新版本/手动重试恢复。
+
+## 第三轮未决问题（已 ask）
+
+- 凭据轮换（同 ID/同名/不同凭据）旧 mux 载体继续开流：需协调者裁决是否接受「对该 ID 调 `RevokeClientSessions` 做 ID 范围保守撤权（会顺带断同 ID 新凭据已建载体、新凭据可重连）」或等待 sessions 提供凭据代际/指纹级载体关闭；本分支未擅自以名字或全量踢替代，也未声称已精确解决。
+- 06B 停核/批次结清、09 定向连接/IP/限速更新、QUIC 清理与 API 最终接线仍按总单另派。
