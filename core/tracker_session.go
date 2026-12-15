@@ -1561,16 +1561,22 @@ func (t *SessionTracker) unmanagedTrafficLocked(name string) UserTraffic {
 	return total
 }
 
-func (t *SessionTracker) userTrafficLocked(user string) UserTraffic {
+func (t *SessionTracker) acquireIdentitySnapshot() *identity.Snapshot {
+	if registry := t.identityRegistry.Load(); registry != nil {
+		return registry.Acquire()
+	}
+	return nil
+}
+
+func (t *SessionTracker) userTrafficLocked(snap *identity.Snapshot, user string) UserTraffic {
 	if user == "" {
 		return UserTraffic{}
 	}
-	registry := t.identityRegistry.Load()
-	if registry != nil {
-		if currentID, ok := registry.Lookup(user); ok {
+	if snap != nil {
+		if currentID, ok := snap.Lookup(user); ok {
 			return t.identityTrafficByIDLocked(currentID)
 		}
-		// Name is not a current managed client under the authorization snapshot:
+		// Name is not a current managed client under this immutable snapshot:
 		// old managed sessions and renamed-away names are excluded; only
 		// unmanaged/legacy no-ID traffic can belong to this display name.
 	} else if currentID, ok := t.activeIdentity[user]; ok {
@@ -1582,16 +1588,17 @@ func (t *SessionTracker) userTrafficLocked(user string) UserTraffic {
 // fullUserTrafficLocked builds the unfiltered speed map in one linear pass:
 // managed buckets are attributed through id -> current display name, never by
 // scanning all identities for each requested name.
-func (t *SessionTracker) fullUserTrafficLocked(users map[string]UserTraffic) {
-	registry := t.identityRegistry.Load()
-	if registry != nil {
-		// Visit the current authorized names once and sum that id's captured
-		// buckets (including rename history) through the direct by-id index.
-		registry.ForEachName(func(currentName string, id uint64) {
+func (t *SessionTracker) fullUserTrafficLocked(snap *identity.Snapshot, users map[string]UserTraffic) {
+	if snap != nil {
+		// Visit the current authorized names once from the one immutable
+		// snapshot acquired for this call, and sum that id's captured buckets
+		// (including rename history) through the direct by-id index.
+		snap.ForEachName(func(currentName string, id uint64) {
 			users[currentName] = t.identityTrafficByIDLocked(id)
 		})
 		// unmanaged/legacy names: skip any name that maps to a current managed
-		// client; ensure a known current name exists even with zero traffic.
+		// client in this same snapshot; ensure a known current name exists even
+		// with zero traffic.
 		names := make(map[string]struct{}, len(t.unmanaged)+len(t.users))
 		for name := range t.unmanaged {
 			names[name] = struct{}{}
@@ -1600,7 +1607,7 @@ func (t *SessionTracker) fullUserTrafficLocked(users map[string]UserTraffic) {
 			names[name] = struct{}{}
 		}
 		for name := range names {
-			if _, ok := registry.Lookup(name); ok {
+			if _, ok := snap.Lookup(name); ok {
 				if _, exists := users[name]; !exists {
 					users[name] = UserTraffic{}
 				}
@@ -1662,8 +1669,9 @@ func (t *SessionTracker) UserSpeedSnapshot(users []string) UserSpeedSnapshot {
 		SampledAt: time.Now().UnixMilli(),
 		Users:     make(map[string]UserTraffic, len(users)),
 	}
+	identitySnapshot := t.acquireIdentitySnapshot()
 	if len(users) == 0 {
-		t.fullUserTrafficLocked(snapshot.Users)
+		t.fullUserTrafficLocked(identitySnapshot, snapshot.Users)
 		return snapshot
 	}
 	seen := make(map[string]struct{}, len(users))
@@ -1675,7 +1683,7 @@ func (t *SessionTracker) UserSpeedSnapshot(users []string) UserSpeedSnapshot {
 			continue
 		}
 		seen[user] = struct{}{}
-		snapshot.Users[user] = t.userTrafficLocked(user)
+		snapshot.Users[user] = t.userTrafficLocked(identitySnapshot, user)
 	}
 	return snapshot
 }
@@ -1705,12 +1713,13 @@ func (t *SessionTracker) UserRuntimeSnapshot(users []string) UserRuntimeSnapshot
 	t.access.Lock()
 	snapshot.Instance = t.instanceID
 	snapshot.SampledAt = time.Now().UnixMilli()
+	identitySnapshot := t.acquireIdentitySnapshot()
 	rawIPs, limits := t.copyUserIPsLocked(unique)
 	traffic := make(map[string]UserTraffic, len(unique))
 	connections := make(map[string]int, len(unique))
 	for _, user := range unique {
 		connections[user] = t.userConns[user]
-		traffic[user] = t.userTrafficLocked(user)
+		traffic[user] = t.userTrafficLocked(identitySnapshot, user)
 	}
 	t.access.Unlock()
 
