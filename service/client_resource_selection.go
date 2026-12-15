@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -13,10 +14,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 
+	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 const (
@@ -78,6 +82,52 @@ func (s *clientSelectionStore) purgeExpiredLocked(now int64) {
 	}
 }
 
+// withClientSelectionSnapshotRead runs fn in one consistent read snapshot:
+// PostgreSQL uses REPEATABLE READ read-only so every group chunk sees the same
+// database state; SQLite opens an independent deferred read transaction under
+// WAL so chunked reads neither mix snapshots nor hold the panel write lock.
+func withClientSelectionSnapshotRead(db *gorm.DB, fn func(tx *gorm.DB) error) error {
+	if db.Dialector.Name() == "postgres" {
+		tx := db.Begin(&sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if tx.Error != nil {
+			return tx.Error
+		}
+		defer tx.Rollback()
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return tx.Rollback().Error
+	}
+	path := config.GetDBPath()
+	if dial, ok := db.Dialector.(*sqlite.Dialector); ok && dial.DSN != "" {
+		path = dial.DSN
+		if i := strings.Index(path, "?"); i >= 0 {
+			path = path[:i]
+		}
+	}
+	dsn := path + "?_busy_timeout=10000&_journal_mode=WAL&_cache_size=-200&_txlock=deferred"
+	snapshotDB, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		return err
+	}
+	if sqlDB, err := snapshotDB.DB(); err == nil {
+		defer sqlDB.Close()
+	}
+	tx := snapshotDB.Begin()
+	if tx.Error != nil {
+		return tx.Error
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Rollback().Error
+}
+
+// clientSelectionAfterGroupChunk is a test seam invoked after each group chunk
+// query inside the selection freeze snapshot.
+var clientSelectionAfterGroupChunk func(chunkIndex int)
+
 func freezeClientSelectionIDs(db *gorm.DB, filter ClientPageFilter, nowMs int64) ([]uint, *ClientResourceError) {
 	if len(filter.Groups) == 0 {
 		var ids []uint
@@ -93,6 +143,7 @@ func freezeClientSelectionIDs(db *gorm.DB, filter ClientPageFilter, nowMs int64)
 	baseFilter := filter
 	baseFilter.Groups = nil
 	seen := make(map[uint]struct{})
+	chunkIndex := 0
 	for start := 0; start < len(filter.Groups); start += dataQueryChunk {
 		end := start + dataQueryChunk
 		if end > len(filter.Groups) {
@@ -112,6 +163,10 @@ func freezeClientSelectionIDs(db *gorm.DB, filter ClientPageFilter, nowMs int64)
 				}
 			}
 		}
+		if clientSelectionAfterGroupChunk != nil {
+			clientSelectionAfterGroupChunk(chunkIndex)
+		}
+		chunkIndex++
 	}
 	ids := make([]uint, 0, len(seen))
 	for id := range seen {
@@ -131,13 +186,26 @@ func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, act
 		return nil, clientFieldErr("DEPENDENCY_UNAVAILABLE", "filter.state", "online filtering requires the session index (09), which is not connected on this branch")
 	}
 	nowMs := time.Now().UnixMilli()
-	ids, ce := freezeClientSelectionIDs(db, norm, nowMs)
-	if ce != nil {
-		return nil, ce
-	}
+	var ids []uint
 	var changeID int64
-	if err := db.Model(&model.Changes{}).Select("COALESCE(MAX(id), 0)").Scan(&changeID).Error; err != nil {
-		return nil, clientDBError("selection revision", err)
+	err := withClientSelectionSnapshotRead(db, func(rtx *gorm.DB) error {
+		var ce *ClientResourceError
+		ids, ce = freezeClientSelectionIDs(rtx, norm, nowMs)
+		if ce != nil {
+			return ce
+		}
+		rev, err := currentClientChangesID(rtx)
+		if err != nil {
+			return clientDBError("selection revision", err)
+		}
+		changeID = rev
+		return nil
+	})
+	if err != nil {
+		if ce, ok := err.(*ClientResourceError); ok {
+			return nil, ce
+		}
+		return nil, clientDBError("selection snapshot", err)
 	}
 	idSet := make(map[uint]struct{}, len(ids))
 	for _, id := range ids {
