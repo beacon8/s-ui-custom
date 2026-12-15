@@ -112,7 +112,6 @@ describe('zipExportVolumes safe splitting', () => {
 
   it('streams lazily: later rows are not rendered before an earlier volume is emitted', async () => {
     const rendered: number[] = []
-    let rowsSeenAtFirstYield = 0
     const gen = zipExportVolumes(rows(4), {
       baseName: 'nodes',
       limits: { maxRows: 2, maxBytes: 1024 * 1024 },
@@ -120,10 +119,9 @@ describe('zipExportVolumes safe splitting', () => {
       buildEntries,
     })
     const first = await gen.next()
-    rowsSeenAtFirstYield = rendered.length
     expect(first.done).toBe(false)
     expect(first.value!.rows.map((r: { id: number }) => r.id)).toEqual([1, 2])
-    expect(rowsSeenAtFirstYield).toBeLessThanOrEqual(3)
+    expect(rendered.length).toBeLessThanOrEqual(3)
     await gen.return(undefined)
   })
 

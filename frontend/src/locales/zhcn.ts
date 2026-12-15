@@ -504,6 +504,7 @@ export default {
     selectionExpired: "选择快照已过期或不可用，请重新选择确认。",
     applyNotRequired: "无需应用",
     applyPending: "等待生效",
+    applyPendingSaved: "已保存，等待生效",
     applyApplied: "已生效",
     applyFailed: "应用失败",
     selectAllFiltered: "选择全部筛选结果（{count}）",

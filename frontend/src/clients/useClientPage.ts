@@ -8,7 +8,9 @@ import clientApi, {
   clientError,
   isDependencyUnavailable,
   isSelectionUnavailable,
+  isUnknownOutcome,
   normalizePageLimit,
+  stableStringify,
   type ClientErrorDetail,
 } from '@/clients/api'
 import type {
@@ -109,6 +111,12 @@ export function useClientPage() {
   let runtimeSeq = 0
   let selectionSeq = 0
   let selectionEpoch = 0
+  const pendingReplays = new Map<string, {
+    key: string
+    fingerprint: string
+    selectionId: string
+    excludeIds: number[]
+  }>()
   let dataVersion = 0
   let runtimeInFlight = false
   let runtimeTimer: ReturnType<typeof setInterval> | null = null
@@ -137,9 +145,23 @@ export function useClientPage() {
     return snapshot.value !== null && Date.now() / 1000 >= snapshot.value.expiresAt
   }
 
-  function targetInfo(): BatchTargetInfo | null {
+  function sameNumberList(a: number[] | undefined, b: number[]): boolean {
+    if (!a || a.length !== b.length) return false
+    return a.every((value, index) => value === b[index])
+  }
+
+  function hasPendingReplayForSnapshot(selectionId: string, excludes: number[]): boolean {
+    for (const record of pendingReplays.values()) {
+      if (record.selectionId === selectionId && sameNumberList(record.excludeIds, excludes)) return true
+    }
+    return false
+  }
+
+  function targetInfo(includeExpired = false): BatchTargetInfo | null {
     if (snapshot.value) {
-      if (snapshotExpired()) return null
+      const expired = snapshotExpired()
+      const retryable = expired && hasPendingReplayForSnapshot(snapshot.value.selectionId, excludeIds.value)
+      if (expired && !includeExpired && !retryable) return null
       return {
         target: { selectionId: snapshot.value.selectionId, excludeIds: excludeIds.value.slice() },
         count: snapshotCount.value,
@@ -159,6 +181,7 @@ export function useClientPage() {
 
   function clearSelection(): void {
     invalidateSelectionRequests()
+    pendingReplays.clear()
     selectedIds.value = []
     snapshot.value = null
     excludeIds.value = []
@@ -166,6 +189,7 @@ export function useClientPage() {
 
   function clearSnapshot(): void {
     invalidateSelectionRequests()
+    pendingReplays.clear()
     snapshot.value = null
     excludeIds.value = []
   }
@@ -174,6 +198,7 @@ export function useClientPage() {
     // Picking rows explicitly always switches to explicit-ID mode; a frozen
     // filter snapshot and explicit IDs are mutually exclusive targets.
     invalidateSelectionRequests()
+    pendingReplays.clear()
     if (snapshot.value) {
       snapshot.value = null
       excludeIds.value = []
@@ -182,11 +207,14 @@ export function useClientPage() {
   }
 
   function setExcludeIds(ids: (number | string)[]): void {
-    excludeIds.value = positiveIds(ids)
+    const next = positiveIds(ids)
+    if (!sameNumberList(excludeIds.value, next)) pendingReplays.clear()
+    excludeIds.value = next
   }
 
   function setSnapshot(next: ClientSelection | null): void {
     invalidateSelectionRequests()
+    pendingReplays.clear()
     if (!next) {
       snapshot.value = null
       excludeIds.value = []
@@ -237,6 +265,7 @@ export function useClientPage() {
       return result
     }
     // A stale/unusable snapshot from a previous filter must never survive.
+    pendingReplays.clear()
     selectedIds.value = []
     excludeIds.value = []
     snapshot.value = result.snapshot
@@ -394,6 +423,7 @@ export function useClientPage() {
     pageSeq++
     selectionSeq++
     selectionEpoch++
+    pendingReplays.clear()
     stopRuntimePolling()
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
     if (stopRevisionWatch) {
@@ -539,6 +569,8 @@ export function useClientPage() {
       }
       if (result.apply?.state === 'failed') {
         push.error({ title: i18n.global.t('failed'), message: result.apply.error || i18n.global.t('client.applyFailed') })
+      } else if (result.apply?.state === 'pending') {
+        push.success({ title: i18n.global.t('success'), message: i18n.global.t('client.applyPendingSaved') })
       } else {
         push.success({ title: i18n.global.t('success'), message: i18n.global.t('actions.edit') })
       }
@@ -566,7 +598,14 @@ export function useClientPage() {
         page.value -= 1
       }
       await loadPage()
-      push.success({ title: i18n.global.t('success'), message: i18n.global.t('actions.del') })
+      const apply = msg.obj?.apply
+      if (apply?.state === 'failed') {
+        push.error({ title: i18n.global.t('failed'), message: apply.error || i18n.global.t('client.applyFailed') })
+      } else if (apply?.state === 'pending') {
+        push.success({ title: i18n.global.t('success'), message: i18n.global.t('client.applyPendingSaved') })
+      } else {
+        push.success({ title: i18n.global.t('success'), message: i18n.global.t('actions.del') })
+      }
       return { ok: true, msg }
     } finally {
       delete deleting[id]
@@ -589,10 +628,12 @@ export function useClientPage() {
     targetOverride?: BatchTargetInfo | null,
   ): Promise<{ ok: boolean, msg?: unknown, detail?: ClientErrorDetail, result?: ClientBatchResult }> {
     let request: ClientBatchRequest
+    let selectionId: string | undefined
+    let excludes: number[] = []
     if (action === 'create') {
       request = { action, params }
     } else {
-      const info = targetOverride ?? targetInfo()
+      const info = targetOverride ?? targetInfo(true)
       if (!info) {
         if (snapshot.value && snapshotExpired()) {
           clearSnapshot()
@@ -603,23 +644,58 @@ export function useClientPage() {
       if (info.snapshotExcludes > 0 && info.count <= 0) {
         return { ok: false, detail: { code: 'NO_TARGET', message: i18n.global.t('bulk.missingTarget'), ids: [], fields: [], raw: null } }
       }
+      selectionId = info.target.selectionId
+      excludes = info.target.excludeIds ? [...info.target.excludeIds] : []
       request = { target: info.target, action, params }
     }
     const idem = guard ?? guardFor(action)
     const key = idem.keyFor(request)
+    const fingerprint = stableStringify(request)
+    if (action !== 'create' && selectionId && snapshot.value && snapshot.value.selectionId === selectionId && snapshotExpired()) {
+      const replay = pendingReplays.get(key)
+      const allowed = !!replay && replay.fingerprint === fingerprint
+        && replay.selectionId === selectionId && sameNumberList(replay.excludeIds, excludes)
+      if (!allowed) {
+        clearSnapshot()
+        push.error({ title: i18n.global.t('failed'), message: i18n.global.t('client.selectionExpired') })
+        return { ok: false, detail: { code: 'SELECTION_EXPIRED', message: i18n.global.t('client.selectionExpired'), ids: [], fields: [], raw: null } }
+      }
+    }
     const msg = await clientApi.batch(request, key)
     if (!msg.success || !msg.obj) {
       const detail = clientError(msg, 'failed')
-      if (!notifyDependencyOrSelection(detail)) notifyFailure(detail)
+      if (isSelectionUnavailable(msg)) {
+        pendingReplays.clear()
+        if (!notifyDependencyOrSelection(detail)) notifyFailure(detail)
+        return { ok: false, msg, detail }
+      }
+      if (action !== 'create' && selectionId && isUnknownOutcome(msg)) {
+        // The write was sent but its result is unknown. Only the exact same
+        // request+key may be replayed; a new snapshot/selection is otherwise
+        // required.
+        pendingReplays.set(key, { key, fingerprint, selectionId, excludeIds: excludes })
+      } else {
+        pendingReplays.delete(key)
+      }
+      notifyFailure(detail)
       return { ok: false, msg, detail }
     }
-    idem.reset()
+    pendingReplays.delete(key)
     const result = msg.obj
-    if (result.apply?.state === 'failed') {
+    const applyState = result.apply?.state
+    if (applyState === 'failed') {
+      // The database write committed, but core application failed. Do not
+      // claim ordinary success and keep the same key so an accidental repeat
+      // cannot execute a second logical write.
       push.error({ title: i18n.global.t('failed'), message: result.apply.error || i18n.global.t('client.applyFailed') })
+    } else if (applyState === 'pending') {
+      push.success({ title: i18n.global.t('success'), message: i18n.global.t('client.applyPendingSaved') })
+      idem.reset()
     } else {
       push.success({ title: i18n.global.t('success'), message: i18n.global.t('actions.edit') })
+      idem.reset()
     }
+    if (snapshot.value && snapshotExpired()) clearSnapshot()
     if (action === 'delete') clearSelection()
     await loadPage()
     await refreshRuntime()

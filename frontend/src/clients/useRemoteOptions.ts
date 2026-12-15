@@ -164,7 +164,7 @@ export function useRemoteOptions(kind: 'inbound' | 'outbound' | 'group', debounc
     }
   }
 
-  async function resolveIds(values: (number | string)[], _q = ''): Promise<void> {
+  async function resolveIds(values: (number | string)[]): Promise<void> {
     await fetchIds(values)
   }
 

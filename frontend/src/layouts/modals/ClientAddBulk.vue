@@ -448,16 +448,24 @@ export default {
           push.error({ title: this.$t('failed'), message: detail.message })
           return
         }
-        this.applyState = this.$t(`client.apply${
-          msg.obj.apply?.state === 'applied' ? 'Applied'
-            : msg.obj.apply?.state === 'pending' ? 'Pending'
-              : msg.obj.apply?.state === 'failed' ? 'Failed' : 'NotRequired'
-        }`)
-        this.done = true
+        const apply = msg.obj.apply
+        if (apply?.state === 'failed') {
+          this.applyState = this.$t('client.applyFailed')
+          this.done = true
+          this.errorMessage = apply.error || this.$t('client.applyFailed')
+          push.error({ title: this.$t('failed'), message: this.errorMessage })
+        } else if (apply?.state === 'pending') {
+          this.applyState = this.$t('client.applyPending')
+          this.done = true
+          push.success({ title: this.$t('success'), message: this.$t('client.applyPendingSaved') })
+        } else {
+          this.applyState = this.$t(apply?.state === 'applied' ? 'client.applyApplied' : 'client.applyNotRequired')
+          this.done = true
+          push.success({ title: this.$t('success'), message: this.$t('actions.addbulk') })
+        }
         this.idemGuard.reset()
         this.pendingFormKey = ''
         this.pendingRequest = null
-        push.success({ title: this.$t('success'), message: this.$t('actions.addbulk') })
         this.$emit('refresh')
       } finally {
         this.loading = false

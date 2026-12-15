@@ -12,6 +12,10 @@ export interface RecordedRequest {
 export interface TransportReply {
   status?: number
   data: unknown
+  // Simulates a lost response: rejects with an axios-shaped error carrying no
+  // response, so HttpUtils maps it to status undefined (unknown outcome).
+  networkError?: boolean
+  message?: string
 }
 
 export type TransportHandler = (request: RecordedRequest) => TransportReply | Promise<TransportReply>
@@ -66,6 +70,15 @@ export function installTransport(initial: TransportHandler): TestTransport {
     }
     requests.push(request)
     const reply = await handler(request)
+    if (reply.networkError) {
+      const error = new Error(reply.message ?? 'Network Error') as Error & {
+        isAxiosError: boolean
+        config: unknown
+      }
+      error.isAxiosError = true
+      error.config = config
+      throw error
+    }
     const status = reply.status ?? 200
     const response = {
       data: reply.data,

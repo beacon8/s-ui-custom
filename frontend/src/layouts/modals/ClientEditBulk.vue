@@ -435,7 +435,7 @@
 <script lang="ts">
 import { i18n } from '@/locales'
 import { push } from 'notivue'
-import clientApi, { IdempotencyGuard, buildClientFilter, clientError, isSelectionUnavailable } from '@/clients/api'
+import clientApi, { IdempotencyGuard, buildClientFilter, clientError, isSelectionUnavailable, isUnknownOutcome, stableStringify } from '@/clients/api'
 import { useRemoteOptions } from '@/clients/useRemoteOptions'
 import type { ClientFilter, ClientSelection } from '@/types/clients'
 
@@ -505,6 +505,7 @@ export default {
       snapshotLoading: false,
       snapshotError: '',
       closedByUser: false,
+      pendingReplay: null as null | { key: string, fingerprint: string, selectionId: string, excludeIds: number[] },
       groupRemote: useRemoteOptions('group'),
       clientSearchOptions: [] as { value: number, label: string }[],
       clientSearchLoading: false,
@@ -584,7 +585,7 @@ export default {
       if (this.targetMode === 'groups' && !(this.selectedGroups ?? []).length) return 0
       const snapshot = this.activeSnapshot
       if (!snapshot) return 0
-      if (this.isSnapshotExpired(snapshot)) return 0
+      if (this.isSnapshotExpired(snapshot) && !this.pendingReplayMatchesTarget()) return 0
       return Math.max(0, snapshot.count - this.excludeIdsLocal.length)
     },
     durationUnits(): { title: string, value: string }[] {
@@ -676,6 +677,7 @@ export default {
         this.groupsFrozenKey = ''
         this.snapshotError = ''
         this.snapshotLoading = false
+        this.pendingReplay = null
         this.selectedClientIds = []
         this.selectedGroups = []
         this.excludeIdsLocal = [...(this.excludeIds ?? [])]
@@ -699,12 +701,22 @@ export default {
         if ((this.selectedIds ?? []).length) this.targetMode = 'selected'
         else if (this.snapshot) this.targetMode = 'snapshot'
         else this.targetMode = 'none'
+        if (this.targetMode === 'snapshot' && this.snapshot && this.isSnapshotExpired(this.snapshot as ClientSelection)) {
+          this.snapshotError = this.$t('client.selectionExpired')
+        }
       }
     },
   },
   methods: {
     isSnapshotExpired(snapshot: ClientSelection | null): boolean {
       return !!snapshot && Date.now() / 1000 >= snapshot.expiresAt
+    },
+    pendingReplayMatchesTarget(): boolean {
+      const snapshot = this.activeSnapshot
+      const replay = this.pendingReplay
+      if (!snapshot || !replay) return false
+      if (replay.selectionId !== snapshot.selectionId) return false
+      return JSON.stringify(replay.excludeIds ?? []) === JSON.stringify(this.excludeIdsLocal ?? [])
     },
     onInboundSearch(q: string) { this.inboundRemote.search(q) },
     onGroupSearch(q: string) { this.groupRemote.search(q) },
@@ -729,6 +741,7 @@ export default {
       return JSON.stringify(this.selectedGroups ?? [])
     },
     onGroupsChange(values: (string | number)[]) {
+      this.pendingReplay = null
       this.snapshotSeq++
       this.snapshotLoading = false
       this.localSnapshot = null
@@ -778,6 +791,7 @@ export default {
       }
     },
     onTargetModeChange() {
+      this.pendingReplay = null
       this.snapshotSeq++
       this.snapshotLoading = false
       this.errorMessage = ''
@@ -793,7 +807,12 @@ export default {
         return
       }
       if (this.targetMode === 'snapshot' || this.targetMode === 'all') {
-        if (this.targetMode === 'snapshot' && this.snapshot) return
+        if (this.targetMode === 'snapshot' && this.snapshot) {
+          if (this.isSnapshotExpired(this.snapshot as ClientSelection)) {
+            this.snapshotError = this.$t('client.selectionExpired')
+          }
+          return
+        }
         void this.freezeTargetSnapshot()
       }
     },
@@ -801,6 +820,7 @@ export default {
       this.selectedClientIds = values.map(Number).filter(id => Number.isInteger(id) && id > 0)
     },
     onExcludeChange(values: (number | string)[]) {
+      this.pendingReplay = null
       this.excludeIdsLocal = values.map(Number).filter(id => Number.isInteger(id) && id > 0)
       if (this.targetMode === 'snapshot' && this.snapshot) {
         this.$emit('update:excludeIds', [...this.excludeIdsLocal])
@@ -930,7 +950,7 @@ export default {
       }
       if (this.targetMode === 'snapshot' || this.targetMode === 'all' || this.targetMode === 'groups') {
         const snapshot = this.activeSnapshot
-        if (!snapshot || this.isSnapshotExpired(snapshot)) return null
+        if (!snapshot) return null
         return { target: { selectionId: snapshot.selectionId, excludeIds: [...this.excludeIdsLocal] }, snapshot }
       }
       return null
@@ -1005,6 +1025,24 @@ export default {
       }
       const request = { target: resolved.target, action, params }
       const key = this.idemGuard.keyFor(request)
+      const fingerprint = stableStringify(request)
+      if (resolved.snapshot && this.isSnapshotExpired(resolved.snapshot)) {
+        const replay = this.pendingReplay
+        const allowed = !!replay
+          && replay.key === key
+          && replay.fingerprint === fingerprint
+          && replay.selectionId === resolved.snapshot.selectionId
+          && JSON.stringify(replay.excludeIds) === JSON.stringify(this.excludeIdsLocal)
+        if (!allowed) {
+          this.pendingReplay = null
+          this.localSnapshot = null
+          this.localSnapshotMode = ''
+          this.snapshotError = this.$t('client.selectionExpired')
+          this.$emit('selection-invalid')
+          push.error({ title: this.$t('failed'), message: this.snapshotError })
+          return
+        }
+      }
       this.loading = true
       this.errorMessage = ''
       this.applyState = ''
@@ -1014,24 +1052,41 @@ export default {
           const detail = clientError(msg, 'failed')
           this.errorMessage = detail.message
           if (isSelectionUnavailable(msg)) {
+            this.pendingReplay = null
             this.localSnapshot = null
+            this.localSnapshotMode = ''
             this.snapshotError = this.$t('client.selectionExpired')
             this.$emit('selection-invalid')
+          } else if (resolved.snapshot && isUnknownOutcome(msg)) {
+            this.pendingReplay = {
+              key,
+              fingerprint,
+              selectionId: resolved.snapshot.selectionId,
+              excludeIds: [...this.excludeIdsLocal],
+            }
+          } else {
+            this.pendingReplay = null
           }
           push.error({ title: this.$t('failed'), message: detail.message })
           return
         }
-        this.applyState = this.$t(`client.apply${
-          msg.obj.apply?.state === 'applied' ? 'Applied'
-            : msg.obj.apply?.state === 'pending' ? 'Pending'
-              : msg.obj.apply?.state === 'failed' ? 'Failed' : 'NotRequired'
-        }`)
-        if (msg.obj.apply?.state === 'failed') {
-          this.errorMessage = msg.obj.apply.error || this.$t('client.applyFailed')
+        this.pendingReplay = null
+        const apply = msg.obj.apply
+        if (apply?.state === 'failed') {
+          this.applyState = this.$t('client.applyFailed')
+          this.errorMessage = apply.error || this.$t('client.applyFailed')
+          this.done = true
+          push.error({ title: this.$t('failed'), message: this.errorMessage })
+        } else if (apply?.state === 'pending') {
+          this.applyState = this.$t('client.applyPending')
+          this.done = true
+          push.success({ title: this.$t('success'), message: this.$t('client.applyPendingSaved') })
+        } else {
+          this.applyState = this.$t(apply?.state === 'applied' ? 'client.applyApplied' : 'client.applyNotRequired')
+          this.done = true
+          push.success({ title: this.$t('success'), message: this.$t('actions.editbulk') })
         }
-        this.done = true
         this.idemGuard.reset()
-        push.success({ title: this.$t('success'), message: this.$t('actions.editbulk') })
         this.$emit('done', { action, result: msg.obj })
       } finally {
         this.loading = false

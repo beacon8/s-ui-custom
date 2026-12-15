@@ -7,7 +7,7 @@ import ClientEditBulk from '@/layouts/modals/ClientEditBulk.vue'
 import { installTransport, ok, fail, type TestTransport } from './testTransport'
 import { buildClientFilter, buildClientPageParams } from './api'
 import { useClientPage } from './useClientPage'
-import type { ClientFilter, ClientPageRow, ClientSelection } from '@/types/clients'
+import type { ClientFilter, ClientPageRow } from '@/types/clients'
 
 vi.mock('notivue', () => ({ push: { error: vi.fn(), success: vi.fn() } }))
 

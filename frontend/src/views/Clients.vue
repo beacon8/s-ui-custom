@@ -1026,7 +1026,6 @@ const {
   hasSnapshot,
   toggling,
   selectionActive,
-  snapshotExpired,
   targetInfo,
   clearSelection,
   setSelectedIds,
@@ -1381,7 +1380,6 @@ const selectAllFiltered = async () => {
 }
 
 const batchTargetCount = computed(() => {
-  if (snapshot.value && snapshotExpired()) return 0
   return targetInfo()?.count ?? 0
 })
 const batchError = ref('')
@@ -1409,6 +1407,9 @@ const deleteSelected = async () => {
     if (result.ok && result.result) {
       batchApply.value = result.result.apply
       batchDone.value = true
+      batchError.value = result.result.apply?.state === 'failed'
+        ? (result.result.apply.error || i18n.global.t('client.applyFailed'))
+        : ''
       clearSelection()
     } else {
       batchError.value = result.detail?.message || i18n.global.t('failed')
@@ -1440,6 +1441,9 @@ const confirmBatchToggle = async () => {
     if (result.ok && result.result) {
       batchApply.value = result.result.apply
       batchDone.value = true
+      batchError.value = result.result.apply?.state === 'failed'
+        ? (result.result.apply.error || i18n.global.t('client.applyFailed'))
+        : ''
       clearSelection()
     } else {
       batchError.value = result.detail?.message || i18n.global.t('failed')
@@ -1491,6 +1495,9 @@ const resetTraffic = async () => {
     if (result.ok && result.result) {
       resetTrafficApply.value = result.result.apply
       resetTrafficDone.value = true
+      resetTrafficError.value = result.result.apply?.state === 'failed'
+        ? (result.result.apply.error || i18n.global.t('client.applyFailed'))
+        : ''
     } else {
       resetTrafficError.value = result.detail?.message || i18n.global.t('failed')
       if (isSelectionUnavailable({ success: false, msg: resetTrafficError.value, obj: result.detail?.raw }

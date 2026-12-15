@@ -504,6 +504,7 @@ export default {
     selectionExpired: "The frozen selection expired or is no longer available. Select again to confirm.",
     applyNotRequired: "Not required",
     applyPending: "Pending apply",
+    applyPendingSaved: "Saved; waiting to apply",
     applyApplied: "Applied",
     applyFailed: "Apply failed",
     selectAllFiltered: "Select all filtered ({count})",

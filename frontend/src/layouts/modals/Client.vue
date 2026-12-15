@@ -1251,7 +1251,13 @@ export default {
             push.error({ title: this.$t('failed'), message: detail.message })
             return
           }
-          push.success({ title: this.$t('success'), message: this.$t('actions.new') })
+          if (msg.obj.apply?.state === 'failed') {
+            push.error({ title: this.$t('failed'), message: msg.obj.apply.error || this.$t('client.applyFailed') })
+          } else if (msg.obj.apply?.state === 'pending') {
+            push.success({ title: this.$t('success'), message: this.$t('client.applyPendingSaved') })
+          } else {
+            push.success({ title: this.$t('success'), message: this.$t('actions.new') })
+          }
           this.$emit('saved', { id: msg.obj.id, changes: msg.obj.changes, created: true })
           this.forceClose()
         } else {
@@ -1273,6 +1279,8 @@ export default {
           }
           if (msg.obj.apply?.state === 'failed') {
             push.error({ title: this.$t('failed'), message: msg.obj.apply.error || this.$t('client.applyFailed') })
+          } else if (msg.obj.apply?.state === 'pending') {
+            push.success({ title: this.$t('success'), message: this.$t('client.applyPendingSaved') })
           } else {
             push.success({ title: this.$t('success'), message: this.$t('actions.edit') })
           }
@@ -1318,6 +1326,8 @@ export default {
       }
       if (msg.obj.apply?.state === 'failed') {
         push.error({ title: this.$t('failed'), message: msg.obj.apply.error || this.$t('client.applyFailed') })
+      } else if (msg.obj.apply?.state === 'pending') {
+        push.success({ title: this.$t('success'), message: this.$t('client.applyPendingSaved') })
       } else {
         push.success({ title: this.$t('success'), message: this.$t('actions.resetTraffic') })
       }
