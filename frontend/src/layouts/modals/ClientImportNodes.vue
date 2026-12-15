@@ -75,11 +75,15 @@
             >
               <a-select
                 v-model:value="form.inboundIds"
-                :options="inboundTags"
+                :options="inboundSelectOptions"
                 :field-names="{ label: 'title', value: 'value' }"
                 mode="multiple"
                 allow-clear
+                show-search
+                :filter-option="false"
+                :loading="inboundRemote.loading"
                 style="width: 100%"
+                @search="onInboundSearch"
               />
             </a-form-item>
           </a-col>
@@ -389,17 +393,12 @@
 
 <script lang="ts" setup>
 import DatePick from '@/components/DateTime.vue'
-import Data from '@/store/modules/data'
 import api from '@/plugins/api'
+import { useRemoteOptions } from '@/clients/useRemoteOptions'
 import { i18n } from '@/locales'
 import { push } from 'notivue'
-import { computed, reactive, ref, watch, type PropType } from 'vue'
+import { computed, reactive, ref, watch, onUnmounted } from 'vue'
 import { classifyNodeLines, importGroupName } from '@/utils/importNodes'
-
-interface InboundTag {
-  title: string
-  value: number
-}
 
 interface ImportIssue {
   code: string
@@ -473,11 +472,16 @@ interface Envelope<T> {
   obj: T
 }
 
+onUnmounted(() => inboundRemote.cancel())
 const props = defineProps({
   visible: { type: Boolean, required: true },
-  inboundTags: { type: Array as PropType<InboundTag[]>, required: true },
 })
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'refresh'])
+const inboundRemote = useRemoteOptions('inbound')
+const inboundSelectOptions = computed(() =>
+  inboundRemote.options.value.map(o => ({ title: o.label, value: Number(o.value) }))
+)
+function onInboundSearch(q: string) { inboundRemote.search(q) }
 
 const emptyForm = () => ({
   prefix: 'US',
@@ -562,7 +566,10 @@ watch(form, () => {
 }, { deep: true })
 
 watch(() => props.visible, (visible) => {
-  if (visible) reset()
+  if (visible) {
+    reset()
+    void inboundRemote.searchNow('')
+  }
 })
 
 function reset() {
@@ -637,11 +644,8 @@ async function copyText(text: string) {
 }
 
 async function refreshData() {
-  // The incremental poll compares whole seconds; an import can land in the
-  // same second as the last poll, so force one full load instead.
-  const store = Data()
-  store.lastLoad = 0
-  await store.loadData()
+  // Refresh only the client page's current view; never a full api/load.
+  emit('refresh')
 }
 
 async function runPreview() {

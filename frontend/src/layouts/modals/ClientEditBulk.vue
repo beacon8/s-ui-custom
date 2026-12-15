@@ -35,7 +35,7 @@
           </a-col>
         </a-row>
         <a-row
-          v-if="actionMode === 'change_limits'"
+          v-if="actionMode === 'change_limits' || actionMode === 'renew'"
           :gutter="[12, 12]"
           align="middle"
         >
@@ -72,6 +72,7 @@
             </a-form-item>
           </a-col>
           <a-col
+            v-if="actionMode === 'change_limits'"
             :xs="24"
             :sm="12"
             :md="8"
@@ -282,9 +283,13 @@
             >
               <a-select
                 v-model:value="editData.inboundTags"
-                :options="inboundTags"
+                :options="inboundSelectOptions"
                 :field-names="{ label: 'title', value: 'value' }"
                 mode="multiple"
+                show-search
+                :filter-option="false"
+                :loading="inboundRemote.loading"
+                @search="onInboundSearch"
                 style="width: 100%"
               />
             </a-form-item>
@@ -293,13 +298,98 @@
       </a-form>
     </a-card>
 
-    <!-- Section two: Clients (like init users in Inbound modal) -->
-    <Users
-      :clients="clients"
-      :data="selectedClients"
-      show-preselected
-      :preselected-count="preselectedCount"
-    />
+    <a-card
+      size="small"
+      :title="$t('client.bulkTargetCount', { count: targetCount })"
+    >
+      <p class="bulk-risk-hint">
+        {{ $t('client.riskHint') }}
+      </p>
+      <a-form layout="vertical">
+        <a-form-item
+          :label="$t('actions.action')"
+          style="margin-bottom: 12px;"
+        >
+          <a-select
+            v-model:value="targetMode"
+            :options="targetModes"
+            :field-names="{ label: 'title', value: 'value' }"
+            style="width: 100%"
+            @change="onTargetModeChange"
+          />
+        </a-form-item>
+        <a-form-item
+          v-if="targetMode === 'ids'"
+          :label="$t('client.bulkIds')"
+          style="margin-bottom: 12px;"
+        >
+          <a-select
+            v-model:value="selectedClientIds"
+            mode="multiple"
+            show-search
+            :filter-option="false"
+            :options="clientSelectOptions"
+            :loading="clientSearchLoading"
+            style="width: 100%"
+            @search="searchClients"
+            @change="onTargetIdsChange"
+          />
+        </a-form-item>
+        <template v-if="targetMode === 'snapshot' || targetMode === 'all'">
+          <a-alert
+            v-if="snapshotError"
+            type="warning"
+            show-icon
+            :message="snapshotError"
+            style="margin-bottom: 10px;"
+          />
+          <p v-else-if="activeSnapshot">
+            {{ $t('client.snapshotSelected', { count: activeSnapshot.count }) }}
+            <template v-if="excludeIdsLocal.length">
+              · {{ $t('client.excludedCount', { count: excludeIdsLocal.length }) }}
+            </template>
+          </p>
+          <a-form-item
+            :label="$t('client.excludeClients')"
+            :extra="$t('client.excludeHint')"
+            style="margin-bottom: 12px;"
+          >
+            <a-select
+              v-model:value="excludeIdsLocal"
+              mode="multiple"
+              show-search
+              :filter-option="false"
+              :options="clientSelectOptions"
+              :loading="clientSearchLoading"
+              style="width: 100%"
+              @search="searchClients"
+              @change="onExcludeChange"
+            />
+          </a-form-item>
+          <a-button
+            size="small"
+            :loading="snapshotLoading"
+            @click="freezeTargetSnapshot"
+          >
+            {{ $t('client.selectAllFiltered', { count: activeSnapshot?.count ?? 0 }) }}
+          </a-button>
+        </template>
+      </a-form>
+      <a-alert
+        v-if="errorMessage"
+        type="error"
+        show-icon
+        :message="errorMessage"
+        style="margin-top: 10px;"
+      />
+      <a-alert
+        v-if="applyState"
+        type="info"
+        show-icon
+        :message="applyState"
+        style="margin-top: 10px;"
+      />
+    </a-card>
 
     <template #footer>
       <a-button
@@ -309,12 +399,13 @@
         {{ $t('actions.close') }}
       </a-button>
       <a-button
+        v-if="!done"
         type="primary"
         :loading="loading"
         :disabled="loading || !canSave"
         @click="saveChanges"
       >
-        <template v-if="isPreselected">{{ $t('bulk.saveSelected', { n: targetCount }) }}</template>
+        <template v-if="targetCount">{{ $t('client.bulkTargetCount', { count: targetCount }) }}</template>
         <template v-else>{{ $t('actions.save') }}</template>
       </a-button>
     </template>
@@ -322,33 +413,25 @@
 </template>
 
 <script lang="ts">
-import Users from '@/components/Users.vue'
 import { i18n } from '@/locales'
 import { push } from 'notivue'
-import Data from '@/store/modules/data';
-import { Client } from '@/types/clients';
-import type { PropType } from 'vue'
-
-// An inbound the clients can be attached to, as the parent lists them.
-interface InboundTag {
-  title: string
-  value: number
-}
+import clientApi, { IdempotencyGuard, buildClientFilter, clientError, isSelectionUnavailable } from '@/clients/api'
+import { useRemoteOptions } from '@/clients/useRemoteOptions'
+import type { ClientFilter, ClientSelection } from '@/types/clients'
 
 // Mirrors the single-client rate limit and validation in Client.vue.
 const RATE_MAX = 17179
 const DYNAMIC_SECONDS_MAX = 2592000
 
 export default {
-  components: { Users },
   props: {
     visible: { type: Boolean, required: true },
-    clients: { type: Array as PropType<Client[]>, required: true },
-    inboundTags: { type: Array as PropType<InboundTag[]>, required: true },
-    // Client ids ticked in the table, including other pages.
-    selectedIds: { type: Array as PropType<number[]>, default: () => [] },
+    selectedIds: { type: Array as () => number[], default: () => [] },
+    filter: { type: Object as () => ClientFilter, default: () => ({}) },
+    snapshot: { type: Object as () => ClientSelection | null, default: null },
+    excludeIds: { type: Array as () => number[], default: () => [] },
   },
-  emits: ['close'],
+  emits: ['close', 'done', 'update:excludeIds', 'update:snapshot', 'selection-invalid'],
   data() {
     return {
       loading: false,
@@ -357,6 +440,8 @@ export default {
       actionMode: 'change_limits',
       actionModes: [
         { title: i18n.global.t('bulk.changeLimits'), value: 'change_limits' },
+        { title: i18n.global.t('client.bulkRenew'), value: 'renew' },
+        { title: i18n.global.t('client.bulkResetUsage'), value: 'reset_usage' },
         { title: i18n.global.t('bulk.addInbounds'), value: 'add_inbounds' },
         { title: i18n.global.t('bulk.removeInbounds'), value: 'remove_inbounds' },
         { title: i18n.global.t('actions.delbulk'), value: 'delete_bulk' },
@@ -388,32 +473,59 @@ export default {
         dynamicLimitUnit: 'minutes' as 'minutes' | 'hours',
         inboundTags: [] as number[],
       },
-      selectedClients: {
-        model: 'none',
-        // Group names when picking by group, client ids when picking clients.
-        values: [] as (string | number)[],
-      },
+      targetMode: 'none',
+      selectedClientIds: [] as number[],
+      excludeIdsLocal: [] as number[],
+      localSnapshot: null as ClientSelection | null,
+      snapshotLoading: false,
+      snapshotError: '',
+      clientSearchOptions: [] as { value: number, label: string }[],
+      clientSearchLoading: false,
+      knownClients: {} as Record<number, string>,
+      inboundRemote: useRemoteOptions('inbound'),
+      idemGuard: new IdempotencyGuard(),
+      errorMessage: '',
+      applyState: '',
+      done: false,
+      searchTimer: null as ReturnType<typeof setTimeout> | null,
     }
   },
   computed: {
-    preselectedIdSet(): Set<number> {
-      return new Set(this.selectedIds ?? [])
+    inboundSelectOptions(): { title: string, value: number }[] {
+      return this.inboundRemote.options.map((o: { value: number | string, label: string }) => ({ title: o.label, value: Number(o.value) }))
     },
-    preselectedClients(): Client[] {
-      return this.clients.filter((c: Client) => c.id != undefined && this.preselectedIdSet.has(c.id))
+    targetModes(): { title: string, value: string }[] {
+      const modes: { title: string, value: string }[] = []
+      if ((this.selectedIds ?? []).length) {
+        modes.push({ title: i18n.global.t('bulk.selectedScope', { n: this.selectedIds.length }), value: 'selected' })
+      }
+      modes.push(
+        { title: i18n.global.t('client.bulkIds'), value: 'ids' },
+        { title: i18n.global.t('client.bulkSnapshot'), value: 'snapshot' },
+        { title: i18n.global.t('client.bulkAll'), value: 'all' },
+      )
+      return modes
     },
-    preselectedCount(): number {
-      return this.preselectedClients.length
+    clientSelectOptions(): { value: number, label: string }[] {
+      const map = new Map<number, string>()
+      for (const id of [...this.selectedClientIds, ...this.excludeIdsLocal, ...(this.selectedIds ?? [])]) {
+        map.set(Number(id), this.knownClients[Number(id)] ?? `#${id}`)
+      }
+      for (const option of this.clientSearchOptions) map.set(Number(option.value), option.label)
+      return Array.from(map.entries()).map(([value, label]) => ({ value, label }))
     },
-    isPreselected(): boolean {
-      return this.selectedClients.model === 'preselected'
-    },
-    hasLimitInput(): boolean {
-      return [this.editData.maxConns, this.editData.ipLimit, this.editData.upMbps, this.editData.downMbps]
-        .some(v => v !== null && v !== undefined)
+    activeSnapshot(): ClientSelection | null {
+      if (this.targetMode === 'snapshot') return this.localSnapshot ?? (this.snapshot as ClientSelection | null)
+      if (this.targetMode === 'all') return this.localSnapshot
+      return null
     },
     targetCount(): number {
-      return this.isPreselected ? this.preselectedCount : this.getTargetClients().length
+      if (this.targetMode === 'selected') return (this.selectedIds ?? []).length
+      if (this.targetMode === 'ids') return this.selectedClientIds.length
+      const snapshot = this.activeSnapshot
+      if (!snapshot) return 0
+      if (this.isSnapshotExpired(snapshot)) return 0
+      return Math.max(0, snapshot.count - this.excludeIdsLocal.length)
     },
     durationUnits(): { title: string, value: string }[] {
       return [
@@ -474,8 +586,15 @@ export default {
           || this.hasLimitInput
           || this.editData.dynamicMode !== 'keep'
       }
-      if (this.actionMode === 'delete_bulk') return true
+      if (this.actionMode === 'renew') {
+        return Number(this.editData.addDays ?? 0) !== 0 || Number(this.editData.addVolume ?? 0) !== 0
+      }
+      if (this.actionMode === 'reset_usage' || this.actionMode === 'delete_bulk') return true
       return this.editData.inboundTags.length > 0
+    },
+    hasLimitInput(): boolean {
+      return [this.editData.maxConns, this.editData.ipLimit, this.editData.upMbps, this.editData.downMbps]
+        .some(v => v !== null && v !== undefined)
     },
   },
   watch: {
@@ -483,6 +602,15 @@ export default {
       if (newVal) {
         this.actionMode = 'change_limits'
         this.loading = false
+        this.errorMessage = ''
+        this.applyState = ''
+        this.done = false
+        this.idemGuard.reset()
+        this.localSnapshot = null
+        this.snapshotError = ''
+        this.snapshotLoading = false
+        this.selectedClientIds = []
+        this.excludeIdsLocal = [...(this.excludeIds ?? [])]
         this.editData = {
           enableMode: 'keep',
           addDays: 0,
@@ -500,15 +628,17 @@ export default {
           dynamicLimitUnit: 'minutes',
           inboundTags: [],
         }
-        // Ticked users are the obvious target: no need to re-pick them.
-        this.selectedClients = {
-          model: this.preselectedCount > 0 ? 'preselected' : 'none',
-          values: [],
-        }
+        if ((this.selectedIds ?? []).length) this.targetMode = 'selected'
+        else if (this.snapshot) this.targetMode = 'snapshot'
+        else this.targetMode = 'none'
       }
     },
   },
   methods: {
+    isSnapshotExpired(snapshot: ClientSelection | null): boolean {
+      return !!snapshot && Date.now() / 1000 >= snapshot.expiresAt
+    },
+    onInboundSearch(q: string) { this.inboundRemote.search(q) },
     durationUnitLabel(unit: 'minutes' | 'hours', value?: number): string {
       const singular = Number(value) === 1
       if (singular) return unit === 'hours' ? this.$t('client.dynamicHour') : this.$t('client.dynamicMinute')
@@ -527,10 +657,15 @@ export default {
     },
     onActionChange() {
       this.editData.inboundTags = []
+      this.errorMessage = ''
+      this.applyState = ''
+      this.done = false
+      if ((this.actionMode === 'add_inbounds' || this.actionMode === 'remove_inbounds')
+        && !this.inboundRemote.options.length) {
+        void this.inboundRemote.searchNow('')
+      }
     },
     onDynamicModeChange() {
-      // Prefill a valid rule the first time "enable" is chosen. Switching back
-      // to keep still omits the policy from the request.
       if (this.editData.dynamicMode === 'enable' && !(Number(this.editData.dynamicThreshold ?? 0) > 0)) {
         this.editData.dynamicThreshold = 100
         this.editData.dynamicTriggerValue = 1
@@ -540,24 +675,69 @@ export default {
         this.editData.dynamicLimitUnit = 'minutes'
       }
     },
+    onTargetModeChange() {
+      this.errorMessage = ''
+      this.applyState = ''
+      this.done = false
+      this.snapshotError = ''
+      this.localSnapshot = null
+      if (this.targetMode === 'snapshot' || this.targetMode === 'all') {
+        if (this.targetMode === 'snapshot' && this.snapshot) return
+        void this.freezeTargetSnapshot()
+      }
+    },
+    onTargetIdsChange(values: (number | string)[]) {
+      this.selectedClientIds = values.map(Number).filter(id => Number.isInteger(id) && id > 0)
+    },
+    onExcludeChange(values: (number | string)[]) {
+      this.excludeIdsLocal = values.map(Number).filter(id => Number.isInteger(id) && id > 0)
+      if (this.targetMode === 'snapshot' && this.snapshot) {
+        this.$emit('update:excludeIds', [...this.excludeIdsLocal])
+      }
+    },
+    async freezeTargetSnapshot() {
+      if (this.snapshotLoading) return
+      this.snapshotLoading = true
+      this.snapshotError = ''
+      try {
+        const filterInput = this.targetMode === 'all'
+          ? { q: '', text: '', group: '', state: 'all', usage: 'all' }
+          : this.filter
+        const msg = await clientApi.selection(buildClientFilter(filterInput as ClientFilter))
+        if (!msg.success || !msg.obj) {
+          const detail = clientError(msg, 'selection')
+          this.snapshotError = detail.message
+          this.localSnapshot = null
+          return
+        }
+        this.localSnapshot = msg.obj
+        this.excludeIdsLocal = []
+        if (this.targetMode === 'snapshot') {
+          this.$emit('update:snapshot', msg.obj)
+        }
+      } finally {
+        this.snapshotLoading = false
+      }
+    },
+    searchClients(q: string) {
+      if (this.searchTimer !== null) clearTimeout(this.searchTimer)
+      this.searchTimer = setTimeout(async () => {
+        this.searchTimer = null
+        this.clientSearchLoading = true
+        try {
+          const msg = await clientApi.page({ limit: 50, q })
+          if (!msg.success || !msg.obj) return
+          this.clientSearchOptions = (msg.obj.items ?? []).map(row => {
+            this.knownClients[row.id] = row.name
+            return { value: row.id, label: row.name }
+          })
+        } finally {
+          this.clientSearchLoading = false
+        }
+      }, 250)
+    },
     closeModal() {
       this.$emit('close')
-    },
-    getTargetClients(): Client[] {
-      const clients = this.clients ?? []
-      switch (this.selectedClients.model) {
-        case 'all':
-          return clients
-        case 'preselected':
-          return this.preselectedClients
-        case 'group':
-          return clients
-            .filter(c => this.selectedClients.values.includes(c.group))
-        case 'client':
-          return clients.filter(c => c.id != undefined && this.selectedClients.values.includes(c.id))
-        default:
-          return []
-      }
     },
     validateLimits(): string | null {
       const fields = [
@@ -578,8 +758,42 @@ export default {
       }
       return null
     },
+    buildPatchParams(): Record<string, unknown> {
+      const patch: Record<string, unknown> = {}
+      if (this.editData.enableMode !== 'keep') patch.enable = this.editData.enableMode === 'enable'
+      if (this.editData.maxConns !== null && this.editData.maxConns !== undefined) patch.maxConns = Math.floor(Number(this.editData.maxConns))
+      if (this.editData.ipLimit !== null && this.editData.ipLimit !== undefined) patch.ipLimit = Math.floor(Number(this.editData.ipLimit))
+      if (this.editData.upMbps !== null && this.editData.upMbps !== undefined) patch.upMbps = Math.floor(Number(this.editData.upMbps))
+      if (this.editData.downMbps !== null && this.editData.downMbps !== undefined) patch.downMbps = Math.floor(Number(this.editData.downMbps))
+      if (this.editData.dynamicMode === 'enable') {
+        patch.dynamicDownEnabled = true
+        patch.dynamicDownThresholdMbps = Math.floor(Number(this.editData.dynamicThreshold))
+        patch.dynamicDownTriggerSeconds = this.dynamicTriggerSeconds
+        patch.dynamicDownLimitMbps = Math.floor(Number(this.editData.dynamicLimit))
+        patch.dynamicDownLimitSeconds = this.dynamicLimitSeconds
+      } else if (this.editData.dynamicMode === 'disable') {
+        patch.dynamicDownEnabled = false
+      }
+      return patch
+    },
+    resolveTarget(): { target: Record<string, unknown>, snapshot?: ClientSelection } | null {
+      if (this.targetMode === 'selected') {
+        const ids = [...(this.selectedIds ?? [])]
+        return ids.length ? { target: { ids } } : null
+      }
+      if (this.targetMode === 'ids') {
+        const ids = [...this.selectedClientIds]
+        return ids.length ? { target: { ids } } : null
+      }
+      if (this.targetMode === 'snapshot' || this.targetMode === 'all') {
+        const snapshot = this.activeSnapshot
+        if (!snapshot || this.isSnapshotExpired(snapshot)) return null
+        return { target: { selectionId: snapshot.selectionId, excludeIds: [...this.excludeIdsLocal] }, snapshot }
+      }
+      return null
+    },
     async saveChanges() {
-      if (this.loading || !this.canSave) return
+      if (this.loading || !this.canSave || this.done) return
       const invalid = this.validateLimits()
       if (invalid) {
         push.error({ title: this.$t('failed'), message: invalid })
@@ -589,87 +803,104 @@ export default {
         push.error({ title: this.$t('failed'), message: this.dynamicError })
         return
       }
+      const resolved = this.resolveTarget()
+      if (!resolved) {
+        if (this.targetMode === 'snapshot' || this.targetMode === 'all') {
+          this.snapshotError = this.$t('client.selectionExpired')
+          this.localSnapshot = null
+          this.$emit('selection-invalid')
+          push.error({ title: this.$t('failed'), message: this.snapshotError })
+        } else {
+          push.error({ title: this.$t('failed'), message: i18n.global.t('bulk.missingTarget') })
+        }
+        return
+      }
+      let action: 'patch' | 'renew' | 'resetUsage' | 'delete'
+      let params: Record<string, unknown> = {}
+      if (this.actionMode === 'change_limits') {
+        const patch = this.buildPatchParams()
+        const addDays = Number(this.editData.addDays ?? 0)
+        const addVolume = Number(this.editData.addVolume ?? 0)
+        if (addDays !== 0 || addVolume !== 0) {
+          action = 'renew'
+          if (addDays !== 0) params.addDays = addDays
+          if (addVolume !== 0) params.addVolume = addVolume
+          if (Object.keys(patch).length) params.patch = patch
+        } else {
+          action = 'patch'
+          params = patch
+        }
+      } else if (this.actionMode === 'renew') {
+        const addDays = Number(this.editData.addDays ?? 0)
+        const addVolume = Number(this.editData.addVolume ?? 0)
+        if (addDays === 0 && addVolume === 0) {
+          push.error({ title: this.$t('failed'), message: this.$t('bulk.invalidField', { field: this.$t('bulk.addDays') }) })
+          return
+        }
+        action = 'renew'
+        if (addDays !== 0) params.addDays = addDays
+        if (addVolume !== 0) params.addVolume = addVolume
+      } else if (this.actionMode === 'reset_usage') {
+        action = 'resetUsage'
+      } else if (this.actionMode === 'delete_bulk') {
+        action = 'delete'
+      } else if (this.actionMode === 'add_inbounds') {
+        if (!this.editData.inboundTags.length) return
+        action = 'patch'
+        params = { addInbounds: [...this.editData.inboundTags] }
+      } else {
+        if (!this.editData.inboundTags.length) return
+        action = 'patch'
+        params = { removeInbounds: [...this.editData.inboundTags] }
+      }
+      const request = { target: resolved.target, action, params }
+      const key = this.idemGuard.keyFor(request)
       this.loading = true
+      this.errorMessage = ''
+      this.applyState = ''
       try {
-        // Deep copies. getTargetClients returns the store's own objects, so the
-        // edits below were applied to the live list the moment they were typed:
-        // a cancelled dialog, or a save that failed, left the table showing
-        // values that were never written.
-        const targetClients: Client[] = JSON.parse(JSON.stringify(this.getTargetClients()))
-        if (this.isPreselected) {
-          // The table may have refreshed while the dialog was open; never let
-          // a stale tick list turn into a partial or empty update.
-          const missing = (this.selectedIds ?? []).filter(id => !this.clients.some(c => c.id === id))
-          if (missing.length > 0 || targetClients.length === 0) {
-            push.error({ title: this.$t('failed'), message: this.$t('bulk.missingTarget') })
-            return
+        const msg = await clientApi.batch(request as Parameters<typeof clientApi.batch>[0], key)
+        if (!msg.success || !msg.obj) {
+          const detail = clientError(msg, 'failed')
+          this.errorMessage = detail.message
+          if (isSelectionUnavailable(msg)) {
+            this.localSnapshot = null
+            this.snapshotError = this.$t('client.selectionExpired')
+            this.$emit('selection-invalid')
           }
+          push.error({ title: this.$t('failed'), message: detail.message })
+          return
         }
-        switch (this.actionMode) {
-          case 'change_limits': {
-            // Only the fields the administrator filled in are sent. The server
-            // merges them inside its transaction, so a renewal or rename saved
-            // by another window meanwhile is not overwritten.
-            const ids = targetClients
-              .map((c: Client) => c.id)
-              .filter((id): id is number => id != undefined)
-            const payload: Record<string, unknown> = { ids }
-            if (Number(this.editData.addDays ?? 0) !== 0) payload.addDays = Number(this.editData.addDays)
-            if (Number(this.editData.addVolume ?? 0) !== 0) payload.addVolume = Number(this.editData.addVolume)
-            if (this.editData.maxConns !== null && this.editData.maxConns !== undefined) payload.maxConns = Math.floor(Number(this.editData.maxConns))
-            if (this.editData.ipLimit !== null && this.editData.ipLimit !== undefined) payload.ipLimit = Math.floor(Number(this.editData.ipLimit))
-            if (this.editData.upMbps !== null && this.editData.upMbps !== undefined) payload.upMbps = Math.floor(Number(this.editData.upMbps))
-            if (this.editData.downMbps !== null && this.editData.downMbps !== undefined) payload.downMbps = Math.floor(Number(this.editData.downMbps))
-            if (this.editData.enableMode !== 'keep') payload.enable = this.editData.enableMode === 'enable'
-            // Keep omits the whole policy; enable sends the complete rule;
-            // disable is an explicit release so the running cap is dropped.
-            if (this.editData.dynamicMode === 'enable') {
-              payload.dynamicDown = {
-                enabled: true,
-                thresholdMbps: Math.floor(Number(this.editData.dynamicThreshold)),
-                triggerSeconds: this.dynamicTriggerSeconds,
-                limitMbps: Math.floor(Number(this.editData.dynamicLimit)),
-                limitSeconds: this.dynamicLimitSeconds,
-              }
-            } else if (this.editData.dynamicMode === 'disable') {
-              payload.dynamicDown = { enabled: false }
-            }
-            const success = await Data().save('clients', 'editbulk', payload)
-            if (success) this.closeModal()
-            return
-          }
-          case 'add_inbounds':
-            targetClients.forEach((c: Client) => {
-              this.editData.inboundTags.forEach((t: number) => {
-                if (!c.inbounds.includes(t)) {
-                  c.inbounds.push(t)
-                }
-              })
-              c.inbounds = c.inbounds.sort()
-            })
-            break
-          case 'remove_inbounds':
-            targetClients.forEach((c: Client) => {
-              c.inbounds = c.inbounds.filter((i: number) => !this.editData.inboundTags.includes(i))
-            })
-            break
-          case 'delete_bulk': {
-            const success = await Data().save("clients", "delbulk", targetClients.map((c: Client) => c.id))
-            if (success) this.closeModal()
-            return
-          }
+        this.applyState = this.$t(`client.apply${
+          msg.obj.apply?.state === 'applied' ? 'Applied'
+            : msg.obj.apply?.state === 'pending' ? 'Pending'
+              : msg.obj.apply?.state === 'failed' ? 'Failed' : 'NotRequired'
+        }`)
+        if (msg.obj.apply?.state === 'failed') {
+          this.errorMessage = msg.obj.apply.error || this.$t('client.applyFailed')
         }
-        const success = await Data().save("clients", 'editbulk', targetClients)
-        if (success) this.closeModal()
+        this.done = true
+        this.idemGuard.reset()
+        push.success({ title: this.$t('success'), message: this.$t('actions.editbulk') })
+        this.$emit('done', { action, result: msg.obj })
       } finally {
         this.loading = false
       }
     },
   },
+  beforeUnmount() {
+    this.inboundRemote.cancel()
+    if (this.searchTimer !== null) clearTimeout(this.searchTimer)
+  },
 }
 </script>
 
 <style scoped>
+.bulk-risk-hint {
+  margin: 0 0 10px;
+  color: rgba(0, 0, 0, 0.65);
+  font-size: 12px;
+}
 .bulk-limits-hint {
   margin-top: 8px;
   font-size: 12px;

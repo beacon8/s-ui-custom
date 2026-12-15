@@ -99,7 +99,8 @@
           >
             <a-auto-complete
               v-model:value="bulkData.group"
-              :options="groups.map(g => ({ value: g }))"
+              :options="groupSelectOptions"
+              @search="onGroupSearch"
               style="width: 100%"
               allow-clear
             />
@@ -190,8 +191,12 @@
             >
               <a-select
                 v-model:value="bulkData.clientInbounds"
-                :options="inboundTags"
+                :options="inboundSelectOptions"
                 :field-names="{ label: 'title', value: 'value' }"
+                show-search
+                :filter-option="false"
+                :loading="inboundRemote.loading"
+                @search="onInboundSearch"
                 mode="multiple"
                 style="width: 100%"
               />
@@ -211,6 +216,20 @@
         </a-col>
       </a-row>
     </a-form>
+    <a-alert
+      v-if="errorMessage"
+      type="error"
+      show-icon
+      :message="errorMessage"
+      style="margin-top: 8px;"
+    />
+    <a-alert
+      v-if="applyState"
+      type="info"
+      show-icon
+      :message="applyState"
+      style="margin-top: 8px;"
+    />
     <template #footer>
       <a-button
         type="default"
@@ -219,6 +238,7 @@
         {{ $t('actions.close') }}
       </a-button>
       <a-button
+        v-if="!done"
         type="primary"
         :loading="loading"
         @click="saveChanges"
@@ -235,14 +255,9 @@ import { push } from 'notivue'
 import RandomUtil from '@/plugins/randomUtil'
 import { Client, createClient, randomConfigs } from '@/types/clients'
 import { i18n } from '@/locales'
-import Data from '@/store/modules/data'
-import type { PropType } from 'vue'
-
-// An inbound the clients can be attached to, as the parent lists them.
-interface InboundTag {
-  title: string
-  value: number
-}
+import clientApi, { IdempotencyGuard, clientError } from '@/clients/api'
+import { buildCreateClientPayload } from '@/clients/diff'
+import { useRemoteOptions } from '@/clients/useRemoteOptions'
 
 // A name or description is built from literal text and generator tokens picked
 // out of `patterns`.
@@ -256,10 +271,8 @@ export default {
   components: { DatePick },
   props: {
     visible: { type: Boolean, required: true },
-    inboundTags: { type: Array as PropType<InboundTag[]>, required: true },
-    groups: { type: Array as PropType<string[]>, required: true },
   },
-  emits: ['close'],
+  emits: ['close', 'refresh'],
   data() {
     return {
       count: 1,
@@ -280,9 +293,27 @@ export default {
         { title: i18n.global.t("bulk.order"), value: "order" },
       ],
       loading: false,
+      errorMessage: '',
+      applyState: '',
+      done: false,
+      inboundRemote: useRemoteOptions('inbound'),
+      groupRemote: useRemoteOptions('group'),
+      idemGuard: new IdempotencyGuard(),
+      pendingFormKey: '',
+      pendingRequest: null as null | { action: 'create', params: { items: Record<string, unknown>[] } },
     }
   },
   computed: {
+    inboundSelectOptions(): { title: string, value: number }[] {
+      return this.inboundRemote.options.map((o: { value: number | string, label: string }) => ({ title: o.label, value: Number(o.value) }))
+    },
+    groupSelectOptions(): { value: string }[] {
+      const list = this.groupRemote.options.map((o: { value: number | string }) => ({ value: String(o.value) }))
+      if (this.bulkData.group && !list.some((o: { value: string }) => o.value === this.bulkData.group)) {
+        list.unshift({ value: this.bulkData.group })
+      }
+      return list
+    },
     namePattern: {
       get(): string[] {
         return this.bulkData.name.map(p => typeof p === 'object' ? p.value : p)
@@ -304,6 +335,8 @@ export default {
     visible(newValue) {
       if (newValue) {
         this.resetData()
+        void this.inboundRemote.searchNow('')
+        void this.groupRemote.searchNow('')
       }
     },
   },
@@ -311,6 +344,13 @@ export default {
     resetData() {
       this.count = 1
       this.clients = []
+      this.errorMessage = ''
+      this.applyState = ''
+      this.done = false
+      this.loading = false
+      this.idemGuard.reset()
+      this.pendingFormKey = ''
+      this.pendingRequest = null
       this.bulkData = {
         name: [this.patterns[1], "-", this.patterns[0]],
         desc: [],
@@ -323,42 +363,79 @@ export default {
         resetDays: 0,
       }
     },
+    onInboundSearch(q: string) { this.inboundRemote.search(q) },
+    onGroupSearch(q: string) { this.groupRemote.search(q) },
     closeModal() {
       this.$emit('close')
     },
     async saveChanges() {
-      if (!this.$props.visible) return
+      if (!this.$props.visible || this.loading || this.done) return
       if (this.bulkData.name.findIndex(n => typeof(n) == 'object') == -1) {
         push.error(i18n.global.t('error.dplData'))
         return
       }
-      this.clients = []
-      this.loading = true
-      for(let i=0;i<this.count;i++){
-        const name = this.genByPattern(this.bulkData.name, i)
-        this.clients.push(createClient({
-          enable: true,
-          name: name,
-          config: randomConfigs(name),
-          inbounds: this.bulkData.clientInbounds.length > 0 ? this.bulkData.clientInbounds.sort() : [],
-          links: [],
-          volume: this.bulkData.Volume*(1024 ** 3),
-          expiry: (this.bulkData.delayStart && !this.bulkData.autoReset) ? 0 : this.bulkData.expiry,
-          up: 0,
-          down: 0,
-          desc: this.genByPattern(this.bulkData.desc, i),
-          group: this.bulkData.group,
-          delayStart: this.bulkData.delayStart,
-          autoReset: this.bulkData.autoReset,
-          resetDays: this.bulkData.resetDays,
-        }))
+      this.errorMessage = ''
+      this.applyState = ''
+      const formKey = JSON.stringify({ count: this.count, bulkData: this.bulkData })
+      let request = this.pendingRequest
+      if (!request || this.pendingFormKey !== formKey) {
+        this.clients = []
+        for(let i=0;i<this.count;i++){
+          const name = this.genByPattern(this.bulkData.name, i)
+          this.clients.push(createClient({
+            enable: true,
+            name: name,
+            config: randomConfigs(name),
+            inbounds: this.bulkData.clientInbounds.length > 0 ? [...this.bulkData.clientInbounds].sort() : [],
+            links: [],
+            volume: this.bulkData.Volume*(1024 ** 3),
+            expiry: (this.bulkData.delayStart && !this.bulkData.autoReset) ? 0 : this.bulkData.expiry,
+            up: 0,
+            down: 0,
+            desc: this.genByPattern(this.bulkData.desc, i),
+            group: this.bulkData.group,
+            delayStart: this.bulkData.delayStart,
+            autoReset: this.bulkData.autoReset,
+            resetDays: this.bulkData.resetDays,
+          }))
+        }
+        // Only the generated batch itself can be checked locally; existing
+        // names are validated by the atomic server create.
+        if (new Set(this.clients.map(c => c.name)).size !== this.clients.length) {
+          push.error(i18n.global.t('error.dplData') + ": " + i18n.global.t('client.name'))
+          return
+        }
+        const items = this.clients.map(c => buildCreateClientPayload(c))
+        request = { action: 'create' as const, params: { items } }
+        this.pendingFormKey = formKey
+        this.pendingRequest = request
       }
-      // Check duplicate names
-      const isDuplicateName = Data().checkBulkClientNames(this.clients.map(c => c.name))
-      if (isDuplicateName) return
-      const success = await Data().save("clients", "addbulk", this.clients)
-      if (success) this.closeModal()
-      this.loading = false
+      // Same form retry after a lost response reuses the generated payload and
+      // key, so the server can deduplicate the atomic create.
+      const key = this.idemGuard.keyFor(request)
+      this.loading = true
+      try {
+        const msg = await clientApi.batch(request, key)
+        if (!msg.success || !msg.obj) {
+          const detail = clientError(msg, 'failed')
+          this.errorMessage = detail.message
+          push.error({ title: this.$t('failed'), message: detail.message })
+          return
+        }
+        this.applyState = this.$t(`client.apply${
+          msg.obj.apply?.state === 'applied' ? 'Applied'
+            : msg.obj.apply?.state === 'pending' ? 'Pending'
+              : msg.obj.apply?.state === 'failed' ? 'Failed' : 'NotRequired'
+        }`)
+        this.done = true
+        this.idemGuard.reset()
+        this.pendingFormKey = ''
+        this.pendingRequest = null
+        push.success({ title: this.$t('success'), message: this.$t('actions.addbulk') })
+        this.$emit('refresh')
+      } finally {
+        this.loading = false
+      }
     },
     genByPattern(pattern: PatternPart[], order :number){
       if (pattern.length == 0) return RandomUtil.randomSeq(8)
@@ -384,8 +461,12 @@ export default {
       this.bulkData.expiry = v
     },
     setAllInbounds(){
-      this.bulkData.clientInbounds = this.inboundTags.map(i => i.value).sort()
+      this.bulkData.clientInbounds = this.inboundSelectOptions.map(i => i.value).sort()
     }
+  },
+  beforeUnmount() {
+    this.inboundRemote.cancel()
+    this.groupRemote.cancel()
   },
 }
 

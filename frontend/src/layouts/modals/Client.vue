@@ -59,7 +59,8 @@
                     <a-form-item :label="$t('client.group')">
                       <a-auto-complete
                         v-model:value="client.group"
-                        :options="groups.map(g => ({ value: g }))"
+                        :options="groupSelectOptions"
+                        @search="onGroupSearch"
                         style="width: 100%"
                         allow-clear
                       />
@@ -337,19 +338,25 @@
                             dir="ltr"
                           >({{ percent }}%)</sup>
                         </span>
-                        <a-tooltip :title="$t('reset')">
-                          <a-button
-                            :aria-label="$t('reset')"
-                            type="text"
-                            size="small"
-                            shape="circle"
-                            @click="resetUsage"
-                          >
-                            <template #icon>
-                              <AppIcon name="restore" />
-                            </template>
-                          </a-button>
-                        </a-tooltip>
+                        <a-popconfirm
+                          :title="`${$t('confirm')} ${$t('actions.resetTraffic')}?`"
+                          :ok-text="$t('yes')"
+                          :cancel-text="$t('no')"
+                          @confirm="resetUsage"
+                        >
+                          <a-tooltip :title="$t('reset')">
+                            <a-button
+                              :aria-label="$t('reset')"
+                              type="text"
+                              size="small"
+                              shape="circle"
+                            >
+                              <template #icon>
+                                <AppIcon name="restore" />
+                              </template>
+                            </a-button>
+                          </a-tooltip>
+                        </a-popconfirm>
                       </div>
                       <a-progress
                         v-if="client.volume > 0"
@@ -420,8 +427,12 @@
                 <div class="tags-row">
                   <a-select
                     v-model:value="clientInbounds"
-                    :options="inboundTags"
+                    :options="inboundSelectOptions"
                     :field-names="{ label: 'title', value: 'value' }"
+                    show-search
+                    :filter-option="false"
+                    :loading="inboundRemote.loading"
+                    @search="onInboundSearch"
                     mode="multiple"
                     allow-clear
                     :aria-label="$t('client.inboundTags')"
@@ -441,6 +452,24 @@
                     </a-button>
                   </a-tooltip>
                 </div>
+              </section>
+
+              <section class="form-group">
+                <div class="form-group-title">
+                  {{ $t('client.outboundBinding') }}
+                </div>
+                <a-select
+                  v-model:value="outboundId"
+                  :options="outboundSelectOptions"
+                  :field-names="{ label: 'title', value: 'value' }"
+                  :placeholder="$t('client.outboundPlaceholder')"
+                  show-search
+                  :filter-option="false"
+                  :loading="outboundRemote.loading"
+                  :not-found-content="null"
+                  style="width: 100%"
+                  @search="onOutboundSearch"
+                />
               </section>
             </a-form>
           </div>
@@ -767,8 +796,8 @@
       </a-button>
       <a-button
         type="primary"
-        :loading="loading"
-        :disabled="!dirty && id > 0"
+        :loading="saving"
+        :disabled="(!dirty && id > 0) || loading"
         @click="saveChanges"
       >
         {{ $t('actions.save') }}
@@ -779,41 +808,41 @@
 
 <script lang="ts">
 import { createClient, randomConfigs, updateConfigs, Link, shuffleConfigs } from '@/types/clients'
+import clientApi, { IdempotencyGuard, clientError } from '@/clients/api'
+import { buildClientPatch, buildCreateClientPayload, clonePlain } from '@/clients/diff'
+import { useRemoteOptions } from '@/clients/useRemoteOptions'
 import DatePick from '@/components/DateTime.vue'
 import { HumanReadable } from '@/plugins/utils'
-import Data from '@/store/modules/data'
 import { push } from 'notivue'
 import { confirmDiscard } from '@/composables/useUnsavedGuard'
 import { linkMeta } from '@/utils/linkMeta'
 import Clipboard from 'clipboard'
-import { locale } from '@/locales'
-import type { PropType } from 'vue'
+import { i18n, locale } from '@/locales'
 
 // The per-protocol credentials of a client. The type is internal to
 // @/types/clients, so it is taken from what builds one.
 type ClientConfig = ReturnType<typeof randomConfigs>
-
-// An inbound the client can be attached to, as the parent lists them.
-interface InboundTag {
-  title: string
-  value: number
-}
 
 export default {
   components: { DatePick },
   props: {
     visible: { type: Boolean, required: true },
     id: { type: Number, required: true },
-    inboundTags: { type: Array as PropType<InboundTag[]>, required: true },
-    groups: { type: Array as PropType<string[]>, required: true },
   },
-  emits: ['close'],
+  emits: ['close', 'saved'],
   data() {
     return {
       client: createClient(),
       title: "add",
       loading: false,
+      saving: false,
+      loadSeq: 0,
+      initialClient: <ReturnType<typeof createClient> | null>(null),
       initialSnapshot: '',
+      inboundRemote: useRemoteOptions('inbound'),
+      outboundRemote: useRemoteOptions('outbound'),
+      groupRemote: useRemoteOptions('group'),
+      actionGuard: new IdempotencyGuard(),
       tab: "t1",
       clientConfig: <ClientConfig>{},
       links: <Link[]>[],
@@ -835,6 +864,26 @@ export default {
         ext: this.extLinks,
         sub: this.subLinks,
       })
+    },
+    inboundSelectOptions(): { title: string, value: number }[] {
+      return this.inboundRemote.options.map((o: { value: number | string, label: string }) => ({ title: o.label, value: Number(o.value) }))
+    },
+    outboundSelectOptions(): { title: string, value: number }[] {
+      return this.outboundRemote.options.map((o: { value: number | string, label: string }) => ({ title: o.label, value: Number(o.value) }))
+    },
+    groupSelectOptions(): { value: string }[] {
+      const list = this.groupRemote.options.map((o: { value: number | string, label: string }) => ({ value: String(o.value) }))
+      if (this.client.group && !list.some((o: { value: string }) => o.value === this.client.group)) {
+        list.unshift({ value: this.client.group })
+      }
+      return list
+    },
+    outboundId: {
+      get() { return this.client.outboundId && Number(this.client.outboundId) > 0 ? Number(this.client.outboundId) : undefined },
+      set(v: number | undefined) {
+        const n = Number(v)
+        if (Number.isInteger(n) && n > 0) this.client.outboundId = n
+      },
     },
     clientInbounds: {
       get() { return this.client.inbounds.length>0 ? [...this.client.inbounds].sort() : [] },
@@ -1000,36 +1049,68 @@ export default {
   },
   methods: {
     async updateData(id: number) {
+      const seq = ++this.loadSeq
       if (id > 0) {
         this.loading = true
-        const newData = await Data().loadClients(id)
-        this.client = createClient(newData)
+        // Detail is fetched only when the editor opens (or links/QR are
+        // needed); the list row itself carries no credentials.
+        const msg = await clientApi.detail(id)
+        if (seq !== this.loadSeq) return
+        if (!msg.success || !msg.obj) {
+          const detail = clientError(msg, 'failed')
+          push.error({ title: i18n.global.t('failed'), message: detail.message })
+          this.loading = false
+          return
+        }
+        this.applyDetail(msg.obj)
         this.title = "edit"
-        this.clientConfig = <ClientConfig>this.client.config
-        this.loading = false
       }
       else {
         this.client = createClient()
+        this.initialClient = null
         this.title = "add"
         this.clientConfig = <ClientConfig>this.client.config
+        this.loading = false
+        this.resetFormState()
       }
+    },
+    applyDetail(detailData: ReturnType<typeof createClient>) {
+      const working = createClient(detailData)
+      this.client = working
+      this.initialClient = clonePlain(working)
+      this.clientConfig = <ClientConfig>this.client.config
       this.dynamicTriggerUnit = this.pickDurationUnit(this.client.dynamicDownTriggerSeconds ?? 0)
       this.dynamicLimitUnit = this.pickDurationUnit(this.client.dynamicDownLimitSeconds ?? 0)
+      this.loading = false
+      this.resetFormState()
+    },
+    resetFormState() {
+      this.actionGuard.reset()
       this.expandedLink = ''
       this.extInputs = {}
       this.subInputs = {}
       this.links = this.client.links?.filter(l => l.type == 'local')?? []
-      this.extLinks = this.client.links?.filter(l => l.type == 'external')?? []
-      this.subLinks = this.client.links?.filter(l => l.type == 'sub')?? []
+      this.extLinks = clonePlain(this.client.links?.filter(l => l.type == 'external')?? [])
+      this.subLinks = clonePlain(this.client.links?.filter(l => l.type == 'sub')?? [])
       this.tab = "t1"
-      this.loading = false
       this.initialSnapshot = JSON.stringify({
         client: this.client,
         config: this.clientConfig,
         ext: this.extLinks,
         sub: this.subLinks,
       })
+      this.voidRemoteResolve()
     },
+    voidRemoteResolve() {
+      const inbounds = (this.client.inbounds ?? []).map(Number).filter(id => Number.isInteger(id) && id > 0)
+      if (inbounds.length) void this.inboundRemote.resolveIds(inbounds)
+      const outbound = Number(this.client.outboundId ?? 0)
+      if (Number.isInteger(outbound) && outbound > 0) void this.outboundRemote.resolveIds([outbound])
+      if (!this.groupRemote.options.length) void this.groupRemote.searchNow('')
+    },
+    onInboundSearch(q: string) { this.inboundRemote.search(q) },
+    onOutboundSearch(q: string) { this.outboundRemote.search(q) },
+    onGroupSearch(q: string) { this.groupRemote.search(q) },
     durationUnitLabel(unit: 'minutes' | 'hours', value?: number): string {
       const singular = Number(value) === 1
       if (singular) return unit === 'hours' ? this.$t('client.dynamicHour') : this.$t('client.dynamicMinute')
@@ -1109,52 +1190,108 @@ export default {
       confirmDiscard(this.dirty, () => this.forceClose())
     },
     forceClose() {
-      this.updateData(0) // reset
+      this.loadSeq++
       this.initialSnapshot = ''
+      this.initialClient = null
       this.$emit('close')
     },
     async saveChanges() {
-      if (!this.$props.visible) return
-      // check duplicate name
-      const isDuplicateName = Data().checkClientName(this.$props.id, this.client.name)
-      if (isDuplicateName) return
-
-      // The server repeats this check; failing here keeps the dialog open on
-      // the offending field instead of closing after a rejected save.
+      if (!this.$props.visible || this.saving) return
       if (this.dynamicError) {
         push.error({ title: this.$t('failed'), message: this.dynamicError })
         return
       }
-
       // check if delayStart is true and autoReset is false, set expiry to 0
       if (this.client.delayStart && !this.client.autoReset) this.client.expiry = 0
 
-      // save data
-      this.loading = true
-      this.client.config = updateConfigs(this.clientConfig, this.client.name)
-      this.client.links = [
-                        ...this.extLinks.filter(l => l.uri != ''),
-                        ...this.subLinks.filter(l => l.uri != '')]
-      const success = await Data().save("clients", this.$props.id == 0 ? "new" : "edit", this.client)
-      if (success) this.forceClose()
-      this.loading = false
+      this.saving = true
+      try {
+        const current = clonePlain(this.client)
+        current.config = updateConfigs(clonePlain(this.clientConfig), this.client.name)
+        current.links = [
+          ...clonePlain(this.extLinks.filter(l => l.uri != '')),
+          ...clonePlain(this.subLinks.filter(l => l.uri != '')),
+        ]
+        if (this.$props.id == 0) {
+          const payload = buildCreateClientPayload(current)
+          const msg = await clientApi.create(payload)
+          if (!msg.success || !msg.obj) {
+            const detail = clientError(msg, 'failed')
+            push.error({ title: this.$t('failed'), message: detail.message })
+            return
+          }
+          push.success({ title: this.$t('success'), message: this.$t('actions.new') })
+          this.$emit('saved', { id: msg.obj.id, changes: msg.obj.changes, created: true })
+          this.forceClose()
+        } else {
+          // Only changed fields are sent. Normalize the initial config's
+          // embedded protocol names to the new name first so a rename alone
+          // does not re-send (or clear) credentials.
+          const initialForDiff = clonePlain(this.initialClient ?? current)
+          if (initialForDiff.config) updateConfigs(initialForDiff.config, current.name)
+          const patch = buildClientPatch(initialForDiff, current)
+          if (Object.keys(patch).length === 0) {
+            this.forceClose()
+            return
+          }
+          const msg = await clientApi.patch(this.$props.id, patch)
+          if (!msg.success || !msg.obj) {
+            const detail = clientError(msg, 'failed')
+            push.error({ title: this.$t('failed'), message: detail.message })
+            return
+          }
+          if (msg.obj.apply?.state === 'failed') {
+            push.error({ title: this.$t('failed'), message: msg.obj.apply.error || this.$t('client.applyFailed') })
+          } else {
+            push.success({ title: this.$t('success'), message: this.$t('actions.edit') })
+          }
+          this.$emit('saved', { id: this.$props.id, changes: msg.obj.changes })
+          this.forceClose()
+        }
+      } finally {
+        this.saving = false
+      }
     },
     setDate(newDate:number){
       this.client.expiry = newDate
     },
     setAllInbounds(){
-      this.client.inbounds = this.inboundTags.map(i => i.value).sort()
+      this.client.inbounds = this.inboundSelectOptions.map(i => i.value).sort()
     },
     shuffle(k?:string) {
       const uuid = shuffleConfigs(this.clientConfig, k)
       if (!k && uuid) this.client.uuid = uuid
     },
-    resetUsage(){
-      this.client.totalUp = (this.client.totalUp ?? 0) + this.client.up
-      this.client.totalDown = (this.client.totalDown ?? 0) + this.client.down
-      this.client.up = 0
-      this.client.down = 0
+    async resetUsage() {
+      const id = this.$props.id
+      if (id <= 0) return
+      const payload = { action: 'resetUsage', params: {} }
+      const msg = await clientApi.action(id, 'resetUsage', {}, this.actionGuard.keyFor(payload))
+      if (!msg.success || !msg.obj) {
+        const detail = clientError(msg, 'failed')
+        push.error({ title: this.$t('failed'), message: detail.message })
+        return
+      }
+      if (msg.obj.apply?.state === 'failed') {
+        push.error({ title: this.$t('failed'), message: msg.obj.apply.error || this.$t('client.applyFailed') })
+      } else {
+        push.success({ title: this.$t('success'), message: this.$t('actions.resetTraffic') })
+      }
+      this.actionGuard.reset()
+      // Re-read the detail so reset usage counters come from the server,
+      // never from a guessed local subtraction.
+      const refreshed = await clientApi.detail(id)
+      if (refreshed.success && refreshed.obj) {
+        this.applyDetail(refreshed.obj)
+      }
+      this.$emit('saved', { id, changes: msg.obj.changes })
     }
+  },
+  beforeUnmount() {
+    this.loadSeq++
+    this.inboundRemote.cancel()
+    this.outboundRemote.cancel()
+    this.groupRemote.cancel()
   },
 }
 
