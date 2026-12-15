@@ -195,3 +195,46 @@ func (c *Core) KickClientCarriers(clientID uint64) int {
 	}
 	return total
 }
+
+// InboundAuthRevokeResult reports what one post-switch invalid-auth revocation
+// pass covered on an inbound. Supported is false for inbounds/protocols whose
+// auth table does not yet bind per-credential generations (they are left
+// untouched rather than approximated by name/ID-wide kicks).
+type InboundAuthRevokeResult struct {
+	Supported bool
+	Carriers  int
+	Sessions  int
+}
+
+// RevokeInvalidInboundAuth is the narrow post-switch entry for 05: after a
+// successful in-place auth-table switch for tag (UpdateInboundUsers returned
+// handled=true and err=nil), call this to retire the inbound's invalidated
+// credential generations and close exactly the protocol carriers and routed
+// sessions captured with those generations. Current-generation carriers and
+// sessions on the same inbound, other inbounds, same-name new IDs and
+// unmanaged traffic are untouched. Retiring tokens precedes both close passes
+// and registration rejects retired tokens under the same locks, so a late
+// authenticated connection cannot slip between switch and revocation. Repeated
+// calls are no-ops because each generation retires only once.
+func (c *Core) RevokeInvalidInboundAuth(tag string) (InboundAuthRevokeResult, error) {
+	var result InboundAuthRevokeResult
+	box, err := c.running()
+	if err != nil {
+		return result, err
+	}
+	inbound, found := box.inbound.Get(tag)
+	if !found {
+		return result, nil
+	}
+	revoker, ok := inbound.(usersession.AuthGenerationRevoker)
+	if !ok {
+		return result, nil
+	}
+	result.Supported = true
+	generations := revoker.RetireInvalidAuth()
+	if tracker := box.SessionTracker(); tracker != nil {
+		result.Sessions = tracker.CloseByAuthGenerations(generations)
+	}
+	result.Carriers = revoker.CloseRetiredAuthCarriers(generations)
+	return result, nil
+}
