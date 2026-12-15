@@ -152,3 +152,68 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 	principal, ok := ctx.Value(principalKey{}).(Principal)
 	return principal, ok
 }
+
+// Snapshot is an immutable view of one authorization registry version. A
+// panel/page read that resolves several names must take one Snapshot and use it
+// for every Lookup and ForEachName in that read; mixing live Registry calls
+// across a Replace can attribute one page to two different authorization
+// versions.
+type Snapshot struct {
+	byName   map[string]uint64
+	revision uint64
+}
+
+// Acquire returns the current immutable authorization snapshot. The returned
+// value stays valid across later Replace calls and is safe for concurrent use.
+func (r *Registry) Acquire() *Snapshot {
+	if r == nil {
+		return &Snapshot{byName: map[string]uint64{}}
+	}
+	r.mu.RLock()
+	snap := &Snapshot{byName: r.byName, revision: r.revision}
+	r.mu.RUnlock()
+	return snap
+}
+
+// Revision is the registry revision this snapshot observed.
+func (s *Snapshot) Revision() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.revision
+}
+
+// Lookup reports the stable id authorized for name in this snapshot.
+func (s *Snapshot) Lookup(name string) (uint64, bool) {
+	if s == nil || name == "" {
+		return 0, false
+	}
+	id, ok := s.byName[name]
+	return id, ok && id != 0
+}
+
+// ForEachName visits every authorized name in this snapshot without locking
+// the live registry.
+func (s *Snapshot) ForEachName(fn func(name string, id uint64)) {
+	if s == nil || fn == nil {
+		return
+	}
+	for name, id := range s.byName {
+		if name == "" || id == 0 {
+			continue
+		}
+		fn(name, id)
+	}
+}
+
+// Snapshot returns the snapshot view (same immutable map, no copy).
+func (s *Snapshot) Snapshot() map[string]uint64 {
+	out := make(map[string]uint64)
+	if s == nil {
+		return out
+	}
+	for name, id := range s.byName {
+		out[name] = id
+	}
+	return out
+}
