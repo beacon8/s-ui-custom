@@ -1,0 +1,173 @@
+# 03A/B、04 客户资源后端执行记录（sui100k-api）
+
+## 范围与工作树
+
+- 独立工作树：`/Users/yuzai/orca/workspaces/s-ui-custom/sui100k-api`，分支 `beacon8/sui100k-api`。
+- 起点：`4f0bd8d28a59fc9ab2cebdd6e198f8b8db14b3b1`（已验收 V2，含 02D 初版，不含 sessions/dbadmin）。
+- 独占写区：新增 `api/client_resource*.go`、`service/client_resource*.go`、`service/client_page*.go`、`docs/100k-api.md`；仅改 `api/apiHandler.go`、`api/apiV2Handler.go` 的 `initRouter`；按协调者单独授权新增 `database/model/client_idempotency.go`、`database/schema.go` 一行注册与 `database/client_idempotency_test.go`。未改 `database/` 其他文件、`core/`、`service/config.go`、`service/stats.go`、`service/client.go`、前端、集成测试或规划文件。
+- 本地提交（未合 main、未推送、未打标签、未改版本）：
+
+| 提交 | 内容 |
+|---|---|
+| `486b2c786da856fc5cb213190210371aa3d0234e` | `client_idempotencies` 模型、schema 备份/迁移注册与双库测试（单独提交） |
+| `ba7ea647701cb9ee3fbef5938d31caffa35d5875` | `clients/bootstrap`、`options`、`page`、`runtime`、`detail`；Gin 固定路径与旧通配共存；精确登录豁免；双路由测试 |
+| `26c6bd2ffef599ba95ca44c02d3ef7440b83ce81` | 单条 `POST clients` / `PATCH clients/:id` / `DELETE clients/:id` / `POST clients/:id/actions`，审计、事务、提交错误与幂等 |
+| `057e74ffa9cb287a1dd6cff5e968b611c5c230fc` | 复审返修：`onlineAt` 以 `client_usage` 为权威口径；深页 offset 溢出/越界守卫；无稳定 ID 索引时 `runtime:null` |
+| `2ffb1fbc8821074fcf9a6ad2509d484cc5abb61a` | 冻结筛选 selection、原子集合批量 create/patch/renew/resetUsage/delete、`addInbounds`/`removeInbounds`、export、批量幂等与双库测试 |
+| `04231466d6c2df819e44b803af7281c1a229c9be` | `clients/page` 用量改为有界 LEFT JOIN（消除每行相关子查询），补敏感字段 PATCH 审计/apply 测试 |
+| `68d165f7ff3bd7a393a57f75d552f94a982611f6` | 串行化 `LastUpdate` 更新，修复定向 race 下的并发写竞态 |
+
+## 路由与兼容
+
+所有新入口同时注册在 `/api/`（面板 Cookie 会话）与 `/apiv2/`（现有 API Token），共用同一套 `service.ClientResourceService` 处理，actor 只取认证中间件确认的身份（面板 `GetLoginUser`，Token `tokenUsername`），不从请求体取 actor。
+
+- 保留旧路径：`GET load/clients/options?`、`POST save`、导入/导出、替换、订阅等入口未改；`GET /api/clients`、`/api/load`、`POST /api/save` 仍可达（SQLite 实测旧 `clients` 数组形状；旧 PostgreSQL `GetAll` backtick 问题见“已知基线问题”）。
+- 新多段路径：`GET clients/bootstrap`、`GET clients/options`、`GET clients/page`、`POST clients/runtime`、`POST clients/selection`、`POST clients/batch`、`POST clients/export`、`POST clients`、`GET clients/:id`、`PATCH clients/:id`、`DELETE clients/:id`、`POST clients/:id/actions`。Gin 静态路径与 `/:getAction`、`/:postAction` 共存，测试覆盖旧 `POST /api/save` 仍进入原 switch。
+- 登录豁免精确到 `POST <group>/login` 与 `GET <group>/logout`。`/api/clients/login`、`/apiv2/clients/login` 等新路径后缀不再绕过鉴权；真实登录（Cookie）和真实 Token 双路由测试通过，匿名请求得到 401。
+- 业务错误统一 `{success:false,msg,obj}`，`obj.code` 稳定且不返回 SQL、凭据或完整配置；鉴权仍按原约定 401/403。
+
+## 实现摘要与实际接口样本
+
+### 1. 读取（03A / 04）
+
+- `GET clients/bootstrap`：`obj={revision,maintenance,lastLog?,subURI,enableTraffic,os}`。`revision` 取 `changes` 表当前最大自增 ID（`r<id>`），同秒连续管理变更也会推进；不含客户、出站、全配置或在线数组。真实样本：
+  ```json
+  {"success":true,"msg":"","obj":{"revision":"r41","maintenance":false,"subURI":"http://panel.example:2096/sub/","enableTraffic":true,"os":"darwin"}}
+  ```
+- `GET clients/options?kind=inbound|outbound|group&q=&limit=50&cursor=&ids=1,2`：单次 ≤100，仅返回 `{value,label}`（inbound/outbound 数值 ID，group 字符串）；`ids` 以一次批量 `IN` 查询按请求顺序回显；游标绑定 kind/q；不含凭据/options。
+  ```json
+  {"items":[{"value":1,"label":"mixed-in"}],"nextCursor":""}
+  ```
+- `GET clients/page`：`limit` 默认 50（1..100），`page` 与 `cursor` 互斥，`sort` 默认 `id`，`order=asc|desc`；`q`（`contains|prefix|exact`，查 name/group/desc/remark）、`text`（name/desc/remark）、`group` 精确（支持显式空串）、`state=all|disable|expired|expiring7|online`、`usage=all|expired|expiring|quota`（7 天、90% 口径与页面一致）。`total` 为匹配数，`counts={expired,expiring,quota}` 为全库概览口径，空页 `items:[]`。行字段为列表可见 Client 字段 + 有序 `inbounds:[]uint` + 当期/历史/最后在线 + `outboundId`（无独占 `null`）+ `outboundAddress`（原 OutboundAddress 结构）+ `runtime`（当前恒显式 `null`，见 09 交接）；列表不返回 `uuid`、`config`、`links`、完整 IP 或会话列表。`sampledAt` 为 Unix 毫秒，业务时间字段为 Unix 秒。
+  ```json
+  {"items":[{"id":1,"enable":true,"name":"managed-user","group":"g1","desc":"alpha desc","remark":"rmk-a","inbounds":[2,1],"volume":1000,"expiry":1797538833,"up":50,"down":50,"totalUp":100,"totalDown":200,"createdAt":0,"onlineAt":1797366028,"maxConns":3,"ipLimit":4,"upMbps":5,"downMbps":6,"delayStart":false,"autoReset":false,"resetDays":0,"nextReset":0,"dynamicDownEnabled":false,"dynamicDownThresholdMbps":0,"dynamicDownTriggerSeconds":0,"dynamicDownLimitMbps":0,"dynamicDownLimitSeconds":0,"dynamicDownActive":false,"dynamicDownRemaining":0,"effectiveDownMbps":6,"outboundId":1,"outboundAddress":{"status":"ok","outbound":"managed-out","address":"198.51.100.10","port":1080,"type":"socks","reason":"binding","ruleIndex":-1},"runtime":null}],"total":6,"nextCursor":"...","sampledAt":1797366033181,"counts":{"expired":1,"expiring":2,"quota":1}}
+  ```
+  - 排序支持 `id,enable,name,group,inbounds,volume,expiry,onlineAt,desc,address`；`online`/`connections`/`ips`/`speed` 运行时全局排序返回 `DEPENDENCY_UNAVAILABLE`（不扫全量、不用当前页排序冒充全局）。`onlineAt` 与行显示统一以 `client_usage.online_at` 为准（无 usage 行才回退旧列）。
+  - `address` 排序在过滤结果全部为独占绑定时通过绑定表+出站表 SQL 正确全局排序（双向游标测试）；只要过滤集含混合/手工路由，因无正确有界路径返回 `DEPENDENCY_UNAVAILABLE`（列为 04 待接线）。
+  - 页码超界或 `offset >= total` 直接返回空页，不发出大 OFFSET 查询；乘法溢出返回 `INVALID_PAGINATION`。
+  - 游标为不透明 base64 JSON，绑定 sort/order/筛选指纹与锚点时间；条件或排序变化返回 `CURSOR_MISMATCH`。首/中/末/空页、同值 ID 决胜、并发插入均测试。
+- `POST clients/runtime`：只收 `{ids:[...]}`（最多 100）；一次批量查询 clients 与 client_usage，缺失 ID 不映射同名账号；不消费计费计数。无稳定 ID 运行态索引时 items 中 `runtime:null`，保留 `sampledAt`、`up/down/totalUp/totalDown/onlineAt`。
+  ```json
+  {"sampledAt":1797366033181,"items":[{"id":1,"runtime":null,"up":50,"down":50,"totalUp":100,"totalDown":200,"onlineAt":1797366028}]}
+  ```
+- `GET clients/:id`：正整数 ID；不存在/无效返回明确错误；`obj` 为完整可编辑对象（非数组）并含 `outboundId`（无绑定 `null`）。
+
+### 2. 单条写入（03A）
+
+- `POST clients`、`PATCH clients/:id`、`DELETE clients/:id`、`POST clients/:id/actions` 均为 JSON；未知字段、服务端字段（`id/up/down/totalUp/totalDown/onlineAt/createdAt/dynamicDownActive/dynamicDownRemaining/effectiveDownMbps` 等）、`null` 均明确拒绝。缺省保留；`false` 关闭；`0` 按原语义不限/永久；`desc/remark/group` 空串清空；`inbounds:[]` 明示清空、有值保序且拒绝重复/不存在；`outboundId` 仅正 ID 且拒绝 0/null。
+- 创建：接受缺省/0 的 `id`，拒绝非零 `id`；校验重名；生成/规范化 UUID，填充共享协议凭据（未提交凭据不变）；外部链接保留并去除本地链接；事务内写 `clients`、`client_inbounds`、`client_usage`、独占绑定、审计。
+- 修改：只对实际变化列做局部 `Updates`，并发异字段不互相覆盖；重名校验；改名同步 config 标识但保留凭据/关联/绑定；入站按给定顺序替换；受管出口校验存在、非 direct/block、未被其他客户独占、不是 `route.final` 或隐式默认、无手工规则引用该出站或客户名。敏感字段（`uuid/config/links`）不回显值；响应 `changes` 只含允许回显的实际变化。`apply.state` 仅元数据为 `notRequired`，影响核心的字段为 `pending`（不冒充已生效）。失败/提交错误整事务回滚，不留审计、不入幂等。
+- 删除：复用事务内 `DeleteClients` 清理客户、关系、用量、绑定、生成路由/出站与订阅关联，保留共享/手工规则；审计同事务；`apply=pending`。
+- `POST clients/:id/actions` 使用 `Idempotency-Key`：`resetUsage`（原子推进基线，`notRequired`）、`rotateCredential`（轮换共享 UUID 与各协议凭据，`pending`，不回显密钥）、`kickSessions`/`closeSession` 返回 `DEPENDENCY_UNAVAILABLE`（09 未接；closeSession 参数格式先校验但不按名字踢人）。动作结果 `obj={id,changes,apply}`。
+  ```json
+  // PATCH /apiv2/clients/12 {"remark":"patched"} -> 200
+  {"success":true,"msg":"","obj":{"id":12,"changes":{"remark":"patched"},"apply":{"state":"notRequired"}}}
+  // POST /apiv2/clients/12/actions {"action":"rotateCredential","params":{}} + Idempotency-Key
+  {"success":true,"msg":"","obj":{"id":12,"changes":{"credentialRotated":true},"apply":{"state":"pending"}}}
+  ```
+
+### 3. 冻结筛选、批量与导出（03B / 04）
+
+- `POST clients/selection`：`{filter:{q?,match?,text?,group?,state?,usage?}}`，只接受页面筛选（拒绝排序/分页/未知键）；按当前筛选一次性冻结匹配的稳定 ID 升序集合。返回 `{selectionId,count,expiresAt}`（秒）。进程内不可变快照，随机 24 字节不可预测 ID，绑定认证管理员稳定 user ID；TTL 300 秒，单主体 8 个、全局 64 个、单快照 100000 ID、总量 500000 ID 上限；过期/重启/失效后返回 `SELECTION_EXPIRED`/`SELECTION_NOT_FOUND`，要求重新确认，绝不按最新筛选重算。`state=online` 返回 `DEPENDENCY_UNAVAILABLE`。
+- `POST clients/batch`：`{target,action,params}` + 必填 `Idempotency-Key`（同主体同请求重放已提交结果，不同载荷 `IDEMPOTENCY_CONFLICT`；跨管理员同键互不影响；重放判断先于 selection 过期/目标删除校验）。`target:{ids:[...]}` 与 `target:{selectionId,excludeIds?}` 互斥；空列表不当全选；排除越界 `EXCLUDE_OUT_OF_RANGE`；缺失/删除 `TARGET_MISSING`（明细有界）；成功返回 `obj={matched,changed,apply}`（`matched` 为有效目标数/创建项数，`changed` 为实际改变客户数）；失败整批回滚、失败明细有界、审计同事务、提交错误不生效。
+  - `create`：唯一不带 `target` 的动作，`params.items` 非空，每项按单条创建白名单逐项校验；凭据随机生成且互异；重名/入站/出站冲突批量预检（一次集合查询，不逐项 SELECT）；同一事务批量插入 clients、关系、usage、绑定、审计、幂等；重放复用原结果、不重复生成凭据。
+  - `patch`：允许批量安全字段 `enable,desc,remark,group,volume,expiry,maxConns,ipLimit,upMbps,downMbps,delayStart,autoReset,resetDays,nextReset,dynamicDown*（扁平五字段；单发 enabled=false 允许释放临时限速）` 与 `inbounds` / `addInbounds` / `removeInbounds` 三选一；拒绝 `name/config/uuid/links/outboundId`（批量换绑需逐对映射契约，本方显式报错，见待接线）。集合 `UPDATE ... RETURNING id` 按参数上限分块，`add/removeInbounds` 按每客户原有序关系集合执行（添加追加未关联项、移除保余序、已存在/已移除无变化），变更数按去重客户计。元数据补丁 `notRequired`，其余 `pending`。
+  - `renew`：`params:{addDays?,addVolume?,patch?}`，至少一个非零增量；边界沿用旧逻辑（±36500 天、±1000000 GB、1GB=1024^3）；`patch` 只允许启停/连接/IP/速率/动态限速，禁止绝对 `expiry/volume`；增量与 `patch` 一次原子 `UPDATE`，永久账号 `0` 保持 0。
+  - `resetUsage`：`params:{}`，集合基线推进，`notRequired`；`delete`：`params:{}`，预检全部存在后事务内 `DeleteClients`，`pending`。
+- `POST clients/export`：`{target,cursor?,limit?}`（limit 默认 100/1..100），只读、不写审计/日志不带链接，响应 `Cache-Control: no-store`。目标为冻结 selection（含排除）或显式 ID，按稳定 ID 升序分页；每行 `{id,name,links,outboundAddress}`，`links` 仅按管理详情语义动态生成的 local 链接（无 config、外链、密文），无链接也返回 `[]`；空页 `items:[]`，末页 `nextCursor:""`。删除目标成员触发 `TARGET_MISSING` 中止；跨管理员 `SELECTION_FORBIDDEN`；游标绑定 actor+target，`CURSOR_MISMATCH`；过期 selection 明确报错。
+  ```json
+  // POST /apiv2/clients/batch {"target":{"selectionId":"sel_..."},"action":"patch","params":{"remark":"route-batch"}} + Idempotency-Key
+  {"success":true,"msg":"","obj":{"matched":2,"changed":2,"apply":{"state":"notRequired"}}}
+  // POST /apiv2/clients/export {"target":{"selectionId":"sel_..."},"limit":1}
+  {"items":[{"id":3,"name":"route-a","links":[],"outboundAddress":{"status":"direct","outbound":"direct","reason":"direct","ruleIndex":-1}}],"total":2,"nextCursor":"eyJ2IjoxLCJhIjoxLCJ0Ijoi..."}
+  ```
+  （实际 HTTP 响应头 `Cache-Control: no-store`；obj 只含 `items/total/nextCursor`。）
+
+## 待接线与交接
+
+### 05 提交后可靠更新核心
+
+- 未修改核心、未调用 `UpdateInboundsUsers` / `RestartCore` / 重启/踢人；数据库提交前不改变运行核心。
+- 单条 `POST/PATCH/DELETE/actions(rotateCredential)`、批量 `create/patch(非纯元数据)/renew/delete` 当前返回 `apply.state="pending"`；纯元数据（`desc/remark/group/links/delayStart/autoReset/resetDays/nextReset`）和 `resetUsage` 返回 `notRequired`。`applied` 未伪造；`version` 未赋值，等 05 版本协议接入。
+- 05 需要的最小变更范围：事务提交的客户 ID 集合、受影响入站唯一 ID 集合（入站增删/替换时在 `applyBatchInbounds` 已聚合 `affected`，每入站只应同步一次；单条 PATCH 的 `inbounds` 变更同理需在 05 接入时传入）、操作类型、期望版本。`PATCH` 变更字段中 `enable/name/volume/expiry/maxConns/ipLimit/upMbps/downMbps/dynamicDown*/config/uuid/inbounds/outboundId` 需要核心认证/限速/路由/用户表更新；`DELETE`/`create`/`rotateCredential` 需撤销及新增认证；`outboundId` 绑定写入后生效链与生成路由需要 02B 配置注入 + 05 应用。
+- 05 接入入口建议在 `ClientWriteResult.Apply` / `ClientBatchResult.Apply` 返回 `pending` 后由服务端事务外应用队列处理，并在同一事务记录待应用记录；本分支未新增 schema（仅协调者授权的 `client_idempotencies`）。
+
+### 09 运行态 / 会话
+
+- `sampleClientRuntime` 当前恒返回“无快照”，因此 page 行和 `POST clients/runtime` 的 `runtime` 均为显式 JSON `null`，即使核心运行且内存中存在旧同名在线用户也不按名字贴到新稳定 ID；用量仍真实从 `client_usage` 读取，`sampledAt` 仍返回。
+- `state=online`、运行时排序（`online/connections/ips/speed`）、`kickSessions`、`closeSession` 统一返回 `success=false` + `obj.code="DEPENDENCY_UNAVAILABLE"`；不扫全量 online/session，不模拟成功、不按名字踢人。
+- 09 完成后应提供按稳定客户 ID 的有界运行态读取接口，再替换 `sampleClientRuntime` 的 null 分支；page 仍只采样当前页 ≤100 个稳定 ID，runtime 请求仍 ≤100，不消费计费计数。
+
+### 其他明确待接线
+
+- 选择快照恢复失效钩子：导出 `service.InvalidateClientSelections()`；需由恢复数据库/导入 db/数据库管理/跨库迁移完成路径调用，以在进程内恢复后作废旧快照。本分支未改 `apiService.go`/restore/dbadmin（写区外），列为待集成。
+- `address` 排序在混合/手工路由结果集上明确返回 `DEPENDENCY_UNAVAILABLE`（04 未完）；纯独占绑定过滤集已可正确全局排序。
+- 批量换绑出口：`clients/batch` 的 `patch.params.outboundId` 明确拒绝并说明需要逐对映射与冲突预检；单条 PATCH/create 与批量 create 的 per-item `outboundId` 已支持独占保护。逐对批量映射契约待补充。
+- 旧导入 dry-run 语义未改，继续由既有 `importClientNodes` 路径覆盖（已跑旧导入测试）。
+
+## 测试证据
+
+### 环境与命令
+
+- SQLite：每测专属临时 `SUI_DB_FOLDER` + 不存在的 `SUI_DB_ENV_FILE`，无共享库。
+- PostgreSQL 17：本树私有 Unix socket 集群 `tmp/pg17/sock`（`listen_addresses=''` 禁 TCP，端口 55441），`SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/postgres?host=$PWD/tmp/pg17/sock&sslmode=disable"`；测试临时建库并用后 `DROP DATABASE ... WITH (FORCE)`，不使用现场 DSN/2095/其他工作树服务/外联。
+- 已执行（两库，除注明外）：
+  - `go test ./database -run TestClientIdempotencySchemaUniqueRollbackAndBackup -count=1 -v`：SQLite + PG PASS（表名、唯一冲突、回滚、并发同键、`.suibak` 备份恢复）。
+  - `go test ./service -run 'TestClientPagePaginationFilterProjectionAndSQL|TestClientPageOnlineAtUsesUsageAuthority|TestClientRuntimeNullOnRunningCoreAndOldOnlineName|TestClientSingleCreatePatchDeleteAndActions|TestClientPatchSensitiveFieldsApplyAndAudit|TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency|TestClientBatchCreateAndExport|TestClientSelectionLimitsExpiryAndConcurrentBatchKey' -count=1 -v`：SQLite + PG PASS。
+  - `go test ./api -run 'TestClientResourceReadRoutesPanelAndToken|TestClientResourceWriteRoutesPanelAndToken|TestClientResourceSelectionBatchExportRoutes' -count=1 -v`：SQLite + PG PASS（真实登录 Cookie、统一处理器 Token 路由、精确登录豁免、旧路由保留）。
+  - `go test ./api -count=1`：PASS（含现有登录/同源/Token/路由覆盖断言）。
+  - `go test ./service -run 'TestImport|TestBulkEdit|TestDeleteClients|TestResetUsage|TestOutboundAddress|TestClientPage|TestClientSelection|TestClientBatch|TestClientSingle|TestClientRuntime' -count=1`：PASS（双库）。
+  - `go test -race` 定向、`go build ./...`、`go vet ./api ./service`、`git diff --check`：见最终提交前复跑记录（本节下方）。
+- 未运行（本线范围外/另行授权）：全仓 `go test ./...`（含真实协议/集成全套）、前端测试/构建、Linux 安装/升级、5 万/10 万门控矩阵、真实公网出口/压测。
+
+### 50 人含出口分页采样分位数与计划（门控，合成数据）
+
+命令：
+```bash
+SUI_CLIENT_PAGE_SCALE=10000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/postgres?host=$PWD/tmp/pg17/sock&sslmode=disable" \
+  go test ./service -run TestClientPageScaleSynthetic -count=1 -v
+```
+证据日志 `tmp/api-evidence/page_scale_10000.log`（合成 10,000 客户 + 10,000 独占出站/绑定/用量；每 case 预热 1 次后 20 次；SQL 记录器统计每次请求）。实测：
+
+| 后端 | 50 行样例（120 个样本） | 全用例 P50 / P95 / P99 | 每页 SQL | 响应字节 | 计划摘要 |
+|---|---|---|---|---|---|
+| SQLite | 首/中/末、name、volume desc、onlineAt desc、address asc、q 过滤 | `4.385ms / 7.490ms / 7.586ms` | 7（address 排序 8） | 36,448–36,973 B | `SCAN clients` / 左连接 `SEARCH client_usage USING INTEGER PRIMARY KEY` / `USE TEMP B-TREE FOR ORDER BY`；无每行相关子查询 |
+| PostgreSQL | 同上 | `6.437ms / 17.270ms / 17.340ms` | 7（address 排序 8） | 36,448–36,973 B | overview：`Aggregate -> Seq Scan on clients`；volume 排序：`Hash Right Join (client_usage cu)` + `Sort` + `Limit`；无相关子查询 |
+
+- 分 case 范围：SQLite P95 2.08–7.64 ms；PostgreSQL P95 2.84–17.34 ms（address 排序最慢，10k 合成含 10k 绑定出站仍 P95 17.3ms；PG onlineAt-desc 次之 11.28ms）。目标 P95 ≤250ms 目前仅 10k 合成、未到 50k/100k；50k/100k 门控计划需运行 `SUI_CLIENT_PAGE_SCALE=50000/100000`（本线只做定向 10k，不声称大矩阵通过）。
+- 该探针也覆盖 `address` 全绑定全局排序游标、跨页 `filter-q`、`volume`/`onlineAt` 排序，并打印 SQL 计划；当前 10k 下每页 SQL 恒 7/8，不随页大小增长。
+
+### 1 / 100 / 1000 合成批对照（门控）
+
+命令：
+```bash
+SUI_CLIENT_BATCH_SCALE=1000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/postgres?host=$PWD/tmp/pg17/sock&sslmode=disable" \
+  go test ./service -run TestClientBatchScaleSynthetic -count=1 -v
+```
+证据日志 `tmp/api-evidence/batch_scale_1000.log`（合成 1000 客户；批量 patch 真实 `UPDATE ... RETURNING id` 分块；每档响应为新逻辑幂等 key）：
+
+| 后端 | target=1 | target=100 | target=1000 | 50 行分页 P50/P95 |
+|---|---|---|---|---|
+| SQLite | matched/changed 1/1，SQL 7，53 B，~0.58ms | 100/100，SQL 7，57 B，~0.67ms | 1000/1000，SQL 17，59 B，~4.53ms | ~0.73ms / 1.09ms |
+| PostgreSQL | 1/1，SQL 7，53 B，~1.06ms | 100/100，SQL 7，57 B，~1.22ms | 1000/1000，SQL 17，59 B，~6.86ms | ~1.13ms / 1.39ms |
+
+- 批量 SQL 按分块增长：1/100 各 7 条（含幂等查询、存在性分块、单条 UPDATE、审计、幂等写入），1000 条 17 条（客户端 ID 分 7 个 400 块校验 + 7 个 150 块 UPDATE 等），响应字节 53–59 B；无逐人 SELECT/Save、无逐人旧入口调用。
+- 1/100/1000 为合成小样对照，不代表 50k/100k 全量矩阵；门控大矩阵另排。
+
+### 定向竞态/构建/校验
+
+- 已执行并通过：`go build ./...`、`go vet ./...`、`git diff --check`。
+- 定向 race（SQLite 与 PG，实测 PASS）：`go test -race ./service -run 'TestClientPageOnlineAtUsesUsageAuthority|TestClientRuntimeNullOnRunningCoreAndOldOnlineName|TestClientSelectionLimitsExpiryAndConcurrentBatchKey|TestClientSingleCreatePatchDeleteAndActions|TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency' -count=1` 与 `go test -race ./api -run 'TestClientResourceReadRoutesPanelAndToken|TestClientResourceWriteRoutesPanelAndToken|TestClientResourceSelectionBatchExportRoutes' -count=1`。
+- 未测项：真实 50k/100k 矩阵、真实协议/公网出口、Linux 安装/升级、前端构建、全仓 `go test ./...`；旧 PostgreSQL 基线问题见下。
+
+## 已知基线问题（写区外，未修）
+
+1. `service/client.go` 既有 `GetAll` 的 `Select` 使用反引号列名，PostgreSQL 执行 `GET /api/clients` 报 SQL 语法错误；本任务禁止改该函数，旧路径保持原样，SQLite 形状测试通过，PG 测试仅断言旧路由未被新静态路径遮蔽。新 `clients/page` 使用跨库引号与批量投影，不受影响。
+2. `service/user.go` 既有 `LoadTokens` 使用 `expiry == 0`，PostgreSQL 语法错误导致 Token 列表为空；本任务禁止改该文件，因此 SQLite 测试走真实 Token 加载，PostgreSQL 路由测试在同一认证中间件下直接注入已认证 Token 内存项，未修改 Token 业务；生产 PG Token 认证需后续在写区外修复。
+3. `service/client.go` 的旧 `bulkEditPartial` 仍为既有实现；新 `POST clients/batch` 使用独立集合 SQL，不调用旧入口、不改旧路由行为与断言。
+
+## 复现入口
+
+- 启动隔离 PG17（仅私有 Unix socket，禁 TCP）后设置 `SUI_TEST_PG_DSN`；所有测试使用专属临时 SQLite/PG 库与 `SUI_DB_ENV_FILE` 不存在路径。
+- 最小回归命令见上；门控入口：`TestClientPageScaleSynthetic`（`SUI_CLIENT_PAGE_SCALE`）、`TestClientBatchScaleSynthetic`（`SUI_CLIENT_BATCH_SCALE`）、`TestClientIdempotencySchemaUniqueRollbackAndBackup`。
+- 本分支未合入 main、未推送、未发布、未打标签、未改版本；最终 SHA 与工作区在 worker_done 中报告。
