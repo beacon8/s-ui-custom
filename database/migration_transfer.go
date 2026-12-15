@@ -1472,10 +1472,11 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 			}
 			src.Excluded = append(src.Excluded, excludedTable)
 		}
-		src.SchemaVersion = manifest.SchemaVersion
-		src.DBType = manifest.DBType
+		originalManifest := manifest
+		src.SchemaVersion = originalManifest.SchemaVersion
+		src.DBType = originalManifest.DBType
 		src.Kind = "suibak"
-		src.Digest = "backup:" + fileDigest + ":" + manifest.PayloadSHA256
+		src.Digest = "backup:" + fileDigest + ":" + originalManifest.PayloadSHA256
 		workPath := filepath.Join(workDir, "source-backup.db")
 		workDB, err := createEmptyCurrentSQLite(workPath)
 		if err != nil {
@@ -1487,7 +1488,18 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if err != nil {
 			return fail(err)
 		}
-		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, opts.Source.Path, manifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
+		restorePath := opts.Source.Path
+		restoreManifest := originalManifest
+		normPath, normManifest, normCleanup, err := normalizeLegacyBackup(opts.Source.Path, originalManifest, specs)
+		if err != nil {
+			return fail(err)
+		}
+		if normCleanup != nil {
+			defer normCleanup()
+		}
+		restorePath = normPath
+		restoreManifest = normManifest
+		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, restorePath, restoreManifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
 			return fail(fmt.Errorf("staging source backup: %w", err))
 		}
 		if err := runDataMigration(workDB, config.DBSQLite); err != nil {

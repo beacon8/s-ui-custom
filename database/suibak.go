@@ -55,6 +55,7 @@ type BackupManifest struct {
 	Format        string            `json:"format"`
 	FormatVersion int               `json:"formatVersion"`
 	SchemaVersion string            `json:"schemaVersion"`
+	SchemaLayout  string            `json:"schemaLayout,omitempty"`
 	DBType        string            `json:"dbType"`
 	CreatedAt     string            `json:"createdAt"`
 	Excluded      []string          `json:"excluded,omitempty"`
@@ -230,6 +231,7 @@ func buildBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec, excl
 		Format:        suibakFormat,
 		FormatVersion: suibakFormatVersion,
 		SchemaVersion: config.GetVersion(),
+		SchemaLayout:  currentBackupLayout,
 		DBType:        dbType,
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 		Tables:        make([]BackupTableInfo, 0, len(specs)),
@@ -630,6 +632,11 @@ func CheckRestoreCompatibility(manifest *BackupManifest) error {
 }
 
 func validateManifestTables(manifest *BackupManifest, specs []backupTableSpec) (map[string]backupTableSpec, error) {
+	specByName, _, err := validateManifestTablesWithLayout(manifest, specs)
+	return specByName, err
+}
+
+func validateManifestTablesWithLayout(manifest *BackupManifest, specs []backupTableSpec) (map[string]backupTableSpec, *backupLayout, error) {
 	specByName := make(map[string]backupTableSpec, len(specs))
 	for _, s := range specs {
 		specByName[s.name] = s
@@ -637,39 +644,34 @@ func validateManifestTables(manifest *BackupManifest, specs []backupTableSpec) (
 	excluded := make(map[string]bool, len(manifest.Excluded))
 	for _, name := range manifest.Excluded {
 		if _, ok := specByName[name]; !ok {
-			return nil, fmt.Errorf("backup excludes unknown table %q", name)
+			return nil, nil, fmt.Errorf("backup excludes unknown table %q", name)
 		}
 		if excluded[name] {
-			return nil, fmt.Errorf("backup excludes table %q twice", name)
+			return nil, nil, fmt.Errorf("backup excludes table %q twice", name)
 		}
 		excluded[name] = true
 	}
 	included := make(map[string]bool, len(manifest.Tables))
 	for _, table := range manifest.Tables {
 		if _, ok := specByName[table.Name]; !ok {
-			return nil, fmt.Errorf("backup contains unknown table %q", table.Name)
+			return nil, nil, fmt.Errorf("backup contains unknown table %q", table.Name)
 		}
 		if included[table.Name] {
-			return nil, fmt.Errorf("backup lists table %q twice", table.Name)
+			return nil, nil, fmt.Errorf("backup lists table %q twice", table.Name)
 		}
 		if excluded[table.Name] {
-			return nil, fmt.Errorf("backup table %q is both included and excluded", table.Name)
+			return nil, nil, fmt.Errorf("backup table %q is both included and excluded", table.Name)
 		}
 		if table.Rows < 0 {
-			return nil, fmt.Errorf("backup lists a negative row count for %q", table.Name)
+			return nil, nil, fmt.Errorf("backup lists a negative row count for %q", table.Name)
 		}
 		included[table.Name] = true
 	}
-	var missing []string
-	for _, spec := range specs {
-		if !included[spec.name] && !excluded[spec.name] {
-			missing = append(missing, spec.name)
-		}
+	layout, err := resolveBackupLayout(manifest, specs)
+	if err != nil {
+		return nil, nil, err
 	}
-	if len(missing) > 0 {
-		return nil, fmt.Errorf("backup manifest is missing tables: %s", strings.Join(missing, ", "))
-	}
-	return specByName, nil
+	return specByName, layout, nil
 }
 
 // InspectBackup validates the whole .suibak stream: header, manifest, payload
@@ -838,11 +840,27 @@ func RestoreBackup(path string) (RestoreResult, error) {
 	if err := CheckRestoreCompatibility(manifest); err != nil {
 		return RestoreResult{}, err
 	}
-	safety, err := restoreBackupInTransaction(path, manifest)
+	db := GetDB()
+	specs, err := backupTableSpecs(db)
 	if err != nil {
-		return RestoreResult{Manifest: *manifest, SafetyBackup: safety}, err
+		return RestoreResult{}, err
 	}
-	return RestoreResult{Manifest: *manifest, SafetyBackup: safety}, nil
+	restorePath := path
+	restoreManifest := manifest
+	normPath, normManifest, cleanup, err := normalizeLegacyBackup(path, manifest, specs)
+	if err != nil {
+		return RestoreResult{Manifest: *manifest}, err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	restorePath = normPath
+	restoreManifest = normManifest
+	safety, err := restoreBackupInTransaction(restorePath, restoreManifest)
+	if err != nil {
+		return RestoreResult{Manifest: *restoreManifest, SafetyBackup: safety}, err
+	}
+	return RestoreResult{Manifest: *restoreManifest, SafetyBackup: safety}, nil
 }
 
 func writeSafetyBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec) (string, error) {
@@ -929,6 +947,11 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 	if targetType == config.DBPostgres {
 		if err := tx.Exec("SET LOCAL search_path TO public").Error; err != nil {
 			return "", fmt.Errorf("setting target search_path: %w", err)
+		}
+	}
+	if !prepareSchema {
+		if err := verifyRestoreTargetSchema(tx, specs); err != nil {
+			return "", err
 		}
 	}
 	if preSwitchVerify != nil {

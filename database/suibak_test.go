@@ -211,6 +211,7 @@ var allBackupTables = []string{
 	"users", "tokens", "stats", "clients", "changes", "import_batches",
 	"subscription_groups", "subscription_members", "relay_plans",
 	"subscription_relay_bindings", "client_inbounds", "client_egress_bindings", "client_usage",
+	"client_idempotencies",
 }
 
 func writeCraftedBackup(t *testing.T, manifest map[string]any, ndjson string) string {
