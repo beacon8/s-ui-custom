@@ -239,3 +239,10 @@
 - `RunMigration` 用 `O_CREATE|O_EXCL` 锁文件保证跨 CLI 进程原子互斥：并发请求或已消费/中断中的 token 立即拒绝；校验 secret、pending 状态、过期、选项/源/目标摘要；在目标写入前将状态改为 `in_progress`；若失败且重新校验证明目标仍与预检状态一致（事务/临时库已回滚、未切换）才恢复 `pending` 允许重试，否则保留 `in_progress`（需重新预检）；成功后持久标记 `consumed`，即使目标内容与预检完全相同也拒绝同内容重放。CLI 新增 `--state-dir`；dbadmin 可将返回的不透明 token 绑定本进程管理员会话内部持有，无需改业务签名。
 - `.suibak` 来源排除项：读取 manifest.Excluded，仅允许 `stats`；其他排除（如 `changes`）在预检明确拒绝；仅排除 stats 时自动并入本次有效排除集并在预检/结果 `Excluded` 展示，目标不把未包含的 stats 当空表清空已有统计，`client_usage` 始终保留并验证。
 - 新测试 `TestMigrationConfirmationStateOneTimeAndBinding`（状态文件权限、选项变更拒绝、过期拒绝、同内容目标成功后重放拒绝、并发同 token 仅一次成功）、`TestMigrationSourceBackupExclusions`（源备份排除 stats 透传且用量保留、源备份排除 changes 预检拒绝）；双库通过。
+
+### 02D 复审返修 4：订阅密文批量核验与耗时语义（独立提交）
+
+- `verifySubscriptionTokens` 改为按主键 keyset 每 500 行批量读取源/目标两侧订阅组与成员，不再逐成员 SELECT；对每个非空 `token_enc` 在源、目标两侧都用面板 secret 实际 AES-GCM 解密，任一侧解密失败明确报错，不再允许“两边都解密失败也算通过”，并比对 SubID/短码/吊销/密文与明文；空 `token_enc` 按合法旧语义处理。
+- 新增内部测试 `TestVerifySubscriptionTokensBatchGrowthAndDecryptErrors`：1k/10k 订阅密文核对通过且 SQL 数有界线性（chunk 500，上限断言），目标密文损坏与非空非法密文双侧均报错。
+- 清理 `RunMigration` 中 verify 回调尚未执行就检查 `verifyErr` 的无效代码；目标耗时字段区分：`StopWriteDurationMs`/`TargetSwitchDurationMs` 仅表示目标事务/切换窗口，新增 `SourceWriteStopMeasured=false` 与 `OfflineSwitchRequired=true`，Note 明确源停写未测量未强制、不得将目标写入耗时当作源停写证明，需离线停写/停面板后切换。
+- 保留 01F 同库恢复回归：数据库包既有 `TestSuibakRoundTripBothBackends`、恢复边界/晚失败回滚/序列与预览清理测试继续通过；本轮新增/回归的 SQLite↔PG 双库、旧库、中断回退与 01F 恢复测试除已知交给 integration 的 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes` 夹具红灯（本人未改该文件）外均通过。

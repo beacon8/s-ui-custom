@@ -79,29 +79,23 @@ type MigrationPreflight struct {
 }
 
 type MigrationResult struct {
-	SourceKind          string           `json:"sourceKind"`
-	SourceDBType        string           `json:"sourceDbType"`
-	TargetType          string           `json:"targetType"`
-	TargetDisplay       string           `json:"targetDisplay"`
-	Excluded            []string         `json:"excluded,omitempty"`
-	Tables              map[string]int64 `json:"tables"`
-	TotalDurationMs     int64            `json:"totalDurationMs"`
-	StopWriteDurationMs int64            `json:"stopWriteDurationMs"`
-	PeakMemoryBytes     uint64           `json:"peakMemoryBytes"`
-	TempDiskBytes       int64            `json:"tempDiskBytes"`
-	SafetyBackup        string           `json:"safetyBackup,omitempty"`
-	Verified            bool             `json:"verified"`
-	Verification        []string         `json:"verification"`
-	Note                string           `json:"note"`
-}
-
-type migrationTokenPayload struct {
-	Version     int    `json:"v"`
-	IssuedAt    int64  `json:"iat"`
-	ExpiresAt   int64  `json:"exp"`
-	OptionsHash string `json:"opts"`
-	SourceHash  string `json:"src"`
-	TargetHash  string `json:"tgt"`
+	SourceKind              string           `json:"sourceKind"`
+	SourceDBType            string           `json:"sourceDbType"`
+	TargetType              string           `json:"targetType"`
+	TargetDisplay           string           `json:"targetDisplay"`
+	Excluded                []string         `json:"excluded,omitempty"`
+	Tables                  map[string]int64 `json:"tables"`
+	TotalDurationMs         int64            `json:"totalDurationMs"`
+	StopWriteDurationMs     int64            `json:"stopWriteDurationMs"`
+	TargetSwitchDurationMs  int64            `json:"targetSwitchDurationMs"`
+	SourceWriteStopMeasured bool             `json:"sourceWriteStopMeasured"`
+	OfflineSwitchRequired   bool             `json:"offlineSwitchRequired"`
+	PeakMemoryBytes         uint64           `json:"peakMemoryBytes"`
+	TempDiskBytes           int64            `json:"tempDiskBytes"`
+	SafetyBackup            string           `json:"safetyBackup,omitempty"`
+	Verified                bool             `json:"verified"`
+	Verification            []string         `json:"verification"`
+	Note                    string           `json:"note"`
 }
 
 type tableDigest struct {
@@ -1513,11 +1507,17 @@ func RunMigration(opts MigrationOptions, confirmToken string) (*MigrationResult,
 		SourceKind: src.Kind, SourceDBType: src.DBType,
 		TargetType: target.Type, TargetDisplay: target.Display,
 		Excluded: excluded, Tables: tableCountsFromDigests(expected),
-		TotalDurationMs:     time.Since(start).Milliseconds(),
-		StopWriteDurationMs: stopDuration.Milliseconds(),
-		PeakMemoryBytes:     peak, TempDiskBytes: tempBytes,
-		SafetyBackup: safetyBackup, Verified: true, Verification: verification,
-		Note: "service backend configuration was not changed; stop writes/panel before switching to the target and keep the source database untouched for rollback",
+		TotalDurationMs:         time.Since(start).Milliseconds(),
+		StopWriteDurationMs:     stopDuration.Milliseconds(),
+		TargetSwitchDurationMs:  stopDuration.Milliseconds(),
+		SourceWriteStopMeasured: false,
+		OfflineSwitchRequired:   true,
+		PeakMemoryBytes:         peak,
+		TempDiskBytes:           tempBytes,
+		SafetyBackup:            safetyBackup,
+		Verified:                true,
+		Verification:            verification,
+		Note:                    "offline controlled migration: source write-stop was not measured or enforced; stop the panel/writers before switching backend configuration, keep the source database untouched for rollback, and do not treat target write time as proof of source quiescence",
 	}
 	return result, nil
 }
@@ -1929,50 +1929,81 @@ func decryptSubscriptionTokenValue(secret, encoded string) (string, bool) {
 }
 
 func verifySubscriptionTokens(sourceDB, targetDB *gorm.DB, targetSecret string) (int, error) {
+	const chunk = 500
 	decrypted := 0
-	tables := []struct {
-		name string
-	}{
-		{"subscription_groups"}, {"subscription_members"},
-	}
+	tables := []string{"subscription_groups", "subscription_members"}
 	for _, table := range tables {
-		var sourceRows []struct {
-			Id       uint
-			TokenEnc string
-			SubID    string
-			Short    string
-			Revoked  bool
-		}
-		if err := sourceDB.Table(table.name).
-			Select("id, token_enc, sub_id, short_code AS short, revoked").Order("id ASC").Scan(&sourceRows).Error; err != nil {
-			return 0, err
-		}
-		for _, row := range sourceRows {
-			var targetRows []struct {
+		var lastID uint
+		for {
+			var sourceRows []struct {
+				Id       uint
 				TokenEnc string
 				SubID    string
 				Short    string
 				Revoked  bool
 			}
-			if err := targetDB.Table(table.name).
-				Select("token_enc, sub_id, short_code AS short, revoked").
-				Where("id = ?", row.Id).Scan(&targetRows).Error; err != nil {
+			if err := sourceDB.Table(table).
+				Select("id, token_enc, sub_id, short_code AS short, revoked").
+				Where("id > ?", lastID).Order("id ASC").Limit(chunk).Scan(&sourceRows).Error; err != nil {
 				return 0, err
 			}
-			if len(targetRows) != 1 {
-				return 0, fmt.Errorf("%s row %d missing on target", table.name, row.Id)
+			if len(sourceRows) == 0 {
+				break
 			}
-			tr := targetRows[0]
-			if tr.TokenEnc != row.TokenEnc || tr.SubID != row.SubID || tr.Short != row.Short || tr.Revoked != row.Revoked {
-				return 0, fmt.Errorf("%s row %d subscription identity changed", table.name, row.Id)
+			lastID = sourceRows[len(sourceRows)-1].Id
+			ids := make([]uint, 0, len(sourceRows))
+			for _, row := range sourceRows {
+				ids = append(ids, row.Id)
 			}
-			srcPlain, srcOK := decryptSubscriptionTokenValue(targetSecret, row.TokenEnc)
-			tgtPlain, tgtOK := decryptSubscriptionTokenValue(targetSecret, tr.TokenEnc)
-			if srcOK != tgtOK || (srcOK && srcPlain != tgtPlain) {
-				return 0, fmt.Errorf("%s row %d subscription token decrypt mismatch", table.name, row.Id)
+			var targetRows []struct {
+				Id       uint
+				TokenEnc string
+				SubID    string
+				Short    string
+				Revoked  bool
 			}
-			if srcOK && tgtOK {
-				decrypted++
+			if err := targetDB.Table(table).
+				Select("id, token_enc, sub_id, short_code AS short, revoked").
+				Where("id IN ?", ids).Order("id ASC").Scan(&targetRows).Error; err != nil {
+				return 0, err
+			}
+			type tokenRow struct {
+				TokenEnc string
+				SubID    string
+				Short    string
+				Revoked  bool
+			}
+			byID := make(map[uint]tokenRow, len(targetRows))
+			for _, tr := range targetRows {
+				byID[tr.Id] = tokenRow{tr.TokenEnc, tr.SubID, tr.Short, tr.Revoked}
+			}
+			for _, row := range sourceRows {
+				tr, ok := byID[row.Id]
+				if !ok {
+					return 0, fmt.Errorf("%s row %d missing on target", table, row.Id)
+				}
+				if row.TokenEnc != "" {
+					srcPlain, srcOK := decryptSubscriptionTokenValue(targetSecret, row.TokenEnc)
+					if !srcOK {
+						return 0, fmt.Errorf("%s row %d source ciphertext cannot be decrypted with the panel secret", table, row.Id)
+					}
+					tgtPlain, tgtOK := decryptSubscriptionTokenValue(targetSecret, tr.TokenEnc)
+					if !tgtOK {
+						return 0, fmt.Errorf("%s row %d target ciphertext cannot be decrypted with the panel secret", table, row.Id)
+					}
+					if srcPlain != tgtPlain {
+						return 0, fmt.Errorf("%s row %d subscription token plaintext mismatch", table, row.Id)
+					}
+					decrypted++
+				} else if tr.TokenEnc != "" {
+					return 0, fmt.Errorf("%s row %d target has unexpected token ciphertext", table, row.Id)
+				}
+				if tr.TokenEnc != row.TokenEnc || tr.SubID != row.SubID || tr.Short != row.Short || tr.Revoked != row.Revoked {
+					return 0, fmt.Errorf("%s row %d subscription identity changed", table, row.Id)
+				}
+			}
+			if len(sourceRows) < chunk {
+				break
 			}
 		}
 	}
