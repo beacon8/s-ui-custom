@@ -64,7 +64,17 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		return nil, err
 	}
 	service := newService(logger, adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx), tag, inbound.identities)
-	if err := service.UpdateUsers(options.Users); err != nil {
+	sessions := usersession.NewRegistry()
+	if plan := takeRebuildPlanFromContext(ctx); plan != nil {
+		snapshot, sharedSessions, err := plan.adoptSnapshot(tag, options.Users)
+		if err != nil {
+			return nil, err
+		}
+		service.adoptSnapshot(snapshot)
+		if sharedSessions != nil {
+			sessions = sharedSessions
+		}
+	} else if err := service.UpdateUsers(options.Users); err != nil {
 		return nil, err
 	}
 	inbound.service = service
@@ -99,7 +109,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		Listen:            options.ListenOptions,
 		ConnectionHandler: inbound,
 	})
-	inbound.sessions = usersession.NewRegistry()
+	inbound.sessions = sessions
 	return inbound, nil
 }
 

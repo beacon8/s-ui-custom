@@ -20,17 +20,39 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-type gcProbe struct{ id int }
+type gcProbe struct {
+	id  int
+	pad [64]byte
+}
 
+var gcProbeEscapeRoot *gcProbe
+
+// makeGarbageWeakProbe forces the probe object onto the heap (so it is not kept
+// alive by an inlined stack slot) and immediately drops the only strong root.
+//
+//go:noinline
 func makeGarbageWeakProbe() weak.Pointer[gcProbe] {
-	return weak.Make(&gcProbe{id: 1})
+	probe := &gcProbe{id: 1}
+	gcProbeEscapeRoot = probe
+	weakProbe := weak.Make(probe)
+	gcProbeEscapeRoot = nil
+	return weakProbe
+}
+
+// weakPointerCollected keeps Value()'s temporary strong *T out of the caller's
+// loop frame; otherwise a spilled temporary could keep the object alive across
+// the next runtime.GC and create a false retention failure.
+//
+//go:noinline
+func weakPointerCollected[T any](p weak.Pointer[T]) bool {
+	return p.Value() == nil
 }
 
 func forceGCUntilCollected(t *testing.T, control weak.Pointer[gcProbe]) {
 	t.Helper()
 	for i := 0; i < 64; i++ {
 		runtime.GC()
-		if control.Value() == nil {
+		if weakPointerCollected(control) {
 			return
 		}
 	}
@@ -41,7 +63,7 @@ func waitWeakCollected[T any](t *testing.T, target weak.Pointer[T]) {
 	t.Helper()
 	for i := 0; i < 64; i++ {
 		runtime.GC()
-		if target.Value() == nil {
+		if weakPointerCollected(target) {
 			return
 		}
 	}

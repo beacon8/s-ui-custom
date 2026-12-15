@@ -58,7 +58,13 @@ func NewCore() *Core {
 		EndpointRegistry(), DNSTransportRegistry(), ServiceRegistry(), CertificateProviderRegistry())
 	ctx = identity.ContextWithRegistry(ctx, identities)
 	ctx = sbListener.WithConnectionPreprocessor(ctx, newProxyPreprocessor(policies))
-	return &Core{ctx: ctx, proxyPolicies: policies, identities: identities, ipv4PrefixLen: 32, ipv6PrefixLen: 64}
+	return &Core{
+		ctx:           ctx,
+		proxyPolicies: policies,
+		identities:    identities,
+		ipv4PrefixLen: 32,
+		ipv6PrefixLen: 64,
+	}
 }
 
 // SetClientIdentities replaces the current name -> stable client id
@@ -295,5 +301,11 @@ func (c *Core) Stop() error {
 	if instance == nil {
 		return nil
 	}
+	// Take only this box's pending plans (new boxes have independent handover
+	// state), retire all VLESS instance generations and close carriers/sessions
+	// before closing box scopes; old late auth/registration can no longer
+	// traverse a stopped instance, while a future Core.Start gets fresh tokens.
+	plans := instance.handovers.takeAll()
+	c.retireInboundAuthForBox(instance, plans)
 	return instance.Close()
 }

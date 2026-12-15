@@ -740,3 +740,129 @@ closedAll, _ := svc.CloseClientSessions(42)
   - `tmp/06a-authgen2/scale.log`：上表门控微测通过。
   - `tmp/06a-authgen2/build-vet-diff.log`：`go build ./...`、`go vet ./core/... ./service`、`git diff --check` 通过。
 - 未测/边界：仍只有 VLESS 原地 `UpdateInboundUsers` 路径按入站认证代际精准撤旧；其他协议、QUIC、AnyTLS、外部仅名协议、VLESS 结构重建/重启/`ReloadConfig` 未接，`Supported:false`，05 业务接线未改；真实 UDP 回环握手与 50k/100k 真实并发/落库吞吐未测；规模数据均为内存合成微测。
+
+---
+
+# 第十轮：VLESS 结构重建/整核 Stop 的认证代际交接与旧对象退役
+
+## 起点、授权合并与提交
+
+- 起点：`e9e4b81fdaf22c6488c05781d57ec0bf0c95ab40`（干净）。按授权仅 `git merge --no-ff --no-edit 7d16822e24becb8c9fa4fd99e7d9eb001a8321a4`：唯一 `merge-base --all` 为 `e9e4b81fdaf22c6488c05781d57ec0bf0c95ab40`，合并提交 `3fdea413819c5c295cf09f2b69633b3b676e0a80` 双亲为 `e9e4b81fdaf22c6488c05781d57ec0bf0c95ab40` 与 `7d16822e24becb8c9fa4fd99e7d9eb001a8321a4`，树 `9956c721da880974c25cd4d69566c44186c21e64` 与 `7d16822` 完全一致；未合其他 SHA。`7d16822` 相对起点只有 `service/` 与 `docs/100k-apply.md`，无 `core/`。
+- 独立提交：
+  - `3f8ca273ea76e71aa5871f82c29c8a0f16e4d228` `test(vless): avoid weak-pointer tiny-object batching in retention probe`
+  - `1f2f1ecced1a2ba526ab64b8aefbae63e22a38e5` `feat(vless): add structural rebuild auth handover plan`
+  - `4659bf8a7926199a1082b1bf766dd2b8bc176ad2` `feat(core): retire VLESS auth generations across rebuilds and stop`
+  - 本文件所在文档提交。
+- 本轮写区仅 `core/protocol/vless/`、`core/inbound_users.go`、`core/endpoint.go`、`core/main.go`（及本线新增测试）、`docs/100k-sessions.md`；未改 service/05、其他协议、原测试、core/usersession、tracker、06B/API/数据库/依赖缓存。
+
+## 1. 问题与红灯
+
+- 旧 05 结构回退/重启在失败时先按 keep 名字清理再 `RemoveInbound`；旧入站从 manager 消失后，旧对象上已认证的同名旧凭据 carrier 仍存活，新对象无法再找到它。受控红灯 `tmp/06a-rebuild/red-before.log`（旧调用序列 `CloseInboundUserSessions` + `RemoveInbound` + `CloseByInboundUsers` + `AddInbound`）复现旧 alice carrier/stream 仍可继续。
+- 本轮不改 `service/core_apply*` 与原 05 故障探针（`service/core_apply_round4_test.go` 仍保留原输出，待 apply 下一轮显式接线改成硬断言）；新增 core 窄接口与真实回环测试证明结构性边界。
+
+## 2. 交付的 Core 窄接口与签名
+
+沿用 `InboundAuthRevokeResult{Supported bool; Carriers int; Sessions int}` 与既有认证代际令牌/`usersession.Registry`/`SessionTracker.authSessions` 索引：
+
+```go
+func (c *Core) PrepareInboundRebuild(config []byte) (InboundAuthRevokeResult, error)
+func (c *Core) RetireInboundAuthGenerations(tag string) (InboundAuthRevokeResult, error)
+```
+
+- `PrepareInboundRebuild(config)`（对 VLESS 目标配置与可定位的旧 VLESS 入站，或已有 pending plan 重试）：
+  1. 解析已提交目标 VLESS 入站配置，Core 只做一次 `identities.Acquire()` 捕获整份稳定身份；
+  2. 用原 VLESS 有效认证语义（UUID 规范化/V5 回退、重复 UUID last-wins、Principal flow last-wins）对比旧入站当前表的 `(UUID, ClientID, flow)`：未变凭据复用旧 token，变更/移除及旧 `pendingStale` token 立即 `Retire()`；返回/关闭旧 carrier 与路由会话（`Carriers/Sessions` 为本次实际关闭数）；
+  3. **不在旧监听器上发布目标新表**；旧服务认证快照清空，旧监听器在移除前也不接受任何凭据（包括只属于新配置的凭据），从而先阻止旧授权继续通过；
+  4. 生成一个 `vless.RebuildPlan`（目标不可变 auth 快照 + 共享旧 `usersession.Registry` + 准备时身份快照），存为 `Core.authHandovers[tag]`；旧完整认证表已从旧对象清空，旧对象不被 Core map 引用；
+  5. 若已有 pending plan（上次 Remove/Add 失败或 Remove 未完成），不从已清空的旧对象重算，而是对 pending plan 的当前目标快照 `Replan`：相同内容零撤旧，目标再变更（例如下一轮轮换/停用 bob）时只退役对应旧代并关闭共享注册表中的老 bob carrier；重复调用幂等。
+  - 未支持协议/非 VLESS 旧入站/非 VLESS 目标配置/未命中入站且无 pending plan 返回 `Supported:false,0,0,nil` 且不改任何状态；目标 config 解码失败返回错误且不改状态。
+- `RetireInboundAuthGenerations(tag)`（显式 restart / 禁用 / 删除 / 类型变更 / 取消失败重建）：
+  - 找出该 tag 的 pending plan 与当前 VLESS 入站（可同时存在），先 `RetireAll()` 退役其全部当前/待撤/计划代际、清空计划并移出 pending map，再关闭对应路由会话与共享/当前注册表中的全部旧 carrier；删除 pending plan；重复调用幂等；不扫描其他入站；非 VLESS 且无 plan 返回 `Supported:false`。
+- `AddInbound(config)`（已授权旧入口自动消费 pending plan）：解析 tag 后如存在 pending plan，先校验目标类型为 VLESS 且 Core 仍运行，通过一次性 context holder 传入 `vless.WithRebuildPlan`；`vless.NewInbound` 在构造监听器前验证目标 `options.Users` 与 plan 的有效映射（UUID/ClientID/Name/flow）完全一致，采用计划快照与**同一个共享 usersession.Registry** 后再启动新监听器；成功后 Core 删除 pending plan（新对象持有快照，plan 释放），失败/绑定失败保留 plan 以便重试；并发取消时 `completeInboundHandover` 失败会移除刚创建的新监听器并返回错误，不留下使用已撤计划的实例。
+- `Core.Stop()`（整核 Stop / ReloadConfig 的现有 Stop→Start 顺序）：在 detach 后、`instance.Close()` 前，先清空 pending plans map，退役该旧 box 内全部 VLESS 入站的当前/待撤代际及 pending plan 目标代际，关闭对应路由会话与 carrier（含共享注册表中的旧 bob 遗留 carrier），再关闭 box；新 `Core.Start` 得到全新 box/令牌，不会继承旧 plan。并发 `PrepareInboundRebuild` 通过 `authHandoverMu` + `isCurrentBox` 重检避免 Stop 后写入孤儿 plan。
+- 同步与锁：
+  - `authHandoverMu` 仅保护 pending plan map/token 退役/清快照等纯内存步骤；网络关闭/会话关闭/carrier closer 均在锁外执行；`AddInbound` 创建/启动监听器不持 `authHandoverMu`；
+  - 旧入站认证快照清空在 `service.mu` 内原子替换；旧慢握手（`ReadRequest` 完成前到达）在准备后按空快照被 `errVLESSAuthRejected` 拒绝；已捕获旧 token 的连接由 token `Retire` + `AuthValidForInbound`/`TrackIdentity`/`SessionTracker.newSessionWithContext` 同步判据阻挡；
+  - 旧 bob 已捕获 token 复用并保存在共享注册表中，旧/新 carrier 共用同一 `usersession.Registry`，自然关闭沿用现有 lifecycle token 防止旧 `Unregister` 误删同 source 新登记；下一轮轮换/停用 bob 时新入站 `CloseAuthGenerations` 同时关闭旧、新 bob carrier；旧 router 会话按共享 token 被 `CloseByAuthGenerations` 关闭；
+  - plan 状态由自身 mutex 保护，`adoptSnapshot`/`Replan`/`RetireAll`/`CloseRetiredAuthCarriers` 均可在并发下安全调用。
+
+## 3. 下一轮 05 最小调用时序（本轮未改 service）
+
+- **仍启用同 VLESS 入站兼容结构重建 / in-place 失败回退**：
+  1. 旧入站仍可定位时：`prep, err := corePtr.PrepareInboundRebuild(item.Config)`；`Supported=true` 才使用代际交接（`Supported=false` 保持原行为/边界）。此时旧变更/删除凭据已阻止并关闭，未变 bob 保留；旧监听器已不接受任何新认证。
+  2. `corePtr.RemoveInbound(item.Tag)`（`os.ErrInvalid` 可忽略，便于失败重试）；旧按名清理若保留可继续，但不应代替代际交接。
+  3. `corePtr.AddInbound(item.Config)`：成功则原子采用计划快照+共享注册表（新监听器从启动第一刻即用计划表）；失败返回错误且 pending plan 保留，旧 bob carrier/session 继续，旧 alice 保持断开/不可新建。
+  4. 重试：可再次调用 `PrepareInboundRebuild(最新 item.Config)`（对 pending plan 重算，同配置零撤旧；若目标又变更则精确撤对应旧代），重复 Remove 忽略 `os.ErrInvalid`，重试 `AddInbound`。
+  5. 重建成功后若后续 in-place 轮换/停用 bob，仍按既有 `UpdateInboundUsers`→`RevokeInvalidInboundAuth(item.Tag)`，共享 token/注册表会自动撤掉遗留老 bob carrier/session。
+- **显式 restart / 禁用 / 删除 / 类型变更 / 取消失败重建**：
+  1. `corePtr.RetireInboundAuthGenerations(tag)`（旧 VLESS 入站或 pending plan 均支持）退役对应旧实例全部代际并关闭全部旧 carrier/session、丢弃 plan；
+  2. `corePtr.RemoveInbound(tag)`（忽略 `os.ErrInvalid`）；
+  3. 仅显式 restart/启用新配置时再 `AddInbound(config)`，无 pending plan 则分配全新代际；旧 carrier 不会复活，其他入口/新实例不受影响。
+- **整核 Stop / ReloadConfig**：无需额外 core 调用，现有 `Core.Stop()` 自动退役旧 box 全部 VLESS 实例与 pending plans 的旧载体/代际，随后 `Core.Start` 新 box 使用全新令牌。
+
+## 4. 支持/未支持边界
+
+- **可证支持**：仅 VLESS 原地切换（既有）与同协议 VLESS 结构重建/失败重试/同 tag 删除重建后的显式重启/禁用/删除、pending plan 重算、整核 Stop；旧 VLESS 入站仍可定位时 `PrepareInboundRebuild` 用已提交目标配置与一致身份比较；`RetireInboundAuthGenerations` 支持旧 VLESS 入站与 pending plan；`Core.Stop` 清理旧 box 的 VLESS 入站与 pending plans。
+- **明确未支持/`Supported=false`（不伪造成功、不按 tag/名字/ClientID 全局踢）**：其他协议（VMess/Trojan/Shadowsocks multi/TUIC/Hysteria/Hysteria2/AnyTLS/Snell/外部）、旧入站非 VLESS、`PrepareInboundRebuild` 目标配置非 VLESS、缺失入站且无 pending plan；旧 05 未调用新入口的 legacy `RemoveInbound` 路径（本轮 service/05 未改，旧故障探针仍保留原输出，待 apply 下一轮显式接线）；`Core.Start` 不经 `Stop` 直接覆盖运行中实例（沿现有 Stop/Start 契约）。
+- **已知瞬态**：重建失败期间每个 tag 保留 1 份 target plan 快照与共享旧 bob carrier 注册表（旧完整认证表与旧对象本身不被持有）；`RetireInboundAuthGenerations` 或整核 Stop/后续成功 Add 会释放。
+
+## 5. 验证证据
+
+- 红灯：`tmp/06a-rebuild/red-before.log`（旧核心调用序列下旧 alice carrier 仍存活，测试失败）。
+- 真实本机回环 VLESS TCP/smux（`-race`，无 sleep，日志 `tmp/06a-rebuild/rebuild-race.log`）：
+  - `TestInboundRebuildHandoverFailurePreservesBobAndClosesObsoleteGenerations`：准备阶段只关闭旧 alice（`Carriers=1,Sessions=2`），旧 alice 流/载体断且不能开新流，旧监听器拒绝目标新凭据；bob 原 smux 载体/TCP 长连接继续且旧载体可开新流；B 另一入口同 ID 全程保留；强制目标端口被占用使 `AddInbound` 失败期间旧 alice 仍不可用、bob 原载体/TCP 继续；清障重试 `Prepare` 幂等 0/0、`AddInbound` 成功，新 alice 与 bob 新连接可用；再次轮换 bob 后 `RevokeInvalidInboundAuth` 关闭 2 个旧/共享 bob carrier 及全部遗留 bob 路由会话，新 bob 与当前 alice/B 保留；分段双向计数精确守恒（12/12、8/8 → 4/4、12/12 → 4/4、16/16 → 12/12、20/20 → 8/8、4/4 → 16/16、8/8 → 8/8、4/4）；重复撤权 0/0。
+  - `TestRetireInboundAuthGenerationsExplicitRestartDisableAndSameTagRecreate`：非 VLESS/非 VLESS 目标/缺失 tag 均 `Supported=false` 不改状态；显式退役关闭 A 全部 alice+bob carrier/session，B 同稳定 ID 保留；重复调用 0/0；删除后 `Supported=false`；同 tag 重建全新凭据可用、旧凭据/旧对象回调不影响新实例，计数守恒。
+  - `TestCoreStopRetiresVlessCarriersAndPendingHandover`：真实 `Core.Stop` 关闭旧 alice/bob carrier，已接受半握手迟到请求跨 Stop 不成功；`Core.Start` 新实例正常且旧连接不复用；pending handover plan 下旧 bob carrier 在 Stop 时也被退役关闭。
+- 单元/屏障（`-race`，日志 `tmp/06a-rebuild/vless-plan-race.log`）：`TestPrepareRebuildPlanAdoptReplanAndRetireAll` 覆盖计划 adopt 匹配/unmatched tag/config 拒绝、共享 registry、replan 只轮换 bob 并关闭旧 bob carrier、retire all 幂等；`TestPrepareRebuildSlowHandshakeRejected` 用字节屏障证明慢旧握手跨 `PrepareRebuild` 被 `errVLESSAuthRejected` 拒绝且 handler 不触发、bob 计划 token 有效；`TestRebuildPlanConcurrentAdoptAndRetire` 并发 adopt/replan/retire 无竞态。
+- 回归与静态：
+  - `go test ./core/... -count=1`（`tmp/06a-rebuild/full-core.log`）、`go test ./core -count=1 -race`（`tmp/06a-rebuild/core-full-race.log`）、`go test ./core/protocol/vless ./core/identity ./core/usersession -count=1 -race`（`tmp/06a-rebuild/unit-race.log`）、`go test ./service -count=1`（`tmp/06a-rebuild/service-full.log`，SQLite 含既有 05 回归，未改服务测试）、build/vet/diff（`tmp/06a-rebuild/build-vet-diff.log`）均通过。
+  - 无真实 UDP、无 50k/100k 真实并发/落库吞吐结论；未测其他协议结构重建（按 `Supported=false` 边界）。
+
+---
+
+# 第十一轮：结构交接并发时序约束与封存旧对象
+
+## 起点与提交
+
+- 起点：`7df6fd18dd1bd657a2e73aa40b4d22b8c73d254c`（干净；未合其他 SHA）。
+- 独立提交：
+  - `3ffe339a818943450e70812f0cb21ad10fd4b620` `fix(vless): seal structural old inbound against late user updates`
+  - `efb750579c263c30b7d5735aaeb153635e67d378` `fix(core): scope handover state to box with busy claims and pointer capture`
+  - 本文件所在文档提交。
+- 写区保持 `core/protocol/vless/`、`core/inbound_users.go`、`core/endpoint.go`、`core/box.go`、`core/main.go`、专属新增测试、允许增强的 `rebuild_plan_test.go` / `tracker_auth_rebuild_test.go`、`docs/100k-sessions.md`；未改 service/05/06B/其他协议/其他原测试。
+- 关于 `3f8ca27` 的复核：该提交仅调整上一轮新增的弱指针保留测试的 GC 控制对象（`gcProbe` 增大并强制堆逃逸，`weakPointerCollected` noinline 防止 `Value()` 临时强引用跨循环驻留），未改动“上游慢握手保留 / 上游 mux 释放 / 本地慢握手与 mux 旧快照释放”的业务断言。原始失败记录发生在非 race 全包运行（`--- FAIL: TestAuthSnapshotRetentionUpstreamComparisonAndLocalRelease`，子项 `upstream_mux_carrier_releases_old_table`、`local_slow_handshake_releases_old_snapshot`、`local_mux_carrier_releases_old_snapshot` 报 `GC control object was not collected`），原因是 Go `weak.Pointer` 文档所述极小无指针对象批处理与 `Value()` 返回值在调用循环帧中的临时存活，并非业务断言放松；修复后该测试非 race/race 连续运行均通过。本轮未再修改该原测试及任何其他原测试。
+
+## 1. 复审红灯与修复
+
+红灯日志 `tmp/06a-handover/red-before.log`（同步通道屏障 + 3 秒有界超时，无 sleep）先复现：
+
+1. `TestPrepareSealsOldInboundAgainstLateUpdate`：Prepare 成功后旧入站仍在 manager 时，`Core.UpdateInboundUsers` 及此前取得的旧 `*vless.Inbound` 指针调用 `UpdateUsers` 仍成功把认证表重新发布到旧监听器/旧对象，可绕过交接；修前报 `late UpdateInboundUsers after prepare = handled true err nil`。
+2. `TestAddHandoverBusyRejectsInterleavedPrepareAndRetire`：AddInbound 在 `NewInbound` 采用 plan 后、`complete` 前被屏障停住时，Prepare 返回成功并原地 Replan 同一 plan，Retire 也能删 plan/撤对象；旧 Add 随后仍按同一指针删除较新计划；修前报 `PrepareInboundRebuild succeeded while AddInbound handover was in flight`。
+3. `TestRetireHandoverCaptureDoesNotRetireLaterInstance`：Retire 先删 plan 解锁后再按 tag `Get` 之前暂停时，Remove/Add 可创建新同名实例并被恢复后的 Retire 误撤；修前报 `AddInbound succeeded while RetireInboundAuthGenerations was in flight`。
+4. `TestOldBoxRetireCannotTakeNewBoxHandoverPlan`：旧 box 的 Retire 在拿到旧 box 后暂停；Stop→Start 新 box 并 Prepare 同 tag 新计划后释放旧 Retire，因全局 `Core.authHandovers` 按 tag 缓存，旧操作取到新 box 计划并撤掉新 box 的 bob 共享载体；修前报 `read echo: EOF`。
+
+修复后绿灯（`tmp/06a-handover/core-handover-race.log`、`vless-race.log`）及实现：
+
+- **VLESS 封存**（`core/protocol/vless/service.go`、`rebuild_plan.go`）：`service.sealed` 受 `service.mu` 保护；`prepareRebuild` 清空旧认证表并置 `sealed=true`；`retireAllGenerations` 同样置封存；`adoptSnapshot`（新 Inbound）恢复 `sealed=false`；封存后 `UpdateUsers` 返回固定错误 `vless inbound authentication table is sealed for structural handover`，不发布任何 token/pending；已封存对象再 `PrepareRebuild` 返回 nil，Core 返回错误且不写入 pending；`Core.UpdateInboundUsers`/旧指针 `Inbound.UpdateUsers` 均被拒绝。解析失败的 `PrepareInboundRebuild` 在进入锁/封存前返回错误，不封存、不污染 pending，后续 Remove/Replan/Add 可正常恢复。
+- **计划归属具体 Box**（`core/box.go`、`core/inbound_users.go`）：`Box.handovers` 改为每 Box 独立的 `inboundHandoverState`（`plans`、`busy` 令牌、`nextToken`、`mu`）；Core 不再持有全局 `authHandovers`；`Core.Stop` 只 `takeAll()` 当前被 detach 的旧 box 计划。旧 box 上的 Prepare/Retire/Add 只访问旧 box 状态，不可能看到或撤掉新 box 同 tag 计划；新 box 的 pending plan/preserved bob carrier 完全独立。
+- **同入口非阻塞 busy 认领 + 显式重试**：
+  - VLESS `AddInbound` 入口在 box 状态短临界区内检查 busy、记录 `plans[tag]`、认领 busy token，然后在锁外创建/启动监听器（网络操作不在锁内）；创建失败释放 busy、保留 plan；成功时仅当 busy token 仍属本次、`plans[tag]` 仍为同一 plan 且 box 仍 current 才删除 plan 并释放 busy；否则只移除**本 box/本 tag** 的刚创建实例并返回取消错误（busy 阻止同 box 其他同 tag Add，新 box 有独立 manager；不按裸 tag 误删新 box 实例）。
+  - busy 期间同 tag 的 `PrepareInboundRebuild`、`RetireInboundAuthGenerations`、`AddInbound` 立即返回 `inbound <tag> auth handover is in progress`（非阻塞显式拒绝错误，不做等待/不修改 plan）；调用方必须保留任务并在在途操作结束后按原顺序重试。
+  - `PrepareInboundRebuild` 在 `box.handovers.mu` 内检查 current/busy、对已有 plan Replan 或对旧 VLESS 入站封存并写入新 plan；对已封存对象报错不写 pending。
+  - `RetireInboundAuthGenerations` 在 `box.handovers.mu` 内同时捕获本次要撤的 plan 与当前 VLESS 入站指针并认领 busy，随后解锁、在锁外调用 `RetireAll`/关闭路由会话/关闭 carrier；busy 期间同 tag 的 Add/Prepare/Retire 显式拒绝；plan 在关闭完成前的 deferred 清理中保留于 map，因此并发 `Core.Stop` 的 `takeAll()` 仍能看到并退役它，Stop 不会被暂停的 Retire 漏掉旧 bob carrier；最终只撤捕获的旧对象，不会按 tag 重新 Get 到后来的新实例。
+  - `TestAddFailureAfterStopDoesNotRemoveNewBoxInstance` 与 `TestStopRetiresPendingPlanWhileRetirePaused` 进一步验证：旧 box Add 在 Stop/新 box 同名实例出现后失败清理只作用于旧 box manager；Retire 暂停时 Stop 仍会先关闭 pending plan 的旧 bob carrier。
+  - 所有 busy/map/plan 锁只保护纯内存状态，网络监听创建、carrier/session Close 均在锁外执行。
+- 测试屏障使用未导出（生产 nil）的 `coreInboundHandoverAfterCreateHook`、`coreRetireInboundAuthAfterBoxLookupHook`、`coreRetireInboundAuthAfterCaptureHook` 与通道/3 秒超时；不依赖 sleep 或仅 `-race` 断言。
+
+## 2. 生产调用约束（供 apply 下一轮接线）
+
+- 保持既有顺序：仍启用同 VLESS 兼容重建：`PrepareInboundRebuild(config)` → `RemoveInbound(tag)` → `AddInbound(config)`；失败重试可再 `PrepareInboundRebuild(最新 config)` → `RemoveInbound`（忽略 `os.ErrInvalid`）→ `AddInbound`。显式 restart/禁用/删除/类型变更/取消：`RetireInboundAuthGenerations(tag)` → `RemoveInbound(tag)`（→ 可选 `AddInbound(新 config)`）。整核 Stop/ReloadConfig 沿用 `Core.Stop`→`Core.Start`，Stop 自动退役旧 box 的 VLESS 令牌/pending plans/carrier。
+- **新增错误/重试契约**：任何 `PrepareInboundRebuild`/`RetireInboundAuthGenerations`/`AddInbound` 返回 busy/已封存/取消错误时，不得把该轮视为成功，不得继续对旧对象调用 `UpdateInboundUsers`/删除已被取消的新实例；保留任务待办，待在途 Add/Retire 完成后从相应步骤重试。并发 Prepare 新目标在 Add 进行中收到 busy 后，必须等 Add 成功结束再对新实例重试 Prepare（目标不会静默丢失）；旧对象被封存后迟到的 `UpdateInboundUsers` 返回 sealed 错误，同样保留待办重试交接/重建而非把错误当成功。
+- 旧 `RevokeInvalidInboundAuth(tag)` 原地契约不变；其他协议与非 VLESS 目标仍 `Supported=false`；05/06B 生产未接线，旧 05 故障探针保持原输出待下一轮 apply 改为硬断言。
+
+## 3. 验证与未测
+
+- 红灯/绿灯：`tmp/06a-handover/red-before.log`、`core-handover-race.log`、`vless-race.log`、`core-full-race.log`、`full-core.log`、`service-full.log`、`build-vet-diff.log` 全部通过；包括上一轮全部真实 VLESS TCP/smux bob 保留/下一轮 bob 轮换/另一入口/同 tag 重建/迟到握手/Stop/双向计数守恒。
+- `TestRebuildPlanConcurrentAdoptAndRetire` 已增强为真实并发：不同目标（T1/T2 bob 不同凭据）的 Replan 与旧目标 adopt 并发，验证线性化后 T1 bob token 退役、alice token 保持、新目标 adopt 干净；adopt 与 RetireAll 并发，验证返回快照的所有 token 在 RetireAll 后均退役、退役后 adopt 必失败，不再先 `wg.Wait` 后串行调用。
+- 回归命令：`go test ./core/... ./core/identity ./core/usersession -count=1`（`full-core.log`）、`go test ./core -count=1 -race`（`core-full-race.log`）、`go test ./core/protocol/vless -count=1 -race`（`vless-race.log`）、`go test ./service -count=1`（`service-full.log`）、`go build ./...` / `go vet ./core/... ./service` / `git diff --check`（`build-vet-diff.log`）均通过。
+- 未测边界：仍无真实 UDP、50k/100k 真实并发/落库；05 尚未接新错误重试契约和 `RetireInboundAuthGenerations` 显式路径；其他协议/非 VLESS 目标/旧 legacy RemoveInbound 路径保持原边界；`Core.Start` 不经 `Stop` 覆盖运行中实例仍沿用现有 Stop/Start 契约。

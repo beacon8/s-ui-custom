@@ -59,6 +59,11 @@ type Box struct {
 	sessionTracker      *SessionTracker
 	ntpService          *ntp.Service
 	scope               *adapter.Scope
+	// handovers is the box-scoped VLESS structural auth handover state:
+	// pending plans, per-tag busy owners and short in-memory critical sections.
+	// Scoping it to one Box keeps old-box operations from ever seeing a new box
+	// with the same tag after Stop/Start.
+	handovers inboundHandoverState
 }
 
 type Options struct {

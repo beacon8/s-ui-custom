@@ -50,6 +50,8 @@ type authSnapshot struct {
 // or public errors. Non-auth protocol/read errors keep their own diagnostics.
 var errVLESSAuthRejected = E.New("vless authentication rejected")
 
+var errVLESSAuthSealed = E.New("vless inbound authentication table is sealed for structural handover")
+
 // updateHooks is unexported test instrumentation for deterministic barriers;
 // production UpdateUsers always passes nil and takes no hooks.
 type updateHooks struct {
@@ -71,6 +73,7 @@ type service struct {
 	mu           sync.Mutex
 	snapshot     atomic.Pointer[authSnapshot]
 	pendingStale []*identity.AuthGeneration
+	sealed       bool
 }
 
 func newService(logger logger.Logger, handler singvless.Handler, inbound string, identities *identity.Registry) *service {
@@ -101,13 +104,37 @@ func (s *service) updateUsers(users []option.VLESSUser, hooks *updateHooks) erro
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.sealed {
+		return errVLESSAuthSealed
+	}
 	identities := s.identities.Acquire()
+	oldSnapshot := s.snapshot.Load()
+	var oldByUUID map[[16]byte]authRecord
+	if oldSnapshot != nil {
+		oldByUUID = oldSnapshot.byUUID
+	}
+	var afterFirst func()
+	if hooks != nil {
+		afterFirst = hooks.afterFirstIdentity
+	}
+	next, stale := buildTargetSnapshot(users, identities, oldByUUID, s.inbound, afterFirst)
+	s.snapshot.Store(next)
+	if len(stale) > 0 {
+		s.pendingStale = append(s.pendingStale, stale...)
+	}
+	return nil
+}
+
+// buildEffectiveRecords reproduces the upstream VLESS auth-table semantics
+// (UUID normalization with V5 fallback, duplicate UUID last-wins, flow last-wins
+// per Principal) without assigning generation tokens.
+func buildEffectiveRecords(users []option.VLESSUser, identities *identity.Snapshot, afterFirst func()) map[[16]byte]authRecord {
 	nextRecords := make(map[[16]byte]authRecord, len(users))
 	flowByPrincipal := make(map[identity.Principal]string, len(users))
 	for i, user := range users {
 		principal := identities.Principal(user.Name)
-		if i == 0 && hooks != nil && hooks.afterFirstIdentity != nil {
-			hooks.afterFirstIdentity()
+		if i == 0 && afterFirst != nil {
+			afterFirst()
 		}
 		userID, err := uuid.FromString(user.UUID)
 		if err != nil {
@@ -116,15 +143,22 @@ func (s *service) updateUsers(users []option.VLESSUser, hooks *updateHooks) erro
 		nextRecords[userID] = authRecord{principal: principal}
 		flowByPrincipal[principal] = user.Flow
 	}
-	oldSnapshot := s.snapshot.Load()
-	var oldByUUID map[[16]byte]authRecord
-	if oldSnapshot != nil {
-		oldByUUID = oldSnapshot.byUUID
+	for userID, record := range nextRecords {
+		record.flow = flowByPrincipal[record.principal]
+		nextRecords[userID] = record
 	}
+	return nextRecords
+}
+
+// buildTargetSnapshot builds the next effective auth table from one immutable
+// identity snapshot, reusing old generation tokens only for unchanged
+// (UUID, ClientID, flow) bindings and returning tokens actually replaced or
+// removed. It never publishes or mutates the old snapshot.
+func buildTargetSnapshot(users []option.VLESSUser, identities *identity.Snapshot, oldByUUID map[[16]byte]authRecord, inbound string, afterFirst func()) (*authSnapshot, []*identity.AuthGeneration) {
+	nextRecords := buildEffectiveRecords(users, identities, afterFirst)
 	var stale []*identity.AuthGeneration
 	matchedOld := 0
 	for userID, record := range nextRecords {
-		record.flow = flowByPrincipal[record.principal]
 		oldRecord, hadOld := oldByUUID[userID]
 		if hadOld {
 			matchedOld++
@@ -140,7 +174,7 @@ func (s *service) updateUsers(users []option.VLESSUser, hooks *updateHooks) erro
 				stale = append(stale, oldToken)
 			}
 		}
-		token := identity.NewAuthGeneration(s.inbound)
+		token := identity.NewAuthGeneration(inbound)
 		record.principal = record.principal.WithAuthGeneration(token)
 		nextRecords[userID] = record
 	}
@@ -157,11 +191,73 @@ func (s *service) updateUsers(users []option.VLESSUser, hooks *updateHooks) erro
 			}
 		}
 	}
-	s.snapshot.Store(&authSnapshot{byUUID: nextRecords})
-	if len(stale) > 0 {
-		s.pendingStale = append(s.pendingStale, stale...)
+	return &authSnapshot{byUUID: nextRecords}, stale
+}
+
+// prepareRebuild plans a structural rebuild auth table without publishing it
+// on the old listener: unchanged bindings reuse tokens, changed/removed tokens
+// plus any older pending stale tokens are retired and returned once, and the
+// old service auth snapshot is cleared so old listeners reject everything while
+// existing carriers keep only their already captured valid tokens.
+func (s *service) prepareRebuild(users []option.VLESSUser, identities *identity.Snapshot, afterFirst func()) (*authSnapshot, []*identity.AuthGeneration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sealed {
+		return nil, nil
 	}
-	return nil
+	oldSnapshot := s.snapshot.Load()
+	var oldByUUID map[[16]byte]authRecord
+	if oldSnapshot != nil {
+		oldByUUID = oldSnapshot.byUUID
+	}
+	next, stale := buildTargetSnapshot(users, identities, oldByUUID, s.inbound, afterFirst)
+	retired := make([]*identity.AuthGeneration, 0, len(stale)+len(s.pendingStale))
+	for _, token := range stale {
+		if token != nil && token.Retire() {
+			retired = append(retired, token)
+		}
+	}
+	for _, token := range s.pendingStale {
+		if token != nil && token.Retire() {
+			retired = append(retired, token)
+		}
+	}
+	s.pendingStale = nil
+	s.snapshot.Store(&authSnapshot{byUUID: map[[16]byte]authRecord{}})
+	s.sealed = true
+	return next, retired
+}
+
+// retireAllGenerations retires every active and pending generation for explicit
+// restart/disable/delete/whole-core stop semantics.
+func (s *service) retireAllGenerations() []*identity.AuthGeneration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var retired []*identity.AuthGeneration
+	if snapshot := s.snapshot.Load(); snapshot != nil {
+		for _, record := range snapshot.byUUID {
+			if token := record.principal.AuthGeneration(); token != nil && token.Retire() {
+				retired = append(retired, token)
+			}
+		}
+	}
+	for _, token := range s.pendingStale {
+		if token != nil && token.Retire() {
+			retired = append(retired, token)
+		}
+	}
+	s.pendingStale = nil
+	s.snapshot.Store(&authSnapshot{byUUID: map[[16]byte]authRecord{}})
+	s.sealed = true
+	return retired
+}
+
+func (s *service) adoptSnapshot(snapshot *authSnapshot) {
+	s.mu.Lock()
+	s.snapshot.Store(snapshot)
+	s.pendingStale = nil
+	s.sealed = false
+	s.mu.Unlock()
 }
 
 // retireInvalidGenerations retires only the pending tokens actually replaced
