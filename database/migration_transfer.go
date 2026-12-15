@@ -1588,7 +1588,11 @@ func verifyTargetDigestsInTx(tx *gorm.DB, target *targetState, strictPresence bo
 		}
 		digests[spec.name] = d
 	}
-	if "pg:"+digestTablesFingerprint(digests) != target.Fingerprint {
+	actualFingerprint := "pg:empty"
+	if len(target.PresentTables) > 0 {
+		actualFingerprint = "pg:" + digestTablesFingerprint(digests)
+	}
+	if actualFingerprint != target.Fingerprint {
 		return errors.New("target PostgreSQL content changed after preflight; refusing to overwrite")
 	}
 	return nil
