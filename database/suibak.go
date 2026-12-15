@@ -1,0 +1,1038 @@
+package database
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/alireza0/s-ui/config"
+
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+	gormschema "gorm.io/gorm/schema"
+)
+
+// The .suibak container is:
+//
+//	SUIBAK1\n
+//	<one-line JSON manifest>\n
+//	<gzip-compressed NDJSON stream of {"table":"...","rows":[{...}]}>
+//
+// The manifest carries the schema version, the backend type, row counts per
+// table, the excluded tables and the SHA256 / byte size of the compressed
+// payload. Restore never executes SQL from the file: rows are parsed against
+// the program's own table and column whitelist and inserted with bound
+// parameters.
+const (
+	suibakMagic            = "SUIBAK1"
+	suibakFormat           = "suibak"
+	suibakFormatVersion    = 1
+	backupRowChunk         = 500
+	maxBackupChunkRows     = 10000
+	restoreInsertVarBudget = 30000
+)
+
+type BackupTableInfo struct {
+	Name string `json:"name"`
+	Rows int64  `json:"rows"`
+}
+
+type BackupManifest struct {
+	Format        string            `json:"format"`
+	FormatVersion int               `json:"formatVersion"`
+	SchemaVersion string            `json:"schemaVersion"`
+	DBType        string            `json:"dbType"`
+	CreatedAt     string            `json:"createdAt"`
+	Excluded      []string          `json:"excluded,omitempty"`
+	Tables        []BackupTableInfo `json:"tables"`
+	PayloadSHA256 string            `json:"payloadSha256"`
+	PayloadBytes  int64             `json:"payloadBytes"`
+}
+
+type backupKind int
+
+const (
+	kindJSON backupKind = iota
+	kindString
+	kindBool
+	kindInt
+	kindUint
+)
+
+type backupColumn struct {
+	name string
+	kind backupKind
+}
+
+type backupTableSpec struct {
+	name    string
+	model   any
+	columns []backupColumn
+}
+
+func (s backupTableSpec) columnNames() []string {
+	names := make([]string, len(s.columns))
+	for i, c := range s.columns {
+		names[i] = c.name
+	}
+	return names
+}
+
+// backupTableSpecs derives the table/column whitelist from the models that
+// schema() already migrates and backs up, so a new model cannot be restorable
+// by an uploaded file without being part of the program's own schema.
+func backupTableSpecs(db *gorm.DB) ([]backupTableSpec, error) {
+	if db == nil {
+		return nil, errors.New("database is not open")
+	}
+	var specs []backupTableSpec
+	for _, t := range schema() {
+		stmt := &gorm.Statement{DB: db}
+		if err := stmt.Parse(t.model); err != nil {
+			return nil, err
+		}
+		spec := backupTableSpec{name: t.name, model: t.model}
+		for _, f := range stmt.Schema.Fields {
+			if f.DBName == "" {
+				continue
+			}
+			kind, err := backupKindOf(f)
+			if err != nil {
+				return nil, fmt.Errorf("%s.%s: %w", t.name, f.DBName, err)
+			}
+			spec.columns = append(spec.columns, backupColumn{name: f.DBName, kind: kind})
+		}
+		if len(spec.columns) == 0 {
+			return nil, fmt.Errorf("table %s has no columns", t.name)
+		}
+		specs = append(specs, spec)
+	}
+	return specs, nil
+}
+
+func backupKindOf(f *gormschema.Field) (backupKind, error) {
+	switch {
+	case f.FieldType == reflect.TypeOf(json.RawMessage{}):
+		return kindJSON, nil
+	case f.FieldType.Kind() == reflect.Bool:
+		return kindBool, nil
+	case f.FieldType.Kind() >= reflect.Int && f.FieldType.Kind() <= reflect.Int64:
+		return kindInt, nil
+	case f.FieldType.Kind() >= reflect.Uint && f.FieldType.Kind() <= reflect.Uint64:
+		return kindUint, nil
+	case f.FieldType.Kind() == reflect.String:
+		return kindString, nil
+	}
+	return 0, fmt.Errorf("unsupported column type %s", f.FieldType)
+}
+
+func parseBackupExclude(exclude string, specs []backupTableSpec) map[string]bool {
+	known := make(map[string]bool, len(specs))
+	for _, s := range specs {
+		known[s.name] = true
+	}
+	excluded := make(map[string]bool)
+	for _, name := range strings.Split(exclude, ",") {
+		name = strings.TrimSpace(name)
+		if name != "" && known[name] {
+			excluded[name] = true
+		}
+	}
+	return excluded
+}
+
+// BuildBackup streams a .suibak of the configured database to w. Every table
+// except those in exclude is read inside one read-only snapshot transaction so
+// concurrent writers cannot make the backup inconsistent.
+func BuildBackup(w io.Writer, exclude string) (BackupManifest, error) {
+	dbType, err := config.GetDBType()
+	if err != nil {
+		return BackupManifest{}, err
+	}
+	db := GetDB()
+	specs, err := backupTableSpecs(db)
+	if err != nil {
+		return BackupManifest{}, err
+	}
+	excluded := parseBackupExclude(exclude, specs)
+
+	payload, err := os.CreateTemp("", "s-ui-backup-*.payload")
+	if err != nil {
+		return BackupManifest{}, err
+	}
+	payloadPath := payload.Name()
+	defer func() {
+		payload.Close()
+		os.Remove(payloadPath)
+	}()
+
+	hasher := sha256.New()
+	gz := gzip.NewWriter(io.MultiWriter(payload, hasher))
+
+	counts := make(map[string]int64, len(specs))
+	snapshotErr := withBackupSnapshot(dbType, db, func(tx *gorm.DB) error {
+		for _, spec := range specs {
+			if excluded[spec.name] {
+				continue
+			}
+			n, err := exportBackupTable(tx, spec, gz)
+			if err != nil {
+				return fmt.Errorf("backing up %s: %w", spec.name, err)
+			}
+			counts[spec.name] = n
+		}
+		return nil
+	})
+	if snapshotErr != nil {
+		gz.Close()
+		return BackupManifest{}, snapshotErr
+	}
+	if err := gz.Close(); err != nil {
+		return BackupManifest{}, err
+	}
+	info, err := payload.Stat()
+	if err != nil {
+		return BackupManifest{}, err
+	}
+
+	manifest := BackupManifest{
+		Format:        suibakFormat,
+		FormatVersion: suibakFormatVersion,
+		SchemaVersion: config.GetVersion(),
+		DBType:        dbType,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+		Tables:        make([]BackupTableInfo, 0, len(specs)),
+		PayloadSHA256: hex.EncodeToString(hasher.Sum(nil)),
+		PayloadBytes:  info.Size(),
+	}
+	for _, spec := range specs {
+		if excluded[spec.name] {
+			manifest.Excluded = append(manifest.Excluded, spec.name)
+			continue
+		}
+		manifest.Tables = append(manifest.Tables, BackupTableInfo{Name: spec.name, Rows: counts[spec.name]})
+	}
+	manifestLine, err := json.Marshal(manifest)
+	if err != nil {
+		return BackupManifest{}, err
+	}
+	if _, err := w.Write([]byte(suibakMagic + "\n" + string(manifestLine) + "\n")); err != nil {
+		return BackupManifest{}, err
+	}
+	if _, err := payload.Seek(0, io.SeekStart); err != nil {
+		return BackupManifest{}, err
+	}
+	if _, err := io.Copy(w, payload); err != nil {
+		return BackupManifest{}, err
+	}
+	return manifest, nil
+}
+
+func withBackupSnapshot(dbType string, db *gorm.DB, fn func(tx *gorm.DB) error) error {
+	if dbType == config.DBPostgres {
+		tx := db.Begin(&sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if tx.Error != nil {
+			return tx.Error
+		}
+		defer tx.Rollback()
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return tx.Rollback().Error
+	}
+	// SQLite: a deferred read transaction under WAL sees one consistent
+	// snapshot without taking the write lock away from the running panel.
+	dsn := sqlitePath(db) + "?_busy_timeout=10000&_journal_mode=WAL&_cache_size=-200&_txlock=deferred"
+	snapshotDB, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		return err
+	}
+	if sqlDB, err := snapshotDB.DB(); err == nil {
+		defer sqlDB.Close()
+	}
+	tx := snapshotDB.Begin()
+	if tx.Error != nil {
+		return tx.Error
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Rollback().Error
+}
+
+// sqlitePath returns the file path of the currently open SQLite database.
+func sqlitePath(db *gorm.DB) string {
+	if dial, ok := db.Dialector.(*sqlite.Dialector); ok && dial.DSN != "" {
+		path := dial.DSN
+		if i := strings.Index(path, "?"); i >= 0 {
+			path = path[:i]
+		}
+		if path != "" {
+			return path
+		}
+	}
+	return config.GetDBPath()
+}
+
+// backupArtifactDir is where safety backups are written: next to the SQLite
+// file, or the configured data folder for PostgreSQL.
+func backupArtifactDir() string {
+	db := GetDB()
+	if db != nil {
+		if _, ok := db.Dialector.(*sqlite.Dialector); ok {
+			return filepath.Dir(sqlitePath(db))
+		}
+	}
+	return config.GetDBFolderPath()
+}
+
+func exportBackupTable(tx *gorm.DB, spec backupTableSpec, w io.Writer) (int64, error) {
+	rows, err := tx.Model(spec.model).Select(spec.columnNames()).Rows()
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	values := make([]any, len(spec.columns))
+	ptrs := make([]any, len(spec.columns))
+	for i := range values {
+		ptrs[i] = &values[i]
+	}
+	batch := make([]json.RawMessage, 0, backupRowChunk)
+	var total int64
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := enc.Encode(backupChunk{Table: spec.name, Rows: batch}); err != nil {
+			return err
+		}
+		batch = batch[:0]
+		return nil
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return 0, err
+		}
+		raw, err := encodeBackupRow(spec, values)
+		if err != nil {
+			return 0, err
+		}
+		batch = append(batch, raw)
+		total++
+		if len(batch) == backupRowChunk {
+			if err := flush(); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if err := flush(); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+type backupChunk struct {
+	Table string            `json:"table"`
+	Rows  []json.RawMessage `json:"rows"`
+}
+
+func encodeBackupRow(spec backupTableSpec, values []any) (json.RawMessage, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, col := range spec.columns {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		key, _ := json.Marshal(col.name)
+		buf.Write(key)
+		buf.WriteByte(':')
+		if err := writeBackupValue(&buf, col.kind, values[i]); err != nil {
+			return nil, fmt.Errorf("column %s: %w", col.name, err)
+		}
+	}
+	buf.WriteByte('}')
+	return json.RawMessage(buf.Bytes()), nil
+}
+
+func writeBackupValue(buf *bytes.Buffer, kind backupKind, value any) error {
+	if value == nil {
+		buf.WriteString("null")
+		return nil
+	}
+	switch kind {
+	case kindJSON:
+		var raw []byte
+		switch v := value.(type) {
+		case []byte:
+			raw = v
+		case string:
+			raw = []byte(v)
+		default:
+			return fmt.Errorf("unexpected JSON column type %T", value)
+		}
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+			buf.WriteString("null")
+			return nil
+		}
+		if !json.Valid(raw) {
+			return errors.New("invalid JSON value")
+		}
+		buf.Write(raw)
+	case kindString:
+		s, ok := value.(string)
+		if !ok {
+			if b, okB := value.([]byte); okB {
+				s = string(b)
+			} else {
+				return fmt.Errorf("unexpected string column type %T", value)
+			}
+		}
+		encoded, _ := json.Marshal(s)
+		buf.Write(encoded)
+	case kindBool:
+		var b bool
+		switch v := value.(type) {
+		case bool:
+			b = v
+		case int64:
+			b = v != 0
+		default:
+			return fmt.Errorf("unexpected bool column type %T", value)
+		}
+		if b {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case kindInt:
+		n, ok := toInt64(value)
+		if !ok {
+			return fmt.Errorf("unexpected integer column type %T", value)
+		}
+		buf.WriteString(strconv.FormatInt(n, 10))
+	case kindUint:
+		n, ok := toUint64(value)
+		if !ok {
+			return fmt.Errorf("unexpected unsigned column type %T", value)
+		}
+		buf.WriteString(strconv.FormatUint(n, 10))
+	default:
+		return errors.New("unknown column kind")
+	}
+	return nil
+}
+
+func toInt64(value any) (int64, bool) {
+	switch v := value.(type) {
+	case int64:
+		return v, true
+	case int32:
+		return int64(v), true
+	case int:
+		return int64(v), true
+	case uint64:
+		if v > 1<<63-1 {
+			return 0, false
+		}
+		return int64(v), true
+	case uint:
+		return int64(v), true
+	case float64:
+		if v != float64(int64(v)) {
+			return 0, false
+		}
+		return int64(v), true
+	case []byte:
+		n, err := strconv.ParseInt(string(v), 10, 64)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+func toUint64(value any) (uint64, bool) {
+	if n, ok := toInt64(value); ok {
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	}
+	if v, ok := value.(uint64); ok {
+		return v, true
+	}
+	return 0, false
+}
+
+func decodeBackupValue(kind backupKind, raw json.RawMessage) (any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	switch kind {
+	case kindJSON:
+		if !json.Valid(trimmed) {
+			return nil, errors.New("invalid JSON value")
+		}
+		return []byte(trimmed), nil
+	case kindString:
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, errors.New("expected string value")
+		}
+		return s, nil
+	case kindBool:
+		var b bool
+		if err := json.Unmarshal(trimmed, &b); err != nil {
+			return nil, errors.New("expected boolean value")
+		}
+		return b, nil
+	case kindInt:
+		n, err := strconv.ParseInt(string(trimmed), 10, 64)
+		if err != nil {
+			return nil, errors.New("expected integer value")
+		}
+		return n, nil
+	case kindUint:
+		u, err := strconv.ParseUint(string(trimmed), 10, 64)
+		if err != nil || u > 1<<63-1 {
+			return nil, errors.New("expected unsigned integer value")
+		}
+		return int64(u), nil
+	}
+	return nil, errors.New("unknown column kind")
+}
+
+func decodeBackupRow(spec backupTableSpec, raw json.RawMessage) ([]any, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, fmt.Errorf("row is not a JSON object: %w", err)
+	}
+	if len(fields) != len(spec.columns) {
+		return nil, fmt.Errorf("row has %d columns, want %d", len(fields), len(spec.columns))
+	}
+	values := make([]any, len(spec.columns))
+	for i, col := range spec.columns {
+		rawVal, ok := fields[col.name]
+		if !ok {
+			return nil, fmt.Errorf("row is missing column %q", col.name)
+		}
+		val, err := decodeBackupValue(col.kind, rawVal)
+		if err != nil {
+			return nil, fmt.Errorf("column %s: %w", col.name, err)
+		}
+		values[i] = val
+	}
+	return values, nil
+}
+
+// openBackupPayload opens a .suibak, parses the header and returns a reader
+// positioned at the start of the compressed payload.
+func openBackupPayload(path string) (*os.File, *BackupManifest, io.Reader, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	br := bufio.NewReader(f)
+	magic, err := br.ReadString('\n')
+	if err != nil {
+		f.Close()
+		return nil, nil, nil, errors.New("not an s-ui backup container")
+	}
+	if strings.TrimRight(magic, "\r\n") != suibakMagic {
+		f.Close()
+		return nil, nil, nil, errors.New("not an s-ui backup container")
+	}
+	manifestLine, err := br.ReadBytes('\n')
+	if err != nil {
+		f.Close()
+		return nil, nil, nil, errors.New("backup manifest is truncated")
+	}
+	var manifest BackupManifest
+	if err := json.Unmarshal(bytes.TrimSpace(manifestLine), &manifest); err != nil {
+		f.Close()
+		return nil, nil, nil, fmt.Errorf("invalid backup manifest: %w", err)
+	}
+	if manifest.Format != suibakFormat || manifest.FormatVersion != suibakFormatVersion {
+		f.Close()
+		return nil, nil, nil, fmt.Errorf("unsupported backup format %q version %d", manifest.Format, manifest.FormatVersion)
+	}
+	if manifest.DBType != config.DBSQLite && manifest.DBType != config.DBPostgres {
+		f.Close()
+		return nil, nil, nil, fmt.Errorf("unsupported backup database type %q", manifest.DBType)
+	}
+	if manifest.PayloadBytes < 0 {
+		f.Close()
+		return nil, nil, nil, errors.New("invalid backup payload size")
+	}
+	if len(manifest.PayloadSHA256) != 64 {
+		f.Close()
+		return nil, nil, nil, errors.New("backup manifest has no valid payload checksum")
+	}
+	if _, err := hex.DecodeString(manifest.PayloadSHA256); err != nil {
+		f.Close()
+		return nil, nil, nil, errors.New("backup manifest has an invalid payload checksum")
+	}
+	return f, &manifest, br, nil
+}
+
+// CheckRestoreCompatibility reports whether a backup can be restored into the
+// currently configured database. It does not look at the file extension.
+func CheckRestoreCompatibility(manifest *BackupManifest) error {
+	currentType, err := config.GetDBType()
+	if err != nil {
+		return err
+	}
+	if manifest.DBType != currentType {
+		return fmt.Errorf("backup is from %s but the configured database is %s; cross-database restore is not supported", manifest.DBType, currentType)
+	}
+	if manifest.SchemaVersion != config.GetVersion() {
+		return fmt.Errorf("backup schema version %s is not compatible with current version %s", manifest.SchemaVersion, config.GetVersion())
+	}
+	return nil
+}
+
+func validateManifestTables(manifest *BackupManifest, specs []backupTableSpec) (map[string]backupTableSpec, error) {
+	specByName := make(map[string]backupTableSpec, len(specs))
+	for _, s := range specs {
+		specByName[s.name] = s
+	}
+	for _, name := range manifest.Excluded {
+		if _, ok := specByName[name]; !ok {
+			return nil, fmt.Errorf("backup excludes unknown table %q", name)
+		}
+	}
+	seen := make(map[string]bool, len(manifest.Tables))
+	expected := make(map[string]int64, len(manifest.Tables))
+	for _, table := range manifest.Tables {
+		if _, ok := specByName[table.Name]; !ok {
+			return nil, fmt.Errorf("backup contains unknown table %q", table.Name)
+		}
+		if seen[table.Name] {
+			return nil, fmt.Errorf("backup lists table %q twice", table.Name)
+		}
+		if table.Rows < 0 {
+			return nil, fmt.Errorf("backup lists a negative row count for %q", table.Name)
+		}
+		seen[table.Name] = true
+		expected[table.Name] = table.Rows
+	}
+	return specByName, nil
+}
+
+// InspectBackup validates the whole .suibak stream: header, manifest, payload
+// SHA256 and size, whitelisted tables/columns and value types, and the row
+// counts declared in the manifest. It returns the manifest for display before
+// the operator confirms a restore.
+func InspectBackup(path string) (*BackupManifest, error) {
+	db := GetDB()
+	specs, err := backupTableSpecs(db)
+	if err != nil {
+		return nil, err
+	}
+	f, manifest, payloadReader, err := openBackupPayload(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	specByName, err := validateManifestTables(manifest, specs)
+	if err != nil {
+		return nil, err
+	}
+	expected := make(map[string]int64, len(manifest.Tables))
+	for _, t := range manifest.Tables {
+		expected[t.Name] = t.Rows
+	}
+
+	counting := &countingReader{r: payloadReader}
+	hasher := sha256.New()
+	tee := io.TeeReader(counting, hasher)
+	gz, err := gzip.NewReader(tee)
+	if err != nil {
+		return nil, fmt.Errorf("backup payload is corrupt: %w", err)
+	}
+	dec := json.NewDecoder(gz)
+	counts := make(map[string]int64, len(expected))
+	for {
+		var chunk backupChunk
+		err := dec.Decode(&chunk)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("backup payload is corrupt: %w", err)
+		}
+		spec, ok := specByName[chunk.Table]
+		if !ok || !manifestHasTable(manifest, chunk.Table) {
+			return nil, fmt.Errorf("backup payload contains unexpected table %q", chunk.Table)
+		}
+		if len(chunk.Rows) > maxBackupChunkRows {
+			return nil, fmt.Errorf("backup payload chunk for %q is too large", chunk.Table)
+		}
+		counts[chunk.Table] += int64(len(chunk.Rows))
+		if counts[chunk.Table] > expected[chunk.Table] {
+			return nil, fmt.Errorf("backup payload has more rows than declared for %q", chunk.Table)
+		}
+		for _, row := range chunk.Rows {
+			if _, err := decodeBackupRow(spec, row); err != nil {
+				return nil, fmt.Errorf("backup payload row for %q: %w", chunk.Table, err)
+			}
+		}
+	}
+	if err := gz.Close(); err != nil {
+		return nil, fmt.Errorf("backup payload is corrupt: %w", err)
+	}
+	if _, err := io.Copy(io.Discard, tee); err != nil {
+		return nil, err
+	}
+	if counting.n != manifest.PayloadBytes {
+		return nil, fmt.Errorf("backup payload size %d does not match manifest %d", counting.n, manifest.PayloadBytes)
+	}
+	if hex.EncodeToString(hasher.Sum(nil)) != manifest.PayloadSHA256 {
+		return nil, errors.New("backup payload checksum does not match manifest")
+	}
+	for name, want := range expected {
+		if counts[name] != want {
+			return nil, fmt.Errorf("backup payload has %d rows for %q, manifest says %d", counts[name], name, want)
+		}
+	}
+	return manifest, nil
+}
+
+func manifestHasTable(manifest *BackupManifest, name string) bool {
+	for _, t := range manifest.Tables {
+		if t.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+type RestoreResult struct {
+	Manifest     BackupManifest
+	SafetyBackup string
+}
+
+// RestoreBackup validates the file, checks it belongs to the configured
+// backend and version, writes a safety backup of the current database, then
+// restores inside one transaction through temporary staging tables. Any error
+// rolls the transaction back, leaving the live data untouched.
+func RestoreBackup(path string) (RestoreResult, error) {
+	manifest, err := InspectBackup(path)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	if err := CheckRestoreCompatibility(manifest); err != nil {
+		return RestoreResult{}, err
+	}
+	safety, err := writeSafetyBackup()
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("writing safety backup: %w", err)
+	}
+	if err := applyBackupInTransaction(path, manifest); err != nil {
+		return RestoreResult{Manifest: *manifest, SafetyBackup: safety}, err
+	}
+	return RestoreResult{Manifest: *manifest, SafetyBackup: safety}, nil
+}
+
+func writeSafetyBackup() (string, error) {
+	dir := backupArtifactDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(dir, "pre-restore-*.suibak")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, err := BuildBackup(f, ""); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
+}
+
+func quoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+func applyBackupInTransaction(path string, manifest *BackupManifest) error {
+	db := GetDB()
+	specs, err := backupTableSpecs(db)
+	if err != nil {
+		return err
+	}
+	specByName, err := validateManifestTables(manifest, specs)
+	if err != nil {
+		return err
+	}
+	expected := make(map[string]int64, len(manifest.Tables))
+	for _, t := range manifest.Tables {
+		expected[t.Name] = t.Rows
+	}
+
+	f, header, payloadReader, err := openBackupPayload(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_ = header
+
+	tx := db.Begin()
+	if tx.Error != nil {
+		return tx.Error
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			tx.Rollback()
+		}
+	}()
+
+	suffix := strconv.FormatInt(time.Now().UnixNano()&0xffffff, 16)
+	staging := make(map[string]string, len(manifest.Tables))
+	for _, table := range manifest.Tables {
+		spec := specByName[table.Name]
+		tmp := "sui_restore_" + suffix + "_" + spec.name
+		staging[spec.name] = tmp
+		cols := make([]string, len(spec.columns))
+		for i, c := range spec.columns {
+			cols[i] = quoteIdentifier(c.name)
+		}
+		colList := strings.Join(cols, ",")
+		createSQL := fmt.Sprintf("CREATE TEMP TABLE %s AS SELECT %s FROM %s WHERE 1=0",
+			quoteIdentifier(tmp), colList, quoteIdentifier(spec.name))
+		if err := tx.Exec(createSQL).Error; err != nil {
+			return fmt.Errorf("creating staging table for %s: %w", spec.name, err)
+		}
+	}
+
+	gz, err := gzip.NewReader(payloadReader)
+	if err != nil {
+		return fmt.Errorf("backup payload is corrupt: %w", err)
+	}
+	dec := json.NewDecoder(gz)
+	imported := make(map[string]int64, len(manifest.Tables))
+	for {
+		var chunk backupChunk
+		err := dec.Decode(&chunk)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("backup payload is corrupt: %w", err)
+		}
+		if !manifestHasTable(manifest, chunk.Table) {
+			return fmt.Errorf("backup payload contains unexpected table %q", chunk.Table)
+		}
+		if len(chunk.Rows) > maxBackupChunkRows {
+			return fmt.Errorf("backup payload chunk for %q is too large", chunk.Table)
+		}
+		spec := specByName[chunk.Table]
+		imported[chunk.Table] += int64(len(chunk.Rows))
+		if imported[chunk.Table] > expected[chunk.Table] {
+			return fmt.Errorf("backup payload has more rows than declared for %q", chunk.Table)
+		}
+		rows := make([][]any, 0, len(chunk.Rows))
+		for _, rawRow := range chunk.Rows {
+			vals, err := decodeBackupRow(spec, rawRow)
+			if err != nil {
+				return fmt.Errorf("backup payload row for %q: %w", chunk.Table, err)
+			}
+			rows = append(rows, vals)
+		}
+		if err := insertBackupRows(tx, staging[spec.name], spec, rows); err != nil {
+			return fmt.Errorf("importing %s: %w", chunk.Table, err)
+		}
+	}
+	if err := gz.Close(); err != nil {
+		return fmt.Errorf("backup payload is corrupt: %w", err)
+	}
+	for name, want := range expected {
+		if imported[name] != want {
+			return fmt.Errorf("backup payload has %d rows for %q, manifest says %d", imported[name], name, want)
+		}
+	}
+
+	// Verify every staged table before touching the live tables.
+	for _, table := range manifest.Tables {
+		var count int64
+		if err := tx.Raw("SELECT COUNT(*) FROM " + quoteIdentifier(staging[table.Name])).Scan(&count).Error; err != nil {
+			return err
+		}
+		if count != expected[table.Name] {
+			return fmt.Errorf("staged %s has %d rows, wrote %d", table.Name, count, expected[table.Name])
+		}
+	}
+
+	postgres := db.Dialector.Name() == "postgres"
+	if postgres {
+		// Switch phase: block concurrent writers on every restored table until
+		// the transaction commits, so readers never see a half-switched state.
+		for _, table := range manifest.Tables {
+			if err := tx.Exec("LOCK TABLE " + quoteIdentifier(table.Name) + " IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+				return fmt.Errorf("locking %s: %w", table.Name, err)
+			}
+		}
+	}
+
+	for _, table := range manifest.Tables {
+		spec := specByName[table.Name]
+		cols := make([]string, len(spec.columns))
+		for i, c := range spec.columns {
+			cols[i] = quoteIdentifier(c.name)
+		}
+		colList := strings.Join(cols, ",")
+		tableName := quoteIdentifier(spec.name)
+		tmpName := quoteIdentifier(staging[spec.name])
+		if err := tx.Exec("DELETE FROM " + tableName).Error; err != nil {
+			return fmt.Errorf("clearing %s: %w", spec.name, err)
+		}
+		if err := tx.Exec(fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s", tableName, colList, colList, tmpName)).Error; err != nil {
+			return fmt.Errorf("switching %s: %w", spec.name, err)
+		}
+		if postgres {
+			if err := resetPostgresSequence(tx, spec.name); err != nil {
+				return fmt.Errorf("resetting sequence for %s: %w", spec.name, err)
+			}
+		}
+	}
+	if !postgres {
+		// DELETE FROM sqlite_sequence drops the row for tables that were
+		// restored; the explicit ids inserted above recreate it at MAX(id).
+		for _, table := range manifest.Tables {
+			spec := specByName[table.Name]
+			var maxID sql.NullInt64
+			if err := tx.Raw("SELECT MAX(\"id\") FROM " + quoteIdentifier(spec.name)).Row().Scan(&maxID); err != nil {
+				return err
+			}
+			if maxID.Valid {
+				if err := tx.Exec("UPDATE sqlite_sequence SET seq = ? WHERE name = ?", maxID.Int64, spec.name).Error; err != nil {
+					return err
+				}
+				if err := tx.Exec("INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)", spec.name, maxID.Int64, spec.name).Error; err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	for _, table := range manifest.Tables {
+		var count int64
+		if err := tx.Raw("SELECT COUNT(*) FROM " + quoteIdentifier(table.Name)).Scan(&count).Error; err != nil {
+			return err
+		}
+		if count != expected[table.Name] {
+			return fmt.Errorf("restored %s has %d rows, manifest says %d", table.Name, count, expected[table.Name])
+		}
+	}
+
+	for _, tmp := range staging {
+		if err := tx.Exec("DROP TABLE " + quoteIdentifier(tmp)).Error; err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit().Error; err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func insertBackupRows(tx *gorm.DB, stagingTable string, spec backupTableSpec, rows [][]any) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	cols := make([]string, len(spec.columns))
+	for i, c := range spec.columns {
+		cols[i] = quoteIdentifier(c.name)
+	}
+	colList := strings.Join(cols, ",")
+	placeholders := "(" + strings.TrimSuffix(strings.Repeat("?,", len(spec.columns)), ",") + ")"
+	maxRows := restoreInsertVarBudget / len(spec.columns)
+	if maxRows < 1 {
+		maxRows = 1
+	}
+	tableName := quoteIdentifier(stagingTable)
+	for start := 0; start < len(rows); start += maxRows {
+		end := start + maxRows
+		if end > len(rows) {
+			end = len(rows)
+		}
+		batch := rows[start:end]
+		var sb strings.Builder
+		sb.WriteString("INSERT INTO ")
+		sb.WriteString(tableName)
+		sb.WriteString(" (")
+		sb.WriteString(colList)
+		sb.WriteString(") VALUES ")
+		args := make([]any, 0, len(batch)*len(spec.columns))
+		for i, row := range batch {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(placeholders)
+			args = append(args, row...)
+		}
+		if err := tx.Exec(sb.String(), args...).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resetPostgresSequence(tx *gorm.DB, table string) error {
+	qualified := `public.` + quoteIdentifier(table)
+	var seq sql.NullString
+	if err := tx.Raw("SELECT pg_get_serial_sequence(?, 'id')", qualified).Row().Scan(&seq); err != nil {
+		return err
+	}
+	if !seq.Valid || seq.String == "" {
+		return nil
+	}
+	var maxID sql.NullInt64
+	if err := tx.Raw("SELECT MAX(\"id\") FROM " + quoteIdentifier(table)).Row().Scan(&maxID); err != nil {
+		return err
+	}
+	var newVal int64
+	if maxID.Valid {
+		return tx.Raw("SELECT setval(?::regclass, ?, true)", seq.String, maxID.Int64).Row().Scan(&newVal)
+	}
+	return tx.Raw("SELECT setval(?::regclass, 1, false)", seq.String).Row().Scan(&newVal)
+}

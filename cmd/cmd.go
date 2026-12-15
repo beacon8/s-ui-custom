@@ -18,6 +18,7 @@ func ParseCmd() {
 	adminCmd := flag.NewFlagSet("admin", flag.ExitOnError)
 	settingCmd := flag.NewFlagSet("setting", flag.ExitOnError)
 	backupCmd := flag.NewFlagSet("backup", flag.ExitOnError)
+	restoreCmd := flag.NewFlagSet("restore", flag.ExitOnError)
 
 	var username string
 	var password string
@@ -31,8 +32,12 @@ func ParseCmd() {
 	var show bool
 	var output string
 	var exclude string
+	var restoreInput string
+	var restoreYes bool
 	backupCmd.StringVar(&output, "output", "", "backup output file path (use - for stdout)")
 	backupCmd.StringVar(&exclude, "exclude", "", "comma-separated tables to exclude: changes,stats")
+	restoreCmd.StringVar(&restoreInput, "input", "", "backup file to restore (.suibak)")
+	restoreCmd.BoolVar(&restoreYes, "yes", false, "skip the confirmation prompt")
 	settingCmd.BoolVar(&reset, "reset", false, "reset all settings")
 	settingCmd.BoolVar(&show, "show", false, "show current settings")
 	settingCmd.IntVar(&port, "port", 0, "set panel port")
@@ -57,13 +62,16 @@ func ParseCmd() {
 		fmt.Println("    migrate        migrate form older version")
 		fmt.Println("    setting        set/reset/show settings")
 		fmt.Println("    healthcheck    exit 0 if the panel is listening on its configured port")
-		fmt.Println("    backup         create a database backup")
+		fmt.Println("    backup         create a database backup (.suibak)")
+		fmt.Println("    restore        restore a database backup (.suibak)")
 		fmt.Println()
 		adminCmd.Usage()
 		fmt.Println()
 		settingCmd.Usage()
 		fmt.Println()
 		backupCmd.Usage()
+		fmt.Println()
+		restoreCmd.Usage()
 	}
 
 	flag.Parse()
@@ -147,6 +155,14 @@ func ParseCmd() {
 			return
 		}
 		backupDb(output, exclude)
+
+	case "restore":
+		err := restoreCmd.Parse(os.Args[2:])
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		restoreDb(restoreInput, restoreYes)
 	default:
 		fmt.Println("Invalid subcommands")
 		flag.Usage()

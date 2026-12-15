@@ -37,7 +37,7 @@ PostgreSQL 模式直接按当前版本 schema 建表/补列，并在 `settings` 
 
 ## 备份与恢复
 
-SQLite 与 PostgreSQL 统一使用面板/CLI 的 `.suibak` 备份包（同库恢复，按内容识别后端与版本）。面板备份、预览与确认恢复接口以及 `sui backup`、`sui restore` 命令支持两种后端，排除历史统计使用 `-exclude stats,changes` 或面板勾选。
+SQLite 与 PostgreSQL 统一使用面板/CLI 的 `.suibak` 备份包（同库恢复，按内容识别后端与版本），格式、安全边界与流程见 [backup.md](backup.md)。面板备份、预览与确认恢复接口以及 `sui backup`、`sui restore` 命令支持两种后端，排除历史统计使用 `-exclude stats,changes` 或面板勾选。
 
 PostgreSQL 原生工具仅用于受信任的运维灾备路径（`.suibak` 不走 `pg_dump`/`psql` 执行上传 SQL）。使用 libpq 环境变量传连接信息，避免密码进入命令行参数或 shell 历史：
 

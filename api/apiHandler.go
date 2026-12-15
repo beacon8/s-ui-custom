@@ -61,6 +61,10 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.SubConvert(c)
 	case "importdb":
 		a.ApiService.ImportDb(c)
+	case "restorePreview":
+		a.ApiService.RestorePreview(c)
+	case "restoreConfirm":
+		a.ApiService.RestoreConfirm(c)
 	case "addToken":
 		a.ApiService.AddToken(c, loginUser)
 		a.apiv2.ReloadTokens()

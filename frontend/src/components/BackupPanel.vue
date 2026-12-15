@@ -61,9 +61,8 @@
 
 <script lang="ts" setup>
 import { computed, ref } from 'vue'
-import { Modal } from 'ant-design-vue'
-import HttpUtils from '@/plugins/httputil'
 import { i18n } from '@/locales'
+import { pickBackupFile } from '@/utils/restoreBackup'
 
 const exclude = ref<string[]>(['stats', 'changes'])
 const lastBackup = ref<number>(Number(localStorage.getItem('lastBackupAt') ?? 0))
@@ -85,34 +84,7 @@ const downloadConfig = () => {
 }
 
 const restore = () => {
-  Modal.confirm({
-    title: i18n.global.t('ui.restoreBackup'),
-    content: i18n.global.t('ui.backupHint'),
-    okText: i18n.global.t('ui.restoreBackup'),
-    cancelText: i18n.global.t('no'),
-    okType: 'danger',
-    onOk: pickFile,
-  })
-}
-
-const pickFile = () => {
-  const input = document.createElement('input')
-  input.type = 'file'
-  input.accept = '.db'
-  input.addEventListener('change', async (event: Event) => {
-    const file = (event.target as HTMLInputElement).files?.[0]
-    if (!file) return
-    const formData = new FormData()
-    formData.append('db', file)
-    const msg = await HttpUtils.post('api/importdb', formData, {
-      headers: { 'Content-Type': 'multipart/form-data' },
-    })
-    if (msg.success) {
-      await new Promise(resolve => setTimeout(resolve, 1000))
-      location.reload()
-    }
-  })
-  input.click()
+  pickBackupFile()
 }
 </script>
 

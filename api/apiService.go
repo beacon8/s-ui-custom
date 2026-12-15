@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -350,14 +351,25 @@ func (a *ApiService) Upgrade(c *gin.Context) {
 
 func (a *ApiService) GetDb(c *gin.Context) {
 	exclude := c.Query("exclude")
-	db, err := database.GetDb(exclude)
+	tmp, err := os.CreateTemp("", "s-ui-backup-*.suibak")
 	if err != nil {
 		jsonMsg(c, "", err)
 		return
 	}
+	path := tmp.Name()
+	defer os.Remove(path)
+	if _, err := database.BuildBackup(tmp, exclude); err != nil {
+		tmp.Close()
+		jsonMsg(c, "", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		jsonMsg(c, "", err)
+		return
+	}
 	c.Header("Content-Type", "application/octet-stream")
-	c.Header("Content-Disposition", "attachment; filename=s-ui_"+time.Now().Format("20060102-150405")+".db")
-	c.Writer.Write(db)
+	c.Header("Content-Disposition", "attachment; filename=s-ui_"+time.Now().Format("20060102-150405")+".suibak")
+	c.File(path)
 }
 
 func (a *ApiService) postActions(c *gin.Context) (string, json.RawMessage, error) {

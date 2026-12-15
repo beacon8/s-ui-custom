@@ -50,7 +50,7 @@
 
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import HttpUtils from '@/plugins/httputil'
+import { pickBackupFile } from '@/utils/restoreBackup'
 
 // The dialog handle the parent owns and this modal closes.
 interface ModalControl {
@@ -83,33 +83,7 @@ function config() {
 }
 
 function restore() {
-  const fileInput = document.createElement('input')
-  fileInput.type = 'file'
-  fileInput.accept = '.db'
-
-  fileInput.addEventListener('change', async (event: Event) => {
-    const inputElement = event.target as HTMLInputElement
-    const dbFile = inputElement.files ? inputElement.files[0] : null
-
-    if (dbFile) {
-      const formData = new FormData()
-      formData.append('db', dbFile)
-
-      model.value.visible = false
-
-      const uploadMsg = await HttpUtils.post('api/importdb', formData, {
-          headers: {
-              'Content-Type': 'multipart/form-data',
-          },
-      })
-
-      if (uploadMsg.success) {
-        await new Promise(resolve => setTimeout(resolve, 1000))
-        location.reload()
-      }
-    }
-  })
-
-  fileInput.click()
+  model.value.visible = false
+  pickBackupFile()
 }
 </script>

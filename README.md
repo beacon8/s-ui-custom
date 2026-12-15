@@ -18,4 +18,4 @@ SUI_LANG=zhcn bash <(curl -fsSL https://raw.githubusercontent.com/beacon8/s-ui-c
 
 ## 数据库配置
 
-默认使用 SQLite。可选 PostgreSQL 后端的配置、升级与备份说明见 [docs/postgresql.md](docs/postgresql.md)。
+默认使用 SQLite。可选 PostgreSQL 后端的配置与升级见 [docs/postgresql.md](docs/postgresql.md)，统一 `.suibak` 备份与恢复见 [docs/backup.md](docs/backup.md)。

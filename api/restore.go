@@ -1,0 +1,167 @@
+package api
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"io"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/alireza0/s-ui/config"
+	"github.com/alireza0/s-ui/database"
+	"github.com/alireza0/s-ui/util/common"
+
+	"github.com/gin-gonic/gin"
+)
+
+type pendingRestore struct {
+	path     string
+	manifest database.BackupManifest
+	expires  time.Time
+}
+
+var (
+	pendingRestoreMu sync.Mutex
+	pendingRestores  = map[string]pendingRestore{}
+)
+
+const pendingRestoreTTL = 15 * time.Minute
+
+// triggerRestart is a variable so tests can avoid sending SIGHUP to the test
+// binary; production reloads the panel after a successful restore.
+var triggerRestart = database.SendSighup
+
+func cleanupPendingRestores() {
+	now := time.Now()
+	pendingRestoreMu.Lock()
+	defer pendingRestoreMu.Unlock()
+	for id, p := range pendingRestores {
+		if now.After(p.expires) {
+			os.Remove(p.path)
+			delete(pendingRestores, id)
+		}
+	}
+}
+
+type restorePreviewResponse struct {
+	UploadID       string                     `json:"uploadId"`
+	Manifest       database.BackupManifest    `json:"manifest"`
+	CurrentDBType  string                     `json:"currentDbType"`
+	CurrentVersion string                     `json:"currentVersion"`
+	Compatible     bool                       `json:"compatible"`
+	Reason         string                     `json:"reason,omitempty"`
+	Tables         []database.BackupTableInfo `json:"tables"`
+}
+
+// RestorePreview accepts an uploaded .suibak, validates the whole stream and
+// returns its manifest/scope without touching the live database. The caller
+// confirms with RestoreConfirm using the returned upload id.
+func (a *ApiService) RestorePreview(c *gin.Context) {
+	file, _, err := c.Request.FormFile("backup")
+	if err != nil {
+		jsonMsg(c, "", common.NewError("missing backup file"))
+		return
+	}
+	defer file.Close()
+
+	tmp, err := os.CreateTemp("", "s-ui-restore-*.suibak")
+	if err != nil {
+		jsonMsg(c, "", err)
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := io.Copy(tmp, file); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		jsonMsg(c, "", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		jsonMsg(c, "", err)
+		return
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		os.Remove(tmpPath)
+		jsonMsg(c, "", err)
+		return
+	}
+
+	manifest, err := database.InspectBackup(tmpPath)
+	if err != nil {
+		os.Remove(tmpPath)
+		jsonMsg(c, "", err)
+		return
+	}
+
+	compatErr := database.CheckRestoreCompatibility(manifest)
+	currentType, _ := config.GetDBType()
+	resp := restorePreviewResponse{
+		Manifest:       *manifest,
+		CurrentDBType:  currentType,
+		CurrentVersion: config.GetVersion(),
+		Compatible:     compatErr == nil,
+		Tables:         manifest.Tables,
+	}
+	if compatErr != nil {
+		resp.Reason = compatErr.Error()
+	}
+
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		os.Remove(tmpPath)
+		jsonMsg(c, "", err)
+		return
+	}
+	uploadID := hex.EncodeToString(raw[:])
+
+	cleanupPendingRestores()
+	pendingRestoreMu.Lock()
+	pendingRestores[uploadID] = pendingRestore{
+		path:     tmpPath,
+		manifest: *manifest,
+		expires:  time.Now().Add(pendingRestoreTTL),
+	}
+	pendingRestoreMu.Unlock()
+
+	resp.UploadID = uploadID
+	jsonObj(c, resp, nil)
+}
+
+// RestoreConfirm restores the previously previewed upload after writing a
+// safety backup, inside one transaction with staging tables.
+func (a *ApiService) RestoreConfirm(c *gin.Context) {
+	uploadID := c.PostForm("uploadId")
+	if uploadID == "" {
+		var body struct {
+			UploadID string `json:"uploadId"`
+		}
+		_ = c.ShouldBindJSON(&body)
+		uploadID = body.UploadID
+	}
+	if uploadID == "" {
+		jsonMsg(c, "", common.NewError("missing uploadId"))
+		return
+	}
+	cleanupPendingRestores()
+	pendingRestoreMu.Lock()
+	pending, ok := pendingRestores[uploadID]
+	if ok {
+		delete(pendingRestores, uploadID)
+	}
+	pendingRestoreMu.Unlock()
+	if !ok {
+		jsonMsg(c, "", common.NewError("unknown or expired restore upload"))
+		return
+	}
+	defer os.Remove(pending.path)
+
+	result, err := database.RestoreBackup(pending.path)
+	if err != nil {
+		jsonMsg(c, "", err)
+		return
+	}
+	_ = triggerRestart()
+	jsonObj(c, map[string]any{"safetyBackup": result.SafetyBackup, "manifest": result.Manifest}, nil)
+}
