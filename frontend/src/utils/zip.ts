@@ -37,7 +37,39 @@ const utf8 = new TextEncoder()
 const writeU16 = (view: DataView, offset: number, value: number) => view.setUint16(offset, value, true)
 const writeU32 = (view: DataView, offset: number, value: number) => view.setUint32(offset, value >>> 0, true)
 
+const ZIP_MAX_ENTRIES = 0xffff
+const ZIP_MAX_U32 = 0xffffffff
+const ZIP_MAX_U16 = 0xffff
+
 export const createZip = (entries: ZipEntry[], now = new Date()): Uint8Array => {
+  // Classic ZIP (without ZIP64) stores counts in uint16 and offsets/sizes in
+  // uint32. Fail loudly before writing truncated EOCD fields; callers must
+  // split large exports into safe volumes.
+  if (entries.length > ZIP_MAX_ENTRIES) {
+    throw new Error(`ZIP entry count ${entries.length} exceeds ${ZIP_MAX_ENTRIES}; split into volumes`)
+  }
+  let checkedOffset = 0
+  let checkedCentralSize = 0
+  for (const entry of entries) {
+    const encodedName = utf8.encode(entry.name)
+    if (encodedName.length > ZIP_MAX_U16) {
+      throw new Error('ZIP entry name exceeds 65535 UTF-8 bytes')
+    }
+    const dataSize = entry.data?.length
+    if (typeof dataSize !== 'number' || !Number.isInteger(dataSize) || dataSize < 0 || dataSize > ZIP_MAX_U32) {
+      throw new Error('ZIP entry data size exceeds uint32')
+    }
+    const localSize = 30 + encodedName.length + dataSize
+    const centralSize = 46 + encodedName.length
+    checkedOffset += localSize
+    checkedCentralSize += centralSize
+    if (checkedOffset > ZIP_MAX_U32 || checkedCentralSize > ZIP_MAX_U32) {
+      throw new Error('ZIP archive exceeds uint32 size/offset limits; split into volumes')
+    }
+  }
+  if (checkedOffset + checkedCentralSize + 22 > ZIP_MAX_U32) {
+    throw new Error('ZIP archive exceeds uint32 size/offset limits; split into volumes')
+  }
   const { time, day } = dosDateTime(now)
   const localParts: Uint8Array[] = []
   const centralParts: Uint8Array[] = []
