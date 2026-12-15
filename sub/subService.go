@@ -2,7 +2,6 @@ package sub
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -51,75 +50,46 @@ func (s *SubService) getSubsForClient(client *model.Client, transform func([]str
 	return &result, headers, nil
 }
 
-func (s *SubService) getClientLinks(client *model.Client) ([]string, error) {
-	subShowInfo, _ := s.SettingService.GetSubShowInfo()
-	disabled, err := loadDisabledInboundTags()
-	if err != nil {
-		return nil, err
+func (s *SubService) projectedClientLinks(client *model.Client, inbounds []*model.Inbound, settings *service.SubscriptionSettingsSnapshot, memo *externalMemo) []string {
+	if settings == nil {
+		settings = service.DefaultSubscriptionSettingsSnapshot()
 	}
-	return s.renderClientLinks(client, client.Links, nil, nil, disabled, subShowInfo, newExternalMemo())
+	projected := service.SubscriptionLinksForClient(client, inbounds, settings.ProjectionHostname(), settings.RemarkPrefix)
+	links := make([]Link, 0, len(projected))
+	for _, item := range projected {
+		links = append(links, Link{Type: item.Type, Remark: item.Remark, Uri: item.Uri})
+	}
+	return s.renderSnapshotLinks(client, links, settings.ShowInfo, memo)
 }
 
-func loadDisabledInboundTags() (map[string]struct{}, error) {
-	disabled, err := service.LoadDisabledInboundTags(database.GetDB())
+func (s *SubService) getClientLinks(client *model.Client) ([]string, error) {
+	inbounds, err := GetClientInbounds(client)
 	if err != nil {
 		return nil, err
 	}
-	return disabled, nil
+	settings, err := service.LoadSubscriptionSettingsSnapshot(database.GetDB())
+	if err != nil {
+		return nil, err
+	}
+	return s.projectedClientLinks(client, inbounds, settings, newExternalMemo()), nil
 }
 
 // getClientLinksForGroup uses the same effective relay entries as the JSON and
-// Clash builders. A group without assignments keeps the legacy stored links.
+// Clash builders. Local links always come from the ordered 02A projection.
 func (s *SubService) getClientLinksForGroup(client *model.Client, groupID uint) ([]string, error) {
+	inbounds, err := GetClientInbounds(client)
+	if err != nil {
+		return nil, err
+	}
 	resolver, err := newRelayResolver(groupID)
 	if err != nil {
 		return nil, err
 	}
-	var inbounds []*model.Inbound
-	if resolver.hasAssignments() {
-		inbounds, err = GetClientInbounds(client)
-		if err != nil {
-			return nil, err
-		}
-	}
-	disabled, err := loadDisabledInboundTags()
+	settings, err := service.LoadSubscriptionSettingsSnapshot(database.GetDB())
 	if err != nil {
 		return nil, err
 	}
-	subShowInfo, _ := s.SettingService.GetSubShowInfo()
-	return s.renderClientLinks(client, client.Links, inbounds, resolver, disabled, subShowInfo, newExternalMemo())
-}
-
-// dropDisabledLinks removes the local links of disabled inbounds. They stay
-// stored on the client so that enabling the inbound again brings them back.
-func dropDisabledLinks(raw json.RawMessage) (json.RawMessage, error) {
-	disabled, err := loadDisabledInboundTags()
-	if err != nil || len(disabled) == 0 {
-		return raw, err
-	}
-	return dropDisabledLinksWithSet(raw, disabled), nil
-}
-
-func dropDisabledLinksWithSet(raw json.RawMessage, disabled map[string]struct{}) json.RawMessage {
-	if len(disabled) == 0 {
-		return raw
-	}
-	var links []Link
-	if json.Unmarshal(raw, &links) != nil {
-		return raw
-	}
-	kept := links[:0]
-	for _, link := range links {
-		if _, isDisabled := disabled[link.Remark]; link.Type == "local" && isDisabled {
-			continue
-		}
-		kept = append(kept, link)
-	}
-	result, err := json.Marshal(kept)
-	if err != nil {
-		return raw
-	}
-	return result
+	return s.projectedClientLinks(client, resolver.applyAll(inbounds), settings, newExternalMemo()), nil
 }
 
 func (j *SubService) getClientBySubId(subId string) (*model.Client, error) {

@@ -46,23 +46,72 @@ func setupCustomerView(t *testing.T) *customerViewFixture {
 	})
 	db := database.GetDB()
 
-	mkClient := func(name string, links string) *model.Client {
+	mkTls := func(name, server, client string) *model.Tls {
+		row := &model.Tls{Name: name, Server: json.RawMessage(server), Client: json.RawMessage(client)}
+		if err := db.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	realityTls := mkTls("view-reality",
+		`{"enabled":true,"server_name":"1.2.3.4","reality":{"enabled":true,"public_key":"pubkey","short_id":["abcd"]}}`,
+		`{"enabled":true,"server_name":"1.2.3.4","reality":{"enabled":true,"public_key":"pubkey","short_id":"abcd"}}`)
+	wsTls := mkTls("view-ws",
+		`{"enabled":true,"server_name":"vmess.example.com"}`,
+		`{"enabled":true,"server_name":"vmess.example.com"}`)
+
+	mkInbound := func(inbound *model.Inbound) *model.Inbound {
+		if err := db.Create(inbound).Error; err != nil {
+			t.Fatal(err)
+		}
+		return inbound
+	}
+	in1 := mkInbound(&model.Inbound{
+		Type: "vless", Tag: "in-1", Enable: true, TlsId: realityTls.Id,
+		Addrs:   json.RawMessage(`[{"server":"1.2.3.4","server_port":443,"remark":"A-01-in-1"}]`),
+		OutJson: json.RawMessage(`{"server":"1.2.3.4"}`), Options: json.RawMessage(`{"listen_port":443}`),
+	})
+	in2 := mkInbound(&model.Inbound{
+		Type: "vmess", Tag: "in-2", Enable: true, TlsId: wsTls.Id,
+		Addrs:   json.RawMessage(`[{"server":"vmess.example.com","server_port":8443,"remark":"A-01-in-2"}]`),
+		OutJson: json.RawMessage(`{"server":"vmess.example.com"}`),
+		Options: json.RawMessage(`{"listen_port":8443,"transport":{"type":"ws","path":"/ws","headers":{"Host":"vmess.example.com"}}}`),
+	})
+	in3 := mkInbound(&model.Inbound{
+		Type: "trojan", Tag: "in-3", Enable: true,
+		Addrs:   json.RawMessage(`[{"server":"5.6.7.8","server_port":443,"remark":"A-02"}]`),
+		OutJson: json.RawMessage(`{"server":"5.6.7.8"}`), Options: json.RawMessage(`{"listen_port":443}`),
+	})
+	in4 := mkInbound(&model.Inbound{
+		Type: "shadowsocks", Tag: "in-4", Enable: true,
+		Addrs:   json.RawMessage(`[{"server":"9.9.9.9","server_port":8388,"remark":"B-01"}]`),
+		OutJson: json.RawMessage(`{"server":"9.9.9.9"}`), Options: json.RawMessage(`{"listen_port":8388,"method":"aes-256-gcm"}`),
+	})
+
+	mkClient := func(name, config string, inbounds ...*model.Inbound) *model.Client {
+		ids := make([]uint, 0, len(inbounds))
+		for _, inbound := range inbounds {
+			ids = append(ids, inbound.Id)
+		}
+		inboundsJSON, _ := json.Marshal(ids)
 		c := &model.Client{
 			Name: name, Enable: true, Expiry: 1_900_000_000, Volume: 50 * 1024 * 1024 * 1024,
 			Up: 1 << 30, Down: 2 << 30, OnlineAt: 1_800_000_000,
-			Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(links),
+			Config: json.RawMessage(config), Inbounds: inboundsJSON, Links: json.RawMessage(`[]`),
 		}
 		if err := db.Create(c).Error; err != nil {
 			t.Fatal(err)
 		}
+		for pos, inbound := range inbounds {
+			if err := db.Create(&model.ClientInbound{ClientId: c.Id, InboundId: inbound.Id, Position: pos}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
 		return c
 	}
-	a1 := mkClient("A-01", `[
-		{"type":"local","remark":"in-1","uri":"vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?encryption=none&security=reality&type=tcp#A-01-in-1"},
-		{"type":"local","remark":"in-2","uri":"vmess://eyJwcyI6IkEtMDEtaW4tMiIsIm5ldCI6IndzIiwidGxzIjoidGxzIiwiYWRkIjoidm1lc3MuZXhhbXBsZS5jb20iLCJwb3J0Ijo4NDQzfQ=="}
-	]`)
-	a2 := mkClient("A-02", `[{"type":"local","remark":"in-1","uri":"trojan://pass@5.6.7.8:443?security=tls&type=tcp#A-02"}]`)
-	b1 := mkClient("B-01", `[{"type":"local","remark":"in-1","uri":"ss://YWVzLTI1Ni1nY206cGFzcw==@9.9.9.9:8388#B-01"}]`)
+	a1 := mkClient("A-01", `{"vless":{"uuid":"11111111-1111-1111-1111-111111111111"},"vmess":{"uuid":"22222222-2222-2222-2222-222222222222"}}`, in1, in2)
+	a2 := mkClient("A-02", `{"trojan":{"password":"pass"}}`, in3)
+	b1 := mkClient("B-01", `{"shadowsocks":{"password":"pass"}}`, in4)
 
 	mkGroup := func(subID, name string, clients ...*model.Client) (*model.SubscriptionGroup, []*model.SubscriptionMember) {
 		group := &model.SubscriptionGroup{SubID: subID, Name: name}

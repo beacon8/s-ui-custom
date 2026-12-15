@@ -50,57 +50,43 @@ func (s *GroupSubService) GroupContent(subID, token, format string) (*string, []
 	if err != nil || group.Revoked {
 		return nil, nil, common.NewError("subscription not found")
 	}
-	needInbounds := format == "json" || format == "clash"
-	batch, err := service.LoadSubscriptionGroupBatch(database.GetDB(), group, needInbounds)
+	batch, err := service.LoadSubscriptionGroupBatch(database.GetDB(), group)
 	if err != nil {
 		return nil, nil, err
 	}
-	key := subscriptionRenderKey("group:"+strconv.FormatUint(uint64(group.Id), 10), format, batch)
+	snapshot := newSubscriptionRenderSnapshot(batch, 0)
+	key := subscriptionRenderKey("group:"+strconv.FormatUint(uint64(group.Id), 10), format, snapshot)
 	return subscriptionCache.getOrRender(key, func() (*string, []string, error) {
-		return s.renderGroupContent(batch, format)
+		return s.renderGroupContent(snapshot, format)
 	})
 }
 
-func (s *GroupSubService) renderGroupContent(batch *service.SubscriptionBatchData, format string) (*string, []string, error) {
-	clients := batch.Clients
-	headers := s.groupHeadersWithInterval(batch.Group, clients, batch.Settings.Updates)
-	env := newSubscriptionRenderEnv(batch.Settings)
-	resolver := newRelayResolverFromEntries(batch.RelayByInbound)
+func (s *GroupSubService) renderGroupContent(snapshot *subscriptionRenderSnapshot, format string) (*string, []string, error) {
+	batch := snapshot.batch
+	clients := make([]*model.Client, 0, len(snapshot.clients))
+	inbounds := make([][]*model.Inbound, 0, len(snapshot.clients))
+	env := newSubscriptionRenderEnv(snapshot.settings)
+	for _, item := range snapshot.clients {
+		clients = append(clients, item.Client)
+		inbounds = append(inbounds, item.Inbounds)
+	}
+	headers := s.groupHeadersWithInterval(batch.Group, clients, snapshot.settings.Updates)
 	switch format {
 	case "json":
-		inbounds := make([][]*model.Inbound, len(clients))
-		for i, client := range clients {
-			inbounds[i] = resolver.applyAll(batch.InboundsByClient[client.Id])
-		}
 		return s.JsonService.getJsonForClientsWithEnv(env, clients, inbounds, headers)
 	case "clash":
-		inbounds := make([][]*model.Inbound, len(clients))
-		for i, client := range clients {
-			inbounds[i] = resolver.applyAll(batch.InboundsByClient[client.Id])
-		}
 		return s.ClashService.getClashForClientsWithEnv(env, clients, inbounds, headers)
 	case "happ":
-		return s.groupLinksWithEnv(batch, headers, happLinks, env, resolver)
+		return s.groupLinksWithEnv(snapshot, headers, happLinks, env)
 	default:
-		return s.groupLinksWithEnv(batch, headers, nil, env, resolver)
+		return s.groupLinksWithEnv(snapshot, headers, nil, env)
 	}
 }
 
-func (s *GroupSubService) groupLinksWithEnv(batch *service.SubscriptionBatchData, headers []string, transform func([]string) []string, env *subscriptionRenderEnv, resolver *relayResolver) (*string, []string, error) {
-	links := make([]string, 0, len(batch.Clients)*2)
-	for _, client := range batch.Clients {
-		clientLinks, err := s.SubService.renderClientLinks(
-			client,
-			batch.LinksByClient[client.Id],
-			batch.InboundsByClient[client.Id],
-			resolver,
-			batch.DisabledInboundTags,
-			env.settings.ShowInfo,
-			env.memo,
-		)
-		if err != nil {
-			return nil, nil, err
-		}
+func (s *GroupSubService) groupLinksWithEnv(snapshot *subscriptionRenderSnapshot, headers []string, transform func([]string) []string, env *subscriptionRenderEnv) (*string, []string, error) {
+	links := make([]string, 0, len(snapshot.clients)*2)
+	for _, item := range snapshot.clients {
+		clientLinks := s.SubService.renderSnapshotLinks(item.Client, item.Links, snapshot.settings.ShowInfo, env.memo)
 		links = append(links, clientLinks...)
 	}
 	if transform != nil {
@@ -156,42 +142,39 @@ func (s *GroupSubService) PersonalContent(subID, token, format string) (*string,
 	if err != nil || member.Revoked {
 		return nil, nil, common.NewError("subscription not found")
 	}
-	batch, err := service.LoadSubscriptionMemberBatch(database.GetDB(), member, true)
+	batch, err := service.LoadSubscriptionMemberBatch(database.GetDB(), member)
 	if err != nil {
 		return nil, nil, err
 	}
+	snapshot := newSubscriptionRenderSnapshot(batch, 0)
 	key := subscriptionRenderKey(
 		"member:"+strconv.FormatUint(uint64(member.Id), 10)+":"+strconv.FormatUint(uint64(member.GroupId), 10)+":"+strconv.FormatUint(uint64(member.ClientId), 10),
 		format,
-		batch,
+		snapshot,
 	)
 	return subscriptionCache.getOrRender(key, func() (*string, []string, error) {
-		return s.renderPersonalContent(batch, format)
+		return s.renderPersonalContent(snapshot, format)
 	})
 }
 
-func (s *GroupSubService) renderPersonalContent(batch *service.SubscriptionBatchData, format string) (*string, []string, error) {
-	client := batch.Clients[0]
-	env := newSubscriptionRenderEnv(batch.Settings)
-	resolver := newRelayResolverFromEntries(batch.RelayByInbound)
+func (s *GroupSubService) renderPersonalContent(snapshot *subscriptionRenderSnapshot, format string) (*string, []string, error) {
+	if len(snapshot.clients) == 0 {
+		return nil, nil, common.NewError("subscription not found")
+	}
+	item := snapshot.clients[0]
+	client := item.Client
+	env := newSubscriptionRenderEnv(snapshot.settings)
 	headers := util.GetHeaders(client, env.settings.Updates)
-	inbounds := resolver.applyAll(batch.InboundsByClient[client.Id])
 	switch format {
 	case "json":
-		return s.JsonService.getJsonForClientsWithEnv(env, []*model.Client{client}, [][]*model.Inbound{inbounds}, headers)
+		return s.JsonService.getJsonForClientsWithEnv(env, []*model.Client{client}, [][]*model.Inbound{item.Inbounds}, headers)
 	case "clash":
-		return s.ClashService.getClashForClientsWithEnv(env, []*model.Client{client}, [][]*model.Inbound{inbounds}, headers)
+		return s.ClashService.getClashForClientsWithEnv(env, []*model.Client{client}, [][]*model.Inbound{item.Inbounds}, headers)
 	case "happ":
-		links, err := s.SubService.renderClientLinks(client, batch.LinksByClient[client.Id], batch.InboundsByClient[client.Id], resolver, batch.DisabledInboundTags, env.settings.ShowInfo, env.memo)
-		if err != nil {
-			return nil, nil, err
-		}
+		links := s.SubService.renderSnapshotLinks(client, item.Links, snapshot.settings.ShowInfo, env.memo)
 		return s.personalLinksResult(happLinks(links), headers, env.settings.Encode)
 	default:
-		links, err := s.SubService.renderClientLinks(client, batch.LinksByClient[client.Id], batch.InboundsByClient[client.Id], resolver, batch.DisabledInboundTags, env.settings.ShowInfo, env.memo)
-		if err != nil {
-			return nil, nil, err
-		}
+		links := s.SubService.renderSnapshotLinks(client, item.Links, snapshot.settings.ShowInfo, env.memo)
 		return s.personalLinksResult(links, headers, env.settings.Encode)
 	}
 }

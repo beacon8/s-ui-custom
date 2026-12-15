@@ -142,57 +142,94 @@ func newRelayResolverFromEntries(entries map[uint][]service.RelayEntry) *relayRe
 	return resolver
 }
 
-// renderClientLinks builds one client's link list from the batch projection,
-// using the shared disabled-inbound tag set, relay resolver and external fetch
-// memo instead of issuing per-client queries.
-func (s *SubService) renderClientLinks(client *model.Client, rawLinks json.RawMessage, inbounds []*model.Inbound, resolver *relayResolver, disabled map[string]struct{}, showInfo bool, memo *externalMemo) ([]string, error) {
+// subscriptionSnapshotClient is one client's fully assembled projection for a
+// render: relay-effective enabled inbounds plus the ordered link list (local
+// links generated from those inbounds, then preserved external/sub links).
+type subscriptionSnapshotClient struct {
+	Client   *model.Client
+	Inbounds []*model.Inbound
+	Links    []Link
+}
+
+// subscriptionRenderSnapshot is assembled before the cache key is computed so
+// local links, inbounds, TLS, configured domain and relay dependencies are all
+// reflected in the key.
+type subscriptionRenderSnapshot struct {
+	batch    *service.SubscriptionBatchData
+	clients  []subscriptionSnapshotClient
+	settings *service.SubscriptionSettingsSnapshot
+	resolver *relayResolver
+}
+
+// newSubscriptionRenderSnapshot transforms a service batch into effective
+// per-client projections in memory (no database queries). When onlyClientID is
+// non-zero just that client is assembled (member detail view).
+func newSubscriptionRenderSnapshot(batch *service.SubscriptionBatchData, onlyClientID uint) *subscriptionRenderSnapshot {
+	settings := batch.Settings
+	if settings == nil {
+		settings = service.DefaultSubscriptionSettingsSnapshot()
+	}
+	resolver := newRelayResolverFromEntries(batch.RelayByInbound)
+	hostname := settings.ProjectionHostname()
+	snapshot := &subscriptionRenderSnapshot{
+		batch:    batch,
+		settings: settings,
+		resolver: resolver,
+	}
+	for _, client := range batch.Clients {
+		if client == nil {
+			continue
+		}
+		if onlyClientID != 0 && client.Id != onlyClientID {
+			continue
+		}
+		effective := resolver.applyAll(batch.InboundsByClient[client.Id])
+		projected := service.SubscriptionLinksForClient(client, effective, hostname, settings.RemarkPrefix)
+		links := make([]Link, 0, len(projected))
+		for _, item := range projected {
+			links = append(links, Link{Type: item.Type, Remark: item.Remark, Uri: item.Uri})
+		}
+		snapshot.clients = append(snapshot.clients, subscriptionSnapshotClient{
+			Client: client, Inbounds: effective, Links: links,
+		})
+	}
+	return snapshot
+}
+
+// renderSnapshotLinks renders one client's ordered links through the existing
+// LinkService (expiry suffix for subShowInfo and external sub expansion),
+// without re-reading any legacy local entry.
+func (s *SubService) renderSnapshotLinks(client *model.Client, links []Link, showInfo bool, memo *externalMemo) []string {
 	clientInfo := ""
 	if showInfo {
 		clientInfo = s.getClientInfo(client)
 	}
-	links := dropDisabledLinksWithSet(rawLinks, disabled)
-	if resolver != nil && resolver.hasAssignments() {
-		replacements, err := resolver.localReplacementsForInbounds(client, inbounds, clientInfo)
-		if err != nil {
-			return nil, err
-		}
-		return s.LinkService.getLinksWithLocalReplacementMemo(&links, "all", clientInfo, replacements, memo), nil
+	encoded, err := json.Marshal(links)
+	if err != nil {
+		return nil
 	}
-	return s.LinkService.getLinksMemo(&links, "all", clientInfo, memo), nil
+	raw := json.RawMessage(encoded)
+	return s.LinkService.getLinksMemo(&raw, "all", clientInfo, memo)
 }
 
-// linksByClient renders the link list for every client in a batch, sharing one
-// resolver, disabled-tag set and external memo.
-func (s *GroupSubService) linksByClient(batch *service.SubscriptionBatchData, env *subscriptionRenderEnv, resolver *relayResolver) (map[uint][]string, error) {
-	out := make(map[uint][]string, len(batch.Clients))
-	if env == nil {
-		env = newSubscriptionRenderEnv(batch.Settings)
+// linksByClient renders every client's link list in a snapshot with one shared
+// external-fetch memo.
+func (s *GroupSubService) linksByClient(snapshot *subscriptionRenderSnapshot, memo *externalMemo) map[uint][]string {
+	out := make(map[uint][]string, len(snapshot.clients))
+	for _, item := range snapshot.clients {
+		out[item.Client.Id] = s.SubService.renderSnapshotLinks(item.Client, item.Links, snapshot.settings.ShowInfo, memo)
 	}
-	for _, client := range batch.Clients {
-		links, err := s.SubService.renderClientLinks(
-			client,
-			batch.LinksByClient[client.Id],
-			batch.InboundsByClient[client.Id],
-			resolver,
-			batch.DisabledInboundTags,
-			env.settings.ShowInfo,
-			env.memo,
-		)
-		if err != nil {
-			return nil, err
-		}
-		out[client.Id] = links
-	}
-	return out, nil
+	return out
 }
 
 // subscriptionRenderKey hashes the authorization scope, format/client variant
-// and the entire fresh dependency snapshot. Anything that can change the
-// rendered body is part of the key, so no cross-module version hook is needed
-// for the cache to be correct. The day bucket guards the expiry-days suffix
-// when subShowInfo is enabled; usage counters are included defensively so a
-// future body that embeds usage can never be served from an old entry.
-func subscriptionRenderKey(scope, format string, batch *service.SubscriptionBatchData) string {
+// and the assembled render snapshot. Anything that can change the rendered
+// body is part of the key: effective inbounds/TLS, relay-applied addresses,
+// generated local links, preserved external links, configured domain and
+// settings. The day bucket guards the expiry-days suffix when subShowInfo is
+// enabled; usage counters are included via the client JSON so dynamic usage
+// can never be served from an old entry.
+func subscriptionRenderKey(scope, format string, snapshot *subscriptionRenderSnapshot) string {
 	hash := sha256.New()
 	writePart := func(label string, data []byte) {
 		var header [8]byte
@@ -203,45 +240,41 @@ func subscriptionRenderKey(scope, format string, batch *service.SubscriptionBatc
 	writeString := func(label, value string) {
 		writePart(label, []byte(value))
 	}
-	writeString("cache-version", "subs-render-v1")
+	writeString("cache-version", "subs-render-v2")
 	writeString("scope", scope)
 	writeString("format", format)
 	writeString("day", strconv.FormatInt(time.Now().Unix()/86400, 10))
-	if batch == nil {
+	if snapshot == nil {
 		return hex.EncodeToString(hash.Sum(nil))
 	}
-	if batch.Group != nil {
+	batch := snapshot.batch
+	if batch != nil && batch.Group != nil {
 		writeString("group", fmt.Sprintf("%d:%s", batch.Group.Id, batch.Group.Name))
 	}
-	if batch.Settings != nil {
-		settingsJSON, _ := json.Marshal(batch.Settings)
+	if snapshot.settings != nil {
+		settingsJSON, _ := json.Marshal(snapshot.settings)
 		writePart("settings", settingsJSON)
 	}
-	for _, client := range batch.Clients {
-		clientJSON, _ := json.Marshal(client)
+	for _, item := range snapshot.clients {
+		clientJSON, _ := json.Marshal(item.Client)
 		writePart("client", clientJSON)
-		writePart("links", batch.LinksByClient[client.Id])
-		for _, inbound := range batch.InboundsByClient[client.Id] {
+		linksJSON, _ := json.Marshal(item.Links)
+		writePart("links", linksJSON)
+		for _, inbound := range item.Inbounds {
 			writeInboundDigest(writeString, writePart, inbound)
 		}
 	}
-	disabled := make([]string, 0, len(batch.DisabledInboundTags))
-	for tag := range batch.DisabledInboundTags {
-		disabled = append(disabled, tag)
-	}
-	sort.Strings(disabled)
-	for _, tag := range disabled {
-		writeString("disabled", tag)
-	}
-	relayIDs := make([]uint, 0, len(batch.RelayByInbound))
-	for inboundID := range batch.RelayByInbound {
-		relayIDs = append(relayIDs, inboundID)
-	}
-	sort.Slice(relayIDs, func(i, j int) bool { return relayIDs[i] < relayIDs[j] })
-	for _, inboundID := range relayIDs {
-		writeString("relay-inbound", strconv.FormatUint(uint64(inboundID), 10))
-		entriesJSON, _ := json.Marshal(batch.RelayByInbound[inboundID])
-		writePart("relay-entries", entriesJSON)
+	if batch != nil {
+		relayIDs := make([]uint, 0, len(batch.RelayByInbound))
+		for inboundID := range batch.RelayByInbound {
+			relayIDs = append(relayIDs, inboundID)
+		}
+		sort.Slice(relayIDs, func(i, j int) bool { return relayIDs[i] < relayIDs[j] })
+		for _, inboundID := range relayIDs {
+			writeString("relay-inbound", strconv.FormatUint(uint64(inboundID), 10))
+			entriesJSON, _ := json.Marshal(batch.RelayByInbound[inboundID])
+			writePart("relay-entries", entriesJSON)
+		}
 	}
 	return hex.EncodeToString(hash.Sum(nil))
 }
@@ -275,7 +308,7 @@ func (s *GroupSubService) loadGroupViewBatch(subID, token string) (*service.Subs
 	if err != nil || group.Revoked {
 		return nil, fmt.Errorf("subscription not found")
 	}
-	return service.LoadSubscriptionGroupBatch(database.GetDB(), group, false)
+	return service.LoadSubscriptionGroupBatch(database.GetDB(), group)
 }
 
 func loadMemberViewBatch(subID, token string) (*service.SubscriptionBatchData, error) {
@@ -283,5 +316,5 @@ func loadMemberViewBatch(subID, token string) (*service.SubscriptionBatchData, e
 	if err != nil || member.Revoked {
 		return nil, fmt.Errorf("subscription not found")
 	}
-	return service.LoadSubscriptionMemberBatch(database.GetDB(), member, false)
+	return service.LoadSubscriptionMemberBatch(database.GetDB(), member)
 }
