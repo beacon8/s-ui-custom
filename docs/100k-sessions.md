@@ -161,29 +161,33 @@
 
 ### 稳定身份计数与批次确认（`core/tracker_usage.go` + `tracker_session.go`）
 
-计数字段全部改为**单调累计**，不再用 `Swap(0)` 清零；读取不消耗，确认用逐键高水位推进：
+计数字段全部改为**单调累计**，不再用 `Swap(0)` 清零；读取不消耗，确认用逐键高水位推进。第三轮复审后契约收紧为“**单未确认批次 + 每项每方向只采样一次**”：
 
 - `TrafficBatch { ID, Instance, SampledAt, Inbound []TagTraffic, Outbound []TagTraffic, Users []UserTrafficDelta, Unmanaged []TagTraffic }`
   - `UserTrafficDelta { ClientID, Name, Up, Down }`：按 `(ClientID, Name)` 记录认证时捕获名，结算按 `ClientID` 汇总；同一 ID 改名前后可同时出现不同 Name 的条目（旧会话旧名、新会话新名），总量都归同 ID。
-  - `Unmanaged []TagTraffic`：有名字但无稳定 ID 的流量（仅名字协议、静态/非受管用户）；不得记进任何客户行。
+  - `Unmanaged []TagTraffic`：有名字但无稳定 ID 的流量（仅名字协议、静态/非受管用户）以及兼容旧 `t.users` 计数器的直接写入；不得记进任何客户行。
   - 未标识（无用户）流量只进 inbound/outbound 与 session 自身计数。
   - `ID` 每 tracker 以纳秒起点单调递增，另带 `Instance`（跨进程/重启必须同时校验）；空批次也有 ID，可确认一次。
-- `SessionTracker.ReadTrafficBatch() TrafficBatch`：返回“自上次确认（或旧 GetStats 排空）以来”的不可变增量快照（按 Tag/ClientID 排序在锁外完成）；不再要求调用方清零；未确认时重复读取会包含同一批旧量与期间新量；读取时同时保存该批累计高水位快照。
-- `SessionTracker.AckTrafficBatch(batchID uint64) bool`：仅把该批快照包含的键高水位推进到快照值（取 max）。确认只覆盖该批读到的字节：
-  - 确认前失败可重读，旧量 + 新量都还在；
-  - 确认交错新流量：ack 旧批只推进到旧快照，读后新到的字节保留；
-  - 重复确认、未知 ID、已驱逐 ID 返回 `false` 且不改任何水位；
-  - 新批先确认、旧批迟到确认不会回退水位；
-  - 未确认批次快照最多保留 `MaxOutstandingTrafficBatches=32`；驱逐仅使旧 batchID 不可确认（记录 warning 日志），单调计数与未确认字节仍可由下一次读取完整重读，不丢量。
+- `SessionTracker.ReadTrafficBatch() TrafficBatch`：每项每个方向只 `Load` 一次，`delta = sampled - acked` 与待确认快照上限来自**同一份采样值**（修复原双 Load 丢量）。返回不可变增量快照（排序在锁外完成），不重置计数。
+  - **同一时刻只存在一个未确认批次**：已有 pending 时再次调用 `ReadTrafficBatch()` 原样返回同一 `(Instance, ID, SampledAt, payload)`；不会生成新的重叠 ID。期间新流量留在单调计数中，旧批确认后的下一次读取才以新 ID 只返回增量。
+- `SessionTracker.PendingTrafficBatch() (TrafficBatch, bool)`：新增极小只读查询，供 06B 在响应丢失后核对当前待确认批次，不创建新批、不切换模式。
+- `SessionTracker.AckTrafficBatch(batchID uint64) bool`：仅当 `batchID` 等于当前 pending 批次时推进其快照包含键的高水位并清空 pending：
+  - 确认前失败可重读同一批，期间新量不丢；
+  - 确认时新增流量：ack 只推进到旧快照，读后新量在下一批出现；
+  - 重复确认、未知 ID、已被新批取代的迟到 ID 返回 `false` 且不改任何水位；
+  - `MaxOutstandingTrafficBatches` 兼容常量为 1；已移除旧的 32 批快照驱逐与锁内 warning 日志。
 - `SessionTracker.TrafficBatchMode() bool`：是否已切到批次模式。
 
-### 与现有 `GetStats` 的互斥和切换
+### 与现有 `GetStats` 的互斥、统一样本来源和面板读数
 
-- 旧 `GetStats() *[]model.Stats` 签名、返回结构、按资源/标签投影、只返回有增量方向、失败/第二次读为空的行为保持；内部从 Swap(0) 改为“单调计数 delta + ack 水位”，连续调用不会重复输出。
-- 默认仍是旧路径（未启用新计费路径）：旧的 10 秒 `SaveStats` 继续调用 `GetStats`，不产生行为变化。
-- 切换方式：首次调用 `ReadTrafficBatch()` 把该 tracker 置入一次性批次模式。此后 `GetStats()` 返回空切片且**不消耗**任何计数，避免旧 cron 与新 06B 成为双重消费方。旧 `GetStats` 若先运行，会同时推进 identity/unmanaged 水位，之后切换批次不会重复计旧量。
-- 反向切换只能在核心/Box 重建后生效（新 tracker 默认旧模式）；服务 06B 接入批次后必须停止旧 `SaveStats` 的 `GetStats` 排空路径并使用批次 API。
-- `UserSpeedSnapshot`、`UserRuntimeSnapshot`、`UserSessions` 等面板读取只读单调计数，不消费用量；`GetStats` 不再清零 live 计数，因此已关闭会话的字节仍计入累计速率快照。
+- 旧 `GetStats() *[]model.Stats` 签名、返回结构、按资源/标签投影、只返回有增量方向、第二次读为空的行为保持。
+- **统一样本来源与确认边界**：路由会话的用户级计数不再各写一份旧 name 计数器和 identity/unmanaged 计数器；每个路由会话只把字节写入一个 canonical 用户桶（受管写 identity，非受管/无 ID 写 unmanaged）。旧 `t.users[name]` 只保留零值占位/兼容直接写入，不再挂到路由会话的计数切片。
+  - `GetStats` 对 `identities`、`unmanaged`、旧 `t.users` 分别每项每方向只采样一次，按**原展示名**聚合输出 `user` 行，并用同一次采样值推进与 `ReadTrafficBatch/AckTrafficBatch` 完全相同的 ack 水位；因此跨 `GetStats → ReadTrafficBatch` 不会漏计或重计。
+  - 默认仍是旧路径；首次 `ReadTrafficBatch()` 切到批次模式后 `GetStats()` 返回空且不消费，避免双重消费方；旧 `GetStats` 先运行会同时推进共享水位，之后切批次不重计。反向切换只能重建核心/Box/tracker。
+- 面板只读与身份隔离：
+  - `UserSpeedSnapshot` / `UserRuntimeSnapshot`（traffic 字段）/ `userTrafficLocked` 不再直接按 `t.users[name]` 混加。若当前授权 registry 能把 `name` 映射到稳定 `ClientID`，只累计该 ID 的会话（同一 ID 改名前后不同捕获名合并）；旧 42/alice 与新 99/alice 并存时新名字只算 99，旧 42 和同名 `Unmanaged` 流量不计入新客户速率采样。若 registry 存在但名字不是当前受管客户，只返回 unmanaged/legacy 流量；独立 tracker 无 registry 时回退为“该名字最近认证的受管 ID”，且只要存在受管映射就不把 unmanaged/同名旧量混入。无 ID 模式仍按名字展示旧兼容。
+  - `Core.NewBox` 自动把核心的 identity registry 指针挂到 tracker（`SessionTracker.SetIdentityRegistry`）；05 需在启动/授权更新时调用 `Core.SetClientIdentities` 才会启用当前 ID 过滤（见接线）。
+  - `UserSessions`/`UserRuntimeSnapshot` 的 connections/IP 计数仍按 09 的 name 索引；需要按稳定 ID 统计连接/IP 或限速键时由 05/03 后续接线，本轮只在流量采样与计费归属上隔离。
 
 ## 认证到首次计数的竞态边界
 
@@ -195,57 +199,75 @@
 
 ## 06B / 05 服务接线（本轮未改，待集成）
 
-### 06B：`service/stats.go.SaveStats`（及不可变批次落库）
+### 06B：`service/stats.go.SaveStats`（及单消费者恢复契约）
 
-1. 在 `SaveStats` 中用 `batch, ok := st.ReadTrafficBatch()` 取代 `st.GetStats()`；保留 `Instance` 与 `batch.ID` 作为批次身份，与用量增量/去重进度在**同一数据库事务**提交；提交成功后才调用 `st.AckTrafficBatch(batch.ID)`。
-2. 提交失败/进程中断前**不要确认**；下次读取会重新返回未确认旧量 + 期间新量，可重放。确认丢失时旧 batchID 在 `MaxOutstandingTrafficBatches` 内仍可确认；已驱逐时返回 false，按未确认重读即可（06B 用批次 ID/实例去重避免重复入账）。
-3. `batch.Users` 按 `ClientID` 聚合（同名不同 ID 分开，改名前后不同 Name 归同 ID）写 `client_usage`；`Unmanaged` 不写 `client_usage`（如需历史统计可单独按 Tag 写 stats）；`Inbound/Outbound` 投影继续写资源统计。
-4. 校验 `batch.Instance` 等于当前 tracker 实例，跨核心重启/进程重启不把旧实例批次 ID 与当前批次混同；旧 `pendingStats/pendingUsage` 的合并逻辑仅保留给未切换的旧路径，批次模式中不要再调用 `GetStats`（它在批次模式返回空，不会误吞，但也不提供数据）。
+1. **服务端只允许一个结算消费者**（单 cron/单 worker），且同一 tracker 同一时刻只有一个 pending 批次。`SaveStats` 用 `batch, ok := st.ReadTrafficBatch()` 取代 `st.GetStats()`；用 `Instance + batch.ID` 作为批次身份，与用量增量/去重进度在**同一数据库事务**提交；提交成功后才调用 `st.AckTrafficBatch(batch.ID)`。
+2. 未确认批次必须按**原 `(Instance, ID, payload)`** 重试，不能把再次 `ReadTrafficBatch()` 当作新的独立增量：在 pending 未 ack 时 `ReadTrafficBatch()` 总是返回同一份 payload/ID（`PendingTrafficBatch()` 可在响应丢失后核对）；必须先确认当前批，下一次读取才会以新 ID 只返回新流量。
+3. 恢复边界契约（`TestTrafficBatchCommitAckLostRecoveryContract` 覆盖）：
+   - 提交成功、确认丢失、新流量到达：用原 `PendingTrafficBatch()`/同 ID payload 重试；确认原 ID 成功后，下一批才出现新流量（不会用新 ID 重投重叠区间）。
+   - 提交失败在确认前：不 ack；期间新流量保留，重读同一 pending，确认后下一批只含增量。
+   - ack 晚于新流量到达：只推进到旧快照，不吞新量；重复/迟到 ack 返回 false，不影响当前 pending/新批。
+4. `batch.Users` 按 `ClientID` 聚合（同名不同 ID 分开，改名前后不同 Name 归同 ID）写 `client_usage`；`Unmanaged` 不写 `client_usage`（如需历史统计可单独按 Tag 写 stats）；`Inbound/Outbound` 投影继续写资源统计。校验 `batch.Instance` 等于当前 tracker 实例，跨核心重启/进程重启不混用实例 ID。
 5. 当前 `service/stats.go` 未在本分支修改，仍调用 `GetStats`；因此 06 全链路尚未启用，未宣称端到端完成。service 层既有 `GetUserRates`、`GetSessions`、`SessionIndexService` 面板读取已非破坏性，不受批次切换影响。
 
 ### 05：核心身份快照应用
 
-- 建议在 `ConfigService.syncUserLimits`/核心启动前同步一份完整 `name -> client_id` 快照调用 `corePtr.SetClientIdentities(identities)`，再 `Start`；这样初始协议认证键直接携带稳定 ID。
+- 在 `ConfigService.syncUserLimits`/核心启动前同步完整 `name -> client_id` 快照调用 `corePtr.SetClientIdentities(identities)`，再 `Start`；`Core.NewBox` 已自动把同一个 identity registry 挂到 tracker，初始协议认证键与面板 ID 过滤同时生效。
 - 在 `InboundService.UpdateInboundsUsers` 更新允许列表前，用同一完整授权快照调用 `corePtr.SetClientIdentities`，随后对受影响入站调用现有 `corePtr.UpdateInboundUsers`，使协议认证表的键在同一业务提交流程内换成新 `ClientID/Name`；旧会话、旧载体继续持有旧认证键。
-- 删除/禁用/改名由完整快照自动移除旧名；同名重建必须给出新 ID，不能复用旧 ID。删除后清理旧会话仍沿用 09 的 `CloseByInboundUsers`/`KickUserSessions` 按有效授权名集合执行；若要按稳定 ID 踢人，需 05/03 后续把入站 keep 集与 identity 连接起来。
+- 删除/禁用/改名由完整快照自动移除旧名；同名重建必须给出新 ID，不能复用旧 ID。删除后清理旧会话仍沿用 09 的 `CloseByInboundUsers`/`KickUserSessions` 按有效授权名集合执行；若要按稳定 ID 踢人或按 ID 统计连接/IP/限速键，需 05/03 后续把 keep 集与 identity 连接起来。
 - 未接线前所有流量保持旧的 name 投影（`GetStats`）与 `Unmanaged`，不会错误归到某个客户 ID。
 
-## 本轮验证与证据
+## 本轮复审修复证据（第三轮）
 
-### 命令与结果
+- 起点：`a3c3612eb3548c8051b34b107ceef5e936b1b70e`（干净，不合其他 SHA）。
+- 独立提交：`74e1e43 fix(accounting): single-sample traffic reads and shared GetStats/batch boundary`、`4ecf240 test(accounting): synthetic 1k-100k scale micro measurements`、本文件所在文档提交。
+- 本轮未改 `service/stats.go`、未启用 06B、未碰其他工作树/真实凭据/外联。
 
-- `go test ./core/... -count=1 -timeout 240s`：通过（含 `core`、`core/usersession`、`core/quicgrace`，所有协议包编译通过）。
-- `go test ./service -count=1 -timeout 240s`：通过（含 09 真实 SOCKS 会话/踢人、动态限速、双库/配置回归）。
-- `go test ./core -run 'TestTrafficBatch|TestStableIdentity|TestIdentityRegistry|TestSessionTracker|TestUserSpeedSnapshot|TestSetUserRates|TestIPKey|TestUserSessionPageAllocation' -count=1 -race -timeout 180s`：通过。
-- `go test ./core/protocol/... ./core/identity ./core/usersession -count=1 -race -timeout 180s`：通过。
-- `go vet ./core/... ./service`：无输出；`git diff --check`：无空白错误。
+### 缺陷 1：ReadTrafficBatch 双 Load 导致丢量
 
-### 新增定向测试
+- 根因：原实现对 inbound/outbound/identities/unmanaged 每项先 `Load` 算 delta，再 `Load` 写 snapshot；网络计数器原子写不持 `t.access`，两次 load 之间到达的字节未进批次却进入 ack 水位。
+- 修复：每项每方向只 `Load` 一次，delta 与 snapshot 用同一份采样值；`GetStats` 同样单次采样并推进同一 ack 水位。新增 `TestTrafficBatchConcurrentWritersExactConservation`：并发写原子计数（上下行、identity、unmanaged、inbound、outbound），单消费者逐批累加再 ack，最后留余量，断言每项 `已确认增量 + 余量 == 输入`。
+- 修复前复现（提交 `a3c3612` 旧代码，日志 `tmp/06a-fix/before.log`）：
+  - `TestTrafficBatchConcurrentWritersExactConservation` FAIL：`inbound/in conserved 296065/297993, want 300000/300000`（上下行丢 3,935 / 2,007 字节）。
+  - 旧测试 `TestTrafficBatchConcurrentReadAck` 仅查非空/不 panic，`-race` 无法发现该逻辑丢量；新测试按精确字节守恒。
+- 修复后（提交 `74e1e43`，日志 `tmp/06a-fix/after-conservation.log`）：`TestTrafficBatchConcurrentWritersExactConservation` PASS，四项均精确 `300000/300000`，最终排空为空。
 
-- `core/tracker_usage_test.go`：
-  - `TestTrafficBatchIdentityFixedAcrossRenameRecreateAndClose`：身份 42 改名（alice→alice2）保持同 ID；同名 alice 重建为 99 后旧会话继续到达/延迟关闭/关闭后余量全部留在 42，不进入 99；Session.ClientID 核对。
-  - `TestTrafficBatchDelayedRoutingCapturesOldIdentity`：认证后授权快照从 42 改为 99，再路由建立会话仍记 42。
-  - `TestTrafficBatchUnmanagedUnidentifiedAndUDP`：非受管有名用户名进 `Unmanaged`，空用户只进资源统计；UDP 路由连接按稳定 ID 计上下行。
-  - `TestTrafficBatchUnmanagedSameNameIsNotChargedToClientID`：同名未受管流量不混入受管 ID。
-  - `TestTrafficBatchReadRetryAndInterleavedAck`：首次读取不 ack 后重读合并旧量+新量；重复确认/未知确认 false；读后新流量不被旧 ack 吞掉；旧批迟到 ack 不回退水位。
-  - `TestTrafficBatchOutstandingCapKeepsUnackedBytes`：超过 32 个未确认快照驱逐旧 batchID，但字节仍由下一次读取保留。
-  - `TestTrafficBatchAndLegacyGetStatsAreMutuallyExclusive`：旧 GetStats 先排空后新批次不重计；切换批次后 GetStats 返回空且不消费。
-  - `TestTrafficBatchPanelReadsDoNotConsume`：速率/会话页/运行时读数不消费批次流量，读后批次仍完整。
-  - `TestTrafficBatchConcurrentReadAck`：并发收发+读取+确认+面板读取 race 测试。
-- `core/identity_e2e_test.go`：
-  - `TestStableIdentityRealVlessRenameRecreate`：隔离本机 VLESS 真实协议连接（经本机 socks 客户端核心到本机 echo），验证认证时绑定 42、改名同 ID、同名重建新 ID 99、旧 TCP 连接继续到达/关闭后余量仍归 42。
-  - `TestStableIdentityRealVlessMultiplexKeepsCarrierAuth`：隔离本机 VLESS smux；更新认证表与身份快照后旧载体新开流仍归旧身份，新载体归新身份。
-  - `TestIdentityRegistrySnapshotAndPrincipal`：快照替换、空/零 ID 过滤、删除/重建。
-- 09 与限速回归：原 tracker/session/index/IP/rate 测试与 `service/session_index_test.go`、动态限速测试全部通过；未改限速/窗口语义。
+### 缺陷 2：GetStats → ReadTrafficBatch 边界与同名面板混算
 
-### 真实协议覆盖与仅模拟部分
+- 根因：旧实现路由会话同时写 legacy `t.users[name]` 与 identity/unmanaged 两套计数，`GetStats` 先读 `t.users` 后分别读 identities/unmanaged 并推进第二套水位；中间到达的字节会漏计或重计。面板读数按 `t.users[name]` 累积，旧 ID/unmanaged 同名流量会算给新客户。
+- 修复：路由会话只写一个 canonical 用户桶；`GetStats` 按原展示名聚合 identity/unmanaged/legacy 增量并共享同一采样边界；panel speed/runtime 用授权 registry 过滤当前稳定 ID（及无 registry 的最近认证 ID 回退），无 ID 模式保持旧展示兼容。
+- 修复前复现（旧代码，日志 `tmp/06a-fix/before.log`）：`TestGetStatsToBatchBoundaryConservation` FAIL：`display/alice conserved 568305/576102, want 600000/600000`（旧实现 legacy `0/1727` + batch `568305/574375`，跨边界丢 31,695/23,898 字节）。
+- 修复后：`TestGetStatsToBatchBoundaryConservation` PASS，`display/alice 600000/600000`，`inbound/in 800000/800000`、`outbound/direct 800000/800000`；新增 `TestRoutedSessionUsesSingleCanonicalUserBucket`、`TestPanelTrafficExcludesOldAndUnmanagedSameName`（42/alice 旧量、99/alice 新量、无 ID 同名并存时只给当前 99；改名同 ID 合并）、`TestPanelNoIdentityModeAndFallbackStillCompatible`。
 
-- 真实协议（隔离本机小样）：VLESS TCP 与 VLESS smux 多路复用，覆盖认证绑定、改名同 ID、同名重建新 ID、旧会话继续流量、关闭余量。
-- 仅代码路径/合成计数验证：VMess、Trojan、Shadowsocks multi、Snell、Hysteria、Hysteria2、TUIC 使用同一 `identity.Principal` 认证键模式，已编译但未逐一跑真实协议握手；TCP/UDP 计数合成验证覆盖 UDP；未做大规模真实连接。
+### 缺陷 3：重叠批次与单消费者恢复契约
 
-### 未持久化窗口与限制
+- 修复：`ReadTrafficBatch` 在 pending 未确认时返回同一不可变 `(Instance, ID, payload)`；`AckTrafficBatch` 只接受当前 pending ID；新增 `PendingTrafficBatch()` 查询。移除 32 批快照驱逐与锁内 warning 日志。
+- 测试：`TestTrafficBatchReadRetryAndInterleavedAck`、`TestTrafficBatchCommitAckLostRecoveryContract`（提交成功/ack 丢失/新流量到达恢复边界）、`TestTrafficBatchAndLegacyGetStatsAreMutuallyExclusive`、`TestTrafficBatchPanelReadsDoNotConsume` 全部通过；迟到、重复、确认时新增、关闭余量、只读面板原断言保留并按新契约更新。
 
-- core 只提供内存单调计数与批次确认，不做持久队列/SQL/磁盘落库（按任务交给 06B）。未确认字节在进程存活期间不会丢：读取失败/重复读取/确认失败/确认交错新流量均可重读；**进程崩溃、核心销毁或重启时，尚未确认的字节只存在于内存中，会丢失**。窗口 = 上次成功确认到进程丢失之间的全部未确认量；06B 需要 10 秒周期及时排空、失败重试和核心重启前尽量结清，并明确记录启动/停机边界。
-- 每会话除旧的 inbound/outbound/user 计数外，受管会话多挂一对 identity 原子计数，非受管有名会话多挂一对 unmanaged 原子计数；这是复用现有 `bufio.Int64CounterConn` 计数切片的代价，未在 5 万/10 万规模重测 CPU/RSS。
-- 身份计数 map 按 `(ClientID, Name)` 与 unmanaged 名称保留到 tracker 生命周期，改名次数多时会有有限条目增长；未设上限清理，100k 规模内存待集成压测。
-- 批次快照最多 32 个未确认；超过后旧 batchID ack 返回 false 并打 warning，字节不丢但需要 06B 按新读取批次重试。
+### 合成规模微测（非落库吞吐/非真实在线）
+
+命令：`SUI_RUN_SCALE_MICRO=1 go test ./core -run TestTrafficAccountingScaleMicro -count=1 -v`（Apple M5 Pro darwin/arm64 go1.27.3；仅合成原子计数，无真实连接）。夹具：N 个受管 identity（active 时每项预置 10/20 字节）+ N/10 个 unmanaged + 10 个 inbound/outbound tag；idle 同规模全零。`items` 是活跃批次条目数，`retained_heap` 为 GC 后近似持有堆（含 map/字符串/计数器，约值）。
+
+| 场景 | N | items | Read | Ack | retained_heap |
+|---|---:|---:|---:|---:|---:|
+| active | 1,000 | 1,120 | 310.5 µs | 119.1 µs | ~52 KB |
+| active | 10,000 | 11,020 | 3.33 ms | 1.31 ms | ~1.23 MB |
+| active | 50,000 | 55,020 | 15.39 ms | 4.78 ms | ~5.28 MB |
+| active | 100,000 | 110,020 | 26.27 ms | 8.70 ms | ~10.57 MB |
+| idle | 1,000 | 0 | 12.6 µs | 292 ns | ~140 KB |
+| idle | 10,000 | 0 | 89.5 µs | 250 ns | ~1.22 MB |
+| idle | 50,000 | 0 | 401.4 µs | 208 ns | ~5.27 MB |
+| idle | 100,000 | 0 | 969.0 µs | 417 ns | ~10.54 MB |
+
+日志：`tmp/06a-fix/scale-micro.log`。微测中 active 100k 的约 26 ms 是单核单次内存批次采样/排序并经 `Ack` 处理，不代表数据库落库吞吐，也不代表 10 万真实连接在线容量；active read 仅用于评估核心采集成本。
+
+### 面板只读与限速采样回归
+
+- `UserSpeedSnapshot`/`UserRuntimeSnapshot`/`UserSessions` 读取不消费计数；动态限速测试与 09 队列全部通过。旧 42/alice 与新 99/alice 并存时，当前名称指向 99 的 speed/runtime 只计入 99；unmanaged 同名流量不计入受管客户；无 ID 模式保持旧展示。
+- 认证与真实协议回归：隔离本机 `TestStableIdentityRealVlessRenameRecreate`（TCP）与 `TestStableIdentityRealVlessMultiplexKeepsCarrierAuth`（smux）通过；`go test ./core/... ./service -count=1`、定向 `-race`、`go vet ./core/... ./service`、`git diff --check` 通过。
+
+### 未标记安全回收条件与未测项
+
+- identity/unmanaged/legacy 计数 map 当前不会自动回收，长期多改名/同名重建会增加条目。**可安全回收条件**（尚未实现自动清理）：该键没有仍存活会话（无 future 写入和未关闭路由连接持计数器指针）、当前累计值两方向均等于 ack 水位（无未确认增量）、当前 pending 批次快照不包含该键、且没有正在进行的 `GetStats`/`ReadTrafficBatch`/`Ack` 临界区；满足时可在 `t.access` 内同时删除计数器和对应 ack 水位（未来同键重新从 0 开始不会丢旧量/重复计旧量）。不得删除仍可写入、有未确认字节或仍在 pending snapshot 中的条目；旧 `t.users` 占位也仅在无存活会话且无未确认/历史含义时清理。
+- 未持久化窗口不变：core 只提供内存单调计数与单 pending 批次；进程崩溃/核心重启会丢失尚未确认的字节，窗口 = 最后一次成功 ack 到进程丢失之间的未确认量；06B 需按 10 秒周期提交并确认、失败重试、核心重启前尽量结清。
+- 其余未测/待下游：`service/stats.go` 06B 未接线；`service/config.go`/`inbounds.go` 05 身份快照同步未接线；VMess/Trojan/Shadowsocks multi/Snell/Hysteria/Hysteria2/TUIC 未逐一跑真实握手；连接/IP 计数仍按名字索引待 05/03；5 万/10 万微测只覆盖核心合成原子计数，不含 SQL/落库/真实网络。
