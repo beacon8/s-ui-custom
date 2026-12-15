@@ -10,7 +10,9 @@ package identity
 
 import (
 	"context"
+	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 // Principal is an authenticated account key. ClientID 0 means the traffic is
@@ -22,6 +24,83 @@ type Principal struct {
 	// Index preserves the numeric fallback display name of protocols whose
 	// user list is indexed (shadowsocks/snell). It is not part of accounting.
 	Index int `json:"-"`
+	// authGen is an opaque process-local authentication generation token
+	// captured from the protocol auth table at authentication. It is nil for
+	// protocols without generation-aware auth (legacy compatibility) and is
+	// never serialized, logged, billed or exposed by SessionInfo.
+	authGen *AuthGeneration
+}
+
+// String keeps internal auth-generation pointers out of ordinary %v/%+v logs.
+func (p Principal) String() string {
+	return fmt.Sprintf("principal{id=%d,name=%q}", p.ClientID, p.Name)
+}
+
+// AuthGeneration is an unforgeable, process-local authentication generation
+// token. Only the protocol auth table that created it can retire it; clients
+// cannot supply or derive it from a name, UUID, JSON or wire request.
+type AuthGeneration struct {
+	inbound string
+	retired atomic.Bool
+}
+
+// NewAuthGeneration allocates a fresh valid generation token scoped to one
+// inbound instance. Tokens are compared by pointer identity inside the process.
+func NewAuthGeneration(inbound string) *AuthGeneration {
+	return &AuthGeneration{inbound: inbound}
+}
+
+// Retire permanently invalidates the generation. It returns true only on the
+// first valid-to-retired transition so callers can close each token once.
+func (g *AuthGeneration) Retire() bool {
+	if g == nil {
+		return false
+	}
+	return g.retired.CompareAndSwap(false, true)
+}
+
+// Retired reports whether the token has been permanently retired. A nil token
+// is not retired (legacy principals have no generation).
+func (g *AuthGeneration) Retired() bool {
+	return g != nil && g.retired.Load()
+}
+
+// Inbound returns the inbound tag captured when the generation was created.
+func (g *AuthGeneration) Inbound() string {
+	if g == nil {
+		return ""
+	}
+	return g.inbound
+}
+
+// WithAuthGeneration returns a copy of p bound to the captured token. It is
+// only called by protocol auth code when building its auth table.
+func (p Principal) WithAuthGeneration(gen *AuthGeneration) Principal {
+	p.authGen = gen
+	return p
+}
+
+// AuthGeneration returns the captured process-local auth token, or nil.
+func (p Principal) AuthGeneration() *AuthGeneration { return p.authGen }
+
+// AuthInbound returns the inbound tag captured with the auth token, if any.
+func (p Principal) AuthInbound() string { return p.authGen.Inbound() }
+
+// AuthValidForInbound reports whether this principal may still register or
+// route traffic for inbound. Legacy principals without a captured generation
+// remain valid. A bound generation is invalid once retired or when checked
+// against a different non-empty inbound tag.
+func (p Principal) AuthValidForInbound(inbound string) bool {
+	if p.authGen == nil {
+		return true
+	}
+	if p.authGen.retired.Load() {
+		return false
+	}
+	if inbound != "" && p.authGen.inbound != "" && inbound != p.authGen.inbound {
+		return false
+	}
+	return true
 }
 
 // Managed reports whether this principal has a stable client row.
