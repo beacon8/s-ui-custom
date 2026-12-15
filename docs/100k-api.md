@@ -23,7 +23,7 @@
 | `6f614115482fe69b20a74dd6fb0e85aece14cfe9` | 组筛选冻结在单一一致快照读取（PG REPEATABLE READ 只读事务；SQLite 独立 deferred WAL 读事务），集合 ID 与修订号同快照；块间并发组交换同步点测试 |
 | `6193b76769d84eb6c81407a71b67e4a261cf0a94` | 大范围只读导出续页：HMAC 签名 v2 cursor + 有界导出会话，跨原 300s 写 TTL 连续续页（空闲 300s/首次导出后 2h 上限），复用不可变集合、绑定主体/目标/排除项/页锚点；伪造/切排除项/其他主体/删除/恢复/重复读不续期测试 |
 | `7b8cd71102a047f8ade5b067e5df8dc23c465789` | 旧 `applyLegacyBulkEditPartial` 复用 `lockAndVerifyClientTargets`（全局稳定 ID 排序分块、PG FOR UPDATE/SQLite 立即事务）与 `checkBatchRenewOverflow` 正增量溢出拒绝；移除恒假 MinInt64 检查，负增量保持合法；并发删除/正溢出双库测试 |
-| 本次复作第四提交（完整 SHA 见 worker_done） | 单条 PATCH/删除/动作先锁稳定客户行（PG FOR UPDATE/SQLite 立即事务）再读依赖/写；改名与凭据并发串行化；同名创建/改名 PG 事务级 advisory name lock 与共享建议；并发删除/过期 config/同名窗口双库测试 |
+| `3292b6cf1ddfbf7473704609307a2dd5ccda2c42` | 单条 PATCH/删除/动作先锁稳定客户行（PG FOR UPDATE/SQLite 立即事务）再读依赖/写；改名与凭据并发串行化；同名创建/改名 PG 事务级 advisory name lock 与共享建议；并发删除/过期 config/同名窗口双库测试 |
 
 ## 路由与兼容
 
@@ -173,6 +173,7 @@ SUI_CLIENT_BATCH_SCALE=1000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/po
 ### 定向竞态/构建/校验
 
 - 已执行并通过：`go build ./...`、`go vet ./...`、`git diff --check`。
+- 本次复作最终复跑：双库定向 service/api/database 回归 PASS；`go build ./...`、`go vet ./...`、`git diff --check` PASS；关键 race（SQLite 与 PG）PASS（含组冻结一致快照、导出续页时钟测试、旧 bulk 锁/溢出、单条锁行/改名凭据/同名窗口）。
 - 定向 race（SQLite 与 PG，实测 PASS，含本线原子 `LastUpdate`、并发批量/删除同步点、组范围/导出、旧 bulk set 与新增提交失败测试）：`go test -race ./service -run 'TestClientPageOnlineAtUsesUsageAuthority|TestClientRuntimeNullOnRunningCoreAndOldOnlineName|TestClientSelectionLimitsExpiryAndConcurrentBatchKey|TestClientSingleCreatePatchDeleteAndActions|TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency|TestLegacyBulkEditPartialUsesSetSQLAndPreservesSemantics|TestClientBatchConcurrentDeleteAllOrFailAndSingleVerify|TestClientBatchRenewOverflowRejected|TestClientSelectionGroupsAndOptionsGroupCursor|TestClientExportExplicitLimitAndExcludedDeletion|TestClientResourceCommitFailureDoesNotPublishMarker' -count=1` 与 `go test -race ./api -run 'TestClientResourceReadRoutesPanelAndToken|TestClientLegacyRoutesAndRealTokenLifecycle|TestClientResourceWriteRoutesPanelAndToken|TestClientResourceSelectionBatchExportRoutes' -count=1`。
 - 未测项：真实 50k/100k 矩阵、真实协议/公网出口、Linux 安装/升级、前端构建、全仓 `go test ./...`；旧 PostgreSQL 基线问题见下。
 
