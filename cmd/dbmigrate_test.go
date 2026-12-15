@@ -68,7 +68,7 @@ func TestDBMigrateCLIPreflightConfirmAndReplay(t *testing.T) {
 	// Replaying the same token must fail.
 	out.Reset()
 	errOut.Reset()
-	if code := runDBMigrate(append([]string{"run"}, runArgs...), &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "changed after preflight") {
+	if code := runDBMigrate(append([]string{"run"}, runArgs...), &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "consumed") {
 		t.Fatalf("replayed token accepted: code=%d stderr=%s", code, errOut.String())
 	}
 	// JSON output failures must propagate as a non-zero exit.
