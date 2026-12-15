@@ -20,6 +20,8 @@ import (
 // 02, and a restart must not replay a backfill just because the version matches.
 const (
 	dataMarker02A = "migration_02a_client_inbounds"
+	dataMarker02B = "migration_02b_client_egress_bindings"
+	dataMarker02C = "migration_02c_client_usage"
 )
 
 // DataConflict is one lossless-migration problem reported by preflight. Object
@@ -37,10 +39,10 @@ type DataConflict struct {
 
 // DataMigrationReport describes what a phase-02 backfill inspected and found.
 type DataMigrationReport struct {
-	Step      string            `json:"step"`
-	Valid     bool              `json:"valid"`
-	Conflicts []DataConflict    `json:"conflicts"`
-	Counts    map[string]int64  `json:"counts"`
+	Step      string           `json:"step"`
+	Valid     bool             `json:"valid"`
+	Conflicts []DataConflict   `json:"conflicts"`
+	Counts    map[string]int64 `json:"counts"`
 }
 
 // DataMigrationError carries the preflight report when a migration is refused.
@@ -101,6 +103,9 @@ func ensureDataSchema(db *gorm.DB) error {
 		stmts := []string{
 			`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_client_inbounds_client') THEN ALTER TABLE client_inbounds ADD CONSTRAINT fk_client_inbounds_client FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE; END IF; END $$;`,
 			`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_client_inbounds_inbound') THEN ALTER TABLE client_inbounds ADD CONSTRAINT fk_client_inbounds_inbound FOREIGN KEY (inbound_id) REFERENCES inbounds(id) ON DELETE CASCADE; END IF; END $$;`,
+			`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_client_egress_bindings_client') THEN ALTER TABLE client_egress_bindings ADD CONSTRAINT fk_client_egress_bindings_client FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE; END IF; END $$;`,
+			`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_client_egress_bindings_outbound') THEN ALTER TABLE client_egress_bindings ADD CONSTRAINT fk_client_egress_bindings_outbound FOREIGN KEY (outbound_id) REFERENCES outbounds(id) ON DELETE CASCADE; END IF; END $$;`,
+			`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_client_usage_client') THEN ALTER TABLE client_usage ADD CONSTRAINT fk_client_usage_client FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE; END IF; END $$;`,
 		}
 		for _, stmt := range stmts {
 			if err := db.Exec(stmt).Error; err != nil {
@@ -116,6 +121,13 @@ func ensureDataSchema(db *gorm.DB) error {
 			`CREATE TRIGGER IF NOT EXISTS trg_client_inbounds_inbound_update BEFORE UPDATE OF inbound_id ON client_inbounds WHEN NOT EXISTS (SELECT 1 FROM inbounds WHERE id = NEW.inbound_id) BEGIN SELECT RAISE(ABORT, 'client_inbounds: inbound_id does not exist'); END`,
 			`CREATE TRIGGER IF NOT EXISTS trg_clients_delete_client_inbounds AFTER DELETE ON clients BEGIN DELETE FROM client_inbounds WHERE client_id = OLD.id; END`,
 			`CREATE TRIGGER IF NOT EXISTS trg_inbounds_delete_client_inbounds AFTER DELETE ON inbounds BEGIN DELETE FROM client_inbounds WHERE inbound_id = OLD.id; END`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_client_egress_bindings_outbound ON client_egress_bindings(outbound_id)`,
+			`CREATE TRIGGER IF NOT EXISTS trg_client_egress_bindings_client_insert BEFORE INSERT ON client_egress_bindings WHEN NOT EXISTS (SELECT 1 FROM clients WHERE id = NEW.client_id) BEGIN SELECT RAISE(ABORT, 'client_egress_bindings: client_id does not exist'); END`,
+			`CREATE TRIGGER IF NOT EXISTS trg_client_egress_bindings_outbound_insert BEFORE INSERT ON client_egress_bindings WHEN NOT EXISTS (SELECT 1 FROM outbounds WHERE id = NEW.outbound_id) BEGIN SELECT RAISE(ABORT, 'client_egress_bindings: outbound_id does not exist'); END`,
+			`CREATE TRIGGER IF NOT EXISTS trg_clients_delete_client_egress_bindings AFTER DELETE ON clients BEGIN DELETE FROM client_egress_bindings WHERE client_id = OLD.id; END`,
+			`CREATE TRIGGER IF NOT EXISTS trg_outbounds_delete_client_egress_bindings AFTER DELETE ON outbounds BEGIN DELETE FROM client_egress_bindings WHERE outbound_id = OLD.id; END`,
+			`CREATE TRIGGER IF NOT EXISTS trg_client_usage_client_insert BEFORE INSERT ON client_usage WHEN NOT EXISTS (SELECT 1 FROM clients WHERE id = NEW.client_id) BEGIN SELECT RAISE(ABORT, 'client_usage: client_id does not exist'); END`,
+			`CREATE TRIGGER IF NOT EXISTS trg_clients_delete_client_usage AFTER DELETE ON clients BEGIN DELETE FROM client_usage WHERE client_id = OLD.id; END`,
 		}
 		for _, stmt := range stmts {
 			if err := db.Exec(stmt).Error; err != nil {
@@ -323,6 +335,12 @@ func runDataMigration(db *gorm.DB, dbType string) error {
 	if err := run(dataMarker02A, backfillClientInbounds); err != nil {
 		return err
 	}
+	if err := run(dataMarker02B, backfillEgressBindings); err != nil {
+		return err
+	}
+	if err := run(dataMarker02C, backfillClientUsage); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -333,12 +351,22 @@ func PreflightDataMigration(db *gorm.DB) ([]*DataMigrationReport, error) {
 	if db == nil {
 		db = GetDB()
 	}
-	reports := make([]*DataMigrationReport, 0, 1)
+	reports := make([]*DataMigrationReport, 0, 3)
 	report, _, err := InspectClientInbounds(db)
 	if err != nil {
 		return nil, err
 	}
 	reports = append(reports, report)
+	bindingReport, _, err := PreflightEgressBindings(db)
+	if err != nil {
+		return nil, err
+	}
+	reports = append(reports, bindingReport)
+	usageReport, _, err := InspectClientUsage(db)
+	if err != nil {
+		return nil, err
+	}
+	reports = append(reports, usageReport)
 	return reports, nil
 }
 

@@ -20,6 +20,24 @@ type onlines struct {
 	Outbound []string `json:"outbound,omitempty"`
 }
 
+// afterStatsDrainHook is a test seam for the interval between draining the
+// core and persisting the batch (rename/delete+recreate races).
+var afterStatsDrainHook func()
+
+// statsCommit is a test seam for commit-error propagation and retry.
+var statsCommit = func(tx *gorm.DB) error { return tx.Commit().Error }
+
+// pendingUserDelta is drained usage retained with the stable client id resolved
+// at collection time. It is merged by id, never by name, so a rename keeps the
+// amount on the same id and a deleted client recreated under the same name
+// never receives the old amount.
+type pendingUserDelta struct {
+	ClientId uint
+	Up       int64
+	Down     int64
+	OnlineAt int64
+}
+
 var (
 	// Guards both values below: SaveStats runs on the ten-second cron while
 	// GetOnlines is read from a gin handler.
@@ -30,6 +48,7 @@ var (
 	// GetStats is destructive (it Swap(0)s every counter), so without this a
 	// single SQLITE_BUSY loses the whole ten-second window for every user.
 	pendingStats []model.Stats
+	pendingUsage map[uint]*pendingUserDelta
 )
 
 type StatsService struct {
@@ -47,54 +66,123 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	if st == nil {
 		return nil
 	}
+	db := database.GetDB()
+	identity, err := loadClientIdentitySnapshot(db)
+	if err != nil {
+		return err
+	}
 	drained := st.GetStats()
+	if afterStatsDrainHook != nil {
+		afterStatsDrainHook()
+	}
+	return s.saveStatsDrained(db, identity, *drained, enableTraffic, bucketSeconds)
+}
 
+// saveStatsDrained persists one drained batch plus any previously failed
+// pending batch. Pending usage is kept keyed by the stable client id captured
+// at its first collection; only the new drained rows use the new identity
+// snapshot, then the two are merged by id.
+func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, drained []model.Stats, enableTraffic bool, bucketSeconds int64) error {
+	now := time.Now().Unix()
 	statsMu.Lock()
-	// Anything a previous cycle could not commit goes in ahead of this one,
-	// folded so a run of failed cycles cannot grow it without bound (#1294).
-	batch := mergeStats(append(pendingStats, (*drained)...))
+	prevStats := pendingStats
+	prevUsage := pendingUsage
 	pendingStats = nil
-	online := &onlines{}
+	pendingUsage = nil
+	batch := mergeStats(append(prevStats, drained...))
+	mergedUsage := make(map[uint]*pendingUserDelta, len(prevUsage))
+	for id, delta := range prevUsage {
+		if delta == nil {
+			continue
+		}
+		copied := *delta
+		mergedUsage[id] = &copied
+	}
+	for _, stat := range drained {
+		if stat.Resource != "user" {
+			continue
+		}
+		clientID, ok := identity[stat.Tag]
+		if !ok {
+			// The name existed when counters were drained but is not in the
+			// collection-time snapshot; do not guess a same-name replacement.
+			continue
+		}
+		delta := mergedUsage[clientID]
+		if delta == nil {
+			delta = &pendingUserDelta{ClientId: clientID, OnlineAt: now}
+			mergedUsage[clientID] = delta
+		}
+		if stat.Direction {
+			delta.Up += stat.Traffic
+		} else {
+			delta.Down += stat.Traffic
+		}
+		if now > delta.OnlineAt {
+			delta.OnlineAt = now
+		}
+	}
 	statsMu.Unlock()
 
-	if len(batch) == 0 {
+	online := &onlines{}
+	restorePending := func() {
+		statsMu.Lock()
+		pendingStats = batch
+		pendingUsage = mergedUsage
+		statsMu.Unlock()
+	}
+	if len(batch) == 0 && len(mergedUsage) == 0 {
 		statsMu.Lock()
 		onlineResources = online
 		statsMu.Unlock()
 		return nil
 	}
 
-	var err error
-	db := database.GetDB()
 	tx := db.Begin()
-	defer func() {
-		if err == nil {
-			if cErr := tx.Commit().Error; cErr != nil {
-				err = cErr
-			}
-		} else {
-			tx.Rollback()
-		}
-		statsMu.Lock()
-		if err != nil {
-			// Hold the drained traffic for the next cycle rather than dropping
-			// it on the floor.
-			pendingStats = batch
-		} else {
-			onlineResources = online
-		}
-		statsMu.Unlock()
-	}()
+	if tx.Error != nil {
+		restorePending()
+		return tx.Error
+	}
+	fail := func(err error) error {
+		tx.Rollback()
+		restorePending()
+		return err
+	}
 
-	now := time.Now().Unix()
+	// Record online tags from the merged stats batch in first-appearance order
+	// with O(n) seen maps, then persist usage by stable id.
+	online = aggregateOnlineFromStats(batch)
+	for _, delta := range mergedUsage {
+		if err := database.ApplyClientUsageDelta(tx, delta.ClientId, delta.Up, delta.Down, delta.OnlineAt); err != nil {
+			return fail(err)
+		}
+	}
+	if enableTraffic {
+		if bucketSeconds < 1 {
+			bucketSeconds = 1
+		}
+		bucket := now - (now % bucketSeconds)
+		if err := upsertStats(tx, batch, bucket); err != nil {
+			return fail(err)
+		}
+	}
+	if err := statsCommit(tx); err != nil {
+		return fail(err)
+	}
+	statsMu.Lock()
+	onlineResources = online
+	statsMu.Unlock()
+	return nil
+}
 
-	// Aggregate per-resource so each active inbound/outbound/user is reported
-	// online once (a tag may now appear in both directions), and each user's
-	// up+down collapse into a single UPDATE.
-	type traffic struct{ up, down int64 }
-	userTraffic := map[string]*traffic{}
-	seenInbound := map[string]bool{}
-	seenOutbound := map[string]bool{}
+// aggregateOnlineFromStats collects each resource tag once in first-appearance
+// order. One seen map per resource keeps this linear even at 100k users and
+// outbounds with both directions present.
+func aggregateOnlineFromStats(batch []model.Stats) *onlines {
+	online := &onlines{}
+	seenInbound := make(map[string]bool)
+	seenOutbound := make(map[string]bool)
+	seenUser := make(map[string]bool)
 	for _, stat := range batch {
 		switch stat.Resource {
 		case "inbound":
@@ -108,46 +196,13 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 				online.Outbound = append(online.Outbound, stat.Tag)
 			}
 		case "user":
-			t, ok := userTraffic[stat.Tag]
-			if !ok {
-				t = &traffic{}
-				userTraffic[stat.Tag] = t
+			if !seenUser[stat.Tag] {
+				seenUser[stat.Tag] = true
 				online.User = append(online.User, stat.Tag)
 			}
-			if stat.Direction {
-				t.up += stat.Traffic
-			} else {
-				t.down += stat.Traffic
-			}
 		}
 	}
-
-	for name, t := range userTraffic {
-		update := map[string]interface{}{"online_at": now}
-		if t.up > 0 {
-			update["up"] = gorm.Expr("up + ?", t.up)
-		}
-		if t.down > 0 {
-			update["down"] = gorm.Expr("down + ?", t.down)
-		}
-		err = tx.Model(model.Client{}).Where("name = ?", name).Updates(update).Error
-		if err != nil {
-			return err
-		}
-	}
-
-	if !enableTraffic {
-		return nil
-	}
-
-	// Round each sample down to its bucket and upsert, so all 10s cycles within
-	// the same bucket accumulate into one row per (resource, tag, direction).
-	if bucketSeconds < 1 {
-		bucketSeconds = 1
-	}
-	bucket := now - (now % bucketSeconds)
-	err = upsertStats(tx, batch, bucket)
-	return err
+	return online
 }
 
 // upsertStats accumulates one cycle's traffic into the row for its bucket. The

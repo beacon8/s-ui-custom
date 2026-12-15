@@ -51,3 +51,64 @@
 - 回归与构建：`go test ./sub -count=1`（订阅整包，双库）PASS；`go test -race ./sub -run 'TestV1Integration' -count=1` PASS；`database` 旧库升级/复合键 >500 恢复 PASS；`service` 02A 投影 PASS；`go build ./...` PASS；`go vet ./sub ./service ./database` PASS；`git diff --check` PASS。证据日志在 `tmp/v1-evidence/green_*.log`（忽略目录）。
 - 未发现产品失败或夹具错误，未弱化断言、未改生产逻辑。V1 绿灯终点 bundle 保存于 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v1-<最终短SHA>/`，包含以 `refs/heads/beacon8/sui100k-integration` 引用的完整分支 bundle 与 `git bundle verify`/SHA256 校验记录。
 - 未测：真实协议流量、5 万/10 万规模、Linux 安装/升级链路、前端构建、真实公网出口、全仓 `go test ./...`（均超出本轮 V1 范围或需额外环境）；未合入 main、未推送/发布/打标签。
+
+## V2/V3 联合候选首轮基线（8b89dd5）
+
+- 合并：干净起点 `c0d4043` 上按精确链核验并 `git merge --no-ff --no-edit 77e5b11763854ed25597e1a11c6ccaaa302edfd2`，合并提交 `8b89dd5c5ad4ccb7e61ed6d5f7cd711435e688eb`；2A/订阅祖先保留，无 sessions/dbadmin/02D。候选仍为联合候选，已有已知规模缺陷退回 data，不标记最终通过。
+- 新增：`service/integration_02b_egress_test.go`、`sub/integration_02c_usage_test.go`（独立于原单元测试；只使用回环自建 SOCKS/echo mock，不访问真实外部）。
+- 两库环境同上（SQLite 临时库 + 本树私有 Unix socket PG17 禁 TCP `tmp/v1pg/sock:55439`）；原始日志：`tmp/v1-evidence/v2v3_service_baseline.log`、`v3_sub_baseline.log`、`v3_sub_full_baseline.log`、`v3_sub_v1_baseline.log` 与 `v2_page.log`。
+
+### V2（02B 出口）结果
+
+- 正向通过（两库）：真实 `ImportService.Import` 两个受管用户 + `ClientService.Save` 未受管用户；GetConfig 出站/首条有效规则/重复构建不重复；地址页 `binding` 与手工 `split`/`reject`/优先级候选；冲突保存回滚（final 指向绑定出口、他用户规则引用绑定出口、规则点名绑定用户）、导入冲突整批回滚、删除仍绑定出口拒绝；改名保绑定、删除后同名重建与同 tag 出站重建不继承；`ReplaceServers` 单用户改地址不影响他人。真实回环核心路由：受管 A/B 分别经 mock SOCKS 出口得到 `EXIT-A`/`EXIT-B`，未受管共享 final `direct` 经本地 echo 得到 `DIRECT-ECHO`，`reject` 无数据；替换 B 地址后第二次启动核心实测 A→`EXIT-A`、B→`EXIT-C`。50 受管页 SQL=1（10 人=1），混合页 SQL=8 且条件用户保持 `split` 候选。
+- 独立复现红灯（两库，保留真实失败）：
+  1. `new` 带既有客户 ID 被接受，原名称被覆盖为 `iv2-id-hijack`，原绑定与用量仍挂在原 ID（身份/出口/用量劫持）。
+  2. `new` 带显式未用 ID `90001` 被接受并写入该主键。
+  3. 无 `route.final` 时删除默认 `direct` 后，首个剩余出站为独占绑定 `out-IV2DEF-001`，未受管用户地址解析落到该独占出口（隐式默认共享）。
+- 其余实测：`client.go` 与 `egress_binding_02b_test.go` 的已知 `-race` 由规划另交 data，本轮未重复排查、未改原断言。
+
+### V3（02C 用量）结果
+
+- 服务端两库通过：旧值 `30/40 + 70/80 → total 100/120 base 70/80`，旧列污染不覆盖，真实前端重置信号推进基线，`+7` 后当前 7/累计 107 历史 100；stats 提交失败错误传播、按稳定 ID 保留 pending，改名/同名重建失败重试后旧量不丢且不转给新 ID；`.suibak` 恢复（排除 stats 仍保留 `client_usage`）与绑定/序列恢复均通过。
+- 订阅独立用例 `TestIntegrationV3SubscriptionUsageCoherence`：验证管理读取、组/个人服务投影一致，旧列污染不覆盖，视图 `/sub/view/c/<code>` 的 `online_at` 来自 `client_usage`，正文与 Header 维持原协议不含流量。**基线 8b89dd5 上该用例通过但基于旧行为（纯用量变化触发重渲染）**；按最新合同，待精确订阅适配合入后将两处断言修正为“只变用量时热请求 Hits 增加且 Renders 不增加，正文/Header 不变”，并保留渲染依赖变化/过期/撤权首请求生效的既有断言。
+- 订阅整包基线：`go test ./sub -count=1` 仅旧断言 `TestSubscriptionBatchMatrixOnBothBackends` 双库 FAIL：组冷 SQL 10/100/1000 = `8/8/14`、个人 `7`，旧 `+5` 增长断言失败；原 V1 用例 `TestV1Integration*` 双库保持 PASS。旧测试未修改，等待授权合入精确订阅终点 53d9c7c 后复验。
+- 未测：sessions 身份采集/持久重放、5 万/10 万规模、真实协议/公网出口、Linux 安装/升级、前端构建；未合 main/未推送/未发布/未打标签。
+
+## 订阅 53d9c7c 合入复验（c9f2ba1）
+
+- 基线提交：`eb93f8408d73dbd687270fb01ea9c0e5196ecb81`（8b89dd5 上的 V2/V3 独立用例与首轮基线，保留 V2 三红灯与 V3 旧行为日志）。精确 `git merge --no-ff --no-edit 53d9c7cf3febcd5f4db0a803dd0cdc36ea2022f9` 得 `c9f2ba16fa0c8b42df78c393595d38ffe6b75c07`；父链 `35b5fae → 8594aca → 91caf81 → 53d9c7c` 与范围已核验，未引入 `35ecba9`/sessions/dbadmin，文档与 V1 测试保留。
+- 仅修订自己新增 `sub/integration_02c_usage_test.go` 的两处用量缓存契约：只变用量时 `Hits` 增加、`Renders` 不增加（两库实际 `0→2 / 2→2` 与 `2→4 / 4→4`），正文/Header 不变且不含流量；管理/组/个人投影与视图 `online_at` 实时更新；真实入站依赖变化触发首请求重渲染、撤权首请求失败仍保留。
+- 双库（SQLite + 私有 Unix socket PG17 禁 TCP）结果：
+  - `go test ./sub -count=1 -v`：**两库整包 PASS**，日志 `tmp/v1-evidence/v2v3_sub_full_after53d9c7c.log`；10/100/1000 组 SQL `8/8/14`、个人 `7`，有效期/续期/撤权/缓存/视图/V1/V3 全部通过。
+  - 定向 `-race`（V1、V3 独立、订阅 02C 缓存/投影、有效期）：**PASS**，日志 `v2v3_sub_race_after53d9c7c.log`。
+  - 服务端 V2/V3 独立套件：正向用例 PASS，三个 V2 缺陷复现仍 FAIL（两库实际值与上节一致），日志 `v2v3_service_after53d9c7c.log`；既有 02B/02C 服务与 database 定向用例双库 PASS。
+- 结论：订阅侧 53d9c7c 复验通过；整体候选仍因 data 三项缺陷未通过，未放行；未测项同前（真实公网/协议外联、5 万/10 万规模、Linux 安装升级、前端构建、sessions 06A 采集/持久重放）。
+
+## V2 三项返修候选 2a298d1 合入（联合候选终点，待决）
+
+- 合入前 `HEAD=189ae2f3d002a90cb87d89b3cfcce897713e5187` 干净且为 `c9f2ba1` 后代（仅本树独立 V3 用例契约修正与文档增量）。精确 `git merge --no-ff --no-edit 2a298d1aa11cb2d8c21590817a15eaa1832be9d5`（合并提交 `c509cbb3d12eed79b612955939743bb4e6c4ea47`）。链 `77e5b11 → 35ecba9（02D 初版）→ 266d44d → a192adb → 2a5c28f → b981e2b → b0fec64 → 2a298d1` 逐父核验；仅授权范围，无 sessions/dbadmin/其他 data SHA。
+- 三项 V2 红灯实际值对比（SQLite 与 PG 一致）：
+  - `new` 带已有 id：旧实现接受并覆盖原客户名 `IV2ID-001`→`iv2-id-hijack`、保留原 binding outbound=2 与 usage total_up=50；现在拒绝携带非零 id，原客户/绑定/用量不变。
+  - `new` 带未用 id=90001：旧实现落库 id=90001；现在拒绝且无行。
+  - 无 final 删除 direct 隐式默认：旧实现使未受管 `iv2-loose` 落到独占绑定 `out-IV2DEF-001`（reason=final）；现在拒绝删除（隐式默认守卫），无泄漏。
+- 复验（两库隔离）：V2/V3 独立 service 用例全部 PASS（含真实回环核心路由、ReplaceServers 后再次路由、50/10 绑定页 SQL=1、混合页 SQL=8 保留 split、排除 stats 恢复绑定/usage/序列）；订阅整包 `go test ./sub` 两库 PASS（V1 旧库回归、V3 契约修正后 hits 增加/renders 不变、02C/有效期/续期/撤权/缓存/视图均通过；SQL 8/8/14，个人 7）；service 三组 -race 定向 PASS 且无 maintenance SQL 干扰；相关既有 service 02B/02C 与 database 定向通过（除下项）。
+- 新增失败证据：`database` 旧用例 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes` 在 SQLite/PG 均报 `only renamed alice should be bound, got []`（新预检在无 final 时把首个出站 out-alice 当隐式默认而抑制绑定）。属 data 待修补的缺省 final 首项顺序/预检语义；未改测试/生产代码，保留日志 `tmp/v1-evidence/v2_candidate_database_existing.log`。
+- 02D 仅按新授权引入，隔离临时库复验既有迁移基础、双向 round-trip、排除 stats、损坏/中断回滚、01F 晚失败序列回滚全部 PASS（日志 `v2_candidate_02d_isolated.log`）；35ecba9 安全返修未完，不能宣称迁移验收通过；未接管理入口、未在非临时库迁移。
+- 当前候选完整分支 bundle 位于 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v2-candidate-<最终短SHA>/`（refs/heads/beacon8/sui100k-integration，`git bundle verify` + 克隆 + SHA256 见 `VERIFY.txt`）。
+- 未测/遗留：缺省 final 首项顺序、无 route、干跑/实际一致性另待 data 修补；06A 未接入；sessions/dbadmin/02D 管理入口未接；真实公网/协议外联、5 万/10 万规模、Linux 安装升级、前端构建、全仓测试未做。候选不自动放行，未合 main/未推送/未发布/未打标签。
+
+## V2 收口候选 dd4844e 合入与最终联测
+
+- 起点 `2d0a741544932c08cb08d5b5d9d3ecae186cc080`；精确 `git merge --no-ff --no-edit dd4844e5e6708e6a3ea90913369424377fefb391`（直父 `2a298d1aa11cb2d8c21590817a15eaa1832be9d5`），合并提交 `b15802d9e5ceeefd08ea1a0ba1074675e9119bc2`；单提交范围已核验，无未授权分支/提交合并。
+- 原失败与修正：合入 dd4844e 前后双库均复现 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes` 在 `egress_binding_test.go:191` 失败 `only renamed alice should be bound, got []`（`tmp/v1-evidence/v2_final_original_failure.log`、`v2_final_after_dd_failure.log`）。定位为夹具漏显式 `final=direct`，仅在该正例路由恢复 final，独立提交 `bafd666`，修正后双库 PASS（`v2_final_fixed_fixture.log`）；`TestEgressBindingPreflightRejectsImplicitDefaultOutbound` 反例及显式共享 final/前置拒绝保持 PASS，未改期望/生产。
+- 新增验证 `TestIntegrationV2DeterministicDefaultAfterOutboundUpdate`（提交 `e0eb580`，仅追加于 `service/integration_02b_egress_test.go`）：双库验证真实编辑首项出站（PG 新 tuple）后最低 id 仍为首项，未受管默认、地址页与有效配置/端口一致，双库 PASS（`v2_final_order_update.log`）。
+- 两库结果：`./database` 整包 PASS（仅门控 `TestDataScaleSynthetic` SKIP；含旧样本升级、复合键恢复、预检正反例、02D 隔离迁移基础/回滚/序列）；`./service` V1–V3 联测 + 02B/02C 定向 + dd4844e 默认出口/空 route/dry-run 一致/异常批次全部 PASS；`./sub` 整包 PASS（V1 旧库回归、V3 契约、订阅 02C/有效期/续期/授权/缓存/视图，SQL 8/8/14、个人 7）；`go build ./...`、`go vet`、`git diff --check` PASS。日志 `tmp/v1-evidence/v2_final_*.log`。
+- 当前候选完整分支 bundle：`/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v2-final-<最终短SHA>/`（`s-ui-custom.bundle`、`VERIFY.txt`，分支引用/SHA256/verify/克隆核验）；工作区干净。
+- 未测/不放行：06A 未接入；02D 安全（35ecba9）与 dbadmin 不放行；02D 仅隔离临时库基础复验，未接管理入口/未迁移真实库；真实公网/协议外联、5 万/10 万规模、Linux 安装升级、前端构建、全仓测试未做；未合 main/未推送/未发布/未打标签。
+
+## V3 02C×06A×09 跨层联测（合入 6998f0a）
+
+- 父链/范围核验：起点 `4f0bd8d` 干净；目标 `6998f0a` 直父 `a7cff64`，链 `150d530 → a44dea2 → ab0ae69 → 8a07ce0 → a3c3612 → 74e1e43 → 4ecf240 → 0331ee1 → a7cff64 → 6998f0a`；相对 V1 仅 sessions 写区，无 V2 交集；`git merge --no-ff --no-edit 6998f0a` 得 `0ed3fd5`，无冲突/未合其他分支。
+- 新增 `service/integration_06a_identity_test.go`（提交 `1df4aa5`，唯一新增文件；未改生产/原测试/不加队列）：使用真实 DB 稳定 ID 与 `GetConfig` 有效配置，测试内显式 `Core.SetClientIdentities`（legacy 故意不映射）交给本机真实 VLESS TCP 回环核心，配合非对称行回显（3/4 字节）验证认证身份、旧会话、改名、删除同名重建、只读查询不消费、旧名/未标识流量不按名补账；批次在真实事务内调用 `ApplyClientUsageDelta`（`SampledAt` ms→秒接缝换算），回滚不增且不 ACK、同 Instance/ID/payload 重读一致、提交后 ACK、新字节下一批、重复 ACK 不吞量、已删无孤儿/无同名转移；另用独立核心/tracker 验证旧 `SaveStats/GetStats` 与新模式不共吃窗口。
+- 双库实测（临时 SQLite + 私有 Unix socket PG17 禁 TCP）：两个 V3 用例两库 PASS；定向 service（含 09/动态限速/02C/V2/V3 联测）、core（VLESS TCP/smux、06A 守恒/边界/恢复/面板隔离）与 `core/usersession`、`sub` 整包 PASS；三组定向 `-race` PASS 无 DATA RACE；`go build ./...`、`go vet`、`git diff --check` PASS。日志 `tmp/v1-evidence/v3_*.log`。
+- 明确未接线/未测：05 身份快照生产同步、06B `SaveStats` 批次消费与持久 ACK 账本、09 按 ID 连接/IP/限速与 API 前端按页接线、持久队列/核心重启未确认窗口、其他协议逐一真实握手、真实外联/大规模型/Linux 安装升级/前端构建/全仓测试均未做；不放行 06A 生产启用、02D 安全或 dbadmin。完整分支 bundle 见 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v3-06a-<最终短SHA>/`（`VERIFY.txt` 记录 verify/list-heads/SHA256）。

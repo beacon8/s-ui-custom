@@ -283,6 +283,7 @@ func (s *InboundService) GetProxyProtocolPolicies(db *gorm.DB) (map[uint16]core.
 
 func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, initUserIds string, hostname string) error {
 	var err error
+	plan := coreApplyPlanFrom(tx)
 
 	switch act {
 	case "new", "edit":
@@ -329,7 +330,9 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			return err
 		}
 
-		if corePtr.IsRunning() {
+		// Inside ConfigService.Save the core is never touched before commit:
+		// the planned operation is applied from the committed snapshot.
+		if plan == nil && corePtr.IsRunning() {
 			if act == "edit" {
 				err = corePtr.RemoveInbound(oldTag)
 				if err != nil && err != os.ErrInvalid {
@@ -362,7 +365,6 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 				}
 			}
 		}
-
 		err = util.FillOutJson(&inbound, hostname)
 		if err != nil {
 			return err
@@ -391,13 +393,18 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 		if err != nil {
 			return err
 		}
+		if plan != nil {
+			plan.addInboundUpsert(inbound.Id, oldTag)
+		}
 	case "del":
 		var tag string
 		err = json.Unmarshal(data, &tag)
 		if err != nil {
 			return err
 		}
-		if corePtr.IsRunning() {
+		if plan != nil {
+			plan.addInboundDelete(tag)
+		} else if corePtr.IsRunning() {
 			err = corePtr.RemoveInbound(tag)
 			if err != nil && err != os.ErrInvalid {
 				return err
@@ -539,6 +546,14 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 	return usersJson, nil
 }
 
+func (s *InboundService) renderInboundConfig(db *gorm.DB, inbound *model.Inbound) ([]byte, error) {
+	inboundJson, err := inbound.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	return s.addUsers(db, inboundJson, inbound.Id, inbound.Type)
+}
+
 func (s *InboundService) addUsers(db *gorm.DB, inboundJson []byte, inboundId uint, inboundType string) ([]byte, error) {
 	if !s.hasUser(inboundType) {
 		return inboundJson, nil
@@ -613,61 +628,35 @@ func (s *InboundService) enabledClientNames(tx *gorm.DB, inboundId uint) (map[st
 	return keep, nil
 }
 
+// UpdateInboundsUsers registers a committed post-commit core apply for the
+// changed inbounds. Inside ConfigService.Save the transaction's plan collects
+// it and nothing touches the core before commit. A direct caller (cron reset,
+// manual traffic reset) passes database.GetDB() after its own commit and gets
+// a narrow versioned transaction plus post-commit publish.
 func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
-	// Held for the whole loop below, which interleaves DB queries with core
-	// calls. Re-reading the instance after each query would let a restart
-	// swap the box mid-loop; a nil here just means the core is down.
-	box := corePtr.GetInstance()
-	if box == nil {
+	if len(ids) == 0 {
 		return nil
 	}
-	var inbounds []*model.Inbound
-	// A disabled inbound is not in the core, and re-adding it here would turn it back on
-	err := tx.Model(model.Inbound{}).Preload("Tls").Where("id in ? AND enable = ?", ids, true).Find(&inbounds).Error
+	if plan := coreApplyPlanFrom(tx); plan != nil {
+		plan.addInboundUsers(ids)
+		return nil
+	}
+	handle, err := RunCoreApplyTx(CoreApplyRequest{InboundIDs: ids, IdentityChanged: true}, nil)
 	if err != nil {
 		return err
 	}
-	for _, inbound := range inbounds {
-		inboundConfig, err := inbound.MarshalJSON()
-		if err != nil {
-			return err
-		}
-		inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
-		if err != nil {
-			return err
-		}
-
-		handled, err := corePtr.UpdateInboundUsers(inboundConfig)
-		if err != nil {
-			return err
-		}
-		if handled {
-			// Disconnect only users no longer enabled on this inbound
-			keep, err := s.enabledClientNames(tx, inbound.Id)
-			if err != nil {
-				return err
-			}
-			closed := box.SessionTracker().CloseByInboundUsers(inbound.Tag, keep)
-			cut := corePtr.CloseInboundUserSessions(inbound.Tag, keep)
-			logger.Debug("updated users of inbound ", inbound.Tag, " in place, closed ", closed, " stale connections and ", cut, " sessions")
-			continue
-		}
-
-		// Fallback: full restart for protocols without in-place user updates
-		err = corePtr.RemoveInbound(inbound.Tag)
-		if err != nil && err != os.ErrInvalid {
-			return err
-		}
-		box.SessionTracker().CloseByInbound(inbound.Tag)
-		err = corePtr.AddInbound(inboundConfig)
-		if err != nil {
-			return err
-		}
+	result := PublishCoreApply(handle)
+	if result.State == "failed" {
+		return common.NewError(result.Error)
 	}
 	return nil
 }
 
 func (s *InboundService) RestartInbounds(tx *gorm.DB, ids []uint) error {
+	if plan := coreApplyPlanFrom(tx); plan != nil {
+		plan.addRestartInbounds(ids)
+		return nil
+	}
 	box := corePtr.GetInstance()
 	if box == nil {
 		return nil

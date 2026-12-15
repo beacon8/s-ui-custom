@@ -326,7 +326,7 @@ func groupTitle(group *model.SubscriptionGroup) string {
 
 func (s *SubHandler) customerBoot(c *gin.Context, batch *service.SubscriptionBatchData, linksByClient map[uint][]string) *customerGroupBoot {
 	base := s.subBase(c)
-	now := time.Now().Unix()
+	now := subscriptionNowUnix()
 	group := batch.Group
 	clients := batch.Clients
 	members := batch.Members
@@ -410,7 +410,7 @@ func (s *SubHandler) groupView(c *gin.Context) {
 	clients := batch.Clients
 	members := batch.Members
 	base := s.subBase(c)
-	now := time.Now().Unix()
+	now := subscriptionNowUnix()
 	snapshot := newSubscriptionRenderSnapshot(batch, 0)
 	env := newSubscriptionRenderEnv(snapshot.settings)
 	linksByClient := s.GroupSubService.linksByClient(snapshot, env.memo)
@@ -473,7 +473,7 @@ func (s *SubHandler) groupMemberData(c *gin.Context) {
 		return
 	}
 	base := s.subBase(c)
-	now := time.Now().Unix()
+	now := subscriptionNowUnix()
 	subURL, _ := service.MemberSubscriptionLink(base, selected)
 	snapshot := newSubscriptionRenderSnapshot(batch, client.Id)
 	if len(snapshot.clients) == 0 {
@@ -506,7 +506,7 @@ func (s *SubHandler) clientView(c *gin.Context) {
 		s.renderViewError(c, 404, "订阅不存在或链接已失效")
 		return
 	}
-	batch, err := service.LoadSubscriptionMemberBatch(database.GetDB(), member)
+	batch, err := service.LoadSubscriptionMemberBatchAt(database.GetDB(), member, subscriptionNowUnix())
 	if err != nil {
 		s.renderViewError(c, 404, "订阅不存在、已被撤销或用户已禁用")
 		return
@@ -519,7 +519,7 @@ func (s *SubHandler) clientView(c *gin.Context) {
 	item := snapshot.clients[0]
 	client := item.Client
 	base := s.subBase(c)
-	now := time.Now().Unix()
+	now := subscriptionNowUnix()
 	subURL, _ := service.MemberSubscriptionLink(base, member)
 	env := newSubscriptionRenderEnv(snapshot.settings)
 	links := s.GroupSubService.SubService.renderSnapshotLinks(client, item.Links, snapshot.settings.ShowInfo, env.memo)

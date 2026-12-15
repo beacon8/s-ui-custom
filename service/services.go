@@ -62,6 +62,7 @@ func (s *ServicesService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 
 func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 	var err error
+	plan := coreApplyPlanFrom(tx)
 
 	switch act {
 	case "new", "edit":
@@ -78,17 +79,19 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
-		if corePtr.IsRunning() {
+		var oldTag string
+		if act == "edit" {
+			err = tx.Model(model.Service{}).Select("tag").Where("id = ?", srv.Id).Find(&oldTag).Error
+			if err != nil {
+				return err
+			}
+		}
+		if plan == nil && corePtr.IsRunning() {
 			configData, err := srv.MarshalJSON()
 			if err != nil {
 				return err
 			}
 			if act == "edit" {
-				var oldTag string
-				err = tx.Model(model.Service{}).Select("tag").Where("id = ?", srv.Id).Find(&oldTag).Error
-				if err != nil {
-					return err
-				}
 				err = corePtr.RemoveService(oldTag)
 				if err != nil && err != os.ErrInvalid {
 					return err
@@ -104,13 +107,18 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
+		if plan != nil {
+			plan.addServiceUpsert(srv.Id, oldTag)
+		}
 	case "del":
 		var tag string
 		err = json.Unmarshal(data, &tag)
 		if err != nil {
 			return err
 		}
-		if corePtr.IsRunning() {
+		if plan != nil {
+			plan.addServiceDelete(tag)
+		} else if corePtr.IsRunning() {
 			err = corePtr.RemoveService(tag)
 			if err != nil && err != os.ErrInvalid {
 				return err
@@ -127,6 +135,10 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 }
 
 func (s *ServicesService) RestartServices(tx *gorm.DB, ids []uint) error {
+	if plan := coreApplyPlanFrom(tx); plan != nil {
+		plan.addRestartServices(ids)
+		return nil
+	}
 	if !corePtr.IsRunning() {
 		return nil
 	}

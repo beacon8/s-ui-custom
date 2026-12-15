@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -18,7 +19,7 @@ type OutboundService struct{}
 func (o *OutboundService) GetAll() (*[]map[string]interface{}, error) {
 	db := database.GetDB()
 	outbounds := []*model.Outbound{}
-	err := db.Model(model.Outbound{}).Scan(&outbounds).Error
+	err := db.Model(model.Outbound{}).Order("id ASC").Scan(&outbounds).Error
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +47,7 @@ func (o *OutboundService) GetAll() (*[]map[string]interface{}, error) {
 func (o *OutboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 	var outboundsJson []json.RawMessage
 	var outbounds []*model.Outbound
-	err := db.Model(model.Outbound{}).Scan(&outbounds).Error
+	err := db.Model(model.Outbound{}).Order("id ASC").Scan(&outbounds).Error
 	if err != nil {
 		return nil, err
 	}
@@ -62,6 +63,7 @@ func (o *OutboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 
 func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 	var err error
+	plan := coreApplyPlanFrom(tx)
 
 	switch act {
 	case "new", "edit":
@@ -70,16 +72,50 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
-
-		var oldTag string
+		outbound.Type = strings.TrimSpace(outbound.Type)
+		outbound.Tag = strings.TrimSpace(outbound.Tag)
+		if outbound.Type == "" || outbound.Tag == "" {
+			return common.NewError("outbound type and tag are required")
+		}
+		if act == "new" && outbound.Id != 0 {
+			return common.NewError("new outbound must not carry an id; use edit to change an existing outbound")
+		}
+		var existing model.Outbound
+		oldTag := ""
 		if act == "edit" {
-			err = tx.Model(model.Outbound{}).Select("tag").Where("id = ?", outbound.Id).Find(&oldTag).Error
-			if err != nil {
+			if err = tx.Where("id = ?", outbound.Id).First(&existing).Error; err != nil {
+				return common.NewErrorf("outbound #%d not found", outbound.Id)
+			}
+			oldTag = existing.Tag
+		}
+		// Check tag uniqueness and managed binding invariants before touching
+		// the running core or the database, so a rejected change has no side
+		// effect.
+		tagQuery := tx.Model(&model.Outbound{}).Where("tag = ?", outbound.Tag)
+		if act == "edit" {
+			tagQuery = tagQuery.Where("id != ?", outbound.Id)
+		}
+		var tagCount int64
+		if err = tagQuery.Count(&tagCount).Error; err != nil {
+			return err
+		}
+		if tagCount > 0 {
+			return common.NewErrorf("outbound tag %q is already in use", outbound.Tag)
+		}
+		if act == "edit" {
+			if err = validateManagedOutboundChange(tx, existing, outbound, outbound.Tag != existing.Tag); err != nil {
+				return err
+			}
+			if err = validateNoBoundImplicitDefaultAfterChange(tx, 0, &outbound); err != nil {
+				return err
+			}
+		} else {
+			if err = validateNoBoundImplicitDefaultAfterChange(tx, 0, nil); err != nil {
 				return err
 			}
 		}
 
-		if corePtr.IsRunning() {
+		if plan == nil && corePtr != nil && corePtr.IsRunning() {
 			configData, err := outbound.MarshalJSON()
 			if err != nil {
 				return err
@@ -100,15 +136,48 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
+		if plan != nil {
+			plan.addOutboundUpsert(outbound.Id, oldTag)
+		}
 	case "del":
 		var tag string
 		err = json.Unmarshal(data, &tag)
 		if err != nil {
 			return err
 		}
-		if corePtr.IsRunning() {
+		var existing model.Outbound
+		loadErr := tx.Where("tag = ?", tag).First(&existing).Error
+		if loadErr != nil && !errors.Is(loadErr, gorm.ErrRecordNotFound) {
+			return loadErr
+		}
+		if loadErr == nil {
+			// A managed exclusive outbound must not be deleted out from under its
+			// authenticated client: removing it would silently fall that client
+			// through to the default/final outbound. Refuse before touching the
+			// running core or the database; the operator must rebind or delete
+			// the client first.
+			var bound int64
+			if err = tx.Model(&model.ClientEgressBinding{}).
+				Where("outbound_id = ?", existing.Id).Count(&bound).Error; err != nil {
+				return err
+			}
+			if bound > 0 {
+				return common.NewErrorf("outbound %q is exclusively bound to %d client(s); rebind or delete the client before deleting the outbound", tag, bound)
+			}
+			if err = validateNoBoundImplicitDefaultAfterChange(tx, existing.Id, nil); err != nil {
+				return err
+			}
+		}
+		if plan != nil {
+			plan.addOutboundDelete(tag)
+		} else if corePtr != nil && corePtr.IsRunning() {
 			err = corePtr.RemoveOutbound(tag)
 			if err != nil && err != os.ErrInvalid {
+				return err
+			}
+		}
+		if loadErr == nil {
+			if err = deleteBindingForOutboundTx(tx, existing.Id); err != nil {
 				return err
 			}
 		}

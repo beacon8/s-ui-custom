@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/util/common"
 )
 
@@ -37,10 +38,10 @@ type OutboundAddress struct {
 	// Reason is one of rule/final/direct/selector/urltest/split/reject/
 	// missing-outbound/no-address/unbound; it says what the resolver could
 	// actually prove, not what the traffic was measured to do.
-	Reason    string              `json:"reason,omitempty"`
-	RuleIndex int                 `json:"ruleIndex"` // -1 when no single rule applies
-	Final     bool                `json:"final,omitempty"`
-	Rule      json.RawMessage     `json:"rule,omitempty"`
+	Reason     string              `json:"reason,omitempty"`
+	RuleIndex  int                 `json:"ruleIndex"` // -1 when no single rule applies
+	Final      bool                `json:"final,omitempty"`
+	Rule       json.RawMessage     `json:"rule,omitempty"`
 	Candidates []OutboundCandidate `json:"candidates,omitempty"`
 }
 
@@ -69,15 +70,33 @@ func (s *OutboundAddressService) GetOutboundAddresses(users []string) (*Outbound
 		return response, nil
 	}
 
-	raw, err := (&ConfigService{}).GetConfig("")
+	// Bound users resolve straight from (client_egress_bindings, outbounds)
+	// in two bounded queries: no full core config build and no route scan.
+	addresses, err := loadBindingAddresses(database.GetDB(), users)
 	if err != nil {
-		return nil, common.NewError("cannot read the effective config: ", err)
+		return nil, common.NewError("cannot read exclusive bindings: ", err)
 	}
-	var parsed egressRouteConfig
-	if err := json.Unmarshal(*raw, &parsed); err != nil {
-		return nil, common.NewError("cannot parse the effective config: ", err)
+	remaining := make([]string, 0)
+	for _, user := range users {
+		if _, ok := addresses[user]; !ok {
+			remaining = append(remaining, user)
+		}
 	}
-	response.Users = resolveOutboundAddresses(parsed, users)
+	if len(remaining) > 0 {
+		raw, err := (&ConfigService{}).GetConfig("")
+		if err != nil {
+			return nil, common.NewError("cannot read the effective config: ", err)
+		}
+		var parsed egressRouteConfig
+		if err := json.Unmarshal(*raw, &parsed); err != nil {
+			return nil, common.NewError("cannot parse the effective config: ", err)
+		}
+		resolved := resolveOutboundAddresses(parsed, remaining)
+		for _, user := range remaining {
+			addresses[user] = resolved[user]
+		}
+	}
+	response.Users = addresses
 	return response, nil
 }
 

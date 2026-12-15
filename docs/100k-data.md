@@ -39,6 +39,180 @@
 - 服务测试断言热路径 SQL 不含 `json_each` / `jsonb_array_elements` / `clients.inbounds`；入站编辑用 GORM SQL 记录器断言 `UPDATE clients` 为 0。
 - 未测：真实 10 万全量规模下的投影耗时/内存与核心重载成本（留待 02 文档后续规模记录与 11 综合验证）；sub 端到端接线待集成。
 
+## 02B 受管客户与独占出口绑定
+
+状态：已实现并本地提交，SQLite 与临时 PG17 定向测试通过。
+
+### 结构与迁移
+
+- 新表 `client_egress_bindings(client_id PK, outbound_id UNIQUE, created_at)`：两端均为稳定主键，不按名称/tag/地址猜测。PG 显式 FK `ON DELETE CASCADE`，SQLite 触发器校验两端存在并随父行删除。
+- 旧库迁移 `PreflightEgressBindings` / `backfillEgressBindings`（标记 `settings.migration_02b_client_egress_bindings`）只认领同时满足以下证据的导入项：
+  1. `import_batches.result` 中的稳定 `clientId` 与当前客户端 ID 存在（改名保留，删除后同名新建不继承）；
+  2. 对应 outbound 仍存在且不是 direct/block，未被其他客户端绑定；
+  3. 实际 stored config 规则中该用户的第一个路由/拒绝规则是简单 `auth_user == [当前用户名]` 且 `outbound` 指向该出站；该出站没有被其他用户/条件规则共享；
+  4. 对同一出站的多条声明立即判为冲突。
+- 手工、共享、条件分流、优先级冲突、证据不足、已删除后同名新建均保持旧路由不变，写入 `settings.migration_02b_conflicts` 与 `PreflightDataMigration` 报告（含对象 ID、关联 ID、冲突类型、数量），不猜绑定、不静默丢弃。
+- 已确认绑定的旧自动规则从 stored config 移除；受管规则在 `GetConfig`/`prospectiveConfig` 构建时按 binding 重新插入到 leading `sniff`/`hijack-dns` 之后，保持原自动/手工相对优先级。管理端整份 config 保存时 `stripManagedRouteRules` 去除已有受管规则再存储，构建两次不重复生成。
+
+### 服务路径
+
+- `service/import_nodes.go`：dry-run 无写入；提交事务内 `CreateImportBindings` 与 clients/outbounds/ subscriptions/audit 同事务创建，失败整体回滚；重放/失败后 reapply 不二次创建绑定；`verifyBatchData` 改为核验 binding。
+- `service/client.go`：改名不改变 binding（ID 稳定，生成规则自动采用新名）；删除客户端清理 binding，并只删除未被其他 binding、手工规则或 `route.final` 引用的独占出站；手工/共享出站保留。
+- `service/outbounds.go`：显式删除仍被独占绑定的出站会在任何核心副作用之前拒绝并返回明确错误（先换绑或删除客户），避免仍可认证客户落到默认/final 出口；客户端删除后才允许清理无共享/手工引用出站。未绑定手工出站仍可删除；同 tag 重建得到新 ID，不继承旧绑定；`ReplaceServers` 保持 outbound ID/binding 不变。
+- `service/outbound_address.go`：绑定客户按页批量从 `clients JOIN client_egress_bindings JOIN outbounds` 取地址（50 人 1 条 SQL，不构建完整配置、不扫描规则）；混合页仅未绑定用户走原 `GetConfig` + 规则分析，绝不给未确认对象打绑定标记。新增 `Reason="binding"`；前端已有字段不变，但前端详情文案对 `binding` 的本地化映射待集成（未改 frontend）。
+- 手工规则决策保持一致（未绑定用户仍由原 `resolveOutboundAddresses` 解析）。
+
+### 验证（SQLite + PG17 私有 socket）
+
+- `database/egress_binding_test.go`：旧样本升级后 alice(1)->out-alice(20) 唯一绑定；stored config 移除已证自动规则、保留手工规则；有效配置规则顺序 leading 2 + managed 1 + manual 1；第二次升级/重启不重复；冲突样本覆盖改名按稳定 ID 绑定、hand‑book/条件分流/共享出口/删除后同名新建分别列出 `manual_route_preserved`、`conditional_or_priority_conflict`、`outbound_shared`、`client_missing_or_reused`，规则原样保留。
+- `service/egress_binding_02b_test.go`：导入 dry-run 0 绑定；重放不增行；apply 失败只留一份 committed binding，reapply 完成不二次创建；独占冲突事务回滚、DB 唯一约束拒绝重复 outbound；改名、出站改 tag、ReplaceServers 换 IP、客户端删除（手工引用保留出站 vs 无引用删除出站）、显式删除出站后同 tag 重建不继承；50/60 绑定页查询 SQL 数 10 规则与 3000 规则相同且不查 inbounds/tls/services/endpoints；混合页未绑定用户不误标 binding。
+- 未测：50k/100k 绑定规模耗时与内存、核心全量重载成本（留待规模与 11 综合）；前端 `binding` 文案待集成。
+
+## 02C 配置与用量分离
+
+状态：已实现并本地提交，SQLite 与 PG17 定向测试通过。
+
+### 结构与迁移
+
+- 新表 `client_usage(client_id PK, total_up, total_down, base_up, base_down, online_at, cycle)`：64 位生命周期累计 `Total`、周期基线 `Base`，当前周期 = `Total - Base`；`Cycle` 记录重置次数；`online_at` 保留原秒单位。
+- 旧库回填 `InspectClientUsage`/`backfillClientUsage`（标记 `settings.migration_02c_client_usage`）：`TotalUp = old.total_up + old.up`、`BaseUp = old.total_up`（下行同理），保留 `online_at`；负数与 int64 溢出判为 preflight error（对象 ID/类型/数量），不写标记。重复迁移用 `ON CONFLICT DO NOTHING`，即使标记丢失也不会把历史再加一次。
+- 旧 `clients.up/down/total_up/total_down/online_at` 不再作为在线写入源：客户端保存 `Omit` 这些列；统计只写 `client_usage`。
+
+### 服务路径
+
+- `service/stats.go:SaveStats`：在从核心 drain 之前抓取 `client_id/name` 快照；落库按稳定 client ID 通过 `database.ApplyClientUsageDelta` 原子 upsert/累加，改名后仍记到原 ID，删除后同名新建不会被旧快照计费。保留 `pendingStats` 失败保留/合并语义。测试 seam `afterStatsDrainHook` 用于模拟 drain→write 之间改名与删除重建。
+- `service/client.go`：新建/导入/批量创建写 `client_usage` 零行；编辑表单不覆盖计数；识别旧前端显式重置按钮（`up=0/down=0` 且 `totalUp/totalDown` 高于基线）后由 DB 原子 `base=total, cycle+1`，保留并发新增流量；未传值/零值且无重置信号不会清流量。
+- 到期/禁用 `DepleteClients` 改用 `client_usage` 当前周期判定；周期重置 `ResetClients` 用 `ResetClientUsage` 推进基线；全局重置 `ResetAllClientsTraffic` 原子推进全部基线并重新启用禁用客户/更新审计；延迟启动仅改期限字段，不改用量政策。
+- 删除客户端/入站/订阅联动清理 `client_usage`；`ClientService.Get/GetAll`、汇总 `ServerService.GetDatabaseInfo`、`LoadSubscriptionClientProjection` 投影旧 API 字段：`up/down = 当期`，`total_up/total_down = 历史(基线)`，`online_at` 来自 usage；管理端/API 读取保持一致。
+- 保留限额、到期、禁用、延迟启动政策不变；并发记账/重置原子性由数据库单条 UPDATE/UPSERT 保证。
+
+### 验证（SQLite + PG17 私有 socket）
+
+- `database/usage_migration_test.go`：旧样本两库回填 alice `up=30,down=40,total_up=70,total_down=80` → `Total=100/120, Base=70/80, online_at` 保留；旧 API 投影仍为当期 30/40、历史 70/80；首页汇总 100/120；重置后 `+7` 得累计 107/基线 100/投影当期 7；删除 02C 标记后重跑不重复加历史；负数/溢出 preflight 报 `negative_counter`/`counter_overflow` 且不写标记。
+- `service/client_usage_02c_test.go`：零值/未传不误清、显式重置与重置后 +7；drain 快照后改名仍记原客户端、删除后同名新建零流量；4 并发 worker 记账+重置后累计精确等于总和、周期数正确、重启后读取一致；`DepleteClients` 按 usage 而非旧列判定；订阅批量投影携带相同用量字段。
+- `service/client_reset_test.go`/`client_reset_all_test.go` 旧测试已更新为验证 `client_usage` 与投影。
+- 未测/遗留：当前 `SaveStats` 每周期抓取全量 `id/name` 快照，10 万活跃规模需由阶段 06 的稳定 ID 采集/批量持久化替换（本阶段只保证 DB 端按 ID 入账与改名/同名复用安全）；异常退出窗口仍待 06 解决。SQLite 并发测试为小规模定向，不代表 10 万吞吐。
+
 ## 后续步骤
 
-02B 独占出口绑定、02C 用量、02D 跨库迁移见后续提交与下文更新。
+02D 跨库迁移见后续提交与下文更新。
+
+### 02B 审核返修：受管出站删除安全（独立提交）
+
+- 复现：旧实现先 `corePtr.RemoveOutbound(tag)` 再清理 binding/outbound；配置有 `route.final="direct"` 时，仍可认证的受管客户会回落到默认 direct，无阻断。`TestExplicitOutboundDeleteAndRecreateDoesNotInheritBinding` 已改为先断言拒绝：错误包含 `exclusively bound`、事务回滚后 outbound/binding/有效配置字节不变、地址快捷查询仍为该客户独占出口；再经删除客户的安全路径清理，随后同 tag 重建无绑定/无受管路由，未绑定手工出站仍可删除。双库通过。
+
+### 02B 审核返修：配置保存校验与 route.final/共享出口（独立提交）
+
+- 修复 `validateBindingsAgainstManualRules` 曾把整份 config 误当 `route.rules` 解码、且只检查 sniff/hijack 前缀导致永远无法命中 route/reject 的问题：现在解析 `config.route.rules` 与 `route.final`，在事务内拒绝以下变更并回滚：`route.final` 指向独占绑定出站、其他用户手工规则引用独占出站 tag、手工/逻辑规则显式点名独占客户、移动/修改/部分删除生成的受管规则块。拒绝时返回明确错误，stored 与有效配置保持原样。
+- `stripManagedRouteRules` 要求受管规则块完整且紧接 sniff/hijack-dns 前缀，检测重复/缺失/被移动到手工规则之后；不再静默重排或丢弃操作者规则。合法全局手工规则（domain 等）与其他未绑定用户规则仍保留。
+- 迁移预检 `ExclusiveRouteRule` 增加 `route.final` 检查（final 占用专属 tag 判 `outbound_shared`），保留受管前条件拒绝/优先级冲突 `route_override` / `conditional_or_priority_conflict`；测试 `TestEgressBindingPreflightRejectsSharedFinalAndEarlierReject` 与 `TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound` 双库通过。客户端删除时若存在旧手工引用仍保守保留出站（测试改为直接构造历史配置行以覆盖该路径）。
+
+### 02B 审核返修：规则索引与批量清理（独立提交）
+
+- 预检先构建一次 `RouteIndex`：每条规则只解码/摘要一次，建立 `simpleByUID`、`simpleByTag`、`tagComplex`、全局/复杂规则索引；每个导入项查询为 O(1) 加少量复杂规则评估，不再对每条导入项重复遍历解码全规则。`Exclusive` 同时检查 `route.final` 共享、受管前条件/拒绝规则、多用户/条件规则共享出站；无法证明的保持手工并报告。
+- `backfillEgressBindings` 删除规则改为预计算索引集合（O(R+B)），插入 binding 去重按稳定对排序；`injectManagedRouteRules`/`stripManagedRouteRules` 用 pair map 单次解析规则，`validateBindingsAgainstManualRules` 用 bound user/tag map + 一次 auth_user 提取，避免规则×绑定嵌套。
+- `cleanupDeletedClientOutbounds` 改为按删除集合批量查询 outbounds、一次分组统计剩余 binding、一次解析 stored config 引用集合后批量删除，不再逐出站查询/解析配置。
+
+### 合成规模实测（隔离临时 SQLite / 临时 PG17 私有 socket，禁 TCP）
+
+样本为旧版 schema 直接造数：N 个客户端/等量独立 socks 出站/binding 候选、N 条简单自动路由 + 100 条全局手工规则、导入批次按 1000 条分组、每 100 个客户端多入站 `[2,1]`，配置字段为合成常量。命令：
+`SUI_DATA_SCALE=<n> [SUI_DB_TYPE=postgres SUI_TEST_PG_DSN=...] go test ./database -run TestDataScaleSynthetic -v -count=1`。
+环境：macOS arm64，Go 1.27.3，PostgreSQL 17.10（私有 socket），SQLite 本机库。计时为单次观测（不是 P95），未做真实外联。
+
+| 后端 | N | 造数 | 旧库升级(含 02A/02B/02C) | GetConfig 构建 | 配置字节 | 50 人地址页 | 页 SQL 数 | 1000 节点导入 dry-run | 探针后 HeapAlloc |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SQLite | 1,000 | 12ms | 22ms | 6ms | 0.38 MB | 0.18ms | 1 | 75ms | 21 MB |
+| SQLite | 10,000 | 81ms | 128ms | 46ms | 3.68 MB | 0.24ms | 1 | 262ms | 76 MB |
+| SQLite | 50,000 | 360ms | 1.16s | 212ms | 18.4 MB | 0.28ms | 1 | 1.13s | 255 MB |
+| SQLite | 100,000 | 712ms | 3.70s | 425ms | 36.8 MB | 0.26ms | 1 | 2.17s | 515 MB |
+| PG17 | 1,000 | 21ms | 89ms | 6ms | 0.38 MB | 0.36ms | 1 | 72ms | 17 MB |
+| PG17 | 10,000 | 127ms | 303ms | 50ms | 3.68 MB | 0.91ms | 1 | 284ms | 58 MB |
+| PG17 | 50,000 | 580ms | 2.06s | 240ms | 18.4 MB | 3.14ms | 1 | 1.21s | 253 MB |
+| PG17 | 100,000 | 1.30s | 5.23s | 479ms | 36.8 MB | 6.08ms | 1 | 2.36s | 712 MB |
+
+说明/未测：地址页 50 人查询恒为 1 条 SQL，不随规则数或绑定总数增长；config 构建仍为 O(绑定数+规则数) 且一次性输出 36MB 配置，10 万规模的核内配置加载/热重载未测；HeapAlloc 为探针结束后的 Go 堆快照，不等于进程 RSS 峰值；升级未覆盖真实 10 万用户原库的磁盘/WAL 与中断恢复；1000 节点 dry-run 含完整 sing-box 配置校验，2.36s 为合成配置校验成本，真实导入批量写仍需 03/06 优化。内部复杂逻辑/条件规则数量若很大时仍按候选-复杂规则评估，需在后续规模验证中监控。
+
+### 02C 审核返修：重试保留首次稳定 ID 与提交错误传播（独立提交）
+
+- `service/stats.go`：`SaveStats` 不再在 defer 中吞掉提交错误；拆出 `saveStatsDrained` 显式处理事务失败/提交失败并返回错误。待重试用量改为 `pendingUsage map[clientID]*pendingUserDelta`，首次排空时即按首次 identity 快照解析为稳定 ID；后续新排空按新快照解析，二者**按 client ID 分开合并**（只合并同一 ID 的改名用户，不按名称合并），历史统计行仍保留原排空名称。
+- 任一写入或提交失败时回滚事务并恢复合并后的 `pendingStats`/`pendingUsage`；成功后才清空并更新 onlineResources。`statsCommit` 为测试 seam 模拟 commit 错误。
+- 双库回归 `TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError`：首次排空写入后 commit 失败错误返回调用方且用量落库为 0、pending 保留 alice(100)/bob(200)；改名 alice（同 ID）、删除 bob 后同名重建（新 ID）、新增 charlie，下一轮新排空含新 bob 7/charlie 11/alice-renamed 5；重试成功后 alice-renamed=105（旧量不丢）、新 bob 仅 7（旧 200 不转给新 ID）、charlie=11、旧 bob 用量不存在、pending 清空。
+- 未变范围：认证时绑定 ID、去掉全表快照、持久重放批次仍由 sessions/阶段 06 承担；本分支未改 core/。
+
+## 02D SQLite ↔ PostgreSQL 受控双向迁移
+
+状态：已实现并本地提交，SQLite 与临时 PG17 定向测试通过；CLI 与业务入口共用同一实现。
+
+### 真实业务调用签名（供 dbadmin 03D 接入）
+
+- 预检：`database.PreflightMigration(opts database.MigrationOptions) (*database.MigrationPreflight, error)`
+- 确认后执行：`database.RunMigration(opts database.MigrationOptions, confirmToken string) (*database.MigrationResult, error)`
+- 选项：
+  - `MigrationOptions.Source{Type: "auto"|"sqlite"|"backup"|"postgres", Path, DSN}`，DSN 不序列化/不打印；`Target{Type: "sqlite"|"postgres", Path, DSN}`。`Exclude` 受控迁移只允许 `stats`；`SafetyDir` 可选。
+  - `MigrationPreflight` 返回来源/目标类型、目标是否已存在/是否覆盖、各表行数、数据冲突（对象 ID/类型/数量）、有效期和 `ConfirmToken`；`Valid=false` 时不得执行。
+  - `MigrationResult` 返回 `Verified`、验证项（含脱敏汇总，不含凭据）、表行数、`TotalDurationMs`、`StopWriteDurationMs`、`PeakMemoryBytes`、`TempDiskBytes`、SQLite 覆盖前安全备份路径 `SafetyBackup`、回退提示。
+- CLI：`sui dbmigrate preflight ...` 与 `sui dbmigrate run ... --confirm <token>`；DSN 只从 `SUI_MIGRATE_SOURCE_DSN` / `SUI_MIGRATE_TARGET_DSN`（可用 `--source-dsn-env`/`--target-dsn-env` 改名）读取，不出现在命令行或输出。
+
+### 流程与复用
+
+- 复用 01F 的 `.suibak` 受控格式、格式/结构版本校验、SHA256/大小/表列白名单/行数校验、安全备份、隔离暂存、原子切换和序列校准；未新建第二套备份格式。新增独立校验入口 `InspectBackupFile`、`BuildBackupFromDB`，并通用化 `restoreBackupInTransactionOnDB` 支持跨库目标、目标 schema 准备、提交前业务验证回调与测试中断 seam `MigrationCommitHook`。
+- 旧 `.db`（或任意 SQLite 源）先复制到隔离临时目录（连同 `-wal`/`-shm`，源库只读不改），在副本上执行 `migration.UpgradeSQLitePath`：旧版本迁移链 + 02 表结构/hook + 数据标记全部在单事务；预检失败（非法 JSON/孤儿/负数/溢出等）返回冲突报告且不写成功标记。当前 `.suibak` / 当前 PG 源在隔离副本/临时库完成校验与统一当前 schema 投影后，统一导出受控 `.suibak` 再写入目标。
+- 目标校验：拒绝源/目标同路径或当前配置的活动库；目标 PostgreSQL 只接受空库或 s-ui 库；目标 SQLite 必须完整、无活动 WAL；已有目标必须匹配预检 `TargetExists/Overwrite` 且确认 token 绑定源摘要、目标指纹、选项哈希与 30 分钟有效期，目标/源任一变化或重复使用均拒绝。
+- 目标写入：SQLite 在目标目录写临时库、目标事务内恢复+校验后原子替换，已有目标保留 `*.pre-migrate-*` 安全备份；PostgreSQL 在单事务内 `AutoMigrate`+显式约束+锁表+DELETE/INSERT（保留原主键）+序列校准+提交前校验，失败整体回滚。排除 `stats` 时只跳过历史统计表，`client_usage` 始终保留并在新目标为空统计；已有目标保留原 excluded 表行。
+- 校验（全部在目标切换提交前完成）：所有包含表逐行规范化内容摘要（计数 + 全列 SHA256 累积，跨 SQLite/PG 类型规范化）比对；`client_inbounds` 顺序、binding/usage 外键孤儿=0、clients 与 usage 行数一致；管理员与 API Token 行摘要；面板 secret 一致；订阅组/成员密文、SubID、短码、吊销状态逐行一致并用面板 secret 实际 AES-GCM 解密比对明文（不输出 token）；累计用量总和一致（即使排除 stats）；真实导入批结果随表迁移。
+- 不复制生产连接密码、不自动切换服务后端；报告明确停写、切换与回退步骤：保持源库不动，停面板/停写→切换配置指向目标→启动校验；回退为恢复原配置指向未改动的源库或 SQLite 安全备份。
+
+### 验证（SQLite + PG17 私有 socket，禁 TCP）
+
+- `database/migration_transfer_test.go`：
+  - 旧 `.db` → 新 SQLite、旧 `.db` → PG：保留管理员/secret/Token/订阅密文（解密=2）/导入幂等键/组顺序/TLS/入站顺序 `[12,10,11]`/绑定/旧外部链接/用量；目标重启 `InitDB` 不重扫；新增客户端 ID 序列 > 原最大 ID 且建关联；迁移后继续 `+7` 记账；保留的导入批按原 Idempotency-Key 重放返回 `Replayed` 且不新增行；源文件 SHA256 前后一致。
+  - 新 SQLite → PG → SQLite 与 PG → SQLite → PG：每段验证重启、新建、继续统计、旧链接、重放，往返后客户端/用量（107/120）与新增记录一致。
+  - 当前 `.suibak` → PG 且 `Exclude=stats`：验证 `stats_excluded_client_usage_preserved`，目标 stats=0 而累计用量/基线保留。
+  - 损坏输入：截断 `.suibak` 与损坏 SQLite 均在预检拒绝且目标不变；目标替换事务内注入 `MigrationCommitHook` 失败后已有 SQLite/PG 目标文件/数据完全不变、源不变，清除故障后用同一 token 重试成功（SQLite 生成安全备份）；预检后篡改目标使旧 token 被拒绝；成功后再用旧 token 被拒绝。
+  - `cmd/dbmigrate_test.go`：CLI `preflight` 输出有效 token，`run --confirm` 成功写入目标，重复 token 非零退出并提示目标已变化。
+- 未测/遗留：真实大库（10 万行）迁移的磁盘峰值、空间不足精确注入、PG 原生 dump 路径（仅可信运维）、面板 03D UI 接线与真实面板停写切换/回退流程待集成；`Exclude` 目前只支持 `stats`（符合排除历史统计要求，其他表排除会明确拒绝）。
+
+### 02BC 复审返修 1：预检手工规则收录去除平方扫描（独立提交）
+
+- `database/egress_binding.go:PreflightEgressBindings` 手工规则清单原先对每条规则遍历 `plans` 找 `covered`（一一命中时为 O(规则数×绑定数)）；改为在已确定、排序后的 `plans` 上构建 `coveredClients` ID 集合并 O(1) 查询；冲突/歧义/未批准候选不进入集合，冲突报告、手工路由保留与移除顺序不变。原 `TestOldSampleEgressBindingMigration`、`TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes`、`TestEgressBindingPreflightRejectsSharedFinalAndEarlierReject` 双库通过。
+- 复用 `TestDataScaleSynthetic`（先建空 `client_egress_bindings` 后单独计时 `PreflightEgressBindings`，再走完整升级）实测 1k/10k/50k/100k（同机同夹具，单次观测）：
+  - SQLite：preflight 7ms / 45ms / 230ms / 470ms；完整升级 19ms / 103ms / 502ms / 1.08s。
+  - PG17：preflight 6ms / 46ms / 248ms / 522ms；完整升级 89ms / 281ms / 1.31s / 2.57s。
+- 规模增长近似线性（100k 预检约 0.47–0.52s）；未测真实生产分布中的大量复杂/条件规则比例。
+
+### 02BC 复审返修 2：在线列表线性去重与单一记账链（独立提交）
+
+- `service/stats.go:saveStatsDrained` 移除 `appendUnique` 的逐行线性扫描，改为 `aggregateOnlineFromStats` 每类一个 `seen` map，按首次出现顺序 O(n) 去重（inbound/outbound/user 各自独立，双向重复只保留一次）。
+- 删除仅测试调用的重复记账逻辑 `persistUserTraffic`/`statsTraffic`；`TestStatsStableIDAcrossRenameAndSameNameReuse` 改为直接走实际 `saveStatsDrained` 链路（改名快照后落库、删除后同名重建不串账），保留 `TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError` 的 ID 重试、commit 错误传播与回滚断言。
+- 新增 `TestOnlineAggregationOrderAndBidirectionalDedup`（聚合顺序 + 实际 `GetOnlines` 顺序，双库）与门控 `TestOnlineAggregationScale` 单独量化在线列表聚合（不含落库）：`SUI_STATS_AGG_N=10000` 20k 行 1.64ms，`100000` 200k 行 11.73ms（线性）。
+- 定向 race：`go test -race ./service -run '^(TestStatsStableIDAcrossRenameAndSameNameReuse|TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError|TestOnlineAggregationOrderAndBidirectionalDedup|TestUsageConcurrentAccountingAndReset)$'`（SQLite+PG 私有 socket）通过。未测/遗留：完整 10 万活跃落库吞吐与持久批次仍由阶段 06 负责，本项不冒充实测。
+
+### 02BC 复审返修 3：受管出口 edit/new 与隐式默认出口安全（独立提交）
+
+- 复现三类风险并修复业务路径（不改 core、不改现场路由、不猜默认）：
+  1. `OutboundService.Save` edit/new 原先在 core/DB 副作用前无校验：受管出口可被改成 `direct`/`block`，且 `new` 携带已有 `id` 会绕过 edit 直接覆盖受管行。现统一在核心/DB 修改前校验：拒绝 `new` 带非零 `id`；非空 type/tag；标签唯一；受管绑定出口禁止改成 direct/block；所有拒绝均无先行副作用。
+  2. 受管出口改 tag：先在 stored config 的 route 规则/`route.final` 引用集合中检查旧 tag 与新 tag，任一被手工路由/final 引用即明确拒绝（旧手工路由保持可用）；无冲突改名/合法换地址仍可用，binding 按 outbound ID 保持。
+  3. `route.final` 未设置时首个出站隐式成为默认：`OutboundService` 校验若受管出口当前为首个有效出站则拒绝修改，直到显式配置 `route.final`；`ConfigService.Save(config)`/`validateBindingsAgainstManualRules` 拒绝保存后首个出站为受管且 final 为空；`ImportService.prospectiveConfig` 导入整批校验拒绝并回滚，不留下 clients/outbounds/bindings；迁移预检 `PreflightEgressBindings` 同样把 final 为空且为首个出站的受管候选判 `outbound_shared` 并保留旧规则。
+- 测试（SQLite+PG 双库）：`TestManagedOutboundEditAndNewSafety` 覆盖 direct/block 拒绝、new 带 id 拒绝、旧 tag 手工引用拒绝、新 tag 命中 route.final 拒绝、无冲突改名与合法换地址成功、隐式默认场景拒绝直到显式 final；`TestImportRejectedWhenImplicitDefaultWouldBeBound` 覆盖导入整批回滚；`TestEgressBindingPreflightRejectsImplicitDefaultOutbound` 覆盖迁移预检冲突与规则保留。合法手工未绑定出口编辑/删除仍保持原行为。
+
+### 02B 复审返修：无运行核心时不再调度异步重启（独立提交）
+
+- `service/config.go:ConfigService.Save` 在提交后的 defer 中原本无条件 `go restartCoreWithConfig / go RestartCore`；无运行核心（如测试/CLI/已停核心）时仍会异步读取全局 `corePtr` 和 `settings.maintenance`，与用例恢复 `corePtr`/清理临时库交错产生 DATA RACE，并让 50 人地址页多出无意义的 maintenance 查询。现仅当 `corePtr != nil && corePtr.IsRunning()` 时才调度重启协程，并以拷贝后的 config 数据传入；无运行核心时保存完成后直接返回，停止的核心仍由 watchdog 负责启动。保留真实配置保存、拒绝/回滚断言与运行核心路径。
+- 验证：`go test -race ./service -run '^(TestBindingRenameReplaceDeleteAndManualPreservation|TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound)$/^sqlite$' -count=3` 通过；相邻双库 postgres 定向 race 通过。
+
+### V2 双库复现实证返修 1：客户创建拒绝非零 ID/不 upsert 覆盖（独立提交）
+
+- `service/client.go:ClientService.Save`：`new` 拒绝携带非零 `id`（原经 GORM `Save` 会覆盖既有客户并沿用旧绑定/用量，或占用未建 ID）；`edit` 要求非零 id 且不存在的 ID 仍走读取旧行报错，不会转成创建；`addbulk` 在写入前校验批内所有项，任意非零 id 立即整批报错并回滚，混合批不落任何行。合法 `ClientService` 创建（id 缺省/0）、编辑、`ImportService.writeBatch` 的 addbulk/重放与受控迁移/恢复（直接 DB 保留 ID）不经过该创建限制。
+- 双库回归 `TestClientCreateRejectsNonZeroIDAndEditNeverCreates`：覆盖 new 带既有 ID/未使用 ID 拒绝、edit 缺失 ID 不创建、addbulk 混合异常整批回滚、原客户/关联/绑定/配置/用量不变、正常 addbulk 与 edit 仍成功；并复跑 `TestImportBindingsDryRunReplayAndApplyFailure`、`TestImportNodesCreatesNumberedBatch`、`TestImportDryRunWritesNothing` 双库通过。
+
+### V2 双库复现实证返修 2：删除/编辑未绑定默认出口不得让受管出口成为隐式默认（独立提交）
+
+- 新增 `validateNoBoundImplicitDefaultAfterChange` 并在 `OutboundService.Save` 的 `new`/`edit`/`del` 全部路径调用：当 stored config 的 `route.final` 未设置时，模拟变更后的有效出站顺序（与 `GetAllConfig` 同扫描顺序），若首个有效出站为独占绑定出口则明确拒绝（错误列出该 tag 与绑定客户，不猜默认、不自动改 `route.final`）。删除未绑定首个 `direct`、把未绑定/受管出口编辑成首个默认等路径都被拦截；显式设置 `route.final` 后删除安全，实际 `GetConfig` 与地址页展示/解析一致。
+- 双库测试 `TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault`：删首个 direct 被拒且 direct/受管出口/有效配置不变；删绑定出口仍被拒；显式 `route.final=manual-default` 后删除 direct 成功，绑定客户仍走 binding 出口、未绑定用户走 manual-default。
+
+### 02B 同根因收口：默认首项确定性、删除保护复用与导入预检一致（独立提交）
+
+- 默认首个出站（`route.final` 未设置时）统一按主键升序：`OutboundService.GetAllConfig`、`firstEffectiveOutbound`、删除/编辑后模拟首项、`database.PreflightEgressBindings` 均使用 `ORDER BY id ASC`，不再依赖 PG UPDATE 后无 ORDER BY 的物理顺序；有疑义/冲突继续保留手工规则并报告。
+- 删除/编辑后模拟首项改为 `WHERE id <> removed ORDER BY id ASC LIMIT 1` 只取首行 id/tag + 绑定查询，不再加载十万出站完整 options；`validateBindingsAgainstManualRules` 即使 `route` 缺失或为 null 也不再跳过隐式默认检查，空路由/无 route/删除 direct 后受管首项均拒绝（不改变核心/数据）；合法手工默认出口与显式 final 保持可用。
+- `ImportService.prospectiveConfig` 的 dry-run 传入本批新增出站 tag 集合，与写事务内已有 binding 一起判断首项，空出站/无 final 时 dry-run 与真实导入一致拒绝且不落行；`ClientService.Save` 的 `addbulk`/`editbulk` 对 null 元素返回业务错误并整批回滚，无 panic。
+- 双库回归：`TestImportRejectedWhenImplicitDefaultWouldBeBound`（新增强制 dry-run 一致性）、`TestConfigSaveWithoutRouteStillRejectsImplicitDefault`、`TestClientCreateRejectsNonZeroIDAndEditNeverCreates`（新增 null 元素整批失败）、`TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault`、`TestManagedOutboundEditAndNewSafety`、`TestEgressBindingPreflightRejectsImplicitDefaultOutbound` 全通过。

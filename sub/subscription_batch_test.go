@@ -284,8 +284,16 @@ func TestSubscriptionBatchMatrixOnBothBackends(t *testing.T) {
 				t.Fatalf("size %d cache did not record miss/hit: %+v", size, after)
 			}
 		}
-		if groupSQLBySize[1000] > groupSQLBySize[10]+5 {
-			t.Fatalf("group SQL grows with members: 10=%d 1000=%d", groupSQLBySize[10], groupSQLBySize[1000])
+		// Exactly three ID-batched reads are chunked at 400 ids:
+		// clients, client_inbounds and client_usage. 10/100 use one chunk each,
+		// 1000 uses ceil(1000/400)=3 chunks, so the allowed delta is 3*(3-1)=6.
+		chunks := func(n int64) int64 { return (n + 399) / 400 }
+		allowedDelta := int64(3) * (chunks(1000) - chunks(10))
+		if delta := groupSQLBySize[1000] - groupSQLBySize[10]; delta > allowedDelta {
+			t.Fatalf("group SQL delta=%d exceeds 3 chunked ID reads delta=%d: 10=%d 1000=%d", delta, allowedDelta, groupSQLBySize[10], groupSQLBySize[1000])
+		}
+		if groupSQLBySize[100] != groupSQLBySize[10] {
+			t.Fatalf("100/10 member groups should use the same one-chunk reads: 10=%d 100=%d", groupSQLBySize[10], groupSQLBySize[100])
 		}
 		clearSubscriptionCacheForTest()
 	})
@@ -479,16 +487,18 @@ func TestSubscriptionInvalidationAndAuthorizationIsolation(t *testing.T) {
 			t.Fatalf("inbound edit not immediately visible: %q", got)
 		}
 
-		// Dynamic usage change invalidates key (render fingerprint) rather than
-		// serving an old entry that could later embed usage.
+		// Usage-only counter changes must not evict a body whose headers/body
+		// never expose traffic (views are not cached and read fresh usage).
 		if err := db.Model(&model.Client{}).Where("id = ?", fixture.clients[0].Id).
 			Updates(map[string]any{"up": 1234, "down": 5678}).Error; err != nil {
 			t.Fatal(err)
 		}
 		beforeRenders := subscriptionCache.stats().Renders
+		beforeHits := subscriptionCache.stats().Hits
 		_ = warmGroup()
-		if subscriptionCache.stats().Renders == beforeRenders {
-			t.Fatal("usage update did not produce a fresh render key")
+		afterStats := subscriptionCache.stats()
+		if afterStats.Renders != beforeRenders || afterStats.Hits <= beforeHits {
+			t.Fatalf("usage-only update unnecessarily invalidated body cache: before renders=%d hits=%d after=%+v", beforeRenders, beforeHits, afterStats)
 		}
 
 		// Disabling an inbound drops its link immediately, enabling restores it.

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/core"
@@ -453,7 +454,7 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		return nil, &ImportError{Code: "DB_ERROR", Message: err.Error()}
 	}
 	committed = true
-	LastUpdate = nowUnix()
+	atomic.StoreInt64(&LastUpdate, nowUnix())
 
 	// The data is durable from here on. A core failure is reported as a
 	// recoverable batch, never rolled back and never recreated. Store the
@@ -826,12 +827,9 @@ func (s *ImportService) prepare(db *gorm.DB, req *ImportRequest) *preparedBatch 
 	}
 
 	if len(prepared.issues) == 0 {
-		baseConfig, err := addImportRouteRules(db, tags, names)
-		if err != nil {
-			prepared.issues = append(prepared.issues, issue("CONFIG_INVALID", "config", err.Error(), -1, 0, ""))
-		} else {
-			prepared.baseConfig = baseConfig
-		}
+		// Managed auth_user routes are generated from client_egress_bindings
+		// at config-build time; the stored base config stays manual-only.
+		prepared.baseConfig = json.RawMessage(readImportBaseConfig(db))
 	}
 	return prepared
 }
@@ -1568,6 +1566,19 @@ func prospectiveConfig(db *gorm.DB, baseConfig json.RawMessage, extraOutbounds [
 	if err != nil {
 		return nil, err
 	}
+	singbox.Route, err = injectManagedRouteRules(db, singbox.Route)
+	if err != nil {
+		return nil, err
+	}
+	extraBoundTags := make(map[string]bool, len(extraOutbounds))
+	for _, extra := range extraOutbounds {
+		if extra != nil && extra.Tag != "" {
+			extraBoundTags[extra.Tag] = true
+		}
+	}
+	if err := ensureNoBoundImplicitDefault(db, singbox.Route, singbox.Outbounds, extraBoundTags); err != nil {
+		return nil, err
+	}
 	if err := ensureDefaultHTTPClient(&singbox); err != nil {
 		return nil, err
 	}
@@ -1596,6 +1607,9 @@ func (s *ImportService) writeBatch(tx *gorm.DB, prepared *preparedBatch, hostnam
 		if err := tx.Create(outbound).Error; err != nil {
 			return nil, common.NewError("unable to save outbound ", outbound.Tag, ": ", err)
 		}
+	}
+	if err := CreateImportBindings(tx, saved, prepared.outbounds); err != nil {
+		return nil, err
 	}
 	if err := saveImportBaseConfig(tx, prepared.baseConfig); err != nil {
 		return nil, err
@@ -1703,34 +1717,31 @@ func (s *ImportService) verifyBatchData(res *ImportResult) error {
 			return common.NewError("the outbound of this batch is missing: ", tag)
 		}
 	}
-	var singbox SingBoxConfig
-	if err := json.Unmarshal([]byte(readImportBaseConfig(db)), &singbox); err != nil {
+	ids := make([]uint, 0, len(res.Items))
+	for _, item := range res.Items {
+		if item.ClientID == 0 {
+			return common.NewError("the client id of this batch is missing: ", item.ClientName)
+		}
+		ids = append(ids, item.ClientID)
+	}
+	var rows []struct {
+		ClientId    uint
+		OutboundTag string
+	}
+	if err := db.Table("client_egress_bindings").
+		Select("client_egress_bindings.client_id, outbounds.tag AS outbound_tag").
+		Joins("JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
+		Where("client_egress_bindings.client_id IN ?", ids).
+		Scan(&rows).Error; err != nil {
 		return err
 	}
-	route := map[string]json.RawMessage{}
-	if err := json.Unmarshal(singbox.Route, &route); err != nil {
-		return err
-	}
-	var rules []struct {
-		AuthUser []string `json:"auth_user"`
-		Outbound string   `json:"outbound"`
-		Action   string   `json:"action"`
-	}
-	if raw, ok := route["rules"]; ok {
-		if err := json.Unmarshal(raw, &rules); err != nil {
-			return err
-		}
-	}
-	matched := map[string]string{}
-	for _, rule := range rules {
-		if rule.Action != "route" || len(rule.AuthUser) != 1 {
-			continue
-		}
-		matched[rule.AuthUser[0]] = rule.Outbound
+	matched := map[uint]string{}
+	for _, row := range rows {
+		matched[row.ClientId] = row.OutboundTag
 	}
 	for _, item := range res.Items {
-		if matched[item.ClientName] != item.OutboundTag {
-			return common.NewError("the route for this batch is missing or changed: ", item.ClientName)
+		if matched[item.ClientID] != item.OutboundTag {
+			return common.NewError("the exclusive binding for this batch is missing or changed: ", item.ClientName)
 		}
 	}
 	return nil
