@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/middleware"
+	"github.com/alireza0/s-ui/service"
 
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
@@ -310,6 +312,153 @@ func TestClientResourceReadRoutesPanelAndToken(t *testing.T) {
 					t.Fatalf("invalid id accepted: %+v", msg)
 				}
 			})
+		}
+	})
+}
+
+func TestClientResourceWriteRoutesPanelAndToken(t *testing.T) {
+	clientResourceForEachBackend(t, func(t *testing.T) {
+		srv, token, _ := clientResourceServer(t)
+		db := database.GetDB()
+		if _, err := (&service.SettingService{}).GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+		panel := loginClientResource(t, srv)
+		anon := &http.Client{}
+
+		// Writes require auth on both routes.
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodPost, "/api/clients", `{"name":"nope"}`},
+			{http.MethodPatch, "/api/clients/1", `{"remark":"x"}`},
+			{http.MethodDelete, "/api/clients/1", ``},
+			{http.MethodPost, "/api/clients/1/actions", `{"action":"resetUsage","params":{}}`},
+		} {
+			resp, _ := doClientResourceReq(t, anon, tc.method, srv.URL+tc.path, "", tc.body, true)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("anonymous %s %s status=%d", tc.method, tc.path, resp.StatusCode)
+			}
+		}
+
+		// Panel create.
+		resp, msg := doClientResourceReq(t, panel, http.MethodPost, srv.URL+"/api/clients", "", `{"name":"api-write-user","enable":true,"remark":"first"}`, true)
+		if resp.StatusCode != http.StatusOK || !msg.Success {
+			t.Fatalf("panel create status=%d msg=%+v", resp.StatusCode, msg)
+		}
+		raw, _ := json.Marshal(msg.Obj)
+		var createObj struct {
+			ID      uint           `json:"id"`
+			Changes map[string]any `json:"changes"`
+			Apply   struct {
+				State string `json:"state"`
+			} `json:"apply"`
+		}
+		if err := json.Unmarshal(raw, &createObj); err != nil || createObj.ID == 0 || createObj.Apply.State != "pending" {
+			t.Fatalf("create obj = %s err=%v", raw, err)
+		}
+		if strings.Contains(string(raw), "uuid") || strings.Contains(string(raw), `"config"`) {
+			t.Fatalf("create response leaked detail fields: %s", raw)
+		}
+
+		// Token patch: actual changes only; null rejected without SQL echo.
+		_, msg = doClientResourceReq(t, srv.Client(), http.MethodPatch, srv.URL+"/apiv2/clients/"+fmt.Sprint(createObj.ID), token, `{"remark":"patched"}`, false)
+		if !msg.Success {
+			t.Fatalf("token patch failed: %+v", msg)
+		}
+		patchRaw, _ := json.Marshal(msg.Obj)
+		if !strings.Contains(string(patchRaw), `"remark":"patched"`) || !strings.Contains(string(patchRaw), `"notRequired"`) {
+			t.Fatalf("patch obj = %s", patchRaw)
+		}
+		_, msg = doClientResourceReq(t, srv.Client(), http.MethodPatch, srv.URL+"/apiv2/clients/"+fmt.Sprint(createObj.ID), token, `{"remark":null}`, false)
+		if msg.Success {
+			t.Fatalf("null patch accepted: %+v", msg)
+		}
+		errRaw, _ := json.Marshal(msg.Obj)
+		if !strings.Contains(string(errRaw), `"code":"NULL_NOT_ALLOWED"`) || strings.Contains(strings.ToLower(string(errRaw)), "sql") {
+			t.Fatalf("null patch error = %s", errRaw)
+		}
+
+		// Token action with Idempotency-Key replay/conflict; no secrets echoed.
+		var before model.Client
+		if err := db.First(&before, createObj.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/apiv2/clients/"+fmt.Sprint(createObj.ID)+"/actions", strings.NewReader(`{"action":"rotateCredential","params":{}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Token", token)
+		req.Header.Set("Idempotency-Key", "api-rotate-1")
+		actionResp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var actionMsg Msg
+		_ = json.NewDecoder(actionResp.Body).Decode(&actionMsg)
+		actionResp.Body.Close()
+		if !actionMsg.Success {
+			t.Fatalf("rotate action failed: %+v", actionMsg)
+		}
+		var after model.Client
+		db.First(&after, createObj.ID)
+		if after.UUID == before.UUID {
+			t.Fatal("rotate action did not change credential")
+		}
+		actionRaw, _ := json.Marshal(actionMsg.Obj)
+		if strings.Contains(string(actionRaw), after.UUID) {
+			t.Fatalf("action response leaked credential: %s", actionRaw)
+		}
+		req, _ = http.NewRequest(http.MethodPost, srv.URL+"/apiv2/clients/"+fmt.Sprint(createObj.ID)+"/actions", strings.NewReader(`{"action":"rotateCredential","params":{}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Token", token)
+		req.Header.Set("Idempotency-Key", "api-rotate-1")
+		replayResp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var replayMsg Msg
+		_ = json.NewDecoder(replayResp.Body).Decode(&replayMsg)
+		replayResp.Body.Close()
+		if !replayMsg.Success {
+			t.Fatalf("rotate replay failed: %+v", replayMsg)
+		}
+		var afterReplay model.Client
+		db.First(&afterReplay, createObj.ID)
+		if afterReplay.UUID != after.UUID {
+			t.Fatal("replay generated a new credential")
+		}
+		// Same key with a different payload must conflict.
+		req, _ = http.NewRequest(http.MethodPost, srv.URL+"/apiv2/clients/"+fmt.Sprint(createObj.ID)+"/actions", strings.NewReader(`{"action":"resetUsage","params":{}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Token", token)
+		req.Header.Set("Idempotency-Key", "api-rotate-1")
+		conflictResp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var conflictMsg Msg
+		_ = json.NewDecoder(conflictResp.Body).Decode(&conflictMsg)
+		conflictResp.Body.Close()
+		if conflictMsg.Success {
+			t.Fatalf("same key different payload accepted: %+v", conflictMsg)
+		}
+		conflictRaw, _ := json.Marshal(conflictMsg.Obj)
+		if !strings.Contains(string(conflictRaw), `"code":"IDEMPOTENCY_CONFLICT"`) {
+			t.Fatalf("conflict obj = %s", conflictRaw)
+		}
+		if strings.Contains(conflictMsg.Msg, "SELECT") || strings.Contains(conflictMsg.Msg, "sql") {
+			t.Fatalf("conflict leaked SQL: %s", conflictMsg.Msg)
+		}
+
+		// Panel delete, and old wildcard POST remains routed.
+		_, msg = doClientResourceReq(t, panel, http.MethodDelete, srv.URL+"/api/clients/"+fmt.Sprint(createObj.ID), "", "", true)
+		if !msg.Success {
+			t.Fatalf("panel delete failed: %+v", msg)
+		}
+		_, msg = doClientResourceReq(t, panel, http.MethodPost, srv.URL+"/api/save", "", "", true)
+		if msg.Success || !strings.Contains(msg.Msg, "save") {
+			t.Fatalf("legacy POST /api/save route changed: %+v", msg)
 		}
 	})
 }

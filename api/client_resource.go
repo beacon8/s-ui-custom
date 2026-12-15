@@ -26,7 +26,11 @@ func registerClientResourceRoutes(g *gin.RouterGroup, actor func(*gin.Context) s
 	g.GET("/clients/options", h.options)
 	g.GET("/clients/page", h.page)
 	g.POST("/clients/runtime", h.runtime)
+	g.POST("/clients", h.create)
 	g.GET("/clients/:id", h.detail)
+	g.PATCH("/clients/:id", h.patch)
+	g.DELETE("/clients/:id", h.delete)
+	g.POST("/clients/:id/actions", h.action)
 }
 
 func writeClientResourceError(c *gin.Context, err error) {
@@ -39,6 +43,20 @@ func writeClientResourceError(c *gin.Context, err error) {
 
 func writeClientResourceObj(c *gin.Context, obj any) {
 	jsonObj(c, obj, nil)
+}
+
+func readClientRawBody(c *gin.Context, limit int64) ([]byte, *service.ClientResourceError) {
+	if c.Request.Body == nil {
+		return nil, &service.ClientResourceError{Code: "BAD_REQUEST", Message: "request body is required"}
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, limit))
+	if err != nil {
+		return nil, &service.ClientResourceError{Code: "BAD_REQUEST", Message: "request body is too large or unreadable"}
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil, &service.ClientResourceError{Code: "BAD_REQUEST", Message: "request body is required"}
+	}
+	return raw, nil
 }
 
 func decodeClientJSONBody(c *gin.Context, dst any, limit int64) *service.ClientResourceError {
@@ -169,4 +187,70 @@ func parseClientPathID(c *gin.Context) (uint, *service.ClientResourceError) {
 		return 0, &service.ClientResourceError{Code: "INVALID_ID", Message: "id must be a positive integer"}
 	}
 	return uint(v), nil
+}
+
+func (h *clientResourceAPI) create(c *gin.Context) {
+	raw, ce := readClientRawBody(c, 2<<20)
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	res, ce := (&service.ClientResourceService{}).CreateClient(raw, h.actor(c))
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	writeClientResourceObj(c, res)
+}
+
+func (h *clientResourceAPI) patch(c *gin.Context) {
+	id, ce := parseClientPathID(c)
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	raw, ce := readClientRawBody(c, 2<<20)
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	res, ce := (&service.ClientResourceService{}).PatchClient(id, raw, h.actor(c))
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	writeClientResourceObj(c, res)
+}
+
+func (h *clientResourceAPI) delete(c *gin.Context) {
+	id, ce := parseClientPathID(c)
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	res, ce := (&service.ClientResourceService{}).DeleteClient(id, h.actor(c))
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	writeClientResourceObj(c, res)
+}
+
+func (h *clientResourceAPI) action(c *gin.Context) {
+	id, ce := parseClientPathID(c)
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	raw, ce := readClientRawBody(c, 1<<20)
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	res, ce := (&service.ClientResourceService{}).ClientAction(id, raw, h.actor(c), c.GetHeader("Idempotency-Key"))
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	writeClientResourceObj(c, res)
 }
