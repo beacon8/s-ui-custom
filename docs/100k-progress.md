@@ -10,7 +10,7 @@
   - 02A `4e839a8dc1765589c38154cbaaea1badfbd585aa` → 合并提交 `5569088a2eb379bb5875870c0e5a976b9611a41f`
   - 订阅 `958d43194250f3c78f74bae8cff87cdad2c0ea8f` → 合并提交 `005a3c0e4625521972fa36faac4f7445745f7897`（V1 基线）
 - 已核验两个原始提交的父提交均为 `fedb52c`，二者均为 HEAD 祖先；`da5d104`（02B）不是 HEAD 祖先；未引入 sessions/dbadmin。
-- 状态：**基线已合入，预期红灯已记录；V1 适配精确 SHA 尚未取得（协调者在回答 ask 前已停止，无在跑 worker；按 Orca 指示自行决定并上报：不代改 subs/data 生产逻辑、不自行追踪其他分支，本轮按基线交付，下一轮凭审核通过的明确 SHA 继续）。**
+- 状态：**V1 绿灯通过。** 已按规划核验通过的唯一精确 SHA `857df74ba6199146e260674f5bf1d7302abe058d` 用 `git merge --no-ff` 合入（合并提交 `2c15dabf96a252d059a14abe15abb7421a31b3b7`）；该提交父为 `26a7c4c74b1d45571df9a40d34571de5960eacb0`（其 tree 与 `005a3c0` 相同 `4cafa5334b96e9a4b9ecb4f92f8f387d1a91d4d8`），差异仅在订阅写区（`service/subscription_batch.go`、`sub/`、`docs/100k-subs.md`、订阅测试），未改其他模块，未代改生产逻辑。
 
 ### 基线验收命令与结果
 
@@ -38,9 +38,39 @@ go test ./database -run 'TestOldSampleUpgradeTwicePreservesMembershipAndOrder|Te
 go test ./service -run TestClientInboundOccurrencesAreOrderedAndProjected -count=1 -v  # PASS (sqlite+postgres)
 ```
 
-### 本轮结论与待办（V1）
+### V1 适配合入与绿灯复验（2026-12-16）
 
-1. 已通过 Orca ask 向规划会话请求【V1 适配精确 SHA】；协调者在回答前停止且无在跑 worker。未收到明确 SHA 的前提下，不实现/不代改 `sub/`、`service/` 生产逻辑，不按分支名或未经审核的提交自行合入；本轮按**基线红灯 + 完整可复现用例与证据**交付。
-2. 下一轮：由规划/审核给出【V1 适配精确 SHA】后，先核对只含预期祖先与订阅写区，`git merge --no-ff`，在**同一组** `TestV1Integration*` 用例上复验 SQLite + 私有 Unix socket PG17；红线不得作为最终验收。
-3. 绿灯后核对差异/HEAD/工作树、旧库与复合键恢复，保存完整可校验 Git bundle（`git bundle verify` + `refs/heads/实际分支` + SHA256），再交付 V1 绿灯终点。
-4. 未测（V1 范围外）：真实协议连接、5 万/10 万压测、Linux 安装/升级、端到端公网出口；V1 绿灯未达成（缺适配 SHA）。
+- 核对干净且 `HEAD=ffd1dad61a084a43c048d3c7296328dba35ae087`；`857df74` 存在且 `4e839a8`、`958d431` 均为其祖先，`da5d104`（02B）不是其祖先；其差异仅含订阅写区；`git merge --no-ff --no-edit 857df74...` 无冲突完成，合并提交 `2c15dabf96a252d059a14abe15abb7421a31b3b7`。
+- 合入后再次核验 `4e839a8`、`958d431` 均为 HEAD 祖先且无 `da5d104`；仅 `sub/integration_02a_projection_test.go`、`docs/100k-progress.md`、`docs/100k-integration.md` 由集成树提交，未弱化断言、未改生产逻辑。
+- 用原 `57e616f` 的测试文件在隔离 SQLite + 私有 Unix socket PG17（禁 TCP）上完整复验：
+
+```bash
+SUI_TEST_PG_DSN="postgres://yuzai@localhost:55439/postgres?host=$PWD/tmp/v1pg/sock&sslmode=disable" \
+  go test ./sub -run 'TestV1Integration' -count=1 -v          # PASS: sqlite + postgres
+SUI_TEST_PG_DSN=... go test ./sub -count=1 -v                  # PASS: 订阅整包（含新增 02A 适配用例、现有批量/缓存/旧名称/中转/视图测试）
+SUI_TEST_PG_DSN=... go test -race ./sub -run 'TestV1Integration' -count=1  # PASS
+SUI_TEST_PG_DSN=... go test ./database -run 'TestOldSampleUpgradeTwicePreservesMembershipAndOrder|TestBackupRestoreCompositeMembershipAcross500' -count=1  # PASS sqlite+postgres
+SUI_TEST_PG_DSN=... go test ./service -run TestClientInboundOccurrencesAreOrderedAndProjected -count=1  # PASS sqlite+postgres
+go build ./...                                                 # PASS
+go vet ./sub ./service ./database                              # PASS
+git diff --check                                               # PASS
+```
+
+原三处失败修复前后实际值（SQLite 与 PG 一致）：
+
+| 用例 | 失败时实际值 | 适配后实际值 |
+|---|---|---|
+| `TestV1IntegrationNewSaveProjectionChain`（旧名称/新保存 plain） | `lines=2`（仅 2 条外链，缺 3 条本地链接） | `lines=5`（按序 `c.example,a.example,b.example` 3 本地 + 2 外链） |
+| `TestV1IntegrationOldDatabaseUpgradeTwice`（旧库两次升级后组 plain） | `lines=3`（残留旧本地链接 `stale-old.example` + 2 外链） | `lines=5`（重新生成的 `c,a,b` 3 本地 + 2 外链，旧本地链接消失） |
+| `TestV1IntegrationGroupSQLAndProjection`（真实 addbulk 组渲染） | 8 成员 `lines=0`（want 24） | 8 成员 `lines=24 cold_plain_sql=8`；40 成员 `lines=120 cold_plain_sql=8`（两库相同；无逐成员 SQL 增长） |
+
+- 同组用例中其余断言全部实际通过：`[12,10,11]` 全启用保序、真实入站编辑禁用 11 输出 `[12,10]` 且重开恢复；个人+组/短码/旧 token/旧名称路径；无中转 plain、JSON、Clash；外链保留且顺序不变；旧 JSON 残留不覆盖关系表、真实编辑 [10] 仅投影 [10]；修改入站地址与 TLS `server_name` 热缓存下一请求立即更新（未手工清缓存）；轮换与吊销首个请求立即生效；`.suibak` 备份恢复关系顺序/订阅/序列，新保存恢复后继续；`database` 复合键 >500 恢复通过。
+- 证据日志：`tmp/v1-evidence/baseline.log`、`baseline-supporting.log`、`green_v1.log`、`green_sub_all.log`、`green_v1_race.log`、`green_supporting.log`、`green_build.log`（本树忽略目录）。
+- 无最终失败；未发现夹具错误，未修改原断言；V1 范围内未改动生产代码。
+- V1 绿灯终点 bundle 保存于 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v1-<最终短SHA>/`（`s-ui-custom.bundle` 以 `refs/heads/beacon8/sui100k-integration` 引用最终提交；附 `git bundle verify` / `list-heads` / SHA256 校验记录）。
+
+### 记录纠正与待办
+
+1. 上一轮记录“协调者在回答前停止且无在跑 worker”已过时且不准确：当时 subs 与 data 仍在开发，并非无在跑 worker；本轮已收到规划核验通过的唯一适配 SHA `857df74...` 并完成双库绿灯复验。
+2. 本 V1 终点未合入 main、未推送、未发布、未打标签；保留实际分支与历史合并。
+3. 未测（V1 范围外）：真实协议连接、5 万/10 万压测、Linux 安装/升级链路、前端构建、端到端公网出口，以及全仓 `go test ./...`（本轮完成订阅整包、相关 `database`/`service` 定向用例、`go build ./...` 与 race 定向检查）。
