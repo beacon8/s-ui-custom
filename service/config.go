@@ -595,15 +595,15 @@ func (s *ConfigService) CheckChanges(lu string) (bool, error) {
 func (s *ConfigService) GetChanges(actor string, chngKey string, count string) []model.Changes {
 	c, _ := strconv.Atoi(count)
 	db := database.GetDB()
-	tx := db.Model(model.Changes{}).Where("`id` > 0")
+	tx := db.Model(model.Changes{}).Where("id > 0")
 	if len(actor) > 0 {
-		tx = tx.Where("`actor` = ?", actor)
+		tx = tx.Where("actor = ?", actor)
 	}
 	if len(chngKey) > 0 {
-		tx = tx.Where("`key` = ?", chngKey)
+		tx = tx.Where("key = ?", chngKey)
 	}
 	var chngs []model.Changes
-	err := tx.Order("`id` desc").Limit(c).Scan(&chngs).Error
+	err := tx.Order("id desc").Limit(c).Scan(&chngs).Error
 	if err != nil {
 		logger.Warning(err)
 	}

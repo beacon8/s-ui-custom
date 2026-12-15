@@ -66,3 +66,24 @@ func GetDBFolderPath() string {
 func GetDBPath() string {
 	return fmt.Sprintf("%s/%s.db", GetDBFolderPath(), GetName())
 }
+
+const (
+	DBSQLite   = "sqlite"
+	DBPostgres = "postgres"
+)
+
+// GetDBType returns the configured database backend. Unset means SQLite.
+func GetDBType() (string, error) {
+	dbType := strings.ToLower(strings.TrimSpace(os.Getenv("SUI_DB_TYPE")))
+	switch dbType {
+	case "", DBSQLite:
+		return DBSQLite, nil
+	case DBPostgres:
+		return DBPostgres, nil
+	}
+	return "", fmt.Errorf("unsupported SUI_DB_TYPE %q: want sqlite or postgres", dbType)
+}
+
+func GetDBDSN() string {
+	return os.Getenv("SUI_DB_DSN")
+}

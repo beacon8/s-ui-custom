@@ -63,8 +63,8 @@ func (s *ClientService) GetMaxConnsMap(db *gorm.DB) (map[string]int, error) {
 		MaxConns int
 	}
 	err := db.Model(model.Client{}).
-		Select("`name`, `max_conns`").
-		Where("`max_conns` > 0").
+		Select("name, max_conns").
+		Where("max_conns > 0").
 		Scan(&rows).Error
 	if err != nil {
 		return nil, err
@@ -87,8 +87,8 @@ func (s *ClientService) GetIPLimitMap(db *gorm.DB) (map[string]int, error) {
 		IPLimit int
 	}
 	err := db.Model(model.Client{}).
-		Select("`name`, `ip_limit`").
-		Where("`ip_limit` > 0").
+		Select("name, ip_limit").
+		Where("ip_limit > 0").
 		Scan(&rows).Error
 	if err != nil {
 		return nil, err
@@ -134,8 +134,8 @@ func (s *ClientService) GetRateLimitsMap(db *gorm.DB) (map[string]core.UserRate,
 		DownMbps int
 	}
 	err := db.Model(model.Client{}).
-		Select("`name`, `up_mbps`, `down_mbps`").
-		Where("`up_mbps` > 0 OR `down_mbps` > 0").
+		Select("name, up_mbps, down_mbps").
+		Where("up_mbps > 0 OR down_mbps > 0").
 		Scan(&rows).Error
 	if err != nil {
 		return nil, err
@@ -1077,8 +1077,7 @@ func (s *ClientService) UpdateClientsOnInboundAdd(tx *gorm.DB, initIds string, i
 }
 
 func (s *ClientService) UpdateClientsOnInboundDelete(tx *gorm.DB, id uint, tag string) error {
-	var clientIds []uint
-	err := tx.Raw("SELECT clients.id FROM clients, json_each(CAST(clients.inbounds AS TEXT)) AS je WHERE je.value = ?", id).Scan(&clientIds).Error
+	clientIds, err := clientIDsByInbound(tx, id)
 	if err != nil {
 		return err
 	}
@@ -1125,10 +1124,8 @@ func (s *ClientService) UpdateClientsOnInboundDelete(tx *gorm.DB, id uint, tag s
 
 func (s *ClientService) UpdateLinksByInboundChange(tx *gorm.DB, inbounds *[]model.Inbound, hostname string, oldTag string) error {
 	remarkPrefix := (&SettingService{}).SubRemarkPrefix(tx)
-	var err error
 	for _, inbound := range *inbounds {
-		var clientIds []uint
-		err = tx.Raw("SELECT clients.id FROM clients, json_each(CAST(clients.inbounds AS TEXT)) AS je WHERE je.value = ?", inbound.Id).Scan(&clientIds).Error
+		clientIds, err := clientIDsByInbound(tx, inbound.Id)
 		if err != nil {
 			return err
 		}
@@ -1184,8 +1181,11 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 	defer func() {
 		if err == nil {
 			tx.Commit()
-			if err1 := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err1 != nil {
-				logger.Error("Error checkpointing WAL: ", err1.Error())
+			// WAL checkpoint is a SQLite concept; PostgreSQL checkpoints itself.
+			if db.Dialector.Name() != "postgres" {
+				if err1 := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err1 != nil {
+					logger.Error("Error checkpointing WAL: ", err1.Error())
+				}
 			}
 		} else {
 			tx.Rollback()

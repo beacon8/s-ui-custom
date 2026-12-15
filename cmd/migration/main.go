@@ -16,6 +16,13 @@ import (
 // error rather than calling log.Fatal: ImportDB calls this mid-restore, with
 // the live database already renamed away.
 func MigrateDb() error {
+	dbType, err := config.GetDBType()
+	if err != nil {
+		return err
+	}
+	if dbType != config.DBSQLite {
+		return fmt.Errorf("legacy SQLite migrations do not run on %s: PostgreSQL schema is applied by database.InitDB", dbType)
+	}
 	// void running on first install
 	path := config.GetDBPath()
 	if _, err := os.Stat(path); err != nil {

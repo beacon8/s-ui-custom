@@ -22,7 +22,21 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
+// PostgreSQL backups use the native tools instead of the SQLite .db export;
+// the strings name the exact replacement command for panel and CLI operators.
+const (
+	PostgresBackupHint = `PostgreSQL mode: back up with pg_dump --dbname="$SUI_DB_DSN" -Fc -f s-ui.dump (restore: pg_restore --clean --if-exists -d "$SUI_DB_DSN" s-ui.dump)`
+	PostgresImportHint = `PostgreSQL mode cannot import a SQLite .db file: restore with pg_restore --clean --if-exists -d "$SUI_DB_DSN" s-ui.dump`
+)
+
 func GetDb(exclude string) ([]byte, error) {
+	dbType, err := config.GetDBType()
+	if err != nil {
+		return nil, err
+	}
+	if dbType == config.DBPostgres {
+		return nil, common.NewError(PostgresBackupHint)
+	}
 	excluded := make(map[string]bool)
 	for _, name := range strings.Split(exclude, ",") {
 		name = strings.TrimSpace(name)
@@ -86,6 +100,15 @@ func GetDb(exclude string) ([]byte, error) {
 }
 
 func ImportDB(file multipart.File) error {
+	// Refuse before anything on disk or in the live pool is touched.
+	dbType, err := config.GetDBType()
+	if err != nil {
+		return err
+	}
+	if dbType == config.DBPostgres {
+		return common.NewError(PostgresImportHint)
+	}
+
 	// Check if the file is a SQLite database
 	isValidDb, err := IsSQLiteDB(file)
 	if err != nil {

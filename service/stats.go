@@ -146,14 +146,21 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 		bucketSeconds = 1
 	}
 	bucket := now - (now % bucketSeconds)
+	err = upsertStats(tx, batch, bucket)
+	return err
+}
+
+// upsertStats accumulates one cycle's traffic into the row for its bucket. The
+// ON CONFLICT column list and excluded.traffic expression are valid in both
+// SQLite and PostgreSQL.
+func upsertStats(tx *gorm.DB, batch []model.Stats, bucket int64) error {
 	for i := range batch {
 		batch[i].DateTime = bucket
 	}
-	err = tx.Clauses(clause.OnConflict{
+	return tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "resource"}, {Name: "tag"}, {Name: "date_time"}, {Name: "direction"}},
 		DoUpdates: clause.Assignments(map[string]interface{}{"traffic": gorm.Expr("stats.traffic + excluded.traffic")}),
 	}).CreateInBatches(&batch, statsInsertBatch).Error
-	return err
 }
 
 // Rows per INSERT, well under SQLite's 32766 bound variables at 5 per row, so

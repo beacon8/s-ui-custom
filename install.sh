@@ -412,9 +412,20 @@ print_install_credentials() {
     fi
 }
 
+# A PostgreSQL install has no local .db file, so “is this a fresh install?”
+# has to come from the database itself. `sui admin -fresh` exits 0 only while
+# no admin user exists yet.
+db_is_fresh() {
+    if [[ "${SUI_DB_TYPE:-sqlite}" == "postgres" ]]; then
+        /usr/local/s-ui/sui admin -fresh
+    else
+        [[ ! -f "${SUI_DB_FOLDER:-/usr/local/s-ui/db}/s-ui.db" ]]
+    fi
+}
+
 config_after_install() {
     # Set a random login before any setting command initializes a fresh database.
-    if [[ ! -f "${SUI_DB_FOLDER:-/usr/local/s-ui/db}/s-ui.db" ]]; then
+    if db_is_fresh; then
         local login password result
         login=$(head -c 9 /dev/urandom | base64) || exit 1
         password=$(head -c 24 /dev/urandom | base64) || exit 1

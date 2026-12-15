@@ -15,3 +15,7 @@ SUI_LANG=zhcn bash <(curl -fsSL https://raw.githubusercontent.com/beacon8/s-ui-c
 [下载发行包](https://github.com/beacon8/s-ui-custom/releases) · [上游后端](https://github.com/alireza0/s-ui) · [上游前端](https://github.com/alireza0/s-ui-frontend)
 
 本次发布源自本地后端 7ac17e0 和前端 4951aaf。保留后端与前端原有授权，见 [LICENSE](LICENSE) 和 [frontend/LICENSE](frontend/LICENSE)。
+
+## 数据库配置
+
+默认使用 SQLite。可选 PostgreSQL 后端的配置、升级与备份说明见 [docs/postgresql.md](docs/postgresql.md)。

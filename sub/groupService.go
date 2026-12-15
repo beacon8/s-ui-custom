@@ -299,8 +299,10 @@ func (s *GroupSubService) SearchMembers(query, status string, page, pageSize int
 	base := database.GetDB().Table("subscription_members AS m").
 		Joins("JOIN clients AS c ON c.id = m.client_id").
 		Joins("JOIN subscription_groups AS g ON g.id = m.group_id")
+	// LOWER on both sides: SQLite LIKE is case-insensitive for ASCII, PostgreSQL
+	// LIKE is not, and the search box behaved differently across the two.
 	if q := strings.TrimSpace(query); q != "" {
-		base = base.Where("c.name LIKE ?", "%"+q+"%")
+		base = base.Where("LOWER(c.name) LIKE ?", "%"+strings.ToLower(q)+"%")
 	}
 	switch status {
 	case "active":

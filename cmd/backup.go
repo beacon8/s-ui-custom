@@ -13,6 +13,15 @@ func backupDb(output string, exclude string) {
 		fmt.Println("backup failed: -output is required (use - for stdout)")
 		return
 	}
+	dbType, err := config.GetDBType()
+	if err != nil {
+		fmt.Println("backup failed:", err)
+		return
+	}
+	if dbType == config.DBPostgres {
+		fmt.Println(database.PostgresBackupHint)
+		return
+	}
 	if err := database.InitDB(config.GetDBPath()); err != nil {
 		fmt.Println("backup failed:", err)
 		return

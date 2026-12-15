@@ -4,7 +4,9 @@ set -e
 DB_FOLDER="${SUI_DB_FOLDER:-/app/db}"
 DB_PATH="${DB_FOLDER}/s-ui.db"
 
-if [ -f "$DB_PATH" ]; then
+# PostgreSQL has no local .db file to test for; there is nothing to migrate
+# until the configured database is reachable, and that is the migrate check.
+if [ "${SUI_DB_TYPE:-sqlite}" = "postgres" ] || [ -f "$DB_PATH" ]; then
 	./sui migrate
 fi
 

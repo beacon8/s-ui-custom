@@ -87,7 +87,7 @@ func (s *InboundService) GetAll() (*[]map[string]interface{}, error) {
 			!(inbound.Type == "shadowtls" && shadowtls_version < 3) &&
 			!(inbound.Type == "shadowsocks" && ss_managed) {
 			users := []string{}
-			err = db.Raw("SELECT clients.name FROM clients, json_each(CAST(clients.inbounds AS TEXT)) as je WHERE je.value = ?", inbound.Id).Scan(&users).Error
+			users, err = clientNamesByInbound(db, inbound.Id, false)
 			if err != nil {
 				return nil, err
 			}
@@ -488,10 +488,18 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 
 	var users []string
 
-	err := db.Raw(
-		fmt.Sprintf(`SELECT json_extract(CAST(clients.config AS TEXT), "$.%s")
-		FROM clients WHERE enable = true AND %s`,
-			inboundType, condition), args...).Scan(&users).Error
+	var err error
+	if db.Dialector.Name() == "postgres" {
+		err = db.Raw(
+			fmt.Sprintf(`SELECT convert_from(clients.config, 'UTF8')::jsonb ->> ?::text
+			FROM clients WHERE enable = true AND %s`, condition),
+			append([]any{inboundType}, args...)...).Scan(&users).Error
+	} else {
+		err = db.Raw(
+			fmt.Sprintf(`SELECT json_extract(CAST(clients.config AS TEXT), "$.%s")
+			FROM clients WHERE enable = true AND %s`,
+				inboundType, condition), args...).Scan(&users).Error
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -543,6 +551,9 @@ func (s *InboundService) addUsers(db *gorm.DB, inboundJson []byte, inboundId uin
 	}
 
 	condition := fmt.Sprintf("%d IN (SELECT json_each.value FROM json_each(CAST(clients.inbounds AS TEXT)))", inboundId)
+	if db.Dialector.Name() == "postgres" {
+		condition = fmt.Sprintf("%d IN (SELECT jsonb_array_elements_text(convert_from(clients.inbounds, 'UTF8')::jsonb)::bigint)", inboundId)
+	}
 	inbound["users"], err = s.fetchUsers(db, inboundType, condition, nil, inbound)
 	if err != nil {
 		return nil, err
@@ -594,10 +605,7 @@ func (s *InboundService) initUsers(db *gorm.DB, inboundJson []byte, clientIds st
 }
 
 func (s *InboundService) enabledClientNames(tx *gorm.DB, inboundId uint) (map[string]struct{}, error) {
-	var names []string
-	err := tx.Raw(
-		"SELECT clients.name FROM clients, json_each(CAST(clients.inbounds AS TEXT)) AS je WHERE je.value = ? AND clients.enable = true",
-		inboundId).Scan(&names).Error
+	names, err := clientNamesByInbound(tx, inboundId, true)
 	if err != nil {
 		return nil, err
 	}

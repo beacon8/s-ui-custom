@@ -78,8 +78,7 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 					return err
 				}
 			} else {
-				var old_license string
-				err = tx.Model(model.Endpoint{}).Select("json_extract(CAST(ext AS TEXT), '$.license_key')").Where("id = ?", endpoint.Id).Find(&old_license).Error
+				old_license, err := endpointLicenseKey(tx, endpoint.Id)
 				if err != nil {
 					return err
 				}

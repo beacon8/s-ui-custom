@@ -346,8 +346,10 @@ func scheduleRestart(exe string) error {
 		"--unit", "s-ui-update-" + time.Now().Format("20060102150405"),
 		"--description", "s-ui panel update",
 	}
-	if dbFolder, ok := os.LookupEnv("SUI_DB_FOLDER"); ok {
-		args = append(args, "--setenv", "SUI_DB_FOLDER="+dbFolder)
+	for _, name := range []string{"SUI_DB_FOLDER", "SUI_DB_TYPE", "SUI_DB_DSN"} {
+		if value, ok := os.LookupEnv(name); ok {
+			args = append(args, "--setenv", name+"="+value)
+		}
 	}
 	args = append(args, "/bin/sh", "-c", script)
 	out, err := exec.Command("systemd-run", args...).CombinedOutput()

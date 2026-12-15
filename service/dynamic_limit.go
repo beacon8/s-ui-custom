@@ -142,9 +142,9 @@ func loadDynamicRows(db *gorm.DB) ([]dynamicClientRow, error) {
 	}
 	var rows []dynamicClientRow
 	err := db.Model(&model.Client{}).
-		Select("`id`, `name`, `up_mbps`, `down_mbps`, `dynamic_down_enabled`, `dynamic_down_threshold_mbps`, `dynamic_down_trigger_seconds`, `dynamic_down_limit_mbps`, `dynamic_down_limit_seconds`").
-		Where("`up_mbps` > 0 OR `down_mbps` > 0 OR `dynamic_down_enabled` = ?", true).
-		Order("`id`").
+		Select("id, name, up_mbps, down_mbps, dynamic_down_enabled, dynamic_down_threshold_mbps, dynamic_down_trigger_seconds, dynamic_down_limit_mbps, dynamic_down_limit_seconds").
+		Where("up_mbps > 0 OR down_mbps > 0 OR dynamic_down_enabled = ?", true).
+		Order("id").
 		Scan(&rows).Error
 	if err != nil {
 		return nil, err

@@ -8,6 +8,7 @@ import (
 
 	"github.com/alireza0/s-ui/cmd/migration"
 	"github.com/alireza0/s-ui/config"
+	"github.com/alireza0/s-ui/database"
 )
 
 func ParseCmd() {
@@ -20,6 +21,7 @@ func ParseCmd() {
 
 	var username string
 	var password string
+	var fresh bool
 	var port int
 	var path string
 	var subPort int
@@ -39,6 +41,7 @@ func ParseCmd() {
 	settingCmd.StringVar(&subPath, "subPath", "", "set sub path")
 
 	adminCmd.BoolVar(&show, "show", false, "show first admin credentials")
+	adminCmd.BoolVar(&fresh, "fresh", false, "exit 0 if the database has no admin user yet")
 	adminCmd.BoolVar(&reset, "reset", false, "reset first admin credentials")
 	adminCmd.BoolVar(&assumeYes, "yes", false, "skip the confirmation prompt for -reset")
 	adminCmd.StringVar(&username, "username", "", "set login username")
@@ -86,6 +89,8 @@ func ParseCmd() {
 			return
 		}
 		switch {
+		case fresh:
+			checkFresh()
 		case show:
 			showAdmin()
 		case reset:
@@ -102,7 +107,19 @@ func ParseCmd() {
 		healthCheck()
 
 	case "migrate":
-		if err := migration.MigrateDb(); err != nil {
+		dbType, typeErr := config.GetDBType()
+		var err error
+		switch {
+		case typeErr != nil:
+			err = typeErr
+		case dbType == config.DBPostgres:
+			// PostgreSQL has no legacy schema chain; InitDB applies the current
+			// schema and records the version, and is safe to run repeatedly.
+			err = database.InitDB(config.GetDBPath())
+		default:
+			err = migration.MigrateDb()
+		}
+		if err != nil {
 			fmt.Println("Migration failed:", err)
 			os.Exit(1)
 		}

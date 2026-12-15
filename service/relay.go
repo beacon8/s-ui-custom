@@ -173,7 +173,7 @@ func ListRelayPlans(db *gorm.DB) ([]RelayPlanView, error) {
 		db = database.GetDB()
 	}
 	var plans []model.RelayPlan
-	if err := db.Order("name COLLATE NOCASE, id").Find(&plans).Error; err != nil {
+	if err := db.Order("LOWER(name), id").Find(&plans).Error; err != nil {
 		return nil, err
 	}
 	out := make([]RelayPlanView, 0, len(plans))
