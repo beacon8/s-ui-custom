@@ -496,7 +496,7 @@ export default {
     exportZipVolumeProgress: "正在匯出第 {volume} 卷 · 已處理 {rows} 行…",
     exportZipVolumesDone: "已分 {volumes} 卷匯出 {rows} 行與 {images} 張二維碼",
     exportCancelled: "匯出已取消",
-    exportPartialVolumes: "匯出中止前已產生 {volumes} 卷",
+    exportPartialVolumes: "匯出中止前已發起 {volumes} 卷下載",
     exportHtmlDownloadStarted: "HTML 匯出已產生；已發起 {volumes} 卷、{rows} 行下載，請允許多檔案下載並核對卷數。",
     exportZipDownloadStarted: "ZIP 匯出已產生；已發起 {volumes} 卷、{rows} 行、{images} 張 QR Code 下載，請允許多檔案下載並核對卷數。",
     exportCancelledVolumes: "匯出已取消；此前已發起 {volumes} 卷下載。",

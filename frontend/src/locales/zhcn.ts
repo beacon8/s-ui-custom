@@ -498,7 +498,7 @@ export default {
     exportZipVolumeProgress: "正在导出第 {volume} 卷 · 已处理 {rows} 行…",
     exportZipVolumesDone: "已分 {volumes} 卷导出 {rows} 行与 {images} 张二维码",
     exportCancelled: "导出已取消",
-    exportPartialVolumes: "导出中止前已生成 {volumes} 卷",
+    exportPartialVolumes: "导出中止前已发起 {volumes} 卷下载",
     exportHtmlDownloadStarted: "HTML 导出已生成；已发起 {volumes} 卷、{rows} 行下载，请允许多文件下载并核对卷数。",
     exportZipDownloadStarted: "ZIP 导出已生成；已发起 {volumes} 卷、{rows} 行、{images} 张二维码下载，请允许多文件下载并核对卷数。",
     exportCancelledVolumes: "导出已取消；此前已发起 {volumes} 卷下载。",

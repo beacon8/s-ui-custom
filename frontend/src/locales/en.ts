@@ -498,7 +498,7 @@ export default {
     exportZipVolumeProgress: "Exporting volume {volume} · {rows} rows…",
     exportZipVolumesDone: "Exported {rows} rows and {images} QR images in {volumes} volumes",
     exportCancelled: "Export cancelled",
-    exportPartialVolumes: "{volumes} volume(s) were generated before the export stopped",
+    exportPartialVolumes: "{volumes} download(s) were already issued before the export stopped",
     exportHtmlDownloadStarted: "HTML export generated; {volumes} volume(s) and {rows} rows issued as downloads. Allow multiple file downloads and verify the volume count.",
     exportZipDownloadStarted: "ZIP export generated; {volumes} volume(s), {rows} rows and {images} QR images issued as downloads. Allow multiple file downloads and verify the volume count.",
     exportCancelledVolumes: "Export cancelled after {volumes} download(s) were already issued.",
