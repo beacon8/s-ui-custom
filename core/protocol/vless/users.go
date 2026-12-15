@@ -5,18 +5,10 @@ import (
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 )
 
 func (h *Inbound) UpdateUsers(users []option.VLESSUser) error {
-	h.service.UpdateUsers(common.Map(users, func(it option.VLESSUser) identity.Principal {
-		return h.identities.Principal(it.Name)
-	}), common.Map(users, func(it option.VLESSUser) string {
-		return it.UUID
-	}), common.Map(users, func(it option.VLESSUser) string {
-		return it.Flow
-	}))
-	return nil
+	return h.service.UpdateUsers(users)
 }
 
 // CloseUserSessions cuts the multiplex sessions of users no longer enabled on
@@ -44,5 +36,20 @@ func (h *Inbound) KickClientSessions(clientID uint64) int {
 	return h.sessions.KickClient(clientID)
 }
 
+// RetireInvalidAuth retires the generations of credentials removed or changed
+// by the latest successful auth-table switch. It returns only newly retired
+// tokens; callers close routed sessions and carriers registered with them.
+func (h *Inbound) RetireInvalidAuth() []*identity.AuthGeneration {
+	return h.service.retireInvalidGenerations()
+}
+
+// CloseRetiredAuthCarriers closes protocol carriers registered with exactly
+// the listed retired generations, leaving current-generation carriers on this
+// inbound (including the same ClientID's new credential) untouched.
+func (h *Inbound) CloseRetiredAuthCarriers(generations []*identity.AuthGeneration) int {
+	return h.sessions.CloseAuthGenerations(generations)
+}
+
 var _ usersession.ClientCloser = (*Inbound)(nil)
 var _ usersession.Closer = (*Inbound)(nil)
+var _ usersession.AuthGenerationRevoker = (*Inbound)(nil)
