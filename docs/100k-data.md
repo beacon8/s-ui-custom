@@ -138,3 +138,36 @@
 - 任一写入或提交失败时回滚事务并恢复合并后的 `pendingStats`/`pendingUsage`；成功后才清空并更新 onlineResources。`statsCommit` 为测试 seam 模拟 commit 错误。
 - 双库回归 `TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError`：首次排空写入后 commit 失败错误返回调用方且用量落库为 0、pending 保留 alice(100)/bob(200)；改名 alice（同 ID）、删除 bob 后同名重建（新 ID）、新增 charlie，下一轮新排空含新 bob 7/charlie 11/alice-renamed 5；重试成功后 alice-renamed=105（旧量不丢）、新 bob 仅 7（旧 200 不转给新 ID）、charlie=11、旧 bob 用量不存在、pending 清空。
 - 未变范围：认证时绑定 ID、去掉全表快照、持久重放批次仍由 sessions/阶段 06 承担；本分支未改 core/。
+
+## 02D SQLite ↔ PostgreSQL 受控双向迁移
+
+状态：已实现并本地提交，SQLite 与临时 PG17 定向测试通过；CLI 与业务入口共用同一实现。
+
+### 真实业务调用签名（供 dbadmin 03D 接入）
+
+- 预检：`database.PreflightMigration(opts database.MigrationOptions) (*database.MigrationPreflight, error)`
+- 确认后执行：`database.RunMigration(opts database.MigrationOptions, confirmToken string) (*database.MigrationResult, error)`
+- 选项：
+  - `MigrationOptions.Source{Type: "auto"|"sqlite"|"backup"|"postgres", Path, DSN}`，DSN 不序列化/不打印；`Target{Type: "sqlite"|"postgres", Path, DSN}`。`Exclude` 受控迁移只允许 `stats`；`SafetyDir` 可选。
+  - `MigrationPreflight` 返回来源/目标类型、目标是否已存在/是否覆盖、各表行数、数据冲突（对象 ID/类型/数量）、有效期和 `ConfirmToken`；`Valid=false` 时不得执行。
+  - `MigrationResult` 返回 `Verified`、验证项（含脱敏汇总，不含凭据）、表行数、`TotalDurationMs`、`StopWriteDurationMs`、`PeakMemoryBytes`、`TempDiskBytes`、SQLite 覆盖前安全备份路径 `SafetyBackup`、回退提示。
+- CLI：`sui dbmigrate preflight ...` 与 `sui dbmigrate run ... --confirm <token>`；DSN 只从 `SUI_MIGRATE_SOURCE_DSN` / `SUI_MIGRATE_TARGET_DSN`（可用 `--source-dsn-env`/`--target-dsn-env` 改名）读取，不出现在命令行或输出。
+
+### 流程与复用
+
+- 复用 01F 的 `.suibak` 受控格式、格式/结构版本校验、SHA256/大小/表列白名单/行数校验、安全备份、隔离暂存、原子切换和序列校准；未新建第二套备份格式。新增独立校验入口 `InspectBackupFile`、`BuildBackupFromDB`，并通用化 `restoreBackupInTransactionOnDB` 支持跨库目标、目标 schema 准备、提交前业务验证回调与测试中断 seam `MigrationCommitHook`。
+- 旧 `.db`（或任意 SQLite 源）先复制到隔离临时目录（连同 `-wal`/`-shm`，源库只读不改），在副本上执行 `migration.UpgradeSQLitePath`：旧版本迁移链 + 02 表结构/hook + 数据标记全部在单事务；预检失败（非法 JSON/孤儿/负数/溢出等）返回冲突报告且不写成功标记。当前 `.suibak` / 当前 PG 源在隔离副本/临时库完成校验与统一当前 schema 投影后，统一导出受控 `.suibak` 再写入目标。
+- 目标校验：拒绝源/目标同路径或当前配置的活动库；目标 PostgreSQL 只接受空库或 s-ui 库；目标 SQLite 必须完整、无活动 WAL；已有目标必须匹配预检 `TargetExists/Overwrite` 且确认 token 绑定源摘要、目标指纹、选项哈希与 30 分钟有效期，目标/源任一变化或重复使用均拒绝。
+- 目标写入：SQLite 在目标目录写临时库、目标事务内恢复+校验后原子替换，已有目标保留 `*.pre-migrate-*` 安全备份；PostgreSQL 在单事务内 `AutoMigrate`+显式约束+锁表+DELETE/INSERT（保留原主键）+序列校准+提交前校验，失败整体回滚。排除 `stats` 时只跳过历史统计表，`client_usage` 始终保留并在新目标为空统计；已有目标保留原 excluded 表行。
+- 校验（全部在目标切换提交前完成）：所有包含表逐行规范化内容摘要（计数 + 全列 SHA256 累积，跨 SQLite/PG 类型规范化）比对；`client_inbounds` 顺序、binding/usage 外键孤儿=0、clients 与 usage 行数一致；管理员与 API Token 行摘要；面板 secret 一致；订阅组/成员密文、SubID、短码、吊销状态逐行一致并用面板 secret 实际 AES-GCM 解密比对明文（不输出 token）；累计用量总和一致（即使排除 stats）；真实导入批结果随表迁移。
+- 不复制生产连接密码、不自动切换服务后端；报告明确停写、切换与回退步骤：保持源库不动，停面板/停写→切换配置指向目标→启动校验；回退为恢复原配置指向未改动的源库或 SQLite 安全备份。
+
+### 验证（SQLite + PG17 私有 socket，禁 TCP）
+
+- `database/migration_transfer_test.go`：
+  - 旧 `.db` → 新 SQLite、旧 `.db` → PG：保留管理员/secret/Token/订阅密文（解密=2）/导入幂等键/组顺序/TLS/入站顺序 `[12,10,11]`/绑定/旧外部链接/用量；目标重启 `InitDB` 不重扫；新增客户端 ID 序列 > 原最大 ID 且建关联；迁移后继续 `+7` 记账；保留的导入批按原 Idempotency-Key 重放返回 `Replayed` 且不新增行；源文件 SHA256 前后一致。
+  - 新 SQLite → PG → SQLite 与 PG → SQLite → PG：每段验证重启、新建、继续统计、旧链接、重放，往返后客户端/用量（107/120）与新增记录一致。
+  - 当前 `.suibak` → PG 且 `Exclude=stats`：验证 `stats_excluded_client_usage_preserved`，目标 stats=0 而累计用量/基线保留。
+  - 损坏输入：截断 `.suibak` 与损坏 SQLite 均在预检拒绝且目标不变；目标替换事务内注入 `MigrationCommitHook` 失败后已有 SQLite/PG 目标文件/数据完全不变、源不变，清除故障后用同一 token 重试成功（SQLite 生成安全备份）；预检后篡改目标使旧 token 被拒绝；成功后再用旧 token 被拒绝。
+  - `cmd/dbmigrate_test.go`：CLI `preflight` 输出有效 token，`run --confirm` 成功写入目标，重复 token 非零退出并提示目标已变化。
+- 未测/遗留：真实大库（10 万行）迁移的磁盘峰值、空间不足精确注入、PG 原生 dump 路径（仅可信运维）、面板 03D UI 接线与真实面板停写切换/回退流程待集成；`Exclude` 目前只支持 `stats`（符合排除历史统计要求，其他表排除会明确拒绝）。

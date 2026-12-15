@@ -17,9 +17,9 @@ import (
 // It is nil in tests that import only this package.
 var DataMigrationHook func(tx *gorm.DB) error
 
-// MigrateDb brings an older database up to the current version. It returns an
-// error rather than calling log.Fatal: ImportDB calls this mid-restore, with
-// the live database already renamed away.
+// MigrateDb brings the configured SQLite database up to the current version.
+// It returns an error rather than calling log.Fatal: ImportDB calls this
+// mid-restore, with the live database already renamed away.
 func MigrateDb() error {
 	dbType, err := config.GetDBType()
 	if err != nil {
@@ -34,7 +34,17 @@ func MigrateDb() error {
 		fmt.Println("Database not found")
 		return nil
 	}
+	return UpgradeSQLitePath(path)
+}
 
+// UpgradeSQLitePath runs the legacy migration chain, the phase-02 data schema
+// hook and records the version in one transaction against an explicit SQLite
+// file. Controlled cross-database migration calls it on an isolated copy so the
+// original .db is never modified.
+func UpgradeSQLitePath(path string) error {
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
 	db, err := gorm.Open(sqlite.Open(path))
 	if err != nil {
 		return err
