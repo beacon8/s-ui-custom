@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -854,12 +855,55 @@ var MigrationCommitFunc = func(tx *gorm.DB) error { return tx.Commit().Error }
 // write is either in the safety backup or executed after the restore commits,
 // never silently overwritten. Any error rolls the transaction back and keeps
 // the live data untouched.
+//
+// This legacy entry point has no externally confirmed manifest; callers that
+// previewed/confirmed one specific file must use RestoreBackupConfirmed so a
+// file swapped after the outer confirmation cannot be restored instead.
 func RestoreBackup(path string) (RestoreResult, error) {
+	return restoreBackup(path, nil)
+}
+
+// RestoreBackupConfirmed restores path only if the current file still matches
+// the exact immutable manifest the operator previewed and confirmed. For
+// legacy 16-20 table packages (unlabeled or s-ui-20) confirmed must be the
+// original historical manifest, not the normalized s-ui-21 manifest generated
+// internally after upgrade. The confirmed manifest
+// is cloned and carried through normalization and the existing reopened-stream
+// validation/import checks, so the single inner validation protects the
+// confirmed content even if the path changes again.
+func RestoreBackupConfirmed(path string, confirmed *BackupManifest) (RestoreResult, error) {
+	if confirmed == nil {
+		return RestoreResult{}, errors.New("confirmed backup manifest is required")
+	}
+	return restoreBackup(path, confirmed)
+}
+
+func cloneBackupManifestForRestore(confirmed *BackupManifest) *BackupManifest {
+	if confirmed == nil {
+		return nil
+	}
+	copied := *confirmed
+	// slices.Clone preserves nil vs non-nil zero-length slices exactly; an
+	// explicit "excluded":[] in a valid backup must not become nil and fail
+	// DeepEqual against the freshly parsed manifest.
+	copied.Excluded = slices.Clone(confirmed.Excluded)
+	copied.Tables = slices.Clone(confirmed.Tables)
+	return &copied
+}
+
+func restoreBackup(path string, confirmed *BackupManifest) (RestoreResult, error) {
+	expected := cloneBackupManifestForRestore(confirmed)
 	manifest, err := InspectBackup(path)
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if err := CheckRestoreCompatibility(manifest); err != nil {
+	if expected != nil && !reflect.DeepEqual(manifest, expected) {
+		return RestoreResult{Manifest: *expected}, errors.New("backup file changed after confirmation; refusing to restore")
+	}
+	if expected == nil {
+		expected = manifest
+	}
+	if err := CheckRestoreCompatibility(expected); err != nil {
 		return RestoreResult{}, err
 	}
 	db := GetDB()
@@ -867,9 +911,9 @@ func RestoreBackup(path string) (RestoreResult, error) {
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	normPath, normManifest, cleanup, err := normalizeLegacyBackup(path, manifest, specs)
+	normPath, normManifest, cleanup, err := normalizeLegacyBackup(path, expected, specs)
 	if err != nil {
-		return RestoreResult{Manifest: *manifest}, err
+		return RestoreResult{Manifest: *expected}, err
 	}
 	if cleanup != nil {
 		defer cleanup()
@@ -937,7 +981,7 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 // explicit target handle inside one transaction. "postgres" selects PostgreSQL
 // locking/sequence behaviour; SQLite handles composite tables without an id.
 func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manifest *BackupManifest, specs []backupTableSpec, safetyDir string, writeSafety bool, prepareSchema bool, verify func(tx *gorm.DB) error, preSwitchVerify func(tx *gorm.DB) error, afterLockVerify func(tx *gorm.DB) error, afterSafetyVerify func(tx *gorm.DB) error) (string, error) {
-	specByName, err := validateManifestTables(manifest, specs)
+	specByName, layout, err := validateManifestTablesWithLayout(manifest, specs)
 	if err != nil {
 		return "", err
 	}
@@ -1178,6 +1222,14 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		if err := tx.Exec("DROP TABLE " + quoteIdentifier(tmp)).Error; err != nil {
 			return safetyPath, err
 		}
+	}
+	// A verified layout-20/21 package carries authoritative relation/binding/
+	// usage tables even when historical markers are absent (for example an old
+	// package whose marker row was removed). Record the missing minimal layout
+	// state inside this same transaction after the original manifest row-count
+	// verification, so a later InitDB does not re-authorize old JSON/columns.
+	if err := ensureAuthoritativeLayoutMarkers(tx, layout.Key, manifest.Excluded); err != nil {
+		return safetyPath, err
 	}
 	if verify != nil {
 		if err := verify(tx); err != nil {

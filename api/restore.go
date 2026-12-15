@@ -45,7 +45,10 @@ func restoreUploadFingerprint(path string) (string, error) {
 // revalidatePendingRestore reuses the existing backup inspector and
 // same-backend compatibility check, and refuses content that differs from the
 // exact file and manifest shown at preview time. It runs inside the
-// maintenance lock before RestoreBackup writes anything.
+// maintenance lock before RestoreBackupConfirmed writes anything; the original
+// preview manifest is also carried into RestoreBackupConfirmed so the inner
+// reopened-stream validation binds that confirmed manifest rather than a fresh
+// inspection of a later file.
 func revalidatePendingRestore(p *pendingRestore) error {
 	fingerprint, err := restoreUploadFingerprint(p.path)
 	if err != nil {
@@ -82,6 +85,12 @@ var pendingRestoreTTL = 15 * time.Minute
 // triggerRestart is a variable so tests can avoid sending SIGHUP to the test
 // binary; production reloads the panel after a successful restore.
 var triggerRestart = database.SendSighup
+
+// afterRestorePreviewRevalidate is a test seam invoked after the outer
+// fingerprint/manifest/compatibility revalidation and immediately before the
+// restore call, to reproduce a swap at the last outer boundary. Nil in
+// production; it is never read from request data or environment settings.
+var afterRestorePreviewRevalidate func(path string)
 
 func cleanupPendingRestores() {
 	now := time.Now()
@@ -256,7 +265,10 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		if err := revalidatePendingRestore(&pending); err != nil {
 			return err
 		}
-		restored, restoreErr := database.RestoreBackup(pending.path)
+		if afterRestorePreviewRevalidate != nil {
+			afterRestorePreviewRevalidate(pending.path)
+		}
+		restored, restoreErr := database.RestoreBackupConfirmed(pending.path, &pending.manifest)
 		result = restored
 		return restoreErr
 	})

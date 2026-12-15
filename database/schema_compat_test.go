@@ -314,7 +314,7 @@ func TestSchemaCompatLegacyLayoutRestoreAndNormalization(t *testing.T) {
 			if err != nil {
 				t.Fatalf("restore legacy 16 backup: %v", err)
 			}
-			if restoreResult.Manifest.SchemaLayout != "s-ui-20" || restoreResult.Manifest.DBType != mustDBType(t) {
+			if restoreResult.Manifest.SchemaLayout != "s-ui-21" || restoreResult.Manifest.DBType != mustDBType(t) || !backupManifestHasTable(restoreResult.Manifest, "traffic_checkpoints") {
 				t.Fatalf("normalized restore result manifest = %+v", restoreResult.Manifest)
 			}
 			verifyFixtureClientState(t, database.GetDB(), false)
@@ -389,8 +389,8 @@ func TestSchemaCompatProvenBindingNormalization(t *testing.T) {
 		if err != nil {
 			t.Fatalf("restore proven-binding legacy backup: %v", err)
 		}
-		if result.Manifest.SchemaLayout == "" {
-			t.Fatalf("restored normalized manifest missing current layout marker: %+v", result.Manifest)
+		if result.Manifest.SchemaLayout != "s-ui-21" || !backupManifestHasTable(result.Manifest, "traffic_checkpoints") {
+			t.Fatalf("restored normalized manifest missing s-ui-21 checkpoint layout: %+v", result.Manifest)
 		}
 		verifyFixtureClientState(t, database.GetDB(), true)
 		var stale int64
@@ -742,8 +742,12 @@ func TestSchemaCompatPlannedFixtures(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Remove source-like config/table rows to ensure restore replaces them.
-				if _, err := database.RestoreBackup(fixture); err != nil {
+				restoreResult, err := database.RestoreBackup(fixture)
+				if err != nil {
 					t.Fatalf("restore %s: %v", tc.name, err)
+				}
+				if restoreResult.Manifest.SchemaLayout != "s-ui-21" || !backupManifestHasTable(restoreResult.Manifest, "traffic_checkpoints") {
+					t.Fatalf("normalized fixture manifest missing s-ui-21 checkpoint layout: %+v", restoreResult.Manifest)
 				}
 				verifyFixtureClientState(t, database.GetDB(), false)
 				var stale int64
@@ -1096,8 +1100,8 @@ func TestSchemaCompatExclusionPolicyAndWriteSide(t *testing.T) {
 				if err != nil {
 					t.Fatalf("BuildBackup exclude %q failed: %v", exclude, err)
 				}
-				if manifest.SchemaLayout != "s-ui-20" {
-					t.Fatalf("writer layout marker missing for exclude %q: %+v", exclude, manifest)
+				if manifest.SchemaLayout != "s-ui-21" || !backupManifestHasTable(manifest, "traffic_checkpoints") {
+					t.Fatalf("writer s-ui-21 checkpoint layout missing for exclude %q: %+v", exclude, manifest)
 				}
 				// Generated package must round-trip preview compatibility.
 				path := filepath.Join(t.TempDir(), "writer-ok.suibak")
@@ -1113,7 +1117,7 @@ func TestSchemaCompatExclusionPolicyAndWriteSide(t *testing.T) {
 			// remain together on the target side.
 			allCoupled := []string{"clients", "users", "settings", "tokens", "import_batches",
 				"subscription_groups", "subscription_members", "subscription_relay_bindings",
-				"client_inbounds", "client_egress_bindings", "client_usage", "client_idempotencies"}
+				"client_inbounds", "client_egress_bindings", "client_usage", "client_idempotencies", "traffic_checkpoints"}
 			var coupledBuf bytes.Buffer
 			if _, err := database.BuildBackup(&coupledBuf, strings.Join(allCoupled, ",")); err != nil {
 				t.Fatalf("BuildBackup coupled exclusion failed: %v", err)
@@ -1128,9 +1132,17 @@ func TestSchemaCompatExclusionPolicyAndWriteSide(t *testing.T) {
 			if err := database.GetDB().Create(&model.ClientIdempotency{ActorId: 1, IdemKey: "coupled-keep", RequestHash: "h", Kind: "batch", Result: "{}"}).Error; err != nil {
 				t.Fatal(err)
 			}
+			if err := database.GetDB().Create(&model.TrafficCheckpoint{Instance: "coupled-checkpoint-keep", LastBatchID: 1700000000123456789, LastDigest: strings.Repeat("e", 64), UpdatedAt: 1700000000123456789}).Error; err != nil {
+				t.Fatal(err)
+			}
 			clientsBefore := countRows(t, database.GetDB(), "clients")
 			if _, err := database.RestoreBackup(coupledPath); err != nil {
 				t.Fatalf("coupled marked backup restore failed: %v", err)
+			}
+			var coupledCheckpoint int64
+			database.GetDB().Model(&model.TrafficCheckpoint{}).Where("instance = ? AND last_batch_id = ?", "coupled-checkpoint-keep", uint64(1700000000123456789)).Count(&coupledCheckpoint)
+			if coupledCheckpoint != 1 {
+				t.Fatalf("coupled exclusion did not preserve target checkpoint: %d", coupledCheckpoint)
 			}
 			if countRows(t, database.GetDB(), "clients") != clientsBefore {
 				t.Fatal("coupled exclusion did not preserve target clients")
