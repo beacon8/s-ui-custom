@@ -18,7 +18,8 @@
 | `68d165f7ff3bd7a393a57f75d552f94a982611f6` | 串行化 `LastUpdate` 更新，修复定向 race 下的并发写竞态 |
 | `d73523021ae98f44c22d981d9e199daa69126439` | 修复 `ClientService.GetAll` 反引号与 `UserService.LoadTokens` 的 `expiry == 0`，双库真实 Token/旧新路由与专用回归；删除测试注入绕过；修订文档 |
 | `c95a0882cb78d819b424675655698dc0882ccc63` | 旧 `bulkEditPartial` 改为复用集合 UPDATE（不再逐人 First/整批 Save）；批量目标 PG 锁行校验+并发删除全有或整批失败；显式目标去重查询；renew 溢出拒绝；双库/同步点测试 |
-| 本次续作第三提交（完整 SHA 见 worker_done） | `selection.filter.groups`（精确空串/字面 `-`/逗号、互斥与非法拒绝、分块防参数上限）；export 显式 ids ≤100、按有效目标（扣排除项）校验；options group 双库游标/空组测试 |
+| `d4533aa3a422054783e3f2769d44eb9b96d97bec` | `selection.filter.groups`（精确空串/字面 `-`/逗号、互斥与非法拒绝、分块防参数上限）；export 显式 ids ≤100、按有效目标（扣排除项）校验；options group 双库游标/空组测试 |
+| `e02804bc5ea7460b16b921d7415109cce16d4558` | `LastUpdate` 本线写入改用 `sync/atomic.StoreInt64`，去掉私有 mutex；提交失败不发布标记测试；与 05 约定 int64 + atomic.Load/StoreInt64 跨线协议 |
 
 ## 路由与兼容
 
@@ -123,7 +124,8 @@
   - 旧 `bulkEditPartial` 集合写：`go test ./service -run TestLegacyBulkEditPartialUsesSetSQLAndPreservesSemantics -count=1 -v` 双库 PASS；SQL 计数 1/100/1000 目标均为 `2/2/10`（旧实现逐人 `tx.First` 红日志 `tmp/api-evidence/subtask2_bulk_red.log`，绿日志 `subtask2_bulk_green.log`）；保留重复 ID 去重、缺失整批失败、动态规则/续期/零值/负值夹取、并发异字段不覆盖。
   - 组范围/导出/选项：`go test ./service -run 'TestClientSelectionGroupsAndOptionsGroupCursor|TestClientExportExplicitLimitAndExcludedDeletion|TestClientBatchCreateAndExport' -count=1 -v` 双库 PASS；`selection.filter.groups` 1200 组跨参数分块、组间 OR/与其他条件 AND、group/groups 互斥与 `[]`/null/混合/重复拒绝；`group:""`、`group:"-"`、`group:"a,b"` 精确；export 显式 ids >100 报 `EXPORT_LIMIT`（批量目标不受此限），排除项删除不阻塞有效目标、有效成员删除报 `TARGET_MISSING`；options group 游标逐页无漏重并区分空组/字面 `-`/逗号；红/绿日志 `tmp/api-evidence/subtask3_red.log`、`subtask3_green.log`。
   - 批量并发删除/溢出：`go test ./service -run 'TestClientBatchConcurrentDeleteAllOrFailAndSingleVerify|TestClientBatchRenewOverflowRejected' -count=1 -v` 双库 PASS；显式目标仅 1 次目标校验查询，PG 双事务同步点验证删除先提交→`TARGET_MISSING` 整批回滚无审计/幂等，批量先锁→删除等待至批量提交；renew 溢出红日志 `tmp/api-evidence/subtask2_renew_red.log`（SQLite 静默回绕、PG DB_ERROR），修复后越界返回 `INVALID_PARAMS` 且合法边界值仍可续期。
-  - `go test -race` 定向、`go build ./...`、`go vet ./api ./service`、`git diff --check`：见最终提交前复跑记录（本节下方）。
+  - 提交失败不发布标记：`go test ./service -run TestClientResourceCommitFailureDoesNotPublishMarker -count=1 -v` 双库 PASS（create 成功发布、patch/batch/delete 注入 commit 失败后 `LastUpdate` 不变且无业务/审计/幂等残留）。
+  - 构建/校验：`go build ./...`、`go vet ./...`、`git diff --check` 最终复跑通过。
 - 未运行（本线范围外/另行授权）：全仓 `go test ./...`（含真实协议/集成全套）、前端测试/构建、Linux 安装/升级、5 万/10 万门控矩阵、真实公网出口/压测。
 
 ### 50 人含出口分页采样分位数与计划（门控，合成数据）
@@ -163,7 +165,7 @@ SUI_CLIENT_BATCH_SCALE=1000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/po
 ### 定向竞态/构建/校验
 
 - 已执行并通过：`go build ./...`、`go vet ./...`、`git diff --check`。
-- 定向 race（SQLite 与 PG，实测 PASS）：`go test -race ./service -run 'TestClientPageOnlineAtUsesUsageAuthority|TestClientRuntimeNullOnRunningCoreAndOldOnlineName|TestClientSelectionLimitsExpiryAndConcurrentBatchKey|TestClientSingleCreatePatchDeleteAndActions|TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency' -count=1` 与 `go test -race ./api -run 'TestClientResourceReadRoutesPanelAndToken|TestClientResourceWriteRoutesPanelAndToken|TestClientResourceSelectionBatchExportRoutes' -count=1`。
+- 定向 race（SQLite 与 PG，实测 PASS，含本线原子 `LastUpdate`、并发批量/删除同步点、组范围/导出、旧 bulk set 与新增提交失败测试）：`go test -race ./service -run 'TestClientPageOnlineAtUsesUsageAuthority|TestClientRuntimeNullOnRunningCoreAndOldOnlineName|TestClientSelectionLimitsExpiryAndConcurrentBatchKey|TestClientSingleCreatePatchDeleteAndActions|TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency|TestLegacyBulkEditPartialUsesSetSQLAndPreservesSemantics|TestClientBatchConcurrentDeleteAllOrFailAndSingleVerify|TestClientBatchRenewOverflowRejected|TestClientSelectionGroupsAndOptionsGroupCursor|TestClientExportExplicitLimitAndExcludedDeletion|TestClientResourceCommitFailureDoesNotPublishMarker' -count=1` 与 `go test -race ./api -run 'TestClientResourceReadRoutesPanelAndToken|TestClientLegacyRoutesAndRealTokenLifecycle|TestClientResourceWriteRoutesPanelAndToken|TestClientResourceSelectionBatchExportRoutes' -count=1`。
 - 未测项：真实 50k/100k 矩阵、真实协议/公网出口、Linux 安装/升级、前端构建、全仓 `go test ./...`；旧 PostgreSQL 基线问题见下。
 
 ## 已修复的既有跨库阻塞（本次续作授权写区）
@@ -171,7 +173,8 @@ SUI_CLIENT_BATCH_SCALE=1000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/po
 1. `service/client.go:GetAll` 反引号列名改为 GORM 可移植字段列选择（不改列集合/顺序语义），PostgreSQL `GET /api/clients`、旧 `/load` 与旧 `POST /save` 随即可用；SQLite 形状与用量/关联投影保持。
 2. `service/user.go:LoadTokens` 的 `expiry == 0` 改为标准比较 `(expiry = ? OR expiry > ?)`，不改变永久/到期语义或用户关联；PostgreSQL 真实 Token→`ReloadTokens` 加载恢复，删除/过期/孤儿 Token 按原语义过滤。
 3. 测试已删除 `api/client_resource_test.go` 中对 PostgreSQL 的 `apiv2.tokens` 内存注入绕过与旧接口跳过；双库均走真实 DB 用户/Token 与真实登录/旧新路由验证（红绿日志见测试证据）。
-4. `service/client.go` 的旧 `bulkEditPartial` 已改为复用集合 UPDATE 辅助（无逐人 SELECT/整批 Save、无新事务）；`LastUpdate` 三行属 05 写区，未改，跨线 LastUpdate 原子化待下一独立提交。
+4. `service/client.go` 的旧 `bulkEditPartial` 已改为复用集合 UPDATE 辅助（无逐人 SELECT/整批 Save、无新事务）；`LastUpdate` 三行属 05 写区，未改。
+5. `LastUpdate` 跨线协议：与 05 约定保留 `int64`，生产读写统一使用 `sync/atomic.LoadInt64`/`StoreInt64`；本线 `touchClientResourceLastUpdate` 已去掉 `68d165f` 的私有 mutex 改为 `atomic.StoreInt64`，旧读写由 05 处理；跨线 race 需在 05 接线后联测才算通过（本轮只验证本线定向 race）。
 
 ## 复现入口
 
