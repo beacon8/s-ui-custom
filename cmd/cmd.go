@@ -60,6 +60,7 @@ func ParseCmd() {
 		fmt.Println("    admin          set/reset/show first admin credentials")
 		fmt.Println("    uri            Show panel URI")
 		fmt.Println("    migrate        migrate form older version")
+		fmt.Println("    dbmigrate      preflight/run controlled cross-database migration")
 		fmt.Println("    setting        set/reset/show settings")
 		fmt.Println("    healthcheck    exit 0 if the panel is listening on its configured port")
 		fmt.Println("    backup         create a database backup (.suibak)")
@@ -122,6 +123,12 @@ func ParseCmd() {
 
 	case "healthcheck":
 		healthCheck()
+
+	case "dbmigrate":
+		code := runDBMigrate(os.Args[2:], os.Stdout, os.Stderr)
+		if code != 0 {
+			os.Exit(code)
+		}
 
 	case "migrate":
 		dbType, typeErr := config.GetDBType()

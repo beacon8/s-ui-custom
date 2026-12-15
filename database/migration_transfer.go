@@ -1,0 +1,1402 @@
+package database
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/alireza0/s-ui/cmd/migration"
+	"github.com/alireza0/s-ui/config"
+	"github.com/alireza0/s-ui/database/model"
+
+	"gorm.io/driver/postgres"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+)
+
+// MigrationConfirmTTL bounds how long a preflight confirmation token stays
+// valid. Execute revalidates source/target fingerprints and options.
+const MigrationConfirmTTL = 30 * time.Minute
+
+type MigrationSource struct {
+	Type string `json:"type"` // auto, sqlite, backup, postgres
+	Path string `json:"path,omitempty"`
+	DSN  string `json:"-"`
+}
+
+type MigrationTarget struct {
+	Type string `json:"type"` // sqlite, postgres
+	Path string `json:"path,omitempty"`
+	DSN  string `json:"-"`
+}
+
+type MigrationOptions struct {
+	Source    MigrationSource
+	Target    MigrationTarget
+	Exclude   string // only "stats" is supported for controlled migration
+	SafetyDir string
+}
+
+type MigrationPreflight struct {
+	SourceKind          string           `json:"sourceKind"` // sqlite-db, suibak, postgres
+	SourceDBType        string           `json:"sourceDbType"`
+	SourceSchemaVersion string           `json:"sourceSchemaVersion"`
+	TargetType          string           `json:"targetType"`
+	TargetDisplay       string           `json:"targetDisplay"`
+	TargetExists        bool             `json:"targetExists"`
+	Overwrite           bool             `json:"overwrite"`
+	Excluded            []string         `json:"excluded,omitempty"`
+	Tables              map[string]int64 `json:"tables"`
+	Conflicts           []DataConflict   `json:"conflicts,omitempty"`
+	Valid               bool             `json:"valid"`
+	IssuedAt            int64            `json:"issuedAt,omitempty"`
+	ExpiresAt           int64            `json:"expiresAt,omitempty"`
+	ConfirmToken        string           `json:"confirmToken,omitempty"`
+	EstimatedTempBytes  int64            `json:"estimatedTempBytes"`
+}
+
+type MigrationResult struct {
+	SourceKind          string           `json:"sourceKind"`
+	SourceDBType        string           `json:"sourceDbType"`
+	TargetType          string           `json:"targetType"`
+	TargetDisplay       string           `json:"targetDisplay"`
+	Excluded            []string         `json:"excluded,omitempty"`
+	Tables              map[string]int64 `json:"tables"`
+	TotalDurationMs     int64            `json:"totalDurationMs"`
+	StopWriteDurationMs int64            `json:"stopWriteDurationMs"`
+	PeakMemoryBytes     uint64           `json:"peakMemoryBytes"`
+	TempDiskBytes       int64            `json:"tempDiskBytes"`
+	SafetyBackup        string           `json:"safetyBackup,omitempty"`
+	Verified            bool             `json:"verified"`
+	Verification        []string         `json:"verification"`
+	Note                string           `json:"note"`
+}
+
+type migrationTokenPayload struct {
+	Version     int    `json:"v"`
+	IssuedAt    int64  `json:"iat"`
+	ExpiresAt   int64  `json:"exp"`
+	OptionsHash string `json:"opts"`
+	SourceHash  string `json:"src"`
+	TargetHash  string `json:"tgt"`
+}
+
+type tableDigest struct {
+	Count int64
+	Sum   [4]uint64
+}
+
+func (d tableDigest) equal(other tableDigest) bool {
+	return d.Count == other.Count && d.Sum == other.Sum
+}
+
+type preparedSource struct {
+	Kind          string
+	DBType        string
+	SchemaVersion string
+	Digest        string
+	TableCounts   map[string]int64
+	TableDigests  map[string]tableDigest
+	Conflicts     []DataConflict
+	Valid         bool
+	TempBytes     int64
+	workDir       string
+	workPath      string
+	workDB        *gorm.DB
+	cleanup       func()
+}
+
+type targetState struct {
+	Type        string
+	Path        string
+	Display     string
+	Exists      bool
+	Overwrite   bool
+	Fingerprint string
+	SafeDir     string
+}
+
+func migrationOptionsHash(opts MigrationOptions) string {
+	parts := []string{
+		strings.ToLower(strings.TrimSpace(opts.Source.Type)), opts.Source.Path, dsnHash(opts.Source.DSN),
+		strings.ToLower(strings.TrimSpace(opts.Target.Type)), opts.Target.Path, dsnHash(opts.Target.DSN),
+		normalizeMigrationExclude(opts.Exclude), opts.SafetyDir,
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+
+func dsnHash(dsn string) string {
+	if dsn == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(dsn))
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeMigrationExclude(raw string) string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+func parseMigrationExclude(raw string) ([]string, string, error) {
+	normalized := normalizeMigrationExclude(raw)
+	if normalized == "" {
+		return nil, "", nil
+	}
+	for _, name := range strings.Split(normalized, ",") {
+		if name != "stats" {
+			return nil, "", fmt.Errorf("controlled migration only allows excluding stats (got %q)", name)
+		}
+	}
+	return []string{"stats"}, "stats", nil
+}
+
+func signMigrationToken(p migrationTokenPayload) (string, error) {
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(append([]byte("sui-migration-confirm-v1|"), raw...))
+	return base64.RawURLEncoding.EncodeToString(raw) + "." + hex.EncodeToString(sum[:]), nil
+}
+
+func parseMigrationToken(token string, now int64) (*migrationTokenPayload, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 2 {
+		return nil, errors.New("invalid migration confirmation token")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, errors.New("invalid migration confirmation token encoding")
+	}
+	sig, err := hex.DecodeString(parts[1])
+	if err != nil || len(sig) != sha256.Size {
+		return nil, errors.New("invalid migration confirmation token signature")
+	}
+	expected := sha256.Sum256(append([]byte("sui-migration-confirm-v1|"), raw...))
+	if hex.EncodeToString(expected[:]) != parts[1] {
+		return nil, errors.New("migration confirmation token signature mismatch")
+	}
+	var payload migrationTokenPayload
+	if err := json.Unmarshal(raw, &payload); err != nil || payload.Version != 1 {
+		return nil, errors.New("unsupported migration confirmation token")
+	}
+	if now > payload.ExpiresAt {
+		return nil, errors.New("migration confirmation token expired; run preflight again")
+	}
+	return &payload, nil
+}
+
+func redactDSN(dsn string) string {
+	if dsn == "" {
+		return ""
+	}
+	if u, err := url.Parse(dsn); err == nil && u.Scheme != "" {
+		if u.User != nil {
+			u.User = url.User(u.User.Username())
+		}
+		return u.String()
+	}
+	fields := strings.Fields(dsn)
+	for i, field := range fields {
+		if strings.HasPrefix(strings.ToLower(field), "password=") {
+			fields[i] = "password=***"
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
+func redactMigrationError(err error, dsn string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if u, parseErr := url.Parse(dsn); parseErr == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok && pw != "" {
+			msg = strings.ReplaceAll(msg, pw, "***")
+		}
+	}
+	return errors.New(msg)
+}
+
+func sqliteQuickCheck(path string) error {
+	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		return err
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
+	}
+	defer sqlDB.Close()
+	var result string
+	if err := db.Raw("PRAGMA quick_check").Scan(&result).Error; err != nil {
+		return err
+	}
+	if result != "ok" {
+		return fmt.Errorf("SQLite integrity check failed: %s", result)
+	}
+	return nil
+}
+
+func createEmptyCurrentSQLite(path string) (*gorm.DB, error) {
+	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		return nil, err
+	}
+	if err := db.AutoMigrate(schemaModels()...); err != nil {
+		closeGorm(db)
+		return nil, err
+	}
+	if err := ensureDataSchema(db); err != nil {
+		closeGorm(db)
+		return nil, err
+	}
+	return db, nil
+}
+
+func closeGorm(db *gorm.DB) {
+	if db == nil {
+		return
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		_ = sqlDB.Close()
+	}
+}
+
+func hashFile(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func copyFileMode(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
+func dirBytes(dir string) int64 {
+	var total int64
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return total
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if info, err := entry.Info(); err == nil {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+func digestTable(db *gorm.DB, spec backupTableSpec) (tableDigest, error) {
+	d := tableDigest{}
+	rows, err := db.Model(spec.model).Select(spec.columnNames()).Rows()
+	if err != nil {
+		return d, err
+	}
+	defer rows.Close()
+	values := make([]any, len(spec.columns))
+	ptrs := make([]any, len(spec.columns))
+	for i := range values {
+		ptrs[i] = &values[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return d, err
+		}
+		raw, err := encodeBackupRow(spec, values)
+		if err != nil {
+			return d, err
+		}
+		sum := sha256.Sum256(raw)
+		for i := 0; i < 4; i++ {
+			d.Sum[i] += binary.LittleEndian.Uint64(sum[i*8 : i*8+8])
+		}
+		d.Count++
+	}
+	if err := rows.Err(); err != nil {
+		return d, err
+	}
+	return d, nil
+}
+
+func digestTables(db *gorm.DB, specs []backupTableSpec) (map[string]tableDigest, error) {
+	out := make(map[string]tableDigest, len(specs))
+	for _, spec := range specs {
+		d, err := digestTable(db, spec)
+		if err != nil {
+			return nil, fmt.Errorf("digest table %s: %w", spec.name, err)
+		}
+		out[spec.name] = d
+	}
+	return out, nil
+}
+
+func digestTablesFingerprint(digests map[string]tableDigest) string {
+	names := make([]string, 0, len(digests))
+	for name := range digests {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var sb strings.Builder
+	for _, name := range names {
+		d := digests[name]
+		fmt.Fprintf(&sb, "%s:%d:%d:%d:%d:%d\n", name, d.Count, d.Sum[0], d.Sum[1], d.Sum[2], d.Sum[3])
+	}
+	sum := sha256.Sum256([]byte(sb.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+func tableCountsFromDigests(digests map[string]tableDigest) map[string]int64 {
+	out := make(map[string]int64, len(digests))
+	for name, d := range digests {
+		out[name] = d.Count
+	}
+	return out
+}
+
+func sourceTypeName(opts MigrationOptions) (string, error) {
+	t := strings.ToLower(strings.TrimSpace(opts.Source.Type))
+	switch t {
+	case "", "auto":
+		if opts.Source.DSN != "" {
+			return "postgres", nil
+		}
+		if strings.HasSuffix(strings.ToLower(opts.Source.Path), ".suibak") {
+			return "backup", nil
+		}
+		if opts.Source.Path != "" {
+			if f, err := os.Open(opts.Source.Path); err == nil {
+				buf := make([]byte, 8)
+				n, _ := f.Read(buf)
+				f.Close()
+				if strings.HasPrefix(string(buf[:n]), "SUIBAK1") {
+					return "backup", nil
+				}
+			}
+			return "sqlite", nil
+		}
+		return "", errors.New("migration source is required")
+	case "sqlite", "sqlite-db", "db":
+		return "sqlite", nil
+	case "backup", "suibak":
+		return "backup", nil
+	case "postgres", "postgresql", "pg":
+		return "postgres", nil
+	}
+	return "", fmt.Errorf("unsupported migration source type %q", opts.Source.Type)
+}
+
+func targetTypeName(opts MigrationOptions) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(opts.Target.Type)) {
+	case "sqlite":
+		return "sqlite", nil
+	case "postgres", "postgresql", "pg":
+		return "postgres", nil
+	case "":
+		return "", errors.New("migration target type is required (sqlite or postgres)")
+	}
+	return "", fmt.Errorf("unsupported migration target type %q", opts.Target.Type)
+}
+
+func isConfiguredActiveTarget(tgtType, path, dsn string) bool {
+	currentType, err := config.GetDBType()
+	if err != nil {
+		return false
+	}
+	if tgtType == "sqlite" && currentType == config.DBSQLite {
+		a, errA := filepath.Abs(config.GetDBPath())
+		b, errB := filepath.Abs(path)
+		return errA == nil && errB == nil && a == b
+	}
+	if tgtType == "postgres" && currentType == config.DBPostgres {
+		currentDSN, err := config.GetDBDSN()
+		return err == nil && currentDSN == dsn
+	}
+	return false
+}
+
+func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error) {
+	tgtType, err := targetTypeName(opts)
+	if err != nil {
+		return nil, err
+	}
+	state := &targetState{Type: tgtType, Display: ""}
+	if tgtType == "sqlite" {
+		if strings.TrimSpace(opts.Target.Path) == "" {
+			return nil, errors.New("sqlite migration target path is required")
+		}
+		absPath, err := filepath.Abs(opts.Target.Path)
+		if err != nil {
+			return nil, err
+		}
+		state.Path = absPath
+		state.Display = absPath
+		state.SafeDir = filepath.Dir(absPath)
+		if opts.SafetyDir != "" {
+			state.SafeDir = opts.SafetyDir
+		}
+		if srcPath != "" {
+			srcAbs, err := filepath.Abs(srcPath)
+			if err == nil && srcAbs == absPath {
+				return nil, errors.New("source and target SQLite paths are the same")
+			}
+		}
+		if isConfiguredActiveTarget("sqlite", absPath, "") {
+			return nil, errors.New("target is the currently configured SQLite database; stop the service or choose a separate target")
+		}
+		info, statErr := os.Stat(absPath)
+		if statErr == nil {
+			if info.IsDir() {
+				return nil, errors.New("sqlite target path is a directory")
+			}
+			if info, err := os.Stat(absPath + "-wal"); err == nil && info.Size() > 0 {
+				return nil, errors.New("sqlite target has a non-empty -wal sidecar; stop the service and checkpoint the target first")
+			}
+			if info, err := os.Stat(absPath + "-shm"); err == nil && info.Size() > 0 {
+				return nil, errors.New("sqlite target has a non-empty -shm sidecar; stop the service and checkpoint the target first")
+			}
+			state.Exists = true
+			state.Overwrite = true
+			if info.Size() > 0 {
+				if err := sqliteQuickCheck(absPath); err != nil {
+					return nil, fmt.Errorf("existing sqlite target is invalid: %w", err)
+				}
+				targetDB, err := gorm.Open(sqlite.Open(absPath), &gorm.Config{Logger: gormlogger.Discard})
+				if err != nil {
+					return nil, err
+				}
+				tables, err := targetDB.Migrator().GetTables()
+				closeGorm(targetDB)
+				if err != nil {
+					return nil, err
+				}
+				userTables := 0
+				hasBase := false
+				for _, table := range tables {
+					if strings.HasPrefix(table, "sqlite_") {
+						continue
+					}
+					userTables++
+					if table == "settings" || table == "clients" || table == "inbounds" {
+						hasBase = true
+					}
+				}
+				if userTables > 0 && !hasBase {
+					return nil, errors.New("existing sqlite target is not an s-ui database")
+				}
+			}
+			digest, _, err := hashFile(absPath)
+			if err != nil {
+				return nil, err
+			}
+			state.Fingerprint = "sqlite:" + digest
+		} else if os.IsNotExist(statErr) {
+			state.Exists = false
+			state.Overwrite = false
+			state.Fingerprint = "sqlite:absent"
+		} else {
+			return nil, statErr
+		}
+		return state, nil
+	}
+
+	// PostgreSQL target
+	if strings.TrimSpace(opts.Target.DSN) == "" {
+		return nil, errors.New("postgres migration target DSN is required (use the target DSN environment variable)")
+	}
+	state.Display = redactDSN(opts.Target.DSN)
+	if isConfiguredActiveTarget("postgres", "", opts.Target.DSN) {
+		return nil, errors.New("target is the currently configured PostgreSQL database; choose a separate target")
+	}
+	tgtDB, err := gorm.Open(postgres.Open(opts.Target.DSN), &gorm.Config{
+		Logger: gormlogger.Discard, DisableForeignKeyConstraintWhenMigrating: true,
+	})
+	if err != nil {
+		return nil, redactMigrationError(err, opts.Target.DSN)
+	}
+	defer closeGorm(tgtDB)
+	sqlDB, err := tgtDB.DB()
+	if err != nil {
+		return nil, redactMigrationError(err, opts.Target.DSN)
+	}
+	if err := sqlDB.Ping(); err != nil {
+		return nil, redactMigrationError(err, opts.Target.DSN)
+	}
+	var tables []string
+	if err := tgtDB.Raw(`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`).Scan(&tables).Error; err != nil {
+		return nil, redactMigrationError(err, opts.Target.DSN)
+	}
+	known := make(map[string]bool)
+	for _, spec := range schema() {
+		known[spec.name] = true
+	}
+	var present []string
+	hasBase := false
+	for _, table := range tables {
+		if !known[table] {
+			if !strings.HasPrefix(table, "sui_restore_") {
+				return nil, fmt.Errorf("target PostgreSQL database contains non-s-ui table %q", table)
+			}
+			continue
+		}
+		present = append(present, table)
+		if table == "settings" || table == "clients" || table == "inbounds" {
+			hasBase = true
+		}
+	}
+	if len(present) == 0 {
+		state.Exists = false
+		state.Overwrite = false
+		state.Fingerprint = "pg:empty"
+		return state, nil
+	}
+	if !hasBase {
+		return nil, errors.New("existing PostgreSQL target is missing base s-ui tables (settings/clients/inbounds)")
+	}
+	var sb strings.Builder
+	sb.WriteString("pg:")
+	for _, table := range present {
+		var count int64
+		if err := tgtDB.Raw("SELECT COUNT(*) FROM " + quoteIdentifier(table)).Scan(&count).Error; err != nil {
+			return nil, fmt.Errorf("counting target table %s: %w", table, err)
+		}
+		fmt.Fprintf(&sb, "%s=%d;", table, count)
+	}
+	sum := sha256.Sum256([]byte(sb.String()))
+	state.Exists = true
+	state.Overwrite = true
+	state.Fingerprint = hex.EncodeToString(sum[:])
+	return state, nil
+}
+
+func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, error) {
+	kind, err := sourceTypeName(opts)
+	if err != nil {
+		return nil, err
+	}
+	workDir, err := os.MkdirTemp("", "s-ui-migration-*")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(workDir, 0o700); err != nil {
+		os.RemoveAll(workDir)
+		return nil, err
+	}
+	src := &preparedSource{Kind: kind, Valid: true, workDir: workDir, TableCounts: map[string]int64{}}
+	src.cleanup = func() {
+		closeGorm(src.workDB)
+		src.workDB = nil
+		os.RemoveAll(workDir)
+	}
+	fail := func(err error) (*preparedSource, error) {
+		src.cleanup()
+		return nil, err
+	}
+
+	switch kind {
+	case "sqlite":
+		if strings.TrimSpace(opts.Source.Path) == "" {
+			return fail(errors.New("sqlite source path is required"))
+		}
+		info, err := os.Stat(opts.Source.Path)
+		if err != nil {
+			return fail(err)
+		}
+		if info.IsDir() {
+			return fail(errors.New("sqlite source path is a directory"))
+		}
+		origDigest, _, err := hashFile(opts.Source.Path)
+		if err != nil {
+			return fail(err)
+		}
+		walPath := opts.Source.Path + "-wal"
+		hasWAL := false
+		if walInfo, walErr := os.Stat(walPath); walErr == nil && walInfo.Size() > 0 {
+			walHash, walSize, hErr := hashFile(walPath)
+			if hErr != nil {
+				return fail(hErr)
+			}
+			origDigest = fmt.Sprintf("%s:wal:%s:%d", origDigest, walHash, walSize)
+			hasWAL = true
+		}
+		src.DBType = config.DBSQLite
+		src.Digest = "file:" + origDigest
+		workPath := filepath.Join(workDir, "source-upgraded.db")
+		if err := copyFileMode(opts.Source.Path, workPath, 0o600); err != nil {
+			return fail(err)
+		}
+		if hasWAL {
+			if err := copyFileMode(walPath, workPath+"-wal", 0o600); err != nil {
+				return fail(err)
+			}
+			if shmInfo, shmErr := os.Stat(opts.Source.Path + "-shm"); shmErr == nil && shmInfo.Size() > 0 {
+				if err := copyFileMode(opts.Source.Path+"-shm", workPath+"-shm", 0o600); err != nil {
+					return fail(err)
+				}
+			}
+		}
+		if err := sqliteQuickCheck(workPath); err != nil {
+			return fail(fmt.Errorf("source SQLite integrity check failed: %w", err))
+		}
+		// Read the source schema version before upgrading the isolated copy.
+		preDB, err := gorm.Open(sqlite.Open(workPath), &gorm.Config{Logger: gormlogger.Discard})
+		if err != nil {
+			return fail(err)
+		}
+		var version string
+		_ = preDB.Raw("SELECT value FROM settings WHERE key = ?", "version").Scan(&version).Error
+		src.SchemaVersion = version
+		for _, required := range []string{"settings", "clients", "inbounds"} {
+			if !preDB.Migrator().HasTable(required) {
+				closeGorm(preDB)
+				return fail(fmt.Errorf("not an s-ui SQLite database: table %q is missing", required))
+			}
+		}
+		var hasNewTables bool
+		if preDB.Migrator().HasTable("client_inbounds") && preDB.Migrator().HasTable("client_egress_bindings") && preDB.Migrator().HasTable("client_usage") {
+			hasNewTables = true
+		}
+		closeGorm(preDB)
+		if err := migration.UpgradeSQLitePath(workPath); err != nil {
+			var dErr *DataMigrationError
+			if errors.As(err, &dErr) && dErr.Report != nil {
+				src.Valid = false
+				src.Conflicts = append(src.Conflicts, dErr.Report.Conflicts...)
+				src.TempBytes = dirBytes(workDir)
+				return src, nil
+			}
+			return fail(fmt.Errorf("upgrading isolated SQLite copy: %w", err))
+		}
+		workDB, err := gorm.Open(sqlite.Open(workPath), &gorm.Config{Logger: gormlogger.Discard})
+		if err != nil {
+			return fail(err)
+		}
+		src.workDB = workDB
+		src.workPath = workPath
+		if !hasNewTables {
+			// Already upgraded by UpgradeSQLitePath hook; nothing extra.
+		}
+		if err := ensureDataSchema(workDB); err != nil {
+			return fail(err)
+		}
+		if err := runDataMigration(workDB, config.DBSQLite); err != nil {
+			return fail(err)
+		}
+		src.Kind = "sqlite-db"
+		src.DBType = config.DBSQLite
+
+	case "backup":
+		if strings.TrimSpace(opts.Source.Path) == "" {
+			return fail(errors.New("backup source path is required"))
+		}
+		fileDigest, fileSize, err := hashFile(opts.Source.Path)
+		if err != nil {
+			return fail(err)
+		}
+		src.TempBytes = fileSize
+		manifest, err := InspectBackupFile(opts.Source.Path)
+		if err != nil {
+			return fail(fmt.Errorf("inspecting source backup: %w", err))
+		}
+		if manifest.SchemaVersion != config.GetVersion() {
+			return fail(fmt.Errorf("backup schema version %s is not compatible with current version %s", manifest.SchemaVersion, config.GetVersion()))
+		}
+		src.SchemaVersion = manifest.SchemaVersion
+		src.DBType = manifest.DBType
+		src.Kind = "suibak"
+		src.Digest = "backup:" + fileDigest + ":" + manifest.PayloadSHA256
+		workPath := filepath.Join(workDir, "source-backup.db")
+		workDB, err := createEmptyCurrentSQLite(workPath)
+		if err != nil {
+			return fail(err)
+		}
+		src.workDB = workDB
+		src.workPath = workPath
+		specs, err := backupTableSpecs(workDB)
+		if err != nil {
+			return fail(err)
+		}
+		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, opts.Source.Path, manifest, specs, workDir, false, false, nil); err != nil {
+			return fail(fmt.Errorf("staging source backup: %w", err))
+		}
+		if err := runDataMigration(workDB, config.DBSQLite); err != nil {
+			return fail(err)
+		}
+
+	case "postgres":
+		if strings.TrimSpace(opts.Source.DSN) == "" {
+			return fail(errors.New("postgres source DSN is required (use the source DSN environment variable)"))
+		}
+		src.DBType = config.DBPostgres
+		src.Kind = "postgres"
+		srcDB, err := gorm.Open(postgres.Open(opts.Source.DSN), &gorm.Config{
+			Logger: gormlogger.Discard, DisableForeignKeyConstraintWhenMigrating: true,
+		})
+		if err != nil {
+			return fail(redactMigrationError(err, opts.Source.DSN))
+		}
+		sqlDB, err := srcDB.DB()
+		if err != nil {
+			closeGorm(srcDB)
+			return fail(redactMigrationError(err, opts.Source.DSN))
+		}
+		if err := sqlDB.Ping(); err != nil {
+			closeGorm(srcDB)
+			return fail(redactMigrationError(err, opts.Source.DSN))
+		}
+		for _, required := range []string{"settings", "clients", "inbounds", "client_inbounds", "client_egress_bindings", "client_usage"} {
+			if !srcDB.Migrator().HasTable(required) {
+				closeGorm(srcDB)
+				return fail(fmt.Errorf("source PostgreSQL database is missing table %q; only current phase-02 PostgreSQL sources are supported (old SQLite .db files are upgraded automatically)", required))
+			}
+		}
+		var version string
+		_ = srcDB.Raw("SELECT value FROM settings WHERE key = ?", "version").Scan(&version).Error
+		src.SchemaVersion = version
+		backupPath := filepath.Join(workDir, "source-pg.suibak")
+		bf, err := os.OpenFile(backupPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if err != nil {
+			closeGorm(srcDB)
+			return fail(err)
+		}
+		manifest, err := BuildBackupFromDB(srcDB, config.DBPostgres, "", bf)
+		closeErr := bf.Close()
+		closeGorm(srcDB)
+		if err != nil {
+			return fail(redactMigrationError(err, opts.Source.DSN))
+		}
+		if closeErr != nil {
+			return fail(closeErr)
+		}
+		workPath := filepath.Join(workDir, "source-pg.db")
+		workDB, err := createEmptyCurrentSQLite(workPath)
+		if err != nil {
+			return fail(err)
+		}
+		src.workDB = workDB
+		src.workPath = workPath
+		specs, err := backupTableSpecs(workDB)
+		if err != nil {
+			return fail(err)
+		}
+		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, backupPath, &manifest, specs, workDir, false, false, nil); err != nil {
+			return fail(fmt.Errorf("staging PostgreSQL source: %w", err))
+		}
+		if err := runDataMigration(workDB, config.DBSQLite); err != nil {
+			return fail(err)
+		}
+		_ = os.Remove(backupPath)
+	}
+
+	// Common source analysis from the current-schema SQLite work copy.
+	specs, err := backupTableSpecs(src.workDB)
+	if err != nil {
+		return fail(err)
+	}
+	digests, err := digestTables(src.workDB, specs)
+	if err != nil {
+		return fail(err)
+	}
+	src.TableDigests = digests
+	src.TableCounts = tableCountsFromDigests(digests)
+	if src.Kind == "postgres" {
+		src.Digest = "pg:" + digestTablesFingerprint(digests)
+	}
+	reports, err := PreflightDataMigration(src.workDB)
+	if err != nil {
+		return fail(err)
+	}
+	for _, report := range reports {
+		src.Conflicts = append(src.Conflicts, report.Conflicts...)
+		if !report.Valid {
+			src.Valid = false
+		}
+	}
+	if src.Valid {
+		for _, c := range src.Conflicts {
+			if c.Severity == "error" {
+				src.Valid = false
+				break
+			}
+		}
+	}
+	src.TempBytes = dirBytes(workDir)
+	_ = srcPath
+	return src, nil
+}
+
+func PreflightMigration(opts MigrationOptions) (*MigrationPreflight, error) {
+	report := &MigrationPreflight{
+		SourceKind: "", SourceDBType: "", SourceSchemaVersion: "",
+		TargetType: opts.Target.Type, TargetDisplay: redactDSN(opts.Target.DSN),
+		Tables: map[string]int64{}, Conflicts: []DataConflict{},
+	}
+	excluded, excludeStr, err := parseMigrationExclude(opts.Exclude)
+	if err != nil {
+		return report, err
+	}
+	report.Excluded = excluded
+	_ = excludeStr
+	// Cheap target validation first so policy/safety errors fail fast.
+	target, err := validateTarget(opts, opts.Source.Path)
+	if err != nil {
+		return report, err
+	}
+	report.TargetType = target.Type
+	report.TargetDisplay = target.Display
+	report.TargetExists = target.Exists
+	report.Overwrite = target.Overwrite
+	src, err := prepareSource(opts, opts.Source.Path)
+	if err != nil {
+		return report, err
+	}
+	if src == nil {
+		return report, errors.New("migration source could not be prepared")
+	}
+	defer src.cleanup()
+	report.SourceKind = src.Kind
+	report.SourceDBType = src.DBType
+	report.SourceSchemaVersion = src.SchemaVersion
+	report.Tables = src.TableCounts
+	report.Conflicts = src.Conflicts
+	report.Valid = src.Valid
+	report.EstimatedTempBytes = src.TempBytes
+	if !report.Valid {
+		return report, nil
+	}
+	now := time.Now().Unix()
+	issued := now
+	expires := now + int64(MigrationConfirmTTL/time.Second)
+	tokenPayload := migrationTokenPayload{
+		Version: 1, IssuedAt: issued, ExpiresAt: expires,
+		OptionsHash: migrationOptionsHash(opts),
+		SourceHash:  src.Digest,
+		TargetHash:  target.Fingerprint,
+	}
+	token, err := signMigrationToken(tokenPayload)
+	if err != nil {
+		return report, err
+	}
+	report.IssuedAt = issued
+	report.ExpiresAt = expires
+	report.ConfirmToken = token
+	return report, nil
+}
+
+func sampleMemPeak(peak *uint64) {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if ms.Alloc > *peak {
+		*peak = ms.Alloc
+	}
+}
+
+func RunMigration(opts MigrationOptions, confirmToken string) (*MigrationResult, error) {
+	start := time.Now()
+	var peak uint64
+	sampleMemPeak(&peak)
+	excluded, excludeStr, err := parseMigrationExclude(opts.Exclude)
+	if err != nil {
+		return nil, err
+	}
+	tokenPayload, err := parseMigrationToken(confirmToken, time.Now().Unix())
+	if err != nil {
+		return nil, err
+	}
+	if tokenPayload.OptionsHash != migrationOptionsHash(opts) {
+		return nil, errors.New("migration confirmation token does not match the current options")
+	}
+	target, err := validateTarget(opts, opts.Source.Path)
+	if err != nil {
+		return nil, err
+	}
+	if target.Fingerprint != tokenPayload.TargetHash {
+		return nil, errors.New("target database changed after preflight; run preflight again")
+	}
+	src, err := prepareSource(opts, opts.Source.Path)
+	if err != nil {
+		return nil, err
+	}
+	if src == nil {
+		return nil, errors.New("migration source could not be prepared")
+	}
+	defer src.cleanup()
+	if !src.Valid {
+		merged := append([]DataConflict(nil), src.Conflicts...)
+		return nil, &DataMigrationError{Report: &DataMigrationReport{Step: "migration", Valid: false, Conflicts: merged}}
+	}
+	if src.Digest != tokenPayload.SourceHash {
+		return nil, errors.New("source database changed after preflight; run preflight again")
+	}
+	// Revalidate target immediately before touching it.
+	targetNow, err := validateTarget(opts, opts.Source.Path)
+	if err != nil {
+		return nil, err
+	}
+	if targetNow.Fingerprint != tokenPayload.TargetHash {
+		return nil, errors.New("target database changed after preflight; run preflight again")
+	}
+	target = targetNow
+
+	specs, err := backupTableSpecs(src.workDB)
+	if err != nil {
+		return nil, err
+	}
+	// Canonical controlled backup of the upgraded source, excluding requested
+	// historical tables (stats only). Reuses the .suibak format.
+	backupPath := filepath.Join(src.workDir, "transfer.suibak")
+	bf, err := os.OpenFile(backupPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	manifest, err := BuildBackupFromDB(src.workDB, config.DBSQLite, excludeStr, bf)
+	closeErr := bf.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if _, err := InspectBackupFile(backupPath); err != nil {
+		return nil, fmt.Errorf("validating transfer backup: %w", err)
+	}
+	sampleMemPeak(&peak)
+
+	excludedSet := make(map[string]bool, len(excluded))
+	for _, name := range excluded {
+		excludedSet[name] = true
+	}
+	includedNames := make([]string, 0, len(specs))
+	expected := make(map[string]tableDigest, len(specs))
+	for _, spec := range specs {
+		if excludedSet[spec.name] {
+			continue
+		}
+		includedNames = append(includedNames, spec.name)
+		d, ok := src.TableDigests[spec.name]
+		if !ok {
+			return nil, fmt.Errorf("missing source digest for table %s", spec.name)
+		}
+		expected[spec.name] = d
+	}
+	var verification []string
+	var verifyErr error
+	verify := func(tx *gorm.DB) error {
+		checks, err := verifyMigrationTarget(tx, src.workDB, includedNames, expected, specs, excludedSet)
+		if err != nil {
+			verifyErr = err
+			return err
+		}
+		verification = checks
+		return nil
+	}
+	if verifyErr != nil {
+		return nil, verifyErr
+	}
+
+	var safetyBackup string
+	var stopDuration time.Duration
+	var tempTargetBytes int64
+	switch target.Type {
+	case "sqlite":
+		safetyBackup, stopDuration, tempTargetBytes, err = applySQLiteMigration(opts, target, src, backupPath, &manifest, specs, excludedSet, verify)
+	case "postgres":
+		safetyBackup, stopDuration, tempTargetBytes, err = applyPostgresMigration(opts, target, src, backupPath, &manifest, specs, verify)
+	default:
+		err = fmt.Errorf("unsupported target type %q", target.Type)
+	}
+	if err != nil {
+		return nil, err
+	}
+	sampleMemPeak(&peak)
+	tempBytes := dirBytes(src.workDir) + tempTargetBytes
+	if src.TempBytes > tempBytes {
+		tempBytes = src.TempBytes
+	}
+	result := &MigrationResult{
+		SourceKind: src.Kind, SourceDBType: src.DBType,
+		TargetType: target.Type, TargetDisplay: target.Display,
+		Excluded: excluded, Tables: tableCountsFromDigests(expected),
+		TotalDurationMs:     time.Since(start).Milliseconds(),
+		StopWriteDurationMs: stopDuration.Milliseconds(),
+		PeakMemoryBytes:     peak, TempDiskBytes: tempBytes,
+		SafetyBackup: safetyBackup, Verified: true, Verification: verification,
+		Note: "service backend configuration was not changed; stop writes/panel before switching to the target and keep the source database untouched for rollback",
+	}
+	return result, nil
+}
+
+func applySQLiteMigration(opts MigrationOptions, target *targetState, src *preparedSource, backupPath string, manifest *BackupManifest, specs []backupTableSpec, excludedSet map[string]bool, verify func(tx *gorm.DB) error) (string, time.Duration, int64, error) {
+	dir := filepath.Dir(target.Path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", 0, 0, err
+	}
+	tmpFile, err := os.CreateTemp(dir, ".s-ui-migrate-*.db")
+	if err != nil {
+		return "", 0, 0, err
+	}
+	tempPath := tmpFile.Name()
+	tmpFile.Close()
+	if err := os.Remove(tempPath); err != nil {
+		return "", 0, 0, err
+	}
+	defer func() {
+		os.Remove(tempPath)
+		os.Remove(tempPath + "-wal")
+		os.Remove(tempPath + "-shm")
+	}()
+	tempDB, err := createEmptyCurrentSQLite(tempPath)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	// Excluded tables in an existing target are preserved, matching restore
+	// exclude semantics; for a new target they start empty.
+	if target.Exists && len(excludedSet) > 0 {
+		existingDB, err := gorm.Open(sqlite.Open(target.Path), &gorm.Config{Logger: gormlogger.Discard})
+		if err != nil {
+			closeGorm(tempDB)
+			return "", 0, 0, err
+		}
+		tableByName := make(map[string]table)
+		for _, t := range schema() {
+			tableByName[t.name] = t
+		}
+		for name := range excludedSet {
+			if !existingDB.Migrator().HasTable(name) {
+				continue
+			}
+			t, ok := tableByName[name]
+			if !ok {
+				continue
+			}
+			if err := t.copyRows(existingDB, tempDB); err != nil {
+				closeGorm(existingDB)
+				closeGorm(tempDB)
+				return "", 0, 0, fmt.Errorf("preserving excluded target table %s: %w", name, err)
+			}
+		}
+		closeGorm(existingDB)
+	}
+	restoreStart := time.Now()
+	_, err = restoreBackupInTransactionOnDB(tempDB, config.DBSQLite, backupPath, manifest, specs, src.workDir, false, false, verify)
+	stopDuration := time.Since(restoreStart)
+	if err != nil {
+		closeGorm(tempDB)
+		return "", 0, 0, err
+	}
+	closeGorm(tempDB)
+	os.Remove(tempPath + "-wal")
+	os.Remove(tempPath + "-shm")
+	if err := os.Chmod(tempPath, 0o600); err != nil {
+		return "", 0, 0, err
+	}
+	info, err := os.Stat(tempPath)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	tempTargetBytes := info.Size()
+	// Re-check target did not gain sidecars or change while we were staging.
+	if target.Exists {
+		if info, err := os.Stat(target.Path + "-wal"); err == nil && info.Size() > 0 {
+			return "", 0, 0, errors.New("sqlite target gained a non-empty -wal sidecar during migration; aborting without replacing it")
+		}
+	}
+	var safetyPath string
+	if target.Exists {
+		backupDir := target.SafeDir
+		if backupDir == "" {
+			backupDir = dir
+		}
+		if err := os.MkdirAll(backupDir, 0o700); err != nil {
+			return "", 0, 0, err
+		}
+		safetyPath = filepath.Join(backupDir, filepath.Base(target.Path)+".pre-migrate-"+time.Now().UTC().Format("20060102-150405.000000000"))
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if _, err := os.Stat(target.Path + suffix); err == nil {
+				_ = os.Rename(target.Path+suffix, safetyPath+suffix)
+			}
+		}
+		if err := os.Rename(target.Path, safetyPath); err != nil {
+			return "", 0, 0, fmt.Errorf("moving existing target to safety backup: %w", err)
+		}
+		if err := os.Rename(tempPath, target.Path); err != nil {
+			_ = os.Rename(safetyPath, target.Path)
+			for _, suffix := range []string{"-wal", "-shm"} {
+				if _, e := os.Stat(safetyPath + suffix); e == nil {
+					_ = os.Rename(safetyPath+suffix, target.Path+suffix)
+				}
+			}
+			return "", 0, 0, fmt.Errorf("activating migrated SQLite target: %w", err)
+		}
+		_ = os.Chmod(target.Path, 0o600)
+		_ = os.Chmod(safetyPath, 0o600)
+	} else {
+		if err := os.Rename(tempPath, target.Path); err != nil {
+			return "", 0, 0, fmt.Errorf("activating migrated SQLite target: %w", err)
+		}
+		_ = os.Chmod(target.Path, 0o600)
+	}
+	return safetyPath, stopDuration, tempTargetBytes, nil
+}
+
+func applyPostgresMigration(opts MigrationOptions, target *targetState, src *preparedSource, backupPath string, manifest *BackupManifest, specs []backupTableSpec, verify func(tx *gorm.DB) error) (string, time.Duration, int64, error) {
+	tgtDB, err := gorm.Open(postgres.Open(opts.Target.DSN), &gorm.Config{
+		Logger: gormlogger.Discard, DisableForeignKeyConstraintWhenMigrating: true,
+	})
+	if err != nil {
+		return "", 0, 0, redactMigrationError(err, opts.Target.DSN)
+	}
+	defer closeGorm(tgtDB)
+	restoreStart := time.Now()
+	_, err = restoreBackupInTransactionOnDB(tgtDB, config.DBPostgres, backupPath, manifest, specs, src.workDir, false, true, verify)
+	stopDuration := time.Since(restoreStart)
+	if err != nil {
+		return "", 0, 0, redactMigrationError(err, opts.Target.DSN)
+	}
+	return "", stopDuration, 0, nil
+}
+
+func verifyMigrationTarget(tx *gorm.DB, sourceDB *gorm.DB, included []string, expected map[string]tableDigest, specs []backupTableSpec, excludedSet map[string]bool) ([]string, error) {
+	specByName := make(map[string]backupTableSpec, len(specs))
+	for _, spec := range specs {
+		specByName[spec.name] = spec
+	}
+	checks := make([]string, 0, 16)
+	for _, name := range included {
+		spec, ok := specByName[name]
+		if !ok {
+			return nil, fmt.Errorf("unknown table %s", name)
+		}
+		got, err := digestTable(tx, spec)
+		if err != nil {
+			return nil, fmt.Errorf("verifying table %s: %w", name, err)
+		}
+		want := expected[name]
+		if !got.equal(want) {
+			return nil, fmt.Errorf("table %s content mismatch: target count=%d digest=%v, source count=%d digest=%v", name, got.Count, got.Sum, want.Count, want.Sum)
+		}
+	}
+	checks = append(checks, fmt.Sprintf("tables_verified=%d", len(included)))
+	if excludedSet["stats"] {
+		if _, ok := expected["client_usage"]; !ok {
+			return nil, errors.New("excluding stats must still verify client_usage")
+		}
+		checks = append(checks, "stats_excluded_client_usage_preserved")
+	}
+	// Referential integrity of phase-02 tables and no orphans.
+	integrity := []struct {
+		name string
+		sql  string
+	}{
+		{"client_inbounds_orphans", `SELECT COUNT(*) FROM client_inbounds ci LEFT JOIN clients c ON c.id = ci.client_id LEFT JOIN inbounds i ON i.id = ci.inbound_id WHERE c.id IS NULL OR i.id IS NULL`},
+		{"client_egress_bindings_orphans", `SELECT COUNT(*) FROM client_egress_bindings b LEFT JOIN clients c ON c.id = b.client_id LEFT JOIN outbounds o ON o.id = b.outbound_id WHERE c.id IS NULL OR o.id IS NULL`},
+		{"client_usage_orphans", `SELECT COUNT(*) FROM client_usage u LEFT JOIN clients c ON c.id = u.client_id WHERE c.id IS NULL`},
+	}
+	for _, check := range integrity {
+		var count int64
+		if err := tx.Raw(check.sql).Scan(&count).Error; err != nil {
+			return nil, fmt.Errorf("%s: %w", check.name, err)
+		}
+		if count != 0 {
+			return nil, fmt.Errorf("%s: %d orphan rows", check.name, count)
+		}
+		checks = append(checks, check.name+"=0")
+	}
+	var clientsCount, usageCount int64
+	if err := tx.Table("clients").Count(&clientsCount).Error; err != nil {
+		return nil, err
+	}
+	if err := tx.Table("client_usage").Count(&usageCount).Error; err != nil {
+		return nil, err
+	}
+	if clientsCount != usageCount {
+		return nil, fmt.Errorf("client_usage rows=%d do not match clients=%d", usageCount, clientsCount)
+	}
+	checks = append(checks, fmt.Sprintf("clients=%d,usage=%d", clientsCount, usageCount))
+	// Admin credentials and API tokens are compared as rows; summarize without secrets.
+	var adminCount int64
+	if err := tx.Table("users").Count(&adminCount).Error; err != nil {
+		return nil, err
+	}
+	checks = append(checks, fmt.Sprintf("admins=%d", adminCount))
+	var tokenCount int64
+	if err := tx.Table("tokens").Count(&tokenCount).Error; err != nil {
+		return nil, err
+	}
+	checks = append(checks, fmt.Sprintf("api_tokens=%d", tokenCount))
+
+	// Panel secret equality and real subscription-token decryption check.
+	sourceSecret, err := settingRead(sourceDB, "secret")
+	if err != nil {
+		return nil, err
+	}
+	targetSecret, err := settingRead(tx, "secret")
+	if err != nil {
+		return nil, err
+	}
+	if sourceSecret != targetSecret {
+		return nil, errors.New("panel secret mismatch after migration")
+	}
+	checks = append(checks, "panel_secret_equal")
+	decrypted, err := verifySubscriptionTokens(sourceDB, tx, targetSecret)
+	if err != nil {
+		return nil, err
+	}
+	checks = append(checks, fmt.Sprintf("subscription_tokens=cipher_equal,decrypted=%d", decrypted))
+	// Usage totals across all clients (explicitly independent from stats).
+	var upSource, downSource, upTarget, downTarget int64
+	if err := sourceDB.Model(&model.ClientUsage{}).Select("COALESCE(SUM(total_up),0)").Scan(&upSource).Error; err != nil {
+		return nil, err
+	}
+	if err := sourceDB.Model(&model.ClientUsage{}).Select("COALESCE(SUM(total_down),0)").Scan(&downSource).Error; err != nil {
+		return nil, err
+	}
+	if err := tx.Model(&model.ClientUsage{}).Select("COALESCE(SUM(total_up),0)").Scan(&upTarget).Error; err != nil {
+		return nil, err
+	}
+	if err := tx.Model(&model.ClientUsage{}).Select("COALESCE(SUM(total_down),0)").Scan(&downTarget).Error; err != nil {
+		return nil, err
+	}
+	if upSource != upTarget || downSource != downTarget {
+		return nil, fmt.Errorf("usage totals mismatch: source=%d/%d target=%d/%d", upSource, downSource, upTarget, downTarget)
+	}
+	checks = append(checks, fmt.Sprintf("usage_totals=%d/%d", upTarget, downTarget))
+	return checks, nil
+}
+
+func settingRead(db *gorm.DB, key string) (string, error) {
+	var row model.Setting
+	if err := db.Where("key = ?", key).Limit(1).Find(&row).Error; err != nil {
+		return "", err
+	}
+	return row.Value, nil
+}
+
+func decryptSubscriptionTokenValue(secret, encoded string) (string, bool) {
+	if strings.TrimSpace(encoded) == "" || secret == "" {
+		return "", false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", false
+	}
+	key := sha256.Sum256([]byte(secret))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return "", false
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil || len(raw) < aead.NonceSize() {
+		return "", false
+	}
+	plain, err := aead.Open(nil, raw[:aead.NonceSize()], raw[aead.NonceSize():], nil)
+	if err != nil {
+		return "", false
+	}
+	return string(plain), true
+}
+
+func verifySubscriptionTokens(sourceDB, targetDB *gorm.DB, targetSecret string) (int, error) {
+	decrypted := 0
+	tables := []struct {
+		name string
+	}{
+		{"subscription_groups"}, {"subscription_members"},
+	}
+	for _, table := range tables {
+		var sourceRows []struct {
+			Id       uint
+			TokenEnc string
+			SubID    string
+			Short    string
+			Revoked  bool
+		}
+		if err := sourceDB.Table(table.name).
+			Select("id, token_enc, sub_id, short_code AS short, revoked").Order("id ASC").Scan(&sourceRows).Error; err != nil {
+			return 0, err
+		}
+		for _, row := range sourceRows {
+			var targetRows []struct {
+				TokenEnc string
+				SubID    string
+				Short    string
+				Revoked  bool
+			}
+			if err := targetDB.Table(table.name).
+				Select("token_enc, sub_id, short_code AS short, revoked").
+				Where("id = ?", row.Id).Scan(&targetRows).Error; err != nil {
+				return 0, err
+			}
+			if len(targetRows) != 1 {
+				return 0, fmt.Errorf("%s row %d missing on target", table.name, row.Id)
+			}
+			tr := targetRows[0]
+			if tr.TokenEnc != row.TokenEnc || tr.SubID != row.SubID || tr.Short != row.Short || tr.Revoked != row.Revoked {
+				return 0, fmt.Errorf("%s row %d subscription identity changed", table.name, row.Id)
+			}
+			srcPlain, srcOK := decryptSubscriptionTokenValue(targetSecret, row.TokenEnc)
+			tgtPlain, tgtOK := decryptSubscriptionTokenValue(targetSecret, tr.TokenEnc)
+			if srcOK != tgtOK || (srcOK && srcPlain != tgtPlain) {
+				return 0, fmt.Errorf("%s row %d subscription token decrypt mismatch", table.name, row.Id)
+			}
+			if srcOK && tgtOK {
+				decrypted++
+			}
+		}
+	}
+	return decrypted, nil
+}

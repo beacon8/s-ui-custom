@@ -71,16 +71,50 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
-
-		var oldTag string
+		outbound.Type = strings.TrimSpace(outbound.Type)
+		outbound.Tag = strings.TrimSpace(outbound.Tag)
+		if outbound.Type == "" || outbound.Tag == "" {
+			return common.NewError("outbound type and tag are required")
+		}
+		if act == "new" && outbound.Id != 0 {
+			return common.NewError("new outbound must not carry an id; use edit to change an existing outbound")
+		}
+		var existing model.Outbound
+		oldTag := ""
 		if act == "edit" {
-			err = tx.Model(model.Outbound{}).Select("tag").Where("id = ?", outbound.Id).Find(&oldTag).Error
-			if err != nil {
+			if err = tx.Where("id = ?", outbound.Id).First(&existing).Error; err != nil {
+				return common.NewErrorf("outbound #%d not found", outbound.Id)
+			}
+			oldTag = existing.Tag
+		}
+		// Check tag uniqueness and managed binding invariants before touching
+		// the running core or the database, so a rejected change has no side
+		// effect.
+		tagQuery := tx.Model(&model.Outbound{}).Where("tag = ?", outbound.Tag)
+		if act == "edit" {
+			tagQuery = tagQuery.Where("id != ?", outbound.Id)
+		}
+		var tagCount int64
+		if err = tagQuery.Count(&tagCount).Error; err != nil {
+			return err
+		}
+		if tagCount > 0 {
+			return common.NewErrorf("outbound tag %q is already in use", outbound.Tag)
+		}
+		if act == "edit" {
+			if err = validateManagedOutboundChange(tx, existing, outbound, outbound.Tag != existing.Tag); err != nil {
+				return err
+			}
+			if err = validateNoBoundImplicitDefaultAfterChange(tx, 0, &outbound); err != nil {
+				return err
+			}
+		} else {
+			if err = validateNoBoundImplicitDefaultAfterChange(tx, 0, nil); err != nil {
 				return err
 			}
 		}
 
-		if corePtr.IsRunning() {
+		if corePtr != nil && corePtr.IsRunning() {
 			configData, err := outbound.MarshalJSON()
 			if err != nil {
 				return err
@@ -125,6 +159,9 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 			if bound > 0 {
 				return common.NewErrorf("outbound %q is exclusively bound to %d client(s); rebind or delete the client before deleting the outbound", tag, bound)
+			}
+			if err = validateNoBoundImplicitDefaultAfterChange(tx, existing.Id, nil); err != nil {
+				return err
 			}
 		}
 		if corePtr != nil && corePtr.IsRunning() {

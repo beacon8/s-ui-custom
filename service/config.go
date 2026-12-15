@@ -450,31 +450,41 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			logger.Error("failed to commit config save: ", cErr)
 			return
 		}
+		// Runnable-core check: when no core is running there is nothing to
+		// restart, and scheduling a detached goroutine would read corePtr after
+		// the request/test lifecycle has moved on (and could start a core the
+		// operator did not ask for). The watchdog owns starting a stopped core.
+		coreRunning := corePtr != nil && corePtr.IsRunning()
 		if restartWith != nil {
-			// Detached: a restart takes seconds and this is an HTTP handler.
-			// The recover is required -- a panic here is outside gin's reach.
-			go func() {
-				defer func() {
-					if r := recover(); r != nil {
-						logger.Error("panic while restarting core with new config: ", r)
-					}
+			if coreRunning {
+				// Detached: a restart takes seconds and this is an HTTP handler.
+				// The recover is required -- a panic here is outside gin's reach.
+				configCopy := append(json.RawMessage(nil), restartWith...)
+				go func() {
+					defer func() {
+						if r := recover(); r != nil {
+							logger.Error("panic while restarting core with new config: ", r)
+						}
+					}()
+					_ = s.restartCoreWithConfig(configCopy)
 				}()
-				_ = s.restartCoreWithConfig(restartWith)
-			}()
+			}
 			return
 		}
 		if restartForClients {
-			// Routes/outbounds were removed; a running core holds the old set.
-			go func() {
-				defer func() {
-					if r := recover(); r != nil {
-						logger.Error("panic while restarting core after client delete: ", r)
+			if coreRunning {
+				// Routes/outbounds were removed; a running core holds the old set.
+				go func() {
+					defer func() {
+						if r := recover(); r != nil {
+							logger.Error("panic while restarting core after client delete: ", r)
+						}
+					}()
+					if err := s.RestartCore(); err != nil {
+						logger.Error("failed to restart core after client delete: ", err)
 					}
 				}()
-				if err := s.RestartCore(); err != nil {
-					logger.Error("failed to restart core after client delete: ", err)
-				}
-			}()
+			}
 			return
 		}
 		// Try to start core if it is not running

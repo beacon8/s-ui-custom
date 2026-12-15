@@ -138,3 +138,74 @@
 - 任一写入或提交失败时回滚事务并恢复合并后的 `pendingStats`/`pendingUsage`；成功后才清空并更新 onlineResources。`statsCommit` 为测试 seam 模拟 commit 错误。
 - 双库回归 `TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError`：首次排空写入后 commit 失败错误返回调用方且用量落库为 0、pending 保留 alice(100)/bob(200)；改名 alice（同 ID）、删除 bob 后同名重建（新 ID）、新增 charlie，下一轮新排空含新 bob 7/charlie 11/alice-renamed 5；重试成功后 alice-renamed=105（旧量不丢）、新 bob 仅 7（旧 200 不转给新 ID）、charlie=11、旧 bob 用量不存在、pending 清空。
 - 未变范围：认证时绑定 ID、去掉全表快照、持久重放批次仍由 sessions/阶段 06 承担；本分支未改 core/。
+
+## 02D SQLite ↔ PostgreSQL 受控双向迁移
+
+状态：已实现并本地提交，SQLite 与临时 PG17 定向测试通过；CLI 与业务入口共用同一实现。
+
+### 真实业务调用签名（供 dbadmin 03D 接入）
+
+- 预检：`database.PreflightMigration(opts database.MigrationOptions) (*database.MigrationPreflight, error)`
+- 确认后执行：`database.RunMigration(opts database.MigrationOptions, confirmToken string) (*database.MigrationResult, error)`
+- 选项：
+  - `MigrationOptions.Source{Type: "auto"|"sqlite"|"backup"|"postgres", Path, DSN}`，DSN 不序列化/不打印；`Target{Type: "sqlite"|"postgres", Path, DSN}`。`Exclude` 受控迁移只允许 `stats`；`SafetyDir` 可选。
+  - `MigrationPreflight` 返回来源/目标类型、目标是否已存在/是否覆盖、各表行数、数据冲突（对象 ID/类型/数量）、有效期和 `ConfirmToken`；`Valid=false` 时不得执行。
+  - `MigrationResult` 返回 `Verified`、验证项（含脱敏汇总，不含凭据）、表行数、`TotalDurationMs`、`StopWriteDurationMs`、`PeakMemoryBytes`、`TempDiskBytes`、SQLite 覆盖前安全备份路径 `SafetyBackup`、回退提示。
+- CLI：`sui dbmigrate preflight ...` 与 `sui dbmigrate run ... --confirm <token>`；DSN 只从 `SUI_MIGRATE_SOURCE_DSN` / `SUI_MIGRATE_TARGET_DSN`（可用 `--source-dsn-env`/`--target-dsn-env` 改名）读取，不出现在命令行或输出。
+
+### 流程与复用
+
+- 复用 01F 的 `.suibak` 受控格式、格式/结构版本校验、SHA256/大小/表列白名单/行数校验、安全备份、隔离暂存、原子切换和序列校准；未新建第二套备份格式。新增独立校验入口 `InspectBackupFile`、`BuildBackupFromDB`，并通用化 `restoreBackupInTransactionOnDB` 支持跨库目标、目标 schema 准备、提交前业务验证回调与测试中断 seam `MigrationCommitHook`。
+- 旧 `.db`（或任意 SQLite 源）先复制到隔离临时目录（连同 `-wal`/`-shm`，源库只读不改），在副本上执行 `migration.UpgradeSQLitePath`：旧版本迁移链 + 02 表结构/hook + 数据标记全部在单事务；预检失败（非法 JSON/孤儿/负数/溢出等）返回冲突报告且不写成功标记。当前 `.suibak` / 当前 PG 源在隔离副本/临时库完成校验与统一当前 schema 投影后，统一导出受控 `.suibak` 再写入目标。
+- 目标校验：拒绝源/目标同路径或当前配置的活动库；目标 PostgreSQL 只接受空库或 s-ui 库；目标 SQLite 必须完整、无活动 WAL；已有目标必须匹配预检 `TargetExists/Overwrite` 且确认 token 绑定源摘要、目标指纹、选项哈希与 30 分钟有效期，目标/源任一变化或重复使用均拒绝。
+- 目标写入：SQLite 在目标目录写临时库、目标事务内恢复+校验后原子替换，已有目标保留 `*.pre-migrate-*` 安全备份；PostgreSQL 在单事务内 `AutoMigrate`+显式约束+锁表+DELETE/INSERT（保留原主键）+序列校准+提交前校验，失败整体回滚。排除 `stats` 时只跳过历史统计表，`client_usage` 始终保留并在新目标为空统计；已有目标保留原 excluded 表行。
+- 校验（全部在目标切换提交前完成）：所有包含表逐行规范化内容摘要（计数 + 全列 SHA256 累积，跨 SQLite/PG 类型规范化）比对；`client_inbounds` 顺序、binding/usage 外键孤儿=0、clients 与 usage 行数一致；管理员与 API Token 行摘要；面板 secret 一致；订阅组/成员密文、SubID、短码、吊销状态逐行一致并用面板 secret 实际 AES-GCM 解密比对明文（不输出 token）；累计用量总和一致（即使排除 stats）；真实导入批结果随表迁移。
+- 不复制生产连接密码、不自动切换服务后端；报告明确停写、切换与回退步骤：保持源库不动，停面板/停写→切换配置指向目标→启动校验；回退为恢复原配置指向未改动的源库或 SQLite 安全备份。
+
+### 验证（SQLite + PG17 私有 socket，禁 TCP）
+
+- `database/migration_transfer_test.go`：
+  - 旧 `.db` → 新 SQLite、旧 `.db` → PG：保留管理员/secret/Token/订阅密文（解密=2）/导入幂等键/组顺序/TLS/入站顺序 `[12,10,11]`/绑定/旧外部链接/用量；目标重启 `InitDB` 不重扫；新增客户端 ID 序列 > 原最大 ID 且建关联；迁移后继续 `+7` 记账；保留的导入批按原 Idempotency-Key 重放返回 `Replayed` 且不新增行；源文件 SHA256 前后一致。
+  - 新 SQLite → PG → SQLite 与 PG → SQLite → PG：每段验证重启、新建、继续统计、旧链接、重放，往返后客户端/用量（107/120）与新增记录一致。
+  - 当前 `.suibak` → PG 且 `Exclude=stats`：验证 `stats_excluded_client_usage_preserved`，目标 stats=0 而累计用量/基线保留。
+  - 损坏输入：截断 `.suibak` 与损坏 SQLite 均在预检拒绝且目标不变；目标替换事务内注入 `MigrationCommitHook` 失败后已有 SQLite/PG 目标文件/数据完全不变、源不变，清除故障后用同一 token 重试成功（SQLite 生成安全备份）；预检后篡改目标使旧 token 被拒绝；成功后再用旧 token 被拒绝。
+  - `cmd/dbmigrate_test.go`：CLI `preflight` 输出有效 token，`run --confirm` 成功写入目标，重复 token 非零退出并提示目标已变化。
+- 未测/遗留：真实大库（10 万行）迁移的磁盘峰值、空间不足精确注入、PG 原生 dump 路径（仅可信运维）、面板 03D UI 接线与真实面板停写切换/回退流程待集成；`Exclude` 目前只支持 `stats`（符合排除历史统计要求，其他表排除会明确拒绝）。
+
+### 02BC 复审返修 1：预检手工规则收录去除平方扫描（独立提交）
+
+- `database/egress_binding.go:PreflightEgressBindings` 手工规则清单原先对每条规则遍历 `plans` 找 `covered`（一一命中时为 O(规则数×绑定数)）；改为在已确定、排序后的 `plans` 上构建 `coveredClients` ID 集合并 O(1) 查询；冲突/歧义/未批准候选不进入集合，冲突报告、手工路由保留与移除顺序不变。原 `TestOldSampleEgressBindingMigration`、`TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes`、`TestEgressBindingPreflightRejectsSharedFinalAndEarlierReject` 双库通过。
+- 复用 `TestDataScaleSynthetic`（先建空 `client_egress_bindings` 后单独计时 `PreflightEgressBindings`，再走完整升级）实测 1k/10k/50k/100k（同机同夹具，单次观测）：
+  - SQLite：preflight 7ms / 45ms / 230ms / 470ms；完整升级 19ms / 103ms / 502ms / 1.08s。
+  - PG17：preflight 6ms / 46ms / 248ms / 522ms；完整升级 89ms / 281ms / 1.31s / 2.57s。
+- 规模增长近似线性（100k 预检约 0.47–0.52s）；未测真实生产分布中的大量复杂/条件规则比例。
+
+### 02BC 复审返修 2：在线列表线性去重与单一记账链（独立提交）
+
+- `service/stats.go:saveStatsDrained` 移除 `appendUnique` 的逐行线性扫描，改为 `aggregateOnlineFromStats` 每类一个 `seen` map，按首次出现顺序 O(n) 去重（inbound/outbound/user 各自独立，双向重复只保留一次）。
+- 删除仅测试调用的重复记账逻辑 `persistUserTraffic`/`statsTraffic`；`TestStatsStableIDAcrossRenameAndSameNameReuse` 改为直接走实际 `saveStatsDrained` 链路（改名快照后落库、删除后同名重建不串账），保留 `TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError` 的 ID 重试、commit 错误传播与回滚断言。
+- 新增 `TestOnlineAggregationOrderAndBidirectionalDedup`（聚合顺序 + 实际 `GetOnlines` 顺序，双库）与门控 `TestOnlineAggregationScale` 单独量化在线列表聚合（不含落库）：`SUI_STATS_AGG_N=10000` 20k 行 1.64ms，`100000` 200k 行 11.73ms（线性）。
+- 定向 race：`go test -race ./service -run '^(TestStatsStableIDAcrossRenameAndSameNameReuse|TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError|TestOnlineAggregationOrderAndBidirectionalDedup|TestUsageConcurrentAccountingAndReset)$'`（SQLite+PG 私有 socket）通过。未测/遗留：完整 10 万活跃落库吞吐与持久批次仍由阶段 06 负责，本项不冒充实测。
+
+### 02BC 复审返修 3：受管出口 edit/new 与隐式默认出口安全（独立提交）
+
+- 复现三类风险并修复业务路径（不改 core、不改现场路由、不猜默认）：
+  1. `OutboundService.Save` edit/new 原先在 core/DB 副作用前无校验：受管出口可被改成 `direct`/`block`，且 `new` 携带已有 `id` 会绕过 edit 直接覆盖受管行。现统一在核心/DB 修改前校验：拒绝 `new` 带非零 `id`；非空 type/tag；标签唯一；受管绑定出口禁止改成 direct/block；所有拒绝均无先行副作用。
+  2. 受管出口改 tag：先在 stored config 的 route 规则/`route.final` 引用集合中检查旧 tag 与新 tag，任一被手工路由/final 引用即明确拒绝（旧手工路由保持可用）；无冲突改名/合法换地址仍可用，binding 按 outbound ID 保持。
+  3. `route.final` 未设置时首个出站隐式成为默认：`OutboundService` 校验若受管出口当前为首个有效出站则拒绝修改，直到显式配置 `route.final`；`ConfigService.Save(config)`/`validateBindingsAgainstManualRules` 拒绝保存后首个出站为受管且 final 为空；`ImportService.prospectiveConfig` 导入整批校验拒绝并回滚，不留下 clients/outbounds/bindings；迁移预检 `PreflightEgressBindings` 同样把 final 为空且为首个出站的受管候选判 `outbound_shared` 并保留旧规则。
+- 测试（SQLite+PG 双库）：`TestManagedOutboundEditAndNewSafety` 覆盖 direct/block 拒绝、new 带 id 拒绝、旧 tag 手工引用拒绝、新 tag 命中 route.final 拒绝、无冲突改名与合法换地址成功、隐式默认场景拒绝直到显式 final；`TestImportRejectedWhenImplicitDefaultWouldBeBound` 覆盖导入整批回滚；`TestEgressBindingPreflightRejectsImplicitDefaultOutbound` 覆盖迁移预检冲突与规则保留。合法手工未绑定出口编辑/删除仍保持原行为。
+
+### 02B 复审返修：无运行核心时不再调度异步重启（独立提交）
+
+- `service/config.go:ConfigService.Save` 在提交后的 defer 中原本无条件 `go restartCoreWithConfig / go RestartCore`；无运行核心（如测试/CLI/已停核心）时仍会异步读取全局 `corePtr` 和 `settings.maintenance`，与用例恢复 `corePtr`/清理临时库交错产生 DATA RACE，并让 50 人地址页多出无意义的 maintenance 查询。现仅当 `corePtr != nil && corePtr.IsRunning()` 时才调度重启协程，并以拷贝后的 config 数据传入；无运行核心时保存完成后直接返回，停止的核心仍由 watchdog 负责启动。保留真实配置保存、拒绝/回滚断言与运行核心路径。
+- 验证：`go test -race ./service -run '^(TestBindingRenameReplaceDeleteAndManualPreservation|TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound)$/^sqlite$' -count=3` 通过；相邻双库 postgres 定向 race 通过。
+
+### V2 双库复现实证返修 1：客户创建拒绝非零 ID/不 upsert 覆盖（独立提交）
+
+- `service/client.go:ClientService.Save`：`new` 拒绝携带非零 `id`（原经 GORM `Save` 会覆盖既有客户并沿用旧绑定/用量，或占用未建 ID）；`edit` 要求非零 id 且不存在的 ID 仍走读取旧行报错，不会转成创建；`addbulk` 在写入前校验批内所有项，任意非零 id 立即整批报错并回滚，混合批不落任何行。合法 `ClientService` 创建（id 缺省/0）、编辑、`ImportService.writeBatch` 的 addbulk/重放与受控迁移/恢复（直接 DB 保留 ID）不经过该创建限制。
+- 双库回归 `TestClientCreateRejectsNonZeroIDAndEditNeverCreates`：覆盖 new 带既有 ID/未使用 ID 拒绝、edit 缺失 ID 不创建、addbulk 混合异常整批回滚、原客户/关联/绑定/配置/用量不变、正常 addbulk 与 edit 仍成功；并复跑 `TestImportBindingsDryRunReplayAndApplyFailure`、`TestImportNodesCreatesNumberedBatch`、`TestImportDryRunWritesNothing` 双库通过。
+
+### V2 双库复现实证返修 2：删除/编辑未绑定默认出口不得让受管出口成为隐式默认（独立提交）
+
+- 新增 `validateNoBoundImplicitDefaultAfterChange` 并在 `OutboundService.Save` 的 `new`/`edit`/`del` 全部路径调用：当 stored config 的 `route.final` 未设置时，模拟变更后的有效出站顺序（与 `GetAllConfig` 同扫描顺序），若首个有效出站为独占绑定出口则明确拒绝（错误列出该 tag 与绑定客户，不猜默认、不自动改 `route.final`）。删除未绑定首个 `direct`、把未绑定/受管出口编辑成首个默认等路径都被拦截；显式设置 `route.final` 后删除安全，实际 `GetConfig` 与地址页展示/解析一致。
+- 双库测试 `TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault`：删首个 direct 被拒且 direct/受管出口/有效配置不变；删绑定出口仍被拒；显式 `route.final=manual-default` 后删除 direct 成功，绑定客户仍走 binding 出口、未绑定用户走 manual-default。
