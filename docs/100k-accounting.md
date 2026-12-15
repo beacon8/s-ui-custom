@@ -144,7 +144,7 @@ func UsageBatchTargetIdentity(db *gorm.DB) (string, error) // 不返回 DSN/凭�
 - 提交结果明确成功，或 checkpoint 已存在且 `LastBatchID == BatchID && LastDigest == Digest`（持久 ID+摘要证明曾提交），才更新 ledger、删除 spool 条目并 ACK 当前 tracker：且仅当 tracker 当前 pending 的 `Instance/ID` 与条目一致、载荷摘要一致才调用 `AckTrafficBatch(ID)`；跨实例或同号不同载荷绝不 ACK。
 - 目标/前驱匹配：
   - 已提交证明：cp 为 `(BatchID,Digest)` → `AlreadyCommitted` 无副作用补账，仍更新 ledger/删条目/按同实例 ACK。
-  - 新实例首批：cp 不存在或水位 0，`PreviousKnown=true` 时前驱必须为 0；否则隔离。
+  - 新实例首批：DB 可达时 `Sample` 先建立 active 零水位行（`last_batch_id=0,last_digest=''`），`PreviousKnown=true` 的条目要求 `cp.Exists` 且水位为 0（恢复到零水位行之前会以 `previous_missing` 隔离）；DB 不可用采样且无前驱证明时按前驱 0 处理并仍受目标/锚点校验约束。
   - 连续批次：DB cp 必须等于条目记录的 `PreviousBatchID/PreviousDigest`（若 DB 不可用时采样，则使用 durable ledger 对同实例的最后确认水位并校验）；并且 `BatchID == prev+1`。跳号/迟到/前驱不符隔离报错。
   - 同号不同摘要：隔离 `same_id_digest_conflict`，不覆盖旧 pending，不写用量。
   - DB checkpoint 与 ledger（含 ledger anchor）不一致：判定恢复老快照/篡改，隔离 `restored_snapshot`/`checkpoint_mismatch`/`previous_*`。
@@ -161,7 +161,7 @@ func UsageBatchTargetIdentity(db *gorm.DB) (string, error) // 不返回 DSN/凭�
 - `lock`：`0600` + 非阻塞 flock；第二个进程/实例共用同一 spool 目录立即 `ErrTrafficSpoolLocked`，进程崩溃内核自动释放。
 - `pending/entry-<sha256(instance\\0batchID)[:32]>.entry.json`：不可变条目；内容含版本、安装 ID、目标身份、`(Instance,BatchID)`、载荷摘要、前驱已知/前驱行存在标志（`previousKnown/previousExists`）与水位、周期快照、首次历史选项、规范化 `core.TrafficBatch`、落盘时间与条目 SHA256。读取时额外校验原始字节必须等于结构体规范化 JSON（拒绝被忽略的未知字段/字节篡改）；文件名由 `(instance,batchID)` 确定，已存在只允许完全一致内容复用；不同内容返回 `ErrTrafficBatchConflict`，不覆盖旧 pending。JSON 大小超过条目/队列上限返回 `ErrTrafficSpoolFull`。
 - 落盘：同目录临时文件（0600）→ 写 → `fsync` → `os.Link` 原子创建立即不可覆盖 → 删临时文件 → `fsync` 目录；ledger 用同目录临时文件+fsync+rename+目录 fsync。启动/加锁时清理遗留 `.traffic-tmp-*`。
-- 校验与隔离：条目按 `O_NOFOLLOW`/0600/大小/JSON/校验和/载荷摘要/载荷合法性（负数、溢出、ClientID 范围）验证；损坏、重复、目标变化、无法证明目标归属、恢复旧快照、同号不同摘要、跳号/迟到、退役等情况移动到 `quarantine/<原文件名>.<时间>.<原因>.<随机>.quarantine` 并 fsync 两侧目录，返回 `*TrafficQuarantineError`；原文件保留供核对，不覆盖旧 pending，不盲投新库。
+- 校验与隔离：条目按 `O_NOFOLLOW`/0600/大小/JSON/校验和/载荷摘要/载荷合法性（负数、溢出、ClientID 范围）验证；损坏、重复、目标变化、无法证明目标归属、恢复旧快照、同号不同摘要、跳号/迟到、退役等情况先验证源为当前用户私有的真实普通文件并计算完整 SHA256，**先把隔离阻断（含计划证据路径）持久化到 ledger，成功后再移动/删除证据**到 `quarantine/<原文件名>.<原因>.<完整SHA256>.quarantine` 并 fsync 两侧目录，返回 `*TrafficQuarantineError`；同名隔离证据必须验证为目标私有普通文件且完整摘要一致才允许清理源，否则保留源与旧证据并报错；不跟随 symlink/非普通文件，不覆盖旧 pending，不盲投新库。
 - 目标绑定：首次 DB 可达的 `Sample` / `Settle` 绑定 ledger 目标身份；若采样时 DB 不可用且安装从未绑定目标，条目会落盘但在结算时因 `target_unproven` 隔离报错，不会投到后来出现的任意库；绑定后目标切换（包括 SQLite 同路径换成另一文件/空进度库：`dev:ino` 不同）一律 `target_mismatch` 隔离；同一 SQLite 文件原地恢复到零水位行之前会因 `previous_missing` 隔离，零水位行之后且无已确认进度丢失的恢复可用该行继续。
 - 不依赖 Go 全局变量恢复：所有恢复状态来自磁盘条目/ledger 与重新打开的 DB；子进程测试验证。
 
@@ -214,7 +214,7 @@ umask 077
 
 1. 模型/数据库双库定向：`go test ./database -run 'TestTrafficCheckpointSchemaConstraintsBothBackends|TestUsageBatch' -count=1 -v` → PASS（SQLite + PG）；日志 `tmp/06b-logs/final-database.log`。覆盖：数值主键、唯一实例、状态/摘要/水位 check 约束、原地推进、退役状态、回滚、并发唯一；用量集合 SQL 合并名字/删除未归属/旧周期基线/未回填初值/online_at 不回退/负数溢出/386 超界/310 客户 3 块/checkpoint helper 与事务原子性。
 2. 服务双库定向：`go test ./service -run 'TestTrafficAccounting|TestIntegrationV306ALegacySaveStatsIndependentTracker' -count=1 -v` → PASS；日志 `tmp/06b-logs/final-service.log`。覆盖：
-   - 真实 VLESS 回环 `ReadTrafficBatch→Sample(持久化 spool)→事务落库/checkpoint/stats→Settle/ACK`；未确认前 DB 0 用量/0 历史/无 checkpoint；改选项重采样复用首次条目/时间；提交成功 ACK 丢失后 `AlreadyCommitted` 补课不双计；改名同 ID 多名字合并；删除后同名重建不继承、旧 ID 报未归属、无孤儿；Unmanaged 不按同名客户计费但进历史；全空批推进序号/水位；DB 不可用采样持久化 + 重试期间新流量下一批；写盘失败保留 pending 并重试；跨实例条目绝不 ACK 其他 tracker pending。
+   - 真实 VLESS 回环 `ReadTrafficBatch→Sample(持久化 spool)→事务落库/checkpoint/stats→Settle/ACK`；未确认前 DB 0 用量/0 历史/仅零水位 checkpoint（`last_batch_id=0,last_digest=''`）；改选项重采样复用首次条目/时间；提交成功 ACK 丢失后 `AlreadyCommitted` 补课不双计；改名同 ID 多名字合并；删除后同名重建不继承、旧 ID 报未归属、无孤儿；Unmanaged 不按同名客户计费但进历史；全空批推进序号/水位；DB 不可用采样持久化 + 重试期间新流量下一批；写盘失败保留 pending 并重试；跨实例条目绝不 ACK 其他 tracker pending。
    - 故障与重放：提交前失败（apply hook）、提交错误不确定（before-commit rollback hook）、提交后响应丢失/崩溃（after-commit hook）、重复最后批已提交证明、同号不同内容、跳号、迟到旧批、退役实例、目标库变化、目标未证明、恢复旧快照（DB 水位回退/ledger 锚点）、spool 损坏/队列上限/权限拒绝、独立子进程 `sample-only` 与 `commit-then-die` 后重开 DB/spool 恢复。
    - 周期/重置：采样周期 0 后两次重置→旧周期增量只进 total+base 不占新周期；当前周期正常计入；DB 不可用未知周期条目经 `RunTrafficResetBoundary` 重置前结清；重复重置；真实 VLESS 采样与阻塞 reset 交错；`EnableTraffic=false` 不写历史但仍记用量。
 3. 定向竞态：`go test -race ./database -run 'TestTrafficCheckpointSchemaConstraintsBothBackends|TestUsageBatch' -count=1` 与 `go test -race ./service -run 'TestTrafficAccounting(RealVless|ResetSampling|Concurrent|Durable|Spool|Target|Cycle|SubprocessRecovery)' -count=1` → PASS；日志 `tmp/06b-logs/final-database-race.log`、`tmp/06b-logs/final-service-race.log`。并发守恒用例 4 发送者×20 次真实 VLESS 回环 + 2 并发 Sample/Settle worker，最终逐字节累计与历史总量均精确等于输入。
@@ -319,7 +319,7 @@ SUI_TRAFFIC_SCALE_N=100000 go test ./service -run '^TestTrafficAccountingScaleSy
 
 - Ledger 上限：`loadLedger` 与 `saveLedger` 统一 1 MiB；`saveLedgerKeep` 保留锚点、调用方 pending 条目引用实例、最近 16 个实例，超过上限时逐步丢弃最近实例；仍超限返回 `ErrTrafficLedgerFull` 且不覆盖原 ledger。被裁剪旧实例的退役/旧重放保护仍由 DB checkpoint 行承担（测试中 retired-old 行未入 ledger 时重放仍被 `ErrTrafficInstanceRetired` 隔离）。
   - 测试 `LedgerBoundedPrunePreservesAnchorAndRetiredReplay` 双库：15000 个历史实例保存后文件 <1 MiB、可被 load 读回、锚点保留、实例数受限、最新实例与 pending 引用实例保留；强制 15000 个 mandatory 实例触发 `ErrTrafficLedgerFull` 且旧 ledger 仍可读；retired 重放仍被隔离。
-- 隔离目录幂等：`quarantineFile` 目标名改为 `<entry>.<reason>.<contentHash>.quarantine`；相同损坏字节重复隔离复用同一证据文件（不无限增殖），不同损坏内容保留为不同证据。测试 `QuarantineRepeatedFailureIdempotent` 验证重复返回同一路径/1 个文件/原内容未丢、不同内容得独立文件。
+- 隔离目录幂等：隔离目标名使用 `<entry>.<reason>.<完整SHA256>.quarantine`；同一内容重复隔离复用同一证据文件（不无限增殖），不同内容保留为不同证据。第三轮进一步改为先持久化阻断再移动证据并全量校验源/目标内容（见 12.2）。测试 `QuarantineRepeatedFailureIdempotent` 验证重复返回同一路径/1 个文件/原内容未丢、不同内容得独立文件。
 - PG `ApplyUsageBatch` 在客户存在性查询前按稳定 ID 排序加客户端行锁（`ORDER BY id ASC FOR UPDATE`），usage 行读取按 `client_id ASC FOR UPDATE`；并发删除要么先提交使这些 ID 计入 `Unassigned`，要么等待本批提交后再级联删除，不会插入孤儿或把归属算给同名新 ID。`TestUsageBatchPGConcurrentDeleteMissingUsageInterleaving`（PG17）分别覆盖 usage 行原来不存在/已存在两种交错：Apply 在客户端锁上等待（有界 `pg_stat_activity` 锁等待确认），删除提交后 Apply 返回 `UnassignedClients=1, UnassignedUp/Down=5/6, Changed=0`，无 usage 行、全表孤儿=0；`round2-final-database-race.log` 通过。
 
 ### 11.6 第二轮验证结果
@@ -330,3 +330,44 @@ SUI_TRAFFIC_SCALE_N=100000 go test ./service -run '^TestTrafficAccountingScaleSy
 - 构建/静态：`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` → PASS（`round2-final-build-vet.log`）。
 - 1k/10k 合成双向活跃单次失败重放（未重复 50k/100k 大矩阵；`round2-final-scale.log`）：SQLite 1k 分块7/SQL29/失败15.38→重放32.46ms/WAL +222,480；PG17 1k 分块7/SQL31/16.87→40.27ms/WAL +1,138,688；SQLite 10k 分块67/SQL227/134.78→176.88ms/WAL +1,915,800；PG17 10k 分块67/SQL229/167.08→339.78ms/WAL +24,563,160；失败后总量保持不变（1k 2,997/4,995；10k 29,994/49,995），重放后总量 15,994/26,995 与 159,988/269,995 精确一致；50k/100k 门控用例仍 SKIP。规划第一轮复核记录的 50k/100k 单次合成结果（100k SQLite 1.537s、PG 2.606s）来自 `backups/s-ui-custom-accounting-review-2724b25/`，本轮未重复运行，也不代表持续 P99 或实测生产采集。
 - 未测/边界：持续多周期 10 万在线吞吐与长时 P99 另排；真实断电/磁盘满内核行为仍由确定性故障 hook/队列上限/权限拒绝/子进程覆盖；Windows 文件锁/文件身份非发行平台未适配；生产接线（data schema/备份/升级、06B cron 单消费者切换、重置调用方包装、05 身份快照与记账阻塞时限流停核调用点）仍按第 9 节待集成，未启用。
+
+
+---
+
+## 12. 第三轮复审修复（从 9a241fb 续作）
+
+### 12.1 提交与边界
+
+- 起点：`9a241fb55ff72ceb364e7b86a34aae048e3c22ad`（干净），未合其他 SHA；只改 `service/traffic_accounting*.go`、本线专属测试与 `docs/100k-accounting.md`，未改模型/schema/备份/生产调用方/旧 `SaveStats/GetStats`/cron/core/API/他人测试。
+- 本地分项提交：
+  1. `ebfef1998f33a5aff2d518c04a0fb8ac78afb5af` — `fix(accounting): finish entry-time pending before reset tail cut and verify boundary DB`
+  2. `d0d4b45c8ba18424ee569f03b47e139c998ed98b` — `fix(accounting): persist quarantine block before moving evidence and verify content safety`
+  3. 文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+
+### 12.2 重置入口旧 pending 与新尾量（提交 ebfef19）
+
+- 根因：`RunTrafficResetBoundary` 的 `settleAll` 在无磁盘条目时直接跳过，且随后唯一一次 `sampleOpLocked` 遇到 tracker 既有 pending 只重用/补 ACK，不会读取 pending 之后已收到的尾量。补修后边界内顺序：
+  1. 结算磁盘条目；**即使磁盘条目为空**也调用 `settleEntriesLocked`，由 `reconcileAckLostPendingLocked` 对 ACK 丢失的已提交 pending 做目标/锚点/DB checkpoint 验证并 ACK；
+  2. 若边界入口仍有未解决的 tracker pending（仅内存、上次写盘失败等），用 `sampleOpLocked` 持久化该旧 pending 并结算一次，不把重试旧批当新切点，不循环追零；
+  3. 再对仍未采样的尾量做**恰好一次**新的切点 `sampleOpLocked` + 结算；无旧 pending 的普通路径只有这一次新切点，不每次调用做两次新采样；
+  4. 最后在仍持边界锁下验证目标身份/ledger 锚点（`verifyTrafficBoundaryDB`），再执行 reset 回调。无磁盘条目且 DB 断开或锚点回退时返回 `ErrTrafficDatabaseUnavailable`/`ErrTrafficRestoredSnapshot` 且不执行 reset。
+- 真实 VLESS 双库新测试（`service/traffic_accounting_round3_test.go`）红/绿日志 `tmp/06b-logs/round3-01-reset-pending-red.log`、`round3-01-reset-pending-green.log`：
+  - `TestTrafficAccountingResetBoundaryMemoryPendingTailBothBackends`：A=3/4 首次写盘注入失败只留 tracker pending；B=3/4 在边界前到达；带故障的边界调用不执行 reset 且保留 pending；恢复可写后边界得到 `total=base=6/8, current=0, cycle=1`，历史 A+B 合计 14 恰好一次；只有切点之后的 C=3/4 进入新周期（`total=9/12, base=6/8, current=3/4`，历史 21）。
+  - `TestTrafficAccountingResetBoundaryACKLostPendingTailBothBackends`：A=3/4 已入库/ledger 记录/spool 已删但 `BeforeACKHook` 失败；B=3/4 在边界前到达；边界验证 ACK A 后对 B 做新切点并结算，得到 `total=base=6/8, current=0`，A/B 各一次；C 之后 `current=3/4`。
+  - `TestTrafficAccountingResetBoundaryNoEntriesDBAndAnchorChecksBothBackends`：无磁盘条目、无 tracker 时关闭 DB 返回 `ErrTrafficDatabaseUnavailable`，回退 checkpoint 锚点返回 `ErrTrafficRestoredSnapshot`，均不执行 reset；恢复后允许恰好一次。
+  - 原有 `ResetBoundaryFailureRetryAndPending`、`ResetSamplingInterleaving`、`CycleAttribution`（含无 tracker/回调失败/空批/重复周期/未知周期）同步回归通过。
+
+### 12.3 隔离顺序、崩溃窗与证据内容校验（提交 d0d4b45）
+
+- 先持久化阻断再动证据：新增 `quarantineTarget`（校验源为当前用户私有 0600 真实普通文件、`O_NOFOLLOW`+`os.SameFile`、完整 SHA256，绝不以路径/大小降级）、`completeQuarantine`（源/目标完整摘要必须匹配；已有同名目标必须是私有普通文件且摘要与源一致才允许删除源，目标为目录/symlink 时拒绝且不跟随/不删源）、`quarantineWithBlock`（①②③ 顺序）与 `quarantineFile`（仅证据移动原语，不含阻断写入，测试/内部复用）。`settleOneLocked.quarantine`、`loadEntriesWithLedger` 的 corrupt/duplicate、以及 `writeEntry` 复查与并发复查 corrupt 分支统一走同一条“先写 ledger 阻断、再移动证据”路径；原 `recordQuarantineBlock` 重复分支删除。阻断记录写入失败时 pending 源文件保持原字节且不生成 quarantine 证据；证据移动/同步失败时阻断已持久化。失败重试幂等（同内容同目标路径复用；不同内容分别保留）。
+- 故障点验证（双库、真实重开）：`TestTrafficAccountingQuarantineBlockWriteFailureKeepsPendingBothBackends` 注入 ledger 阻断写入失败：源文件原字节保留、无 quarantine 文件、ledger 未阻断、旧 tracker pending 不被 ACK/用量 0；清除故障并重开 spool 后重试才隔离并阻断，旧 tracker pending 仍未 ACK，新 tracker 的 `Sample`/`Settle`/reset 均返回 `ErrTrafficNeedsReconciliation` 且不投递。
+  `TestTrafficAccountingQuarantineCrashAfterBlockReopenBothBackends` 通过独立子进程在“阻断已持久化、证据未移动”处 `os.Exit(0)` 模拟崩溃：父进程重开 DB/spool 看到 `BlockedReason=corrupt`、计划目标路径存在且尚未创建、原 pending 损坏字节仍在、用量 0；新 tracker 的 Sample/Settle/reset 全部被阻断且不误 ACK/不丢证据；人工 clear 后重试把同一份证据移动到同一目标路径一次，阻断再次建立且状态路径一致；复核后再次 clear，旧 quarantine 证据不再永久阻断，新 tracker 可正常空批采样/结算且旧证据内容保持不变。
+  `TestTrafficAccountingWriteEntryCorruptRecheckUsesBlockBeforeEvidence` 覆盖 writeEntry 复查分支同样先阻断后移动。
+  `TestTrafficAccountingQuarantineEvidenceContentAndFileSafety` 覆盖：同名已存在目标被篡改为不同内容时拒绝删除源且双方保留；目录源拒绝；symlink 源不被跟随/移动且 decoy 不变；已存在目录/symlink 目标不被跟随且源保留；不可读/非私有源拒绝且源保留。原 `QuarantineRepeatedFailureIdempotent` 继续通过。
+- 文档同步修正：§4/§11.5 隔离文件名更新为完整 SHA256 确定性命名并说明先阻断后移动；§3/§11.4/§11 的“真实第一批无 checkpoint/随机隔离文件名”过期描述已改为零水位行与当前隔离语义。
+
+### 12.4 第三轮验证与未测
+
+- 原始红绿日志：`tmp/06b-logs/round3-01-reset-pending-red.log`、`round3-01-reset-pending-green.log`、`round3-02-quarantine-order-red.log`、`round3-02-quarantine-order-green.log`；全量本轮服务检查 `round3-02-all-check.log`；最终双库定向/整包/`-race`/bundle 构建日志见 `round3-final-*.log`。
+- 定向 `-race`、双库 SQLite+私有 PG17 Unix socket、真实 VLESS 回环与独立子进程重开、既有 `TestIntegrationV306ALegacySaveStatsIndependentTracker` 均要求通过；`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` 要求通过（见最终日志）。
+- 未测/边界：本轮未重复 50k/100k 大矩阵与持续多周期 P99（仍按 §11.6 门控命令/历史复核记录，不代表生产采集）；真实断电内核行为由确定性故障 hook/子进程/重开覆盖；非 Unix 文件锁/文件身份仍非发行平台未适配；生产接线仍按 §9 待集成，未启用。
