@@ -384,23 +384,75 @@ func TestExplicitOutboundDeleteAndRecreateDoesNotInheritBinding(t *testing.T) {
 		defer func() { corePtr = prevCore }()
 		inbound, db := setupBindingTest(t)
 		applyImportCore = func() error { return nil }
+		// Ensure a default/final outbound is available so falling through is a
+		// real security outcome rather than an error.
+		base := `{"route":{"final":"direct","rules":[{"action":"sniff"},{"protocol":["dns"],"action":"hijack-dns"}]}}`
+		if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", base).Error; err != nil {
+			t.Fatal(err)
+		}
 		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.30:1080:u:p"), "admin", "recreate-key", "panel.example")
 		if ierr != nil {
 			t.Fatalf("import: %+v", ierr)
 		}
 		item := res.Items[0]
+		var outboundBefore model.Outbound
+		if err := db.Where("tag = ?", item.OutboundTag).First(&outboundBefore).Error; err != nil {
+			t.Fatal(err)
+		}
+		// Deleting a still-bound managed outbound is refused before any core or
+		// DB change; the client keeps its exclusive route and address.
+		beforeEffective, err := (&ConfigService{}).GetConfig("")
+		if err != nil {
+			t.Fatal(err)
+		}
 		tx := db.Begin()
-		if err := (&OutboundService{}).Save(tx, "del", json.RawMessage(`"`+item.OutboundTag+`"`)); err != nil {
+		err = (&OutboundService{}).Save(tx, "del", json.RawMessage(`"`+item.OutboundTag+`"`))
+		if err == nil || !strings.Contains(err.Error(), "exclusively bound") {
+			tx.Rollback()
+			t.Fatalf("bound outbound delete err = %v, want refusal", err)
+		}
+		_ = tx.Rollback().Error
+		var stillOutbound model.Outbound
+		if err := db.Where("tag = ?", item.OutboundTag).First(&stillOutbound).Error; err != nil || stillOutbound.Id != outboundBefore.Id {
+			t.Fatalf("refused delete changed outbound: %+v %v", stillOutbound, err)
+		}
+		var bindings int64
+		db.Model(&model.ClientEgressBinding{}).Where("client_id = ?", item.ClientID).Count(&bindings)
+		if bindings != 1 {
+			t.Fatalf("refused delete changed bindings: %d", bindings)
+		}
+		afterEffective, err := (&ConfigService{}).GetConfig("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(*afterEffective), `"outbound":"`+item.OutboundTag+`"`) && !strings.Contains(string(*afterEffective), `"outbound": "`+item.OutboundTag+`"`) {
+			t.Fatalf("refused delete removed managed route: %s", *afterEffective)
+		}
+		if strings.TrimSpace(string(*beforeEffective)) != strings.TrimSpace(string(*afterEffective)) {
+			t.Fatalf("effective config changed on refused delete")
+		}
+		addresses, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{item.ClientName})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if addresses.Users[item.ClientName].Outbound != item.OutboundTag || addresses.Users[item.ClientName].Address != "203.0.2.30" {
+			t.Fatalf("client lost exclusive exit after refused delete: %+v", addresses.Users[item.ClientName])
+		}
+		// Deleting the client first is the explicit safe path; it removes the
+		// binding and unreferenced outbound, and recreating the same tag gets a
+		// new id with no inherited binding or route.
+		tx = db.Begin()
+		if _, _, err := (&ClientService{}).DeleteClients(tx, []uint{item.ClientID}); err != nil {
 			tx.Rollback()
 			t.Fatal(err)
 		}
 		if err := tx.Commit().Error; err != nil {
 			t.Fatal(err)
 		}
-		var bindings int64
-		db.Model(&model.ClientEgressBinding{}).Where("client_id = ?", item.ClientID).Count(&bindings)
-		if bindings != 0 {
-			t.Fatalf("binding survived outbound delete: %d", bindings)
+		var exist int64
+		db.Model(&model.Outbound{}).Where("tag = ?", item.OutboundTag).Count(&exist)
+		if exist != 0 {
+			t.Fatalf("unreferenced managed outbound survived client deletion")
 		}
 		tx = db.Begin()
 		if err := (&OutboundService{}).Save(tx, "new", json.RawMessage(`{"type":"socks","tag":"`+item.OutboundTag+`","server":"203.0.113.99","server_port":1080}`)); err != nil {
@@ -414,12 +466,15 @@ func TestExplicitOutboundDeleteAndRecreateDoesNotInheritBinding(t *testing.T) {
 		if bindings != 0 {
 			t.Fatalf("recreated same-tag outbound inherited binding: %d", bindings)
 		}
-		addresses, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{item.ClientName})
-		if err != nil {
-			t.Fatal(err)
+		// Recreated unbound manual outbound is deletable (unbound manual business
+		// is preserved).
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "del", json.RawMessage(`"`+item.OutboundTag+`"`)); err != nil {
+			tx.Rollback()
+			t.Fatalf("unbound outbound delete failed: %v", err)
 		}
-		if addresses.Users[item.ClientName].Reason == OutboundAddressReasonBinding {
-			t.Fatalf("recreated outbound shown as managed binding: %+v", addresses.Users[item.ClientName])
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
 		}
 	})
 }

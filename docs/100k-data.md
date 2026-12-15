@@ -58,7 +58,7 @@
 
 - `service/import_nodes.go`：dry-run 无写入；提交事务内 `CreateImportBindings` 与 clients/outbounds/ subscriptions/audit 同事务创建，失败整体回滚；重放/失败后 reapply 不二次创建绑定；`verifyBatchData` 改为核验 binding。
 - `service/client.go`：改名不改变 binding（ID 稳定，生成规则自动采用新名）；删除客户端清理 binding，并只删除未被其他 binding、手工规则或 `route.final` 引用的独占出站；手工/共享出站保留。
-- `service/outbounds.go`：显式删除出站清理其 binding；同 tag 重建得到新 ID，不继承旧绑定；`ReplaceServers` 保持 outbound ID/binding 不变。
+- `service/outbounds.go`：显式删除仍被独占绑定的出站会在任何核心副作用之前拒绝并返回明确错误（先换绑或删除客户），避免仍可认证客户落到默认/final 出口；客户端删除后才允许清理无共享/手工引用出站。未绑定手工出站仍可删除；同 tag 重建得到新 ID，不继承旧绑定；`ReplaceServers` 保持 outbound ID/binding 不变。
 - `service/outbound_address.go`：绑定客户按页批量从 `clients JOIN client_egress_bindings JOIN outbounds` 取地址（50 人 1 条 SQL，不构建完整配置、不扫描规则）；混合页仅未绑定用户走原 `GetConfig` + 规则分析，绝不给未确认对象打绑定标记。新增 `Reason="binding"`；前端已有字段不变，但前端详情文案对 `binding` 的本地化映射待集成（未改 frontend）。
 - 手工规则决策保持一致（未绑定用户仍由原 `resolveOutboundAddresses` 解析）。
 
@@ -96,3 +96,7 @@
 ## 后续步骤
 
 02D 跨库迁移见后续提交与下文更新。
+
+### 02B 审核返修：受管出站删除安全（独立提交）
+
+- 复现：旧实现先 `corePtr.RemoveOutbound(tag)` 再清理 binding/outbound；配置有 `route.final="direct"` 时，仍可认证的受管客户会回落到默认 direct，无阻断。`TestExplicitOutboundDeleteAndRecreateDoesNotInheritBinding` 已改为先断言拒绝：错误包含 `exclusively bound`、事务回滚后 outbound/binding/有效配置字节不变、地址快捷查询仍为该客户独占出口；再经删除客户的安全路径清理，随后同 tag 重建无绑定/无受管路由，未绑定手工出站仍可删除。双库通过。
