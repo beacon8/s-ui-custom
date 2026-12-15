@@ -26,7 +26,7 @@
 | `3292b6cf1ddfbf7473704609307a2dd5ccda2c42` | 单条 PATCH/删除/动作先锁稳定客户行（PG FOR UPDATE/SQLite 立即事务）再读依赖/写；改名与凭据并发串行化；同名创建/改名 PG 事务级 advisory name lock 与共享建议；并发删除/过期 config/同名窗口双库测试 |
 | `fa33c28bef8cb03c127cdf40be289da8ebad7812` | 选择/导出生命周期合并到单锁；按真实空闲/绝对过期回收选择名额与 500k ID 配额；首导出/过期/新选集/Invalidate 交错的屏障与代际失效测试；只读一致快照改用生产连接（SQLite 手工 BEGIN deferred、单次 ROLLBACK） |
 | `6af25259ee1deb729d9b2cbf6b62451783827372` | 导出终页保留有限已完成会话支持历史游标前后翻/末页重读/容量淘汰；新增真实 DB 行门控导出遍历测试（50k/100k，双库，无 verifiedOK 注入） |
-| 本次复作第三提交（完整 SHA 见 worker_done） | 新 API 单创/改名/批创统一 PG 单一专用名称事务锁（不逐名字锁）、幂等同键重放先于锁且不阻塞；清理固定 sleep、未用 hook/占位引用与自写排序/重复哈希；并发删除/名称/回滚/重放双库测试 |
+| `f00c31b241e289b1cda36cf5d7a70d5b7e0ceca2` | 新 API 单创/改名/批创统一 PG 单一专用名称事务锁（不逐名字锁）、幂等同键重放先于锁且不阻塞；清理固定 sleep、未用 hook/占位引用与自写排序/重复哈希；并发删除/名称/回滚/重放双库测试 |
 
 ## 路由与兼容
 
@@ -179,7 +179,7 @@ SUI_CLIENT_BATCH_SCALE=1000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/po
 ### 定向竞态/构建/校验
 
 - 已执行并通过：`go build ./...`、`go vet ./...`、`git diff --check`。
-- 本次复作最终复跑：双库定向 service/api/database 回归 PASS；`go build ./...`、`go vet ./...`、`git diff --check` PASS；关键 race（SQLite 与 PG）PASS（含组冻结一致快照、导出续页时钟测试、旧 bulk 锁/溢出、单条锁行/改名凭据/同名窗口）。
+- 本次复作最终复跑：双库定向 service/api/database 回归 PASS；`go build ./...`、`go vet ./...`、`git diff --check` PASS；关键 race（SQLite 与 PG）PASS（含单锁选择/导出生命周期、名额回收与并发失效交错、导出终页前后翻、批创/单创/改名名称锁、旧 bulk 并发删除/溢出）；真实行门控导出 1k/50k/100k 双库 PASS（日志见上）。
 - 定向 race（SQLite 与 PG，实测 PASS，含本线原子 `LastUpdate`、并发批量/删除同步点、组范围/导出、旧 bulk set 与新增提交失败测试）：`go test -race ./service -run 'TestClientPageOnlineAtUsesUsageAuthority|TestClientRuntimeNullOnRunningCoreAndOldOnlineName|TestClientSelectionLimitsExpiryAndConcurrentBatchKey|TestClientSingleCreatePatchDeleteAndActions|TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency|TestLegacyBulkEditPartialUsesSetSQLAndPreservesSemantics|TestClientBatchConcurrentDeleteAllOrFailAndSingleVerify|TestClientBatchRenewOverflowRejected|TestClientSelectionGroupsAndOptionsGroupCursor|TestClientExportExplicitLimitAndExcludedDeletion|TestClientResourceCommitFailureDoesNotPublishMarker' -count=1` 与 `go test -race ./api -run 'TestClientResourceReadRoutesPanelAndToken|TestClientLegacyRoutesAndRealTokenLifecycle|TestClientResourceWriteRoutesPanelAndToken|TestClientResourceSelectionBatchExportRoutes' -count=1`。
 - 未测项：真实 50k/100k 矩阵、真实协议/公网出口、Linux 安装/升级、前端构建、全仓 `go test ./...`；旧 PostgreSQL 基线问题见下。
 
