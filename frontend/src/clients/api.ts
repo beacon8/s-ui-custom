@@ -1,0 +1,201 @@
+import HttpUtils, { type Msg } from '@/plugins/httputil'
+import type {
+  Client,
+  ClientBatchRequest,
+  ClientBatchResult,
+  ClientBootstrap,
+  ClientExportResponse,
+  ClientFilter,
+  ClientOption,
+  ClientOptionsResponse,
+  ClientPageResponse,
+  ClientRuntimeResponse,
+  ClientSelection,
+  ClientSortKey,
+  ClientSortOrder,
+  ClientTarget,
+  ClientWriteResult,
+} from '@/types/clients'
+
+export const CLIENT_PAGE_LIMITS = [10, 25, 50, 100] as const
+export const DEFAULT_CLIENT_PAGE_LIMIT = 50
+const JSON_HEADERS = { 'Content-Type': 'application/json' }
+
+export function normalizePageLimit(value: unknown): number {
+  const n = Number(value)
+  return (CLIENT_PAGE_LIMITS as readonly number[]).includes(n) ? n : DEFAULT_CLIENT_PAGE_LIMIT
+}
+
+// Only active conditions are sent. Match defaults to contains and is omitted
+// while it stays the default. The same builder feeds clients/page and the
+// frozen selection filter (which never carries pagination/sort).
+export function buildClientFilter(filter: ClientFilter): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  const q = (filter.q ?? '').trim()
+  if (q) {
+    out.q = q
+    if (filter.match && filter.match !== 'contains') out.match = filter.match
+  }
+  const text = (filter.text ?? '').trim()
+  if (text) out.text = text
+  if (filter.group && filter.group !== '-') out.group = filter.group
+  if (filter.state && filter.state !== 'all') out.state = filter.state
+  if (filter.usage && filter.usage !== 'all') out.usage = filter.usage
+  return out
+}
+
+export interface ClientPageQuery extends ClientFilter {
+  limit: number
+  cursor?: string
+  page?: number
+  sort?: ClientSortKey
+  order?: ClientSortOrder
+}
+
+export function buildClientPageParams(query: ClientPageQuery): Record<string, unknown> {
+  const params: Record<string, unknown> = {
+    limit: normalizePageLimit(query.limit),
+    sort: query.sort ?? 'id',
+    order: query.order ?? 'asc',
+  }
+  // cursor and page are mutually exclusive on the server.
+  if (query.cursor) params.cursor = query.cursor
+  else if (query.page && query.page > 1) params.page = query.page
+  Object.assign(params, buildClientFilter(query))
+  return params
+}
+
+export function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record).filter(key => record[key] !== undefined).sort()
+  return `{${keys.map(key => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(',')}}`
+}
+
+export function newIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `client-${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
+// One key per logical payload. Retrying the same payload after a lost
+// response reuses the key; editing the form changes the fingerprint and gets
+// a fresh key, so a stale key is never reused for different work.
+export class IdempotencyGuard {
+  private fingerprint = ''
+  private currentKey = ''
+
+  keyFor(payload: unknown): string {
+    const next = stableStringify(payload)
+    if (!this.currentKey || next !== this.fingerprint) {
+      this.fingerprint = next
+      this.currentKey = newIdempotencyKey()
+    }
+    return this.currentKey
+  }
+
+  reset(): void {
+    this.fingerprint = ''
+    this.currentKey = ''
+  }
+}
+
+export interface ClientErrorDetail {
+  code: string
+  message: string
+  ids: number[]
+  fields: string[]
+  raw: unknown
+}
+
+export function clientError(msg: Msg<unknown>, fallback = ''): ClientErrorDetail {
+  const obj = (msg?.obj && typeof msg.obj === 'object' ? msg.obj : null) as Record<string, unknown> | null
+  const code = typeof obj?.code === 'string' ? obj.code : ''
+  const objMessage = typeof obj?.message === 'string' ? obj.message
+    : typeof obj?.msg === 'string' ? obj.msg : ''
+  const idsSource = obj?.ids ?? obj?.failedIds ?? obj?.failed_ids
+  const ids = Array.isArray(idsSource)
+    ? idsSource.map(Number).filter((id): id is number => Number.isInteger(id) && id > 0)
+    : []
+  const fieldsSource = obj?.fields ?? obj?.invalidFields ?? obj?.failedFields
+  const fields = Array.isArray(fieldsSource)
+    ? fieldsSource.map(String)
+    : typeof obj?.field === 'string' ? [obj.field] : []
+  return {
+    code,
+    message: msg?.msg || objMessage || code || fallback,
+    ids,
+    fields,
+    raw: msg?.obj,
+  }
+}
+
+export const CLIENT_DEPENDENCY_UNAVAILABLE = 'DEPENDENCY_UNAVAILABLE'
+
+export function isDependencyUnavailable(msg: Msg<unknown>): boolean {
+  return clientError(msg).code === CLIENT_DEPENDENCY_UNAVAILABLE
+}
+
+// Selection faults all require the operator to pick/confirm again; the UI
+// never silently recomputes a frozen set from its old filter.
+export function isSelectionUnavailable(msg: Msg<unknown>): boolean {
+  const detail = clientError(msg)
+  const code = detail.code.toUpperCase()
+  return code.includes('SELECTION') || code.includes('SNAPSHOT') || code === 'EXPIRED'
+}
+
+export function optionsQuery(kind: 'inbound' | 'outbound' | 'group', q = '', ids: (number | string)[] = [], cursor = '', limit = 50) {
+  const params: Record<string, unknown> = { kind, limit: Math.min(100, Math.max(1, limit)) }
+  if (q.trim()) params.q = q.trim()
+  if (ids.length) params.ids = ids.join(',')
+  if (cursor) params.cursor = cursor
+  return params
+}
+
+const clientApi = {
+  bootstrap(): Promise<Msg<ClientBootstrap>> {
+    return HttpUtils.get<ClientBootstrap>('api/clients/bootstrap')
+  },
+  page(query: ClientPageQuery): Promise<Msg<ClientPageResponse>> {
+    return HttpUtils.get<ClientPageResponse>('api/clients/page', buildClientPageParams(query))
+  },
+  runtime(ids: number[]): Promise<Msg<ClientRuntimeResponse>> {
+    return HttpUtils.post<ClientRuntimeResponse>('api/clients/runtime', { ids }, { headers: JSON_HEADERS }, true)
+  },
+  options(kind: 'inbound' | 'outbound' | 'group', q = '', ids: (number | string)[] = [], cursor = '', limit = 50): Promise<Msg<ClientOptionsResponse>> {
+    return HttpUtils.get<ClientOptionsResponse>('api/clients/options', optionsQuery(kind, q, ids, cursor, limit))
+  },
+  detail(id: number): Promise<Msg<Client>> {
+    return HttpUtils.get<Client>(`api/clients/${id}`)
+  },
+  create(payload: Record<string, unknown>): Promise<Msg<ClientWriteResult>> {
+    return HttpUtils.post<ClientWriteResult>('api/clients', payload, { headers: JSON_HEADERS }, true)
+  },
+  patch(id: number, patch: Record<string, unknown>): Promise<Msg<ClientWriteResult>> {
+    return HttpUtils.patch<ClientWriteResult>(`api/clients/${id}`, patch, { headers: JSON_HEADERS }, true)
+  },
+  remove(id: number): Promise<Msg<ClientWriteResult>> {
+    return HttpUtils.delete<ClientWriteResult>(`api/clients/${id}`, { headers: JSON_HEADERS }, true)
+  },
+  action(id: number, action: string, params: Record<string, unknown>, idempotencyKey: string): Promise<Msg<ClientWriteResult>> {
+    return HttpUtils.post<ClientWriteResult>(`api/clients/${id}/actions`, { action, params }, {
+      headers: { ...JSON_HEADERS, 'Idempotency-Key': idempotencyKey },
+    }, true)
+  },
+  selection(filter: ClientFilter | Record<string, unknown>): Promise<Msg<ClientSelection>> {
+    return HttpUtils.post<ClientSelection>('api/clients/selection', { filter }, { headers: JSON_HEADERS }, true)
+  },
+  batch(request: ClientBatchRequest, idempotencyKey: string): Promise<Msg<ClientBatchResult>> {
+    return HttpUtils.post<ClientBatchResult>('api/clients/batch', request, {
+      headers: { ...JSON_HEADERS, 'Idempotency-Key': idempotencyKey },
+    }, true)
+  },
+  exportPage(body: { target: ClientTarget, cursor?: string, limit?: number }): Promise<Msg<ClientExportResponse>> {
+    return HttpUtils.post<ClientExportResponse>('api/clients/export', body, { headers: JSON_HEADERS }, true)
+  },
+}
+
+export default clientApi
+export type { ClientOption }
