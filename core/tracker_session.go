@@ -1638,6 +1638,21 @@ func (c *cachedPacketConn) UpstreamReader() any {
 	return c.PacketConn
 }
 
+// attachSessionCloser publishes the closer only while the session is still
+// live after its pre-copy setup (absorb/build) completed outside the lock. If a
+// revoke already removed the session, the caller closes the late connection
+// before handing it to copy.
+func (t *SessionTracker) attachSessionCloser(session *Session, closer io.Closer) bool {
+	t.access.Lock()
+	defer t.access.Unlock()
+	current, ok := t.sessions[session.ID]
+	if !ok || current != session {
+		return false
+	}
+	session.closer = closer
+	return true
+}
+
 func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
 	session, readCounter, writeCounter := t.newSessionWithContext(ctx, metadata, matchedRule, matchOutbound, N.NetworkTCP)
 	if session == nil {
@@ -1661,7 +1676,9 @@ func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, me
 		session:      session,
 		cancel:       cancel,
 	}
-	session.closer = tracked
+	if !t.attachSessionCloser(session, tracked) {
+		_ = tracked.Close()
+	}
 	return tracked
 }
 
@@ -1685,7 +1702,9 @@ func (t *SessionTracker) RoutedPacketConnection(ctx context.Context, conn N.Pack
 		session:    session,
 		cancel:     cancel,
 	}
-	session.closer = tracked
+	if !t.attachSessionCloser(session, tracked) {
+		_ = tracked.Close()
+	}
 	return tracked
 }
 
@@ -2199,12 +2218,14 @@ func (t *SessionTracker) CloseSession(user string, id uint64) (bool, error) {
 	return true, closer.Close()
 }
 
-// takeSessions removes every session matching the predicate and returns their
-// closers. Closing happens outside the lock: a closer runs leave(), which takes
-// the same lock.
-func (t *SessionTracker) takeSessions(match func(*Session) bool) []io.Closer {
+// takeSessions removes every matching session and returns the number removed.
+// Closing happens outside the lock: a closer runs leave(), which takes the same
+// lock. Matching sessions with no closer yet (locked setup in progress) are
+// still counted; their attach step will close the late connection before copy.
+func (t *SessionTracker) takeSessions(match func(*Session) bool) int {
 	t.access.Lock()
 	var closers []io.Closer
+	closed := 0
 	for _, session := range t.sessions {
 		if !match(session) {
 			continue
@@ -2212,6 +2233,7 @@ func (t *SessionTracker) takeSessions(match func(*Session) bool) []io.Closer {
 		if !t.removeSessionLocked(session) {
 			continue
 		}
+		closed++
 		if session.closer != nil {
 			closers = append(closers, session.closer)
 		}
@@ -2221,27 +2243,27 @@ func (t *SessionTracker) takeSessions(match func(*Session) bool) []io.Closer {
 	for _, closer := range closers {
 		_ = closer.Close()
 	}
-	return closers
+	return closed
 }
 
 // CloseByInbound closes every session of an inbound, for a restart or a config
 // change that invalidates all of them.
 func (t *SessionTracker) CloseByInbound(inbound string) int {
-	return len(t.takeSessions(func(session *Session) bool {
+	return t.takeSessions(func(session *Session) bool {
 		return session.Inbound == inbound
-	}))
+	})
 }
 
 // CloseByInboundUsers closes the sessions of an inbound whose user is no longer
 // in keepUsers, i.e. users just disabled or removed.
 func (t *SessionTracker) CloseByInboundUsers(inbound string, keepUsers map[string]struct{}) int {
-	return len(t.takeSessions(func(session *Session) bool {
+	return t.takeSessions(func(session *Session) bool {
 		if session.Inbound != inbound {
 			return false
 		}
 		_, keep := keepUsers[session.User]
 		return !keep
-	}))
+	})
 }
 
 // CloseByUser closes every routed connection of a user across all inbounds.
