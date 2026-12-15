@@ -60,6 +60,17 @@ type ClientCloser interface {
 	KickClientSessions(clientID uint64) int
 }
 
+// AuthGenerationRevoker is implemented by protocol inbounds whose auth table
+// binds an opaque process-local authentication generation at authentication.
+// RetireInvalidAuth retires generations that are no longer current in the
+// inbound's published auth snapshot and returns the newly retired tokens;
+// CloseRetiredAuthCarriers closes carriers registered with exactly those
+// generations, leaving other generations on the same inbound untouched.
+type AuthGenerationRevoker interface {
+	RetireInvalidAuth() []*identity.AuthGeneration
+	CloseRetiredAuthCarriers(generations []*identity.AuthGeneration) int
+}
+
 // ErrNotClosed is returned by a closer that found nothing to close, such as a
 // QUIC session that has moved to another address. The address is then muted
 // instead, as it would be without a closer.
@@ -76,6 +87,7 @@ type pending struct {
 type entry struct {
 	user     string
 	clientID uint64
+	authGen  *identity.AuthGeneration
 	lastSeen time.Time
 	closer   io.Closer
 	token    uint64
@@ -97,6 +109,7 @@ type Registry struct {
 	sources   map[string]*entry
 	byUser    map[string]map[string]struct{}
 	byClient  map[uint64]map[string]struct{}
+	byAuthGen map[*identity.AuthGeneration]map[string]struct{}
 	blocked   map[string]*block
 	swept     time.Time
 	nextToken uint64
@@ -104,10 +117,11 @@ type Registry struct {
 
 func NewRegistry() *Registry {
 	return &Registry{
-		sources:  make(map[string]*entry),
-		byUser:   make(map[string]map[string]struct{}),
-		byClient: make(map[uint64]map[string]struct{}),
-		blocked:  make(map[string]*block),
+		sources:   make(map[string]*entry),
+		byUser:    make(map[string]map[string]struct{}),
+		byClient:  make(map[uint64]map[string]struct{}),
+		byAuthGen: make(map[*identity.AuthGeneration]map[string]struct{}),
+		blocked:   make(map[string]*block),
 	}
 }
 
@@ -135,9 +149,12 @@ func addToIndex(index map[string]map[string]struct{}, key, source string) {
 	set[source] = struct{}{}
 }
 
-// setEntryIdentityLocked moves source to the captured user name and stable
-// ClientID indexes. The caller must hold access.
-func (r *Registry) setEntryIdentityLocked(e *entry, source, user string, clientID uint64) {
+// setEntryIdentityLocked moves source to the captured user name, stable
+// ClientID and opaque auth-generation indexes. The caller must hold access.
+func (r *Registry) setEntryIdentityLocked(e *entry, source string, principal identity.Principal) {
+	user := principal.Name
+	clientID := principal.ClientID
+	authGen := principal.AuthGeneration()
 	if e.user != user {
 		removeFromIndex(r.byUser, e.user, source)
 		e.user = user
@@ -146,15 +163,26 @@ func (r *Registry) setEntryIdentityLocked(e *entry, source, user string, clientI
 	if e.clientID != clientID {
 		r.removeClientIndexLocked(source, e.clientID)
 		e.clientID = clientID
-		if clientID == 0 {
-			return
+		if clientID != 0 {
+			set := r.byClient[clientID]
+			if set == nil {
+				set = make(map[string]struct{})
+				r.byClient[clientID] = set
+			}
+			set[source] = struct{}{}
 		}
-		set := r.byClient[clientID]
-		if set == nil {
-			set = make(map[string]struct{})
-			r.byClient[clientID] = set
+	}
+	if e.authGen != authGen {
+		r.removeAuthGenIndexLocked(source, e.authGen)
+		e.authGen = authGen
+		if authGen != nil {
+			set := r.byAuthGen[authGen]
+			if set == nil {
+				set = make(map[string]struct{})
+				r.byAuthGen[authGen] = set
+			}
+			set[source] = struct{}{}
 		}
-		set[source] = struct{}{}
 	}
 }
 
@@ -170,11 +198,24 @@ func (r *Registry) removeClientIndexLocked(source string, clientID uint64) {
 	}
 }
 
+func (r *Registry) removeAuthGenIndexLocked(source string, authGen *identity.AuthGeneration) {
+	if authGen == nil {
+		return
+	}
+	if set := r.byAuthGen[authGen]; set != nil {
+		delete(set, source)
+		if len(set) == 0 {
+			delete(r.byAuthGen, authGen)
+		}
+	}
+}
+
 // removeSourceLocked forgets one source and all its index entries in one step.
 func (r *Registry) removeSourceLocked(source string, e *entry) {
 	if e != nil {
 		removeFromIndex(r.byUser, e.user, source)
 		r.removeClientIndexLocked(source, e.clientID)
+		r.removeAuthGenIndexLocked(source, e.authGen)
 	}
 	delete(r.sources, source)
 }
@@ -226,21 +267,25 @@ func (r *Registry) Bind(user string, source string) {
 	defer r.access.Unlock()
 	e := r.load(source)
 	if user != "" {
-		r.setEntryIdentityLocked(e, source, user, 0)
+		r.setEntryIdentityLocked(e, source, identity.Principal{Name: user})
 	}
 }
 
 // BindIdentity records the principal fixed at authentication, including its
-// stable ClientID, without changing the lifecycle token or closer.
+// stable ClientID and optional opaque auth generation, without changing the
+// lifecycle token or closer.
 func (r *Registry) BindIdentity(principal identity.Principal, source string) {
 	if source == "" {
 		return
 	}
 	r.access.Lock()
 	defer r.access.Unlock()
+	if !principal.AuthValidForInbound(principal.AuthInbound()) {
+		return
+	}
 	e := r.load(source)
-	if principal.Name != "" || principal.ClientID != 0 {
-		r.setEntryIdentityLocked(e, source, principal.Name, principal.ClientID)
+	if principal.Name != "" || principal.ClientID != 0 || principal.AuthGeneration() != nil {
+		r.setEntryIdentityLocked(e, source, principal)
 	}
 }
 
@@ -253,6 +298,8 @@ func (r *Registry) Track(source string, closer io.Closer) {
 	r.access.Lock()
 	defer r.access.Unlock()
 	e := r.load(source)
+	r.removeAuthGenIndexLocked(source, e.authGen)
+	e.authGen = nil
 	r.nextToken++
 	e.closer = closer
 	e.token = r.nextToken
@@ -268,9 +315,16 @@ func (r *Registry) TrackIdentity(principal identity.Principal, source string, cl
 	}
 	r.access.Lock()
 	defer r.access.Unlock()
+	// Check validity under the same lock that revocation uses to remove
+	// carriers: a token retired before registration is rejected, while a
+	// registration that wins the lock before retirement is visible to the
+	// revoke pass that runs after retirement.
+	if !principal.AuthValidForInbound(principal.AuthInbound()) {
+		return 0
+	}
 	e := r.load(source)
-	if principal.Name != "" || principal.ClientID != 0 {
-		r.setEntryIdentityLocked(e, source, principal.Name, principal.ClientID)
+	if principal.Name != "" || principal.ClientID != 0 || principal.AuthGeneration() != nil {
+		r.setEntryIdentityLocked(e, source, principal)
 	}
 	r.nextToken++
 	e.token = r.nextToken
@@ -496,6 +550,55 @@ func (r *Registry) closeClients(clientIDs []uint64, kick bool) int {
 				continue
 			}
 			r.blocked[source] = &block{at: now, kick: kick, token: e.token}
+		}
+	}
+	r.access.Unlock()
+	r.runClosers(closers)
+	return cut
+}
+
+// CloseAuthGenerations closes carriers registered with exactly the retired
+// authentication generations passed in. It uses the per-generation index, so
+// other credentials/generations on the same inbound (and other inbounds) are
+// never scanned or touched. Tokens must already be retired before calling:
+// TrackIdentity rejects a retired token under the same lock, so a late
+// registration cannot slip past this pass. Closers run outside the lock.
+func (r *Registry) CloseAuthGenerations(generations []*identity.AuthGeneration) int {
+	wanted := make(map[*identity.AuthGeneration]struct{}, len(generations))
+	for _, gen := range generations {
+		if gen != nil {
+			wanted[gen] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
+		return 0
+	}
+	now := time.Now()
+	r.access.Lock()
+	var closers []pending
+	cut := 0
+	for gen := range wanted {
+		indexed := r.byAuthGen[gen]
+		if len(indexed) == 0 {
+			continue
+		}
+		sources := make([]string, 0, len(indexed))
+		for source := range indexed {
+			sources = append(sources, source)
+		}
+		for _, source := range sources {
+			e := r.sources[source]
+			if e == nil || e.authGen != gen {
+				continue
+			}
+			cut++
+			if e.closer != nil {
+				closers = append(closers, pending{source, e.closer, block{at: now, token: e.token}})
+				r.removeSourceLocked(source, e)
+				delete(r.blocked, source)
+				continue
+			}
+			r.blocked[source] = &block{at: now, token: e.token}
 		}
 	}
 	r.access.Unlock()

@@ -231,6 +231,7 @@ type Session struct {
 	IdentityName string
 
 	closer         io.Closer
+	authGen        *identity.AuthGeneration
 	rate           *userRate
 	ipKey          netip.Prefix
 	listElem       *list.Element
@@ -354,6 +355,7 @@ type SessionTracker struct {
 	sessions       map[uint64]*Session
 	userSessions   map[string]*userSessionIndex
 	clientSessions map[uint64]*userSessionIndex
+	authSessions   map[*identity.AuthGeneration]map[uint64]*Session
 	userLimits     map[string]int
 	userConns      map[string]int
 	userRates      map[string]*userRate
@@ -399,6 +401,7 @@ func NewSessionTracker() *SessionTracker {
 		sessions:       make(map[uint64]*Session),
 		userSessions:   make(map[string]*userSessionIndex),
 		clientSessions: make(map[uint64]*userSessionIndex),
+		authSessions:   make(map[*identity.AuthGeneration]map[uint64]*Session),
 		userLimits:     make(map[string]int),
 		userConns:      make(map[string]int),
 		userRates:      make(map[string]*userRate),
@@ -1072,6 +1075,9 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 			identityName = metadata.User
 		}
 	}
+	if hasPrincipal && !principal.AuthValidForInbound(metadata.Inbound) {
+		return nil, nil, nil
+	}
 	user := metadata.User
 	if user == "" && hasPrincipal && identityName != "" {
 		user = identityName
@@ -1101,6 +1107,9 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 		Upload:       &atomic.Int64{},
 		Download:     &atomic.Int64{},
 	}
+	if hasPrincipal {
+		session.authGen = principal.AuthGeneration()
+	}
 	// Same precedence as the clash API: what sniffing found wins, because the
 	// destination is only a name when the client sent one.
 	if metadata.Domain != "" {
@@ -1118,6 +1127,11 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 
 	t.access.Lock()
 	defer t.access.Unlock()
+	// Re-check under the tracker lock: retirement happens before the revoke
+	// scan, so either this rejects now or the revoke scan sees the session.
+	if hasPrincipal && !principal.AuthValidForInbound(metadata.Inbound) {
+		return nil, nil, nil
+	}
 	if session.User != "" {
 		if limit := t.userLimits[session.User]; limit > 0 && t.userConns[session.User] >= limit {
 			return nil, nil, nil
@@ -1210,6 +1224,14 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 		index.live[session.ID] = session
 		session.clientListElem = index.order.PushFront(session)
 	}
+	if session.authGen != nil {
+		index := t.authSessions[session.authGen]
+		if index == nil {
+			index = make(map[uint64]*Session)
+			t.authSessions[session.authGen] = index
+		}
+		index[session.ID] = session
+	}
 	t.trackIPLocked(session)
 	return session, readCounter, writeCounter
 }
@@ -1248,6 +1270,14 @@ func (t *SessionTracker) removeSessionLocked(session *Session) bool {
 			}
 			if len(index.live) == 0 {
 				delete(t.clientSessions, session.ClientID)
+			}
+		}
+	}
+	if session.authGen != nil {
+		if index := t.authSessions[session.authGen]; index != nil {
+			delete(index, session.ID)
+			if len(index) == 0 {
+				delete(t.authSessions, session.authGen)
 			}
 		}
 	}
@@ -2400,6 +2430,54 @@ func (t *SessionTracker) CloseClientSessions(clientID uint64) int {
 			sessions = append(sessions, session)
 		}
 		for _, session := range sessions {
+			if !t.removeSessionLocked(session) {
+				continue
+			}
+			closed++
+			if session.closer != nil {
+				closers = append(closers, session.closer)
+			}
+		}
+	}
+	t.access.Unlock()
+	for _, closer := range closers {
+		_ = closer.Close()
+	}
+	return closed
+}
+
+// CloseByAuthGenerations closes routed sessions registered with exactly the
+// listed retired authentication generations using the per-generation index.
+// Other credentials/generations, other inbounds, unmanaged sessions and
+// unrelated connections are untouched. Tokens must be retired before calling:
+// newSessionWithContext rejects a retired token under the same lock, so a late
+// registration cannot escape this pass. Closers run outside the lock.
+func (t *SessionTracker) CloseByAuthGenerations(generations []*identity.AuthGeneration) int {
+	wanted := make(map[*identity.AuthGeneration]struct{}, len(generations))
+	for _, gen := range generations {
+		if gen != nil {
+			wanted[gen] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
+		return 0
+	}
+	t.access.Lock()
+	var closers []io.Closer
+	closed := 0
+	for gen := range wanted {
+		index := t.authSessions[gen]
+		if len(index) == 0 {
+			continue
+		}
+		sessions := make([]*Session, 0, len(index))
+		for _, session := range index {
+			sessions = append(sessions, session)
+		}
+		for _, session := range sessions {
+			if session.authGen != gen {
+				continue
+			}
 			if !t.removeSessionLocked(session) {
 				continue
 			}
