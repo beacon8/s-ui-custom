@@ -35,6 +35,7 @@ type clientExportSession struct {
 	ExplicitIDs    []uint
 	StartedAt      int64
 	LastProgressAt int64
+	Limit          int
 	HighestAnchor  uint
 	Completed      bool
 	CompletedAt    int64
@@ -262,6 +263,14 @@ func (s *clientSelectionStore) createAndSignFirstExportSession(sess *clientExpor
 		return "", clientFieldErr("SELECTION_EXPIRED", "target", "export request was invalidated before publication; restart export from the first page")
 	}
 	if ce := s.createExportSessionLocked(sess, now); ce != nil {
+		if ce.Code != "EXPORT_SESSION_LIMIT" {
+			return "", ce
+		}
+		if reused, rce := s.reuseFirstPageSessionLocked(sess, newAnchor, now); rce != nil {
+			return "", rce
+		} else if reused != "" {
+			return reused, nil
+		}
 		return "", ce
 	}
 	signed, ce := clientExportSessions.signCursorLocked(clientExportCursor{
@@ -274,6 +283,35 @@ func (s *clientSelectionStore) createAndSignFirstExportSession(sess *clientExpor
 		return "", ce
 	}
 	return signed, nil
+}
+
+func (s *clientSelectionStore) reuseFirstPageSessionLocked(spec *clientExportSession, newAnchor uint, now int64) (string, *ClientResourceError) {
+	s.pruneExpiredLocked(now)
+	var candidate *clientExportSession
+	for _, sess := range clientExportSessions.byID {
+		if sess.Completed || sess.ActorID != spec.ActorID || sess.TargetHash != spec.TargetHash ||
+			sess.ExcludeHash != spec.ExcludeHash || sess.Limit != spec.Limit {
+			continue
+		}
+		if sess.Snapshot != spec.Snapshot {
+			continue
+		}
+		if sess.HighestAnchor < newAnchor {
+			continue
+		}
+		if candidate == nil || sess.StartedAt < candidate.StartedAt || (sess.StartedAt == candidate.StartedAt && sess.ID < candidate.ID) {
+			candidate = sess
+		}
+	}
+	if candidate == nil {
+		return "", nil
+	}
+	// Reusing a first-page preview must not extend the existing session's idle
+	// or absolute deadline and must not mutate its progress anchor.
+	return clientExportSessions.signCursorLocked(clientExportCursor{
+		SessionID: candidate.ID, ActorID: candidate.ActorID, Target: candidate.TargetHash,
+		ExcludeHash: candidate.ExcludeHash, Anchor: newAnchor,
+	})
 }
 
 func (s *clientSelectionStore) advanceAndSignExportSession(session *clientExportSession, actorID uint, newAnchor uint, generation uint64) (string, *ClientResourceError) {

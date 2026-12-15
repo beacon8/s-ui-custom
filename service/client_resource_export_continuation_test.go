@@ -434,3 +434,111 @@ func TestClientExportNavigationForwardBackwardAndCompletedSession(t *testing.T) 
 		}
 	})
 }
+
+func TestClientExportRepeatedFirstPagePreviewBounded(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := clientPageSetup(t)
+		seedBatchFixtures(t, db)
+		now := setClientResourceTestClock(t, time.Unix(1_810_400_000, 0))
+		svc := &ClientResourceService{}
+		for i := 0; i < 3; i++ {
+			seedBatchClient(t, db, fmt.Sprintf("preview-nav-%d", i+1), "pnav", 0, 0, nil)
+		}
+		for i := 0; i < 2; i++ {
+			seedBatchClient(t, db, fmt.Sprintf("other-nav-%d", i+1), "pnav-other", 0, 0, nil)
+		}
+		selA, ce := svc.CreateClientSelection(json.RawMessage(`{"filter":{"group":"pnav"}}`), "admin")
+		if ce != nil || selA.Count != 3 {
+			t.Fatalf("selection A = %+v %+v", selA, ce)
+		}
+		selB, ce := svc.CreateClientSelection(json.RawMessage(`{"filter":{"group":"pnav-other"}}`), "admin")
+		if ce != nil || selB.Count != 2 {
+			t.Fatalf("selection B = %+v %+v", selB, ce)
+		}
+		targetA := map[string]any{"selectionId": selA.SelectionID}
+		targetB := map[string]any{"selectionId": selB.SelectionID}
+		var firstPageID, secondPageID uint
+		var oldCursorPage2, oldCursorPage3 string
+		for round := 0; round < 20; round++ {
+			// UI previewPrev returns to page 1 with empty cursor, then advances
+			// to page 2 (never reaching the terminal page).
+			p1, ce := exportReqWithCursor(t, svc, targetA, "", 1, "admin")
+			if ce != nil || len(p1.Items) != 1 || p1.NextCursor == "" || p1.Total != 3 {
+				t.Fatalf("round %d preview p1 = %+v %+v", round, p1, ce)
+			}
+			if round == 0 {
+				firstPageID = p1.Items[0].ID
+				oldCursorPage2 = p1.NextCursor
+			} else if p1.Items[0].ID != firstPageID {
+				t.Fatalf("round %d preview p1 id=%d want=%d", round, p1.Items[0].ID, firstPageID)
+			}
+			p2, ce := exportReqWithCursor(t, svc, targetA, p1.NextCursor, 1, "admin")
+			if ce != nil || len(p2.Items) != 1 || p2.NextCursor == "" || p2.Items[0].ID == p1.Items[0].ID {
+				t.Fatalf("round %d preview p2 = %+v %+v", round, p2, ce)
+			}
+			if round == 0 {
+				secondPageID = p2.Items[0].ID
+				oldCursorPage3 = p2.NextCursor
+			} else if p2.Items[0].ID != secondPageID {
+				t.Fatalf("round %d preview p2 id=%d want=%d", round, p2.Items[0].ID, secondPageID)
+			}
+		}
+		clientSelections.mu.Lock()
+		sessionCount := len(clientExportSessions.byID)
+		clientSelections.mu.Unlock()
+		if sessionCount > clientExportSessionMaxPerActor {
+			t.Fatalf("repeated preview created %d sessions, limit %d", sessionCount, clientExportSessionMaxPerActor)
+		}
+		// All 16 sessions are incomplete (never reached page 3). A different
+		// target must not steal/kick them or reuse a wrong-target cursor.
+		if _, ce := exportReqWithCursor(t, svc, targetB, "", 1, "admin"); ce == nil || ce.Code != "EXPORT_SESSION_LIMIT" {
+			t.Fatalf("different target under full incomplete capacity = %+v", ce)
+		}
+		// Full download from first page completes the target A flow.
+		var downloaded []uint
+		cursor := ""
+		for i := 0; i < 5; i++ {
+			page, ce := exportReqWithCursor(t, svc, targetA, cursor, 1, "admin")
+			if ce != nil {
+				t.Fatalf("full download page %d = %+v", i+1, ce)
+			}
+			for _, it := range page.Items {
+				downloaded = append(downloaded, it.ID)
+			}
+			cursor = page.NextCursor
+			if cursor == "" {
+				break
+			}
+		}
+		if len(downloaded) != 3 || downloaded[0] != firstPageID || downloaded[1] != secondPageID || !(downloaded[0] < downloaded[1] && downloaded[1] < downloaded[2]) {
+			t.Fatalf("full download ids = %v", downloaded)
+		}
+		// Old valid cursors remain usable after the full download.
+		oldPage2, ce := exportReqWithCursor(t, svc, targetA, oldCursorPage2, 1, "admin")
+		if ce != nil || len(oldPage2.Items) != 1 || oldPage2.Items[0].ID != secondPageID {
+			t.Fatalf("old page2 cursor after full download = %+v %+v", oldPage2, ce)
+		}
+		oldPage3, ce := exportReqWithCursor(t, svc, targetA, oldCursorPage3, 1, "admin")
+		if ce != nil || len(oldPage3.Items) != 1 || oldPage3.Items[0].ID != downloaded[2] || oldPage3.NextCursor != "" {
+			t.Fatalf("old page3 cursor after full download = %+v %+v", oldPage3, ce)
+		}
+		// Now one completed A session can be reclaimed for a different target.
+		b1, ce := exportReqWithCursor(t, svc, targetB, "", 1, "admin")
+		if ce != nil || len(b1.Items) != 1 || b1.NextCursor == "" || b1.Total != 2 {
+			t.Fatalf("different target after completed capacity = %+v %+v", b1, ce)
+		}
+		b2, ce := exportReqWithCursor(t, svc, targetB, b1.NextCursor, 1, "admin")
+		if ce != nil || len(b2.Items) != 1 || b2.NextCursor != "" {
+			t.Fatalf("different target continuation = %+v %+v", b2, ce)
+		}
+		// Original selection write TTL still blocks new first-page exports and
+		// expired cursors without rebuilding the selection.
+		*now = now.Add(310 * time.Second)
+		if _, ce := exportReqWithCursor(t, svc, targetA, "", 1, "admin"); ce == nil || ce.Code != "SELECTION_EXPIRED" {
+			t.Fatalf("new first page after original TTL = %+v", ce)
+		}
+		if _, ce := exportReqWithCursor(t, svc, targetB, b1.NextCursor, 1, "admin"); ce == nil || ce.Code != "SELECTION_EXPIRED" && ce.Code != "INVALID_CURSOR" {
+			t.Fatalf("idle expired cursor after original TTL = %+v", ce)
+		}
+	})
+}

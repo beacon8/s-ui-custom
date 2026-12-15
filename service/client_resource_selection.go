@@ -771,7 +771,7 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 			}
 			sess := &clientExportSession{
 				ID: sessionID, ActorID: actorID, TargetHash: hash, ExcludeHash: resolved.ExcludeHash,
-				Snapshot: resolved.Snapshot, StartedAt: now, LastProgressAt: now, HighestAnchor: newAnchor,
+				Snapshot: resolved.Snapshot, StartedAt: now, LastProgressAt: now, Limit: limit, HighestAnchor: newAnchor,
 			}
 			if resolved.Snapshot == nil {
 				sess.ExplicitIDs = append([]uint(nil), resolved.Explicit...)
