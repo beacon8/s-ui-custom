@@ -351,6 +351,17 @@ func checkTrafficLedgerAnchor(db *gorm.DB, ledger *trafficSpoolLedger) error {
 	return nil
 }
 
+func verifyTrafficBoundaryDB(db *gorm.DB, ledger *trafficSpoolLedger) error {
+	currentTarget, err := database.UsageBatchTargetIdentity(db)
+	if err != nil {
+		return wrapTrafficDBError(err)
+	}
+	if ledger.Target != "" && ledger.Target != currentTarget {
+		return fmt.Errorf("%w: ledger target does not match current database", ErrTrafficTargetMismatch)
+	}
+	return checkTrafficLedgerAnchor(db, ledger)
+}
+
 func trafficReconciliationError(ledger *trafficSpoolLedger) error {
 	if ledger == nil || ledger.BlockedReason == "" {
 		return nil
@@ -982,7 +993,10 @@ func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker
 		if err != nil {
 			return a.recordQuarantineBlock(ledger, err)
 		}
-		if len(entries) == 0 {
+		// Always run settleEntriesLocked when a tracker exists: even with no
+		// disk entries it performs the verified ACK-lost reconciliation for a
+		// tracker pending batch whose spool entry was already removed.
+		if len(entries) == 0 && tracker == nil {
 			return nil
 		}
 		_, err = a.settleEntriesLocked(ledger, entries, tracker, db)
@@ -993,6 +1007,27 @@ func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker
 		return err
 	}
 	if tracker != nil {
+		// Finish an entry-time pending batch that could not be resolved from
+		// disk/verified ACK (memory-only pending after a failed spool write or
+		// manually removed spool file). Persist and settle that exact old
+		// batch once before taking the new cut.
+		if _, hasPending := tracker.PendingTrafficBatch(); hasPending {
+			if _, err := a.sampleOpLocked(tracker, db, opts); err != nil {
+				unlock()
+				return err
+			}
+			if err := settleAll(); err != nil {
+				unlock()
+				return err
+			}
+			if _, stillPending := tracker.PendingTrafficBatch(); stillPending {
+				unlock()
+				return fmt.Errorf("%w: pending batch remained after finishing entry-time pending", ErrTrafficSpoolReplayRequired)
+			}
+		}
+		// Exactly one new sampling cut for the still-unsampled tail. Traffic
+		// arriving after this snapshot belongs to the next cycle; do not loop
+		// chasing it to zero.
 		if _, err := a.sampleOpLocked(tracker, db, opts); err != nil {
 			unlock()
 			return err
@@ -1001,6 +1036,19 @@ func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker
 			unlock()
 			return err
 		}
+		if _, stillPending := tracker.PendingTrafficBatch(); stillPending {
+			unlock()
+			return fmt.Errorf("%w: pending batch remained after reset tail cut", ErrTrafficSpoolReplayRequired)
+		}
+	}
+	finalLedger, err := a.spool.loadLedger()
+	if err != nil {
+		unlock()
+		return err
+	}
+	if err := verifyTrafficBoundaryDB(db, finalLedger); err != nil {
+		unlock()
+		return err
 	}
 	unlock()
 	return reset()
