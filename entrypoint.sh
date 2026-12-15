@@ -4,9 +4,37 @@ set -e
 DB_FOLDER="${SUI_DB_FOLDER:-/app/db}"
 DB_PATH="${DB_FOLDER}/s-ui.db"
 
-# PostgreSQL has no local .db file to test for; there is nothing to migrate
-# until the configured database is reachable, and that is the migrate check.
-if [ "${SUI_DB_TYPE:-sqlite}" = "postgres" ] || [ -f "$DB_PATH" ]; then
+# PostgreSQL is selected through the environment or the shared config file
+# written by the host installer; containers normally pass the variables.
+db_is_postgres() {
+	[ "${SUI_DB_TYPE:-sqlite}" = "postgres" ] || grep -qs '^SUI_DB_TYPE=postgres' /etc/s-ui/database.env
+}
+
+if db_is_postgres; then
+	# Ask the binary before touching anything: 0 = fresh, 1 = already
+	# initialised, anything else must stop the container rather than let the
+	# application create the default admin account on an unknown database.
+	probe_rc=0
+	./sui admin -fresh || probe_rc=$?
+	case "$probe_rc" in
+	0)
+		admin_login="admin-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+		admin_password="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+		./sui admin -username "$admin_login" -password "$admin_password" >/dev/null
+		./sui migrate
+		echo "s-ui first start: generated panel admin credentials (shown once):"
+		echo "  username: ${admin_login}"
+		echo "  password: ${admin_password}"
+		;;
+	1)
+		./sui migrate
+		;;
+	*)
+		echo "entrypoint: cannot inspect the PostgreSQL database; refusing to start" >&2
+		exit 1
+		;;
+	esac
+elif [ -f "$DB_PATH" ]; then
 	./sui migrate
 fi
 

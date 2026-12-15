@@ -31,14 +31,16 @@ func confirm(prompt string) bool {
 // live panel into one with the best-known default credentials in the world,
 // reachable from the internet, with nothing printed that looked like a
 // warning.
-// checkFresh answers whether the configured database still has no admin user;
-// exit 0 means fresh. The installer uses it for PostgreSQL, where there is no
-// local .db file to test for.
+// checkFresh answers whether the configured database still has no admin user:
+// exit 0 fresh, exit 1 already initialised, exit 2 connection or configuration
+// error. The installer must tell "already installed" apart from "cannot tell",
+// because treating an unreachable PostgreSQL as non-fresh would skip the
+// credential setup and start against the wrong assumption.
 func checkFresh() {
 	fresh, err := database.IsFresh()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "admin -fresh:", err)
-		os.Exit(1)
+		os.Exit(2)
 	}
 	if !fresh {
 		os.Exit(1)

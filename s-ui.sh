@@ -175,11 +175,20 @@ uninstall() {
         systemctl daemon-reload
         systemctl reset-failed
     fi
-    rm /etc/s-ui/ -rf
-    rm /usr/local/s-ui/ -rf
+    # Uninstall keeps database data by default: SQLite files under
+    # /usr/local/s-ui/db, /etc/s-ui/database.env and any PostgreSQL database
+    # stay untouched. Removing local data takes a second, explicit confirmation.
+    if [[ -d /usr/local/s-ui ]]; then
+        find /usr/local/s-ui -mindepth 1 -maxdepth 1 ! -name db -exec rm -rf {} +
+    fi
 
     echo ""
-    echo -e "Uninstalled Successfully, If you want to remove this script, then after exiting the script run ${green}rm /usr/local/s-ui -f${plain} to delete it."
+    echo -e "Uninstalled Successfully. Data kept: SQLite files in /usr/local/s-ui/db, configuration in /etc/s-ui, and any PostgreSQL database on its server."
+    if confirm "Also delete local SQLite files and /etc/s-ui database configuration?" "n"; then
+        rm -rf /usr/local/s-ui/db /etc/s-ui
+        echo "Local database files and database configuration removed. PostgreSQL server data (if any) was not dropped."
+    fi
+    echo "If you want to remove this script, run: ${green}rm -f /usr/local/s-ui/s-ui.sh /usr/bin/s-ui${plain}"
     echo ""
 
     if [[ $# == 0 ]]; then

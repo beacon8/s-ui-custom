@@ -81,6 +81,40 @@ func newTestPostgres(t *testing.T) string {
 	return u.String()
 }
 
+// pgToolEnv builds the libpq environment for pg_dump/pg_restore from a
+// postgres:// DSN, so no credential appears on the command line.
+func pgToolEnv(dsn string) []string {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return os.Environ()
+	}
+	env := append(os.Environ(),
+		"PGHOST="+u.Hostname(),
+		"PGDATABASE="+strings.TrimPrefix(u.Path, "/"),
+	)
+	if port := u.Port(); port != "" {
+		env = append(env, "PGPORT="+port)
+	}
+	if u.User != nil {
+		env = append(env, "PGUSER="+u.User.Username())
+		if password, ok := u.User.Password(); ok {
+			env = append(env, "PGPASSWORD="+password)
+		}
+	}
+	if sslmode := u.Query().Get("sslmode"); sslmode != "" {
+		env = append(env, "PGSSLMODE="+sslmode)
+	}
+	return env
+}
+
+func pgToolDatabase(dsn string) string {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(u.Path, "/")
+}
+
 // forEachBackend runs fn against a temporary SQLite file and against a fresh
 // isolated PostgreSQL database (skipped when SUI_TEST_PG_DSN is unset).
 func forEachBackend(t *testing.T, fn func(t *testing.T)) {
@@ -468,12 +502,16 @@ func TestPostgresNativeBackupRestore(t *testing.T) {
 	closeDB(t)
 
 	dumpPath := filepath.Join(t.TempDir(), "s-ui.dump")
-	if out, err := exec.Command(pgDump, "--dbname="+srcDSN, "-Fc", "-f", dumpPath).CombinedOutput(); err != nil {
+	dumpCmd := exec.Command(pgDump, "-Fc", "-f", dumpPath)
+	dumpCmd.Env = pgToolEnv(srcDSN)
+	if out, err := dumpCmd.CombinedOutput(); err != nil {
 		t.Fatalf("pg_dump: %v: %s", err, out)
 	}
 
 	dstDSN := newTestPostgres(t)
-	if out, err := exec.Command(pgRestore, "--dbname="+dstDSN, "--no-owner", dumpPath).CombinedOutput(); err != nil {
+	restoreCmd := exec.Command(pgRestore, "--no-owner", "-d", pgToolDatabase(dstDSN), dumpPath)
+	restoreCmd.Env = pgToolEnv(dstDSN)
+	if out, err := restoreCmd.CombinedOutput(); err != nil {
 		t.Fatalf("pg_restore: %v: %s", err, out)
 	}
 

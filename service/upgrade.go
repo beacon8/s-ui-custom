@@ -339,23 +339,84 @@ func replaceFile(src, dst string, mode os.FileMode) error {
 // binary and starts it again, from a transient unit: a child of this process
 // would be killed with the rest of the service's cgroup on the stop. The pause
 // lets the answer to this request reach the panel first.
+//
+// The database password never goes on a command line: the connection
+// environment is written to a root-only file that the transient unit reads and
+// deletes before doing anything else. A failed migration leaves the service
+// stopped instead of starting the new binary on an unmigrated database.
 func scheduleRestart(exe string) error {
-	script := "sleep 2; systemctl daemon-reload; systemctl stop s-ui; '" + exe + "' migrate; systemctl start s-ui"
-	args := []string{
-		"--no-block", "--collect",
-		"--unit", "s-ui-update-" + time.Now().Format("20060102150405"),
-		"--description", "s-ui panel update",
+	envPath, err := writeUpgradeEnvFile()
+	if err != nil {
+		return err
 	}
-	for _, name := range []string{"SUI_DB_FOLDER", "SUI_DB_TYPE", "SUI_DB_DSN"} {
-		if value, ok := os.LookupEnv(name); ok {
-			args = append(args, "--setenv", name+"="+value)
+	cleanup := func() {
+		if envPath != "" {
+			os.Remove(envPath)
 		}
 	}
-	args = append(args, "/bin/sh", "-c", script)
+	args := scheduleRestartArgs("s-ui-update-"+time.Now().Format("20060102150405"), exe, envPath)
 	out, err := exec.Command("systemd-run", args...).CombinedOutput()
 	if err != nil {
+		cleanup()
 		return common.NewError("unable to schedule the restart: ", err, " ", strings.TrimSpace(string(out)))
 	}
 	logger.Info("update installed, restarting the panel")
 	return nil
+}
+
+// scheduleRestartArgs builds the systemd-run invocation for the transient
+// update unit. Nothing secret goes into argv: when envPath is set, the
+// transient unit reads that 0600 file instead.
+func scheduleRestartArgs(unit, exe, envPath string) []string {
+	script := "sleep 2; systemctl daemon-reload; systemctl stop s-ui || true; " +
+		"if '" + exe + "' migrate; then systemctl start s-ui; " +
+		"else echo 's-ui update: migration failed, service left stopped' >&2; exit 1; fi"
+	if envPath != "" {
+		// Delete the secret-bearing file as soon as the unit has read it.
+		script = "rm -f '" + envPath + "'; " + script
+	}
+	args := []string{
+		"--no-block", "--collect",
+		"--unit", unit,
+		"--description", "s-ui panel update",
+	}
+	if envPath != "" {
+		args = append(args, "--property=EnvironmentFile="+envPath)
+	}
+	return append(args, "/bin/sh", "-c", script)
+}
+
+// writeUpgradeEnvFile copies the database connection environment into a 0600
+// file for the transient update unit. It returns "" when nothing needs
+// carrying: a plain SQLite install has no environment to pass on.
+func writeUpgradeEnvFile() (string, error) {
+	var lines []string
+	for _, name := range []string{"SUI_DB_FOLDER", "SUI_DB_TYPE", "SUI_DB_DSN", "SUI_DB_ENV_FILE"} {
+		if value, ok := os.LookupEnv(name); ok && value != "" {
+			lines = append(lines, name+"="+value)
+		}
+	}
+	if len(lines) == 0 {
+		return "", nil
+	}
+	f, err := os.CreateTemp("", "s-ui-upgrade-*.env")
+	if err != nil {
+		return "", common.NewError("unable to prepare the update environment: ", err)
+	}
+	name := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", common.NewError("unable to secure the update environment: ", err)
+	}
+	if _, err := f.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", common.NewError("unable to write the update environment: ", err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return "", common.NewError("unable to write the update environment: ", err)
+	}
+	return name, nil
 }

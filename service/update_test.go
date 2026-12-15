@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -93,5 +94,45 @@ func TestReleaseTagPattern(t *testing.T) {
 		if got := releaseTagPattern.MatchString(tag); got != want {
 			t.Errorf("tag %q: got %v, want %v", tag, got, want)
 		}
+	}
+}
+
+func TestUpgradeEnvFileAndArgsHideSecrets(t *testing.T) {
+	secret := "postgres://sui:supersecret@127.0.0.1:5432/sui?sslmode=disable"
+	t.Setenv("SUI_DB_TYPE", "postgres")
+	t.Setenv("SUI_DB_DSN", secret)
+
+	envPath, err := writeUpgradeEnvFile()
+	if err != nil {
+		t.Fatalf("writeUpgradeEnvFile: %v", err)
+	}
+	defer os.Remove(envPath)
+	info, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("env file mode = %o, want 0600", info.Mode().Perm())
+	}
+	data, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "SUI_DB_DSN="+secret) {
+		t.Fatalf("env file missing DSN: %q", data)
+	}
+
+	args := scheduleRestartArgs("s-ui-update-test", "/usr/local/s-ui/sui", envPath)
+	for _, arg := range args {
+		if strings.Contains(arg, "supersecret") {
+			t.Fatalf("secret leaked into systemd-run argv: %q", arg)
+		}
+	}
+	script := args[len(args)-1]
+	if !strings.Contains(script, "if '/usr/local/s-ui/sui' migrate; then systemctl start s-ui") {
+		t.Fatalf("restart script does not gate start on migrate: %s", script)
+	}
+	if !strings.HasPrefix(script, "rm -f '"+envPath+"'; ") {
+		t.Fatalf("restart script does not remove env file first: %s", script)
 	}
 }

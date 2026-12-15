@@ -24,9 +24,12 @@ import (
 
 // PostgreSQL backups use the native tools instead of the SQLite .db export;
 // the strings name the exact replacement command for panel and CLI operators.
+// The DSN carries the password. The hints therefore point at the libpq
+// environment variables (PGHOST/PGPORT/PGUSER/PGDATABASE/PGPASSWORD) and never
+// show a --dbname argument holding the credential.
 const (
-	PostgresBackupHint = `PostgreSQL mode: back up with pg_dump --dbname="$SUI_DB_DSN" -Fc -f s-ui.dump (restore: pg_restore --clean --if-exists -d "$SUI_DB_DSN" s-ui.dump)`
-	PostgresImportHint = `PostgreSQL mode cannot import a SQLite .db file: restore with pg_restore --clean --if-exists -d "$SUI_DB_DSN" s-ui.dump`
+	PostgresBackupHint = `PostgreSQL mode: back up with pg_dump -Fc -f s-ui.dump using PGHOST/PGPORT/PGUSER/PGDATABASE/PGPASSWORD from /etc/s-ui/database.env (restore: pg_restore --clean --if-exists -d sui s-ui.dump)`
+	PostgresImportHint = `PostgreSQL mode cannot import a SQLite .db file: restore with pg_restore --clean --if-exists -d <database> s-ui.dump using the PostgreSQL connection environment`
 )
 
 func GetDb(exclude string) ([]byte, error) {

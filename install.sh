@@ -90,6 +90,28 @@ d en broken_bin "The installed s-ui binary does not run, the installation is inc
 d en install_finished "installation finished, it is up and running now..."
 d en access_panel "You may access the Panel with following URL(s):"
 d en executing "Executing..."
+d en db_choose "Select the database backend for this new installation:"
+d en db_auto "  1) Install local PostgreSQL automatically (recommended)"
+d en db_sqlite "  2) SQLite (single file; the default when unconfigured)"
+d en db_external "  3) Connect to an existing PostgreSQL instance"
+d en db_invalid "Invalid choice; please enter 1, 2 or 3."
+d en db_env_failed "Failed to write /etc/s-ui/database.env."
+d en pg_install_pkg "Installing PostgreSQL from the system package repository..."
+d en pg_install_fail "PostgreSQL could not be installed or started. Install it manually or choose SQLite."
+d en pg_not_local "The local PostgreSQL instance listens on a non-loopback address; it was not modified. Choose existing PostgreSQL or fix it manually."
+d en pg_existing_conflict "A role or database named sui already exists on this PostgreSQL instance. It was not modified; choose existing PostgreSQL to use it or remove it first."
+d en pg_setup_fail "Failed to create the s-ui PostgreSQL role and database."
+d en pg_reuse "Existing database configuration found in /etc/s-ui/database.env; keeping it."
+d en pg_ext_host "PostgreSQL host [127.0.0.1]: "
+d en pg_ext_port "PostgreSQL port [5432]: "
+d en pg_ext_db "Database name [sui]: "
+d en pg_ext_user "Username [sui]: "
+d en pg_ext_pass "Password: "
+d en pg_ext_sslmode "sslmode [require]: "
+d en pg_tls_required "A remote PostgreSQL host requires TLS: sslmode must be require, verify-ca or verify-full."
+d en pg_bad_sslmode "Unsupported sslmode (use disable, allow, prefer, require, verify-ca or verify-full)."
+d en pg_connect_fail "Cannot connect to the configured PostgreSQL database. Installation aborted; no SQLite database was created."
+d en db_probe_fail "Could not check the configured database. Installation aborted before changing any account."
 
 d fa root_err "لطفاً این اسکریپت را با دسترسی root اجرا کنید"
 d fa os_fail "تشخیص سیستم عامل ناموفق بود، لطفاً با سازنده تماس بگیرید!"
@@ -254,6 +276,28 @@ d zhcn broken_bin "已安装的 s-ui 程序无法运行，安装不完整"
 d zhcn install_finished "安装完成，现已运行..."
 d zhcn access_panel "您可以通过以下 URL 访问面板："
 d zhcn executing "正在执行..."
+d zhcn db_choose "请选择本次全新安装使用的数据库："
+d zhcn db_auto "  1) 自动安装本机 PostgreSQL（推荐）"
+d zhcn db_sqlite "  2) SQLite（单文件，程序未配置时的默认值）"
+d zhcn db_external "  3) 连接已有 PostgreSQL 实例"
+d zhcn db_invalid "无效选择，请输入 1、2 或 3。"
+d zhcn db_env_failed "写入 /etc/s-ui/database.env 失败。"
+d zhcn pg_install_pkg "正在通过系统软件源安装 PostgreSQL..."
+d zhcn pg_install_fail "PostgreSQL 安装或启动失败。请手动安装或选择 SQLite。"
+d zhcn pg_not_local "本机 PostgreSQL 监听在非回环地址，安装器未修改它。请选择“已有 PostgreSQL”或手动调整。"
+d zhcn pg_existing_conflict "该 PostgreSQL 实例上已存在名为 sui 的角色或数据库，安装器未修改它们。请选择“已有 PostgreSQL”或先自行处理。"
+d zhcn pg_setup_fail "创建 s-ui PostgreSQL 角色或数据库失败。"
+d zhcn pg_reuse "检测到 /etc/s-ui/database.env 已有数据库配置，继续沿用。"
+d zhcn pg_ext_host "PostgreSQL 主机 [127.0.0.1]："
+d zhcn pg_ext_port "PostgreSQL 端口 [5432]："
+d zhcn pg_ext_db "数据库名 [sui]："
+d zhcn pg_ext_user "用户名 [sui]："
+d zhcn pg_ext_pass "密码："
+d zhcn pg_ext_sslmode "sslmode [require]："
+d zhcn pg_tls_required "远程 PostgreSQL 主机必须使用 TLS：sslmode 需为 require、verify-ca 或 verify-full。"
+d zhcn pg_bad_sslmode "不支持的 sslmode（可用 disable、allow、prefer、require、verify-ca、verify-full）。"
+d zhcn pg_connect_fail "无法连接所选 PostgreSQL 数据库，安装已中止；不会改用 SQLite。"
+d zhcn db_probe_fail "无法探测已配置数据库，安装已在修改任何账号前中止。"
 
 d zhtw root_err "請使用 root 權限執行此腳本"
 d zhtw os_fail "無法偵測系統作業系統，請聯絡作者！"
@@ -412,15 +456,279 @@ print_install_credentials() {
     fi
 }
 
-# A PostgreSQL install has no local .db file, so “is this a fresh install?”
-# has to come from the database itself. `sui admin -fresh` exits 0 only while
-# no admin user exists yet.
+DB_ENV_FILE="/etc/s-ui/database.env"
+
+# A PostgreSQL install has no local .db file, so "is this a fresh install?"
+# has to come from the database itself. `sui admin -fresh` exits 0 (no admin
+# yet), 1 (already initialised) and 2 (connection or configuration error);
+# "cannot tell" must abort instead of being mistaken for an existing install.
 db_is_fresh() {
-    if [[ "${SUI_DB_TYPE:-sqlite}" == "postgres" ]]; then
-        /usr/local/s-ui/sui admin -fresh
-    else
-        [[ ! -f "${SUI_DB_FOLDER:-/usr/local/s-ui/db}/s-ui.db" ]]
+    local rc=0
+    if [[ -s "$DB_ENV_FILE" ]] || [[ "${SUI_DB_TYPE:-}" == "postgres" ]]; then
+        /usr/local/s-ui/sui admin -fresh || rc=$?
+        case "$rc" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *)
+            echo -e "${red}$(t db_probe_fail)${plain}" >&2
+            exit 1
+            ;;
+        esac
     fi
+    [[ ! -f "${SUI_DB_FOLDER:-/usr/local/s-ui/db}/s-ui.db" ]]
+}
+
+# urlencode prints $1 escaped for use inside a postgres:// URL userinfo.
+urlencode() {
+    local s="$1" out="" c i
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        case "$c" in
+        [a-zA-Z0-9.~_-]) out+="$c" ;;
+        *) out+="$(printf '%%%02X' "'$c")" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# write_db_env stores the selected backend for the service and every CLI.
+# Mode 0600 in a 0700 directory; the file is never printed.
+write_db_env() {
+    local dsn="$1"
+    install -d -m 0700 /etc/s-ui || return 1
+    if ! (umask 077; printf 'SUI_DB_TYPE=postgres\nSUI_DB_DSN=%s\n' "$dsn" >"$DB_ENV_FILE"); then
+        return 1
+    fi
+    chmod 0600 "$DB_ENV_FILE"
+}
+
+# Admin SQL runs as the local postgres superuser over the unix socket with the
+# statement on stdin, so the generated password never appears in argv.
+pg_admin_psql() {
+    local db="${1:-postgres}"
+    su -s /bin/sh postgres -c "psql -X -q -v ON_ERROR_STOP=1 -d '$db'"
+}
+
+pg_admin_query() {
+    su -s /bin/sh postgres -c 'psql -X -q -t -A -v ON_ERROR_STOP=1 -d postgres'
+}
+
+pg_local_listen_is_loopback() {
+    local listen entries entry
+    listen=$(printf 'SHOW listen_addresses;\n' | pg_admin_query 2>/dev/null) || return 1
+    entries=$(printf '%s' "$listen" | tr -d ' ')
+    IFS=',' read -r -a parts <<<"$entries"
+    [[ ${#parts[@]} -gt 0 ]] || return 1
+    for entry in "${parts[@]}"; do
+        case "$entry" in
+        localhost | 127.0.0.1 | ::1) ;;
+        *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+install_local_postgres() {
+    echo -e "${yellow}$(t pg_install_pkg)${plain}"
+    case "${release}" in
+    debian | ubuntu | linuxmint | pop)
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql postgresql-client || return 1
+        ;;
+    fedora | rhel | centos | almalinux | rocky | oracle)
+        dnf install -y -q postgresql-server postgresql-contrib || return 1
+        if [[ ! -f /var/lib/pgsql/data/PG_VERSION ]]; then
+            postgresql-setup --initdb >/dev/null || return 1
+        fi
+        ;;
+    arch | manjaro | parch)
+        pacman -S --needed --noconfirm postgresql || return 1
+        if [[ ! -f /var/lib/postgres/data/PG_VERSION ]]; then
+            su -s /bin/sh postgres -c 'initdb -D /var/lib/postgres/data' >/dev/null || return 1
+        fi
+        ;;
+    alpine)
+        apk add --no-cache postgresql postgresql-client || return 1
+        if [[ ! -f /var/lib/postgresql/data/PG_VERSION ]]; then
+            install -d -o postgres -g postgres -m 0700 /var/lib/postgresql/data
+            su -s /bin/sh postgres -c 'initdb -D /var/lib/postgresql/data' >/dev/null || return 1
+        fi
+        ;;
+    *)
+        return 1
+        ;;
+    esac
+
+    if [[ "${init_system}" == "openrc" ]]; then
+        rc-update add postgresql default >/dev/null 2>&1 || true
+        rc-service postgresql start || rc-service postgresql restart || return 1
+    else
+        systemctl enable --now postgresql || systemctl restart postgresql || return 1
+    fi
+    local i
+    for i in $(seq 1 30); do
+        if printf 'SELECT 1;\n' | pg_admin_query >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+# verify_db_env checks the just-written PostgreSQL configuration before any
+# admin account or schema is touched. On failure the env file is removed so a
+# later start cannot silently use a broken configuration.
+verify_db_env() {
+    local rc=0
+    /usr/local/s-ui/sui admin -fresh || rc=$?
+    case "$rc" in
+    0 | 1) return 0 ;;
+    *)
+        echo -e "${red}$(t pg_connect_fail)${plain}" >&2
+        rm -f "$DB_ENV_FILE"
+        return 1
+        ;;
+    esac
+}
+
+setup_postgres_auto() {
+    if ! install_local_postgres; then
+        echo -e "${red}$(t pg_install_fail)${plain}" >&2
+        exit 1
+    fi
+    if ! pg_local_listen_is_loopback; then
+        echo -e "${red}$(t pg_not_local)${plain}" >&2
+        exit 1
+    fi
+    local existing
+    existing=$(printf "SELECT (SELECT count(*) FROM pg_roles WHERE rolname='sui') + (SELECT count(*) FROM pg_database WHERE datname='sui');\n" | pg_admin_query 2>/dev/null) || {
+        echo -e "${red}$(t pg_setup_fail)${plain}" >&2
+        exit 1
+    }
+    if [[ "$existing" != "0" ]]; then
+        echo -e "${red}$(t pg_existing_conflict)${plain}" >&2
+        exit 1
+    fi
+    local pg_password
+    pg_password=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    if ! printf "CREATE ROLE sui LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE;\n" "$pg_password" | pg_admin_psql; then
+        unset pg_password
+        echo -e "${red}$(t pg_setup_fail)${plain}" >&2
+        exit 1
+    fi
+    if ! printf 'CREATE DATABASE sui OWNER sui;\n' | pg_admin_psql; then
+        unset pg_password
+        echo -e "${red}$(t pg_setup_fail)${plain}" >&2
+        exit 1
+    fi
+    if ! printf 'REVOKE ALL ON DATABASE sui FROM PUBLIC;\nGRANT CONNECT, TEMP ON DATABASE sui TO sui;\nALTER SCHEMA public OWNER TO sui;\n' | pg_admin_psql sui; then
+        unset pg_password
+        echo -e "${red}$(t pg_setup_fail)${plain}" >&2
+        exit 1
+    fi
+    if ! write_db_env "postgres://sui:${pg_password}@127.0.0.1:5432/sui?sslmode=disable"; then
+        unset pg_password
+        echo -e "${red}$(t db_env_failed)${plain}" >&2
+        exit 1
+    fi
+    unset pg_password
+    if ! verify_db_env; then
+        printf 'DROP DATABASE IF EXISTS sui;\nDROP ROLE IF EXISTS sui;\n' | pg_admin_psql >/dev/null 2>&1 || true
+        exit 1
+    fi
+}
+
+setup_postgres_external() {
+    local db_host db_port db_name db_user db_password sslmode input local_host=0
+    read -r -p "$(t pg_ext_host)" db_host
+    db_host="${db_host:-127.0.0.1}"
+    read -r -p "$(t pg_ext_port)" db_port
+    db_port="${db_port:-5432}"
+    read -r -p "$(t pg_ext_db)" db_name
+    db_name="${db_name:-sui}"
+    read -r -p "$(t pg_ext_user)" db_user
+    db_user="${db_user:-sui}"
+    read -r -s -p "$(t pg_ext_pass)" db_password
+    echo
+    if [[ -z "$db_password" ]]; then
+        echo -e "${red}$(t creds_empty)${plain}" >&2
+        exit 1
+    fi
+    case "$db_host" in
+    localhost | 127.0.0.1 | ::1) local_host=1 ;;
+    esac
+    read -r -p "$(t pg_ext_sslmode)" input
+    sslmode="${input:-require}"
+    case "$sslmode" in
+    disable | allow | prefer | require | verify-ca | verify-full) ;;
+    *)
+        unset db_password
+        echo -e "${red}$(t pg_bad_sslmode)${plain}" >&2
+        exit 1
+        ;;
+    esac
+    if [[ "$local_host" -eq 0 ]]; then
+        case "$sslmode" in
+        require | verify-ca | verify-full) ;;
+        *)
+            unset db_password
+            echo -e "${red}$(t pg_tls_required)${plain}" >&2
+            exit 1
+            ;;
+        esac
+    fi
+    local dsn
+    dsn="postgres://$(urlencode "$db_user"):$(urlencode "$db_password")@${db_host}:${db_port}/$(urlencode "$db_name")?sslmode=${sslmode}"
+    unset db_password
+    if ! write_db_env "$dsn"; then
+        echo -e "${red}$(t db_env_failed)${plain}" >&2
+        exit 1
+    fi
+    unset dsn
+    verify_db_env || exit 1
+}
+
+# select_database decides the backend for a fresh interactive install. An
+# existing SQLite file or database.env means upgrade/reinstall: keep it. A
+# non-interactive fresh run keeps the old SQLite default unless
+# SUI_INSTALL_DB_CHOICE names one of auto-pg, sqlite or external-pg.
+select_database() {
+    if [[ -s "$DB_ENV_FILE" ]]; then
+        echo -e "${yellow}$(t pg_reuse)${plain}"
+        return 0
+    fi
+    if [[ -f "${SUI_DB_FOLDER:-/usr/local/s-ui/db}/s-ui.db" ]]; then
+        return 0
+    fi
+    local choice="${SUI_INSTALL_DB_CHOICE:-}"
+    if [[ -z "$choice" ]]; then
+        if [[ ! -t 0 ]]; then
+            return 0
+        fi
+        echo -e "${yellow}$(t db_choose)${plain}"
+        t db_auto
+        echo
+        t db_sqlite
+        echo
+        t db_external
+        echo
+        while true; do
+            read -r -p "> " choice || exit 1
+            choice="${choice:-1}"
+            case "$choice" in
+            1 | auto-pg | 2 | sqlite | 3 | external-pg) break ;;
+            *) echo -e "${red}$(t db_invalid)${plain}" ;;
+            esac
+        done
+    fi
+    case "$choice" in
+    1 | auto-pg) setup_postgres_auto ;;
+    2 | sqlite) ;;
+    3 | external-pg) setup_postgres_external ;;
+    *)
+        echo -e "${red}$(t db_invalid)${plain}" >&2
+        exit 1
+        ;;
+    esac
 }
 
 config_after_install() {
@@ -645,6 +953,7 @@ install_s-ui() {
     fi
     rm -rf s-ui
 
+    select_database
     config_after_install
     prepare_services
 

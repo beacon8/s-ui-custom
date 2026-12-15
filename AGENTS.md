@@ -13,6 +13,12 @@
 - `install.sh`
 - `SHA256SUMS`
 
+## 本地安装测试约定
+
+- 隔离 Linux 测试 install.sh 时，本地发布夹具必须严格匹配脚本期望的包名与校验项：`s-ui-linux-<arch>.tar.gz`（注意是 `s-ui-` 不是 `sui-`），`SHA256SUMS` 条目同名。先在容器/虚拟机里确认 `curl -sI http://127.0.0.1:<port>/s-ui-linux-<arch>.tar.gz` 为 200，再跑安装；404 先核对请求路径与本地服务实际文件名，不要反复盲试。
+- 在远程主机上用 `pkill -f <模式>` 时，模式不要出现在当前 SSH 命令行本身（会杀掉自己的会话）；用 `pkill -x python3` 或脚本文件封装。
+- 修改 `service/upgrade.go`、`install.sh`、`entrypoint.sh`、`s-ui.sh` 或 `s-ui.service` 后，除 `go test ./...` 外还要在隔离 Linux（systemd 或 OpenRC）实跑对应安装/重启路径，并在交付中区分实测与未测。
+
 ## 提交和推送
 
 1. 先核对 `git status -sb`、`git remote -v` 和 `gh repo view --json nameWithOwner`。推送目标应为上述仓库。若从开发仓库同步，请同时核对其前端子模块提交，保留发布仓库自己的安装器、升级地址、工作流和本规则。提交前检查暂存区，排除数据库、密钥、环境文件、本机日志和构建缓存。

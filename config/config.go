@@ -72,9 +72,46 @@ const (
 	DBPostgres = "postgres"
 )
 
+// DatabaseEnvFile holds the database connection written by install.sh so the
+// service, the CLI and the panel open the same backend. An explicit environment
+// variable always wins over the file.
+const DatabaseEnvFile = "/etc/s-ui/database.env"
+
+// dbSetting reads key from the environment first, then from the database env
+// file. The file is optional: a plain SQLite install has none.
+func dbSetting(key string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	path := os.Getenv("SUI_DB_ENV_FILE")
+	if path == "" {
+		path = DatabaseEnvFile
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, value, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(name) != key {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if len(value) >= 2 && (value[0] == '"' && value[len(value)-1] == '"' || value[0] == '\'' && value[len(value)-1] == '\'') {
+			value = value[1 : len(value)-1]
+		}
+		return value
+	}
+	return ""
+}
+
 // GetDBType returns the configured database backend. Unset means SQLite.
 func GetDBType() (string, error) {
-	dbType := strings.ToLower(strings.TrimSpace(os.Getenv("SUI_DB_TYPE")))
+	dbType := strings.ToLower(strings.TrimSpace(dbSetting("SUI_DB_TYPE")))
 	switch dbType {
 	case "", DBSQLite:
 		return DBSQLite, nil
@@ -85,5 +122,5 @@ func GetDBType() (string, error) {
 }
 
 func GetDBDSN() string {
-	return os.Getenv("SUI_DB_DSN")
+	return dbSetting("SUI_DB_DSN")
 }

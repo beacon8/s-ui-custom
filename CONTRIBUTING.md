@@ -108,7 +108,8 @@ documents the per-platform deltas (Windows and Docker swap `with_musl` for `with
 | Variable       | Description                    | Example   |
 |----------------|--------------------------------|-----------|
 | `SUI_DB_TYPE`  | Database backend: `sqlite` (default) or `postgres` | `postgres` |
-| `SUI_DB_DSN`   | PostgreSQL connection URL, required when `SUI_DB_TYPE=postgres` | `postgres://user:pass@host:5432/sui?sslmode=disable` |
+| `SUI_DB_DSN`   | PostgreSQL connection URL, required when `SUI_DB_TYPE=postgres` | `postgres://user:pass@host:5432/sui?sslmode=require` |
+| `SUI_INSTALL_DB_CHOICE` | Non-interactive installer database choice: `auto-pg`, `sqlite` or `external-pg` | `auto-pg` |
 | `SUI_DB_FOLDER`| Directory for SQLite DB files  | `db`      |
 | `SUI_DEBUG`    | Enable debug mode              | `true`    |
 | `SUI_LOG_LEVEL`| Log level                      | `debug`   |

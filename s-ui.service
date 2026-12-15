@@ -7,6 +7,9 @@ Wants=network.target
 Type=simple
 WorkingDirectory=/usr/local/s-ui/
 ExecStart=/usr/local/s-ui/sui
+# Shared database connection written by install.sh (0600 root). Optional:
+# SQLite installs have no file and fall back to the default SQLite database.
+EnvironmentFile=-/etc/s-ui/database.env
 Restart=on-failure
 RestartSec=10s
 

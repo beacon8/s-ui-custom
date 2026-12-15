@@ -41,7 +41,7 @@ func ParseCmd() {
 	settingCmd.StringVar(&subPath, "subPath", "", "set sub path")
 
 	adminCmd.BoolVar(&show, "show", false, "show first admin credentials")
-	adminCmd.BoolVar(&fresh, "fresh", false, "exit 0 if the database has no admin user yet")
+	adminCmd.BoolVar(&fresh, "fresh", false, "exit 0 if the database has no admin user yet, 1 if it has one, 2 on connection error")
 	adminCmd.BoolVar(&reset, "reset", false, "reset first admin credentials")
 	adminCmd.BoolVar(&assumeYes, "yes", false, "skip the confirmation prompt for -reset")
 	adminCmd.StringVar(&username, "username", "", "set login username")
