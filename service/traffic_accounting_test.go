@@ -966,7 +966,7 @@ func TestTrafficAccountingCycleAttributionAndResetBoundaryBothBackends(t *testin
 			CyclesKnown: false, PreviousKnown: false, Batch: unknownBatch,
 		})
 		resetRuns := 0
-		resetErr := acc.RunTrafficResetBoundary(nil, db, func() error {
+		resetErr := acc.RunTrafficResetBoundary(nil, db, TrafficAccountingSampleOptions{EnableTraffic: false, BucketSeconds: 60}, func() error {
 			resetRuns++
 			return doReset()
 		})
@@ -981,7 +981,7 @@ func TestTrafficAccountingCycleAttributionAndResetBoundaryBothBackends(t *testin
 			t.Fatalf("unknown-cycle pre-reset settlement usage = %+v", u)
 		}
 		// Repeated reset via the boundary: cycle advances, base stays at total.
-		if err := acc.RunTrafficResetBoundary(nil, db, doReset); err != nil {
+		if err := acc.RunTrafficResetBoundary(nil, db, TrafficAccountingSampleOptions{EnableTraffic: false, BucketSeconds: 60}, doReset); err != nil {
 			t.Fatalf("repeated reset boundary: %v", err)
 		}
 		usage, _ = database.LoadClientUsage(db, []uint{c.Id})
@@ -997,7 +997,7 @@ func TestTrafficAccountingCycleAttributionAndResetBoundaryBothBackends(t *testin
 				Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 1, Down: 1}},
 			},
 		})
-		err = acc.RunTrafficResetBoundary(nil, nil, func() error { failResetCalled = true; return nil })
+		err = acc.RunTrafficResetBoundary(nil, nil, TrafficAccountingSampleOptions{EnableTraffic: false, BucketSeconds: 60}, func() error { failResetCalled = true; return nil })
 		if !errors.Is(err, ErrTrafficDatabaseUnavailable) || failResetCalled {
 			t.Fatalf("nil db reset boundary err=%v called=%v", err, failResetCalled)
 		}

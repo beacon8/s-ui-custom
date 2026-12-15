@@ -451,6 +451,22 @@ func TestTrafficAccountingRealVlessEndToEndBothBackends(t *testing.T) {
 	})
 }
 
+func waitTrackerUserBytes(t *testing.T, tracker *core.SessionTracker, user string, up, down int64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		snap := tracker.UserSpeedSnapshot([]string{user})
+		got := snap.Users[user]
+		if got.Up == up && got.Down == down {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tracker bytes for %s = %d/%d, want confirmed %d/%d", user, got.Up, got.Down, up, down)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestTrafficAccountingResetSamplingInterleavingRealVlessBothBackends(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		db, inbound, inboundPort := iv306aSetupDB(t)
@@ -464,38 +480,68 @@ func TestTrafficAccountingResetSamplingInterleavingRealVlessBothBackends(t *test
 		conn := f.open(uuid)
 		conn.exchange(t, "r1")
 		iv306aWaitSession(t, f.server, "racer", uint64(client.Id))
+		waitTrackerUserBytes(t, f.tracker, "racer", 3, 4)
 		acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
 		if err != nil {
 			t.Fatal(err)
 		}
+		opts := TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 30}
 
-		// Hold the reset boundary while a reset commits, then start Sample: it
-		// must block until the reset finishes, so the batch captures cycle 1
-		// (not cycle 0 that would later be mis-attributed as old-cycle).
-		resetCommitted := make(chan struct{})
-		allowResetReturn := make(chan struct{})
+		// ---- Part A: an old persisted pending batch + new unsampled tail, both
+		// before the reset. The boundary must settle both before allowing reset.
+		if res, err := acc.Sample(f.tracker, db, opts); err != nil || !res.Persisted || res.ReusedExisting {
+			t.Fatalf("sample old pending = %+v err=%v", res, err)
+		}
+		if spoolEntryCount(t, acc) != 1 {
+			t.Fatal("expected one old pending spool entry")
+		}
+		conn.exchange(t, "r2")
+		waitTrackerUserBytes(t, f.tracker, "racer", 6, 8)
+
+		resetEntered := make(chan struct{})
+		allowResetFinish := make(chan struct{})
+		var finishOnce sync.Once
+		finishReset := func() { finishOnce.Do(func() { close(allowResetFinish) }) }
+		defer finishReset()
 		resetDone := make(chan error, 1)
 		go func() {
-			resetDone <- acc.RunTrafficResetBoundary(f.tracker, db, func() error {
-				err := db.Transaction(func(tx *gorm.DB) error {
+			resetDone <- acc.RunTrafficResetBoundary(f.tracker, db, opts, func() error {
+				close(resetEntered)
+				<-allowResetFinish
+				return db.Transaction(func(tx *gorm.DB) error {
 					return database.ResetClientUsage(tx, []uint{client.Id})
 				})
-				close(resetCommitted)
-				<-allowResetReturn
-				return err
 			})
 		}()
 		select {
-		case <-resetCommitted:
-		case <-time.After(3 * time.Second):
-			t.Fatal("reset did not reach commit")
+		case <-resetEntered:
+		case <-time.After(5 * time.Second):
+			finishReset()
+			t.Fatal("reset boundary did not reach reset callback")
 		}
+		// Before the callback commits the reset, both old pending 3/4 and the
+		// new tail 3/4 are settled into the old cycle (base still 0, cycle 0).
+		usage, _ := database.LoadClientUsage(db, []uint{client.Id})
+		u := usage[client.Id]
+		if u.TotalUp != 6 || u.TotalDown != 8 || u.BaseUp != 0 || u.BaseDown != 0 || u.Cycle != 0 || (u.TotalUp-u.BaseUp) != 6 || (u.TotalDown-u.BaseDown) != 8 {
+			t.Fatalf("pre-reset boundary state = %+v, want old-cycle total 6/8 base 0 cycle 0", u)
+		}
+		if spoolEntryCount(t, acc) != 0 {
+			t.Fatal("reset boundary left spool entries before reset callback")
+		}
+		if _, ok := f.tracker.PendingTrafficBatch(); ok {
+			t.Fatal("reset boundary left tracker pending before reset callback")
+		}
+		// Traffic that arrives while the reset boundary is held is after the
+		// sampling cut: it must belong to the next cycle.
+		conn.exchange(t, "dr")
+		waitTrackerUserBytes(t, f.tracker, "racer", 9, 12)
 		sampleDone := make(chan struct {
 			res TrafficAccountingSampleResult
 			err error
 		}, 1)
 		go func() {
-			res, err := acc.Sample(f.tracker, db, TrafficAccountingSampleOptions{EnableTraffic: false, BucketSeconds: 60})
+			res, err := acc.Sample(f.tracker, db, opts)
 			sampleDone <- struct {
 				res TrafficAccountingSampleResult
 				err error
@@ -503,45 +549,252 @@ func TestTrafficAccountingResetSamplingInterleavingRealVlessBothBackends(t *test
 		}()
 		select {
 		case out := <-sampleDone:
-			close(allowResetReturn)
-			t.Fatalf("Sample did not wait for reset boundary: res=%+v err=%v", out.res, out.err)
-		case <-time.After(150 * time.Millisecond):
+			finishReset()
+			t.Fatalf("Sample completed while reset boundary was held: %+v err=%v", out.res, out.err)
+		case <-time.After(300 * time.Millisecond):
 		}
-		close(allowResetReturn)
-		if err := <-resetDone; err != nil {
-			t.Fatalf("reset boundary: %v", err)
+		finishReset()
+		select {
+		case err := <-resetDone:
+			if err != nil {
+				t.Fatalf("reset boundary: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("reset boundary did not finish after release")
 		}
-		out := <-sampleDone
-		if out.err != nil || !out.res.Persisted || !out.res.CyclesKnown {
-			close(allowResetReturn)
-			t.Fatalf("sample after reset = %+v err=%v", out.res, out.err)
+		var sampleOut struct {
+			res TrafficAccountingSampleResult
+			err error
+		}
+		select {
+		case sampleOut = <-sampleDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("blocked Sample did not finish after reset boundary release")
+		}
+		if sampleOut.err != nil || !sampleOut.res.Persisted || !sampleOut.res.CyclesKnown {
+			t.Fatalf("post-reset sample = %+v err=%v", sampleOut.res, sampleOut.err)
 		}
 		entries := spoolEntrySnapshot(t, acc)
 		if len(entries) != 1 || entries[0].SampleCycles[uint64(client.Id)] != 1 {
 			t.Fatalf("sampled cycles after serialized reset = %+v", entries)
 		}
+		// Old 6/8 is now total=base with current period 0, cycle 1.
+		usage, _ = database.LoadClientUsage(db, []uint{client.Id})
+		u = usage[client.Id]
+		if u.TotalUp != 6 || u.TotalDown != 8 || u.BaseUp != 6 || u.BaseDown != 8 || u.Cycle != 1 || (u.TotalUp-u.BaseUp) != 0 || (u.TotalDown-u.BaseDown) != 0 {
+			t.Fatalf("after reset usage = %+v, want total=base=6/8 cycle 1 current 0", u)
+		}
 		if _, err := acc.Settle(f.tracker, db); err != nil {
-			t.Fatalf("settle after reset: %v", err)
-		}
-		usage, _ := database.LoadClientUsage(db, []uint{client.Id})
-		u := usage[client.Id]
-		if u.TotalUp != 3 || u.TotalDown != 4 || u.BaseUp != 0 || u.BaseDown != 0 || u.Cycle != 1 || (u.TotalUp-u.BaseUp) != 3 || (u.TotalDown-u.BaseDown) != 4 {
-			t.Fatalf("traffic after serialized reset = %+v, want current period 3/4 cycle 1", u)
-		}
-
-		// Repeated reset through the boundary advances cycle and keeps base=total.
-		for i := 0; i < 2; i++ {
-			if err := acc.RunTrafficResetBoundary(f.tracker, db, func() error {
-				return db.Transaction(func(tx *gorm.DB) error {
-					return database.ResetClientUsage(tx, []uint{client.Id})
-				})
-			}); err != nil {
-				t.Fatalf("repeated reset %d: %v", i, err)
-			}
+			t.Fatalf("settle during-reset batch: %v", err)
 		}
 		usage, _ = database.LoadClientUsage(db, []uint{client.Id})
-		if u := usage[client.Id]; u.BaseUp != 3 || u.BaseDown != 4 || u.Cycle != 3 || (u.TotalUp-u.BaseUp) != 0 {
-			t.Fatalf("repeated reset usage = %+v", u)
+		u = usage[client.Id]
+		if u.TotalUp != 9 || u.TotalDown != 12 || u.BaseUp != 6 || u.BaseDown != 8 || u.Cycle != 1 || (u.TotalUp-u.BaseUp) != 3 || (u.TotalDown-u.BaseDown) != 4 {
+			t.Fatalf("after during-reset traffic settle usage = %+v, want current 3/4", u)
+		}
+		var historyRows []model.Stats
+		if err := db.Where("resource = ? AND tag = ?", "user", "racer").Find(&historyRows).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(historyRows) == 0 {
+			t.Fatal("history rows missing for reset boundary sample with EnableTraffic=true")
+		}
+		for _, row := range historyRows {
+			if row.DateTime%opts.BucketSeconds != 0 {
+				t.Fatalf("history bucket %d not aligned to caller BucketSeconds=%d", row.DateTime, opts.BucketSeconds)
+			}
+		}
+
+		// ---- Part B: repeated cycles; independent post-reset increment only
+		// enters the new period, then repeated reset/empty batch advances cycle
+		// without changing totals or writing history when disabled.
+		conn.exchange(t, "r3")
+		waitTrackerUserBytes(t, f.tracker, "racer", 12, 16)
+		if err := acc.RunTrafficResetBoundary(f.tracker, db, opts, func() error {
+			return db.Transaction(func(tx *gorm.DB) error {
+				return database.ResetClientUsage(tx, []uint{client.Id})
+			})
+		}); err != nil {
+			t.Fatalf("second cycle reset: %v", err)
+		}
+		usage, _ = database.LoadClientUsage(db, []uint{client.Id})
+		u = usage[client.Id]
+		if u.TotalUp != 12 || u.TotalDown != 16 || u.BaseUp != 12 || u.BaseDown != 16 || u.Cycle != 2 || (u.TotalUp-u.BaseUp) != 0 {
+			t.Fatalf("second cycle reset usage = %+v, want total=base=12/16 cycle 2 current 0", u)
+		}
+		var statsBefore int64
+		if err := db.Model(&model.Stats{}).Count(&statsBefore).Error; err != nil {
+			t.Fatal(err)
+		}
+		// No new traffic: boundary still performs one explicit empty tail cut and
+		// settles it; EnableTraffic=false must not write history.
+		if err := acc.RunTrafficResetBoundary(f.tracker, db, TrafficAccountingSampleOptions{EnableTraffic: false, BucketSeconds: 60}, func() error {
+			return db.Transaction(func(tx *gorm.DB) error {
+				return database.ResetClientUsage(tx, []uint{client.Id})
+			})
+		}); err != nil {
+			t.Fatalf("third empty-cycle reset: %v", err)
+		}
+		usage, _ = database.LoadClientUsage(db, []uint{client.Id})
+		u = usage[client.Id]
+		if u.TotalUp != 12 || u.TotalDown != 16 || u.BaseUp != 12 || u.BaseDown != 16 || u.Cycle != 3 || (u.TotalUp-u.BaseUp) != 0 {
+			t.Fatalf("empty-cycle reset usage = %+v, want unchanged totals cycle 3", u)
+		}
+		var statsAfter int64
+		if err := db.Model(&model.Stats{}).Count(&statsAfter).Error; err != nil {
+			t.Fatal(err)
+		}
+		if statsAfter != statsBefore {
+			t.Fatalf("EnableTraffic=false reset boundary wrote history %d -> %d", statsBefore, statsAfter)
+		}
+		if spoolEntryCount(t, acc) != 0 {
+			t.Fatal("repeated reset left pending spool entries")
+		}
+		if _, ok := f.tracker.PendingTrafficBatch(); ok {
+			t.Fatal("repeated reset left tracker pending")
+		}
+	})
+}
+
+func TestTrafficAccountingResetBoundaryFailureRetryAndPendingBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db, inbound, inboundPort := iv306aSetupDB(t)
+		if err := db.AutoMigrate(&model.TrafficCheckpoint{}); err != nil {
+			t.Fatal(err)
+		}
+		echoPort := iv306aStartEcho(t)
+		const uuid = "77777777-7777-4777-8777-777777777777"
+		client := iv306aCreateVLESSClient(t, db, "retrier", uuid, inbound.Id)
+		f := newVlessAccountingFixture(t, db, inbound, inboundPort, echoPort, map[string]uint64{"retrier": uint64(client.Id)})
+		conn := f.open(uuid)
+		conn.exchange(t, "f1")
+		iv306aWaitSession(t, f.server, "retrier", uint64(client.Id))
+		waitTrackerUserBytes(t, f.tracker, "retrier", 3, 4)
+		acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := TrafficAccountingSampleOptions{EnableTraffic: false, BucketSeconds: 60}
+		resetTx := func() error {
+			return db.Transaction(func(tx *gorm.DB) error {
+				return database.ResetClientUsage(tx, []uint{client.Id})
+			})
+		}
+
+		// ---- reset callback failure: tail is settled once into old period,
+		// baseline does not advance, retry does not duplicate bytes.
+		sentinel := errors.New("injected reset callback failure")
+		if err := acc.RunTrafficResetBoundary(f.tracker, db, opts, func() error { return sentinel }); !errors.Is(err, sentinel) {
+			t.Fatalf("failing reset callback err = %v", err)
+		}
+		usage, _ := database.LoadClientUsage(db, []uint{client.Id})
+		if u := usage[client.Id]; u.TotalUp != 3 || u.TotalDown != 4 || u.BaseUp != 0 || u.BaseDown != 0 || u.Cycle != 0 {
+			t.Fatalf("failed reset callback changed baseline/usage: %+v", u)
+		}
+		if spoolEntryCount(t, acc) != 0 {
+			t.Fatal("failed reset callback left spool entries")
+		}
+		if err := acc.RunTrafficResetBoundary(f.tracker, db, opts, resetTx); err != nil {
+			t.Fatalf("reset retry after callback failure: %v", err)
+		}
+		usage, _ = database.LoadClientUsage(db, []uint{client.Id})
+		if u := usage[client.Id]; u.TotalUp != 3 || u.TotalDown != 4 || u.BaseUp != 3 || u.BaseDown != 4 || u.Cycle != 1 || (u.TotalUp-u.BaseUp) != 0 {
+			t.Fatalf("reset retry usage = %+v, want total=base=3/4 cycle 1 without duplication", u)
+		}
+
+		// ---- disk write failure leaves tracker pending; reset must not run
+		// until the pending tail is persisted and settled.
+		conn.exchange(t, "f2")
+		waitTrackerUserBytes(t, f.tracker, "retrier", 6, 8)
+		prevWriteHook := trafficAccountingSpoolWriteHook
+		trafficAccountingSpoolWriteHook = func() error { return errors.New("injected reset disk write failure") }
+		resetCalled := false
+		err = acc.RunTrafficResetBoundary(f.tracker, db, opts, func() error { resetCalled = true; return resetTx() })
+		trafficAccountingSpoolWriteHook = prevWriteHook
+		if err == nil || !strings.Contains(err.Error(), "injected reset disk write failure") {
+			t.Fatalf("reset boundary with disk write failure err = %v", err)
+		}
+		if resetCalled {
+			t.Fatal("reset callback ran despite unpersisted pending tail")
+		}
+		pending, ok := f.tracker.PendingTrafficBatch()
+		if !ok {
+			t.Fatal("disk write failure during reset boundary cleared tracker pending")
+		}
+		if gotUp, gotDown := iv306aBatchSum(pending, uint64(client.Id)); gotUp != 3 || gotDown != 4 {
+			t.Fatalf("pending reset tail = %d/%d, want 3/4", gotUp, gotDown)
+		}
+		usage, _ = database.LoadClientUsage(db, []uint{client.Id})
+		if u := usage[client.Id]; u.TotalUp != 3 || u.BaseUp != 3 || u.Cycle != 1 {
+			t.Fatalf("disk write failure changed committed state: %+v", u)
+		}
+		if err := acc.RunTrafficResetBoundary(f.tracker, db, opts, func() error { resetCalled = true; return resetTx() }); err != nil {
+			t.Fatalf("reset retry after disk write failure: %v", err)
+		}
+		if !resetCalled {
+			t.Fatal("reset callback did not run on retry")
+		}
+		usage, _ = database.LoadClientUsage(db, []uint{client.Id})
+		if u := usage[client.Id]; u.TotalUp != 6 || u.TotalDown != 8 || u.BaseUp != 6 || u.BaseDown != 8 || u.Cycle != 2 || (u.TotalUp-u.BaseUp) != 0 {
+			t.Fatalf("reset retry after disk failure usage = %+v, want total=base=6/8 cycle 2", u)
+		}
+
+		// ---- DB unavailable: boundary persists the tail, cannot settle it, so
+		// reset is refused and pending remains; after DB reopen retry settles
+		// exactly once then resets.
+		conn.exchange(t, "f3")
+		waitTrackerUserBytes(t, f.tracker, "retrier", 9, 12)
+		sqlDB, err := db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+		resetCalled = false
+		err = acc.RunTrafficResetBoundary(f.tracker, db, opts, func() error { resetCalled = true; return nil })
+		if !errors.Is(err, ErrTrafficDatabaseUnavailable) {
+			t.Fatalf("reset boundary with closed DB err = %v, want ErrTrafficDatabaseUnavailable", err)
+		}
+		if resetCalled {
+			t.Fatal("reset callback ran while DB unavailable and pending could not settle")
+		}
+		if spoolEntryCount(t, acc) != 1 {
+			t.Fatalf("DB-unavailable reset boundary spool entries = %d, want 1", spoolEntryCount(t, acc))
+		}
+		if _, ok := f.tracker.PendingTrafficBatch(); !ok {
+			t.Fatal("DB-unavailable reset boundary lost tracker pending")
+		}
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatalf("reopen DB: %v", err)
+		}
+		db = database.GetDB()
+		t.Cleanup(func() {
+			if sqlConn, err := db.DB(); err == nil {
+				_ = sqlConn.Close()
+			}
+		})
+		if err := db.AutoMigrate(&model.TrafficCheckpoint{}); err != nil {
+			t.Fatal(err)
+		}
+		resetCalled = false
+		if err := acc.RunTrafficResetBoundary(f.tracker, db, opts, func() error {
+			resetCalled = true
+			return db.Transaction(func(tx *gorm.DB) error {
+				return database.ResetClientUsage(tx, []uint{client.Id})
+			})
+		}); err != nil {
+			t.Fatalf("reset retry after DB reopen: %v", err)
+		}
+		if !resetCalled {
+			t.Fatal("reset callback did not run after DB reopen")
+		}
+		usage, _ = database.LoadClientUsage(db, []uint{client.Id})
+		if u := usage[client.Id]; u.TotalUp != 9 || u.TotalDown != 12 || u.BaseUp != 9 || u.BaseDown != 12 || u.Cycle != 3 || (u.TotalUp-u.BaseUp) != 0 {
+			t.Fatalf("reset retry after DB reopen usage = %+v, want total=base=9/12 cycle 3", u)
+		}
+		if spoolEntryCount(t, acc) != 0 {
+			t.Fatal("spool still has pending after DB reopen reset")
 		}
 	})
 }

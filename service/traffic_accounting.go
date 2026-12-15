@@ -61,25 +61,14 @@ var (
 	trafficAccountingAfterCommitHook  func(entry *trafficSpoolEntry) error
 )
 
-// trafficAccountingResetMu is the narrow reset/sampling serialization boundary:
+// trafficAccountingResetMu is the reset/sampling serialization boundary:
 // sampling takes it while reading the tracker snapshot, capturing the current
-// cycle and persisting the spool entry; resets take it (through
-// RunTrafficResetBoundary) while settling any pending batch and running the
-// reset transaction. Existing reset callers must be wired to
-// RunTrafficResetBoundary in the follow-up integration pass.
+// cycle and persisting the spool entry; resets take it through
+// RunTrafficResetBoundary while settling any pre-existing pending batch,
+// cutting and settling the tracker's unsampled tail, and running the reset
+// callback. Existing reset callers must be wired to RunTrafficResetBoundary in
+// the follow-up integration pass.
 var trafficAccountingResetMu sync.Mutex
-
-// WithTrafficAccountingResetBoundary serializes an arbitrary reset callback
-// against sampling. Prefer RunTrafficResetBoundary when pending batches may
-// exist, because that also settles unknown-cycle batches before the reset.
-func WithTrafficAccountingResetBoundary(fn func() error) error {
-	if fn == nil {
-		return errors.New("nil traffic reset callback")
-	}
-	trafficAccountingResetMu.Lock()
-	defer trafficAccountingResetMu.Unlock()
-	return fn()
-}
 
 // TrafficAccountingSampleOptions carries the original history switch and bucket
 // width captured with the first sample. Replays always reuse the options stored
@@ -135,6 +124,28 @@ func NewTrafficAccounting(spoolDir string) (*TrafficAccounting, error) {
 		return nil, err
 	}
 	return &TrafficAccounting{spool: spool}, nil
+}
+
+// lockOp locks the per-accounting operation mutex and the cross-process spool
+// flock, then validates private spool paths. Callers must hold the reset
+// boundary first when the operation participates in the reset/sampling
+// serialization (all public entry points use boundary -> opMu -> flock order).
+func (a *TrafficAccounting) lockOp() (func(), error) {
+	a.opMu.Lock()
+	release, err := a.spool.lock()
+	if err != nil {
+		a.opMu.Unlock()
+		return nil, err
+	}
+	if err := a.spool.validate(); err != nil {
+		release()
+		a.opMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		release()
+		a.opMu.Unlock()
+	}, nil
 }
 
 func validateTrafficDigestHex(digest string) error {
@@ -347,8 +358,8 @@ func loadSampleCycles(db *gorm.DB, batch core.TrafficBatch) (map[uint64]int64, e
 // write-ahead spool entry before any database settlement. If the batch was
 // already persisted, the stored first sample time/options are reused; if the
 // tracker pending batch was already committed (ACK lost), it is acknowledged
-// from the durable ledger proof. Sampling holds the reset boundary so cycle
-// attribution cannot race a wired reset.
+// from durable proof after target/database verification. Sampling holds the
+// reset boundary so cycle attribution cannot race a reset boundary.
 func (a *TrafficAccounting) Sample(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions) (TrafficAccountingSampleResult, error) {
 	var result TrafficAccountingSampleResult
 	if tracker == nil {
@@ -356,17 +367,16 @@ func (a *TrafficAccounting) Sample(tracker *core.SessionTracker, db *gorm.DB, op
 	}
 	trafficAccountingResetMu.Lock()
 	defer trafficAccountingResetMu.Unlock()
-
-	a.opMu.Lock()
-	defer a.opMu.Unlock()
-	release, err := a.spool.lock()
+	unlock, err := a.lockOp()
 	if err != nil {
 		return result, err
 	}
-	defer release()
-	if err := a.spool.validate(); err != nil {
-		return result, err
-	}
+	defer unlock()
+	return a.sampleOpLocked(tracker, db, opts)
+}
+
+func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions) (TrafficAccountingSampleResult, error) {
+	var result TrafficAccountingSampleResult
 	ledger, err := a.spool.loadLedger()
 	if err != nil {
 		return result, err
@@ -534,18 +544,8 @@ func (a *TrafficAccounting) Settle(tracker *core.SessionTracker, db *gorm.DB) ([
 	}
 	heldBoundary := false
 	for attempt := 0; attempt < 2; attempt++ {
-		a.opMu.Lock()
-		release, err := a.spool.lock()
+		unlock, err := a.lockOp()
 		if err != nil {
-			a.opMu.Unlock()
-			if heldBoundary {
-				trafficAccountingResetMu.Unlock()
-			}
-			return nil, err
-		}
-		if err := a.spool.validate(); err != nil {
-			release()
-			a.opMu.Unlock()
 			if heldBoundary {
 				trafficAccountingResetMu.Unlock()
 			}
@@ -553,8 +553,7 @@ func (a *TrafficAccounting) Settle(tracker *core.SessionTracker, db *gorm.DB) ([
 		}
 		ledger, err := a.spool.loadLedger()
 		if err != nil {
-			release()
-			a.opMu.Unlock()
+			unlock()
 			if heldBoundary {
 				trafficAccountingResetMu.Unlock()
 			}
@@ -562,8 +561,7 @@ func (a *TrafficAccounting) Settle(tracker *core.SessionTracker, db *gorm.DB) ([
 		}
 		entries, err := a.spool.loadEntries()
 		if err != nil {
-			release()
-			a.opMu.Unlock()
+			unlock()
 			if heldBoundary {
 				trafficAccountingResetMu.Unlock()
 			}
@@ -577,15 +575,13 @@ func (a *TrafficAccounting) Settle(tracker *core.SessionTracker, db *gorm.DB) ([
 			}
 		}
 		if needBoundary && !heldBoundary && attempt == 0 {
-			release()
-			a.opMu.Unlock()
+			unlock()
 			trafficAccountingResetMu.Lock()
 			heldBoundary = true
 			continue
 		}
 		results, settleErr := a.settleEntriesLocked(ledger, entries, tracker, db)
-		release()
-		a.opMu.Unlock()
+		unlock()
 		if heldBoundary {
 			trafficAccountingResetMu.Unlock()
 		}
@@ -594,12 +590,23 @@ func (a *TrafficAccounting) Settle(tracker *core.SessionTracker, db *gorm.DB) ([
 	return nil, errors.New("traffic settlement could not acquire reset boundary")
 }
 
-// RunTrafficResetBoundary is the narrow reset/sampling serialization point that
-// future reset callers (single/bulk/auto/global reset) must wrap. It settles
-// every pending spool entry first while holding the boundary, so any
-// DB-unavailable batch with unknown sample cycles is attributed before the
-// reset commits; the reset callback then runs serialized against sampling.
-func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker, db *gorm.DB, reset func() error) error {
+// RunTrafficResetBoundary is the reset/sampling serialization point that future
+// reset callers (single/bulk/auto/global reset) must wrap. While holding the
+// boundary it:
+//  1. settles every existing pending spool entry (including failed replays and
+//     lost-ACK recoveries);
+//  2. if a tracker is supplied, performs exactly one explicit sampling cut of
+//     the tracker's unsampled tail, persists it with the caller's real history
+//     options, and settles that snapshot;
+//  3. runs resetFn while still holding the boundary. Traffic arriving after the
+//     sampling cut stays unsampled and belongs to the next cycle; it is never
+//     chased to zero.
+//
+// Any failure in steps 1-2 leaves the pending state in place, returns the
+// error, and does not run resetFn. A failing reset callback does not advance
+// our baseline (the callback owns its transaction) and settled traffic is not
+// recorded twice on retry.
+func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions, reset func() error) error {
 	if reset == nil {
 		return errors.New("nil traffic reset callback")
 	}
@@ -611,38 +618,40 @@ func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker
 	if db == nil {
 		return fmt.Errorf("%w: database handle is nil", ErrTrafficDatabaseUnavailable)
 	}
-	a.opMu.Lock()
-	release, err := a.spool.lock()
+	unlock, err := a.lockOp()
 	if err != nil {
-		a.opMu.Unlock()
 		return err
 	}
-	if err := a.spool.validate(); err != nil {
-		release()
-		a.opMu.Unlock()
+	settleAll := func() error {
+		ledger, err := a.spool.loadLedger()
+		if err != nil {
+			return err
+		}
+		entries, err := a.spool.loadEntries()
+		if err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			return nil
+		}
+		_, err = a.settleEntriesLocked(ledger, entries, tracker, db)
 		return err
 	}
-	ledger, err := a.spool.loadLedger()
-	if err != nil {
-		release()
-		a.opMu.Unlock()
+	if err := settleAll(); err != nil {
+		unlock()
 		return err
 	}
-	entries, err := a.spool.loadEntries()
-	if err != nil {
-		release()
-		a.opMu.Unlock()
-		return err
-	}
-	if len(entries) > 0 {
-		if _, err := a.settleEntriesLocked(ledger, entries, tracker, db); err != nil {
-			release()
-			a.opMu.Unlock()
+	if tracker != nil {
+		if _, err := a.sampleOpLocked(tracker, db, opts); err != nil {
+			unlock()
+			return err
+		}
+		if err := settleAll(); err != nil {
+			unlock()
 			return err
 		}
 	}
-	release()
-	a.opMu.Unlock()
+	unlock()
 	return reset()
 }
 
