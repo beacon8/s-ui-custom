@@ -216,3 +216,46 @@ npm run build   # vue-tsc + vite build passed
 - Windows 编译受 data 侧 `syscall.Stat_t`/`O_NOFOLLOW` 限制，已知不在定制 Linux 发行范围，未修；Linux amd64/386 已编译检查。
 - 真实浏览器 Ego Lite 页面、Linux systemd/OpenRC 面板+CLI 联调与 10 万规模迁移实盘仍未在本轮执行；沿用第三节隔离配置步骤复验，面板不自动切换/不追平，需停写后手工切换与回退。
 - 跨主机不提供分布式互斥（flock 仅同主机同安装数据目录）；执行失败因 data 未导出可靠错误分类而一律按“目标可能已写入”保守提示，可能对确实未触碰目标的失败也提示核对（按派单要求不解析英文错误串猜测）；如 data 后续导出稳定类型，可在不改变浏览器语义前提下细化提示并补测。
+
+## 七、v4 复审续作（从 3e75789 起，无新合入）
+
+- 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `3e75789ef96ce382354c67ee4eafa4689e77e182`；本轮未合入任何 SHA，未改 `service/user.go`、`database/`、全局路由、客户页面/文案、集成测试、版本号或发布配置。
+- 分项提交：
+  - `be9bd70`：umask 敏感测试夹具显式设置/核对模式。
+  - `a3e71e8`：受管备份根目录安全校验与测试。
+  - `702b006`：迁移孤儿扫描复用维护锁、同库恢复预览内容重验与测试。
+  - 本文件提交。
+
+### 1. umask 077 红灯夹具修复（`be9bd70`）
+
+- 规划独立归档 `backups/s-ui-custom-dbadmin-review-3e75789/` 的原始红灯（已保留）：`v4-standalone.log` 仅 `TestDatabaseAdminMigrationOrphanCleanupOnlyExpiredOwnedPreviews:740`（`work-cccc...` 被当作过期孤儿删除，因 `.preview-expiry` 夹具 `os.WriteFile(...,0644)` 被 umask 077 掩成 0600，从而满足“0600 可证明过期”分支）与 `TestDatabaseOperationLockRejectsUnsafePathsAndPreservesParentMode:282`（symlink target 夹具 `os.WriteFile(...,0640)` 被掩成 0600 而断言期望 0640 未变）失败；`v4-umask022.log` 同两例通过。
+- 仅修改这两个测试夹具：`os.WriteFile` 后显式 `os.Chmod` 到预期 0644/0640 并立即核对夹具模式；未改原断言、未改全局 umask、未在生产代码增加任何 chmod 绕过。两处失败与修复后的完整包复跑结果见 `/tmp/final-v4fix-umask077.log` 与 `/tmp/final-v4fix-umask022.log`（均通过）。
+
+### 2. 受管备份根目录安全统一（`a3e71e8`）
+
+- `service/database_admin.go` 新增 `managedBackupRootPath(create bool)`：
+  - 父数据目录允许已有 0750/0755 等运维模式并保持原样；若父目录缺失仅在写操作时以 0700 创建，父目录必须为真实目录（拒绝 symlink/非目录）。
+  - 受管 `backups` 根必须为当前用户拥有的真实 0700 目录；已存在 symlink、普通文件、非当前用户属主、非 0700 模式一律拒绝且**不 chmod/不更改**。
+  - 读操作（列表/下载/状态/预检备份来源）传 `create=false`，根目录不存在返回空/未找到且绝不创建目录；新建根 0700，新建备份临时/最终文件 0600。
+- `listManagedBackupFiles` 校验根后逐项 `Lstat`（不跟随），只接受自有普通 0600 文件，跳过 symlink 文件；`ManagedBackupPath` / `OpenManagedBackup` 先校验根再校验叶子非 symlink、普通、自有 0600；`rotateScheduledBackups` 在列出前及每次删除前重新校验根与叶子，只删除自有 scheduled-* 0600 文件；`GetStatus` 与迁移 `backup` 来源经相同校验，拒绝时不读取外部样本。
+- 测试 `service/database_admin_backup_root_test.go`：
+  - `TestManagedBackupSymlinkRootRejectedWithoutReadingOrDeletingExternalFiles`：根 symlink 指向外部 0755/0700 目录（含受控命名 manual/scheduled 合法 `.suibak` 样本），手动备份、定时备份、列表、轮换、`ManagedBackupPath`、`OpenManagedBackup`、迁移预检、状态全部拒绝；外部文件列表/内容/0600 模式/目录模式 0755/0700 不变，父数据目录 0755 不变，无暂存遗留。
+  - `TestManagedBackupUnsafeRealRootRejectedWithoutChmod`：真实 0755 根、根位置普通文件均拒绝且原模式/内容不变。
+  - `TestManagedBackupSymlinkFileSkippedNeverReadOrDeleted`：合法根内 symlink 受控命名文件被列表跳过、路径/下载/预检拒绝、轮换不删除；外部目标不变；随后正常手动备份成功且 symlink/外部文件不变。
+  - `TestManagedBackupReadDoesNotCreateRootAndParentModesPreserved`：读操作不创建缺失根；父目录 0750/0755 下正常备份成功，父模式保持、新根 0700、新文件 0600。
+
+### 3. 迁移孤儿扫描互斥与同库恢复预览重验（`702b006`）
+
+- 迁移孤儿扫描：`service/database_admin.go` 抽出非阻塞 `tryAcquireDatabaseOperation()`（进程内 TryLock + 同安装 flock）供 `WithDatabaseOperation` 与清理复用；`cleanupExpiredMigrationSessions` 清理内存过期 pending 后调用 `cleanupOrphanMigrationPreviewDirs`，后者自身先尝试维护锁，锁被占用或不确定时直接跳过扫描（不阻塞请求、不等待、不创建嵌套锁）。`ConfirmMigration` 执行 `RunMigration` 期间始终持有维护锁，因此即使会话已从 map 移除且可控时钟已越过过期+宽限，`GetStatus`/其它清理也不会删除运行中工作目录；锁空闲时（含进程重启后）仍按原有“自有私有 work-<48hex>+0600 过期标记+1h 宽限”规则清理真孤儿；不扫描公共 tmp 或其它安装目录。
+- 测试 `TestMigrationOrphanCleanupSkipsWhileRunInProgressAndSkipsCrossProcessBusy`：用 data `MigrationBeforeApplyHook` 将确认卡在执行中，推进可控时钟超过 expiry+grace：`GetStatus` 限时返回且不删运行中工作目录；同时第二个确认返回 busy 不消耗，取消另一预览快速成功；释放钩子后执行成功、目标 0600、运行目录最终清理。随后模拟重启遗留真孤儿，外部子进程持锁期间 `GetStatus` 不删该孤儿，子进程退出释放锁后 `GetStatus` 清理成功。
+- 同库恢复预览：`api/restore.go` 的 `pendingRestore` 记录预览时文件整包 SHA256 `fingerprint` 与 `manifest`；`RestoreConfirm` 在原管理员校验及取得维护锁/消费一次性预览后、调用 `RestoreBackup` 前执行 `revalidatePendingRestore`：重算整包指纹必须一致、重新 `database.InspectBackup` 与预览 manifest 逐项相等、复用 `database.CheckRestoreCompatibility` 重验同库兼容、再核对指纹。失败不调用 `RestoreBackup`/不写库、不产生 `pre-restore-*` 安全备份、清理暂存并消费该预览；busy 不消费、重复确认拒绝、原管理员绑定（含同名重建拒绝）保持。
+- 测试 `api/restore_preview_safety_test.go`：`TestRestoreConfirmRejectsReplacedBackupAfterPreview` 预览备份 A 后将暂存上传替换为另一份合法备份 B，实时库置为独立哨兵数据后确认被拒，原数据未被 A/B 覆盖、无安全备份、暂存删除、预览已消费、重复确认拒绝；替换为损坏内容同样拒绝且不写库。既有 busy/重复/同管理员/同名重建用例继续通过。
+
+### 4. 本轮验证与遗留
+
+- 隔离环境：临时 SQLite + 本机 PG17 私有 socket（`-h ''` 禁 TCP）临时集群；已停止并删除临时集群。按任务无需重复前端与全仓构建。
+- 命令与结果：
+  - `(umask 077; go test ./service ./api ./cmd ./cronjob -count=1)` 与 `(umask 022; go test ./service ./api ./cmd ./cronjob -count=1)`（均带 `SUI_TEST_PG_DSN`）→ service/api/cmd 全部通过，cronjob 无测试文件。
+  - `go test -race` 定向：service 备份根/孤儿运行态/过期清理/锁异常路径/执行失败保守结果/并发确认；api 替换恢复预览/恢复 busy/过期/同名重建；cmd CLI restore busy/确认期换文件 → 全部通过。
+  - `go vet ./service ./api ./cmd ./cronjob`、`git diff --check` 通过。
+- 遗留边界：合入 data 树仍缺 integration 已修的 V2 预检正例夹具（`database` 全量仅该已知用例失败，本分支不改 `database/`）；Windows data 编译限制不在范围；未实测真实浏览器/Linux 服务/10 万规模（本轮未要求）；执行失败仍按保守“可能已写入”提示，不解析英文错误串；受管备份根/迁移私有目录依赖当前用户拥有 0700 且不跟随 symlink，既有运维目录权限不被修改。
