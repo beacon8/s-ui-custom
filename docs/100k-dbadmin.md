@@ -259,3 +259,52 @@ npm run build   # vue-tsc + vite build passed
   - `go test -race` 定向：service 备份根/孤儿运行态/过期清理/锁异常路径/执行失败保守结果/并发确认；api 替换恢复预览/恢复 busy/过期/同名重建；cmd CLI restore busy/确认期换文件 → 全部通过。
   - `go vet ./service ./api ./cmd ./cronjob`、`git diff --check` 通过。
 - 遗留边界：合入 data 树仍缺 integration 已修的 V2 预检正例夹具（`database` 全量仅该已知用例失败，本分支不改 `database/`）；Windows data 编译限制不在范围；未实测真实浏览器/Linux 服务/10 万规模（本轮未要求）；执行失败仍按保守“可能已写入”提示，不解析英文错误串；受管备份根/迁移私有目录依赖当前用户拥有 0700 且不跟随 symlink，既有运维目录权限不被修改。
+
+## 八、V5 恢复确认绑定（合入 8cbc94d 后修复外层→内层 TOCTOU 缺口）
+
+### 1. 合入核对
+
+- 起点 `73e5e85c6fd5c14ed6977de634b79bb6a2918282`（干净）即 `git merge-base --all HEAD 8cbc94db02a09fec542667677f42e8f3c1c87ed8` 唯一共同祖先，且为 8cbc94d 祖先。
+- 目标核验：`5741155a3ea80c7966661cc7bcf4865d5e3b6328` 双亲为 `80d21ee7186722b68109c69cc03966f7ef4d6292` + `d86e16242671717e8a1d4fe27c8d647d92969e85`；后续 `e5e0476→d5f8b20→8cbc94d`；相对原树 `api/restore.go`、`cmd/restore.go` 无变化。
+- 仅执行 `git merge --no-ff --no-edit 8cbc94db02a09fec542667677f42e8f3c1c87ed8` 得合并提交 `31c8bd59b3e3b9a420499512056b0899781060d9`，双亲 `73e5e85 + 8cbc94d`；合并后树 SHA 与 8cbc94d 完全相同（`b794ba86f9e310d3d54f4f5c0b9940d6c7902bf5`），工作区无冲突/未合其他 SHA。
+- 历史夹具：校验 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-schema-fixtures/VERIFY.txt`（三份 SHA256 均 OK）后复制到本树忽略目录 `tmp/dbadmin-v5-fixtures/` 并再次校验，测试设置 `SUI_SCHEMA_FIXTURE_DIR` 指向副本；未修改原件/未提交夹具。
+
+### 2. 缺口与红绿复现
+
+- 原缺口：`api/restore.go` 外层在锁内完成整包指纹、manifest 与兼容性重验后调用 `database.RestoreBackup(path)`；`cmd/restore.go` 在指纹/InitDB/再次指纹后也调用 `database.RestoreBackup(path)`。`RestoreBackup` 内部重新 `InspectBackup(path)` 后才生成用于内层流校验的清单；在最后一次外层检查结束到内层首次 Inspect 之间若把路径换成另一份合法包 B，内层只保护 B 而不保护用户确认的 A。
+- 用不可运行开关的包内 nil 测试接缝复现（`api/restore.go:afterRestorePreviewRevalidate`、`cmd/restore.go:afterRestorePreviewRevalidate`，生产恒为 nil，不读环境/请求/参数），在原调用链上运行红灯：
+  - API Cookie HTTP（`/tmp/v5-confirm-red-api.log`）：`current/before_confirm`、`legacy16/before_confirm` 已被外层层拦住通过；`current/after_revalidate` 与 `legacy16/after_revalidate` 在最后外层校验后替换为合法 B，旧实现 `restoreConfirm` 返回 `success:true` 并恢复 B（生成 safetyBackup），红灯确认缺口。
+  - CLI 子进程（`/tmp/v5-confirm-red-cli.log`）：`TestCLIRestoreConfirmedRejectsPostRevalidateSwapCurrentAndLegacy` 的 current 与 legacy16 均被旧 CLI 接受并输出 `restore completed` + `safety backup:`，恢复 B，红灯确认缺口。
+- 红灯保留：未修改旧测试断言；修复只改变生产调用链并新增专属测试。
+
+### 3. 修复实现
+
+- `database/suibak.go`（仅授权范围）：
+  - 保留旧接口 `RestoreBackup(path string)` 原行为与签名，内部委托 `restoreBackup(path, nil)`。
+  - 新增 `RestoreBackupConfirmed(path string, confirmed *BackupManifest) (RestoreResult, error)`：要求非空确认清单并在入口深拷贝 `Excluded`/`Tables`，把不可变确认清单贯穿到后续执行：
+    1. 对当前路径执行单次现有 `InspectBackup` 流校验；与确认清单逐字段 `reflect.DeepEqual`（含 payload SHA256、payloadBytes、全部表及行数、Excluded、backend、schemaVersion、createdAt、SchemaLayout、format/version）；不等即返回 `backup file changed after confirmation; refusing to restore`，不进入事务、不写安全备份/不清空目标/不动序列、不返回成功。
+    2. 兼容性及后续归一化/导入均使用该确认清单（不再用后续新 Inspect 清单替换）：旧 16–19 表无布局包绑定的是**原旧清单**，由现有 `normalizeLegacyBackup` 在隔离 staging 归一化生成内部 s-ui-20 清单并走现有单次导入流复验；当前 20 表包走现有 fast path。
+    3. 复用既有内层 `restoreBackupInTransactionOnDB` 在打开原始/归一化流前对 `openedManifest` 与确认清单的比对，以及导入流 SHA256、长度、表行数校验；没有整包读内存、没有新增无休止 path 重复 hash，也没有新窗口。
+  - `RestoreResult.Manifest` 仍返回现有语义：成功旧包返回归一化后的当前清单；失败替换返回已确认清单与错误。
+- `api/restore.go`：保留预览整包 SHA256 指纹、manifest 深比较与兼容性重验；确认时在维护锁内先按现有逻辑校验/消费一次性预览，再通过不变测试接缝后调用 `database.RestoreBackupConfirmed(pending.path, &pending.manifest)`，将预览确认的原清单传入执行。失败继续经 `databaseAdminError` 返回非成功清晰错误，不触发重启。
+- `cmd/restore.go`：保留取锁前仅用 `InspectBackupFile` 无库预览/确认期间不持锁/`WithDatabaseOperation` 锁内重验/指纹再核/后 `InitDB` 顺序；最后调用 `database.RestoreBackupConfirmed(input, manifest)`，将预览确认原清单传入执行；失败打印 `restore failed:` 非零退出，不产生安全备份/不清空目标/序列不变，仍不产生取锁前目标文件。
+- 一次性确认/跨管理员/锁 busy/取消语义保持不变：busy 不消费预览；确认成功或失败替换后消费；CLI 取消不建库；CLI 先锁后 InitDB。
+
+### 4. 复测证据
+
+- 环境：umask 077、临时 SQLite、本树临时 PG17.10 私有 Unix socket 禁 TCP、独立 `SUI_DB_ENV_FILE`/`SUI_DB_FOLDER`、`SUI_SCHEMA_FIXTURE_DIR` 指向校验后的夹具副本；每用例隔离库/目录，临时 PG 集群已停止清理。API 以真实 `/api/login` Cookie HTTP 验证（SQLite），API PG Token 在本树仍不计通过。
+- 新测试：
+  - `database/restore_confirmed_test.go`（SQLite+PG 双库）：当前 20 表与 legacy16 旧清单的 `RestoreBackupConfirmed`；外部在调用前换 B、在 wrapper Inspect 后经 `RestoreBeforeOpenHook` 换 B 均拒绝且目标/旧幂等/序列/安全备份不变；保持 A 原样恢复成功、legacy 内部归一化为 s-ui-20 且旧清单绑定成功、安全备份有效、nil 清单拒绝。
+  - `api/restore_confirmed_http_test.go`（真实 Cookie HTTP 登录）：current A/B、legacy16 A/B 分别覆盖 `before_confirm`（预览后确认前替换）与 `after_revalidate`（最后外层校验后替换）均非成功、目标标记/旧幂等/序列不变、无新增 `pre-restore-*` 安全备份、确认消费且重复确认拒绝；锁 busy 保留预览、过期/取消不写目标；current 原包成功产生 safetyBackup 并核对 s-ui-20 清单。
+  - `cmd/restore_confirmed_cli_test.go`（独立子进程真实 CLI）：current/legacy16 post-revalidate 替换 B 非零退出且无目标变化/无安全备份/序列不变；legacy16 预确认阶段替换在锁内重验被拒；legacy16 原包成功恢复并产生可检安全备份；既有 CLI busy 不建库/不改库、取消不建库、确认等待不持锁、替换文件拒绝等原测试继续通过。
+- 命令结果（日志）：
+  - 红：`/tmp/v5-confirm-red-api.log`、`/tmp/v5-confirm-red-cli.log`（旧代码在 post-revalidate 替换下恢复 B）。
+  - 绿：`/tmp/v5-confirm-db-green.log`（`umask 077; go test ./database -count=1` 含 PG + fixtures 全通过，20s）、`/tmp/v5-confirm-api-cmd-green.log`（`umask 077; go test ./api ./cmd -count=1` 全通过）、`/tmp/v5-confirm-service-green.log`（V5 `TestIntegrationV503` 双库通过）、`/tmp/v5-confirm-api-verbose-green.log`（Cookie HTTP 当前/历史三包成功+歧义拒绝+新替换/busy/成功 case）、`/tmp/v5-confirm-cmd-verbose-green.log`（CLI 等待/busy/取消/前后阶段替换/legacy 成功）。
+  - 定向 `-race`：`/tmp/v5-confirm-db-race.log`、`/tmp/v5-confirm-api-race.log`、`/tmp/v5-confirm-cmd-race.log` 全通过。
+  - `go build ./database/... ./api/... ./cmd/... ./service/...`、`go vet ./database ./api ./cmd ./service`、`git diff --check` 全通过（未构建嵌入 `web/html` 的整仓二进制，该目录按规则不检出）。
+
+### 5. 后续恢复成功/结果未知的 cache、selection 与核心重载交接
+
+- 本轮明确不接入尚未合入的 `InvalidateClientSelections`，未改 core/全局缓存/前端。
+- 恢复成功时：API 仍按既有路径在 `RestoreConfirm` 成功后调用延迟 SIGHUP `triggerRestart` 重载面板；CLI 打印 `restore completed` 与安全备份路径，需由运维重启/重载服务以读取新库。`InvalidateClientSelections` 合入后，应在确认恢复成功且新库可读后（API 在重启/重载前或重启初始化时、CLI 在退出前提示/服务启动时）清空 client selection 与其他库派生缓存，避免旧库选择继续服务；核心重载仍走既有 SIGHUP/服务重启，不由本确认包装直接启动核心。
+- 结果未知/失败时：本确认包装在任何文件替换/校验/导入失败时返回明确非成功，事务回滚或未进入，不自动重试、不切换；调用方不得据此清空 selection 缓存或假定新库生效。若未来出现“已提交但响应丢失”的不确定结果，应先按既有安全备份/源库核对实际状态，再人工决定是否重载核心/清缓存；在拿到确定成功前不得自动清 selection 或执行第二套切换。
