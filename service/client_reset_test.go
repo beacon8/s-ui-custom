@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -98,14 +99,23 @@ func TestPeriodicResetRollsTrafficForward(t *testing.T) {
 	}
 
 	got := reload(t, db, c.Id)
-	if got.Up != 0 || got.Down != 0 {
-		t.Errorf("period traffic was not cleared: up=%d down=%d", got.Up, got.Down)
-	}
-	if got.TotalUp != 600 || got.TotalDown != 900 {
-		t.Errorf("totals = %d/%d, want 600/900", got.TotalUp, got.TotalDown)
-	}
 	if want := now + 30*86400; got.NextReset != want {
 		t.Errorf("next_reset = %d, want %d", got.NextReset, want)
+	}
+	projected, err := (&ClientService{}).Get(fmt.Sprint(c.Id))
+	if err != nil || len(*projected) != 1 {
+		t.Fatalf("load projected client: %v %v", projected, err)
+	}
+	p := (*projected)[0]
+	if p.Up != 0 || p.Down != 0 {
+		t.Errorf("period traffic was not cleared: up=%d down=%d", p.Up, p.Down)
+	}
+	if p.TotalUp != 600 || p.TotalDown != 900 {
+		t.Errorf("history totals = %d/%d, want 600/900", p.TotalUp, p.TotalDown)
+	}
+	usage, err := database.LoadClientUsage(db, []uint{c.Id})
+	if err != nil || usage[c.Id].TotalUp != 600 || usage[c.Id].BaseUp != 600 || usage[c.Id].TotalDown != 900 || usage[c.Id].BaseDown != 900 {
+		t.Errorf("usage after reset = %+v %v", usage[c.Id], err)
 	}
 }
 
@@ -133,39 +143,44 @@ func TestPeriodicResetLeavesFutureBoundariesAlone(t *testing.T) {
 	}
 }
 
-// The traffic counters have to be restored as well as the timestamps, or an
-// editor left open for a minute writes stale values back over that usage.
+// A stale editor form must not roll back usage written by the stats job.
 func TestEditDoesNotRollBackTraffic(t *testing.T) {
-	db := clientTestDB(t)
-	s := &ClientService{}
-
-	c := createClient(t, db, &model.Client{
-		Name:   "someone",
-		Enable: true,
-		Up:     100,
-		Down:   200,
+	forEachBackend(t, func(t *testing.T) {
+		db := clientTestDB(t)
+		cf := createClient(t, db, &model.Client{Name: "someone", Enable: true})
+		tx := db.Begin()
+		if err := database.ApplyClientUsageDelta(tx, cf.Id, 1500, 2500, 100); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		// The form posts back stale counters from when it opened.
+		stale := map[string]any{
+			"id": cf.Id, "name": "someone", "enable": true, "desc": "edited",
+			"up": 100, "down": 200, "totalUp": 0, "totalDown": 0, "inbounds": []uint{},
+		}
+		payload, _ := json.Marshal(stale)
+		tx = db.Begin()
+		if _, err := (&ClientService{}).Save(tx, "edit", payload, "example.com"); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		got, err := (&ClientService{}).Get(fmt.Sprint(cf.Id))
+		if err != nil || len(*got) != 1 {
+			t.Fatalf("load client: %v %v", got, err)
+		}
+		if (*got)[0].Up != 1500 || (*got)[0].Down != 2500 {
+			t.Errorf("stale form values were not ignored: up=%d down=%d, want 1500/2500", (*got)[0].Up, (*got)[0].Down)
+		}
+		if (*got)[0].Desc != "edited" {
+			t.Errorf("configuration edit was lost: desc=%q", (*got)[0].Desc)
+		}
 	})
-
-	// The stats job lands while the editor is open.
-	if err := db.Model(model.Client{}).Where("id = ?", c.Id).
-		Updates(map[string]any{"up": 1500, "down": 2500}).Error; err != nil {
-		t.Fatal(err)
-	}
-
-	// The form posts back what it was rendered with.
-	stale := &model.Client{
-		Id:     c.Id,
-		Name:   "someone",
-		Enable: true,
-		Up:     100,
-		Down:   200,
-		Desc:   "edited",
-	}
-	s.preserveServerOwnedFields(db, stale)
-
-	if stale.Up != 1500 || stale.Down != 2500 {
-		t.Errorf("stale form values were not replaced: up=%d down=%d, want 1500/2500", stale.Up, stale.Down)
-	}
 }
 
 // Built by string concatenation, a name with a quote or backslash produced a
@@ -191,75 +206,84 @@ func TestClientNameJSONIsValid(t *testing.T) {
 	}
 }
 
-// The counter-preserving guard above also swallowed the panel's reset-usage
-// button, which is the only legitimate way a form writes these columns: the
-// zeros it posted were replaced by the stored values, so usage never reset and
-// a client over its quota was disabled again on the next deplete run. #1261
+// The existing frontend reset button posts up=0, down=0 and total totals
+// raised by the displayed current period; the server advances the cycle
+// baseline atomically and never writes the legacy columns.
 func TestResetUsageThroughTheClientForm(t *testing.T) {
-	db := clientTestDB(t)
-	s := &ClientService{}
-
-	c := createClient(t, db, &model.Client{
-		Name:      "someone",
-		Enable:    true,
-		Up:        4_000,
-		Down:      6_000,
-		TotalUp:   10_000,
-		TotalDown: 20_000,
+	forEachBackend(t, func(t *testing.T) {
+		db := clientTestDB(t)
+		c := createClient(t, db, &model.Client{Name: "someone", Enable: true})
+		if err := db.Create(&model.ClientUsage{ClientId: c.Id, TotalUp: 14_000, TotalDown: 26_000, BaseUp: 10_000, BaseDown: 20_000, OnlineAt: 5}).Error; err != nil {
+			t.Fatal(err)
+		}
+		reset := map[string]any{
+			"id": c.Id, "name": "someone", "enable": true,
+			"up": 0, "down": 0, "totalUp": 14_000, "totalDown": 26_000, "inbounds": []uint{},
+		}
+		payload, _ := json.Marshal(reset)
+		tx := db.Begin()
+		if _, err := (&ClientService{}).Save(tx, "edit", payload, "example.com"); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		usage, err := database.LoadClientUsage(db, []uint{c.Id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := usage[c.Id]
+		if row.TotalUp != 14_000 || row.BaseUp != 14_000 || row.TotalDown != 26_000 || row.BaseDown != 26_000 || row.Cycle != 1 {
+			t.Fatalf("usage after reset = %+v", row)
+		}
+		got, _ := (&ClientService{}).Get(fmt.Sprint(c.Id))
+		if (*got)[0].Up != 0 || (*got)[0].Down != 0 || (*got)[0].TotalUp != 14_000 || (*got)[0].TotalDown != 26_000 {
+			t.Fatalf("projected after reset = %+v", (*got)[0])
+		}
 	})
-
-	// What the reset button posts: counters zeroed, everything else as shown.
-	reset := &model.Client{
-		Id:     c.Id,
-		Name:   "someone",
-		Enable: true,
-		Up:     0,
-		Down:   0,
-	}
-	s.preserveServerOwnedFields(db, reset)
-
-	if reset.Up != 0 || reset.Down != 0 {
-		t.Errorf("reset was discarded: up=%d down=%d, want 0/0", reset.Up, reset.Down)
-	}
-	// The lifetime counters take on what was just cleared.
-	if reset.TotalUp != 14_000 || reset.TotalDown != 26_000 {
-		t.Errorf("totals = %d/%d, want 14000/26000", reset.TotalUp, reset.TotalDown)
-	}
 }
 
-// Traffic that arrives while the form is open is counted into the totals, not
-// lost: the totals come from the stored row, never from the form.
+// Traffic that arrives while the form is open is folded into the reset
+// baseline, not lost and never overwritten by the stale form values.
 func TestResetUsageCountsTrafficArrivingWhileOpen(t *testing.T) {
-	db := clientTestDB(t)
-	s := &ClientService{}
-
-	c := createClient(t, db, &model.Client{
-		Name:    "someone",
-		Enable:  true,
-		Up:      1_000,
-		Down:    1_000,
-		TotalUp: 500,
+	forEachBackend(t, func(t *testing.T) {
+		db := clientTestDB(t)
+		c := createClient(t, db, &model.Client{Name: "someone", Enable: true})
+		if err := db.Create(&model.ClientUsage{ClientId: c.Id, TotalUp: 1500, TotalDown: 1000, BaseUp: 500, BaseDown: 0}).Error; err != nil {
+			t.Fatal(err)
+		}
+		tx := db.Begin()
+		if err := database.ApplyClientUsageDelta(tx, c.Id, 2000, 8000, 10); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		// A form rendered before that, with totals computed from what it saw.
+		reset := map[string]any{
+			"id": c.Id, "name": "someone", "enable": true,
+			"up": 0, "down": 0, "totalUp": 1500, "totalDown": 1000, "inbounds": []uint{},
+		}
+		payload, _ := json.Marshal(reset)
+		tx = db.Begin()
+		if _, err := (&ClientService{}).Save(tx, "edit", payload, "example.com"); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		usage, err := database.LoadClientUsage(db, []uint{c.Id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := usage[c.Id]
+		if row.TotalUp != 3500 || row.TotalDown != 9000 || row.BaseUp != 3500 || row.BaseDown != 9000 {
+			t.Fatalf("usage after concurrent reset = %+v, want lifetime/base 3500/9000", row)
+		}
 	})
-
-	// The stats job lands after the operator opened the form.
-	if err := db.Model(model.Client{}).Where("id = ?", c.Id).
-		Updates(map[string]any{"up": 3_000, "down": 9_000}).Error; err != nil {
-		t.Fatal(err)
-	}
-
-	// A form rendered before that, with the totals it computed for itself.
-	reset := &model.Client{
-		Id:        c.Id,
-		Name:      "someone",
-		Enable:    true,
-		TotalUp:   1_500,
-		TotalDown: 1_000,
-	}
-	s.preserveServerOwnedFields(db, reset)
-
-	if reset.TotalUp != 3_500 || reset.TotalDown != 9_000 {
-		t.Errorf("totals = %d/%d, want 3500/9000", reset.TotalUp, reset.TotalDown)
-	}
 }
 
 // A periodic reset that re-enables a depleted client must move LastUpdate, or
@@ -269,6 +293,9 @@ func TestPeriodicResetReenablesAndAnnounces(t *testing.T) {
 	s := &ClientService{}
 
 	const now = int64(1_000_000)
+	if err := db.Create(&model.Inbound{Id: 7, Type: "trojan", Tag: "in-7", Enable: true, Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{}`), Options: json.RawMessage(`{"listen_port":443}`)}).Error; err != nil {
+		t.Fatal(err)
+	}
 	c := createClient(t, db, &model.Client{
 		Name:      "depleted",
 		Enable:    true,
@@ -279,6 +306,9 @@ func TestPeriodicResetReenablesAndAnnounces(t *testing.T) {
 		Up:        200,
 		Inbounds:  json.RawMessage(`[7]`),
 	})
+	if err := db.Create(&model.ClientInbound{ClientId: c.Id, InboundId: 7, Position: 0}).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Model(model.Client{}).Where("id = ?", c.Id).Update("enable", false).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -289,8 +319,15 @@ func TestPeriodicResetReenablesAndAnnounces(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := reload(t, db, c.Id)
-	if !got.Enable || got.Up != 0 {
-		t.Errorf("expected enabled with traffic reset, got enable=%v up=%d", got.Enable, got.Up)
+	if !got.Enable {
+		t.Errorf("expected enabled after periodic reset")
+	}
+	projected, err := (&ClientService{}).Get(fmt.Sprint(c.Id))
+	if err != nil || len(*projected) != 1 {
+		t.Fatalf("load projected client: %v %v", projected, err)
+	}
+	if (*projected)[0].Up != 0 || (*projected)[0].TotalUp != 200 {
+		t.Errorf("expected reset current 0 / history 200, got up=%d totalUp=%d", (*projected)[0].Up, (*projected)[0].TotalUp)
 	}
 	if len(ids) != 1 || ids[0] != 7 {
 		t.Errorf("expected its inbound to be updated, got %v", ids)

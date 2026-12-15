@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -106,9 +107,34 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
-		if corePtr.IsRunning() {
+		var existing model.Outbound
+		loadErr := tx.Where("tag = ?", tag).First(&existing).Error
+		if loadErr != nil && !errors.Is(loadErr, gorm.ErrRecordNotFound) {
+			return loadErr
+		}
+		if loadErr == nil {
+			// A managed exclusive outbound must not be deleted out from under its
+			// authenticated client: removing it would silently fall that client
+			// through to the default/final outbound. Refuse before touching the
+			// running core or the database; the operator must rebind or delete
+			// the client first.
+			var bound int64
+			if err = tx.Model(&model.ClientEgressBinding{}).
+				Where("outbound_id = ?", existing.Id).Count(&bound).Error; err != nil {
+				return err
+			}
+			if bound > 0 {
+				return common.NewErrorf("outbound %q is exclusively bound to %d client(s); rebind or delete the client before deleting the outbound", tag, bound)
+			}
+		}
+		if corePtr != nil && corePtr.IsRunning() {
 			err = corePtr.RemoveOutbound(tag)
 			if err != nil && err != os.ErrInvalid {
+				return err
+			}
+		}
+		if loadErr == nil {
+			if err = deleteBindingForOutboundTx(tx, existing.Id); err != nil {
 				return err
 			}
 		}

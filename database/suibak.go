@@ -163,7 +163,13 @@ func BuildBackup(w io.Writer, exclude string) (BackupManifest, error) {
 	if err != nil {
 		return BackupManifest{}, err
 	}
-	db := GetDB()
+	return BuildBackupFromDB(GetDB(), dbType, exclude, w)
+}
+
+// BuildBackupFromDB writes a .suibak from an explicitly supplied database
+// handle. Cross-database migration and tests use it on isolated source handles
+// without touching the globally configured database.
+func BuildBackupFromDB(db *gorm.DB, dbType, exclude string, w io.Writer) (BackupManifest, error) {
 	specs, err := backupTableSpecs(db)
 	if err != nil {
 		return BackupManifest{}, err
@@ -676,6 +682,32 @@ func InspectBackup(path string) (*BackupManifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	return inspectBackupWithSpecs(path, specs)
+}
+
+// standaloneBackupSpecs parses the schema models without requiring a live
+// configured database (CLI preflight / controlled migration).
+func standaloneBackupSpecs() ([]backupTableSpec, error) {
+	specDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		return nil, err
+	}
+	if sqlDB, e := specDB.DB(); e == nil {
+		defer sqlDB.Close()
+	}
+	return backupTableSpecs(specDB)
+}
+
+// InspectBackupFile validates a .suibak without consulting global DB state.
+func InspectBackupFile(path string) (*BackupManifest, error) {
+	specs, err := standaloneBackupSpecs()
+	if err != nil {
+		return nil, err
+	}
+	return inspectBackupWithSpecs(path, specs)
+}
+
+func inspectBackupWithSpecs(path string, specs []backupTableSpec) (*BackupManifest, error) {
 	f, manifest, payloadReader, err := openBackupPayload(path)
 	if err != nil {
 		return nil, err
@@ -782,6 +814,11 @@ func quoteIdentifier(name string) string {
 // are blocked between the safety backup and the switch. Nil in production.
 var afterSafetyBackupHook func()
 
+// MigrationCommitHook is a test seam for controlled cross-database migration:
+// it runs after all target validations but before the target transaction
+// commits, so an injected error proves rollback leaves source/target intact.
+var MigrationCommitHook func() error
+
 // RestoreBackup validates the file, checks it belongs to the configured
 // backend and version, then restores inside one transaction. The restored
 // tables are locked before the safety backup is written, so the safety backup
@@ -805,7 +842,10 @@ func RestoreBackup(path string) (RestoreResult, error) {
 }
 
 func writeSafetyBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec) (string, error) {
-	dir := backupArtifactDir()
+	return writeSafetyBackupWithTxDir(tx, dbType, specs, backupArtifactDir())
+}
+
+func writeSafetyBackupWithTxDir(tx *gorm.DB, dbType string, specs []backupTableSpec, dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
@@ -836,6 +876,13 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 	if err != nil {
 		return "", err
 	}
+	return restoreBackupInTransactionOnDB(db, dbType, path, manifest, specs, backupArtifactDir(), true, false, nil)
+}
+
+// restoreBackupInTransactionOnDB restores one validated .suibak into an
+// explicit target handle inside one transaction. "postgres" selects PostgreSQL
+// locking/sequence behaviour; SQLite handles composite tables without an id.
+func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manifest *BackupManifest, specs []backupTableSpec, safetyDir string, writeSafety bool, prepareSchema bool, verify func(tx *gorm.DB) error) (string, error) {
 	specByName, err := validateManifestTables(manifest, specs)
 	if err != nil {
 		return "", err
@@ -861,8 +908,16 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 			tx.Rollback()
 		}
 	}()
+	if prepareSchema {
+		if err := tx.AutoMigrate(schemaModels()...); err != nil {
+			return "", fmt.Errorf("preparing target schema: %w", err)
+		}
+		if err := ensureDataSchema(tx); err != nil {
+			return "", fmt.Errorf("preparing target constraints: %w", err)
+		}
+	}
 
-	postgres := db.Dialector.Name() == "postgres"
+	postgres := targetType == config.DBPostgres
 	// Lock the tables being replaced before the safety backup is written.
 	// SQLite already holds the write lock from BEGIN IMMEDIATE in this
 	// transaction; PostgreSQL needs the explicit lock here.
@@ -874,9 +929,12 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 		}
 	}
 
-	safetyPath, err := writeSafetyBackupWithTx(tx, dbType, specs)
-	if err != nil {
-		return "", fmt.Errorf("writing safety backup: %w", err)
+	safetyPath := ""
+	if writeSafety {
+		safetyPath, err = writeSafetyBackupWithTxDir(tx, targetType, specs, safetyDir)
+		if err != nil {
+			return "", fmt.Errorf("writing safety backup: %w", err)
+		}
 	}
 	if afterSafetyBackupHook != nil {
 		afterSafetyBackupHook()
@@ -973,7 +1031,7 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 		if err := tx.Exec(fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s", tableName, colList, colList, tmpName)).Error; err != nil {
 			return safetyPath, fmt.Errorf("switching %s: %w", spec.name, err)
 		}
-		if postgres {
+		if postgres && backupSpecHasColumn(spec, "id") {
 			if err := resetPostgresSequence(tx, spec.name); err != nil {
 				return safetyPath, fmt.Errorf("resetting sequence for %s: %w", spec.name, err)
 			}
@@ -982,6 +1040,10 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 	if !postgres {
 		for _, table := range manifest.Tables {
 			spec := specByName[table.Name]
+			if !backupSpecHasColumn(spec, "id") {
+				// Composite-key tables have no sqlite_sequence entry.
+				continue
+			}
 			var maxID sql.NullInt64
 			if err := tx.Raw("SELECT MAX(\"id\") FROM " + quoteIdentifier(spec.name)).Row().Scan(&maxID); err != nil {
 				return safetyPath, err
@@ -1013,6 +1075,16 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 
 	for _, tmp := range staging {
 		if err := tx.Exec("DROP TABLE " + quoteIdentifier(tmp)).Error; err != nil {
+			return safetyPath, err
+		}
+	}
+	if verify != nil {
+		if err := verify(tx); err != nil {
+			return safetyPath, err
+		}
+	}
+	if MigrationCommitHook != nil {
+		if err := MigrationCommitHook(); err != nil {
 			return safetyPath, err
 		}
 	}
@@ -1063,6 +1135,15 @@ func insertBackupRows(tx *gorm.DB, stagingTable string, spec backupTableSpec, ro
 		}
 	}
 	return nil
+}
+
+func backupSpecHasColumn(spec backupTableSpec, name string) bool {
+	for _, c := range spec.columns {
+		if c.name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // resetPostgresSequence makes the next generated id follow the restored rows.

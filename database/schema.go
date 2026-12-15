@@ -36,6 +36,9 @@ func schema() []table {
 		{"subscription_members", &model.SubscriptionMember{}, copyRows[model.SubscriptionMember]},
 		{"relay_plans", &model.RelayPlan{}, copyRows[model.RelayPlan]},
 		{"subscription_relay_bindings", &model.SubscriptionRelayBinding{}, copyRows[model.SubscriptionRelayBinding]},
+		{"client_inbounds", &model.ClientInbound{}, copyClientInbounds},
+		{"client_egress_bindings", &model.ClientEgressBinding{}, copyClientEgressBindings},
+		{"client_usage", &model.ClientUsage{}, copyClientUsage},
 	}
 }
 
@@ -63,4 +66,88 @@ func copyRows[T any](src, dst *gorm.DB) error {
 	return src.Model(new(T)).FindInBatches(&rows, copyBatchSize, func(_ *gorm.DB, _ int) error {
 		return dst.CreateInBatches(rows, copyBatchSize).Error
 	}).Error
+}
+
+// copyClientInbounds pages by the whole composite key (client_id, inbound_id).
+// FindInBatches only advances one primary-key column, which would loop or skip
+// rows for a client with more than copyBatchSize inbound associations.
+func copyClientEgressBindings(src, dst *gorm.DB) error {
+	var lastClient uint
+	hasLast := false
+	for {
+		q := src.Model(&model.ClientEgressBinding{}).Order("client_id ASC").Limit(copyBatchSize)
+		if hasLast {
+			q = q.Where("client_id > ?", lastClient)
+		}
+		var rows []model.ClientEgressBinding
+		if err := q.Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		if err := dst.CreateInBatches(&rows, len(rows)).Error; err != nil {
+			return err
+		}
+		last := rows[len(rows)-1]
+		lastClient = last.ClientId
+		hasLast = true
+		if len(rows) < copyBatchSize {
+			return nil
+		}
+	}
+}
+
+func copyClientUsage(src, dst *gorm.DB) error {
+	var lastClient uint
+	hasLast := false
+	for {
+		q := src.Model(&model.ClientUsage{}).Order("client_id ASC").Limit(copyBatchSize)
+		if hasLast {
+			q = q.Where("client_id > ?", lastClient)
+		}
+		var rows []model.ClientUsage
+		if err := q.Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		if err := dst.CreateInBatches(&rows, len(rows)).Error; err != nil {
+			return err
+		}
+		last := rows[len(rows)-1]
+		lastClient = last.ClientId
+		hasLast = true
+		if len(rows) < copyBatchSize {
+			return nil
+		}
+	}
+}
+
+func copyClientInbounds(src, dst *gorm.DB) error {
+	var lastClient, lastInbound uint
+	hasLast := false
+	for {
+		q := src.Model(&model.ClientInbound{}).Order("client_id ASC, inbound_id ASC").Limit(copyBatchSize)
+		if hasLast {
+			q = q.Where("(client_id > ?) OR (client_id = ? AND inbound_id > ?)", lastClient, lastClient, lastInbound)
+		}
+		var rows []model.ClientInbound
+		if err := q.Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		if err := dst.CreateInBatches(&rows, len(rows)).Error; err != nil {
+			return err
+		}
+		last := rows[len(rows)-1]
+		lastClient, lastInbound = last.ClientId, last.InboundId
+		hasLast = true
+		if len(rows) < copyBatchSize {
+			return nil
+		}
+	}
 }

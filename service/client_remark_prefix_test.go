@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -16,7 +17,7 @@ func TestSubRemarkPrefixRebuildsLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := database.GetDB()
-	inbound := model.Inbound{Type: "vless", Tag: "vl", Options: json.RawMessage(`{"listen_port": 443}`), Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{}`)}
+	inbound := model.Inbound{Type: "vless", Tag: "vl", Options: json.RawMessage(`{"listen_port": 443}`), Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"server":"example.com"}`)}
 	if err := db.Create(&inbound).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -32,22 +33,29 @@ func TestSubRemarkPrefixRebuildsLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Persist the legacy JSON membership once; online reads use the relation.
+	if err := db.Create(&model.ClientInbound{ClientId: client.Id, InboundId: inbound.Id, Position: 0}).Error; err != nil {
+		t.Fatal(err)
+	}
 	links := func(prefix string) string {
 		t.Helper()
 		tx := db.Begin()
-		defer tx.Commit()
 		if err := (&SettingService{}).Save(tx, json.RawMessage(`{"subRemarkPrefix": "`+prefix+`"}`)); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
 			t.Fatal(err)
 		}
 		inbounds := []model.Inbound{inbound}
-		if err := (&ClientService{}).UpdateLinksByInboundChange(tx, &inbounds, "example.com", ""); err != nil {
+		if err := (&ClientService{}).UpdateLinksByInboundChange(db, &inbounds, "example.com", ""); err != nil {
 			t.Fatal(err)
 		}
-		var stored model.Client
-		if err := tx.First(&stored, client.Id).Error; err != nil {
-			t.Fatal(err)
+		got, err := (&ClientService{}).Get(strconv.Itoa(int(client.Id)))
+		if err != nil || len(*got) != 1 {
+			t.Fatalf("load client: %v %v", got, err)
 		}
-		return string(stored.Links)
+		return string((*got)[0].Links)
 	}
 
 	if got := links("false"); strings.Contains(got, "alice") || !strings.Contains(got, "vless://") {
