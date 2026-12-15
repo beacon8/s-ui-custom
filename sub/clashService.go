@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/service"
@@ -85,17 +86,42 @@ func (s *ClashService) GetClash(subId string) (*string, []string, error) {
 // GetClashForClients builds one mihomo/Clash config for a group. Proxy names
 // are made unique across members before default proxy groups reference them.
 func (s *ClashService) GetClashForClients(clients []*model.Client, inbounds [][]*model.Inbound, headers []string) (*string, []string, error) {
+	return s.getClashForClientsWithEnv(nil, clients, inbounds, headers)
+}
+
+func (s *ClashService) getClashForClientsWithEnv(env *subscriptionRenderEnv, clients []*model.Client, inbounds [][]*model.Inbound, headers []string) (*string, []string, error) {
+	var settings *service.SubscriptionSettingsSnapshot
+	if env != nil && env.settings != nil {
+		settings = env.settings
+	} else {
+		loaded, err := service.LoadSubscriptionSettingsSnapshot(database.GetDB())
+		if err != nil {
+			loaded = service.DefaultSubscriptionSettingsSnapshot()
+		}
+		settings = loaded
+	}
+	memo := (*externalMemo)(nil)
+	if env != nil {
+		memo = env.memo
+	} else {
+		memo = newExternalMemo()
+	}
+
 	var outbounds []map[string]interface{}
 	var outTags []string
 	takenTags := make(map[string]bool)
 	for i, client := range clients {
-		clientOutbounds, clientTags, err := s.getOutboundsShared(client.Config, inbounds[i], nodeRemark(&s.SettingService, client), takenTags)
+		clientRemark := ""
+		if settings.RemarkPrefix {
+			clientRemark = client.Remark
+		}
+		clientOutbounds, clientTags, err := s.getOutboundsShared(client.Config, inbounds[i], clientRemark, takenTags)
 		if err != nil {
 			return nil, nil, err
 		}
 		outbounds = append(outbounds, *clientOutbounds...)
 		outTags = append(outTags, *clientTags...)
-		extOutbounds, extTags := s.LinkService.GetExternalOutboundsForClash(&client.Links)
+		extOutbounds, extTags := s.LinkService.getExternalOutboundsWithMemo(&client.Links, true, memo)
 		for n, tag := range extTags {
 			unique := uniqueOutboundTag(tag, takenTags)
 			takenTags[unique] = true
@@ -105,11 +131,11 @@ func (s *ClashService) GetClashForClients(clients []*model.Client, inbounds [][]
 		outbounds = append(outbounds, extOutbounds...)
 	}
 
-	basicConfig, err := s.getClashConfig()
-	if err != nil || len(basicConfig) == 0 {
+	basicConfig := settings.ClashExt
+	if len(basicConfig) == 0 {
 		basicConfig = basicClashConfig
 	}
-	resultStr, err := s.ConvertToClashMeta(&outbounds, basicConfig)
+	resultStr, err := s.convertToClashMetaWithSettings(&outbounds, basicConfig, settings)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -126,9 +152,20 @@ func (s *ClashService) getClashConfig() (string, error) {
 }
 
 func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, basicConfig string) (string, error) {
+	settings, err := service.LoadSubscriptionSettingsSnapshot(database.GetDB())
+	if err != nil {
+		settings = service.DefaultSubscriptionSettingsSnapshot()
+	}
+	return s.convertToClashMetaWithSettings(outbounds, basicConfig, settings)
+}
+
+func (s *ClashService) convertToClashMetaWithSettings(outbounds *[]map[string]interface{}, basicConfig string, settings *service.SubscriptionSettingsSnapshot) (string, error) {
+	if settings == nil {
+		settings = service.DefaultSubscriptionSettingsSnapshot()
+	}
 	var proxies []interface{}
 	proxyTags := make([]string, 0)
-	defaultUdp, _ := s.SettingService.GetSubClashUdp()
+	defaultUdp := settings.ClashUDP
 	for _, obMap := range *outbounds {
 
 		t, _ := obMap["type"].(string)
@@ -444,8 +481,8 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 		output["proxies"] = proxies
 	}
 
-	noDefGrp, _ := s.SettingService.GetSubClashNoDefGrp()
-	sprtAll, _ := s.SettingService.GetSubClashSprtAll()
+	noDefGrp := settings.ClashNoDefGrp
+	sprtAll := settings.ClashSprtAll
 	if err := buildProxyGroups(output, proxyTags, noDefGrp, sprtAll); err != nil {
 		return "", err
 	}

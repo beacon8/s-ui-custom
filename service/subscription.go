@@ -285,28 +285,11 @@ func SubscriptionGroupClients(db *gorm.DB, groupID uint) ([]*model.Client, error
 	if err != nil {
 		return nil, err
 	}
-	byID := make(map[uint]*model.Client, len(members))
 	ids := make([]uint, 0, len(members))
 	for _, member := range members {
 		ids = append(ids, member.ClientId)
 	}
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	var clients []*model.Client
-	if err := db.Model(model.Client{}).Where("id IN ? AND enable = ?", ids, true).Find(&clients).Error; err != nil {
-		return nil, err
-	}
-	for _, client := range clients {
-		byID[client.Id] = client
-	}
-	ordered := make([]*model.Client, 0, len(clients))
-	for _, id := range ids {
-		if client, ok := byID[id]; ok {
-			ordered = append(ordered, client)
-		}
-	}
-	return ordered, nil
+	return loadSubscriptionBatchClients(db, ids, true)
 }
 
 func rotateSubscriptionToken(db *gorm.DB, table string, id uint) (string, error) {
