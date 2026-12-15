@@ -17,7 +17,7 @@ func newDBMigrateFlagSet(name string, args *[]string) (*flag.FlagSet, *database.
 	opts := &database.MigrationOptions{}
 	var sourceDSNEnv, targetDSNEnv string
 	var sourceType, sourcePath, targetType, targetPath string
-	var exclude, safetyDir string
+	var exclude, safetyDir, stateDir string
 	var confirm string
 	fs.StringVar(&sourceType, "source-type", "auto", "source type: auto, sqlite, backup, postgres")
 	fs.StringVar(&sourcePath, "source", "", "source SQLite .db or .suibak path")
@@ -26,7 +26,8 @@ func newDBMigrateFlagSet(name string, args *[]string) (*flag.FlagSet, *database.
 	fs.StringVar(&targetPath, "target", "", "target SQLite file path")
 	fs.StringVar(&targetDSNEnv, "target-dsn-env", "SUI_MIGRATE_TARGET_DSN", "environment variable holding the target PostgreSQL DSN")
 	fs.StringVar(&exclude, "exclude", "", "comma-separated tables to exclude (controlled migration supports only stats)")
-	fs.StringVar(&safetyDir, "safety-dir", "", "directory for safety backup of an existing SQLite target")
+	fs.StringVar(&safetyDir, "safety-dir", "", "directory for safety backup of an existing target")
+	fs.StringVar(&stateDir, "state-dir", "", "directory for short-lived one-time confirmation state (default SUI_MIGRATE_STATE_DIR)")
 	fs.StringVar(&confirm, "confirm", "", "preflight confirmation token (run subcommand)")
 	if err := fs.Parse(*args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -38,6 +39,7 @@ func newDBMigrateFlagSet(name string, args *[]string) (*flag.FlagSet, *database.
 	opts.Target.Path = targetPath
 	opts.Exclude = exclude
 	opts.SafetyDir = safetyDir
+	opts.StateDir = stateDir
 	if strings.EqualFold(sourceType, "postgres") || strings.EqualFold(sourceType, "pg") {
 		opts.Source.DSN = os.Getenv(sourceDSNEnv)
 	}
@@ -60,17 +62,28 @@ func runDBMigrate(args []string, stdout, stderr io.Writer) int {
 	}
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
+	encode := func(value any) int {
+		if err := enc.Encode(value); err != nil {
+			fmt.Fprintln(stderr, "migration JSON output failed:", err)
+			return 1
+		}
+		return 0
+	}
 	switch action {
 	case "preflight":
 		report, err := database.PreflightMigration(*opts)
 		if err != nil {
 			fmt.Fprintln(stderr, "migration preflight failed:", err)
 			if report != nil {
-				_ = enc.Encode(report)
+				if code := encode(report); code != 0 {
+					return code
+				}
 			}
 			return 1
 		}
-		_ = enc.Encode(report)
+		if code := encode(report); code != 0 {
+			return code
+		}
 		if !report.Valid {
 			return 1
 		}
@@ -85,8 +98,7 @@ func runDBMigrate(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "migration failed:", err)
 			return 1
 		}
-		_ = enc.Encode(result)
-		return 0
+		return encode(result)
 	default:
 		fmt.Fprintf(stderr, "unknown dbmigrate action %q (want preflight or run)\n", action)
 		return 2

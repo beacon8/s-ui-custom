@@ -819,6 +819,10 @@ var afterSafetyBackupHook func()
 // commits, so an injected error proves rollback leaves source/target intact.
 var MigrationCommitHook func() error
 
+// MigrationCommitFunc wraps tx.Commit so tests can simulate a lost/uncertain
+// commit response while the database may have committed. Default commits.
+var MigrationCommitFunc = func(tx *gorm.DB) error { return tx.Commit().Error }
+
 // RestoreBackup validates the file, checks it belongs to the configured
 // backend and version, then restores inside one transaction. The restored
 // tables are locked before the safety backup is written, so the safety backup
@@ -854,12 +858,26 @@ func writeSafetyBackupWithTxDir(tx *gorm.DB, dbType string, specs []backupTableS
 		return "", err
 	}
 	name := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", err
+	}
 	if _, err := buildBackupWithTx(tx, dbType, specs, map[string]bool{}, f); err != nil {
 		f.Close()
 		os.Remove(name)
 		return "", err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", err
+	}
 	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	if err := syncDirectory(dir); err != nil {
 		os.Remove(name)
 		return "", err
 	}
@@ -876,13 +894,13 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 	if err != nil {
 		return "", err
 	}
-	return restoreBackupInTransactionOnDB(db, dbType, path, manifest, specs, backupArtifactDir(), true, false, nil)
+	return restoreBackupInTransactionOnDB(db, dbType, path, manifest, specs, backupArtifactDir(), true, false, nil, nil, nil, nil)
 }
 
 // restoreBackupInTransactionOnDB restores one validated .suibak into an
 // explicit target handle inside one transaction. "postgres" selects PostgreSQL
 // locking/sequence behaviour; SQLite handles composite tables without an id.
-func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manifest *BackupManifest, specs []backupTableSpec, safetyDir string, writeSafety bool, prepareSchema bool, verify func(tx *gorm.DB) error) (string, error) {
+func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manifest *BackupManifest, specs []backupTableSpec, safetyDir string, writeSafety bool, prepareSchema bool, verify func(tx *gorm.DB) error, preSwitchVerify func(tx *gorm.DB) error, afterLockVerify func(tx *gorm.DB) error, afterSafetyVerify func(tx *gorm.DB) error) (string, error) {
 	specByName, err := validateManifestTables(manifest, specs)
 	if err != nil {
 		return "", err
@@ -908,6 +926,16 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 			tx.Rollback()
 		}
 	}()
+	if targetType == config.DBPostgres {
+		if err := tx.Exec("SET LOCAL search_path TO public").Error; err != nil {
+			return "", fmt.Errorf("setting target search_path: %w", err)
+		}
+	}
+	if preSwitchVerify != nil {
+		if err := preSwitchVerify(tx); err != nil {
+			return "", err
+		}
+	}
 	if prepareSchema {
 		if err := tx.AutoMigrate(schemaModels()...); err != nil {
 			return "", fmt.Errorf("preparing target schema: %w", err)
@@ -928,6 +956,11 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 			}
 		}
 	}
+	if afterLockVerify != nil {
+		if err := afterLockVerify(tx); err != nil {
+			return "", err
+		}
+	}
 
 	safetyPath := ""
 	if writeSafety {
@@ -935,9 +968,18 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		if err != nil {
 			return "", fmt.Errorf("writing safety backup: %w", err)
 		}
+		if _, err := inspectBackupWithSpecs(safetyPath, specs); err != nil {
+			os.Remove(safetyPath)
+			return "", fmt.Errorf("validating safety backup: %w", err)
+		}
 	}
 	if afterSafetyBackupHook != nil {
 		afterSafetyBackupHook()
+	}
+	if afterSafetyVerify != nil {
+		if err := afterSafetyVerify(tx); err != nil {
+			return safetyPath, err
+		}
 	}
 
 	suffix := strconv.FormatInt(time.Now().UnixNano()&0xffffff, 16)
@@ -1088,12 +1130,17 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 			return safetyPath, err
 		}
 	}
-	if err := tx.Commit().Error; err != nil {
-		return safetyPath, err
+	if err := MigrationCommitFunc(tx); err != nil {
+		return safetyPath, &migrationCommitUncertainError{err: err}
 	}
 	committed = true
 	return safetyPath, nil
 }
+
+type migrationCommitUncertainError struct{ err error }
+
+func (e *migrationCommitUncertainError) Error() string { return e.err.Error() }
+func (e *migrationCommitUncertainError) Unwrap() error { return e.err }
 
 func insertBackupRows(tx *gorm.DB, stagingTable string, spec backupTableSpec, rows [][]any) error {
 	if len(rows) == 0 {

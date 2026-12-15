@@ -57,6 +57,10 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	addJob("@every 5s", NewCheckCoreJob(), "core watchdog")
 	// database WAL checkpoint
 	addJob("@every 10m", NewWALCheckpointJob(), "WAL checkpoint")
+	// Persistent scheduled .suibak backups; the job reads its saved settings
+	// on every tick and uses a short interval so a 03:00 schedule is not late
+	// by a full minute after startup.
+	addJob("@every 30s", NewScheduledBackupJob(), "scheduled backup job")
 
 	c.cron.Start()
 	return nil

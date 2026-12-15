@@ -3,12 +3,14 @@ package cmd
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"runtime/debug"
 
 	"github.com/alireza0/s-ui/cmd/migration"
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
+	"github.com/alireza0/s-ui/service"
 )
 
 func ParseCmd() {
@@ -125,7 +127,7 @@ func ParseCmd() {
 		healthCheck()
 
 	case "dbmigrate":
-		code := runDBMigrate(os.Args[2:], os.Stdout, os.Stderr)
+		code := runDBMigrateLocked(os.Args[2:], os.Stdout, os.Stderr)
 		if code != 0 {
 			os.Exit(code)
 		}
@@ -186,4 +188,21 @@ func ParseCmd() {
 		fmt.Println("Invalid subcommands")
 		flag.Usage()
 	}
+}
+
+// runDBMigrateLocked takes the shared maintenance lock for the whole CLI
+// dbmigrate invocation. There is no interactive wait inside the command, so
+// holding the lock for its execution does not block others while waiting for
+// a human.
+func runDBMigrateLocked(args []string, stdout, stderr io.Writer) int {
+	code := 2
+	err := service.WithDatabaseOperation(func() error {
+		code = runDBMigrate(args, stdout, stderr)
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, "dbmigrate failed:", err)
+		return 1
+	}
+	return code
 }
