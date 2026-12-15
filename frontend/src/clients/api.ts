@@ -26,9 +26,15 @@ export function normalizePageLimit(value: unknown): number {
   return (CLIENT_PAGE_LIMITS as readonly number[]).includes(n) ? n : DEFAULT_CLIENT_PAGE_LIMIT
 }
 
+export class ClientFilterValidationError extends Error {
+  code = 'INVALID_FILTER'
+}
+
 // Only active conditions are sent. Match defaults to contains and is omitted
-// while it stays the default. The same builder feeds clients/page and the
-// frozen selection filter (which never carries pagination/sort).
+// while it stays the default. Group scope is presence-sensitive: absent means
+// all groups, '' is the ungrouped bucket, and '-' is the literal group name.
+// Selection-only `groups` is validated strictly so an invalid value can never
+// silently degrade into an all-groups read.
 export function buildClientFilter(filter: ClientFilter): Record<string, unknown> {
   const out: Record<string, unknown> = {}
   const q = (filter.q ?? '').trim()
@@ -38,7 +44,32 @@ export function buildClientFilter(filter: ClientFilter): Record<string, unknown>
   }
   const text = (filter.text ?? '').trim()
   if (text) out.text = text
-  if (filter.group && filter.group !== '-') out.group = filter.group
+
+  const hasGroup = Object.hasOwn(filter, 'group') && filter.group !== undefined && filter.group !== null
+  if (hasGroup) {
+    if (typeof filter.group !== 'string') {
+      throw new ClientFilterValidationError('group must be a string when present')
+    }
+    out.group = filter.group
+  }
+  const hasGroups = Object.hasOwn(filter, 'groups') && filter.groups !== undefined
+  if (hasGroups) {
+    const groups = filter.groups
+    if (!Array.isArray(groups) || groups.length === 0) {
+      throw new ClientFilterValidationError('groups must be a non-empty string array')
+    }
+    if (!groups.every(value => typeof value === 'string')) {
+      throw new ClientFilterValidationError('groups must contain only strings')
+    }
+    if (new Set(groups).size !== groups.length) {
+      throw new ClientFilterValidationError('groups must not contain duplicates')
+    }
+    if (hasGroup) {
+      throw new ClientFilterValidationError('group and groups are mutually exclusive')
+    }
+    out.groups = [...groups]
+  }
+
   if (filter.state && filter.state !== 'all') out.state = filter.state
   if (filter.usage && filter.usage !== 'all') out.usage = filter.usage
   return out
@@ -53,6 +84,9 @@ export interface ClientPageQuery extends ClientFilter {
 }
 
 export function buildClientPageParams(query: ClientPageQuery): Record<string, unknown> {
+  if (Object.hasOwn(query, 'groups') && query.groups !== undefined) {
+    throw new ClientFilterValidationError('groups is only supported by clients/selection')
+  }
   const params: Record<string, unknown> = {
     limit: normalizePageLimit(query.limit),
     sort: query.sort ?? 'id',
@@ -133,6 +167,14 @@ export function clientError(msg: Msg<unknown>, fallback = ''): ClientErrorDetail
 }
 
 export const CLIENT_DEPENDENCY_UNAVAILABLE = 'DEPENDENCY_UNAVAILABLE'
+
+// A committed write whose response was lost (network error/cancel, or a 5xx
+// gateway/server error) may have been applied. Only this case may be replayed
+// with the exact same payload and Idempotency-Key even after local snapshot
+// expiry; known 4xx business answers are not unknown outcomes.
+export function isUnknownOutcome(msg: Msg<unknown>): boolean {
+  return msg.status === undefined || msg.status >= 500 || msg.status === 408 || msg.status === 429
+}
 
 export function isDependencyUnavailable(msg: Msg<unknown>): boolean {
   return clientError(msg).code === CLIENT_DEPENDENCY_UNAVAILABLE

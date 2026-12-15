@@ -513,6 +513,7 @@ export default {
     bulkResetUsage: "重置用量",
     bulkRenew: "續期",
     bulkSnapshot: "篩選快照",
+    bulkGroups: "依組選擇",
     bulkIds: "指定用戶",
     bulkAll: "全部用戶快照",
     exportPrevPage: "上一頁",

@@ -403,17 +403,29 @@
               :label="$t('client.group')"
               style="margin-bottom: 12px;"
             >
-              <a-select
-                v-model:value="filterSettings.group"
-                show-search
-                :filter-option="false"
-                :options="groupSelectOptions"
-                :loading="groupOptions.loading.value"
-                :field-names="{ label: 'title', value: 'value' }"
-                style="width: 100%"
-                @search="onGroupSearch"
-                @dropdown-visible-change="onGroupDropdown"
-              />
+              <a-space
+                direction="vertical"
+                style="width: 100%;"
+              >
+                <a-select
+                  v-model:value="filterSettings.groupMode"
+                  :options="groupModeItems"
+                  :field-names="{ label: 'title', value: 'value' }"
+                  style="width: 100%"
+                />
+                <a-select
+                  v-if="filterSettings.groupMode === 'group'"
+                  v-model:value="filterSettings.group"
+                  show-search
+                  :filter-option="false"
+                  :options="groupSelectOptions"
+                  :loading="groupOptions.loading.value"
+                  :field-names="{ label: 'title', value: 'value' }"
+                  style="width: 100%"
+                  @search="onGroupSearch"
+                  @dropdown-visible-change="onGroupDropdown"
+                />
+              </a-space>
             </a-form-item>
             <a-form-item
               :label="$t('client.name')"
@@ -1047,12 +1059,12 @@ const selectionLoading = ref(false)
 // Remote group options for the filter popover; no full client list is read.
 const groupOptions = useRemoteOptions('group')
 const groupSelectOptions = computed(() => {
-  const list = groupOptions.options.value.map(option => ({ title: option.label, value: option.value as string }))
-  const current = filter.group
+  const list = groupOptions.options.value.map(option => ({ title: option.label, value: String(option.value) }))
+  const current = filterSettings.value.groupMode === 'group' ? filterSettings.value.group : ''
   if (current && !list.some(option => option.value === current)) {
     list.unshift({ title: current, value: current })
   }
-  return [{ title: i18n.global.t('all'), value: '-' }, ...list]
+  return list
 })
 
 // Inbound labels for the current page only, echoed by bounded ids queries.
@@ -1121,11 +1133,17 @@ const actionMenu = ref(false)
 const importNodesModal = ref(false)
 const subscriptionsModal = ref(false)
 const filterMenu = ref(false)
-const filterSettings = ref<{ state: ClientFilter['state']; group: string; text: string }>({
+const filterSettings = ref<{ state: ClientFilter['state']; groupMode: 'all' | 'ungrouped' | 'group'; group: string; text: string }>({
   state: 'all',
-  group: '-',
+  groupMode: 'all',
+  group: '',
   text: '',
 })
+const groupModeItems = [
+  { title: i18n.global.t('all'), value: 'all' },
+  { title: i18n.global.t('none'), value: 'ungrouped' },
+  { title: i18n.global.t('client.group'), value: 'group' },
+]
 const filterItems = [
   { title: i18n.global.t('all'), value: 'all' },
   { title: i18n.global.t('disable'), value: 'disable' },
@@ -1541,16 +1559,17 @@ const closeSessions = () => { sessions.value.visible = false }
 const ipUser = ref<string | null>(null)
 
 const doFilter = async () => {
+  const mode = filterSettings.value.groupMode
   const next = {
     state: (filterSettings.value.state || 'all') as ClientFilter['state'],
-    group: filterSettings.value.group === '-' ? '' : filterSettings.value.group,
+    group: mode === 'all' ? null : mode === 'ungrouped' ? '' : filterSettings.value.group,
     text: filterSettings.value.text,
   }
   const result = await applyFilter(next)
   if (result.ok) filterMenu.value = false
 }
 const clearFilter = async () => {
-  filterSettings.value = { state: 'all', group: '-', text: '' }
+  filterSettings.value = { state: 'all', groupMode: 'all', group: '', text: '' }
   const result = await clearServerFilter()
   if (result.ok) filterMenu.value = false
 }

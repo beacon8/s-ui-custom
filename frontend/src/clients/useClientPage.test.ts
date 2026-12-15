@@ -414,7 +414,7 @@ describe('auth and errors', () => {
 
 describe('helpers', () => {
   it('buildClientFilter omits defaults and trims text', () => {
-    expect(buildClientFilter({ q: '  x ', state: 'all', usage: 'all', text: '  ', group: '-' })).toEqual({ q: 'x' })
+    expect(buildClientFilter({ q: '  x ', state: 'all', usage: 'all', text: '  ', group: null })).toEqual({ q: 'x' })
   })
 
   it('IdempotencyGuard reuses one key per payload', () => {

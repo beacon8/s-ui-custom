@@ -515,6 +515,7 @@ export default {
     bulkResetUsage: "Reset usage",
     bulkRenew: "Renew",
     bulkSnapshot: "Filter snapshot",
+    bulkGroups: "Groups",
     bulkIds: "Specific clients",
     bulkAll: "All clients snapshot",
     exportPrevPage: "Previous page",

@@ -335,7 +335,25 @@
             @change="onTargetIdsChange"
           />
         </a-form-item>
-        <template v-if="targetMode === 'snapshot' || targetMode === 'all'">
+        <a-form-item
+          v-if="targetMode === 'groups'"
+          :label="$t('client.bulkGroups')"
+          style="margin-bottom: 12px;"
+        >
+          <a-select
+            v-model:value="selectedGroups"
+            mode="multiple"
+            show-search
+            :filter-option="false"
+            :options="groupSelectOptions"
+            :loading="groupRemote.loading"
+            style="width: 100%"
+            @search="onGroupSearch"
+            @dropdown-visible-change="onGroupDropdown"
+            @change="onGroupsChange"
+          />
+        </a-form-item>
+        <template v-if="targetMode === 'snapshot' || targetMode === 'all' || targetMode === 'groups'">
           <a-alert
             v-if="snapshotError"
             type="warning"
@@ -475,10 +493,17 @@ export default {
       },
       targetMode: 'none',
       selectedClientIds: [] as number[],
+      selectedGroups: [] as string[],
       excludeIdsLocal: [] as number[],
       localSnapshot: null as ClientSelection | null,
+      localSnapshotMode: '',
+      localSnapshotGroupsKey: '',
+      groupsFrozenKey: '',
+      snapshotSeq: 0,
       snapshotLoading: false,
       snapshotError: '',
+      closedByUser: false,
+      groupRemote: useRemoteOptions('group'),
       clientSearchOptions: [] as { value: number, label: string }[],
       clientSearchLoading: false,
       knownClients: {} as Record<number, string>,
@@ -501,10 +526,22 @@ export default {
       }
       modes.push(
         { title: i18n.global.t('client.bulkIds'), value: 'ids' },
+        { title: i18n.global.t('client.bulkGroups'), value: 'groups' },
         { title: i18n.global.t('client.bulkSnapshot'), value: 'snapshot' },
         { title: i18n.global.t('client.bulkAll'), value: 'all' },
       )
       return modes
+    },
+    groupSelectOptions(): { label: string, value: string }[] {
+      const map = new Map<string, string>()
+      map.set('', i18n.global.t('none'))
+      for (const option of this.groupRemote.options) {
+        map.set(String(option.value), option.label)
+      }
+      for (const value of this.selectedGroups ?? []) {
+        if (!map.has(value)) map.set(value, value === '' ? i18n.global.t('none') : value)
+      }
+      return Array.from(map.entries()).map(([value, label]) => ({ value, label }))
     },
     clientSelectOptions(): { value: number, label: string }[] {
       const map = new Map<number, string>()
@@ -515,13 +552,23 @@ export default {
       return Array.from(map.entries()).map(([value, label]) => ({ value, label }))
     },
     activeSnapshot(): ClientSelection | null {
-      if (this.targetMode === 'snapshot') return this.localSnapshot ?? (this.snapshot as ClientSelection | null)
-      if (this.targetMode === 'all') return this.localSnapshot
+      if (this.targetMode === 'snapshot') {
+        if (this.localSnapshot && this.localSnapshotMode === 'snapshot') return this.localSnapshot
+        return this.snapshot as ClientSelection | null
+      }
+      if (this.targetMode === 'all') {
+        return this.localSnapshotMode === 'all' ? this.localSnapshot : null
+      }
+      if (this.targetMode === 'groups') {
+        if (this.localSnapshotMode !== 'groups' || !this.localSnapshot) return null
+        return this.localSnapshotGroupsKey === this.groupsKey() ? this.localSnapshot : null
+      }
       return null
     },
     targetCount(): number {
       if (this.targetMode === 'selected') return (this.selectedIds ?? []).length
       if (this.targetMode === 'ids') return this.selectedClientIds.length
+      if (this.targetMode === 'groups' && !(this.selectedGroups ?? []).length) return 0
       const snapshot = this.activeSnapshot
       if (!snapshot) return 0
       if (this.isSnapshotExpired(snapshot)) return 0
@@ -578,7 +625,9 @@ export default {
       return ''
     },
     canSave(): boolean {
-      if (this.targetCount === 0) return false
+      if (this.targetMode === 'groups') {
+        if (!(this.selectedGroups ?? []).length) return false
+      } else if (this.targetCount === 0) return false
       if (this.actionMode === 'change_limits') {
         return Number(this.editData.addDays ?? 0) !== 0
           || Number(this.editData.addVolume ?? 0) !== 0
@@ -600,6 +649,8 @@ export default {
   watch: {
     visible(newVal) {
       if (newVal) {
+        this.snapshotSeq++
+        this.closedByUser = false
         this.actionMode = 'change_limits'
         this.loading = false
         this.errorMessage = ''
@@ -607,9 +658,13 @@ export default {
         this.done = false
         this.idemGuard.reset()
         this.localSnapshot = null
+        this.localSnapshotMode = ''
+        this.localSnapshotGroupsKey = ''
+        this.groupsFrozenKey = ''
         this.snapshotError = ''
         this.snapshotLoading = false
         this.selectedClientIds = []
+        this.selectedGroups = []
         this.excludeIdsLocal = [...(this.excludeIds ?? [])]
         this.editData = {
           enableMode: 'keep',
@@ -639,6 +694,26 @@ export default {
       return !!snapshot && Date.now() / 1000 >= snapshot.expiresAt
     },
     onInboundSearch(q: string) { this.inboundRemote.search(q) },
+    onGroupSearch(q: string) { this.groupRemote.search(q) },
+    onGroupDropdown(open: boolean) {
+      if (open && !this.groupRemote.options.length) void this.groupRemote.searchNow('')
+    },
+    groupsKey(): string {
+      return JSON.stringify(this.selectedGroups ?? [])
+    },
+    onGroupsChange(values: (string | number)[]) {
+      this.snapshotSeq++
+      this.snapshotLoading = false
+      this.localSnapshot = null
+      this.localSnapshotMode = ''
+      this.localSnapshotGroupsKey = ''
+      this.groupsFrozenKey = ''
+      this.snapshotError = ''
+      this.errorMessage = ''
+      this.applyState = ''
+      this.done = false
+      this.selectedGroups = (values ?? []).map(String)
+    },
     durationUnitLabel(unit: 'minutes' | 'hours', value?: number): string {
       const singular = Number(value) === 1
       if (singular) return unit === 'hours' ? this.$t('client.dynamicHour') : this.$t('client.dynamicMinute')
@@ -676,11 +751,20 @@ export default {
       }
     },
     onTargetModeChange() {
+      this.snapshotSeq++
+      this.snapshotLoading = false
       this.errorMessage = ''
       this.applyState = ''
       this.done = false
       this.snapshotError = ''
       this.localSnapshot = null
+      this.localSnapshotMode = ''
+      this.localSnapshotGroupsKey = ''
+      this.groupsFrozenKey = ''
+      if (this.targetMode === 'groups') {
+        if (!this.groupRemote.options.length) void this.groupRemote.searchNow('')
+        return
+      }
       if (this.targetMode === 'snapshot' || this.targetMode === 'all') {
         if (this.targetMode === 'snapshot' && this.snapshot) return
         void this.freezeTargetSnapshot()
@@ -696,27 +780,56 @@ export default {
       }
     },
     async freezeTargetSnapshot() {
-      if (this.snapshotLoading) return
+      const seq = ++this.snapshotSeq
+      const mode = this.targetMode
+      const groupsKey = this.groupsKey()
       this.snapshotLoading = true
       this.snapshotError = ''
       try {
-        const filterInput = this.targetMode === 'all'
-          ? { q: '', text: '', group: '', state: 'all', usage: 'all' }
-          : this.filter
-        const msg = await clientApi.selection(buildClientFilter(filterInput as ClientFilter))
+        if (mode === 'groups' && !this.selectedGroups.length) {
+          this.snapshotError = i18n.global.t('bulk.missingTarget')
+          this.localSnapshot = null
+          return
+        }
+        const filterInput = mode === 'all'
+          ? {}
+          : mode === 'groups'
+            ? { groups: [...this.selectedGroups] }
+            : (this.filter as ClientFilter)
+        let built: Record<string, unknown>
+        try {
+          built = buildClientFilter(filterInput as ClientFilter)
+        } catch (error) {
+          if (seq === this.snapshotSeq) {
+            this.snapshotError = error instanceof Error ? error.message : String(error)
+            this.localSnapshot = null
+          }
+          return
+        }
+        const msg = await clientApi.selection(built)
+        const stale = seq !== this.snapshotSeq
+          || !this.$props.visible
+          || this.closedByUser
+          || this.targetMode !== mode
+          || (mode === 'groups' && this.groupsKey() !== groupsKey)
+        if (stale) return
         if (!msg.success || !msg.obj) {
           const detail = clientError(msg, 'selection')
           this.snapshotError = detail.message
           this.localSnapshot = null
+          this.localSnapshotMode = ''
           return
         }
         this.localSnapshot = msg.obj
+        this.localSnapshotMode = mode
+        this.localSnapshotGroupsKey = mode === 'groups' ? groupsKey : ''
+        this.groupsFrozenKey = mode === 'groups' ? groupsKey : ''
         this.excludeIdsLocal = []
-        if (this.targetMode === 'snapshot') {
+        if (mode === 'snapshot') {
           this.$emit('update:snapshot', msg.obj)
         }
       } finally {
-        this.snapshotLoading = false
+        if (seq === this.snapshotSeq) this.snapshotLoading = false
       }
     },
     searchClients(q: string) {
@@ -737,6 +850,9 @@ export default {
       }, 250)
     },
     closeModal() {
+      this.closedByUser = true
+      this.snapshotSeq++
+      this.snapshotLoading = false
       this.$emit('close')
     },
     validateLimits(): string | null {
@@ -785,7 +901,7 @@ export default {
         const ids = [...this.selectedClientIds]
         return ids.length ? { target: { ids } } : null
       }
-      if (this.targetMode === 'snapshot' || this.targetMode === 'all') {
+      if (this.targetMode === 'snapshot' || this.targetMode === 'all' || this.targetMode === 'groups') {
         const snapshot = this.activeSnapshot
         if (!snapshot || this.isSnapshotExpired(snapshot)) return null
         return { target: { selectionId: snapshot.selectionId, excludeIds: [...this.excludeIdsLocal] }, snapshot }
@@ -803,9 +919,16 @@ export default {
         push.error({ title: this.$t('failed'), message: this.dynamicError })
         return
       }
+      if (this.targetMode === 'groups' && !this.activeSnapshot && this.selectedGroups.length > 0) {
+        await this.freezeTargetSnapshot()
+        if (this.snapshotError || !this.activeSnapshot) {
+          push.error({ title: this.$t('failed'), message: this.snapshotError || i18n.global.t('client.selectionExpired') })
+          return
+        }
+      }
       const resolved = this.resolveTarget()
       if (!resolved) {
-        if (this.targetMode === 'snapshot' || this.targetMode === 'all') {
+        if (this.targetMode === 'snapshot' || this.targetMode === 'all' || this.targetMode === 'groups') {
           this.snapshotError = this.$t('client.selectionExpired')
           this.localSnapshot = null
           this.$emit('selection-invalid')
@@ -889,6 +1012,9 @@ export default {
     },
   },
   beforeUnmount() {
+    this.closedByUser = true
+    this.snapshotSeq++
+    this.groupRemote.cancel()
     this.inboundRemote.cancel()
     if (this.searchTimer !== null) clearTimeout(this.searchTimer)
   },

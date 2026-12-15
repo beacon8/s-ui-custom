@@ -181,7 +181,10 @@ export interface ClientFilter {
   q?: string
   match?: ClientFilterMatch
   text?: string
-  group?: string
+  // Absent/null = all groups; '' = ungrouped; '-' = literal group "-".
+  group?: string | null
+  // Selection-only multi-group filter (exact string values, OR, exclusive with group).
+  groups?: string[]
   state?: ClientFilterState
   usage?: ClientFilterUsage
 }

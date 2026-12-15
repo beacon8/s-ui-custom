@@ -30,7 +30,8 @@ export interface ClientPageFilterDraft {
   q: string
   match: ClientFilterMatch
   text: string
-  group: string
+  // null = all groups (omitted), '' = ungrouped, '-' = literal group name.
+  group: string | null
   state: ClientFilterState
   usage: ClientFilterUsage
 }
@@ -50,7 +51,7 @@ export interface BatchTargetInfo {
 }
 
 function emptyFilter(): ClientPageFilterDraft {
-  return { q: '', match: 'contains', text: '', group: '', state: 'all', usage: 'all' }
+  return { q: '', match: 'contains', text: '', group: null, state: 'all', usage: 'all' }
 }
 
 function positiveIds(ids: (number | string)[]): number[] {
@@ -106,6 +107,8 @@ export function useClientPage() {
 
   let pageSeq = 0
   let runtimeSeq = 0
+  let selectionSeq = 0
+  let selectionEpoch = 0
   let dataVersion = 0
   let runtimeInFlight = false
   let runtimeTimer: ReturnType<typeof setInterval> | null = null
@@ -150,13 +153,19 @@ export function useClientPage() {
     return null
   }
 
+  function invalidateSelectionRequests(): void {
+    selectionEpoch++
+  }
+
   function clearSelection(): void {
+    invalidateSelectionRequests()
     selectedIds.value = []
     snapshot.value = null
     excludeIds.value = []
   }
 
   function clearSnapshot(): void {
+    invalidateSelectionRequests()
     snapshot.value = null
     excludeIds.value = []
   }
@@ -164,7 +173,11 @@ export function useClientPage() {
   function setSelectedIds(keys: (string | number)[]): void {
     // Picking rows explicitly always switches to explicit-ID mode; a frozen
     // filter snapshot and explicit IDs are mutually exclusive targets.
-    if (snapshot.value) clearSnapshot()
+    invalidateSelectionRequests()
+    if (snapshot.value) {
+      snapshot.value = null
+      excludeIds.value = []
+    }
     selectedIds.value = positiveIds(keys)
   }
 
@@ -173,8 +186,10 @@ export function useClientPage() {
   }
 
   function setSnapshot(next: ClientSelection | null): void {
+    invalidateSelectionRequests()
     if (!next) {
-      clearSnapshot()
+      snapshot.value = null
+      excludeIds.value = []
       return
     }
     selectedIds.value = []
@@ -182,25 +197,50 @@ export function useClientPage() {
     snapshot.value = next
   }
 
-  async function createSelection(filterInput: ClientFilter | Record<string, unknown>): Promise<{ ok: boolean, snapshot?: ClientSelection, detail?: ClientErrorDetail }> {
-    const msg = await clientApi.selection(buildClientFilter(filterInput as ClientFilter))
+  async function createSelection(filterInput: ClientFilter | Record<string, unknown>): Promise<{ ok: boolean, snapshot?: ClientSelection, detail?: ClientErrorDetail, stale?: boolean }> {
+    let built: Record<string, unknown>
+    try {
+      built = buildClientFilter(filterInput as ClientFilter)
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      return { ok: false, detail: { code: 'INVALID_FILTER', message, ids: [], fields: [], raw: null } }
+    }
+    const msg = await clientApi.selection(built)
+    if (destroyed) return { ok: false, stale: true }
     if (!msg.success || !msg.obj) {
       const detail = clientError(msg, 'selection')
-      error.value = detail.message
-      errorCode.value = detail.code
       return { ok: false, detail }
     }
     return { ok: true, snapshot: msg.obj }
   }
 
-  async function freezeFilterSnapshot(extraFilter?: Partial<ClientFilter>): Promise<{ ok: boolean, snapshot?: ClientSelection, detail?: ClientErrorDetail }> {
-    const payload = extraFilter ? { ...activeFilter(), ...extraFilter } : activeFilter()
+  async function freezeFilterSnapshot(extraFilter?: Partial<ClientFilter>): Promise<{ ok: boolean, snapshot?: ClientSelection, detail?: ClientErrorDetail, stale?: boolean }> {
+    const requestSeq = ++selectionSeq
+    const epoch = selectionEpoch
+    const keyAtStart = filterKey.value
+    let payload: ClientFilter
+    try {
+      payload = extraFilter ? { ...activeFilter(), ...extraFilter } : activeFilter()
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      return { ok: false, detail: { code: 'INVALID_FILTER', message, ids: [], fields: [], raw: null } }
+    }
     const result = await createSelection(payload)
-    if (!result.ok || !result.snapshot) return result
+    if (destroyed || requestSeq !== selectionSeq || epoch !== selectionEpoch || filterKey.value !== keyAtStart) {
+      return { ok: false, stale: true }
+    }
+    if (!result.ok || !result.snapshot) {
+      if (result.detail) {
+        error.value = result.detail.message
+        errorCode.value = result.detail.code
+      }
+      return result
+    }
     // A stale/unusable snapshot from a previous filter must never survive.
     selectedIds.value = []
     excludeIds.value = []
     snapshot.value = result.snapshot
+    selectionEpoch++
     return result
   }
 
@@ -352,6 +392,8 @@ export function useClientPage() {
     running = false
     destroyed = true
     pageSeq++
+    selectionSeq++
+    selectionEpoch++
     stopRuntimePolling()
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
     if (stopRevisionWatch) {
@@ -404,6 +446,8 @@ export function useClientPage() {
       page.value = previous.page
       sort.value = previous.sort
       order.value = previous.order
+      limit.value = previous.limit
+      persistLimit(previous.limit)
       if (opts.revertSelection) {
         selectedIds.value = previous.selectedIds
         snapshot.value = previous.snapshot

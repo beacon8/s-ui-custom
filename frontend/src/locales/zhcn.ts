@@ -515,6 +515,7 @@ export default {
     bulkResetUsage: "重置用量",
     bulkRenew: "续期",
     bulkSnapshot: "筛选快照",
+    bulkGroups: "按组选择",
     bulkIds: "指定客户",
     bulkAll: "全部客户快照",
     exportPrevPage: "上一页",
