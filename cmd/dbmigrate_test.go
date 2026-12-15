@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,4 +71,13 @@ func TestDBMigrateCLIPreflightConfirmAndReplay(t *testing.T) {
 	if code := runDBMigrate(append([]string{"run"}, runArgs...), &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "changed after preflight") {
 		t.Fatalf("replayed token accepted: code=%d stderr=%s", code, errOut.String())
 	}
+	// JSON output failures must propagate as a non-zero exit.
+	errOut.Reset()
+	if code := runDBMigrate([]string{"preflight", "--source-type", "sqlite", "--source", srcPath, "--target-type", "sqlite", "--target", filepath.Join(tgtDir, "other.db")}, failingWriter{}, &errOut); code == 0 || !strings.Contains(errOut.String(), "JSON output failed") {
+		t.Fatalf("JSON encode failure not propagated: code=%d stderr=%s", code, errOut.String())
+	}
 }
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("sink failed") }

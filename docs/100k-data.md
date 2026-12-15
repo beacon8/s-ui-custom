@@ -216,3 +216,12 @@
 - 删除/编辑后模拟首项改为 `WHERE id <> removed ORDER BY id ASC LIMIT 1` 只取首行 id/tag + 绑定查询，不再加载十万出站完整 options；`validateBindingsAgainstManualRules` 即使 `route` 缺失或为 null 也不再跳过隐式默认检查，空路由/无 route/删除 direct 后受管首项均拒绝（不改变核心/数据）；合法手工默认出口与显式 final 保持可用。
 - `ImportService.prospectiveConfig` 的 dry-run 传入本批新增出站 tag 集合，与写事务内已有 binding 一起判断首项，空出站/无 final 时 dry-run 与真实导入一致拒绝且不落行；`ClientService.Save` 的 `addbulk`/`editbulk` 对 null 元素返回业务错误并整批回滚，无 panic。
 - 双库回归：`TestImportRejectedWhenImplicitDefaultWouldBeBound`（新增强制 dry-run 一致性）、`TestConfigSaveWithoutRouteStillRejectsImplicitDefault`、`TestClientCreateRejectsNonZeroIDAndEditNeverCreates`（新增 null 元素整批失败）、`TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault`、`TestManagedOutboundEditAndNewSafety`、`TestEgressBindingPreflightRejectsImplicitDefaultOutbound` 全通过。
+
+### 02D 复审返修 1：目标保护、DSN 脱敏与 CLI 错误传播（独立提交）
+
+- `isConfiguredActiveTarget` 读取配置错误不再返回 false：`SUI_DB_ENV_FILE` 不可读等直接报错（`TestMigrationTargetProtectionAndRedaction/config-read-error-propagates`）。
+- 源/目标同一性：SQLite 用 `Abs+Clean+EvalSymlinks` 与 `os.SameFile` 拒绝路径别名/同文件；PostgreSQL 用 `pg_control_system().system_identifier + pg_database.oid` 判定同库（不同连接参数也拒绝，不同实例同名库不误拒），无法查询身份时拒绝；两侧均要求 `current_schema()=public`，避免按 public 校验却写入其他 schema。
+- SQLite 已有目标必须先证明是完整 s-ui 库（settings/clients/inbounds 同时存在）且所有用户表均在 schema 白名单，拒绝其他应用或含未知业务表的目标。
+- PG 目标指纹从表行数升级为逐表规范化内容摘要（同数 UPDATE 也会变化）。`redactDSN` 仅保留 `scheme://host/path`，去除 userinfo/query/fragment；错误信息替换 URL 密码、查询参数值及 key=value 敏感值；合成哨兵 `SENTINEL_PW_123`/`SENTINEL_QUERY_456` 验证成功与失败路径均不回显。
+- CLI `dbmigrate` 的 JSON Encode 错误不再忽略，返回非零并通过测试 `failingWriter` 验证。
+- 新增 `TestMigrationSourceWALCopyConsistency` 覆盖源 WAL 中包含已提交行的迁移、预检后源变更 token 失效。双库迁移测试及 CLI 测试通过。

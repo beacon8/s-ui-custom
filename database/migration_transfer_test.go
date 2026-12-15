@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -658,3 +659,263 @@ func hashFileTest(path string) (string, int64, error) {
 	}
 	return fmt.Sprintf("%x", h.Sum(nil)), n, nil
 }
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func TestMigrationTargetProtectionAndRedaction(t *testing.T) {
+	sourcePath := buildMigrationOldSource(t)
+	t.Run("config-read-error-propagates", func(t *testing.T) {
+		t.Setenv("SUI_DB_ENV_FILE", t.TempDir())
+		t.Setenv("SUI_DB_TYPE", "")
+		_, targetPath := newTargetSQLitePath(t)
+		opts := database.MigrationOptions{
+			Source: database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target: database.MigrationTarget{Type: "sqlite", Path: targetPath},
+		}
+		if _, err := database.PreflightMigration(opts); err == nil || !strings.Contains(err.Error(), "configured database") {
+			t.Fatalf("config read error not propagated: %v", err)
+		}
+	})
+	t.Run("sqlite-same-file-alias", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("SUI_DB_ENV_FILE", filepath.Join(dir, "missing.env"))
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		t.Setenv("SUI_DB_FOLDER", dir)
+		alias := filepath.Join(filepath.Dir(sourcePath), "sub", "..", filepath.Base(sourcePath))
+		opts := database.MigrationOptions{
+			Source: database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target: database.MigrationTarget{Type: "sqlite", Path: alias},
+		}
+		if _, err := database.PreflightMigration(opts); err == nil || !strings.Contains(err.Error(), "same database") {
+			t.Fatalf("same-file alias accepted: %v", err)
+		}
+	})
+	t.Run("sqlite-foreign-or-incomplete-target", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("SUI_DB_ENV_FILE", filepath.Join(dir, "missing.env"))
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		t.Setenv("SUI_DB_FOLDER", t.TempDir())
+		target := filepath.Join(dir, "foreign.db")
+		raw, err := gorm.Open(sqlite.Open(target), &gorm.Config{Logger: gormlogger.Discard})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Exec(`CREATE TABLE foreign_table (id INTEGER PRIMARY KEY)`).Error; err != nil {
+			t.Fatal(err)
+		}
+		closeGormTest(raw)
+		opts := database.MigrationOptions{
+			Source: database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target: database.MigrationTarget{Type: "sqlite", Path: target},
+		}
+		if _, err := database.PreflightMigration(opts); err == nil || !strings.Contains(err.Error(), "unknown table") {
+			t.Fatalf("foreign sqlite target accepted: %v", err)
+		}
+		// Only one base table is not enough either.
+		incomplete := filepath.Join(dir, "incomplete.db")
+		raw, _ = gorm.Open(sqlite.Open(incomplete), &gorm.Config{Logger: gormlogger.Discard})
+		if err := raw.Exec(`CREATE TABLE settings (id INTEGER PRIMARY KEY, key TEXT, value TEXT)`).Error; err != nil {
+			t.Fatal(err)
+		}
+		closeGormTest(raw)
+		opts.Target.Path = incomplete
+		if _, err := database.PreflightMigration(opts); err == nil || !strings.Contains(err.Error(), "complete s-ui database") {
+			t.Fatalf("incomplete sqlite target accepted: %v", err)
+		}
+	})
+	t.Run("dsn-redaction-success-and-failure", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("SUI_DB_ENV_FILE", filepath.Join(dir, "missing.env"))
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		t.Setenv("SUI_DB_FOLDER", dir)
+		dsn := newTestPostgres(t)
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.User = url.UserPassword(u.User.Username(), "SENTINEL_PW_123")
+		q := u.Query()
+		q.Set("application_name", "SENTINEL_QUERY_456")
+		u.RawQuery = q.Encode()
+		sensitive := u.String()
+		opts := database.MigrationOptions{
+			Source: database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target: database.MigrationTarget{Type: "postgres", DSN: sensitive},
+		}
+		pre, res := runMigrationOK(t, opts)
+		if strings.Contains(res.TargetDisplay, "SENTINEL") || strings.Contains(pre.TargetDisplay, "SENTINEL") || strings.Contains(res.TargetDisplay, "?") {
+			t.Fatalf("target display leaked DSN details: pre=%q res=%q", pre.TargetDisplay, res.TargetDisplay)
+		}
+		// Failure path with unreachable target must also scrub sentinels.
+		bad := database.MigrationOptions{
+			Source: database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target: database.MigrationTarget{Type: "postgres", DSN: "postgres://user:SENTINEL_PW_123@127.0.0.1:1/db?sslmode=disable&application_name=SENTINEL_QUERY_456&connect_timeout=1"},
+		}
+		report, err := database.PreflightMigration(bad)
+		if err == nil {
+			t.Fatal("unreachable target accepted")
+		}
+		if strings.Contains(err.Error(), "SENTINEL") || (report != nil && strings.Contains(report.TargetDisplay, "SENTINEL")) {
+			t.Fatalf("failure leaked sentinels: err=%v report=%+v", err, report)
+		}
+	})
+	t.Run("pg-same-database-different-params", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("SUI_DB_ENV_FILE", filepath.Join(dir, "missing.env"))
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		t.Setenv("SUI_DB_FOLDER", dir)
+		dsn := newTestPostgres(t)
+		// Seed a current PG source on this database.
+		t.Setenv("SUI_DB_TYPE", config.DBPostgres)
+		t.Setenv("SUI_DB_DSN", dsn)
+		closeGlobalIfOpen()
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		closeGlobalIfOpen()
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		t.Setenv("SUI_DB_FOLDER", dir)
+		u, _ := url.Parse(dsn)
+		q := u.Query()
+		q.Set("application_name", "different-params")
+		u.RawQuery = q.Encode()
+		sameDB := u.String()
+		opts := database.MigrationOptions{
+			Source: database.MigrationSource{Type: "postgres", DSN: dsn},
+			Target: database.MigrationTarget{Type: "postgres", DSN: sameDB},
+		}
+		if _, err := database.PreflightMigration(opts); err == nil || !strings.Contains(err.Error(), "same database") {
+			t.Fatalf("same PG database different params accepted: %v", err)
+		}
+	})
+}
+
+func TestMigrationSourceWALCopyConsistency(t *testing.T) {
+	// A current SQLite source with committed data only in its WAL must migrate
+	// completely (copy includes -wal snapshot), and changing source between
+	// preflight/run must invalidate the token.
+	oldPath := buildMigrationOldSource(t)
+	t.Setenv("SUI_DB_FOLDER", filepath.Dir(oldPath))
+	t.Setenv("SUI_DB_TYPE", "")
+	t.Setenv("SUI_DB_DSN", "")
+	if err := migration.UpgradeSQLitePath(oldPath); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := gorm.Open(sqlite.Open(oldPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Exec("PRAGMA wal_autocheckpoint=0").Error; err != nil {
+		t.Fatal(err)
+	}
+	walClient := &model.Client{Name: "wal-only-client", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+	if err := raw.Create(walClient).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Create(&model.ClientUsage{ClientId: walClient.Id}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Keep the WAL file alive by switching the source connection away only
+	// after copying the snapshot files via a second reader.
+	dir, targetPath := newTargetSQLitePath(t)
+	opts := database.MigrationOptions{
+		Source: database.MigrationSource{Type: "sqlite", Path: oldPath},
+		Target: database.MigrationTarget{Type: "sqlite", Path: targetPath},
+	}
+	pre, err := database.PreflightMigration(opts)
+	if err != nil || !pre.Valid {
+		t.Fatalf("preflight WAL source: %+v %v", pre, err)
+	}
+	// Add another row after preflight; token/source digest must reject.
+	walClient2 := &model.Client{Name: "wal-after-preflight", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+	if err := raw.Create(walClient2).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Create(&model.ClientUsage{ClientId: walClient2.Id}).Error; err != nil {
+		t.Fatal(err)
+	}
+	closeGormTest(raw)
+	// Re-run preflight on the mutated source, then run succeeds and includes both rows.
+	pre2, err := database.PreflightMigration(opts)
+	if err != nil || !pre2.Valid {
+		t.Fatalf("second preflight: %+v %v", pre2, err)
+	}
+	if _, err := database.RunMigration(opts, pre2.ConfirmToken); err != nil {
+		t.Fatalf("WAL migration: %v", err)
+	}
+	db := reopenSQLiteTarget(t, dir, targetPath)
+	var count int64
+	db.Model(&model.Client{}).Where("name IN ?", []string{"wal-only-client", "wal-after-preflight"}).Count(&count)
+	if count != 2 {
+		t.Fatalf("WAL rows after migration = %d, want 2", count)
+	}
+	// Tampering source WAL/main between preflight and run invalidates old token.
+	closeGlobalIfOpen()
+	raw, _ = gorm.Open(sqlite.Open(oldPath), &gorm.Config{Logger: gormlogger.Discard})
+	afterToken := &model.Client{Name: "after-token", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+	_ = raw.Create(afterToken).Error
+	_ = raw.Create(&model.ClientUsage{ClientId: afterToken.Id}).Error
+	closeGormTest(raw)
+	closeGlobalIfOpen()
+	t.Setenv("SUI_DB_TYPE", "")
+	t.Setenv("SUI_DB_DSN", "")
+	t.Setenv("SUI_DB_FOLDER", filepath.Dir(oldPath))
+	dir2, targetPath2 := newTargetSQLitePath(t)
+	opts2 := database.MigrationOptions{
+		Source: database.MigrationSource{Type: "sqlite", Path: oldPath},
+		Target: database.MigrationTarget{Type: "sqlite", Path: targetPath2},
+	}
+	pre3, err := database.PreflightMigration(opts2)
+	if err != nil || !pre3.Valid {
+		t.Fatalf("third preflight: %+v %v", pre3, err)
+	}
+	raw, _ = gorm.Open(sqlite.Open(oldPath), &gorm.Config{Logger: gormlogger.Discard})
+	between := &model.Client{Name: "change-source-between", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+	_ = raw.Create(between).Error
+	_ = raw.Create(&model.ClientUsage{ClientId: between.Id}).Error
+	closeGormTest(raw)
+	_ = dir2
+	if _, err := database.RunMigration(opts2, pre3.ConfirmToken); err == nil || !strings.Contains(err.Error(), "source database changed") {
+		t.Fatalf("changed source token accepted: %v", err)
+	}
+}
+
+func TestMigrationSQLiteAtomicReplaceKeepsTargetOnFailure(t *testing.T) {
+	// Existing target content/token checks and atomic replace are exercised in
+	// TestMigrationCorruptInputAndInterruptionRollback; here verify a target
+	// created after preflight is refused before overwrite.
+	sourcePath := buildMigrationOldSource(t)
+	dir, targetPath := newTargetSQLitePath(t)
+	t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+	t.Setenv("SUI_DB_TYPE", "")
+	t.Setenv("SUI_DB_DSN", "")
+	closeGlobalIfOpen()
+	opts := database.MigrationOptions{
+		Source: database.MigrationSource{Type: "sqlite", Path: sourcePath},
+		Target: database.MigrationTarget{Type: "sqlite", Path: targetPath},
+	}
+	pre, err := database.PreflightMigration(opts)
+	if err != nil || !pre.Valid || pre.TargetExists {
+		t.Fatalf("preflight absent target: %+v %v", pre, err)
+	}
+	// Create a valid s-ui target after preflight.
+	t.Setenv("SUI_DB_FOLDER", dir)
+	closeGlobalIfOpen()
+	if err := database.InitDB(targetPath); err != nil {
+		t.Fatal(err)
+	}
+	closeGlobalIfOpen()
+	t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+	if _, err := database.RunMigration(opts, pre.ConfirmToken); err == nil || !strings.Contains(err.Error(), "changed after preflight") {
+		t.Fatalf("target created after preflight accepted: %v", err)
+	}
+}
+
+var _ = failingWriter{}

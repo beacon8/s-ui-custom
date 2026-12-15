@@ -215,31 +215,116 @@ func redactDSN(dsn string) string {
 		return ""
 	}
 	if u, err := url.Parse(dsn); err == nil && u.Scheme != "" {
-		if u.User != nil {
-			u.User = url.User(u.User.Username())
-		}
-		return u.String()
+		// Never echo userinfo, query parameters or fragments: they can carry
+		// passwords, tokens or driver options.
+		return u.Scheme + "://" + u.Host + u.Path
 	}
-	fields := strings.Fields(dsn)
-	for i, field := range fields {
-		if strings.HasPrefix(strings.ToLower(field), "password=") {
-			fields[i] = "password=***"
-		}
-	}
-	return strings.Join(fields, " ")
+	return "postgres://<redacted>"
 }
 
-func redactMigrationError(err error, dsn string) error {
+func redactMigrationError(err error, dsns ...string) error {
 	if err == nil {
 		return nil
 	}
 	msg := err.Error()
-	if u, parseErr := url.Parse(dsn); parseErr == nil && u.User != nil {
-		if pw, ok := u.User.Password(); ok && pw != "" {
-			msg = strings.ReplaceAll(msg, pw, "***")
+	replacements := make(map[string]bool)
+	for _, dsn := range dsns {
+		if dsn == "" {
+			continue
+		}
+		msg = strings.ReplaceAll(msg, dsn, redactDSN(dsn))
+		if u, parseErr := url.Parse(dsn); parseErr == nil && u.Scheme != "" {
+			if u.User != nil {
+				if user := u.User.Username(); user != "" {
+					replacements[user] = true
+				}
+				if pw, ok := u.User.Password(); ok && pw != "" {
+					replacements[pw] = true
+				}
+			}
+			for _, vals := range u.Query() {
+				for _, v := range vals {
+					if len(v) >= 4 {
+						replacements[v] = true
+					}
+				}
+			}
+		} else {
+			for _, field := range strings.Fields(dsn) {
+				if k, v, ok := strings.Cut(field, "="); ok {
+					lowerKey := strings.ToLower(k)
+					if strings.Contains(lowerKey, "password") || strings.Contains(lowerKey, "secret") || strings.Contains(lowerKey, "token") || strings.Contains(lowerKey, "pass") {
+						if len(v) >= 3 {
+							replacements[v] = true
+						}
+					}
+				}
+			}
+		}
+		if u, parseErr := url.Parse(dsn); parseErr == nil && u.Scheme != "" {
+			msg = strings.ReplaceAll(msg, u.Scheme+"://"+u.Host+u.Path, redactDSN(dsn))
 		}
 	}
+	for secret := range replacements {
+		msg = strings.ReplaceAll(msg, secret, "***")
+	}
 	return errors.New(msg)
+}
+
+func canonicalSQLitePath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	parent := filepath.Dir(abs)
+	if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+		return filepath.Join(resolvedParent, filepath.Base(abs)), nil
+	}
+	return abs, nil
+}
+
+func pgCurrentSchema(db *gorm.DB) (string, error) {
+	var schema string
+	if err := db.Raw("SELECT current_schema()").Scan(&schema).Error; err != nil {
+		return "", err
+	}
+	return schema, nil
+}
+
+func pgDatabaseIdentity(dsn string) (string, error) {
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
+		Logger: gormlogger.Discard, DisableForeignKeyConstraintWhenMigrating: true,
+	})
+	if err != nil {
+		return "", redactMigrationError(err, dsn)
+	}
+	defer closeGorm(db)
+	sqlDB, err := db.DB()
+	if err != nil {
+		return "", redactMigrationError(err, dsn)
+	}
+	if err := sqlDB.Ping(); err != nil {
+		return "", redactMigrationError(err, dsn)
+	}
+	var row struct {
+		SystemID string `gorm:"column:system_id"`
+		DBOID    string `gorm:"column:db_oid"`
+		DBName   string `gorm:"column:db_name"`
+	}
+	if err := db.Raw(`SELECT system_identifier::text AS system_id,
+		(SELECT oid::text FROM pg_database WHERE datname = current_database()) AS db_oid,
+		current_database() AS db_name
+		FROM pg_control_system()`).Scan(&row).Error; err != nil {
+		return "", redactMigrationError(fmt.Errorf("cannot determine PostgreSQL target identity: %w", err), dsn)
+	}
+	if row.SystemID == "" || row.DBOID == "" {
+		return "", errors.New("cannot safely determine PostgreSQL database identity")
+	}
+	return row.SystemID + "/" + row.DBOID, nil
 }
 
 func sqliteQuickCheck(path string) error {
@@ -452,21 +537,52 @@ func targetTypeName(opts MigrationOptions) (string, error) {
 	return "", fmt.Errorf("unsupported migration target type %q", opts.Target.Type)
 }
 
-func isConfiguredActiveTarget(tgtType, path, dsn string) bool {
+func isConfiguredActiveTarget(tgtType, path, dsn string) (bool, error) {
 	currentType, err := config.GetDBType()
 	if err != nil {
-		return false
+		return false, fmt.Errorf("cannot read configured database type: %w", err)
 	}
 	if tgtType == "sqlite" && currentType == config.DBSQLite {
-		a, errA := filepath.Abs(config.GetDBPath())
-		b, errB := filepath.Abs(path)
-		return errA == nil && errB == nil && a == b
+		active, err := canonicalSQLitePath(config.GetDBPath())
+		if err != nil {
+			return false, err
+		}
+		target, err := canonicalSQLitePath(path)
+		if err != nil {
+			return false, err
+		}
+		if active == target {
+			return true, nil
+		}
+		if activeInfo, errA := os.Stat(active); errA == nil {
+			if targetInfo, errB := os.Stat(target); errB == nil && os.SameFile(activeInfo, targetInfo) {
+				return true, nil
+			}
+		}
 	}
 	if tgtType == "postgres" && currentType == config.DBPostgres {
 		currentDSN, err := config.GetDBDSN()
-		return err == nil && currentDSN == dsn
+		if err != nil {
+			return false, fmt.Errorf("cannot read configured PostgreSQL DSN: %w", err)
+		}
+		if currentDSN == dsn {
+			return true, nil
+		}
+		if currentDSN != "" {
+			currentID, err := pgDatabaseIdentity(currentDSN)
+			if err != nil {
+				return false, fmt.Errorf("cannot verify configured PostgreSQL database differs from target: %w", err)
+			}
+			targetID, err := pgDatabaseIdentity(dsn)
+			if err != nil {
+				return false, err
+			}
+			if currentID == targetID {
+				return true, nil
+			}
+		}
 	}
-	return false
+	return false, nil
 }
 
 func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error) {
@@ -489,13 +605,30 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 		if opts.SafetyDir != "" {
 			state.SafeDir = opts.SafetyDir
 		}
-		if srcPath != "" {
-			srcAbs, err := filepath.Abs(srcPath)
-			if err == nil && srcAbs == absPath {
-				return nil, errors.New("source and target SQLite paths are the same")
+		canonicalTarget, err := canonicalSQLitePath(absPath)
+		if err != nil {
+			return nil, err
+		}
+		srcKind, _ := sourceTypeName(opts)
+		if srcKind == "sqlite" && opts.Source.Path != "" {
+			canonicalSource, err := canonicalSQLitePath(opts.Source.Path)
+			if err != nil {
+				return nil, err
+			}
+			if canonicalSource == canonicalTarget {
+				return nil, errors.New("source and target SQLite paths are the same database")
+			}
+			if si, errS := os.Stat(canonicalSource); errS == nil {
+				if ti, errT := os.Stat(canonicalTarget); errT == nil && os.SameFile(si, ti) {
+					return nil, errors.New("source and target SQLite paths are the same database")
+				}
 			}
 		}
-		if isConfiguredActiveTarget("sqlite", absPath, "") {
+		active, err := isConfiguredActiveTarget("sqlite", absPath, "")
+		if err != nil {
+			return nil, err
+		}
+		if active {
 			return nil, errors.New("target is the currently configured SQLite database; stop the service or choose a separate target")
 		}
 		info, statErr := os.Stat(absPath)
@@ -524,19 +657,31 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 				if err != nil {
 					return nil, err
 				}
+				known := make(map[string]bool)
+				for _, spec := range schema() {
+					known[spec.name] = true
+				}
 				userTables := 0
-				hasBase := false
+				hasSettings, hasClients, hasInbounds := false, false, false
 				for _, table := range tables {
 					if strings.HasPrefix(table, "sqlite_") {
 						continue
 					}
 					userTables++
-					if table == "settings" || table == "clients" || table == "inbounds" {
-						hasBase = true
+					if !known[table] {
+						return nil, fmt.Errorf("existing sqlite target contains unknown table %q; refusing to overwrite a non-s-ui or foreign database", table)
+					}
+					switch table {
+					case "settings":
+						hasSettings = true
+					case "clients":
+						hasClients = true
+					case "inbounds":
+						hasInbounds = true
 					}
 				}
-				if userTables > 0 && !hasBase {
-					return nil, errors.New("existing sqlite target is not an s-ui database")
+				if userTables > 0 && !(hasSettings && hasClients && hasInbounds) {
+					return nil, errors.New("existing sqlite target is not a complete s-ui database (settings/clients/inbounds required)")
 				}
 			}
 			digest, _, err := hashFile(absPath)
@@ -559,7 +704,11 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 		return nil, errors.New("postgres migration target DSN is required (use the target DSN environment variable)")
 	}
 	state.Display = redactDSN(opts.Target.DSN)
-	if isConfiguredActiveTarget("postgres", "", opts.Target.DSN) {
+	active, err := isConfiguredActiveTarget("postgres", "", opts.Target.DSN)
+	if err != nil {
+		return nil, err
+	}
+	if active {
 		return nil, errors.New("target is the currently configured PostgreSQL database; choose a separate target")
 	}
 	tgtDB, err := gorm.Open(postgres.Open(opts.Target.DSN), &gorm.Config{
@@ -575,6 +724,27 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 	}
 	if err := sqlDB.Ping(); err != nil {
 		return nil, redactMigrationError(err, opts.Target.DSN)
+	}
+	schemaName, err := pgCurrentSchema(tgtDB)
+	if err != nil {
+		return nil, redactMigrationError(err, opts.Target.DSN)
+	}
+	if schemaName != "public" {
+		return nil, fmt.Errorf("target PostgreSQL connection uses schema %q; controlled migration only supports the public schema", schemaName)
+	}
+	srcKind, _ := sourceTypeName(opts)
+	if srcKind == "postgres" && opts.Source.DSN != "" {
+		targetID, err := pgDatabaseIdentity(opts.Target.DSN)
+		if err != nil {
+			return nil, err
+		}
+		sourceID, err := pgDatabaseIdentity(opts.Source.DSN)
+		if err != nil {
+			return nil, err
+		}
+		if targetID == sourceID {
+			return nil, errors.New("source and target PostgreSQL databases are the same database")
+		}
 	}
 	var tables []string
 	if err := tgtDB.Raw(`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`).Scan(&tables).Error; err != nil {
@@ -607,19 +777,28 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 	if !hasBase {
 		return nil, errors.New("existing PostgreSQL target is missing base s-ui tables (settings/clients/inbounds)")
 	}
-	var sb strings.Builder
-	sb.WriteString("pg:")
-	for _, table := range present {
-		var count int64
-		if err := tgtDB.Raw("SELECT COUNT(*) FROM " + quoteIdentifier(table)).Scan(&count).Error; err != nil {
-			return nil, fmt.Errorf("counting target table %s: %w", table, err)
-		}
-		fmt.Fprintf(&sb, "%s=%d;", table, count)
+	specs, err := backupTableSpecs(tgtDB)
+	if err != nil {
+		return nil, err
 	}
-	sum := sha256.Sum256([]byte(sb.String()))
+	presentSet := make(map[string]bool, len(present))
+	for _, table := range present {
+		presentSet[table] = true
+	}
+	digests := make(map[string]tableDigest, len(present))
+	for _, spec := range specs {
+		if !presentSet[spec.name] {
+			continue
+		}
+		d, err := digestTable(tgtDB, spec)
+		if err != nil {
+			return nil, fmt.Errorf("digesting target table %s: %w", spec.name, err)
+		}
+		digests[spec.name] = d
+	}
 	state.Exists = true
 	state.Overwrite = true
-	state.Fingerprint = hex.EncodeToString(sum[:])
+	state.Fingerprint = "pg:" + digestTablesFingerprint(digests)
 	return state, nil
 }
 
@@ -797,6 +976,15 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if err := sqlDB.Ping(); err != nil {
 			closeGorm(srcDB)
 			return fail(redactMigrationError(err, opts.Source.DSN))
+		}
+		schemaName, err := pgCurrentSchema(srcDB)
+		if err != nil {
+			closeGorm(srcDB)
+			return fail(redactMigrationError(err, opts.Source.DSN))
+		}
+		if schemaName != "public" {
+			closeGorm(srcDB)
+			return fail(fmt.Errorf("source PostgreSQL connection uses schema %q; controlled migration only supports the public schema", schemaName))
 		}
 		for _, required := range []string{"settings", "clients", "inbounds", "client_inbounds", "client_egress_bindings", "client_usage"} {
 			if !srcDB.Migrator().HasTable(required) {

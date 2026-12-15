@@ -60,17 +60,28 @@ func runDBMigrate(args []string, stdout, stderr io.Writer) int {
 	}
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
+	encode := func(value any) int {
+		if err := enc.Encode(value); err != nil {
+			fmt.Fprintln(stderr, "migration JSON output failed:", err)
+			return 1
+		}
+		return 0
+	}
 	switch action {
 	case "preflight":
 		report, err := database.PreflightMigration(*opts)
 		if err != nil {
 			fmt.Fprintln(stderr, "migration preflight failed:", err)
 			if report != nil {
-				_ = enc.Encode(report)
+				if code := encode(report); code != 0 {
+					return code
+				}
 			}
 			return 1
 		}
-		_ = enc.Encode(report)
+		if code := encode(report); code != 0 {
+			return code
+		}
 		if !report.Valid {
 			return 1
 		}
@@ -85,8 +96,7 @@ func runDBMigrate(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "migration failed:", err)
 			return 1
 		}
-		_ = enc.Encode(result)
-		return 0
+		return encode(result)
 	default:
 		fmt.Fprintf(stderr, "unknown dbmigrate action %q (want preflight or run)\n", action)
 		return 2
