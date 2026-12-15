@@ -22,6 +22,7 @@ import (
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/service"
 
+	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -916,6 +917,268 @@ func TestMigrationSQLiteAtomicReplaceKeepsTargetOnFailure(t *testing.T) {
 	if _, err := database.RunMigration(opts, pre.ConfirmToken); err == nil || !strings.Contains(err.Error(), "changed after preflight") {
 		t.Fatalf("target created after preflight accepted: %v", err)
 	}
+}
+
+var _ = failingWriter{}
+
+func TestMigrationTargetChangeDuringApplyAndSafetyBackups(t *testing.T) {
+	t.Run("sqlite-switch-failure-and-safety-backup", func(t *testing.T) {
+		sourcePath := buildMigrationOldSource(t)
+		tgtDir, tgtPath := newTargetSQLitePath(t)
+		t.Setenv("SUI_DB_FOLDER", tgtDir)
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		closeGlobalIfOpen()
+		if err := database.InitDB(tgtPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (&service.SettingService{}).GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.GetDB().Create(&model.Client{Name: "old-target-marker", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}).Error; err != nil {
+			t.Fatal(err)
+		}
+		closeGlobalIfOpen()
+		t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+		safetyDir := t.TempDir()
+		opts := database.MigrationOptions{
+			Source:    database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target:    database.MigrationTarget{Type: "sqlite", Path: tgtPath},
+			SafetyDir: safetyDir,
+		}
+		pre, err := database.PreflightMigration(opts)
+		if err != nil || !pre.Valid || !pre.TargetExists {
+			t.Fatalf("preflight: %+v %v", pre, err)
+		}
+		beforeDigest, _, _ := hashFileTest(tgtPath)
+		// Safety backup directory error aborts with target untouched.
+		badOpts := opts
+		badFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(badFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		badOpts.SafetyDir = badFile
+		badPre, err := database.PreflightMigration(badOpts)
+		if err != nil || !badPre.Valid {
+			t.Fatalf("bad safety dir preflight: %+v %v", badPre, err)
+		}
+		if _, err := database.RunMigration(badOpts, badPre.ConfirmToken); err == nil {
+			t.Fatal("migration succeeded with invalid safety dir")
+		}
+		afterBad, _, _ := hashFileTest(tgtPath)
+		if afterBad != beforeDigest {
+			t.Fatal("failed safety backup changed target")
+		}
+		// Switch failure after safety copy leaves target byte-identical.
+		database.MigrationBeforeTargetSwitchHook = func() error { return errors.New("injected switch failure") }
+		_, err = database.RunMigration(opts, pre.ConfirmToken)
+		database.MigrationBeforeTargetSwitchHook = nil
+		if err == nil || !strings.Contains(err.Error(), "injected switch failure") {
+			t.Fatalf("expected switch failure, got %v", err)
+		}
+		afterSwitchFail, _, _ := hashFileTest(tgtPath)
+		if afterSwitchFail != beforeDigest {
+			t.Fatal("switch failure changed existing target")
+		}
+		// Success keeps a verifiable persistent safety backup of the old target.
+		res, err := database.RunMigration(opts, pre.ConfirmToken)
+		if err != nil {
+			t.Fatalf("retry switch: %v", err)
+		}
+		if res.SafetyBackup == "" || !strings.HasPrefix(res.SafetyBackup, safetyDir) {
+			t.Fatalf("safety backup not persistent: %q", res.SafetyBackup)
+		}
+		if _, err := database.InspectBackupFile(res.SafetyBackup); err == nil {
+			t.Fatalf("sqlite raw safety backup unexpectedly inspected as suibak")
+		}
+		safetyDB, err := gorm.Open(sqlite.Open(res.SafetyBackup), &gorm.Config{Logger: gormlogger.Discard})
+		if err != nil {
+			t.Fatalf("open sqlite safety backup: %v", err)
+		}
+		var marker int64
+		safetyDB.Model(&model.Client{}).Where("name = ?", "old-target-marker").Count(&marker)
+		closeGormTest(safetyDB)
+		if marker != 1 {
+			t.Fatalf("safety backup missing old target data: %d", marker)
+		}
+	})
+	t.Run("concurrent-target-change-during-apply", func(t *testing.T) {
+		sourcePath := buildMigrationOldSource(t)
+		dir, targetPath := newTargetSQLitePath(t)
+		t.Setenv("SUI_DB_FOLDER", dir)
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		closeGlobalIfOpen()
+		if err := database.InitDB(targetPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (&service.SettingService{}).GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.GetDB().Create(&model.Client{Name: "concurrent-target", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}).Error; err != nil {
+			t.Fatal(err)
+		}
+		closeGlobalIfOpen()
+		t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+		opts := database.MigrationOptions{
+			Source:    database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target:    database.MigrationTarget{Type: "sqlite", Path: targetPath},
+			SafetyDir: t.TempDir(),
+		}
+		pre, err := database.PreflightMigration(opts)
+		if err != nil || !pre.Valid {
+			t.Fatalf("preflight: %+v %v", pre, err)
+		}
+		database.MigrationBeforeApplyHook = func() error {
+			db, err := gorm.Open(sqlite.Open(targetPath), &gorm.Config{Logger: gormlogger.Discard})
+			if err != nil {
+				return err
+			}
+			defer closeGormTest(db)
+			return db.Model(&model.Client{}).Where("name = ?", "concurrent-target").Update("remark", "changed-after-preflight").Error
+		}
+		_, err = database.RunMigration(opts, pre.ConfirmToken)
+		database.MigrationBeforeApplyHook = nil
+		if err == nil || !strings.Contains(err.Error(), "changed after preflight") && !strings.Contains(err.Error(), "changed during migration") {
+			t.Fatalf("concurrent target change not rejected: %v", err)
+		}
+		changedDB, err := gorm.Open(sqlite.Open(targetPath), &gorm.Config{Logger: gormlogger.Discard})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var changed model.Client
+		if err := changedDB.Where("name = ?", "concurrent-target").First(&changed).Error; err != nil || changed.Remark != "changed-after-preflight" {
+			closeGormTest(changedDB)
+			t.Fatalf("target was overwritten despite detected change: %+v %v", changed, err)
+		}
+		closeGormTest(changedDB)
+	})
+	t.Run("source-changed-during-copy", func(t *testing.T) {
+		sourcePath := buildMigrationOldSource(t)
+		dir := t.TempDir()
+		t.Setenv("SUI_DB_FOLDER", dir)
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		_, targetPath := newTargetSQLitePath(t)
+		opts := database.MigrationOptions{
+			Source: database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target: database.MigrationTarget{Type: "sqlite", Path: targetPath},
+		}
+		database.MigrationAfterSourceCopyHook = func() error {
+			db, err := gorm.Open(sqlite.Open(sourcePath), &gorm.Config{Logger: gormlogger.Discard})
+			if err != nil {
+				return err
+			}
+			defer closeGormTest(db)
+			c := &model.Client{Name: "written-during-copy", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+			return db.Create(c).Error
+		}
+		_, err := database.PreflightMigration(opts)
+		database.MigrationAfterSourceCopyHook = nil
+		if err == nil || !strings.Contains(err.Error(), "changed while copying") {
+			t.Fatalf("source mutation during copy not rejected: %v", err)
+		}
+		if _, statErr := os.Stat(targetPath); !os.IsNotExist(statErr) {
+			t.Fatal("rejected source copy created target")
+		}
+	})
+	t.Run("pg-existing-target-safety-backup-and-same-count-update", func(t *testing.T) {
+		sourcePath := buildMigrationOldSource(t)
+		pgDSN := newTestPostgres(t)
+		// Existing PG target with marker data.
+		t.Setenv("SUI_DB_ENV_FILE", filepath.Join(t.TempDir(), "missing.env"))
+		t.Setenv("SUI_DB_TYPE", config.DBPostgres)
+		t.Setenv("SUI_DB_DSN", pgDSN)
+		closeGlobalIfOpen()
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (&service.SettingService{}).GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.GetDB().Create(&model.Client{Name: "pg-old-marker", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}).Error; err != nil {
+			t.Fatal(err)
+		}
+		closeGlobalIfOpen()
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		t.Setenv("SUI_DB_FOLDER", t.TempDir())
+		safetyDir := t.TempDir()
+		opts := database.MigrationOptions{
+			Source:    database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target:    database.MigrationTarget{Type: "postgres", DSN: pgDSN},
+			SafetyDir: safetyDir,
+		}
+		pre, err := database.PreflightMigration(opts)
+		if err != nil || !pre.Valid || !pre.Overwrite {
+			t.Fatalf("preflight existing PG: %+v %v", pre, err)
+		}
+		// Same-count UPDATE after preflight must invalidate the target.
+		targetDB, err := gorm.Open(postgres.Open(pgDSN), &gorm.Config{Logger: gormlogger.Discard})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := targetDB.Model(&model.Client{}).Where("name = ?", "pg-old-marker").Update("remark", "same-count-update").Error; err != nil {
+			t.Fatal(err)
+		}
+		// Use a fresh preflight after update, then inject another update before apply.
+		pre, err = database.PreflightMigration(opts)
+		if err != nil || !pre.Valid {
+			t.Fatalf("second preflight: %+v %v", pre, err)
+		}
+		database.MigrationBeforeApplyHook = func() error {
+			return targetDB.Model(&model.Client{}).Where("name = ?", "pg-old-marker").Update("remark", "changed-during-apply").Error
+		}
+		_, err = database.RunMigration(opts, pre.ConfirmToken)
+		database.MigrationBeforeApplyHook = nil
+		if err == nil || !strings.Contains(err.Error(), "changed") {
+			t.Fatalf("PG same-count update during apply not rejected: %v", err)
+		}
+		var marker model.Client
+		if err := targetDB.Where("name = ?", "pg-old-marker").First(&marker).Error; err != nil || marker.Remark != "changed-during-apply" {
+			closeGormTest(targetDB)
+			t.Fatalf("PG target overwritten despite detected change: %+v %v", marker, err)
+		}
+		// Restore preflight state is modified target; new preflight + successful run
+		// must keep a verifiable persistent .suibak safety backup.
+		pre, err = database.PreflightMigration(opts)
+		if err != nil || !pre.Valid {
+			closeGormTest(targetDB)
+			t.Fatalf("third preflight: %+v %v", pre, err)
+		}
+		closeGormTest(targetDB)
+		res, err := database.RunMigration(opts, pre.ConfirmToken)
+		if err != nil {
+			t.Fatalf("PG overwrite run: %v", err)
+		}
+		if res.SafetyBackup == "" || !strings.HasPrefix(res.SafetyBackup, safetyDir) {
+			t.Fatalf("PG safety backup not persistent: %q", res.SafetyBackup)
+		}
+		manifest, err := database.InspectBackupFile(res.SafetyBackup)
+		if err != nil {
+			t.Fatalf("PG safety backup invalid: %v", err)
+		}
+		if manifest.DBType != config.DBPostgres {
+			t.Fatalf("PG safety backup dbType = %q", manifest.DBType)
+		}
+		for _, table := range manifest.Tables {
+			if table.Name == "clients" && table.Rows == 1 {
+				goto foundClient
+			}
+		}
+		t.Fatal("PG safety backup missing old marker client row")
+	foundClient:
+		verifyDB, err := gorm.Open(postgres.Open(pgDSN), &gorm.Config{Logger: gormlogger.Discard})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeGormTest(verifyDB)
+		var oldMarker int64
+		verifyDB.Model(&model.Client{}).Where("name = ?", "pg-old-marker").Count(&oldMarker)
+		if oldMarker != 0 {
+			t.Fatal("old PG marker still on target after successful overwrite")
+		}
+	})
 }
 
 var _ = failingWriter{}

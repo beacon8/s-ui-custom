@@ -225,3 +225,10 @@
 - PG 目标指纹从表行数升级为逐表规范化内容摘要（同数 UPDATE 也会变化）。`redactDSN` 仅保留 `scheme://host/path`，去除 userinfo/query/fragment；错误信息替换 URL 密码、查询参数值及 key=value 敏感值；合成哨兵 `SENTINEL_PW_123`/`SENTINEL_QUERY_456` 验证成功与失败路径均不回显。
 - CLI `dbmigrate` 的 JSON Encode 错误不再忽略，返回非零并通过测试 `failingWriter` 验证。
 - 新增 `TestMigrationSourceWALCopyConsistency` 覆盖源 WAL 中包含已提交行的迁移、预检后源变更 token 失效。双库迁移测试及 CLI 测试通过。
+
+### 02D 复审返修 2：目标复验、持久安全备份、原子切换与稳定源副本（独立提交）
+
+- PostgreSQL 目标：已有目标在覆盖前用 `BuildBackupFromDB` 生成持久 `.suibak` 安全备份（默认配置数据目录或 `SafetyDir`，0600，`InspectBackupFile` 校验，不放在结束删除的 workDir），备份后再次校验目标摘要；恢复事务新增 `preSwitchVerify`（任何 DDL 前）和 `afterLockVerify`（`LOCK TABLE ACCESS EXCLUSIVE` 后、切换前）在**同一写事务内**复验实际目标表集合与逐表内容摘要，等行数 UPDATE/并发写会在覆盖前中止并回滚，安全备份随失败清理。
+- SQLite 目标：不再“旧库移走→新库改名”留无目标间隙；在原目标仍在时复制校验持久安全备份（哈希/`quick_check` 匹配预检指纹），再用 `os.Rename` 原子覆盖；切换前重新 `validateTarget` 并比对预检指纹（覆盖预检后新建/同路径变更），安全备份目录错误、切换失败（`MigrationBeforeTargetSwitchHook`）均不改动原目标且清理未生效备份；成功后 fsync 目录。新增 `MigrationBeforeApplyHook` 模拟并发写，SQLite/PG 均拒绝且不覆盖。
+- 源 SQLite：复制主库时同时复制并哈希校验 `-wal`/`-shm`；非空 WAL 缺少非空 SHM 明确拒绝不完整副本；复制前后再次哈希主库/WAL/SHM，检测到复制期间变更即拒绝（`MigrationAfterSourceCopyHook` 测试）；哈希不一致或快速检查失败不产生目标。
+- 新增 `TestMigrationTargetChangeDuringApplyAndSafetyBackups`（SQLite 切换失败/安全目录失败/并发写/源变更期间拒绝、PG 已有目标安全备份有效且含旧标记行、同数 UPDATE 后拒绝覆盖；旧目标在失败后仍为操作者最新内容而非被迁移覆盖）；原迁移/往返/中断测试继续通过。

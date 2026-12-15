@@ -876,13 +876,13 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 	if err != nil {
 		return "", err
 	}
-	return restoreBackupInTransactionOnDB(db, dbType, path, manifest, specs, backupArtifactDir(), true, false, nil)
+	return restoreBackupInTransactionOnDB(db, dbType, path, manifest, specs, backupArtifactDir(), true, false, nil, nil, nil)
 }
 
 // restoreBackupInTransactionOnDB restores one validated .suibak into an
 // explicit target handle inside one transaction. "postgres" selects PostgreSQL
 // locking/sequence behaviour; SQLite handles composite tables without an id.
-func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manifest *BackupManifest, specs []backupTableSpec, safetyDir string, writeSafety bool, prepareSchema bool, verify func(tx *gorm.DB) error) (string, error) {
+func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manifest *BackupManifest, specs []backupTableSpec, safetyDir string, writeSafety bool, prepareSchema bool, verify func(tx *gorm.DB) error, preSwitchVerify func(tx *gorm.DB) error, afterLockVerify func(tx *gorm.DB) error) (string, error) {
 	specByName, err := validateManifestTables(manifest, specs)
 	if err != nil {
 		return "", err
@@ -908,6 +908,11 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 			tx.Rollback()
 		}
 	}()
+	if preSwitchVerify != nil {
+		if err := preSwitchVerify(tx); err != nil {
+			return "", err
+		}
+	}
 	if prepareSchema {
 		if err := tx.AutoMigrate(schemaModels()...); err != nil {
 			return "", fmt.Errorf("preparing target schema: %w", err)
@@ -926,6 +931,11 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 			if err := tx.Exec("LOCK TABLE " + quoteIdentifier(table.Name) + " IN ACCESS EXCLUSIVE MODE").Error; err != nil {
 				return "", fmt.Errorf("locking %s: %w", table.Name, err)
 			}
+		}
+	}
+	if afterLockVerify != nil {
+		if err := afterLockVerify(tx); err != nil {
+			return "", err
 		}
 	}
 
