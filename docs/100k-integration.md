@@ -96,3 +96,12 @@
 - 02D 仅按新授权引入，隔离临时库复验既有迁移基础、双向 round-trip、排除 stats、损坏/中断回滚、01F 晚失败序列回滚全部 PASS（日志 `v2_candidate_02d_isolated.log`）；35ecba9 安全返修未完，不能宣称迁移验收通过；未接管理入口、未在非临时库迁移。
 - 当前候选完整分支 bundle 位于 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v2-candidate-<最终短SHA>/`（refs/heads/beacon8/sui100k-integration，`git bundle verify` + 克隆 + SHA256 见 `VERIFY.txt`）。
 - 未测/遗留：缺省 final 首项顺序、无 route、干跑/实际一致性另待 data 修补；06A 未接入；sessions/dbadmin/02D 管理入口未接；真实公网/协议外联、5 万/10 万规模、Linux 安装升级、前端构建、全仓测试未做。候选不自动放行，未合 main/未推送/未发布/未打标签。
+
+## V2 收口候选 dd4844e 合入与最终联测
+
+- 起点 `2d0a741544932c08cb08d5b5d9d3ecae186cc080`；精确 `git merge --no-ff --no-edit dd4844e5e6708e6a3ea90913369424377fefb391`（直父 `2a298d1aa11cb2d8c21590817a15eaa1832be9d5`），合并提交 `b15802d9e5ceeefd08ea1a0ba1074675e9119bc2`；单提交范围已核验，无未授权分支/提交合并。
+- 原失败与修正：合入 dd4844e 前后双库均复现 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes` 在 `egress_binding_test.go:191` 失败 `only renamed alice should be bound, got []`（`tmp/v1-evidence/v2_final_original_failure.log`、`v2_final_after_dd_failure.log`）。定位为夹具漏显式 `final=direct`，仅在该正例路由恢复 final，独立提交 `bafd666`，修正后双库 PASS（`v2_final_fixed_fixture.log`）；`TestEgressBindingPreflightRejectsImplicitDefaultOutbound` 反例及显式共享 final/前置拒绝保持 PASS，未改期望/生产。
+- 新增验证 `TestIntegrationV2DeterministicDefaultAfterOutboundUpdate`（提交 `e0eb580`，仅追加于 `service/integration_02b_egress_test.go`）：双库验证真实编辑首项出站（PG 新 tuple）后最低 id 仍为首项，未受管默认、地址页与有效配置/端口一致，双库 PASS（`v2_final_order_update.log`）。
+- 两库结果：`./database` 整包 PASS（仅门控 `TestDataScaleSynthetic` SKIP；含旧样本升级、复合键恢复、预检正反例、02D 隔离迁移基础/回滚/序列）；`./service` V1–V3 联测 + 02B/02C 定向 + dd4844e 默认出口/空 route/dry-run 一致/异常批次全部 PASS；`./sub` 整包 PASS（V1 旧库回归、V3 契约、订阅 02C/有效期/续期/授权/缓存/视图，SQL 8/8/14、个人 7）；`go build ./...`、`go vet`、`git diff --check` PASS。日志 `tmp/v1-evidence/v2_final_*.log`。
+- 当前候选完整分支 bundle：`/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v2-final-<最终短SHA>/`（`s-ui-custom.bundle`、`VERIFY.txt`，分支引用/SHA256/verify/克隆核验）；工作区干净。
+- 未测/不放行：06A 未接入；02D 安全（35ecba9）与 dbadmin 不放行；02D 仅隔离临时库基础复验，未接管理入口/未迁移真实库；真实公网/协议外联、5 万/10 万规模、Linux 安装升级、前端构建、全仓测试未做；未合 main/未推送/未发布/未打标签。
