@@ -34,6 +34,7 @@ const (
 	maxCoreApplyTries   = 3
 	maxCoreApplyPending = 32
 	maxCoreApplyResults = 128
+	coreApplyQueryChunk = 400
 )
 
 // coreCommitMu serialises business transactions that register a core apply.
@@ -43,9 +44,19 @@ var coreCommitMu sync.Mutex
 
 // Test seams. Production leaves these nil.
 var (
-	coreApplyCommitHook func(tx *gorm.DB) error
-	coreApplyApplyHook  func(version uint64, kind string, target string) error
+	coreApplyCommitHook       func(tx *gorm.DB) error
+	coreApplyApplyHook        func(version uint64, kind string, target string) error
+	coreApplySkipPublishHook  func(handle CoreApplyHandle) bool
+	coreApplyFailureWriteHook func(tx *gorm.DB) error
+	coreApplyRevokeResultHook func(tag string, result core.InboundAuthRevokeResult)
 )
+
+func coreApplyPublishSkipped(handle CoreApplyHandle) bool {
+	if coreApplySkipPublishHook == nil {
+		return false
+	}
+	return coreApplySkipPublishHook(handle)
+}
 
 // CoreApplyRequest describes the core-visible effect of one business
 // transaction. Callers outside this package (03 client resources/batches,
@@ -70,6 +81,10 @@ type CoreApplyRequest struct {
 	ServiceUpsertIDs  []uint   `json:"serviceUpsertIds,omitempty"`
 	ServiceRemovals   []string `json:"serviceRemovals,omitempty"`
 	RestartServiceIDs []uint   `json:"restartServiceIds,omitempty"`
+
+	// RevokeClientIDs explicitly revokes sessions/carriers for stable client
+	// ids whose credentials changed while name and id stayed the same.
+	RevokeClientIDs []uint64 `json:"revokeClientIds,omitempty"`
 
 	SyncLimits        bool `json:"syncLimits,omitempty"`
 	SyncProxyPolicies bool `json:"syncProxyPolicies,omitempty"`
@@ -269,6 +284,26 @@ func normalizeUintList(in []uint) []uint {
 	return out
 }
 
+func normalizeUint64List(in []uint64) []uint64 {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[uint64]struct{}, len(in))
+	out := make([]uint64, 0, len(in))
+	for _, id := range in {
+		if id == 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
 func normalizeStringList(in []string) []string {
 	if len(in) == 0 {
 		return nil
@@ -291,6 +326,7 @@ func normalizeStringList(in []string) []string {
 }
 
 func normalizeCoreApplyRequest(req CoreApplyRequest) CoreApplyRequest {
+	identityChanged := req.IdentityChanged || len(req.InboundIDs) > 0 || len(req.InboundUpsertIDs) > 0 || len(req.RestartInboundIDs) > 0 || req.ReloadConfig
 	return CoreApplyRequest{
 		InboundIDs:        normalizeUintList(req.InboundIDs),
 		InboundUpsertIDs:  normalizeUintList(req.InboundUpsertIDs),
@@ -303,10 +339,11 @@ func normalizeCoreApplyRequest(req CoreApplyRequest) CoreApplyRequest {
 		ServiceUpsertIDs:  normalizeUintList(req.ServiceUpsertIDs),
 		ServiceRemovals:   normalizeStringList(req.ServiceRemovals),
 		RestartServiceIDs: normalizeUintList(req.RestartServiceIDs),
+		RevokeClientIDs:   normalizeUint64List(req.RevokeClientIDs),
 		SyncLimits:        req.SyncLimits,
 		SyncProxyPolicies: req.SyncProxyPolicies,
 		ReloadConfig:      req.ReloadConfig,
-		IdentityChanged:   req.IdentityChanged,
+		IdentityChanged:   identityChanged,
 	}
 }
 
@@ -314,7 +351,7 @@ func (req CoreApplyRequest) needsApply() bool {
 	return len(req.InboundIDs) > 0 || len(req.InboundUpsertIDs) > 0 || len(req.InboundRemovals) > 0 ||
 		len(req.RestartInboundIDs) > 0 || len(req.OutboundUpsertIDs) > 0 || len(req.OutboundRemovals) > 0 ||
 		len(req.EndpointUpsertIDs) > 0 || len(req.EndpointRemovals) > 0 || len(req.ServiceUpsertIDs) > 0 ||
-		len(req.ServiceRemovals) > 0 || len(req.RestartServiceIDs) > 0 || req.SyncLimits ||
+		len(req.ServiceRemovals) > 0 || len(req.RestartServiceIDs) > 0 || len(req.RevokeClientIDs) > 0 || req.SyncLimits ||
 		req.SyncProxyPolicies || req.ReloadConfig || req.IdentityChanged
 }
 
@@ -333,6 +370,7 @@ func unionCoreApplyRequest(into *CoreApplyRequest, add CoreApplyRequest) {
 	into.ServiceUpsertIDs = append(into.ServiceUpsertIDs, add.ServiceUpsertIDs...)
 	into.ServiceRemovals = append(into.ServiceRemovals, add.ServiceRemovals...)
 	into.RestartServiceIDs = append(into.RestartServiceIDs, add.RestartServiceIDs...)
+	into.RevokeClientIDs = append(into.RevokeClientIDs, add.RevokeClientIDs...)
 	into.SyncLimits = into.SyncLimits || add.SyncLimits
 	into.SyncProxyPolicies = into.SyncProxyPolicies || add.SyncProxyPolicies
 	into.ReloadConfig = into.ReloadConfig || add.ReloadConfig
@@ -347,20 +385,45 @@ func unionPendingRequest(tasks []coreApplyTask) CoreApplyRequest {
 	return normalizeCoreApplyRequest(merged)
 }
 
+// lockCoreApplyStateTx serialises state registration/update across connections
+// and processes on PostgreSQL. The advisory transaction lock is held until the
+// caller's transaction commits or rolls back, so the version assigned under it
+// is ordered by commit. SQLite serialises writers with its immediate
+// transaction lock (and empty-table no-row SELECT FOR UPDATE has nothing to
+// lock, which is why PostgreSQL needs the explicit advisory lock).
+func lockCoreApplyStateTx(tx *gorm.DB) error {
+	if tx == nil || tx.Dialector == nil {
+		return common.NewError("core apply state lock requires a transaction")
+	}
+	if tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	// Two-int4 form: namespace 1414089025 ("SUI!"), key 5 (05 core apply).
+	return tx.Exec("SELECT pg_advisory_xact_lock(1414089025, 5)").Error
+}
+
 func loadCoreApplyStateTx(tx *gorm.DB, lock bool) (coreApplyState, error) {
-	var row model.Setting
+	if lock {
+		if err := lockCoreApplyStateTx(tx); err != nil {
+			return coreApplyState{}, err
+		}
+	}
+	var rows []model.Setting
 	query := tx.Where("key = ?", coreApplyStateKey)
 	if lock && tx.Dialector.Name() == "postgres" {
 		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
 	}
-	if err := query.Limit(1).Find(&row).Error; err != nil {
+	if err := query.Order("id ASC").Limit(2).Find(&rows).Error; err != nil {
 		return coreApplyState{}, err
 	}
-	if row.Id == 0 || strings.TrimSpace(row.Value) == "" {
+	if len(rows) > 1 {
+		return coreApplyState{}, common.NewError("duplicate core apply state rows")
+	}
+	if len(rows) == 0 || rows[0].Id == 0 || strings.TrimSpace(rows[0].Value) == "" {
 		return coreApplyState{}, nil
 	}
 	var state coreApplyState
-	if err := json.Unmarshal([]byte(row.Value), &state); err != nil {
+	if err := json.Unmarshal([]byte(rows[0].Value), &state); err != nil {
 		return coreApplyState{}, common.NewErrorf("invalid core apply state: %v", err)
 	}
 	if state.Applied > state.Version {
@@ -374,12 +437,25 @@ func saveCoreApplyStateTx(tx *gorm.DB, state coreApplyState) error {
 	if err != nil {
 		return err
 	}
-	res := tx.Model(model.Setting{}).Where("key = ?", coreApplyStateKey).Update("value", string(encoded))
+	// The state is always a single bookkeeping row. Locking (PG advisory lock,
+	// SQLite writer lock) guarantees no concurrent insert can slip between the
+	// update and the create.
+	var rows []model.Setting
+	if err := tx.Where("key = ?", coreApplyStateKey).Order("id ASC").Limit(2).Find(&rows).Error; err != nil {
+		return err
+	}
+	if len(rows) > 1 {
+		return common.NewError("duplicate core apply state rows")
+	}
+	if len(rows) == 0 {
+		return tx.Create(&model.Setting{Key: coreApplyStateKey, Value: string(encoded)}).Error
+	}
+	res := tx.Model(model.Setting{}).Where("id = ?", rows[0].Id).Update("value", string(encoded))
 	if res.Error != nil {
 		return res.Error
 	}
-	if res.RowsAffected == 0 {
-		return tx.Create(&model.Setting{Key: coreApplyStateKey, Value: string(encoded)}).Error
+	if res.RowsAffected != 1 {
+		return common.NewErrorf("core apply state update affected %d rows", res.RowsAffected)
 	}
 	return nil
 }
@@ -426,6 +502,12 @@ func RegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHandle, er
 	if tx == nil {
 		return CoreApplyHandle{}, common.NewError("core apply registration requires a transaction")
 	}
+	normalized := normalizeCoreApplyRequest(req)
+	// Every entry point validates the resulting config inside the same
+	// transaction before committing, not only ConfigService.Save.
+	if err := preValidateCoreApplyTx(tx, normalized); err != nil {
+		return CoreApplyHandle{}, err
+	}
 	state, err := loadCoreApplyStateTx(tx, true)
 	if err != nil {
 		return CoreApplyHandle{}, err
@@ -433,7 +515,6 @@ func RegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHandle, er
 	if req.ExpectedVersion != nil && *req.ExpectedVersion != state.Version {
 		return CoreApplyHandle{}, common.NewErrorf("core apply version conflict: expected %d, current %d", *req.ExpectedVersion, state.Version)
 	}
-	normalized := normalizeCoreApplyRequest(req)
 	next := state.Version + 1
 	handle := CoreApplyHandle{Version: next, Noop: !normalized.needsApply()}
 	if handle.Noop {
@@ -451,13 +532,15 @@ func RegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHandle, er
 	if err := saveCoreApplyStateTx(tx, state); err != nil {
 		return CoreApplyHandle{}, err
 	}
+	resetCoreApplyPrepareFailures()
 	return handle, nil
 }
 
-// RunCoreApplyTx runs fn in a transaction, registers req in that same
-// transaction and commits while holding the commit-order lock. This is the
-// narrow entry for 03 client resources/batches and 06 expiry/reset writes.
-func RunCoreApplyTx(req CoreApplyRequest, fn func(tx *gorm.DB) error) (CoreApplyHandle, error) {
+// RunCoreApplyTxWithRequest runs fn in one transaction, lets fn compute the
+// core-visible request from the actual affected rows (for example dynamic
+// inbound ids found inside the same transaction), registers it and commits.
+// This is the narrow entry for 03 client resources/batches and 06 expiry/reset.
+func RunCoreApplyTxWithRequest(fn func(tx *gorm.DB) (CoreApplyRequest, error)) (CoreApplyHandle, error) {
 	coreCommitMu.Lock()
 	defer coreCommitMu.Unlock()
 	db := database.GetDB()
@@ -478,8 +561,11 @@ func RunCoreApplyTx(req CoreApplyRequest, fn func(tx *gorm.DB) error) (CoreApply
 			tx.Rollback()
 		}
 	}()
+	var req CoreApplyRequest
 	if fn != nil {
-		if err := fn(tx); err != nil {
+		var err error
+		req, err = fn(tx)
+		if err != nil {
 			return CoreApplyHandle{}, err
 		}
 	}
@@ -499,6 +585,18 @@ func RunCoreApplyTx(req CoreApplyRequest, fn func(tx *gorm.DB) error) (CoreApply
 	return handle, nil
 }
 
+// RunCoreApplyTx is the static-request form of RunCoreApplyTxWithRequest.
+func RunCoreApplyTx(req CoreApplyRequest, fn func(tx *gorm.DB) error) (CoreApplyHandle, error) {
+	return RunCoreApplyTxWithRequest(func(tx *gorm.DB) (CoreApplyRequest, error) {
+		if fn != nil {
+			if err := fn(tx); err != nil {
+				return CoreApplyRequest{}, err
+			}
+		}
+		return req, nil
+	})
+}
+
 // PublishCoreApply applies committed pending work in version order. Call it
 // only after the registering transaction committed. An apply failure never
 // rolls back the committed business data; it is recorded and queryable.
@@ -507,7 +605,7 @@ func PublishCoreApply(handle CoreApplyHandle) CoreApplyResult {
 		return CoreApplyResult{State: "unknown"}
 	}
 	if err := applyPendingCore(); err != nil {
-		logger.Warning("core apply failed: ", err)
+		logger.Warning("core apply failed: ", coreApplyErrorSummary(err))
 	}
 	return CoreApplyResultOf(handle.Version)
 }
@@ -523,9 +621,11 @@ func CoreApplyResultOf(version uint64) CoreApplyResult {
 	}
 	state, err := loadCoreApplyStateTx(db, false)
 	if err != nil {
-		return CoreApplyResult{Version: version, State: "unknown", Error: err.Error()}
+		return CoreApplyResult{Version: version, State: "unknown", Error: "core apply state unreadable"}
 	}
 	result := CoreApplyResult{Version: version, AppliedVersion: state.Applied, Pending: len(state.Pending)}
+	found := false
+	isPending := false
 	for _, task := range state.Pending {
 		if task.Version == version {
 			result.Attempts = task.Attempts
@@ -535,22 +635,40 @@ func CoreApplyResultOf(version uint64) CoreApplyResult {
 			} else {
 				result.State = "pending"
 			}
-			return result
+			found = true
+			isPending = true
+			break
 		}
 	}
-	for i := len(state.Outcomes) - 1; i >= 0; i-- {
-		if state.Outcomes[i].Version == version {
-			result.State = state.Outcomes[i].State
-			result.Attempts = state.Outcomes[i].Attempts
-			result.Error = state.Outcomes[i].Error
-			return result
+	if !found {
+		for i := len(state.Outcomes) - 1; i >= 0; i-- {
+			if state.Outcomes[i].Version == version {
+				result.State = state.Outcomes[i].State
+				result.Attempts = state.Outcomes[i].Attempts
+				result.Error = state.Outcomes[i].Error
+				found = true
+				break
+			}
 		}
 	}
-	if version <= state.Applied {
-		result.State = "applied"
-		return result
+	if !found {
+		if version <= state.Applied {
+			result.State = "applied"
+		} else {
+			result.State = "unknown"
+		}
 	}
-	result.State = "unknown"
+	if isPending {
+		if attempts, msg, ok := coreApplyMemFailureOf(version); ok {
+			result.State = "failed"
+			if attempts > result.Attempts {
+				result.Attempts = attempts
+			}
+			if result.Error == "" {
+				result.Error = msg
+			}
+		}
+	}
 	return result
 }
 
@@ -597,6 +715,7 @@ func RetryCoreApply() (CoreApplyResult, error) {
 			}
 			state.Pending[i].Attempts = 0
 			state.Pending[i].LastError = ""
+			clearCoreApplyMemFailureVersion(state.Pending[i].Version)
 			setCoreApplyOutcome(&state, state.Pending[i].Version, "pending", 0, "")
 		}
 	}
@@ -610,8 +729,11 @@ func RetryCoreApply() (CoreApplyResult, error) {
 		return CoreApplyResult{}, err
 	}
 	coreCommitMu.Unlock()
+	resetCoreApplyPrepareFailures()
 	if err := applyPendingCore(); err != nil {
-		logger.Warning("core apply retry failed: ", err)
+		summary := coreApplyErrorSummary(err)
+		logger.Warning("core apply retry failed: ", summary)
+		return CoreApplyResultOf(retryVersion), errors.New(summary)
 	}
 	return CoreApplyResultOf(retryVersion), nil
 }
@@ -684,6 +806,73 @@ func loadClientIdentitiesTx(tx *gorm.DB) (map[string]uint64, error) {
 	return identities, nil
 }
 
+func chunkUintIDs(ids []uint) [][]uint {
+	if len(ids) == 0 {
+		return nil
+	}
+	chunks := make([][]uint, 0, (len(ids)+coreApplyQueryChunk-1)/coreApplyQueryChunk)
+	for start := 0; start < len(ids); start += coreApplyQueryChunk {
+		end := start + coreApplyQueryChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunks = append(chunks, ids[start:end])
+	}
+	return chunks
+}
+
+func loadInboundsByIDsTx(tx *gorm.DB, ids []uint) ([]*model.Inbound, error) {
+	ids = normalizeUintList(ids)
+	rows := make([]*model.Inbound, 0, len(ids))
+	for _, chunk := range chunkUintIDs(ids) {
+		var batch []*model.Inbound
+		if err := tx.Model(model.Inbound{}).Preload("Tls").Where("id in ?", chunk).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		rows = append(rows, batch...)
+	}
+	return rows, nil
+}
+
+func loadOutboundsByIDsTx(tx *gorm.DB, ids []uint) ([]*model.Outbound, error) {
+	ids = normalizeUintList(ids)
+	rows := make([]*model.Outbound, 0, len(ids))
+	for _, chunk := range chunkUintIDs(ids) {
+		var batch []*model.Outbound
+		if err := tx.Where("id in ?", chunk).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		rows = append(rows, batch...)
+	}
+	return rows, nil
+}
+
+func loadEndpointsByIDsTx(tx *gorm.DB, ids []uint) ([]*model.Endpoint, error) {
+	ids = normalizeUintList(ids)
+	rows := make([]*model.Endpoint, 0, len(ids))
+	for _, chunk := range chunkUintIDs(ids) {
+		var batch []*model.Endpoint
+		if err := tx.Where("id in ?", chunk).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		rows = append(rows, batch...)
+	}
+	return rows, nil
+}
+
+func loadServicesByIDsTx(tx *gorm.DB, ids []uint) ([]*model.Service, error) {
+	ids = normalizeUintList(ids)
+	rows := make([]*model.Service, 0, len(ids))
+	for _, chunk := range chunkUintIDs(ids) {
+		var batch []*model.Service
+		if err := tx.Model(model.Service{}).Preload("Tls").Where("id in ?", chunk).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		rows = append(rows, batch...)
+	}
+	return rows, nil
+}
+
 func loadIPOptionsTx(tx *gorm.DB) (int, int, bool) {
 	ipv4Prefix, ipv6Prefix := 32, 64
 	if value, found, err := readSettingValueTx(tx, "ipv4Prefix"); err == nil && found {
@@ -706,14 +895,14 @@ func loadIPOptionsTx(tx *gorm.DB) (int, int, bool) {
 }
 
 type preparedInbound struct {
-	ID        uint
-	Tag       string
-	Enabled   bool
-	Config    []byte
-	KeepNames map[string]struct{}
-	Upsert    bool
-	Restart   bool
-	UsersOnly bool
+	ID         uint
+	Tag        string
+	Enabled    bool
+	Config     []byte
+	KeepNames  map[string]struct{}
+	Upsert     bool
+	Restart    bool
+	NeedsUsers bool
 }
 
 type preparedResource struct {
@@ -759,26 +948,51 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 	if len(state.Pending) == 0 {
 		return prepared, nil
 	}
+	if coreApplyPendingCapped(state.Pending) {
+		return prepared, nil
+	}
 	prepared.Request = unionPendingRequest(state.Pending)
 	req := prepared.Request
-	prepared.Identities, err = loadClientIdentitiesTx(tx)
-	if err != nil {
-		return nil, err
+	// Only identity-affecting work loads the complete name->id snapshot.
+	if req.IdentityChanged || req.ReloadConfig {
+		prepared.Identities, err = loadClientIdentitiesTx(tx)
+		if err != nil {
+			return prepared, err
+		}
 	}
 	if req.ReloadConfig {
 		raw, err := (&ConfigService{}).getConfigFromDB(tx, "")
 		if err != nil {
-			return nil, err
+			return prepared, err
 		}
 		prepared.FullConfig = append([]byte(nil), (*raw)...)
+		prepared.Limits, err = (&ClientService{}).GetMaxConnsMap(tx)
+		if err != nil {
+			return prepared, err
+		}
+		prepared.Rates, err = SyncEffectiveUserRates(tx)
+		if err != nil {
+			return prepared, err
+		}
+		prepared.IPLimits, err = (&ClientService{}).GetIPLimitMap(tx)
+		if err != nil {
+			return prepared, err
+		}
+		prepared.IPv4Prefix, prepared.IPv6Prefix, prepared.DryRun = loadIPOptionsTx(tx)
+		prepared.Policies, err = (&InboundService{}).GetProxyProtocolPolicies(tx)
+		if err != nil {
+			return prepared, err
+		}
 	}
 	// Inbounds: structural upserts, restarts and user updates, each rendered
-	// from this same committed snapshot and deduplicated by inbound id.
+	// from this same committed snapshot and deduplicated by inbound id. These
+	// are prepared even for ReloadConfig so a failed reload can still revoke
+	// users in the same pending round.
 	inboundIDs := normalizeUintList(append(append(append([]uint{}, req.InboundIDs...), req.InboundUpsertIDs...), req.RestartInboundIDs...))
 	if len(inboundIDs) > 0 {
-		var rows []*model.Inbound
-		if err := tx.Model(model.Inbound{}).Preload("Tls").Where("id in ?", inboundIDs).Find(&rows).Error; err != nil {
-			return nil, err
+		rows, err := loadInboundsByIDsTx(tx, inboundIDs)
+		if err != nil {
+			return prepared, err
 		}
 		byID := make(map[uint]*model.Inbound, len(rows))
 		for _, row := range rows {
@@ -795,87 +1009,88 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 			item := preparedInbound{ID: id, Tag: row.Tag, Enabled: row.Enable}
 			item.Upsert = upsertSet[id]
 			item.Restart = restartSet[id]
-			item.UsersOnly = userSet[id] && !item.Upsert && !item.Restart && row.Enable
+			item.NeedsUsers = userSet[id]
 			if row.Enable {
 				rendered, err := (&InboundService{}).renderInboundConfig(tx, row)
 				if err != nil {
-					return nil, err
+					return prepared, err
 				}
 				item.Config = rendered
 				keep, err := (&InboundService{}).enabledClientNames(tx, row.Id)
 				if err != nil {
-					return nil, err
+					return prepared, err
 				}
 				item.KeepNames = keep
 			}
 			prepared.Inbounds = append(prepared.Inbounds, item)
 		}
 	}
-	// Outbounds / endpoints / services upserts.
-	if len(req.OutboundUpsertIDs) > 0 {
-		var rows []*model.Outbound
-		if err := tx.Where("id in ?", req.OutboundUpsertIDs).Find(&rows).Error; err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			encoded, err := row.MarshalJSON()
+	if !req.ReloadConfig {
+		if len(req.OutboundUpsertIDs) > 0 {
+			rows, err := loadOutboundsByIDsTx(tx, req.OutboundUpsertIDs)
 			if err != nil {
-				return nil, err
+				return prepared, err
 			}
-			prepared.Outbounds = append(prepared.Outbounds, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded})
+			for _, row := range rows {
+				encoded, err := row.MarshalJSON()
+				if err != nil {
+					return prepared, err
+				}
+				prepared.Outbounds = append(prepared.Outbounds, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded})
+			}
 		}
-	}
-	if len(req.EndpointUpsertIDs) > 0 {
-		var rows []*model.Endpoint
-		if err := tx.Where("id in ?", req.EndpointUpsertIDs).Find(&rows).Error; err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			encoded, err := row.MarshalJSON()
+		if len(req.EndpointUpsertIDs) > 0 {
+			rows, err := loadEndpointsByIDsTx(tx, req.EndpointUpsertIDs)
 			if err != nil {
-				return nil, err
+				return prepared, err
 			}
-			prepared.Endpoints = append(prepared.Endpoints, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded})
-		}
-	}
-	serviceIDs := normalizeUintList(append(append([]uint{}, req.ServiceUpsertIDs...), req.RestartServiceIDs...))
-	if len(serviceIDs) > 0 {
-		var rows []*model.Service
-		if err := tx.Model(model.Service{}).Preload("Tls").Where("id in ?", serviceIDs).Find(&rows).Error; err != nil {
-			return nil, err
-		}
-		upsertSet := toUintSet(req.ServiceUpsertIDs)
-		restartSet := toUintSet(req.RestartServiceIDs)
-		for _, row := range rows {
-			if !upsertSet[row.Id] && !restartSet[row.Id] {
-				continue
+			for _, row := range rows {
+				encoded, err := row.MarshalJSON()
+				if err != nil {
+					return prepared, err
+				}
+				prepared.Endpoints = append(prepared.Endpoints, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded})
 			}
-			encoded, err := row.MarshalJSON()
+		}
+		serviceIDs := normalizeUintList(append(append([]uint{}, req.ServiceUpsertIDs...), req.RestartServiceIDs...))
+		if len(serviceIDs) > 0 {
+			rows, err := loadServicesByIDsTx(tx, serviceIDs)
 			if err != nil {
-				return nil, err
+				return prepared, err
 			}
-			prepared.Services = append(prepared.Services, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded, Restart: restartSet[row.Id]})
+			upsertSet := toUintSet(req.ServiceUpsertIDs)
+			restartSet := toUintSet(req.RestartServiceIDs)
+			for _, row := range rows {
+				if !upsertSet[row.Id] && !restartSet[row.Id] {
+					continue
+				}
+				encoded, err := row.MarshalJSON()
+				if err != nil {
+					return prepared, err
+				}
+				prepared.Services = append(prepared.Services, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded, Restart: restartSet[row.Id]})
+			}
 		}
-	}
-	if req.SyncLimits || req.ReloadConfig {
-		prepared.Limits, err = (&ClientService{}).GetMaxConnsMap(tx)
-		if err != nil {
-			return nil, err
+		if req.SyncLimits {
+			prepared.Limits, err = (&ClientService{}).GetMaxConnsMap(tx)
+			if err != nil {
+				return prepared, err
+			}
+			prepared.Rates, err = SyncEffectiveUserRates(tx)
+			if err != nil {
+				return prepared, err
+			}
+			prepared.IPLimits, err = (&ClientService{}).GetIPLimitMap(tx)
+			if err != nil {
+				return prepared, err
+			}
+			prepared.IPv4Prefix, prepared.IPv6Prefix, prepared.DryRun = loadIPOptionsTx(tx)
 		}
-		prepared.Rates, err = SyncEffectiveUserRates(tx)
-		if err != nil {
-			return nil, err
-		}
-		prepared.IPLimits, err = (&ClientService{}).GetIPLimitMap(tx)
-		if err != nil {
-			return nil, err
-		}
-		prepared.IPv4Prefix, prepared.IPv6Prefix, prepared.DryRun = loadIPOptionsTx(tx)
-	}
-	if req.SyncProxyPolicies || req.ReloadConfig || len(req.InboundUpsertIDs) > 0 || len(req.InboundRemovals) > 0 {
-		prepared.Policies, err = (&InboundService{}).GetProxyProtocolPolicies(tx)
-		if err != nil {
-			return nil, err
+		if req.SyncProxyPolicies || len(req.InboundUpsertIDs) > 0 || len(req.InboundRemovals) > 0 {
+			prepared.Policies, err = (&InboundService{}).GetProxyProtocolPolicies(tx)
+			if err != nil {
+				return prepared, err
+			}
 		}
 	}
 	return prepared, nil
@@ -897,10 +1112,22 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 		return nil
 	}
 	vc := validationCore()
+	if req.ReloadConfig {
+		raw, err := (&ConfigService{}).getConfigFromDB(tx, "")
+		if err != nil {
+			return common.NewError("configuration rejected: invalid core config")
+		}
+		if err := vc.ValidateConfig(*raw); err != nil {
+			return common.NewError("configuration rejected: invalid core config")
+		}
+		// Full config validation already covers inbounds/outbounds/endpoints/
+		// services; do not query/render them a second time.
+		return nil
+	}
 	inboundIDs := normalizeUintList(append(append(append([]uint{}, req.InboundIDs...), req.InboundUpsertIDs...), req.RestartInboundIDs...))
 	if len(inboundIDs) > 0 {
-		var rows []*model.Inbound
-		if err := tx.Model(model.Inbound{}).Preload("Tls").Where("id in ?", inboundIDs).Find(&rows).Error; err != nil {
+		rows, err := loadInboundsByIDsTx(tx, inboundIDs)
+		if err != nil {
 			return err
 		}
 		for _, row := range rows {
@@ -909,16 +1136,16 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 			}
 			config, err := (&InboundService{}).renderInboundConfig(tx, row)
 			if err != nil {
-				return err
+				return common.NewErrorf("invalid inbound %q: configuration rejected", row.Tag)
 			}
 			if err := vc.ValidateInboundConfig(config); err != nil {
-				return common.NewErrorf("invalid inbound %q: %v", row.Tag, err)
+				return common.NewErrorf("invalid inbound %q: configuration rejected", row.Tag)
 			}
 		}
 	}
 	if len(req.OutboundUpsertIDs) > 0 {
-		var rows []*model.Outbound
-		if err := tx.Where("id in ?", req.OutboundUpsertIDs).Find(&rows).Error; err != nil {
+		rows, err := loadOutboundsByIDsTx(tx, req.OutboundUpsertIDs)
+		if err != nil {
 			return err
 		}
 		for _, row := range rows {
@@ -927,13 +1154,13 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 				return err
 			}
 			if err := vc.ValidateOutbound(encoded); err != nil {
-				return common.NewErrorf("invalid outbound %q: %v", row.Tag, err)
+				return common.NewErrorf("invalid outbound %q: configuration rejected", row.Tag)
 			}
 		}
 	}
 	if len(req.EndpointUpsertIDs) > 0 {
-		var rows []*model.Endpoint
-		if err := tx.Where("id in ?", req.EndpointUpsertIDs).Find(&rows).Error; err != nil {
+		rows, err := loadEndpointsByIDsTx(tx, req.EndpointUpsertIDs)
+		if err != nil {
 			return err
 		}
 		for _, row := range rows {
@@ -942,14 +1169,14 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 				return err
 			}
 			if err := vc.ValidateEndpointConfig(encoded); err != nil {
-				return common.NewErrorf("invalid endpoint %q: %v", row.Tag, err)
+				return common.NewErrorf("invalid endpoint %q: configuration rejected", row.Tag)
 			}
 		}
 	}
 	serviceIDs := normalizeUintList(append(append([]uint{}, req.ServiceUpsertIDs...), req.RestartServiceIDs...))
 	if len(serviceIDs) > 0 {
-		var rows []*model.Service
-		if err := tx.Model(model.Service{}).Preload("Tls").Where("id in ?", serviceIDs).Find(&rows).Error; err != nil {
+		rows, err := loadServicesByIDsTx(tx, serviceIDs)
+		if err != nil {
 			return err
 		}
 		for _, row := range rows {
@@ -958,20 +1185,143 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 				return err
 			}
 			if err := vc.ValidateServiceConfig(encoded); err != nil {
-				return common.NewErrorf("invalid service %q: %v", row.Tag, err)
+				return common.NewErrorf("invalid service %q: configuration rejected", row.Tag)
 			}
 		}
 	}
-	if req.ReloadConfig {
-		raw, err := (&ConfigService{}).getConfigFromDB(tx, "")
-		if err != nil {
-			return err
+	return nil
+}
+
+type coreApplyMemFailure struct {
+	Attempts int
+	Error    string
+}
+
+var (
+	coreApplyMemMu       sync.Mutex
+	coreApplyMemFailures = make(map[uint64]coreApplyMemFailure)
+)
+
+func coreApplyErrorSummary(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(text, "revoke") || strings.Contains(text, "auth generation") || strings.Contains(text, "auth-gen"):
+		return "inbound auth revoke failed"
+	case strings.Contains(text, "inbound"):
+		return "inbound apply failed"
+	case strings.Contains(text, "outbound"):
+		return "outbound apply failed"
+	case strings.Contains(text, "endpoint"):
+		return "endpoint apply failed"
+	case strings.Contains(text, "service"):
+		return "service apply failed"
+	case strings.Contains(text, "reload") || strings.Contains(text, "config") || strings.Contains(text, "unmarshal"):
+		return "config apply failed"
+	case strings.Contains(text, "limit") || strings.Contains(text, "rate"):
+		return "limit apply failed"
+	case strings.Contains(text, "state") || strings.Contains(text, "duplicate"):
+		return "core apply state error"
+	default:
+		return "core apply failed"
+	}
+}
+
+func coreApplyMemFailureOf(version uint64) (int, string, bool) {
+	coreApplyMemMu.Lock()
+	defer coreApplyMemMu.Unlock()
+	f, ok := coreApplyMemFailures[version]
+	return f.Attempts, f.Error, ok
+}
+
+func rememberCoreApplyFailure(tasks []coreApplyTask, version uint64, summary string) {
+	coreApplyMemMu.Lock()
+	defer coreApplyMemMu.Unlock()
+	for _, task := range tasks {
+		if task.Version > version {
+			continue
 		}
-		if err := vc.ValidateConfig(*raw); err != nil {
-			return common.NewErrorf("invalid config: %v", err)
+		attempts := task.Attempts
+		if current, ok := coreApplyMemFailures[task.Version]; ok && current.Attempts > attempts {
+			attempts = current.Attempts
+		}
+		if attempts < maxCoreApplyTries {
+			attempts++
+		}
+		coreApplyMemFailures[task.Version] = coreApplyMemFailure{Attempts: attempts, Error: summary}
+	}
+}
+
+func pruneCoreApplyMemFailures(pending []coreApplyTask) {
+	valid := make(map[uint64]struct{}, len(pending))
+	for _, task := range pending {
+		valid[task.Version] = struct{}{}
+	}
+	coreApplyMemMu.Lock()
+	defer coreApplyMemMu.Unlock()
+	for version := range coreApplyMemFailures {
+		if _, ok := valid[version]; !ok {
+			delete(coreApplyMemFailures, version)
 		}
 	}
-	return nil
+}
+
+func clearCoreApplyMemFailures(upTo uint64) {
+	coreApplyMemMu.Lock()
+	defer coreApplyMemMu.Unlock()
+	for version := range coreApplyMemFailures {
+		if version <= upTo {
+			delete(coreApplyMemFailures, version)
+		}
+	}
+}
+
+func clearCoreApplyMemFailureVersion(version uint64) {
+	coreApplyMemMu.Lock()
+	defer coreApplyMemMu.Unlock()
+	delete(coreApplyMemFailures, version)
+}
+
+var (
+	coreApplyPrepareMu       sync.Mutex
+	coreApplyPrepareFailures int
+)
+
+func coreApplyPrepareFailureCapped() bool {
+	coreApplyPrepareMu.Lock()
+	defer coreApplyPrepareMu.Unlock()
+	return coreApplyPrepareFailures >= maxCoreApplyTries
+}
+
+func rememberCoreApplyPrepareFailure() int {
+	coreApplyPrepareMu.Lock()
+	defer coreApplyPrepareMu.Unlock()
+	coreApplyPrepareFailures++
+	return coreApplyPrepareFailures
+}
+
+func resetCoreApplyPrepareFailures() {
+	coreApplyPrepareMu.Lock()
+	coreApplyPrepareFailures = 0
+	coreApplyPrepareMu.Unlock()
+}
+
+func coreApplyPendingCapped(tasks []coreApplyTask) bool {
+	if len(tasks) == 0 {
+		return false
+	}
+	for _, task := range tasks {
+		attempts := task.Attempts
+		if memAttempts, _, ok := coreApplyMemFailureOf(task.Version); ok && memAttempts > attempts {
+			attempts = memAttempts
+		}
+		if attempts < maxCoreApplyTries {
+			return false
+		}
+	}
+	return true
 }
 
 func coreApplyFault(version uint64, kind string, target string) error {
@@ -1005,12 +1355,32 @@ func applyPendingCoreLocked() error {
 	if !corePtr.IsRunning() {
 		return nil
 	}
+	if coreApplyPrepareFailureCapped() {
+		return nil
+	}
 	const maxRounds = 16
 	for round := 0; round < maxRounds; round++ {
 		prepared, err := loadPreparedCoreApply()
 		if err != nil {
-			return err
+			summary := coreApplyErrorSummary(err)
+			if prepared != nil && prepared.State.Version > 0 {
+				rememberCoreApplyFailure(prepared.State.Pending, prepared.State.Version, summary)
+				if recErr := recordCoreApplyFailure(prepared.State.Version, summary); recErr != nil {
+					logger.Warning("unable to persist core apply failure state: ", coreApplyErrorSummary(recErr))
+					return fmt.Errorf("%s; failure state not persisted", summary)
+				}
+				return errors.New(summary)
+			}
+			attempts := rememberCoreApplyPrepareFailure()
+			if attempts >= maxCoreApplyTries {
+				logger.Warning("core apply prepare failed repeatedly; automatic retries paused until retry or a new version")
+			} else {
+				logger.Warning("core apply prepare failed: ", summary)
+			}
+			return errors.New(summary)
 		}
+		resetCoreApplyPrepareFailures()
+		pruneCoreApplyMemFailures(prepared.State.Pending)
 		if len(prepared.State.Pending) == 0 {
 			if prepared.State.Applied < prepared.State.Version {
 				if err := markCoreApplyNoPending(prepared.State.Version); err != nil {
@@ -1019,24 +1389,23 @@ func applyPendingCoreLocked() error {
 			}
 			return nil
 		}
-		allCapped := true
-		for _, task := range prepared.State.Pending {
-			if task.Attempts < maxCoreApplyTries {
-				allCapped = false
-				break
-			}
-		}
-		if allCapped {
+		if coreApplyPendingCapped(prepared.State.Pending) {
 			return nil
 		}
 		maxVersion := prepared.State.Version
 		if err := applyPreparedLocked(prepared, maxVersion); err != nil {
-			recordCoreApplyFailure(prepared.State, maxVersion, err)
-			return err
+			summary := coreApplyErrorSummary(err)
+			rememberCoreApplyFailure(prepared.State.Pending, maxVersion, summary)
+			if recErr := recordCoreApplyFailure(maxVersion, summary); recErr != nil {
+				logger.Warning("unable to persist core apply failure state: ", coreApplyErrorSummary(recErr))
+				return fmt.Errorf("%s; failure state not persisted", summary)
+			}
+			return errors.New(summary)
 		}
 		if err := markCoreApplyApplied(maxVersion); err != nil {
 			return err
 		}
+		clearCoreApplyMemFailures(maxVersion)
 	}
 	return nil
 }
@@ -1045,23 +1414,51 @@ func inMaintenanceSafe() bool {
 	return (&ConfigService{}).inMaintenance()
 }
 
-func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
-	req := prepared.Request
-	if req.ReloadConfig {
-		if err := coreApplyFault(version, "reload_config", ""); err != nil {
-			return err
+func closeStaleInboundUsers(tag string, keep map[string]struct{}) {
+	if corePtr == nil {
+		return
+	}
+	if box := corePtr.GetInstance(); box != nil && box.SessionTracker() != nil {
+		box.SessionTracker().CloseByInboundUsers(tag, keep)
+	}
+	corePtr.CloseInboundUserSessions(tag, keep)
+}
+
+// closeRevokedClientSessions permanently revokes routed connections and
+// protocol carriers for the listed stable client ids through the narrow
+// SessionIndexService batch entry. It only closes sessions/carriers captured
+// with a revoked ClientID; same-name new ids, unmanaged sessions and still
+// authorized ids are untouched. Name-only protocols (AnyTLS/external) remain a
+// documented boundary and are never approximated with a global name kick.
+func closeRevokedClientSessions(version uint64, revokedIDs map[uint64]struct{}) error {
+	if corePtr == nil || len(revokedIDs) == 0 {
+		return nil
+	}
+	ids := make([]uint64, 0, len(revokedIDs))
+	for id := range revokedIDs {
+		if id != 0 {
+			ids = append(ids, id)
 		}
-		return restartCoreFromPrepared(prepared)
 	}
-	if req.IdentityChanged {
-		corePtr.SetClientIdentities(prepared.Identities)
+	if len(ids) == 0 {
+		return nil
 	}
-	// --- structural inbounds: removals first (revocation/delete), then
-	// upserts/restarts rebuilt from the committed snapshot.
-	inboundByID := make(map[uint]preparedInbound, len(prepared.Inbounds))
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	hookErr := coreApplyFault(version, "revoke_client_sessions", "")
+	_, revokeErr := (&SessionIndexService{}).RevokeClientSessions(ids)
+	return errors.Join(hookErr, revokeErr)
+}
+
+// applyInboundRevocationPhasesLocked applies structural inbound removals,
+// upserts/restarts and per-inbound user updates, then revokes the stable ids.
+// A failed upsert/restart still falls back to applying the user list update for
+// that inbound (so a merged client revocation is never skipped by a structural
+// failure), and all inbounds continue independently.
+func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uint64, revokedIDs map[uint64]struct{}) []error {
+	req := prepared.Request
+	var errs []error
 	enabledTags := make(map[string]bool)
 	for _, item := range prepared.Inbounds {
-		inboundByID[item.ID] = item
 		if item.Enabled && (item.Upsert || item.Restart) {
 			enabledTags[item.Tag] = true
 		}
@@ -1071,15 +1468,18 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 			continue
 		}
 		if err := coreApplyFault(version, "inbound_remove", tag); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if err := corePtr.RemoveInbound(tag); err != nil && !errors.Is(err, os.ErrInvalid) {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if box := corePtr.GetInstance(); box != nil && box.SessionTracker() != nil {
 			box.SessionTracker().CloseByInbound(tag)
 		}
 	}
+	structuralDone := make(map[uint]bool)
 	for _, item := range prepared.Inbounds {
 		if !item.Upsert && !item.Restart {
 			continue
@@ -1089,10 +1489,12 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 			kind = "inbound_restart"
 		}
 		if err := coreApplyFault(version, kind, item.Tag); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if err := corePtr.RemoveInbound(item.Tag); err != nil && !errors.Is(err, os.ErrInvalid) {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		box := corePtr.GetInstance()
 		if item.Restart && box != nil && box.SessionTracker() != nil {
@@ -1102,59 +1504,131 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 			if box != nil && box.SessionTracker() != nil {
 				box.SessionTracker().CloseByInbound(item.Tag)
 			}
+			structuralDone[item.ID] = true
 			continue
 		}
 		if err := corePtr.AddInbound(item.Config); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
+		}
+		if item.Upsert {
+			closeStaleInboundUsers(item.Tag, item.KeepNames)
+		}
+		structuralDone[item.ID] = true
+	}
+	for _, item := range prepared.Inbounds {
+		if !item.NeedsUsers || structuralDone[item.ID] {
+			continue
+		}
+		if err := applyInboundUsersLocked(prepared, item, version); err != nil {
+			errs = append(errs, err)
+			continue
 		}
 	}
+	if err := closeRevokedClientSessions(version, revokedIDs); err != nil {
+		errs = append(errs, err)
+	}
+	return errs
+}
 
-	// --- outbounds / endpoints / services
+func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
+	req := prepared.Request
+	var errs []error
+	revokedIDs := make(map[uint64]struct{})
+	for _, id := range req.RevokeClientIDs {
+		if id != 0 {
+			revokedIDs[id] = struct{}{}
+		}
+	}
+	if req.IdentityChanged && corePtr != nil {
+		oldIdentities := corePtr.ClientIdentities()
+		newIDs := make(map[uint64]struct{}, len(prepared.Identities))
+		for _, id := range prepared.Identities {
+			newIDs[id] = struct{}{}
+		}
+		for _, oldID := range oldIdentities {
+			if _, still := newIDs[oldID]; !still && oldID != 0 {
+				revokedIDs[oldID] = struct{}{}
+			}
+		}
+		corePtr.SetClientIdentities(prepared.Identities)
+	}
+	if req.ReloadConfig {
+		var restartErr error
+		if fault := coreApplyFault(version, "reload_config", ""); fault != nil {
+			restartErr = fault
+		} else {
+			restartErr = restartCoreFromPrepared(prepared)
+		}
+		if restartErr == nil {
+			return nil
+		}
+		errs = append(errs, restartErr)
+		// A failed reload before Stop leaves the old core serving old auth
+		// tables; still apply the same-round inbound revocation updates and
+		// stable-id closes. If Stop succeeded and Start failed, the core is
+		// down (no old credentials served) and fallback is unnecessary.
+		if corePtr != nil && corePtr.IsRunning() {
+			errs = append(errs, applyInboundRevocationPhasesLocked(prepared, version, revokedIDs)...)
+		}
+		return errors.Join(errs...)
+	}
+
+	errs = append(errs, applyInboundRevocationPhasesLocked(prepared, version, revokedIDs)...)
+
+	// --- outbounds / endpoints / services: independent operations; one
+	// failure is recorded and the rest still reconcile.
 	for _, tag := range req.OutboundRemovals {
 		if err := coreApplyFault(version, "outbound_remove", tag); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if err := corePtr.RemoveOutbound(tag); err != nil && !errors.Is(err, os.ErrInvalid) {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	for _, item := range prepared.Outbounds {
 		if err := coreApplyFault(version, "outbound_upsert", item.Tag); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
-		// Remove first so a retry after a partial apply is idempotent.
 		if err := corePtr.RemoveOutbound(item.Tag); err != nil && !errors.Is(err, os.ErrInvalid) {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if err := corePtr.AddOutbound(item.Config); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	for _, tag := range req.EndpointRemovals {
 		if err := coreApplyFault(version, "endpoint_remove", tag); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if err := corePtr.RemoveEndpoint(tag); err != nil && !errors.Is(err, os.ErrInvalid) {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	for _, item := range prepared.Endpoints {
 		if err := coreApplyFault(version, "endpoint_upsert", item.Tag); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if err := corePtr.RemoveEndpoint(item.Tag); err != nil && !errors.Is(err, os.ErrInvalid) {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if err := corePtr.AddEndpoint(item.Config); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	for _, tag := range req.ServiceRemovals {
 		if err := coreApplyFault(version, "service_remove", tag); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if err := corePtr.RemoveService(tag); err != nil && !errors.Is(err, os.ErrInvalid) {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	for _, item := range prepared.Services {
@@ -1163,41 +1637,47 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 			kind = "service_restart"
 		}
 		if err := coreApplyFault(version, kind, item.Tag); err != nil {
-			return err
-		}
-		if err := corePtr.RemoveService(item.Tag); err != nil && !errors.Is(err, os.ErrInvalid) {
-			return err
-		}
-		if err := corePtr.AddService(item.Config); err != nil {
-			return err
-		}
-	}
-
-	// --- in-place inbound user updates (one pass per inbound)
-	for _, item := range prepared.Inbounds {
-		if !item.UsersOnly {
+			errs = append(errs, err)
 			continue
 		}
-		if err := applyInboundUsersLocked(prepared, item, version); err != nil {
-			return err
+		if err := corePtr.RemoveService(item.Tag); err != nil && !errors.Is(err, os.ErrInvalid) {
+			errs = append(errs, err)
+			continue
+		}
+		if err := corePtr.AddService(item.Config); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
-	if req.SyncLimits || req.ReloadConfig {
+	if req.SyncLimits {
 		if err := applyLimitsFromPrepared(prepared); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	if req.SyncProxyPolicies || req.ReloadConfig || len(req.InboundUpsertIDs) > 0 || len(req.InboundRemovals) > 0 {
+	if req.SyncProxyPolicies || len(req.InboundUpsertIDs) > 0 || len(req.InboundRemovals) > 0 {
 		if err := coreApplyFault(version, "proxy_policies", ""); err != nil {
-			return err
+			errs = append(errs, err)
+		} else {
+			corePtr.SetProxyProtocolPolicies(prepared.Policies)
 		}
-		corePtr.SetProxyProtocolPolicies(prepared.Policies)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, version uint64) error {
+	if !item.Enabled {
+		if err := coreApplyFault(version, "inbound_users", item.Tag); err != nil && corePtr == nil {
+			return err
+		}
+		corePtr.CloseInboundUserSessions(item.Tag, nil)
+		if removeErr := corePtr.RemoveInbound(item.Tag); removeErr != nil && !errors.Is(removeErr, os.ErrInvalid) {
+			return removeErr
+		}
+		if box := corePtr.GetInstance(); box != nil && box.SessionTracker() != nil {
+			box.SessionTracker().CloseByInbound(item.Tag)
+		}
+		return nil
+	}
 	var handled bool
 	var err error
 	if fault := coreApplyFault(version, "inbound_users", item.Tag); fault != nil {
@@ -1206,18 +1686,31 @@ func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, 
 		handled, err = corePtr.UpdateInboundUsers(item.Config)
 	}
 	if err == nil && handled {
-		if box := corePtr.GetInstance(); box != nil && box.SessionTracker() != nil {
-			box.SessionTracker().CloseByInboundUsers(item.Tag, item.KeepNames)
+		// Auth-table switch succeeded; retire invalidation generations and
+		// close their carriers/routed sessions before any name-based cleanup.
+		// A failure is observable and leaves the pending task failed so a
+		// bounded retry calls this again; the protocol keeps its pending stale
+		// generations across repeated UpdateUsers so overwrite cannot forget
+		// them. Supported=false (protocols not generation-wired, unhit tag) is
+		// never treated as a per-generation success and never approximated by
+		// name/ClientID kicks.
+		if fault := coreApplyFault(version, "revoke_invalid_auth", item.Tag); fault != nil {
+			return fault
 		}
-		corePtr.CloseInboundUserSessions(item.Tag, item.KeepNames)
+		revokeResult, revokeErr := corePtr.RevokeInvalidInboundAuth(item.Tag)
+		if revokeErr != nil {
+			return fmt.Errorf("inbound %s auth generation revoke failed: %w", item.Tag, revokeErr)
+		}
+		if coreApplyRevokeResultHook != nil {
+			coreApplyRevokeResultHook(item.Tag, revokeResult)
+		}
+		closeStaleInboundUsers(item.Tag, item.KeepNames)
 		return nil
 	}
 	// In-place update failed or the protocol has no in-place path. A failed
 	// in-place update must not leave old credentials authenticated: rebuild
 	// the inbound from the committed snapshot, and if that also fails take the
-	// listener down and cut its sessions before reporting failure.
-	// Kick protocol-level sessions for revoked users while the inbound is
-	// still reachable, then take the listener down.
+	// listener down and cut its revoked sessions before reporting failure.
 	corePtr.CloseInboundUserSessions(item.Tag, item.KeepNames)
 	if removeErr := corePtr.RemoveInbound(item.Tag); removeErr != nil && !errors.Is(removeErr, os.ErrInvalid) {
 		return removeErr
@@ -1228,9 +1721,6 @@ func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, 
 		// inbound keep their established long connections while the listener
 		// is down (no new authentication until rebuild succeeds).
 		box.SessionTracker().CloseByInboundUsers(item.Tag, item.KeepNames)
-	}
-	if !item.Enabled {
-		return nil
 	}
 	if fallbackErr := coreApplyFault(version, "inbound_rebuild_add", item.Tag); fallbackErr != nil {
 		return fallbackErr
@@ -1349,45 +1839,55 @@ func markCoreApplyApplied(version uint64) error {
 		tx.Rollback()
 		return err
 	}
-	return tx.Commit().Error
+	if err := tx.Commit().Error; err != nil {
+		return err
+	}
+	clearCoreApplyMemFailures(version)
+	return nil
 }
 
-func recordCoreApplyFailure(state coreApplyState, version uint64, cause error) {
-	if cause == nil {
-		return
+func recordCoreApplyFailure(version uint64, summary string) error {
+	if summary == "" {
+		summary = "core apply failed"
 	}
 	coreCommitMu.Lock()
 	defer coreCommitMu.Unlock()
 	db := database.GetDB()
 	if db == nil {
-		return
+		return common.NewError("database is not initialized")
 	}
 	tx := db.Begin()
 	if tx.Error != nil {
-		return
+		return tx.Error
 	}
 	latest, err := loadCoreApplyStateTx(tx, true)
 	if err != nil {
 		tx.Rollback()
-		return
+		return err
 	}
-	msg := cause.Error()
 	for i := range latest.Pending {
 		if latest.Pending[i].Version <= version {
 			if latest.Pending[i].Attempts < maxCoreApplyTries {
 				latest.Pending[i].Attempts++
 			}
-			latest.Pending[i].LastError = msg
-			setCoreApplyOutcome(&latest, latest.Pending[i].Version, "failed", latest.Pending[i].Attempts, msg)
+			latest.Pending[i].LastError = summary
+			setCoreApplyOutcome(&latest, latest.Pending[i].Version, "failed", latest.Pending[i].Attempts, summary)
+		}
+	}
+	if coreApplyFailureWriteHook != nil {
+		if err := coreApplyFailureWriteHook(tx); err != nil {
+			tx.Rollback()
+			return err
 		}
 	}
 	if err := saveCoreApplyStateTx(tx, latest); err != nil {
 		tx.Rollback()
-		return
+		return err
 	}
 	if err := tx.Commit().Error; err != nil {
-		return
+		return err
 	}
+	return nil
 }
 
 // loadStartSnapshot reads the base config, rendered effective config,
@@ -1472,56 +1972,71 @@ func publishStartSnapshot(snapshot *coreStartSnapshot) {
 	corePtr.SetProxyProtocolPolicies(snapshot.Policies)
 }
 
-// sanitizeAuditData masks credential fields before storing the audit row. The
-// stored business data itself is never modified.
+// sanitizeAuditData turns a request payload into a minimal, safe audit
+// summary. It keeps only an allowlist of non-secret identifiers/fields and
+// drops credentials, subscription/link URIs, raw sing-box configs, tokens and
+// unknown nested objects; URL-shaped strings are masked and unparsable payloads
+// are reduced to length metadata.
 func sanitizeAuditData(data json.RawMessage) json.RawMessage {
 	if len(data) == 0 {
 		return data
 	}
 	var value interface{}
 	if err := json.Unmarshal(data, &value); err != nil {
-		// Non-JSON payloads are stored as-is (ids/tags/strings).
-		return data
+		summary, _ := json.Marshal(map[string]interface{}{"redacted": true, "bytes": len(data)})
+		return summary
 	}
-	maskSensitive(value)
-	encoded, err := json.Marshal(value)
+	masked := sanitizeAuditValue(value)
+	encoded, err := json.Marshal(masked)
 	if err != nil {
-		return data
+		summary, _ := json.Marshal(map[string]interface{}{"redacted": true, "bytes": len(data)})
+		return summary
 	}
 	return encoded
 }
 
-func isSensitiveAuditKey(key string) bool {
-	lower := strings.ToLower(key)
-	if strings.Contains(lower, "public_key") || strings.Contains(lower, "publickey") {
-		return false
+func isSafeAuditKey(key string) bool {
+	switch strings.ToLower(key) {
+	case "id", "ids", "name", "names", "tag", "tags", "type", "enable", "group",
+		"desc", "remark", "count", "startid", "endid", "idwidth", "prefix",
+		"protocol", "address", "port", "server", "serverport", "volume", "expiry",
+		"maxconns", "iplimit", "upmbps", "downmbps", "inbounds", "inboundids",
+		"inboundtags", "batchid", "action", "dryrun", "valid", "replayed",
+		"batchstatus":
+		return true
 	}
-	for _, token := range []string{"password", "passwd", "secret", "private_key", "privatekey", "auth_str", "userkey", "pre_shared_key", "preshared", "psk", "uuid"} {
-		if strings.Contains(lower, token) {
-			return true
-		}
-	}
-	return lower == "pass"
+	return false
 }
 
-func maskSensitive(value interface{}) {
+func maskAuditString(value string) string {
+	lower := strings.ToLower(strings.TrimSpace(value))
+	if strings.Contains(value, "://") || strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "ss://") || strings.HasPrefix(lower, "vless://") || strings.HasPrefix(lower, "vmess://") || strings.HasPrefix(lower, "trojan://") {
+		return "***"
+	}
+	return value
+}
+
+func sanitizeAuditValue(value interface{}) interface{} {
 	switch typed := value.(type) {
 	case map[string]interface{}:
+		out := make(map[string]interface{}, len(typed))
 		for key, item := range typed {
-			if isSensitiveAuditKey(key) {
-				if _, isString := item.(string); isString {
-					typed[key] = "***"
-					continue
-				}
-				typed[key] = "***"
+			if !isSafeAuditKey(key) {
 				continue
 			}
-			maskSensitive(item)
+			out[key] = sanitizeAuditValue(item)
 		}
+		return out
 	case []interface{}:
-		for _, item := range typed {
-			maskSensitive(item)
+		out := make([]interface{}, len(typed))
+		for i, item := range typed {
+			out[i] = sanitizeAuditValue(item)
 		}
+		return out
+	case string:
+		return maskAuditString(typed)
+	default:
+		return value
 	}
 }
 
@@ -1601,12 +2116,14 @@ func loadClientFingerprints(tx *gorm.DB, ids []uint) (map[uint]clientCoreFingerp
 	if len(ids) == 0 {
 		return out, nil
 	}
-	var rows []model.Client
-	if err := tx.Where("id in ?", ids).Find(&rows).Error; err != nil {
-		return nil, err
-	}
-	for _, row := range rows {
-		out[row.Id] = fingerprintClient(row)
+	for _, chunk := range chunkUintIDs(normalizeUintList(ids)) {
+		var rows []model.Client
+		if err := tx.Where("id in ?", chunk).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			out[row.Id] = fingerprintClient(row)
+		}
 	}
 	return out, nil
 }
