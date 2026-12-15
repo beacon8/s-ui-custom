@@ -854,12 +854,48 @@ var MigrationCommitFunc = func(tx *gorm.DB) error { return tx.Commit().Error }
 // write is either in the safety backup or executed after the restore commits,
 // never silently overwritten. Any error rolls the transaction back and keeps
 // the live data untouched.
+//
+// This legacy entry point has no externally confirmed manifest; callers that
+// previewed/confirmed one specific file must use RestoreBackupConfirmed so a
+// file swapped after the outer confirmation cannot be restored instead.
 func RestoreBackup(path string) (RestoreResult, error) {
+	return restoreBackup(path, nil)
+}
+
+// RestoreBackupConfirmed restores path only if the current file still matches
+// the exact immutable manifest the operator previewed and confirmed. For
+// legacy 16-19 table packages confirmed must be the original legacy manifest
+// (SchemaLayout empty and historical tables/exclusions), not the normalized
+// s-ui-20 manifest generated internally after upgrade. The confirmed manifest
+// is cloned and carried through normalization and the existing reopened-stream
+// validation/import checks, so the single inner validation protects the
+// confirmed content even if the path changes again.
+func RestoreBackupConfirmed(path string, confirmed *BackupManifest) (RestoreResult, error) {
+	if confirmed == nil {
+		return RestoreResult{}, errors.New("confirmed backup manifest is required")
+	}
+	return restoreBackup(path, confirmed)
+}
+
+func restoreBackup(path string, confirmed *BackupManifest) (RestoreResult, error) {
+	var expected *BackupManifest
+	if confirmed != nil {
+		copied := *confirmed
+		copied.Excluded = append([]string(nil), confirmed.Excluded...)
+		copied.Tables = append([]BackupTableInfo(nil), confirmed.Tables...)
+		expected = &copied
+	}
 	manifest, err := InspectBackup(path)
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if err := CheckRestoreCompatibility(manifest); err != nil {
+	if expected != nil && !reflect.DeepEqual(manifest, expected) {
+		return RestoreResult{Manifest: *expected}, errors.New("backup file changed after confirmation; refusing to restore")
+	}
+	if expected == nil {
+		expected = manifest
+	}
+	if err := CheckRestoreCompatibility(expected); err != nil {
 		return RestoreResult{}, err
 	}
 	db := GetDB()
@@ -867,9 +903,9 @@ func RestoreBackup(path string) (RestoreResult, error) {
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	normPath, normManifest, cleanup, err := normalizeLegacyBackup(path, manifest, specs)
+	normPath, normManifest, cleanup, err := normalizeLegacyBackup(path, expected, specs)
 	if err != nil {
-		return RestoreResult{Manifest: *manifest}, err
+		return RestoreResult{Manifest: *expected}, err
 	}
 	if cleanup != nil {
 		defer cleanup()
