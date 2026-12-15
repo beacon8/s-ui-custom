@@ -714,3 +714,56 @@ func ensureNoBoundImplicitDefault(db *gorm.DB, routeRaw json.RawMessage, outboun
 	}
 	return nil
 }
+
+// validateNoBoundImplicitDefaultAfterChange checks the effective outbound
+// order after a pending new/edit/delete when route.final is unset. Any
+// exclusively bound outbound at the head would become sing-box's implicit
+// default for every unbound user, so the change is rejected explicitly.
+// Explicit route.final is never guessed or rewritten here.
+func validateNoBoundImplicitDefaultAfterChange(tx *gorm.DB, removedID uint, updated *model.Outbound) error {
+	final, err := routeFinalFromStoredConfig(tx)
+	if err != nil {
+		return err
+	}
+	if final != "" {
+		return nil
+	}
+	var outbounds []model.Outbound
+	if err := tx.Model(&model.Outbound{}).Scan(&outbounds).Error; err != nil {
+		return err
+	}
+	var first *model.Outbound
+	for i := range outbounds {
+		row := outbounds[i]
+		if removedID != 0 && row.Id == removedID {
+			continue
+		}
+		if updated != nil && row.Id == updated.Id {
+			row = *updated
+		}
+		first = &row
+		break
+	}
+	if first == nil {
+		return nil
+	}
+	bound, err := isBoundOutbound(tx, first.Id)
+	if err != nil {
+		return err
+	}
+	if !bound {
+		return nil
+	}
+	var binding model.ClientEgressBinding
+	owner := ""
+	if err := tx.Where("outbound_id = ?", first.Id).Limit(1).Find(&binding).Error; err == nil && binding.ClientId != 0 {
+		var client model.Client
+		if err := tx.Select("name").First(&client, binding.ClientId).Error; err == nil {
+			owner = client.Name
+		}
+	}
+	if owner != "" {
+		return common.NewErrorf("route.final is unset and the first effective outbound %q would be the implicitly shared default of exclusively bound client %q; set route.final or keep an unbound default outbound", first.Tag, owner)
+	}
+	return common.NewErrorf("route.final is unset and the first effective outbound %q would be an implicitly shared default for an exclusively bound client; set route.final first", first.Tag)
+}

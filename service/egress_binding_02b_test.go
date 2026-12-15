@@ -952,3 +952,99 @@ func TestImportRejectedWhenImplicitDefaultWouldBeBound(t *testing.T) {
 		}
 	})
 }
+
+func TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = core.NewCore()
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		applyImportCore = func() error { return nil }
+		// Default config from GetAllSetting has no route.final; InitDB's direct
+		// outbound is the first unbound outbound.
+		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.80:1080:u:p"), "admin", "implicit-delete", "panel.example")
+		if ierr != nil {
+			t.Fatalf("import: %+v", ierr)
+		}
+		item := res.Items[0]
+		if err := db.Create(&model.Client{Name: "manual-user", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}).Error; err != nil {
+			t.Fatal(err)
+		}
+		// Actual effective config/address page before deletion: direct is first
+		// and unbound; the manual user must resolve to direct, not the bound exit.
+		addrBefore, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{item.ClientName, "manual-user"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if addrBefore.Users[item.ClientName].Reason != OutboundAddressReasonBinding || addrBefore.Users["manual-user"].Outbound != "direct" {
+			t.Fatalf("addresses before = %+v", addrBefore.Users)
+		}
+		// Deleting the unbound first direct outbound would leave the bound
+		// outbound first under unset final -> reject before core/DB side effects.
+		tx := db.Begin()
+		err = (&OutboundService{}).Save(tx, "del", json.RawMessage(`"direct"`))
+		tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "implicitly shared default") && !strings.Contains(err.Error(), "route.final is unset") {
+			t.Fatalf("delete unbound default err = %v, want implicit default rejection", err)
+		}
+		var directStill, boundStill model.Outbound
+		if err := db.Where("tag = ?", "direct").First(&directStill).Error; err != nil {
+			t.Fatalf("direct removed despite rejection: %v", err)
+		}
+		if err := db.Where("tag = ?", item.OutboundTag).First(&boundStill).Error; err != nil {
+			t.Fatalf("bound outbound changed: %v", err)
+		}
+		rawCfg, err := (&ConfigService{}).GetConfig("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(*rawCfg), `"tag":"direct"`) && !strings.Contains(string(*rawCfg), `"tag": "direct"`) {
+			t.Fatalf("effective config lost direct after rejected delete")
+		}
+		// Rename path: editing the bound outbound while it is first with unset
+		// final is rejected; with direct present first, safe rename works
+		// (covered elsewhere). Delete bound itself is also rejected.
+		tx = db.Begin()
+		err = (&OutboundService{}).Save(tx, "del", json.RawMessage(`"`+item.OutboundTag+`"`))
+		tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "exclusively bound") {
+			t.Fatalf("delete bound err = %v", err)
+		}
+		// Explicit route.final to a new unbound outbound makes deleting direct safe.
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "new", json.RawMessage(`{"type":"socks","tag":"manual-default","server":"203.0.2.81","server_port":1080}`)); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		var cfgRow model.Setting
+		db.Where("key = ?", "config").First(&cfgRow)
+		var base map[string]json.RawMessage
+		_ = json.Unmarshal([]byte(cfgRow.Value), &base)
+		var route map[string]json.RawMessage
+		_ = json.Unmarshal(base["route"], &route)
+		route["final"] = json.RawMessage(`"manual-default"`)
+		base["route"], _ = json.Marshal(route)
+		encoded, _ := json.Marshal(base)
+		if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encoded)).Error; err != nil {
+			t.Fatal(err)
+		}
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "del", json.RawMessage(`"direct"`)); err != nil {
+			tx.Rollback()
+			t.Fatalf("delete direct with explicit final: %v", err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		addrAfter, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{item.ClientName, "manual-user"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if addrAfter.Users[item.ClientName].Reason != OutboundAddressReasonBinding || addrAfter.Users["manual-user"].Outbound != "manual-default" {
+			t.Fatalf("addresses after explicit-final delete = %+v", addrAfter.Users)
+		}
+	})
+}

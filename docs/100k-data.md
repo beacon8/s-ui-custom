@@ -204,3 +204,8 @@
 
 - `service/client.go:ClientService.Save`：`new` 拒绝携带非零 `id`（原经 GORM `Save` 会覆盖既有客户并沿用旧绑定/用量，或占用未建 ID）；`edit` 要求非零 id 且不存在的 ID 仍走读取旧行报错，不会转成创建；`addbulk` 在写入前校验批内所有项，任意非零 id 立即整批报错并回滚，混合批不落任何行。合法 `ClientService` 创建（id 缺省/0）、编辑、`ImportService.writeBatch` 的 addbulk/重放与受控迁移/恢复（直接 DB 保留 ID）不经过该创建限制。
 - 双库回归 `TestClientCreateRejectsNonZeroIDAndEditNeverCreates`：覆盖 new 带既有 ID/未使用 ID 拒绝、edit 缺失 ID 不创建、addbulk 混合异常整批回滚、原客户/关联/绑定/配置/用量不变、正常 addbulk 与 edit 仍成功；并复跑 `TestImportBindingsDryRunReplayAndApplyFailure`、`TestImportNodesCreatesNumberedBatch`、`TestImportDryRunWritesNothing` 双库通过。
+
+### V2 双库复现实证返修 2：删除/编辑未绑定默认出口不得让受管出口成为隐式默认（独立提交）
+
+- 新增 `validateNoBoundImplicitDefaultAfterChange` 并在 `OutboundService.Save` 的 `new`/`edit`/`del` 全部路径调用：当 stored config 的 `route.final` 未设置时，模拟变更后的有效出站顺序（与 `GetAllConfig` 同扫描顺序），若首个有效出站为独占绑定出口则明确拒绝（错误列出该 tag 与绑定客户，不猜默认、不自动改 `route.final`）。删除未绑定首个 `direct`、把未绑定/受管出口编辑成首个默认等路径都被拦截；显式设置 `route.final` 后删除安全，实际 `GetConfig` 与地址页展示/解析一致。
+- 双库测试 `TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault`：删首个 direct 被拒且 direct/受管出口/有效配置不变；删绑定出口仍被拒；显式 `route.final=manual-default` 后删除 direct 成功，绑定客户仍走 binding 出口、未绑定用户走 manual-default。

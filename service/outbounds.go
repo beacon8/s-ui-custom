@@ -105,6 +105,13 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			if err = validateManagedOutboundChange(tx, existing, outbound, outbound.Tag != existing.Tag); err != nil {
 				return err
 			}
+			if err = validateNoBoundImplicitDefaultAfterChange(tx, 0, &outbound); err != nil {
+				return err
+			}
+		} else {
+			if err = validateNoBoundImplicitDefaultAfterChange(tx, 0, nil); err != nil {
+				return err
+			}
 		}
 
 		if corePtr != nil && corePtr.IsRunning() {
@@ -152,6 +159,9 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 			if bound > 0 {
 				return common.NewErrorf("outbound %q is exclusively bound to %d client(s); rebind or delete the client before deleting the outbound", tag, bound)
+			}
+			if err = validateNoBoundImplicitDefaultAfterChange(tx, existing.Id, nil); err != nil {
+				return err
 			}
 		}
 		if corePtr != nil && corePtr.IsRunning() {
