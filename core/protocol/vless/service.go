@@ -24,6 +24,16 @@ import (
 	"github.com/gofrs/uuid/v5"
 )
 
+// The wire-facing serverConn/serverPacketConn and request/vision/UDP/mux flow
+// reuse the exported pieces of github.com/sagernet/sing-vmess
+// v0.2.9-0.20261019223527-a0c58542bd9d/vless (ReadRequest, NewVisionConn,
+// vmess.HandleMuxConnection). The upstream Service itself cannot be used as an
+// immutable snapshot here: its NewConnection receiver holds the full user map
+// across a blocked slow-client ReadRequest, pinning one old full table per hot
+// update; this local snapshot is loaded only after ReadRequest completes and
+// lookup returns a value copy, so slow handshakes and long-lived mux carriers
+// never retain an old full auth table.
+
 // authRecord is one immutable effective VLESS credential binding. It is only
 // referenced through the atomically published authSnapshot, never mutated.
 type authRecord struct {
@@ -35,36 +45,32 @@ type authSnapshot struct {
 	byUUID map[[16]byte]authRecord
 }
 
-// authBindingKey is the credential content that determines whether an existing
-// auth generation can be reused. Display name is deliberately excluded: it is
-// not a credential and rename preserves the same authenticated generation.
-// Effective normalized UUID is the snapshot map key; ClientID and flow are the
-// other effective auth semantics for that credential.
-type authBindingKey struct {
-	clientID uint64
-	flow     string
+// errVLESSAuthRejected deliberately carries no request UUID, flow or raw auth
+// payload, so a rejected old credential cannot leak those values through logs
+// or public errors. Non-auth protocol/read errors keep their own diagnostics.
+var errVLESSAuthRejected = E.New("vless authentication rejected")
+
+// updateHooks is unexported test instrumentation for deterministic barriers;
+// production UpdateUsers always passes nil and takes no hooks.
+type updateHooks struct {
+	beforeLock         func()
+	afterFirstIdentity func()
 }
 
-type authActiveEntry struct {
-	key   authBindingKey
-	token *identity.AuthGeneration
-}
-
-// service replaces the upstream vless.Service so the auth map is published as
-// an immutable snapshot and each effective credential carries an opaque
-// process-local authentication generation. Reading the request happens before
-// any auth lookup; UpdateUsers only builds maps under an in-memory mutex and
-// never holds a lock across network I/O.
+// service publishes an immutable effective auth table and binds each current
+// credential to an opaque process-local generation token. UpdateUsers
+// serializes whole-table construction and publication under an in-memory lock
+// (never across network I/O); NewConnection reads the request first, then loads
+// one snapshot and returns a value copy of the matched record.
 type service struct {
 	logger     logger.Logger
 	handler    singvless.Handler
 	inbound    string
 	identities *identity.Registry
 
-	mu       sync.Mutex
-	snapshot atomic.Pointer[authSnapshot]
-	active   map[[16]byte]authActiveEntry
-	known    map[*identity.AuthGeneration]struct{}
+	mu           sync.Mutex
+	snapshot     atomic.Pointer[authSnapshot]
+	pendingStale []*identity.AuthGeneration
 }
 
 func newService(logger logger.Logger, handler singvless.Handler, inbound string, identities *identity.Registry) *service {
@@ -73,87 +79,118 @@ func newService(logger logger.Logger, handler singvless.Handler, inbound string,
 		handler:    handler,
 		inbound:    inbound,
 		identities: identities,
-		active:     make(map[[16]byte]authActiveEntry),
-		known:      make(map[*identity.AuthGeneration]struct{}),
 	}
 }
 
-// UpdateUsers builds the next effective auth table before publishing. Entries
-// whose normalized UUID, stable ClientID and flow are unchanged keep their
-// existing generation token; changed, added, removed and delete-then-readded
-// UUIDs receive fresh tokens, while removed tokens remain known until the
-// explicit post-switch RevokeInvalidAuth call retires them. Replacing the
-// snapshot is atomic, so a failed build never exposes partial auth state.
+// UpdateUsers constructs and publishes the next effective auth table as one
+// ordered transaction: the identity registry is captured once with Acquire
+// before the first row is resolved, so a concurrent Replace can never mix two
+// stable-ID versions inside one table; concurrent UpdateUsers/revoke calls are
+// serialized from construction through publication. Entries whose normalized
+// UUID, stable ClientID and effective flow are unchanged reuse their existing
+// generation token; only tokens actually replaced or removed join pendingStale
+// so revoke does not rescan all active/known credentials. Display name is not
+// part of credential identity.
 func (s *service) UpdateUsers(users []option.VLESSUser) error {
-	userMap := make(map[[16]byte]identity.Principal, len(users))
-	userFlow := make(map[identity.Principal]string, len(users))
-	for _, user := range users {
-		principal := s.identities.Principal(user.Name)
+	return s.updateUsers(users, nil)
+}
+
+func (s *service) updateUsers(users []option.VLESSUser, hooks *updateHooks) error {
+	if hooks != nil && hooks.beforeLock != nil {
+		hooks.beforeLock()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	identities := s.identities.Acquire()
+	nextRecords := make(map[[16]byte]authRecord, len(users))
+	flowByPrincipal := make(map[identity.Principal]string, len(users))
+	for i, user := range users {
+		principal := identities.Principal(user.Name)
+		if i == 0 && hooks != nil && hooks.afterFirstIdentity != nil {
+			hooks.afterFirstIdentity()
+		}
 		userID, err := uuid.FromString(user.UUID)
 		if err != nil {
 			userID = uuid.NewV5(uuid.Nil, user.UUID)
 		}
-		userMap[userID] = principal
-		userFlow[principal] = user.Flow
+		nextRecords[userID] = authRecord{principal: principal}
+		flowByPrincipal[principal] = user.Flow
 	}
-	effective := make(map[[16]byte]authRecord, len(userMap))
-	for userID, principal := range userMap {
-		effective[userID] = authRecord{principal: principal, flow: userFlow[principal]}
+	oldSnapshot := s.snapshot.Load()
+	var oldByUUID map[[16]byte]authRecord
+	if oldSnapshot != nil {
+		oldByUUID = oldSnapshot.byUUID
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	nextActive := make(map[[16]byte]authActiveEntry, len(effective))
-	nextKnown := make(map[*identity.AuthGeneration]struct{}, len(s.known)+len(effective))
-	for token := range s.known {
-		nextKnown[token] = struct{}{}
-	}
-	nextRecords := make(map[[16]byte]authRecord, len(effective))
-	for userID, record := range effective {
-		key := authBindingKey{clientID: record.principal.ClientID, flow: record.flow}
-		var token *identity.AuthGeneration
-		if old, loaded := s.active[userID]; loaded && old.key == key && old.token != nil && !old.token.Retired() {
-			token = old.token
-		} else {
-			token = identity.NewAuthGeneration(s.inbound)
-			nextKnown[token] = struct{}{}
+	var stale []*identity.AuthGeneration
+	matchedOld := 0
+	for userID, record := range nextRecords {
+		record.flow = flowByPrincipal[record.principal]
+		oldRecord, hadOld := oldByUUID[userID]
+		if hadOld {
+			matchedOld++
+			oldToken := oldRecord.principal.AuthGeneration()
+			if oldRecord.principal.ClientID == record.principal.ClientID &&
+				oldRecord.flow == record.flow &&
+				oldToken != nil && !oldToken.Retired() {
+				record.principal = record.principal.WithAuthGeneration(oldToken)
+				nextRecords[userID] = record
+				continue
+			}
+			if oldToken != nil {
+				stale = append(stale, oldToken)
+			}
 		}
-		nextActive[userID] = authActiveEntry{key: key, token: token}
-		nextRecords[userID] = authRecord{
-			principal: record.principal.WithAuthGeneration(token),
-			flow:      record.flow,
+		token := identity.NewAuthGeneration(s.inbound)
+		record.principal = record.principal.WithAuthGeneration(token)
+		nextRecords[userID] = record
+	}
+	// Only when UUIDs disappeared from the table is one pass over the old
+	// snapshot needed to find their tokens; pure same-UUID changes were already
+	// collected above.
+	if len(oldByUUID) > matchedOld {
+		for userID, oldRecord := range oldByUUID {
+			if _, still := nextRecords[userID]; still {
+				continue
+			}
+			if token := oldRecord.principal.AuthGeneration(); token != nil {
+				stale = append(stale, token)
+			}
 		}
 	}
-	s.active = nextActive
-	s.known = nextKnown
 	s.snapshot.Store(&authSnapshot{byUUID: nextRecords})
+	if len(stale) > 0 {
+		s.pendingStale = append(s.pendingStale, stale...)
+	}
 	return nil
 }
 
-// retireInvalidGenerations permanently retires every known token that is not
-// the active token of any current effective credential. The first call that
-// retires a token returns it for carrier/session closure; repeated calls return
-// no token and never disturb current credentials or other inbound instances.
+// retireInvalidGenerations retires only the pending tokens actually replaced
+// or removed by successful table switches, returns each once for carrier and
+// session closure, and never scans current credentials or other inbounds.
 func (s *service) retireInvalidGenerations() []*identity.AuthGeneration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	activeTokens := make(map[*identity.AuthGeneration]struct{}, len(s.active))
-	for _, entry := range s.active {
-		if entry.token != nil {
-			activeTokens[entry.token] = struct{}{}
-		}
+	if len(s.pendingStale) == 0 {
+		return nil
 	}
+	pending := s.pendingStale
+	s.pendingStale = nil
 	var retired []*identity.AuthGeneration
-	for token := range s.known {
-		if _, stillActive := activeTokens[token]; stillActive {
-			continue
-		}
-		if token.Retire() {
+	for _, token := range pending {
+		if token != nil && token.Retire() {
 			retired = append(retired, token)
 		}
-		delete(s.known, token)
 	}
 	return retired
+}
+
+func (s *service) lookupAuthRecord(userID [16]byte) (authRecord, bool) {
+	snapshot := s.snapshot.Load()
+	if snapshot == nil {
+		return authRecord{}, false
+	}
+	record, loaded := snapshot.byUUID[userID]
+	return record, loaded
 }
 
 func (s *service) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
@@ -161,21 +198,16 @@ func (s *service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 	if err != nil {
 		return err
 	}
-	snapshot := s.snapshot.Load()
-	var record authRecord
-	var loaded bool
-	if snapshot != nil {
-		record, loaded = snapshot.byUUID[request.UUID]
-	}
+	record, loaded := s.lookupAuthRecord(request.UUID)
 	if !loaded {
-		return E.New("unknown UUID: ", uuid.FromBytesOrNil(request.UUID[:]))
+		return errVLESSAuthRejected
 	}
 	ctx = auth.ContextWithUser(ctx, record.principal)
 	userFlow := record.flow
 	if request.Flow == singvless.FlowVision && request.Command == vmess.NetworkUDP {
 		return E.New(singvless.FlowVision, " flow does not support UDP")
 	} else if request.Flow != userFlow {
-		return E.New("flow mismatch: expected ", flowName(userFlow), ", but got ", flowName(request.Flow))
+		return errVLESSAuthRejected
 	}
 
 	if request.Command == vmess.CommandUDP {
@@ -192,7 +224,8 @@ func (s *service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 	case "":
 		conn = responseConn
 	default:
-		return E.New("unknown flow: ", userFlow)
+		// Do not echo the authenticated flow string supplied by the client.
+		return E.New("unsupported vless flow")
 	}
 	switch request.Command {
 	case vmess.CommandTCP:
