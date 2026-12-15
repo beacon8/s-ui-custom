@@ -68,6 +68,31 @@
 - `service/egress_binding_02b_test.go`：导入 dry-run 0 绑定；重放不增行；apply 失败只留一份 committed binding，reapply 完成不二次创建；独占冲突事务回滚、DB 唯一约束拒绝重复 outbound；改名、出站改 tag、ReplaceServers 换 IP、客户端删除（手工引用保留出站 vs 无引用删除出站）、显式删除出站后同 tag 重建不继承；50/60 绑定页查询 SQL 数 10 规则与 3000 规则相同且不查 inbounds/tls/services/endpoints；混合页未绑定用户不误标 binding。
 - 未测：50k/100k 绑定规模耗时与内存、核心全量重载成本（留待规模与 11 综合）；前端 `binding` 文案待集成。
 
+## 02C 配置与用量分离
+
+状态：已实现并本地提交，SQLite 与 PG17 定向测试通过。
+
+### 结构与迁移
+
+- 新表 `client_usage(client_id PK, total_up, total_down, base_up, base_down, online_at, cycle)`：64 位生命周期累计 `Total`、周期基线 `Base`，当前周期 = `Total - Base`；`Cycle` 记录重置次数；`online_at` 保留原秒单位。
+- 旧库回填 `InspectClientUsage`/`backfillClientUsage`（标记 `settings.migration_02c_client_usage`）：`TotalUp = old.total_up + old.up`、`BaseUp = old.total_up`（下行同理），保留 `online_at`；负数与 int64 溢出判为 preflight error（对象 ID/类型/数量），不写标记。重复迁移用 `ON CONFLICT DO NOTHING`，即使标记丢失也不会把历史再加一次。
+- 旧 `clients.up/down/total_up/total_down/online_at` 不再作为在线写入源：客户端保存 `Omit` 这些列；统计只写 `client_usage`。
+
+### 服务路径
+
+- `service/stats.go:SaveStats`：在从核心 drain 之前抓取 `client_id/name` 快照；落库按稳定 client ID 通过 `database.ApplyClientUsageDelta` 原子 upsert/累加，改名后仍记到原 ID，删除后同名新建不会被旧快照计费。保留 `pendingStats` 失败保留/合并语义。测试 seam `afterStatsDrainHook` 用于模拟 drain→write 之间改名与删除重建。
+- `service/client.go`：新建/导入/批量创建写 `client_usage` 零行；编辑表单不覆盖计数；识别旧前端显式重置按钮（`up=0/down=0` 且 `totalUp/totalDown` 高于基线）后由 DB 原子 `base=total, cycle+1`，保留并发新增流量；未传值/零值且无重置信号不会清流量。
+- 到期/禁用 `DepleteClients` 改用 `client_usage` 当前周期判定；周期重置 `ResetClients` 用 `ResetClientUsage` 推进基线；全局重置 `ResetAllClientsTraffic` 原子推进全部基线并重新启用禁用客户/更新审计；延迟启动仅改期限字段，不改用量政策。
+- 删除客户端/入站/订阅联动清理 `client_usage`；`ClientService.Get/GetAll`、汇总 `ServerService.GetDatabaseInfo`、`LoadSubscriptionClientProjection` 投影旧 API 字段：`up/down = 当期`，`total_up/total_down = 历史(基线)`，`online_at` 来自 usage；管理端/API 读取保持一致。
+- 保留限额、到期、禁用、延迟启动政策不变；并发记账/重置原子性由数据库单条 UPDATE/UPSERT 保证。
+
+### 验证（SQLite + PG17 私有 socket）
+
+- `database/usage_migration_test.go`：旧样本两库回填 alice `up=30,down=40,total_up=70,total_down=80` → `Total=100/120, Base=70/80, online_at` 保留；旧 API 投影仍为当期 30/40、历史 70/80；首页汇总 100/120；重置后 `+7` 得累计 107/基线 100/投影当期 7；删除 02C 标记后重跑不重复加历史；负数/溢出 preflight 报 `negative_counter`/`counter_overflow` 且不写标记。
+- `service/client_usage_02c_test.go`：零值/未传不误清、显式重置与重置后 +7；drain 快照后改名仍记原客户端、删除后同名新建零流量；4 并发 worker 记账+重置后累计精确等于总和、周期数正确、重启后读取一致；`DepleteClients` 按 usage 而非旧列判定；订阅批量投影携带相同用量字段。
+- `service/client_reset_test.go`/`client_reset_all_test.go` 旧测试已更新为验证 `client_usage` 与投影。
+- 未测/遗留：当前 `SaveStats` 每周期抓取全量 `id/name` 快照，10 万活跃规模需由阶段 06 的稳定 ID 采集/批量持久化替换（本阶段只保证 DB 端按 ID 入账与改名/同名复用安全）；异常退出窗口仍待 06 解决。SQLite 并发测试为小规模定向，不代表 10 万吞吐。
+
 ## 后续步骤
 
-02C 用量、02D 跨库迁移见后续提交与下文更新。
+02D 跨库迁移见后续提交与下文更新。

@@ -38,6 +38,7 @@ func schema() []table {
 		{"subscription_relay_bindings", &model.SubscriptionRelayBinding{}, copyRows[model.SubscriptionRelayBinding]},
 		{"client_inbounds", &model.ClientInbound{}, copyClientInbounds},
 		{"client_egress_bindings", &model.ClientEgressBinding{}, copyClientEgressBindings},
+		{"client_usage", &model.ClientUsage{}, copyClientUsage},
 	}
 }
 
@@ -79,6 +80,33 @@ func copyClientEgressBindings(src, dst *gorm.DB) error {
 			q = q.Where("client_id > ?", lastClient)
 		}
 		var rows []model.ClientEgressBinding
+		if err := q.Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		if err := dst.CreateInBatches(&rows, len(rows)).Error; err != nil {
+			return err
+		}
+		last := rows[len(rows)-1]
+		lastClient = last.ClientId
+		hasLast = true
+		if len(rows) < copyBatchSize {
+			return nil
+		}
+	}
+}
+
+func copyClientUsage(src, dst *gorm.DB) error {
+	var lastClient uint
+	hasLast := false
+	for {
+		q := src.Model(&model.ClientUsage{}).Order("client_id ASC").Limit(copyBatchSize)
+		if hasLast {
+			q = q.Where("client_id > ?", lastClient)
+		}
+		var rows []model.ClientUsage
 		if err := q.Find(&rows).Error; err != nil {
 			return err
 		}

@@ -20,6 +20,10 @@ type onlines struct {
 	Outbound []string `json:"outbound,omitempty"`
 }
 
+// afterStatsDrainHook is a test seam for the interval between draining the
+// core and persisting the batch (rename/delete+recreate races).
+var afterStatsDrainHook func()
+
 var (
 	// Guards both values below: SaveStats runs on the ten-second cron while
 	// GetOnlines is read from a gin handler.
@@ -47,7 +51,15 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	if st == nil {
 		return nil
 	}
+	db := database.GetDB()
+	identity, err := loadClientIdentitySnapshot(db)
+	if err != nil {
+		return err
+	}
 	drained := st.GetStats()
+	if afterStatsDrainHook != nil {
+		afterStatsDrainHook()
+	}
 
 	statsMu.Lock()
 	// Anything a previous cycle could not commit goes in ahead of this one,
@@ -64,8 +76,6 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 		return nil
 	}
 
-	var err error
-	db := database.GetDB()
 	tx := db.Begin()
 	defer func() {
 		if err == nil {
@@ -91,8 +101,7 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	// Aggregate per-resource so each active inbound/outbound/user is reported
 	// online once (a tag may now appear in both directions), and each user's
 	// up+down collapse into a single UPDATE.
-	type traffic struct{ up, down int64 }
-	userTraffic := map[string]*traffic{}
+	userTraffic := map[string]*statsTraffic{}
 	seenInbound := map[string]bool{}
 	seenOutbound := map[string]bool{}
 	for _, stat := range batch {
@@ -110,7 +119,7 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 		case "user":
 			t, ok := userTraffic[stat.Tag]
 			if !ok {
-				t = &traffic{}
+				t = &statsTraffic{}
 				userTraffic[stat.Tag] = t
 				online.User = append(online.User, stat.Tag)
 			}
@@ -122,18 +131,8 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 		}
 	}
 
-	for name, t := range userTraffic {
-		update := map[string]interface{}{"online_at": now}
-		if t.up > 0 {
-			update["up"] = gorm.Expr("up + ?", t.up)
-		}
-		if t.down > 0 {
-			update["down"] = gorm.Expr("down + ?", t.down)
-		}
-		err = tx.Model(model.Client{}).Where("name = ?", name).Updates(update).Error
-		if err != nil {
-			return err
-		}
+	if err = persistUserTraffic(tx, identity, userTraffic, now); err != nil {
+		return err
 	}
 
 	if !enableTraffic {
@@ -148,6 +147,24 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	bucket := now - (now % bucketSeconds)
 	err = upsertStats(tx, batch, bucket)
 	return err
+}
+
+type statsTraffic struct{ up, down int64 }
+
+// persistUserTraffic writes each drained sample to the stable client id from
+// the collection-time identity snapshot. A same-name replacement created after
+// the snapshot is never charged; a deleted id simply affects zero rows.
+func persistUserTraffic(tx *gorm.DB, identity map[string]uint, userTraffic map[string]*statsTraffic, now int64) error {
+	for name, t := range userTraffic {
+		clientID, ok := identity[name]
+		if !ok {
+			continue
+		}
+		if err := database.ApplyClientUsageDelta(tx, clientID, t.up, t.down, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // upsertStats accumulates one cycle's traffic into the row for its bucket. The

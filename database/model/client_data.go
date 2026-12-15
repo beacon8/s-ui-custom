@@ -21,3 +21,20 @@ type ClientEgressBinding struct {
 }
 
 func (ClientEgressBinding) TableName() string { return "client_egress_bindings" }
+
+// ClientUsage is the authoritative per-client traffic record, keyed by the
+// stable client id. TotalUp/TotalDown are lifetime 64-bit counters; BaseUp/
+// BaseDown are the baselines at the start of the current quota period, so the
+// current-period usage is Total-Base. The legacy clients.up/down/total_up/
+// total_down columns are never updated by online accounting.
+type ClientUsage struct {
+	ClientId  uint  `json:"clientId" gorm:"column:client_id;primaryKey;autoIncrement:false"`
+	TotalUp   int64 `json:"totalUp" gorm:"column:total_up;not null;default:0"`
+	TotalDown int64 `json:"totalDown" gorm:"column:total_down;not null;default:0"`
+	BaseUp    int64 `json:"baseUp" gorm:"column:base_up;not null;default:0"`
+	BaseDown  int64 `json:"baseDown" gorm:"column:base_down;not null;default:0"`
+	OnlineAt  int64 `json:"onlineAt" gorm:"column:online_at;not null;default:0"`
+	Cycle     int64 `json:"cycle" gorm:"column:cycle;not null;default:0"`
+}
+
+func (ClientUsage) TableName() string { return "client_usage" }

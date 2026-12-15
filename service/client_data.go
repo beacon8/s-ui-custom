@@ -206,6 +206,13 @@ func LoadSubscriptionClientProjection(db *gorm.DB, clientIDs []uint) ([]Subscrip
 		client.Inbounds = encoded
 		out = append(out, SubscriptionClientProjection{Client: client, Inbounds: inbounds, Order: i})
 	}
+	ptrs := make([]*model.Client, 0, len(out))
+	for i := range out {
+		ptrs = append(ptrs, out[i].Client)
+	}
+	if err := projectClientUsagePtrs(db, ptrs); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
