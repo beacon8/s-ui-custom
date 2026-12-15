@@ -194,3 +194,8 @@
   2. 受管出口改 tag：先在 stored config 的 route 规则/`route.final` 引用集合中检查旧 tag 与新 tag，任一被手工路由/final 引用即明确拒绝（旧手工路由保持可用）；无冲突改名/合法换地址仍可用，binding 按 outbound ID 保持。
   3. `route.final` 未设置时首个出站隐式成为默认：`OutboundService` 校验若受管出口当前为首个有效出站则拒绝修改，直到显式配置 `route.final`；`ConfigService.Save(config)`/`validateBindingsAgainstManualRules` 拒绝保存后首个出站为受管且 final 为空；`ImportService.prospectiveConfig` 导入整批校验拒绝并回滚，不留下 clients/outbounds/bindings；迁移预检 `PreflightEgressBindings` 同样把 final 为空且为首个出站的受管候选判 `outbound_shared` 并保留旧规则。
 - 测试（SQLite+PG 双库）：`TestManagedOutboundEditAndNewSafety` 覆盖 direct/block 拒绝、new 带 id 拒绝、旧 tag 手工引用拒绝、新 tag 命中 route.final 拒绝、无冲突改名与合法换地址成功、隐式默认场景拒绝直到显式 final；`TestImportRejectedWhenImplicitDefaultWouldBeBound` 覆盖导入整批回滚；`TestEgressBindingPreflightRejectsImplicitDefaultOutbound` 覆盖迁移预检冲突与规则保留。合法手工未绑定出口编辑/删除仍保持原行为。
+
+### 02B 复审返修：无运行核心时不再调度异步重启（独立提交）
+
+- `service/config.go:ConfigService.Save` 在提交后的 defer 中原本无条件 `go restartCoreWithConfig / go RestartCore`；无运行核心（如测试/CLI/已停核心）时仍会异步读取全局 `corePtr` 和 `settings.maintenance`，与用例恢复 `corePtr`/清理临时库交错产生 DATA RACE，并让 50 人地址页多出无意义的 maintenance 查询。现仅当 `corePtr != nil && corePtr.IsRunning()` 时才调度重启协程，并以拷贝后的 config 数据传入；无运行核心时保存完成后直接返回，停止的核心仍由 watchdog 负责启动。保留真实配置保存、拒绝/回滚断言与运行核心路径。
+- 验证：`go test -race ./service -run '^(TestBindingRenameReplaceDeleteAndManualPreservation|TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound)$/^sqlite$' -count=3` 通过；相邻双库 postgres 定向 race 通过。
