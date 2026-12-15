@@ -270,3 +270,80 @@ func parseIntUint(s string) (uint64, error) {
 	_, err := fmt.Sscanf(s, "%d", &v)
 	return v, err
 }
+
+type syncPacketConn struct {
+	started chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+	closeOn sync.Once
+}
+
+func newSyncPacketConn() *syncPacketConn {
+	return &syncPacketConn{started: make(chan struct{}), closed: make(chan struct{})}
+}
+
+func (c *syncPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	c.once.Do(func() { close(c.started) })
+	<-c.closed
+	return M.Socksaddr{}, io.ErrClosedPipe
+}
+
+func (c *syncPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	buffer.Release()
+	return nil
+}
+
+func (c *syncPacketConn) Close() error {
+	c.closeOn.Do(func() { close(c.closed) })
+	return nil
+}
+
+func (c *syncPacketConn) LocalAddr() net.Addr              { return nil }
+func (c *syncPacketConn) SetDeadline(time.Time) error      { return nil }
+func (c *syncPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *syncPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestCachedPacketConnAbsorbAndCloseDuringRead(t *testing.T) {
+	tracker := NewSessionTracker()
+	raw := newSyncPacketConn()
+	packetBuf := buf.NewSize(4)
+	_, _ = packetBuf.Write([]byte("pkt1"))
+	cached := bufio.NewCachedPacketConn(raw, packetBuf, M.ParseSocksaddr("203.0.113.9:53"))
+	tracked := tracker.RoutedPacketConnection(context.Background(), cached, adapter.InboundContext{
+		Inbound: "udp-in",
+		User:    "alice",
+		Source:  M.ParseSocksaddr("10.0.0.1:1234"),
+	}, nil, &testOutbound{tag: "direct"})
+	defer tracked.Close()
+
+	buffer := buf.NewSize(16)
+	defer buffer.Release()
+	destination, err := tracked.ReadPacket(buffer)
+	if err != nil || destination.String() != "203.0.113.9:53" || string(buffer.Bytes()) != "pkt1" {
+		t.Fatalf("cached packet = %q %v %v", buffer.Bytes(), destination, err)
+	}
+	blocked := make(chan error, 1)
+	go func() {
+		next := buf.NewSize(16)
+		defer next.Release()
+		_, err := tracked.ReadPacket(next)
+		blocked <- err
+	}()
+	select {
+	case <-raw.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("packet read did not reach underlying conn")
+	}
+	if closed := tracker.CloseByUser("alice"); closed != 1 {
+		t.Fatalf("CloseByUser = %d", closed)
+	}
+	select {
+	case err := <-blocked:
+		if err == nil {
+			t.Fatal("blocked packet read returned nil after close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("packet read not interrupted by close")
+	}
+	_ = tracked.Close()
+}

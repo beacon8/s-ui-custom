@@ -1516,6 +1516,128 @@ func (c *cachedStreamConn) UpstreamWriter() any {
 	return c.Conn
 }
 
+type cachedPacketEntry struct {
+	buffer      *buf.Buffer
+	destination M.Socksaddr
+}
+
+// cachedPacketConn owns initial sniffed packet buffers detached from upstream
+// bufio.CachedPacketConn wrappers, avoiding the same mutable-buffer Close/read
+// race as cachedStreamConn. The mutex protects only buffer ownership, never
+// blocking packet I/O or underlying Close.
+type cachedPacketConn struct {
+	N.PacketConn
+	mu          sync.Mutex
+	packets     []cachedPacketEntry
+	hasBuffered atomic.Bool
+}
+
+func absorbCachedPacketBuffers(conn N.PacketConn) []cachedPacketEntry {
+	var entries []cachedPacketEntry
+	current := any(conn)
+	for depth := 0; depth < 64 && current != nil; depth++ {
+		switch current.(type) {
+		case *deadline.PacketConn, *deadline.SerialPacketConn:
+			return entries
+		}
+		if cached, ok := current.(*bufio.CachedPacketConn); ok {
+			if packet := cached.ReadCachedPacket(); packet != nil {
+				if packet.Buffer != nil && packet.Buffer.Len() > 0 {
+					entries = append(entries, cachedPacketEntry{buffer: packet.Buffer, destination: packet.Destination})
+				} else if packet.Buffer != nil {
+					packet.Buffer.Release()
+				}
+				N.PutPacketBuffer(packet)
+			}
+		}
+		var next any
+		if upstream, ok := current.(interface{ Upstream() any }); ok {
+			next = upstream.Upstream()
+		} else if upstream, ok := current.(N.WithUpstreamReader); ok {
+			next = upstream.UpstreamReader()
+		}
+		if next == nil {
+			break
+		}
+		current = next
+	}
+	return entries
+}
+
+func wrapCachedPacketConn(conn N.PacketConn, entries []cachedPacketEntry) N.PacketConn {
+	if len(entries) == 0 {
+		return conn
+	}
+	c := &cachedPacketConn{PacketConn: conn, packets: entries}
+	c.hasBuffered.Store(true)
+	return c
+}
+
+func (c *cachedPacketConn) popPacketLocked() *cachedPacketEntry {
+	if len(c.packets) == 0 {
+		return nil
+	}
+	entry := c.packets[0]
+	c.packets = c.packets[1:]
+	c.hasBuffered.Store(len(c.packets) > 0)
+	return &entry
+}
+
+func (c *cachedPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	c.mu.Lock()
+	entry := c.popPacketLocked()
+	c.mu.Unlock()
+	if entry == nil {
+		return c.PacketConn.ReadPacket(buffer)
+	}
+	_, err := buffer.ReadOnceFrom(entry.buffer)
+	entry.buffer.Release()
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	return entry.destination, nil
+}
+
+func (c *cachedPacketConn) ReadCachedPacket() *N.PacketBuffer {
+	c.mu.Lock()
+	entry := c.popPacketLocked()
+	c.mu.Unlock()
+	if entry == nil {
+		return nil
+	}
+	packet := N.NewPacketBuffer()
+	*packet = N.PacketBuffer{Buffer: entry.buffer, Destination: entry.destination}
+	return packet
+}
+
+func (c *cachedPacketConn) Close() error {
+	c.mu.Lock()
+	packets := c.packets
+	c.packets = nil
+	c.hasBuffered.Store(false)
+	c.mu.Unlock()
+	for _, entry := range packets {
+		entry.buffer.Release()
+	}
+	return c.PacketConn.Close()
+}
+
+func (c *cachedPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
+func (c *cachedPacketConn) ReaderReplaceable() bool {
+	return !c.hasBuffered.Load()
+}
+
+func (c *cachedPacketConn) WriterReplaceable() bool {
+	return true
+}
+
+func (c *cachedPacketConn) UpstreamReader() any {
+	return c.PacketConn
+}
+
 func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
 	session, readCounter, writeCounter := t.newSessionWithContext(ctx, metadata, matchedRule, matchOutbound, N.NetworkTCP)
 	if session == nil {
@@ -1549,6 +1671,7 @@ func (t *SessionTracker) RoutedPacketConnection(ctx context.Context, conn N.Pack
 		_ = conn.Close()
 		return conn
 	}
+	conn = wrapCachedPacketConn(conn, absorbCachedPacketBuffers(conn))
 	var cancel context.CancelFunc
 	extended := conn
 	if session.rate != nil {
