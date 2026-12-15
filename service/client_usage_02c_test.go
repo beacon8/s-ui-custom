@@ -627,6 +627,19 @@ func TestClientCreateRejectsNonZeroIDAndEditNeverCreates(t *testing.T) {
 		if total != 1 {
 			t.Fatalf("rejected operations changed client count: %d", total)
 		}
+		// addbulk with a null/empty element returns a business error and writes nothing.
+		nullBatch := []byte(`[null,{"name":"bulk-null-mate","enable":true,"config":{},"inbounds":[],"links":[]}]`)
+		tx = db.Begin()
+		_, err = (&ClientService{}).Save(tx, "addbulk", nullBatch, "panel.example")
+		tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "is empty") {
+			t.Fatalf("addbulk null element err = %v", err)
+		}
+		var nullMate int64
+		db.Model(&model.Client{}).Where("name = ?", "bulk-null-mate").Count(&nullMate)
+		if nullMate != 0 {
+			t.Fatal("null-element addbulk wrote a sibling row")
+		}
 		// Normal addbulk with ID=0 still works.
 		okBatch, _ := json.Marshal([]map[string]any{
 			{"name": "bulk-ok", "enable": true, "config": map[string]any{}, "inbounds": []uint{}, "links": []map[string]string{}},

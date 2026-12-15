@@ -19,7 +19,7 @@ type OutboundService struct{}
 func (o *OutboundService) GetAll() (*[]map[string]interface{}, error) {
 	db := database.GetDB()
 	outbounds := []*model.Outbound{}
-	err := db.Model(model.Outbound{}).Scan(&outbounds).Error
+	err := db.Model(model.Outbound{}).Order("id ASC").Scan(&outbounds).Error
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +47,7 @@ func (o *OutboundService) GetAll() (*[]map[string]interface{}, error) {
 func (o *OutboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 	var outboundsJson []json.RawMessage
 	var outbounds []*model.Outbound
-	err := db.Model(model.Outbound{}).Scan(&outbounds).Error
+	err := db.Model(model.Outbound{}).Order("id ASC").Scan(&outbounds).Error
 	if err != nil {
 		return nil, err
 	}

@@ -455,6 +455,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		// batch has to be checked against itself as well as against the table.
 		seen := make(map[string]bool, len(clients))
 		for i, client := range clients {
+			if client == nil {
+				return nil, common.NewErrorf("addbulk client #%d is empty", i+1)
+			}
 			if client.Id != 0 {
 				return nil, common.NewErrorf("addbulk client #%d must not carry an id; new clients cannot overwrite existing rows", i+1)
 			}
@@ -530,7 +533,10 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		s.preserveMissingUUIDBulk(tx, clients, data)
 		seen := make(map[string]bool, len(clients))
 		seenIds := make(map[uint]bool, len(clients))
-		for _, client := range clients {
+		for i, client := range clients {
+			if client == nil {
+				return nil, common.NewErrorf("editbulk client #%d is empty", i+1)
+			}
 			// GORM's Save would insert a missing row. A bulk edit must only
 			// touch clients that still exist, otherwise a user deleted in
 			// another tab would be resurrected by a stale selection.
