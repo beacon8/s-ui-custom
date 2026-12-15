@@ -266,3 +266,12 @@
 - `resolveMigrationStateDir` 不再对已有目录 `os.Chmod`：显式/默认目录必须已是当前用户所有、真实目录（拒绝 symlink/文件）、权限恰为 0700；不存在时以 0700 创建并复核。已有 0755 运维目录只报错不修改权限。状态文件读取校验 `Lstat`（拒 symlink/非普通文件/非当前用户/权限非 0600/大小异常/JSON 异常/字段畸形/状态非法），用 `O_NOFOLLOW` 打开；写入用同目录 0600 临时文件 `fsync` + rename + 目录 `fsync`，并校验旧文件类型/权限/属主。
 - `pruneMigrationStateDir` 仅清理命名匹配的过期 pending（过期且重写/修改时间超过 1 小时宽限）和已消费超过 24 小时的文件；不删除 in_progress、未过期 pending、锁文件、无关文件/目录；不修改异常条目（读取时拒绝）。`RunMigration` 在进入 apply 前写入 `in_progress` 后，通过 `switchGuard` 在每个实际目标写入/切换点（DDL 前、加锁后、备份后 hook 后、新 SQLite 链接前）重读状态并核对哈希/状态/**临近过期**；临近过期/状态被改动返回不可重试错误，不重开 token。
 - 测试：状态目录 0755 不改权限、symlink/文件拒绝、状态文件权限/symlink/损坏拒绝且目标不被触碰、hook 在切换前把状态改成过期后拒绝且 source/target 不变、旧过期/旧 consumed 清理且 active/in_progress/无关文件保留、CLI 跨进程（子进程 `TestDBMigrateCLIHelperProcess`）preflight→run 成功且重复 token 被拒、in_progress/consumed 状态写失败错误传播；原 CLI 同进程过期/并发/重复/参数变更/同内容重放测试继续通过。
+
+### 02D 切换复审最终状态与边界（提交 23c5a14、c8e051a）
+
+- 失败注入真实状态：
+  - 已有 SQLite 目标在锁内 hook 尝试独立连接 UPDATE 被写锁 BUSY 阻止；迁移成功，目标为源数据，持久 `.suibak` 安全备份可经 `RestoreBackup` 完整恢复旧标记行。新 SQLite 目标在 hook 被新建时硬链接返回 EEXIST，迁移拒绝、hook 目标保持原内容、源不变。
+  - 新 PostgreSQL 目标在提交前注入失败后事务回滚，public 表数=0、无残留数据；同 token 因目标指纹仍等于预检状态而恢复 pending 并重试成功。已有 PG 目标切入失败后目标旧标记仍在、安全备份有效；并发写 hook 在 `ACCESS EXCLUSIVE` 锁内尝试 UPDATE 被 `lock_timeout` 阻塞；模拟提交响应丢失（实际已提交）时目标为新数据、状态留 in_progress、不重试该 token，错误与日志含持久 `.suibak` 安全备份路径且备份可校验恢复。
+  - 状态文件损坏/symlink/权限异常、状态目录 0755/symlink/文件、临近切换过期、状态 in_progress/consumed 写失败均明确失败；目标未污染或已应用时磁盘保持 in_progress 拒绝重投。
+- 边界/未测：真实 10 万行大库的磁盘空间不足与断电（kill -9）时间点仅由事务/链接/同步顺序和失败 hook 覆盖，未在真实电源故障下实测；跨平台 Windows 文件锁/硬链接语义未适配；源 SQLite 复制仍要求离线稳定快照（写入期间的复制被哈希/侧车检查拒绝而非使用 SQLite 在线 backup API）；面板外层跨进程互斥和 UI 路径由 dbadmin/集成负责，`MigrationResult` 业务签名未改。
+- 已知红灯：`database/egress_binding_test.go` 的 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes` 正例夹具归 integration 修正，data 树未改该文件；除它之外的 `go test ./database ./cmd/...` 与全部 01F 同库恢复、02D 双向/旧备份/排除/序列回滚/中断用例通过。
