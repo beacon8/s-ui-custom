@@ -21,6 +21,8 @@ import (
 
 type ClientService struct{}
 
+const clientCurrentUsageExpr = "COALESCE((SELECT (cu.total_up - cu.base_up + cu.total_down - cu.base_down) FROM client_usage cu WHERE cu.client_id = clients.id), 0)"
+
 func (s *ClientService) Get(id string) (*[]model.Client, error) {
 	if id == "" {
 		return s.GetAll()
@@ -38,6 +40,9 @@ func (s *ClientService) getById(id string) (*[]model.Client, error) {
 	if err := projectClientData(db, client, true, ""); err != nil {
 		return nil, err
 	}
+	if err := projectClientUsage(db, client); err != nil {
+		return nil, err
+	}
 	enrichClientRuntime(client)
 
 	return &client, nil
@@ -47,12 +52,15 @@ func (s *ClientService) GetAll() (*[]model.Client, error) {
 	db := database.GetDB()
 	var clients []model.Client
 	err := db.Model(model.Client{}).
-		Select("`id`, `enable`, `name`, `desc`, `group`, `remark`, `inbounds`, `up`, `down`, `volume`, `expiry`, `created_at`, `online_at`, `max_conns`, `ip_limit`, `up_mbps`, `down_mbps`, `uuid`, `dynamic_down_enabled`, `dynamic_down_threshold_mbps`, `dynamic_down_trigger_seconds`, `dynamic_down_limit_mbps`, `dynamic_down_limit_seconds`").
+		Select("`id`, `enable`, `name`, `desc`, `group`, `remark`, `inbounds`, `up`, `down`, `volume`, `expiry`, `created_at`, `online_at`, `max_conns`, `ip_limit`, `up_mbps`, `down_mbps`, `uuid`, `dynamic_down_enabled`, `dynamic_down_threshold_mbps`, `dynamic_down_trigger_seconds`, `dynamic_down_limit_mbps`, `dynamic_down_limit_seconds`, `total_up`, `total_down`").
 		Scan(&clients).Error
 	if err != nil {
 		return nil, err
 	}
 	if err := projectClientData(db, clients, false, ""); err != nil {
+		return nil, err
+	}
+	if err := projectClientUsage(db, clients); err != nil {
 		return nil, err
 	}
 	enrichClientRuntime(clients)
@@ -357,10 +365,15 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if err = s.validateClientName(tx, &client); err != nil {
 			return nil, err
 		}
+		var resetUsage bool
 		if act == "edit" {
 			s.preserveMissingRates(tx, &client, data)
 			s.preserveMissingDynamicRule(tx, &client, data)
 			s.preserveMissingUUID(tx, &client, data)
+			resetUsage, err = legacyResetRequested(tx, &client)
+			if err != nil {
+				return nil, err
+			}
 		} else if strings.TrimSpace(client.UUID) == "" {
 			client.UUID = util.NewUUID()
 		}
@@ -409,12 +422,21 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 				return nil, err
 			}
 		}
-		err = tx.Omit("inbounds").Save(&client).Error
+		err = tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Save(&client).Error
 		if err != nil {
 			return nil, err
 		}
 		if err = saveClientInboundRelations(tx, []*model.Client{&client}); err != nil {
 			return nil, err
+		}
+		if act == "edit" && resetUsage {
+			if err = database.ResetClientUsage(tx, []uint{client.Id}); err != nil {
+				return nil, err
+			}
+		} else if act == "new" {
+			if err = database.EnsureClientUsageForClients(tx, []uint{client.Id}); err != nil {
+				return nil, err
+			}
 		}
 	case "addbulk":
 		var clients []*model.Client
@@ -469,11 +491,18 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if err != nil {
 			return nil, err
 		}
-		err = tx.Omit("inbounds").Save(clients).Error
+		err = tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Save(clients).Error
 		if err != nil {
 			return nil, err
 		}
 		if err = saveClientInboundRelations(tx, clients); err != nil {
+			return nil, err
+		}
+		newIDs := make([]uint, 0, len(clients))
+		for _, c := range clients {
+			newIDs = append(newIDs, c.Id)
+		}
+		if err = database.EnsureClientUsageForClients(tx, newIDs); err != nil {
 			return nil, err
 		}
 	case "editbulk":
@@ -550,11 +579,18 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 				return nil, err
 			}
 		}
-		err = tx.Omit("inbounds").Save(clients).Error
+		err = tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Save(clients).Error
 		if err != nil {
 			return nil, err
 		}
 		if err = saveClientInboundRelations(tx, clients); err != nil {
+			return nil, err
+		}
+		editedIDs := make([]uint, 0, len(clients))
+		for _, c := range clients {
+			editedIDs = append(editedIDs, c.Id)
+		}
+		if err = database.EnsureClientUsageForClients(tx, editedIDs); err != nil {
 			return nil, err
 		}
 	default:
@@ -704,7 +740,7 @@ func (s *ClientService) bulkEditPartial(tx *gorm.DB, data json.RawMessage) ([]ui
 		}
 		clients = append(clients, &client)
 	}
-	if err := tx.Save(clients).Error; err != nil {
+	if err := tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Save(clients).Error; err != nil {
 		return nil, err
 	}
 	return nil, nil
@@ -770,6 +806,10 @@ func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, er
 		inboundIds = common.UnionUintArray(inboundIds, ids)
 	}
 
+	removedBindings, err := deleteBindingsForClients(tx, clientIDs)
+	if err != nil {
+		return nil, false, err
+	}
 	changed, err := s.removeClientRoutes(tx, names)
 	if err != nil {
 		return nil, false, err
@@ -786,8 +826,18 @@ func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, er
 	if err = deleteClientInbounds(tx, ids); err != nil {
 		return nil, false, err
 	}
+	if err = database.DeleteClientUsage(tx, ids); err != nil {
+		return nil, false, err
+	}
 	if err = DeleteClientSubscriptions(tx, ids); err != nil {
 		return nil, false, err
+	}
+	bindingChanged, err := cleanupDeletedClientOutbounds(tx, removedBindings)
+	if err != nil {
+		return nil, false, err
+	}
+	if bindingChanged {
+		changed = true
 	}
 	return inboundIds, changed, nil
 }
@@ -947,25 +997,14 @@ func routeFinal(route map[string]json.RawMessage) string {
 // The traffic counters matter as much as the timestamps: the stats job writes
 // up/down every ten seconds, so a stale form would roll them back.
 func (s *ClientService) preserveServerOwnedFields(tx *gorm.DB, client *model.Client) {
+	// Usage and online time live in client_usage now; this only keeps the
+	// immutable createdAt column. Server-owned columns are also omitted from
+	// the Save calls so a stale form can never write legacy counters back.
 	var existing model.Client
-	if err := tx.Model(model.Client{}).
-		Select("created_at", "online_at", "up", "down", "total_up", "total_down").
-		Where("id = ?", client.Id).First(&existing).Error; err != nil {
+	if err := tx.Model(model.Client{}).Select("created_at").Where("id = ?", client.Id).First(&existing).Error; err != nil {
 		return
 	}
 	client.CreatedAt = existing.CreatedAt
-	client.OnlineAt = existing.OnlineAt
-
-	if client.Up == 0 && client.Down == 0 {
-		client.TotalUp = existing.TotalUp + existing.Up
-		client.TotalDown = existing.TotalDown + existing.Down
-		return
-	}
-
-	client.Up = existing.Up
-	client.Down = existing.Down
-	client.TotalUp = existing.TotalUp
-	client.TotalDown = existing.TotalDown
 }
 
 func linkRemark(prefix bool, remark string) string {
@@ -1061,7 +1100,8 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 	}
 
 	// Deplete clients
-	err = tx.Model(model.Client{}).Where("enable = true AND ((volume >0 AND up+down > volume) OR (expiry > 0 AND expiry < ?))", dt).Scan(&clients).Error
+	depleteCondition := "enable = true AND ((volume > 0 AND " + clientCurrentUsageExpr + " > volume) OR (expiry > 0 AND expiry < ?))"
+	err = tx.Model(model.Client{}).Where(depleteCondition, dt).Scan(&clients).Error
 	if err != nil {
 		return nil, err
 	}
@@ -1088,7 +1128,7 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 
 	// Save changes
 	if len(changes) > 0 {
-		err = tx.Model(model.Client{}).Where("enable = true AND ((volume >0 AND up+down > volume) OR (expiry > 0 AND expiry < ?))", dt).Update("enable", false).Error
+		err = tx.Model(model.Client{}).Where(depleteCondition, dt).Update("enable", false).Error
 		if err != nil {
 			return nil, err
 		}
@@ -1110,7 +1150,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	var reenabledIDs []uint
 	// Set delay start without periodic reset
 	err = tx.Model(model.Client{}).
-		Where("enable = true AND delay_start = true AND auto_reset = false AND (Up + Down) > 0").Find(&resetClients).Error
+		Where("enable = true AND delay_start = true AND auto_reset = false AND " + clientCurrentUsageExpr + " > 0").Find(&resetClients).Error
 	if err != nil {
 		return nil, err
 	}
@@ -1129,7 +1169,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 
 	// Set delay start with periodic reset
 	err = tx.Model(model.Client{}).
-		Where("enable = true AND delay_start = true AND auto_reset = true AND (Up + Down) > 0").Find(&resetClients).Error
+		Where("enable = true AND delay_start = true AND auto_reset = true AND " + clientCurrentUsageExpr + " > 0").Find(&resetClients).Error
 	if err != nil {
 		return nil, err
 	}
@@ -1153,7 +1193,9 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	if err != nil {
 		return nil, err
 	}
+	periodicResetIDs := make([]uint, 0, len(resetClients))
 	for _, client := range resetClients {
+		periodicResetIDs = append(periodicResetIDs, client.Id)
 		client.NextReset = dt + (int64(client.ResetDays) * 86400)
 		client.TotalUp += client.Up
 		client.TotalDown += client.Down
@@ -1182,9 +1224,15 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 		}
 	}
 
+	if len(periodicResetIDs) > 0 {
+		if err := database.ResetClientUsage(tx, periodicResetIDs); err != nil {
+			return nil, err
+		}
+	}
+
 	// Save clients
 	if len(allClients) > 0 {
-		err = tx.Save(allClients).Error
+		err = tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Save(allClients).Error
 		if err != nil {
 			return nil, err
 		}
@@ -1225,17 +1273,17 @@ func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 			}
 		}
 
+		if err := database.EnsureAllClientUsage(tx); err != nil {
+			return err
+		}
 		result := tx.Model(model.Client{}).
-			Where("(up + down) > 0 OR enable = false").
-			UpdateColumns(map[string]interface{}{
-				"total_up":   gorm.Expr("total_up + up"),
-				"total_down": gorm.Expr("total_down + down"),
-				"up":         0,
-				"down":       0,
-				"enable":     true,
-			})
+			Where("enable = false OR EXISTS (SELECT 1 FROM client_usage cu WHERE cu.client_id = clients.id AND (cu.total_up - cu.base_up + cu.total_down - cu.base_down) > 0)").
+			UpdateColumn("enable", true)
 		if result.Error != nil {
 			return result.Error
+		}
+		if err := database.ResetAllClientUsage(tx); err != nil {
+			return err
 		}
 
 		if result.RowsAffected > 0 {

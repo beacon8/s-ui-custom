@@ -98,6 +98,10 @@ func (s *ConfigService) GetConfig(data string) (*[]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	singboxConfig.Route, err = injectManagedRouteRules(database.GetDB(), singboxConfig.Route)
+	if err != nil {
+		return nil, err
+	}
 	if err = ensureDefaultHTTPClient(&singboxConfig); err != nil {
 		return nil, err
 	}
@@ -528,12 +532,19 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	case "endpoints":
 		err = s.EndpointService.Save(tx, act, data)
 	case "config":
-		err = s.SettingService.SaveConfig(tx, data)
+		stripped, stripErr := stripManagedRouteRules(tx, data)
+		if stripErr != nil {
+			return nil, stripErr
+		}
+		if err = validateBindingsAgainstManualRules(tx, stripped); err != nil {
+			return nil, err
+		}
+		err = s.SettingService.SaveConfig(tx, stripped)
 		if err != nil {
 			return nil, err
 		}
-		configData := make(json.RawMessage, len(data))
-		copy(configData, data)
+		configData := make(json.RawMessage, len(stripped))
+		copy(configData, stripped)
 		restartWith = configData
 	case "settings":
 		remarkPrefix := s.SettingService.SubRemarkPrefix(tx)

@@ -157,10 +157,43 @@ func TestImportNodesCreatesNumberedBatch(t *testing.T) {
 	}
 	var route map[string]json.RawMessage
 	_ = json.Unmarshal(base.Route, &route)
+	var storedRules []map[string]any
+	_ = json.Unmarshal(route["rules"], &storedRules)
+	if len(storedRules) != 2 {
+		t.Fatalf("stored config must stay manual-only, got %d rules: %s", len(storedRules), route["rules"])
+	}
+	// Bindings are the authority; managed routes are generated on config build.
+	var bindings []model.ClientEgressBinding
+	if err := database.GetDB().Order("client_id").Find(&bindings).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(bindings) != 3 {
+		t.Fatalf("bindings = %d, want 3: %+v", len(bindings), bindings)
+	}
+	for i, name := range wantNames {
+		if bindings[i].ClientId != uint(i+1) {
+			t.Errorf("binding %d client = %d", i, bindings[i].ClientId)
+		}
+		var outbound model.Outbound
+		if err := database.GetDB().First(&outbound, bindings[i].OutboundId).Error; err != nil || outbound.Tag != wantTags[i] {
+			t.Errorf("binding %d outbound = %+v %v, want %s", i, outbound, err, wantTags[i])
+		}
+		_ = name
+	}
+	rawConfig, err := (&ConfigService{}).GetConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var effective SingBoxConfig
+	if err := json.Unmarshal(*rawConfig, &effective); err != nil {
+		t.Fatal(err)
+	}
+	route = map[string]json.RawMessage{}
+	_ = json.Unmarshal(effective.Route, &route)
 	var rules []map[string]any
 	_ = json.Unmarshal(route["rules"], &rules)
 	if len(rules) != 2+3 {
-		t.Fatalf("route rules = %d, want 5: %s", len(rules), route["rules"])
+		t.Fatalf("effective route rules = %d, want 5: %s", len(rules), route["rules"])
 	}
 	for i, name := range wantNames {
 		rule := rules[2+i]
@@ -168,6 +201,17 @@ func TestImportNodesCreatesNumberedBatch(t *testing.T) {
 		if len(users) != 1 || users[0] != name || rule["outbound"] != wantTags[i] || rule["action"] != "route" {
 			t.Errorf("rule %d = %v", i, rule)
 		}
+	}
+	// Building twice must not duplicate generated managed rules.
+	rawConfig, _ = (&ConfigService{}).GetConfig("")
+	var again SingBoxConfig
+	_ = json.Unmarshal(*rawConfig, &again)
+	route = map[string]json.RawMessage{}
+	_ = json.Unmarshal(again.Route, &route)
+	var rulesAgain []map[string]any
+	_ = json.Unmarshal(route["rules"], &rulesAgain)
+	if len(rulesAgain) != 5 {
+		t.Fatalf("second config build rules = %d, want 5", len(rulesAgain))
 	}
 
 	var changes []model.Changes
@@ -441,14 +485,27 @@ func TestImportRouteOrderPreserved(t *testing.T) {
 		t.Fatalf("import: %+v", ierr)
 	}
 	database.GetDB().Where("key = ?", "config").First(&row)
+	var stored SingBoxConfig
+	_ = json.Unmarshal([]byte(row.Value), &stored)
+	var storedRoute map[string]json.RawMessage
+	_ = json.Unmarshal(stored.Route, &storedRoute)
+	var storedRules []map[string]any
+	_ = json.Unmarshal(storedRoute["rules"], &storedRules)
+	if len(storedRules) != 4 {
+		t.Fatalf("stored manual rules = %d, want 4", len(storedRules))
+	}
+	rawConfig, err := (&ConfigService{}).GetConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var sb SingBoxConfig
-	_ = json.Unmarshal([]byte(row.Value), &sb)
+	_ = json.Unmarshal(*rawConfig, &sb)
 	var route map[string]json.RawMessage
 	_ = json.Unmarshal(sb.Route, &route)
 	var rules []map[string]any
 	_ = json.Unmarshal(route["rules"], &rules)
 	if len(rules) != 5 {
-		t.Fatalf("rules = %d", len(rules))
+		t.Fatalf("effective rules = %d, want 5", len(rules))
 	}
 	if rules[0]["action"] != "sniff" || rules[1]["action"] != "hijack-dns" {
 		t.Errorf("leading rules moved: %v", rules)

@@ -40,6 +40,8 @@ func seedEveryTable(t *testing.T) {
 		&model.RelayPlan{Name: "relay_test", Entries: json.RawMessage(`[{"name":"line 1","server":"relay.example.com","server_port":20001}]`), CreatedAt: 1, UpdatedAt: 1},
 		&model.SubscriptionRelayBinding{GroupId: 1, InboundId: 1, PlanId: 1, CreatedAt: 1, UpdatedAt: 1},
 		&model.ClientInbound{ClientId: 1, InboundId: 1, Position: 0},
+		&model.ClientEgressBinding{ClientId: 1, OutboundId: 1, CreatedAt: 1},
+		&model.ClientUsage{ClientId: 1, TotalUp: 10, TotalDown: 20, BaseUp: 4, BaseDown: 8, OnlineAt: 1, Cycle: 1},
 	}
 	for _, row := range rows {
 		if err := db.Create(row).Error; err != nil {
