@@ -345,9 +345,6 @@ func resolveClientTarget(db *gorm.DB, actorID uint, spec *clientTargetSpec, requ
 	if spec.HasIDs {
 		ids := append([]uint(nil), spec.IDs...)
 		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-		if err := verifyClientIDListExistence(db, ids, ""); err != nil {
-			return nil, err
-		}
 		res.Explicit = ids
 		res.Total = len(ids)
 		if requireNonEmpty && res.Total == 0 {
@@ -505,6 +502,11 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 	resolved, ce := resolveClientTarget(db, actorID, spec, false)
 	if ce != nil {
 		return nil, ce
+	}
+	if resolved.Snapshot == nil {
+		if ce := verifyClientIDListExistence(db, resolved.Explicit, "target"); ce != nil {
+			return nil, ce
+		}
 	}
 	hash := resolved.targetHash(actorID)
 	var lastID uint

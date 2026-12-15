@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -559,6 +560,188 @@ func TestClientSelectionLimitsExpiryAndConcurrentBatchKey(t *testing.T) {
 		got := reload(t, db, c.Id)
 		if got.Remark != "concurrent-batch" {
 			t.Fatalf("concurrent batch remark = %q", got.Remark)
+		}
+	})
+}
+
+func TestClientBatchRenewOverflowRejected(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := clientPageSetup(t)
+		seedBatchFixtures(t, db)
+		svc := &ClientResourceService{}
+		c := seedBatchClient(t, db, "overflow-client", "g", 1_900_000_000, 10*(1<<30), nil)
+		if err := db.Model(&model.Client{}).Where("id = ?", c.Id).Updates(map[string]any{
+			"expiry": int64(9223372036854775807 - 10),
+			"volume": int64(9223372036854775807 - 10),
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		for _, body := range []string{
+			fmt.Sprintf(`{"target":{"ids":[%d]},"action":"renew","params":{"addDays":1}}`, c.Id),
+			fmt.Sprintf(`{"target":{"ids":[%d]},"action":"renew","params":{"addVolume":1}}`, c.Id),
+		} {
+			if _, ce := svc.ClientBatch(json.RawMessage(body), "admin", "overflow-"+fmt.Sprint(time.Now().UnixNano())); ce == nil || ce.Code != "INVALID_PARAMS" {
+				t.Fatalf("renew overflow %s = %+v", body, ce)
+			}
+		}
+		var after model.Client
+		db.First(&after, c.Id)
+		if after.Expiry != 9223372036854775807-10 || after.Volume != 9223372036854775807-10 {
+			t.Fatalf("overflow renew changed values: %+v", after)
+		}
+		var auditCount int64
+		db.Model(&model.Changes{}).Where("action = ?", "renew").Count(&auditCount)
+		if auditCount != 0 {
+			t.Fatalf("overflow renew wrote audit rows: %d", auditCount)
+		}
+		// Boundary values that do not overflow remain legal.
+		if err := db.Model(&model.Client{}).Where("id = ?", c.Id).Updates(map[string]any{
+			"expiry": int64(9223372036854775807 - 86400),
+			"volume": int64(9223372036854775807 - (1 << 30)),
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, ce := svc.ClientBatch(json.RawMessage(fmt.Sprintf(`{"target":{"ids":[%d]},"action":"renew","params":{"addDays":1,"addVolume":1}}`, c.Id)), "admin", "overflow-boundary-ok"); ce != nil {
+			t.Fatalf("legal boundary renew rejected: %+v", ce)
+		}
+		db.First(&after, c.Id)
+		if after.Expiry != 9223372036854775807 || after.Volume != 9223372036854775807 {
+			t.Fatalf("legal boundary renew result: %+v", after)
+		}
+	})
+}
+
+func TestClientBatchConcurrentDeleteAllOrFailAndSingleVerify(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := clientPageSetup(t)
+		seedBatchFixtures(t, db)
+		svc := &ClientResourceService{}
+		c1 := seedBatchClient(t, db, "race-client-1", "g-race", 0, 0, nil)
+		c2 := seedBatchClient(t, db, "race-client-2", "g-race", 0, 0, nil)
+		rec := &clientPageSQLLogger{}
+		previousLogger := db.Logger
+		db.Logger = rec
+		defer func() { db.Logger = previousLogger }()
+
+		// Explicit target must be verified once, then the write runs; no
+		// duplicate pre-verification query.
+		rec.reset()
+		body := fmt.Sprintf(`{"target":{"ids":[%d]},"action":"patch","params":{"remark":"single-verify"}}`, c1.Id)
+		if _, ce := svc.ClientBatch(json.RawMessage(body), "admin", "single-verify-key"); ce != nil {
+			t.Fatalf("single verify batch: %+v", ce)
+		}
+		verifySelects := 0
+		for _, q := range strings.Split(rec.all(), "\n") {
+			if strings.Contains(q, "clients") && strings.Contains(q, "id IN") && !strings.Contains(q, "RETURNING") && !strings.Contains(q, "client_usage") {
+				verifySelects++
+			}
+		}
+		if verifySelects != 1 {
+			t.Fatalf("explicit target verification queries = %d, want 1:\n%s", verifySelects, rec.all())
+		}
+
+		// Case A: a concurrent delete commits before the batch can lock/verify.
+		// The batch must fail whole (TARGET_MISSING), never matched with a
+		// deleted client or a partial write.
+		before1 := reload(t, db, c1.Id)
+		delTx := db.Begin()
+		if delTx.Error != nil {
+			t.Fatal(delTx.Error)
+		}
+		if err := delTx.Where("id = ?", c2.Id).Delete(&model.Client{}).Error; err != nil {
+			delTx.Rollback()
+			t.Fatal(err)
+		}
+		type batchOutcome struct {
+			res *ClientBatchResult
+			ce  *ClientResourceError
+		}
+		outA := make(chan batchOutcome, 1)
+		go func() {
+			r, ce := svc.ClientBatch(json.RawMessage(fmt.Sprintf(`{"target":{"ids":[%d,%d]},"action":"patch","params":{"remark":"delete-before-lock"}}`, c1.Id, c2.Id)), "admin", "delete-before-lock-key")
+			outA <- batchOutcome{r, ce}
+		}()
+		select {
+		case got := <-outA:
+			t.Fatalf("batch returned before concurrent delete committed: %+v %+v", got.res, got.ce)
+		case <-time.After(150 * time.Millisecond):
+		}
+		if err := delTx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		gotA := <-outA
+		if gotA.ce == nil || gotA.ce.Code != "TARGET_MISSING" || gotA.res != nil {
+			t.Fatalf("delete-before-lock batch = %+v %+v", gotA.res, gotA.ce)
+		}
+		if after := reload(t, db, c1.Id); after.Remark != before1.Remark {
+			t.Fatalf("failed batch partially updated c1: %+v", after)
+		}
+		var auditA, idemA int64
+		db.Model(&model.Changes{}).Where("action = ?", "patch").Where("obj LIKE ?", "%delete-before-lock%").Count(&auditA)
+		db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", "delete-before-lock-key").Count(&idemA)
+		if auditA != 0 || idemA != 0 {
+			t.Fatalf("failed concurrent batch wrote audit=%d idem=%d", auditA, idemA)
+		}
+
+		// Case B: batch locks/verifies first and pauses before its write; a
+		// concurrent delete must wait until the batch commits (serializable),
+		// then complete successfully. The batch matched only rows that existed
+		// at its lock/commit boundary.
+		c3 := seedBatchClient(t, db, "race-client-3", "g-race", 0, 0, nil)
+		c4 := seedBatchClient(t, db, "race-client-4", "g-race", 0, 0, nil)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		clientBatchAfterVerifyHook = func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		t.Cleanup(func() { clientBatchAfterVerifyHook = nil })
+		outB := make(chan batchOutcome, 1)
+		go func() {
+			r, ce := svc.ClientBatch(json.RawMessage(fmt.Sprintf(`{"target":{"ids":[%d,%d]},"action":"patch","params":{"remark":"lock-first"}}`, c3.Id, c4.Id)), "admin", "lock-first-key")
+			outB <- batchOutcome{r, ce}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("batch did not reach post-verify hook")
+		}
+		deleteDone := make(chan error, 1)
+		go func() {
+			tx := db.Begin()
+			if tx.Error != nil {
+				deleteDone <- tx.Error
+				return
+			}
+			if err := tx.Where("id = ?", c4.Id).Delete(&model.Client{}).Error; err != nil {
+				tx.Rollback()
+				deleteDone <- err
+				return
+			}
+			deleteDone <- tx.Commit().Error
+		}()
+		select {
+		case err := <-deleteDone:
+			t.Fatalf("concurrent delete completed while batch held target rows: %v", err)
+		case <-time.After(150 * time.Millisecond):
+		}
+		close(release)
+		gotB := <-outB
+		if gotB.ce != nil || gotB.res == nil || gotB.res.Matched != 2 || gotB.res.Changed != 2 {
+			t.Fatalf("lock-first batch = %+v %+v", gotB.res, gotB.ce)
+		}
+		if err := <-deleteDone; err != nil {
+			t.Fatalf("concurrent delete after batch commit: %v", err)
+		}
+		if after := reload(t, db, c3.Id); after.Remark != "lock-first" {
+			t.Fatalf("lock-first batch did not update c3: %+v", after)
+		}
+		var gone model.Client
+		if err := db.First(&gone, c4.Id).Error; !errors.Is(err, gorm.ErrRecordNotFound) {
+			t.Fatalf("concurrent delete did not remove c4 after batch commit: %v", err)
 		}
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -13,7 +14,12 @@ import (
 	"github.com/alireza0/s-ui/util/rateconv"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+// clientBatchAfterVerifyHook is a test seam for the gap between target
+// verification/locking and the first write.
+var clientBatchAfterVerifyHook func()
 
 type ClientBatchResult struct {
 	Matched int         `json:"matched"`
@@ -816,8 +822,11 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 		if len(targetIDs) == 0 {
 			return nil, clientErr("EMPTY_TARGET", "target matched no clients")
 		}
-		if ce := verifyClientIDListExistence(tx, targetIDs, "target"); ce != nil {
+		if ce := lockAndVerifyClientTargets(tx, targetIDs); ce != nil {
 			return nil, ce
+		}
+		if clientBatchAfterVerifyHook != nil {
+			clientBatchAfterVerifyHook()
 		}
 		matched := len(targetIDs)
 		switch action {
@@ -879,6 +888,9 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			}
 			if addDays == 0 && addVolume == 0 {
 				return nil, clientFieldErr("INVALID_PARAMS", "params", "renew requires addDays or addVolume to be non-zero")
+			}
+			if ce := checkBatchRenewOverflow(tx, targetIDs, addDays, addVolume); ce != nil {
+				return nil, ce
 			}
 			var sets []clientBatchSet
 			patchFields := map[string]bool{}
@@ -983,6 +995,93 @@ func clientFieldNamesFromBoolMap(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func lockAndVerifyClientTargets(tx *gorm.DB, ids []uint) *ClientResourceError {
+	missing := make([]uint, 0, 8)
+	missingCount := 0
+	for start := 0; start < len(ids); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		q := tx.Model(&model.Client{}).Where("id IN ?", chunk).Order("id ASC")
+		if tx.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var found []uint
+		if err := q.Pluck("id", &found).Error; err != nil {
+			return clientDBError("target lock", err)
+		}
+		foundSet := make(map[uint]bool, len(found))
+		for _, id := range found {
+			foundSet[id] = true
+		}
+		for _, id := range chunk {
+			if !foundSet[id] {
+				missingCount++
+				if len(missing) < 20 {
+					missing = append(missing, id)
+				}
+			}
+		}
+	}
+	if missingCount > 0 {
+		return &ClientResourceError{
+			Code: "TARGET_MISSING", Field: "target",
+			Message: fmt.Sprintf("%d target client(s) no longer exist; confirm the selection again", missingCount),
+			IDs:     missing,
+			Details: map[string]any{"missingCount": missingCount, "sampleIds": missing},
+		}
+	}
+	return nil
+}
+
+func checkBatchRenewOverflow(tx *gorm.DB, ids []uint, addDays, addVolume int64) *ClientResourceError {
+	expiryDelta := addDays * 86400
+	volumeDelta := addVolume * (1024 * 1024 * 1024)
+	check := func(column string, delta int64, field string) *ClientResourceError {
+		if delta == 0 {
+			return nil
+		}
+		var cond string
+		var threshold int64
+		if delta > 0 {
+			if delta > math.MaxInt64 {
+				return clientFieldErr("INVALID_PARAMS", field, field+" calculation overflows")
+			}
+			cond = column + " > 0 AND " + column + " > ?"
+			threshold = math.MaxInt64 - delta
+		} else {
+			if delta < math.MinInt64 {
+				return clientFieldErr("INVALID_PARAMS", field, field+" calculation overflows")
+			}
+			cond = column + " > 0 AND " + column + " < ?"
+			threshold = math.MinInt64 - delta
+		}
+		for start := 0; start < len(ids); start += dataQueryChunk {
+			end := start + dataQueryChunk
+			if end > len(ids) {
+				end = len(ids)
+			}
+			var count int64
+			if err := tx.Model(&model.Client{}).Where("id IN ?", ids[start:end]).Where(cond, threshold).Count(&count).Error; err != nil {
+				return clientDBError("renew overflow check", err)
+			}
+			if count > 0 {
+				return clientFieldErr("INVALID_PARAMS", field, field+" would overflow the stored value")
+			}
+		}
+		return nil
+	}
+	if ce := check("expiry", expiryDelta, "params.addDays"); ce != nil {
+		return ce
+	}
+	if ce := check("volume", volumeDelta, "params.addVolume"); ce != nil {
+		return ce
+	}
+	return nil
 }
 
 func validateBatchCreateOutbounds(tx *gorm.DB, clients []*model.Client, itemOutbounds []*uint) *ClientResourceError {
