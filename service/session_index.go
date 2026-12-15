@@ -79,6 +79,18 @@ func (s *SessionIndexService) ClientRuntimeSnapshot(clientIDs []uint64) core.Cli
 	return tracker.ClientRuntimeSnapshot(clientIDs)
 }
 
+// ClientRuntimeSummarySnapshot is the lightweight list/page variant of
+// ClientRuntimeSnapshot: IPCount only (no per-IP detail copy/sort), same
+// stable-id sample, traffic and availability convention. Use the detail method
+// only when IPs are actually displayed.
+func (s *SessionIndexService) ClientRuntimeSummarySnapshot(clientIDs []uint64) core.ClientRuntimeSnapshot {
+	tracker := activeSessionTracker()
+	if tracker == nil {
+		return core.ClientRuntimeSnapshot{Running: false, Clients: []core.ClientRuntime{}}
+	}
+	return tracker.ClientRuntimeSummarySnapshot(clientIDs)
+}
+
 // ClientSessions returns a bounded page of one stable client id's routed
 // sessions, newest first. cursor is the NextCursor string of the previous page.
 // When the core is stopped, Running is false, SampledAt is 0 and Sessions is

@@ -2139,12 +2139,27 @@ func (t *SessionTracker) ClientSessions(clientID uint64, beforeID uint64, limit 
 	return page
 }
 
-// ClientRuntimeSnapshot returns live connections, distinct client IPs and
-// cumulative traffic for a bounded batch of stable client ids. It is read-only
-// and never touches the batch accounting consumer. Requested nonzero ids are
-// returned in request order (deduplicated); an id with no data has zero fields
-// and an empty IP slice. ClientID 0 is not addressable and is omitted.
+// ClientRuntimeSnapshot returns live connections, distinct client IPs with
+// details and cumulative traffic for a bounded batch of stable client ids. It
+// is read-only and never touches the batch accounting consumer. Requested
+// nonzero ids are returned in request order (deduplicated); an id with no data
+// has zero fields and an empty IP slice. ClientID 0 is not addressable and is
+// omitted. List/page polling should prefer ClientRuntimeSummarySnapshot when
+// only IPCount is needed.
 func (t *SessionTracker) ClientRuntimeSnapshot(clientIDs []uint64) ClientRuntimeSnapshot {
+	return t.clientRuntimeSnapshot(clientIDs, true)
+}
+
+// ClientRuntimeSummarySnapshot returns the same stable-id runtime sample as
+// ClientRuntimeSnapshot (same Instance/SampledAt/connections/traffic) but
+// computes IPCount with len() only: no per-IP copy or sort. IPs is an empty
+// slice. Use this for list/page polling; use ClientRuntimeSnapshot only when
+// the client's IP details are actually displayed.
+func (t *SessionTracker) ClientRuntimeSummarySnapshot(clientIDs []uint64) ClientRuntimeSnapshot {
+	return t.clientRuntimeSnapshot(clientIDs, false)
+}
+
+func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bool) ClientRuntimeSnapshot {
 	unique := make([]uint64, 0, len(clientIDs))
 	seen := make(map[uint64]struct{}, len(clientIDs))
 	for _, id := range clientIDs {
@@ -2160,6 +2175,7 @@ func (t *SessionTracker) ClientRuntimeSnapshot(clientIDs []uint64) ClientRuntime
 	type rawEntry struct {
 		id          uint64
 		connections int
+		ipCount     int
 		rawIPs      []rawUserIP
 		traffic     UserTraffic
 	}
@@ -2177,22 +2193,33 @@ func (t *SessionTracker) ClientRuntimeSnapshot(clientIDs []uint64) ClientRuntime
 			entry.connections = len(index.live)
 		}
 		entry.traffic = t.identityTrafficByIDLocked(id)
-		if ips := t.clientIPs[id]; len(ips) > 0 {
-			entry.rawIPs = make([]rawUserIP, 0, len(ips))
-			for prefix, state := range ips {
-				entry.rawIPs = append(entry.rawIPs, rawUserIP{prefix: prefix, sessions: state.sessions, since: state.since})
+		if ips := t.clientIPs[id]; includeIPs {
+			entry.ipCount = len(ips)
+			if len(ips) > 0 {
+				entry.rawIPs = make([]rawUserIP, 0, len(ips))
+				for prefix, state := range ips {
+					entry.rawIPs = append(entry.rawIPs, rawUserIP{prefix: prefix, sessions: state.sessions, since: state.since})
+				}
 			}
+		} else {
+			entry.ipCount = len(t.clientIPs[id])
 		}
 		entries = append(entries, entry)
 	}
 	t.access.Unlock()
 	for _, entry := range entries {
-		summary := formatUserIPSummary(entry.rawIPs, 0)
+		ipCount := entry.ipCount
+		ips := []UserIPInfo{}
+		if includeIPs {
+			summary := formatUserIPSummary(entry.rawIPs, 0)
+			ipCount = summary.Count
+			ips = summary.IPs
+		}
 		snapshot.Clients = append(snapshot.Clients, ClientRuntime{
 			ClientID:    entry.id,
 			Connections: entry.connections,
-			IPCount:     summary.Count,
-			IPs:         summary.IPs,
+			IPCount:     ipCount,
+			IPs:         ips,
 			Up:          entry.traffic.Up,
 			Down:        entry.traffic.Down,
 		})

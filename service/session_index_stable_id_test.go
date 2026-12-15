@@ -109,6 +109,22 @@ func TestSessionIndexServiceStableIDRuntimeSessionsClose(t *testing.T) {
 	if got := snapshot.Clients[2]; got.ClientID != 777 || got.Connections != 0 || got.IPCount != 0 || got.Up != 0 || got.Down != 0 || got.IPs == nil {
 		t.Fatalf("unknown snapshot = %+v", got)
 	}
+	if len(snapshot.Clients[0].IPs) != 3 || len(snapshot.Clients[1].IPs) != 1 {
+		t.Fatalf("detail snapshot IP lists = %+v / %+v", snapshot.Clients[0].IPs, snapshot.Clients[1].IPs)
+	}
+	summary := svc.ClientRuntimeSummarySnapshot([]uint64{42, 99, 0, 777, 42})
+	if !summary.Running || summary.Instance == "" || summary.SampledAt <= 0 || len(summary.Clients) != 3 {
+		t.Fatalf("summary snapshot = %+v", summary)
+	}
+	for i := range snapshot.Clients {
+		d, s := snapshot.Clients[i], summary.Clients[i]
+		if s.ClientID != d.ClientID || s.Connections != d.Connections || s.IPCount != d.IPCount || s.Up != d.Up || s.Down != d.Down {
+			t.Fatalf("summary mismatch %d: detail=%+v summary=%+v", i, d, s)
+		}
+		if len(s.IPs) != 0 {
+			t.Fatalf("summary copied IP details: %+v", s.IPs)
+		}
+	}
 
 	page1, err := svc.ClientSessions(42, "", 2)
 	if err != nil {
@@ -217,6 +233,10 @@ func TestSessionIndexServiceStoppedStableIDAvailability(t *testing.T) {
 	snap := svc.ClientRuntimeSnapshot([]uint64{42, 99})
 	if snap.Running || snap.SampledAt != 0 || len(snap.Clients) != 0 {
 		t.Fatalf("stopped runtime snapshot = %+v", snap)
+	}
+	summary := svc.ClientRuntimeSummarySnapshot([]uint64{42, 99})
+	if summary.Running || summary.SampledAt != 0 || len(summary.Clients) != 0 {
+		t.Fatalf("stopped summary snapshot = %+v", summary)
 	}
 	page, err := svc.ClientSessions(42, "", 10)
 	if err != nil || page.Running || page.SampledAt != 0 || page.Total != 0 || len(page.Sessions) != 0 {
