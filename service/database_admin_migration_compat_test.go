@@ -709,8 +709,17 @@ func TestDatabaseAdminMigrationOrphanCleanupOnlyExpiredOwnedPreviews(t *testing.
 	if err := os.Mkdir(unsafeMarkerMode, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(unsafeMarkerMode, migrationPreviewMarkerName), []byte("1"), 0o644); err != nil {
+	unsafeMarkerPath := filepath.Join(unsafeMarkerMode, migrationPreviewMarkerName)
+	if err := os.WriteFile(unsafeMarkerPath, []byte("1"), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	// umask (e.g. 077) may mask os.WriteFile's mode; set the fixture mode
+	// explicitly so the unsafe-marker branch is exercised under any umask.
+	if err := os.Chmod(unsafeMarkerPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(unsafeMarkerPath); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("unsafe marker fixture mode = %v err=%v, want 0644", info, err)
 	}
 	outsideMarker := filepath.Join(t.TempDir(), "outside-marker")
 	if err := os.WriteFile(outsideMarker, []byte("1"), 0o600); err != nil {

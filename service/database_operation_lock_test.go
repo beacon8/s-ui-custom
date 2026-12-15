@@ -267,6 +267,15 @@ func TestDatabaseOperationLockRejectsUnsafePathsAndPreservesParentMode(t *testin
 		if err := os.WriteFile(outsideFile, []byte("keep"), 0o640); err != nil {
 			t.Fatal(err)
 		}
+		// umask (e.g. 077) may mask os.WriteFile's mode; set the fixture mode
+		// explicitly so the symlink target's mode-preservation assertion is
+		// meaningful under any umask.
+		if err := os.Chmod(outsideFile, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(outsideFile); err != nil || info.Mode().Perm() != 0o640 {
+			t.Fatalf("symlink target fixture mode = %v err=%v, want 0640", info, err)
+		}
 		if err := os.Symlink(outsideFile, databaseOperationLockPath()); err != nil {
 			t.Skipf("symlink unavailable: %v", err)
 		}
