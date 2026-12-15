@@ -368,7 +368,8 @@ func scheduleRestart(exe string) error {
 // update unit. Nothing secret goes into argv: when envPath is set, the
 // transient unit reads that 0600 file instead.
 func scheduleRestartArgs(unit, exe, envPath string) []string {
-	script := "sleep 2; systemctl daemon-reload; systemctl stop s-ui || true; " +
+	script := "sleep 2; systemctl daemon-reload; " +
+		"if ! systemctl stop s-ui; then echo 's-ui update: stopping the s-ui service failed, migration not run' >&2; exit 1; fi; " +
 		"if '" + exe + "' migrate; then systemctl start s-ui; " +
 		"else echo 's-ui update: migration failed, service left stopped' >&2; exit 1; fi"
 	if envPath != "" {
@@ -386,6 +387,13 @@ func scheduleRestartArgs(unit, exe, envPath string) []string {
 	return append(args, "/bin/sh", "-c", script)
 }
 
+const upgradeEnvDirDefault = "/run/s-ui"
+
+// upgradeEnvDir is visible to the systemd manager: the service runs with
+// PrivateTmp=true, so an environment file under /tmp would not be readable by
+// the transient update unit. A variable so tests can use a temporary directory.
+var upgradeEnvDir = upgradeEnvDirDefault
+
 // writeUpgradeEnvFile copies the database connection environment into a 0600
 // file for the transient update unit. It returns "" when nothing needs
 // carrying: a plain SQLite install has no environment to pass on.
@@ -399,7 +407,22 @@ func writeUpgradeEnvFile() (string, error) {
 	if len(lines) == 0 {
 		return "", nil
 	}
-	f, err := os.CreateTemp("", "s-ui-upgrade-*.env")
+	if err := os.MkdirAll(upgradeEnvDir, 0o700); err != nil {
+		return "", common.NewError("unable to prepare the update environment directory: ", err)
+	}
+	if err := os.Chmod(upgradeEnvDir, 0o700); err != nil {
+		return "", common.NewError("unable to secure the update environment directory: ", err)
+	}
+	// A transient unit that failed before its shell started can leave an old
+	// file behind; remove stale ones so secrets do not accumulate in /run.
+	if entries, err := os.ReadDir(upgradeEnvDir); err == nil {
+		for _, entry := range entries {
+			if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
+				os.Remove(filepath.Join(upgradeEnvDir, entry.Name()))
+			}
+		}
+	}
+	f, err := os.CreateTemp(upgradeEnvDir, "update-*.env")
 	if err != nil {
 		return "", common.NewError("unable to prepare the update environment: ", err)
 	}

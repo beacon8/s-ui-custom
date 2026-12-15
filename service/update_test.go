@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -101,6 +102,12 @@ func TestUpgradeEnvFileAndArgsHideSecrets(t *testing.T) {
 	secret := "postgres://sui:supersecret@127.0.0.1:5432/sui?sslmode=disable"
 	t.Setenv("SUI_DB_TYPE", "postgres")
 	t.Setenv("SUI_DB_DSN", secret)
+	if upgradeEnvDirDefault != "/run/s-ui" {
+		t.Fatalf("update env dir = %q, want manager-visible /run/s-ui", upgradeEnvDirDefault)
+	}
+	previousDir := upgradeEnvDir
+	upgradeEnvDir = t.TempDir()
+	defer func() { upgradeEnvDir = previousDir }()
 
 	envPath, err := writeUpgradeEnvFile()
 	if err != nil {
@@ -113,6 +120,13 @@ func TestUpgradeEnvFileAndArgsHideSecrets(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("env file mode = %o, want 0600", info.Mode().Perm())
+	}
+	if filepath.Dir(envPath) != upgradeEnvDir {
+		t.Fatalf("env file dir = %q, want %q", filepath.Dir(envPath), upgradeEnvDir)
+	}
+	dirInfo, err := os.Stat(upgradeEnvDir)
+	if err != nil || dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("env dir mode = %v, %v; want 0700", dirInfo, err)
 	}
 	data, err := os.ReadFile(envPath)
 	if err != nil {
@@ -134,5 +148,92 @@ func TestUpgradeEnvFileAndArgsHideSecrets(t *testing.T) {
 	}
 	if !strings.HasPrefix(script, "rm -f '"+envPath+"'; ") {
 		t.Fatalf("restart script does not remove env file first: %s", script)
+	}
+}
+
+func TestUpgradeRestartScriptGatesStopAndMigrate(t *testing.T) {
+	binDir := t.TempDir()
+	writeScript := func(name, body string) {
+		t.Helper()
+		path := filepath.Join(binDir, name)
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeScript("sleep", "#!/bin/sh\nexit 0\n")
+	writeScript("systemctl", `#!/bin/sh
+echo "systemctl $*" >> "$FAKE_LOG"
+case "$1" in
+stop) exit "${FAKE_STOP_RC:-0}" ;;
+start) exit "${FAKE_START_RC:-0}" ;;
+esac
+exit 0
+`)
+	exe := filepath.Join(binDir, "sui")
+	writeScript("sui", `#!/bin/sh
+echo "exe $*" >> "$FAKE_LOG"
+exit "${FAKE_MIGRATE_RC:-0}"
+`)
+	run := func(t *testing.T, stopRC, migrateRC string) (string, error) {
+		t.Helper()
+		logPath := filepath.Join(t.TempDir(), "calls.log")
+		envPath := filepath.Join(t.TempDir(), "update.env")
+		if err := os.WriteFile(envPath, []byte("SUI_DB_DSN=secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := scheduleRestartArgs("s-ui-update-test", exe, envPath)
+		script := args[len(args)-1]
+		cmd := exec.Command("/bin/sh", "-c", script)
+		cmd.Env = append(os.Environ(),
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"FAKE_LOG="+logPath,
+			"FAKE_STOP_RC="+stopRC,
+			"FAKE_MIGRATE_RC="+migrateRC,
+		)
+		err := cmd.Run()
+		if _, statErr := os.Stat(envPath); !os.IsNotExist(statErr) {
+			t.Fatalf("update env file was not removed at script start: %v", statErr)
+		}
+		data, readErr := os.ReadFile(logPath)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			t.Fatal(readErr)
+		}
+		return string(data), err
+	}
+
+	// stop failure: no migrate and no start.
+	log, err := run(t, "1", "0")
+	if err == nil {
+		t.Fatal("script succeeded even though systemctl stop failed")
+	}
+	if strings.Contains(log, "exe migrate") || strings.Contains(log, "systemctl start") {
+		t.Fatalf("migrate/start ran after failed stop: %s", log)
+	}
+	if !strings.Contains(log, "systemctl stop s-ui") {
+		t.Fatalf("stop was not attempted: %s", log)
+	}
+
+	// migrate failure: stop happened, migrate ran, service stays stopped.
+	log, err = run(t, "0", "1")
+	if err == nil {
+		t.Fatal("script succeeded even though migrate failed")
+	}
+	if !strings.Contains(log, "systemctl stop s-ui") || !strings.Contains(log, "exe migrate") {
+		t.Fatalf("expected stop and migrate: %s", log)
+	}
+	if strings.Contains(log, "systemctl start") {
+		t.Fatalf("service started after failed migration: %s", log)
+	}
+
+	// success: stop -> migrate -> start.
+	log, err = run(t, "0", "0")
+	if err != nil {
+		t.Fatalf("success script failed: %v\n%s", err, log)
+	}
+	stopAt := strings.Index(log, "systemctl stop s-ui")
+	migrateAt := strings.Index(log, "exe migrate")
+	startAt := strings.Index(log, "systemctl start s-ui")
+	if stopAt < 0 || migrateAt < 0 || startAt < 0 || !(stopAt < migrateAt && migrateAt < startAt) {
+		t.Fatalf("wrong order: %s", log)
 	}
 }
