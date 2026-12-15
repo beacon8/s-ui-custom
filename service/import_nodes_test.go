@@ -121,10 +121,9 @@ func TestImportNodesCreatesNumberedBatch(t *testing.T) {
 		if configs["socks"]["username"] != client.Name {
 			t.Errorf("%s socks username = %v", client.Name, configs["socks"]["username"])
 		}
-		var inbounds []uint
-		_ = json.Unmarshal(client.Inbounds, &inbounds)
-		if len(inbounds) != 1 || inbounds[0] != inbound.Id {
-			t.Errorf("%s inbounds = %v", client.Name, inbounds)
+		inbounds, err := LoadClientInboundIDsProjection(database.GetDB(), []uint{client.Id})
+		if err != nil || len(inbounds[client.Id]) != 1 || inbounds[client.Id][0] != inbound.Id {
+			t.Errorf("%s inbounds = %v, %v", client.Name, inbounds[client.Id], err)
 		}
 		if client.UUID == "" || uuids[client.UUID] {
 			t.Errorf("%s uuid = %q, want a distinct value", client.Name, client.UUID)

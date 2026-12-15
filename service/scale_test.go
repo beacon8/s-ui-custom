@@ -77,6 +77,20 @@ func TestScaleSeedAndQueries(t *testing.T) {
 	seedClients := time.Since(seedStart)
 
 	seedStart = time.Now()
+	relations := make([]model.ClientInbound, 0, batchSize)
+	for i := 1; i <= n; i++ {
+		relations = append(relations, model.ClientInbound{ClientId: uint(i), InboundId: inbound.Id, Position: 0})
+		if len(relations) == batchSize || i == n {
+			if err := db.CreateInBatches(relations, batchSize).Error; err != nil {
+				t.Fatalf("seeding client_inbounds at %d: %v", i, err)
+			}
+			relations = relations[:0]
+		}
+	}
+	seedRelations := time.Since(seedStart)
+	_ = seedRelations
+
+	seedStart = time.Now()
 	outbounds := make([]model.Outbound, 0, batchSize)
 	for i := 1; i <= n; i++ {
 		outbounds = append(outbounds, model.Outbound{

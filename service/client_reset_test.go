@@ -269,6 +269,9 @@ func TestPeriodicResetReenablesAndAnnounces(t *testing.T) {
 	s := &ClientService{}
 
 	const now = int64(1_000_000)
+	if err := db.Create(&model.Inbound{Id: 7, Type: "trojan", Tag: "in-7", Enable: true, Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{}`), Options: json.RawMessage(`{"listen_port":443}`)}).Error; err != nil {
+		t.Fatal(err)
+	}
 	c := createClient(t, db, &model.Client{
 		Name:      "depleted",
 		Enable:    true,
@@ -279,6 +282,9 @@ func TestPeriodicResetReenablesAndAnnounces(t *testing.T) {
 		Up:        200,
 		Inbounds:  json.RawMessage(`[7]`),
 	})
+	if err := db.Create(&model.ClientInbound{ClientId: c.Id, InboundId: 7, Position: 0}).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Model(model.Client{}).Where("id = ?", c.Id).Update("enable", false).Error; err != nil {
 		t.Fatal(err)
 	}
