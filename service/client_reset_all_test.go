@@ -17,12 +17,25 @@ func TestResetAllClientsTrafficReturnsReenabledInbounds(t *testing.T) {
 		{Name: "active", Enable: true, Up: 5, Inbounds: json.RawMessage(`[3]`)},
 		{Name: "idle", Enable: true, Inbounds: json.RawMessage(`[4]`)},
 	}
+	for i := 1; i <= 4; i++ {
+		if err := db.Create(&model.Inbound{Id: uint(i), Type: "trojan", Tag: "in-" + string(rune('0'+i)), Enable: true, Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{}`), Options: json.RawMessage(`{"listen_port":443}`)}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	for i := range clients {
 		clients[i].Config = json.RawMessage(`{}`)
 		clients[i].Links = json.RawMessage(`[]`)
 		if err := db.Create(&clients[i]).Error; err != nil {
 			t.Fatal(err)
 		}
+	}
+	relations := []model.ClientInbound{
+		{ClientId: 1, InboundId: 1, Position: 0}, {ClientId: 1, InboundId: 2, Position: 1},
+		{ClientId: 2, InboundId: 3, Position: 0},
+		{ClientId: 3, InboundId: 4, Position: 0},
+	}
+	if err := db.Create(&relations).Error; err != nil {
+		t.Fatal(err)
 	}
 	// Created enabled, then disabled: a false bool is GORM's zero value and
 	// would be replaced by the column default on create.

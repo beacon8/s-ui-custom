@@ -133,6 +133,11 @@ func TestServiceQueriesOnBothBackends(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		for _, c := range []*model.Client{alice, bob} {
+			if err := db.Create(&model.ClientInbound{ClientId: c.Id, InboundId: inbound.Id, Position: 0}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
 
 		ids, err := clientIDsByInbound(db, inbound.Id)
 		if err != nil || len(ids) != 2 {

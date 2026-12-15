@@ -12,6 +12,11 @@ import (
 	"gorm.io/gorm"
 )
 
+// DataMigrationHook lets the database package add the phase-02 schema and
+// backfill inside this transaction, before the application version is written.
+// It is nil in tests that import only this package.
+var DataMigrationHook func(tx *gorm.DB) error
+
 // MigrateDb brings an older database up to the current version. It returns an
 // error rather than calling log.Fatal: ImportDB calls this mid-restore, with
 // the live database already renamed away.
@@ -58,7 +63,20 @@ func MigrateDb() error {
 	fmt.Println("Current version:", currentVersion, "\nDatabase version:", dbVersion)
 
 	if currentVersion == dbVersion {
-		fmt.Println("Database is up to date, no need to migrate")
+		if DataMigrationHook == nil {
+			fmt.Println("Database is up to date, no need to migrate")
+			return nil
+		}
+		// The application version did not change for phase 02, so an old 1.9.0
+		// database still needs the new tables and marker-based backfill.
+		if err := DataMigrationHook(tx); err != nil {
+			return fmt.Errorf("data schema migration failed: %w", err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			return fmt.Errorf("committing data schema migration: %w", err)
+		}
+		committed = true
+		fmt.Println("Database is up to date, no schema migration needed")
 		return nil
 	}
 
@@ -116,6 +134,12 @@ func MigrateDb() error {
 	if compareVersions(dbVersion, "1.6.4") < 0 {
 		if err := to1_6_4(tx); err != nil {
 			return fmt.Errorf("migration to 1.6.4 failed: %w", err)
+		}
+	}
+
+	if DataMigrationHook != nil {
+		if err := DataMigrationHook(tx); err != nil {
+			return fmt.Errorf("data schema migration failed: %w", err)
 		}
 	}
 

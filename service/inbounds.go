@@ -550,11 +550,8 @@ func (s *InboundService) addUsers(db *gorm.DB, inboundJson []byte, inboundId uin
 		return nil, err
 	}
 
-	condition := fmt.Sprintf("%d IN (SELECT json_each.value FROM json_each(CAST(clients.inbounds AS TEXT)))", inboundId)
-	if db.Dialector.Name() == "postgres" {
-		condition = fmt.Sprintf("%d IN (SELECT jsonb_array_elements_text(convert_from(clients.inbounds, 'UTF8')::jsonb)::bigint)", inboundId)
-	}
-	inbound["users"], err = s.fetchUsers(db, inboundType, condition, nil, inbound)
+	condition := "id IN (SELECT client_id FROM client_inbounds WHERE inbound_id = ?)"
+	inbound["users"], err = s.fetchUsers(db, inboundType, condition, []any{inboundId}, inbound)
 	if err != nil {
 		return nil, err
 	}
