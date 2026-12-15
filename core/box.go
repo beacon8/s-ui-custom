@@ -468,6 +468,9 @@ func NewBox(options Options) (*Box, error) {
 		timeService.TimeService = ntpService
 	}
 	sessionTracker := NewSessionTracker()
+	if registry := identity.RegistryFromContext(ctx); registry != nil {
+		sessionTracker.SetIdentityRegistry(registry)
+	}
 	router.AppendTracker(sessionTracker)
 
 	return &Box{

@@ -273,23 +273,41 @@ func TestTrafficBatchReadRetryAndInterleavedAck(t *testing.T) {
 	defer tracked.Close()
 
 	// No traffic: a batch exists, is empty and can be acknowledged once.
-	if empty := tracker.ReadTrafficBatch(); len(empty.Users) != 0 || empty.ID == 0 {
+	empty := tracker.ReadTrafficBatch()
+	if len(empty.Users) != 0 || empty.ID == 0 {
 		t.Fatalf("empty batch = %+v", empty)
 	}
-	exchangeTraffic(t, client, tracked, 10, 10)
+	if _, ok := tracker.PendingTrafficBatch(); !ok {
+		t.Fatal("empty batch should still be pending")
+	}
+	if !tracker.AckTrafficBatch(empty.ID) {
+		t.Fatal("ack empty failed")
+	}
+	if _, ok := tracker.PendingTrafficBatch(); ok {
+		t.Fatal("pending batch survived ack")
+	}
+	if tracker.AckTrafficBatch(empty.ID) {
+		t.Fatal("duplicate empty ack succeeded")
+	}
 
-	// First read fails before ack; re-read must include the same bytes plus new.
+	exchangeTraffic(t, client, tracked, 10, 10)
+	// First read / persistence failed before ack. Re-read must return the exact
+	// same immutable (Instance, ID, payload), not an overlapping new window.
 	first := tracker.ReadTrafficBatch()
 	if up, down := sumClient(first, 42); up != 10 || down != 10 {
 		t.Fatalf("first = %d/%d", up, down)
 	}
 	exchangeTraffic(t, client, tracked, 5, 3)
 	retry := tracker.ReadTrafficBatch()
-	if retry.ID == first.ID {
-		t.Fatal("re-read reused batch id")
+	if retry.ID != first.ID || retry.Instance != first.Instance || retry.SampledAt != first.SampledAt {
+		t.Fatalf("re-read changed batch identity: first=%+v retry=%+v", first, retry)
 	}
-	if up, down := sumClient(retry, 42); up != 15 || down != 13 {
-		t.Fatalf("retry = %d/%d, want merged 15/13", up, down)
+	if up, down := sumClient(retry, 42); up != 10 || down != 10 {
+		t.Fatalf("re-read payload = %d/%d, want immutable 10/10", up, down)
+	}
+	pending, ok := tracker.PendingTrafficBatch()
+	if !ok || pending.ID != first.ID {
+		t.Fatalf("pending query = %+v, %v", pending, ok)
 	}
 	if !tracker.AckTrafficBatch(retry.ID) {
 		t.Fatal("ack retry failed")
@@ -297,8 +315,15 @@ func TestTrafficBatchReadRetryAndInterleavedAck(t *testing.T) {
 	if tracker.AckTrafficBatch(retry.ID) {
 		t.Fatal("duplicate ack succeeded")
 	}
-	if next := tracker.ReadTrafficBatch(); len(next.Users) != 0 {
-		t.Fatalf("traffic after ack = %+v", next.Users)
+	next := tracker.ReadTrafficBatch()
+	if next.ID == first.ID {
+		t.Fatal("new batch reused acknowledged id")
+	}
+	if up, down := sumClient(next, 42); up != 5 || down != 3 {
+		t.Fatalf("traffic after ack = %d/%d, want new 5/3", up, down)
+	}
+	if !tracker.AckTrafficBatch(next.ID) {
+		t.Fatal("ack next failed")
 	}
 
 	// New traffic between read and ack is not swallowed by that ack.
@@ -308,64 +333,81 @@ func TestTrafficBatchReadRetryAndInterleavedAck(t *testing.T) {
 		t.Fatalf("before = %d/%d", up, down)
 	}
 	exchangeTraffic(t, client, tracked, 6, 2)
+	if up, down := sumClient(tracker.ReadTrafficBatch(), 42); up != 4 || down != 1 {
+		t.Fatalf("pending before ack = %d/%d, want 4/1", up, down)
+	}
 	if !tracker.AckTrafficBatch(before.ID) {
 		t.Fatal("ack before failed")
 	}
-	if up, down := sumClient(tracker.ReadTrafficBatch(), 42); up != 6 || down != 2 {
-		t.Fatalf("interleaved new traffic = %d/%d, want 6/2", up, down)
-	}
-	// Duplicate ack of the old batch must not consume the new batch's bytes.
+	// Duplicate/late ack of the old batch must not consume the next batch bytes.
 	if tracker.AckTrafficBatch(before.ID) {
 		t.Fatal("duplicate old ack succeeded")
 	}
 	after := tracker.ReadTrafficBatch()
 	if up, down := sumClient(after, 42); up != 6 || down != 2 {
-		t.Fatalf("new traffic swallowed by duplicate ack: %d/%d", up, down)
+		t.Fatalf("interleaved new traffic = %d/%d, want 6/2", up, down)
+	}
+	if tracker.AckTrafficBatch(before.ID) {
+		t.Fatal("late old ack succeeded while newer pending")
+	}
+	if up, down := sumClient(tracker.ReadTrafficBatch(), 42); up != 6 || down != 2 {
+		t.Fatalf("new traffic swallowed by late ack: %d/%d", up, down)
 	}
 	if !tracker.AckTrafficBatch(after.ID) {
 		t.Fatal("ack after failed")
 	}
-
-	// Late ack of an older batch after a newer ack never lowers the watermark.
-	exchangeTraffic(t, client, tracked, 3, 3)
-	older := tracker.ReadTrafficBatch()
-	exchangeTraffic(t, client, tracked, 2, 2)
-	newer := tracker.ReadTrafficBatch()
-	if !tracker.AckTrafficBatch(newer.ID) {
-		t.Fatal("ack newer failed")
-	}
-	if !tracker.AckTrafficBatch(older.ID) {
-		t.Fatal("ack older after newer failed")
-	}
 	if next := tracker.ReadTrafficBatch(); len(next.Users) != 0 {
-		t.Fatalf("late ack regressed watermark: %+v", next.Users)
+		t.Fatalf("unexpected traffic after all acks: %+v", next.Users)
 	}
 }
 
-func TestTrafficBatchOutstandingCapKeepsUnackedBytes(t *testing.T) {
+// TestTrafficBatchCommitAckLostRecoveryContract exercises the exact recovery
+// boundary 06B relies on: commit success + lost ack + new traffic must retry
+// the same (Instance, ID, payload), then the next batch is only the new bytes.
+func TestTrafficBatchCommitAckLostRecoveryContract(t *testing.T) {
 	tracker := NewSessionTracker()
 	principal := identity.Principal{ClientID: 42, Name: "alice"}
 	client, tracked := trackConnWithIdentity(t, tracker, "in", "alice", &principal)
 	defer client.Close()
 	defer tracked.Close()
-	exchangeTraffic(t, client, tracked, 1, 1)
 
-	first := tracker.ReadTrafficBatch()
-	for i := 0; i < MaxOutstandingTrafficBatches; i++ {
-		tracker.ReadTrafficBatch()
+	exchangeTraffic(t, client, tracked, 10, 7)
+	committed := tracker.ReadTrafficBatch()
+	if up, down := sumClient(committed, 42); up != 10 || down != 7 {
+		t.Fatalf("committed batch = %d/%d", up, down)
 	}
-	if tracker.AckTrafficBatch(first.ID) {
-		t.Fatal("evicted batch id was still ackable")
+	// Simulate: DB commit succeeded, response/ack was lost, new traffic arrives.
+	exchangeTraffic(t, client, tracked, 4, 3)
+	recovery, ok := tracker.PendingTrafficBatch()
+	if !ok {
+		t.Fatal("pending batch missing after lost ack")
 	}
-	latest := tracker.ReadTrafficBatch()
-	if up, down := sumClient(latest, 42); up != 1 || down != 1 {
-		t.Fatalf("evicted snapshot lost bytes: %d/%d", up, down)
+	if recovery.ID != committed.ID || recovery.Instance != committed.Instance ||
+		recovery.SampledAt != committed.SampledAt || recovery.Users[0].Up != 10 ||
+		recovery.Users[0].Down != 7 {
+		t.Fatalf("recovery payload changed: committed=%+v recovery=%+v", committed, recovery)
 	}
-	if !tracker.AckTrafficBatch(latest.ID) {
-		t.Fatal("ack latest failed")
+	// Retrying Read while unacked also returns the same batch, never a second
+	// overlapping increment.
+	if again := tracker.ReadTrafficBatch(); again.ID != committed.ID || again.Users[0].Up != 10 || again.Users[0].Down != 7 {
+		t.Fatalf("read during lost ack overlapped: %+v", again)
 	}
-	if next := tracker.ReadTrafficBatch(); len(next.Users) != 0 {
-		t.Fatalf("bytes remained after ack: %+v", next.Users)
+	// Now retry the original ack; only after this does the new traffic surface.
+	if !tracker.AckTrafficBatch(committed.ID) {
+		t.Fatal("retry original ack failed")
+	}
+	next := tracker.ReadTrafficBatch()
+	if next.ID == committed.ID {
+		t.Fatal("next batch reused committed id")
+	}
+	if up, down := sumClient(next, 42); up != 4 || down != 3 {
+		t.Fatalf("new traffic after recovery = %d/%d, want 4/3", up, down)
+	}
+	if !tracker.AckTrafficBatch(next.ID) {
+		t.Fatal("ack recovered next batch failed")
+	}
+	if final := tracker.ReadTrafficBatch(); len(final.Users) != 0 {
+		t.Fatalf("final batch not empty: %+v", final.Users)
 	}
 }
 
@@ -389,6 +431,9 @@ func TestTrafficBatchAndLegacyGetStatsAreMutuallyExclusive(t *testing.T) {
 	batch := tracker.ReadTrafficBatch()
 	if len(batch.Users) != 0 || len(batch.Inbound) != 0 || len(batch.Outbound) != 0 {
 		t.Fatalf("batch re-billed legacy traffic: %+v", batch)
+	}
+	if !tracker.AckTrafficBatch(batch.ID) {
+		t.Fatal("ack empty batch failed")
 	}
 	exchangeTraffic(t, client, tracked, 5, 5)
 	batch = tracker.ReadTrafficBatch()
@@ -495,4 +540,139 @@ func TestTrafficBatchConcurrentReadAck(t *testing.T) {
 	wg.Wait()
 	close(stop)
 	reader.Wait()
+}
+
+func TestPanelTrafficExcludesOldAndUnmanagedSameName(t *testing.T) {
+	registry := identity.NewRegistry()
+	registry.Replace(map[string]uint64{"alice": 99})
+	tracker := NewSessionTracker()
+	tracker.SetIdentityRegistry(registry)
+
+	pOld := identity.Principal{ClientID: 42, Name: "alice"}
+	oldClient, oldTracked := trackConnWithIdentity(t, tracker, "in", "alice", &pOld)
+	defer oldClient.Close()
+	defer oldTracked.Close()
+	exchangeTraffic(t, oldClient, oldTracked, 10, 1)
+
+	pNew := identity.Principal{ClientID: 99, Name: "alice"}
+	newClient, newTracked := trackConnWithIdentity(t, tracker, "in", "alice", &pNew)
+	defer newClient.Close()
+	defer newTracked.Close()
+	exchangeTraffic(t, newClient, newTracked, 2, 3)
+
+	unmanagedClient, unmanagedTracked := trackConnWithIdentity(t, tracker, "in", "alice", nil)
+	defer unmanagedClient.Close()
+	defer unmanagedTracked.Close()
+	exchangeTraffic(t, unmanagedClient, unmanagedTracked, 5, 5)
+
+	speed := speedSnapshotFor(t, tracker, "alice").Users["alice"]
+	if speed.Up != 2 || speed.Down != 3 {
+		t.Fatalf("speed mixed old/unmanaged traffic: %+v, want 2/3", speed)
+	}
+	runtime := tracker.UserRuntimeSnapshot([]string{"alice"}).Users[0]
+	if runtime.Up != 2 || runtime.Down != 3 {
+		t.Fatalf("runtime traffic = %+v, want 2/3", runtime)
+	}
+	// Batch still keeps managed, old, and unmanaged attribution separate.
+	batch := tracker.ReadTrafficBatch()
+	if up, down := sumClient(batch, 42); up != 10 || down != 1 {
+		t.Fatalf("old id 42 batch = %d/%d", up, down)
+	}
+	if up, down := sumClient(batch, 99); up != 2 || down != 3 {
+		t.Fatalf("new id 99 batch = %d/%d", up, down)
+	}
+	if len(batch.Unmanaged) != 1 || batch.Unmanaged[0].Tag != "alice" || batch.Unmanaged[0].Up != 5 || batch.Unmanaged[0].Down != 5 {
+		t.Fatalf("unmanaged batch = %+v", batch.Unmanaged)
+	}
+	if !tracker.AckTrafficBatch(batch.ID) {
+		t.Fatal("ack failed")
+	}
+
+	// Rename the current id: the new display name follows the same stable id
+	// across sessions captured before and after the rename.
+	registry.Replace(map[string]uint64{"alice2": 42})
+	pRenamed := identity.Principal{ClientID: 42, Name: "alice2"}
+	renamedClient, renamedTracked := trackConnWithIdentity(t, tracker, "in", "alice2", &pRenamed)
+	defer renamedClient.Close()
+	defer renamedTracked.Close()
+	echoUp := int64(4)
+	echoDown := int64(2)
+	exchangeTraffic(t, renamedClient, renamedTracked, int(echoUp), int(echoDown))
+	renamedSpeed := speedSnapshotFor(t, tracker, "alice2").Users["alice2"]
+	if renamedSpeed.Up != 10+echoUp || renamedSpeed.Down != 1+echoDown {
+		t.Fatalf("renamed speed = %+v, want %d/%d", renamedSpeed, 10+echoUp, 1+echoDown)
+	}
+}
+
+func TestRoutedSessionUsesSingleCanonicalUserBucket(t *testing.T) {
+	tracker := NewSessionTracker()
+	principal := identity.Principal{ClientID: 42, Name: "alice"}
+	client, tracked := trackConnWithIdentity(t, tracker, "in", "alice", &principal)
+	defer client.Close()
+	defer tracked.Close()
+	exchangeTraffic(t, client, tracked, 6, 2)
+
+	tracker.access.Lock()
+	legacy := tracker.users["alice"]
+	identityCounter := tracker.identities[identityKey{ClientID: 42, Name: "alice"}]
+	tracker.access.Unlock()
+	if legacy.read.Load() != 0 || legacy.write.Load() != 0 {
+		t.Fatalf("routed traffic wrote legacy display counter: %d/%d", legacy.read.Load(), legacy.write.Load())
+	}
+	if identityCounter.read.Load() != 6 || identityCounter.write.Load() != 2 {
+		t.Fatalf("canonical identity counter = %d/%d, want 6/2", identityCounter.read.Load(), identityCounter.write.Load())
+	}
+	batch := tracker.ReadTrafficBatch()
+	if up, down := sumClient(batch, 42); up != 6 || down != 2 {
+		t.Fatalf("batch = %d/%d, want 6/2", up, down)
+	}
+}
+
+func TestPanelNoIdentityModeAndFallbackStillCompatible(t *testing.T) {
+	tracker := NewSessionTracker()
+	// No registry and no managed identity: unmanaged traffic keeps the old
+	// display-name speed/runtime/GetStats behavior.
+	client, tracked := trackConnWithIdentity(t, tracker, "in", "static", nil)
+	defer client.Close()
+	defer tracked.Close()
+	exchangeTraffic(t, client, tracked, 5, 4)
+	speed := speedSnapshotFor(t, tracker, "static").Users["static"]
+	if speed.Up != 5 || speed.Down != 4 {
+		t.Fatalf("unmanaged speed = %+v", speed)
+	}
+	runtime := tracker.UserRuntimeSnapshot([]string{"static"}).Users[0]
+	if runtime.Up != 5 || runtime.Down != 4 {
+		t.Fatalf("unmanaged runtime = %+v", runtime)
+	}
+	rows := *tracker.GetStats()
+	var up, down int64
+	for _, row := range rows {
+		if row.Resource == "user" && row.Tag == "static" {
+			if row.Direction {
+				up += row.Traffic
+			} else {
+				down += row.Traffic
+			}
+		}
+	}
+	if up != 5 || down != 4 {
+		t.Fatalf("legacy GetStats user = %d/%d", up, down)
+	}
+
+	// Standalone tracker (no registry) tracks the newest authenticated id per
+	// display name so a same-name recreation does not inherit old traffic.
+	old := identity.Principal{ClientID: 42, Name: "alice"}
+	oldClient, oldTracked := trackConnWithIdentity(t, tracker, "in", "alice", &old)
+	defer oldClient.Close()
+	defer oldTracked.Close()
+	exchangeTraffic(t, oldClient, oldTracked, 7, 1)
+	newer := identity.Principal{ClientID: 99, Name: "alice"}
+	newClient, newTracked := trackConnWithIdentity(t, tracker, "in", "alice", &newer)
+	defer newClient.Close()
+	defer newTracked.Close()
+	exchangeTraffic(t, newClient, newTracked, 3, 2)
+	fallback := speedSnapshotFor(t, tracker, "alice").Users["alice"]
+	if fallback.Up != 3 || fallback.Down != 2 {
+		t.Fatalf("same-name fallback speed = %+v, want 3/2", fallback)
+	}
 }

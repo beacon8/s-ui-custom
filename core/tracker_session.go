@@ -281,17 +281,22 @@ type SessionTracker struct {
 	instanceID string
 	// Stable-id accounting ledger (see tracker_usage.go): monotonic counters
 	// plus per-category acknowledgment watermarks and immutable read batches.
-	identities       map[identityKey]Counter
-	unmanaged        map[string]Counter
-	inboundAcked     map[string]userTrafficTotal
-	outboundAcked    map[string]userTrafficTotal
-	userAcked        map[string]userTrafficTotal
-	identityAcked    map[identityKey]userTrafficTotal
-	unmanagedAcked   map[string]userTrafficTotal
-	nextBatchID      uint64
-	outstandingBatch map[uint64]*trafficBatchSnapshot
-	outstandingOrder []uint64
-	batchMode        bool
+	identities      map[identityKey]Counter
+	unmanaged       map[string]Counter
+	inboundAcked    map[string]userTrafficTotal
+	outboundAcked   map[string]userTrafficTotal
+	userAcked       map[string]userTrafficTotal
+	identityAcked   map[identityKey]userTrafficTotal
+	unmanagedAcked  map[string]userTrafficTotal
+	nextBatchID     uint64
+	pendingBatch    *TrafficBatch
+	pendingSnapshot *trafficBatchSnapshot
+	batchMode       bool
+	// identityRegistry is the current authorization snapshot (name -> client
+	// id) for panel/speed display filtering; nil in standalone trackers falls
+	// back to the newest authenticated identity seen per name.
+	identityRegistry atomic.Pointer[identity.Registry]
+	activeIdentity   map[string]uint64
 	// nextID only has to be unique among live sessions, so it is a counter
 	// rather than a UUID: this runs on every connection.
 	nextID uint64
@@ -299,29 +304,36 @@ type SessionTracker struct {
 
 func NewSessionTracker() *SessionTracker {
 	return &SessionTracker{
-		inbounds:         make(map[string]Counter),
-		outbounds:        make(map[string]Counter),
-		users:            make(map[string]Counter),
-		sessions:         make(map[uint64]*Session),
-		userSessions:     make(map[string]*userSessionIndex),
-		userLimits:       make(map[string]int),
-		userConns:        make(map[string]int),
-		userRates:        make(map[string]*userRate),
-		userIPLimits:     make(map[string]int),
-		userIPs:          make(map[string]map[netip.Prefix]*userIPState),
-		ipv4PrefixLen:    32,
-		ipv6PrefixLen:    64,
-		instanceID:       fmt.Sprintf("%d-%d", time.Now().UnixNano(), trackerInstanceSeq.Add(1)),
-		identities:       make(map[identityKey]Counter),
-		unmanaged:        make(map[string]Counter),
-		inboundAcked:     make(map[string]userTrafficTotal),
-		outboundAcked:    make(map[string]userTrafficTotal),
-		userAcked:        make(map[string]userTrafficTotal),
-		identityAcked:    make(map[identityKey]userTrafficTotal),
-		unmanagedAcked:   make(map[string]userTrafficTotal),
-		nextBatchID:      uint64(time.Now().UnixNano()),
-		outstandingBatch: make(map[uint64]*trafficBatchSnapshot),
+		inbounds:       make(map[string]Counter),
+		outbounds:      make(map[string]Counter),
+		users:          make(map[string]Counter),
+		sessions:       make(map[uint64]*Session),
+		userSessions:   make(map[string]*userSessionIndex),
+		userLimits:     make(map[string]int),
+		userConns:      make(map[string]int),
+		userRates:      make(map[string]*userRate),
+		userIPLimits:   make(map[string]int),
+		userIPs:        make(map[string]map[netip.Prefix]*userIPState),
+		ipv4PrefixLen:  32,
+		ipv6PrefixLen:  64,
+		instanceID:     fmt.Sprintf("%d-%d", time.Now().UnixNano(), trackerInstanceSeq.Add(1)),
+		identities:     make(map[identityKey]Counter),
+		unmanaged:      make(map[string]Counter),
+		inboundAcked:   make(map[string]userTrafficTotal),
+		outboundAcked:  make(map[string]userTrafficTotal),
+		userAcked:      make(map[string]userTrafficTotal),
+		identityAcked:  make(map[identityKey]userTrafficTotal),
+		unmanagedAcked: make(map[string]userTrafficTotal),
+		nextBatchID:    uint64(time.Now().UnixNano()),
+		activeIdentity: make(map[string]uint64),
 	}
+}
+
+// SetIdentityRegistry attaches the current authorization snapshot used by
+// panel speed/runtime reads to keep old ids or unmanaged same-name traffic out
+// of a managed client's display name. Core.NewBox wires the per-core registry.
+func (t *SessionTracker) SetIdentityRegistry(registry *identity.Registry) {
+	t.identityRegistry.Store(registry)
 }
 
 // SetUserIPLimits replaces the per-user distinct-IP limits. A limit <= 0
@@ -1021,14 +1033,17 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 		writeCounter = append(writeCounter, counter.write)
 	}
 	if session.User != "" {
-		counter := t.loadOrCreateCounter(t.users, session.User)
-		readCounter = append(readCounter, counter.read)
-		writeCounter = append(writeCounter, counter.write)
+		// Keep the legacy display-name map entry for compatibility and direct
+		// test writes, but routed sessions only increment the single canonical
+		// identity/unmanaged bucket below so GetStats and batches share one
+		// sample source and confirmation boundary.
+		_ = t.loadOrCreateCounter(t.users, session.User)
 		t.userConns[session.User]++
 		session.rate = t.rateStateLocked(session.User)
 		t.trackIPLocked(session)
 	}
 	if clientID > 0 {
+		t.activeIdentity[identityName] = clientID
 		counter := t.loadOrCreateIdentityCounterLocked(identityKey{ClientID: clientID, Name: identityName})
 		readCounter = append(readCounter, counter.read)
 		writeCounter = append(writeCounter, counter.write)
@@ -1138,12 +1153,13 @@ func (t *SessionTracker) RoutedFlow(ctx context.Context, metadata adapter.Inboun
 	return nil
 }
 
-// GetStats returns the legacy destructive projection of all traffic accumulated
-// since the previous GetStats call (or previous batch acknowledgment). It keeps
-// the original model.Stats shape and resource/tag projection. It is mutually
-// exclusive with the batch API: once ReadTrafficBatch has switched this tracker
-// to batch mode, GetStats returns an empty slice and consumes nothing, so it
-// cannot become a second consumer.
+// GetStats returns the legacy projection of all traffic accumulated since the
+// previous GetStats call (or previous batch acknowledgment). It keeps the
+// original model.Stats shape and display-name/tag projection. Routed traffic is
+// sampled once from the same identity/unmanaged counters and acknowledgment
+// watermarks used by ReadTrafficBatch, so switching from legacy drains to batch
+// mode cannot lose or double-count bytes at the boundary. Once batch mode is
+// active this returns empty and consumes nothing.
 func (t *SessionTracker) GetStats() *[]model.Stats {
 	t.access.Lock()
 	defer t.access.Unlock()
@@ -1153,9 +1169,6 @@ func (t *SessionTracker) GetStats() *[]model.Stats {
 		return &s
 	}
 	dt := time.Now().Unix()
-
-	// Emit only directions that actually moved traffic; a zero-traffic row would
-	// just bloat the stats table without changing any chart bucket.
 	appendStat := func(resource, tag string, down, up int64) {
 		if down > 0 {
 			s = append(s, model.Stats{DateTime: dt, Resource: resource, Tag: tag, Direction: false, Traffic: down})
@@ -1164,60 +1177,103 @@ func (t *SessionTracker) GetStats() *[]model.Stats {
 			s = append(s, model.Stats{DateTime: dt, Resource: resource, Tag: tag, Direction: true, Traffic: up})
 		}
 	}
-	advanceNamed := func(acked map[string]userTrafficTotal, tag string, up, down int64) (int64, int64) {
-		prev := acked[tag]
-		du, dd := trafficDelta(prev, up, down)
-		if up > prev.up || down > prev.down {
-			if up < prev.up {
-				up = prev.up
-			}
-			if down < prev.down {
-				down = prev.down
-			}
-			acked[tag] = userTrafficTotal{up: up, down: down}
+	userDeltas := make(map[string]*userTrafficTotal)
+	addUserDelta := func(name string, up, down int64) {
+		if name == "" || (up <= 0 && down <= 0) {
+			return
 		}
-		return du, dd
+		total := userDeltas[name]
+		if total == nil {
+			total = &userTrafficTotal{}
+			userDeltas[name] = total
+		}
+		total.up += up
+		total.down += down
 	}
 
 	for inbound, counter := range t.inbounds {
-		up, down := advanceNamed(t.inboundAcked, inbound, counter.read.Load(), counter.write.Load())
-		appendStat("inbound", inbound, down, up)
+		up, down := counter.read.Load(), counter.write.Load()
+		du, dd := trafficDelta(t.inboundAcked[inbound], up, down)
+		advanceNamedAck(t.inboundAcked, inbound, userTrafficTotal{up: up, down: down})
+		appendStat("inbound", inbound, dd, du)
 	}
 	for outbound, counter := range t.outbounds {
-		up, down := advanceNamed(t.outboundAcked, outbound, counter.read.Load(), counter.write.Load())
-		appendStat("outbound", outbound, down, up)
-	}
-	for user, counter := range t.users {
-		up, down := advanceNamed(t.userAcked, user, counter.read.Load(), counter.write.Load())
-		appendStat("user", user, down, up)
-	}
-	// A legacy consumer owns the whole accounting window: acknowledge the
-	// stable-id ledger too so switching to batch mode later cannot re-bill it.
-	for key, counter := range t.identities {
-		prev := t.identityAcked[key]
 		up, down := counter.read.Load(), counter.write.Load()
-		if up < prev.up {
-			up = prev.up
-		}
-		if down < prev.down {
-			down = prev.down
-		}
-		t.identityAcked[key] = userTrafficTotal{up: up, down: down}
+		du, dd := trafficDelta(t.outboundAcked[outbound], up, down)
+		advanceNamedAck(t.outboundAcked, outbound, userTrafficTotal{up: up, down: down})
+		appendStat("outbound", outbound, dd, du)
+	}
+	// Each user-level counter is sampled once per direction; its delta and the
+	// advanced acknowledgment watermark come from the same sampled values.
+	for key, counter := range t.identities {
+		up, down := counter.read.Load(), counter.write.Load()
+		du, dd := trafficDelta(t.identityAcked[key], up, down)
+		advanceIdentityAck(t.identityAcked, key, userTrafficTotal{up: up, down: down})
+		addUserDelta(key.Name, du, dd)
 	}
 	for name, counter := range t.unmanaged {
-		advanceNamed(t.unmanagedAcked, name, counter.read.Load(), counter.write.Load())
+		up, down := counter.read.Load(), counter.write.Load()
+		du, dd := trafficDelta(t.unmanagedAcked[name], up, down)
+		advanceNamedAck(t.unmanagedAcked, name, userTrafficTotal{up: up, down: down})
+		addUserDelta(name, du, dd)
+	}
+	// Legacy display-name counters are normally zero placeholders for routed
+	// sessions, but direct/manual writes and old callers remain supported.
+	for name, counter := range t.users {
+		up, down := counter.read.Load(), counter.write.Load()
+		du, dd := trafficDelta(t.userAcked[name], up, down)
+		advanceNamedAck(t.userAcked, name, userTrafficTotal{up: up, down: down})
+		addUserDelta(name, du, dd)
+	}
+	names := make([]string, 0, len(userDeltas))
+	for name := range userDeltas {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		total := userDeltas[name]
+		appendStat("user", name, total.down, total.up)
 	}
 	return &s
 }
 
 // UserSpeedSnapshot returns cumulative per-user byte counters without draining
 // them. Counters are monotonic, so speed polling never consumes accounting data
-// and short connections stay visible between two 10s cycles.
+// and short connections stay visible between two 10s cycles. For a name that
+// maps to a current stable client id, only that id's captured sessions are
+// included (old deleted ids and unmanaged same-name traffic are excluded).
 func (t *SessionTracker) userTrafficLocked(user string) UserTraffic {
 	var total UserTraffic
+	registry := t.identityRegistry.Load()
+	if registry != nil {
+		if currentID, ok := registry.Lookup(user); ok {
+			for key, counter := range t.identities {
+				if key.ClientID == currentID {
+					total.Up += counter.read.Load()
+					total.Down += counter.write.Load()
+				}
+			}
+			return total
+		}
+		// Name is not a current managed client under the authorization snapshot:
+		// old managed sessions and renamed-away names are excluded; only
+		// unmanaged/legacy no-ID traffic can belong to this display name.
+	} else if currentID, ok := t.activeIdentity[user]; ok {
+		for key, counter := range t.identities {
+			if key.ClientID == currentID {
+				total.Up += counter.read.Load()
+				total.Down += counter.write.Load()
+			}
+		}
+		return total
+	}
+	if counter, loaded := t.unmanaged[user]; loaded {
+		total.Up += counter.read.Load()
+		total.Down += counter.write.Load()
+	}
 	if counter, loaded := t.users[user]; loaded {
-		total.Up = counter.read.Load()
-		total.Down = counter.write.Load()
+		total.Up += counter.read.Load()
+		total.Down += counter.write.Load()
 	}
 	return total
 }
@@ -1245,6 +1301,12 @@ func (t *SessionTracker) UserSpeedSnapshot(users []string) UserSpeedSnapshot {
 	if len(users) == 0 {
 		for user := range t.users {
 			addUser(user)
+		}
+		for name := range t.unmanaged {
+			addUser(name)
+		}
+		for key := range t.identities {
+			addUser(key.Name)
 		}
 		return snapshot
 	}
