@@ -218,6 +218,16 @@ func TestTrafficCheckpointSchemaRegistrationAndStartup(t *testing.T) {
 		}
 
 		assertTrafficCheckpoints(t, db, rows)
+		// Repeated startup on an existing current database keeps checkpoint
+		// rows and constraints intact without duplicate backfill.
+		for restart := 0; restart < 2; restart++ {
+			closeDB(t)
+			if err := database.InitDB(config.GetDBPath()); err != nil {
+				t.Fatalf("current restart %d InitDB: %v", restart, err)
+			}
+			db = database.GetDB()
+			assertTrafficCheckpoints(t, db, rows)
+		}
 
 		// Simulate an existing pre-06B 20-table database missing only the new
 		// checkpoint table: startup adds the table twice without losing rows or
@@ -862,6 +872,24 @@ func TestTrafficCheckpointLargeNonContiguousBackupRestore(t *testing.T) {
 		}
 		assertTrafficCheckpoints(t, db, rows)
 		assertCheckpointProbeSequence(t, db, 4528)
+		if mustDBType(t) == config.DBSQLite {
+			// The legacy raw SQLite export uses copyRows over schema() and must
+			// carry >500 non-contiguous checkpoint rows without truncation.
+			contents, err := database.GetDb("")
+			if err != nil {
+				t.Fatalf("GetDb raw sqlite backup: %v", err)
+			}
+			rawPath := filepath.Join(t.TempDir(), "raw-backup.db")
+			if err := os.WriteFile(rawPath, contents, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rawDB, err := gorm.Open(sqlite.Open(rawPath), &gorm.Config{Logger: gormlogger.Discard})
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertTrafficCheckpoints(t, rawDB, rows)
+			closeGormTest(rawDB)
+		}
 	})
 }
 
