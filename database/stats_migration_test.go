@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
@@ -717,5 +719,236 @@ func TestStatsMigrationRejectsNullCorruptOverflowAndRollsBack(t *testing.T) {
 			t.Fatalf("retry merge result = %+v", got)
 		}
 		closeGormTest(raw)
+	})
+}
+
+func seedStatsScaleRowsSQLite(t *testing.T, raw *gorm.DB, total, duplicateGroups int) {
+	t.Helper()
+	if duplicateGroups < 0 || duplicateGroups > total {
+		t.Fatal("invalid duplicateGroups")
+	}
+	unique := total - duplicateGroups
+	const batch = 500
+	if err := raw.Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < total; start += batch {
+			end := start + batch
+			if end > total {
+				end = total
+			}
+			var sb strings.Builder
+			sb.WriteString("INSERT INTO stats (id, resource, tag, date_time, direction, traffic) VALUES ")
+			args := make([]any, 0, (end-start)*6)
+			for i := start; i < end; i++ {
+				if i > start {
+					sb.WriteByte(',')
+				}
+				sb.WriteString("(?,?,?,?,?,?)")
+				keyIndex := i
+				traffic := 1
+				if i >= unique {
+					keyIndex = i - unique
+					traffic = 2
+				}
+				args = append(args, i+1, "user", fmt.Sprintf("tag-%06d", keyIndex), int64(keyIndex), 1, traffic)
+			}
+			if err := tx.Exec(sb.String(), args...).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed sqlite scale stats: %v", err)
+	}
+}
+
+func logSQLiteQueryPlan(t *testing.T, raw *gorm.DB, label, query string) {
+	t.Helper()
+	var rows []struct {
+		Detail string
+	}
+	if err := raw.Raw("EXPLAIN QUERY PLAN " + query).Scan(&rows).Error; err != nil {
+		t.Fatalf("explain %s: %v", label, err)
+	}
+	parts := make([]string, 0, len(rows))
+	for _, row := range rows {
+		parts = append(parts, row.Detail)
+	}
+	t.Logf("PLAN %s: %s", label, strings.Join(parts, " | "))
+}
+
+func TestStatsStartupScaleMetrics(t *testing.T) {
+	if os.Getenv("SUI_STATS_SCALE_TEST") != "1" {
+		t.Skip("SUI_STATS_SCALE_TEST is not set")
+	}
+	const total = 100000
+	const duplicateGroups = 200
+
+	t.Run("sqlite-valid-index", func(t *testing.T) {
+		_, path := statsSQLiteEnv(t)
+		if err := database.InitDB(path); err != nil {
+			t.Fatal(err)
+		}
+		closeGlobalIfOpen()
+		raw := openRawStatsSQLite(t, path)
+		if err := raw.Exec("DELETE FROM stats").Error; err != nil {
+			t.Fatal(err)
+		}
+		seedStatsScaleRowsSQLite(t, raw, total, 0)
+		var count int64
+		raw.Model(&model.Stats{}).Count(&count)
+		if count != total {
+			t.Fatalf("seeded sqlite rows=%d", count)
+		}
+		logSQLiteQueryPlan(t, raw, "historical-dedup-query-with-valid-index", "SELECT COUNT(*) FROM (SELECT 1 FROM stats GROUP BY resource, tag, date_time, direction HAVING COUNT(*) > 1)")
+		raw.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+		var pages, pageSize, freePages int64
+		raw.Raw("PRAGMA page_count").Scan(&pages)
+		raw.Raw("PRAGMA page_size").Scan(&pageSize)
+		raw.Raw("PRAGMA freelist_count").Scan(&freePages)
+		closeGormTest(raw)
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("SQLITE-VALID rows=%d db_bytes=%d pages=%d page_size=%d freelist=%d", total, info.Size(), pages, pageSize, freePages)
+		// First InitDB after close is the cold startup; the next two are warm
+		// starts on the same valid index/database.
+		var durations []time.Duration
+		var lastQueries []string
+		for run := 1; run <= 3; run++ {
+			closeGlobalIfOpen()
+			var measured []string
+			database.StatsMigrationQueryHook = func(q string) { measured = append(measured, q) }
+			begin := time.Now()
+			err = database.InitDB(path)
+			elapsed := time.Since(begin)
+			database.StatsMigrationQueryHook = nil
+			if err != nil {
+				t.Fatalf("sqlite valid timed startup %d: %v", run, err)
+			}
+			assertNoStatsHistorySQL(t, measured)
+			durations = append(durations, elapsed)
+			lastQueries = measured
+		}
+		if len(lastQueries) == 0 {
+			t.Fatal("sqlite valid startup captured no metadata SQL")
+		}
+		raw = openRawStatsSQLite(t, path)
+		raw.Model(&model.Stats{}).Count(&count)
+		if count != total {
+			t.Fatalf("sqlite valid startup changed rows=%d", count)
+		}
+		closeGormTest(raw)
+		t.Logf("SQLITE-VALID measured_ms cold=%d warm1=%d warm2=%d no_stats_history_sql=true", durations[0].Milliseconds(), durations[1].Milliseconds(), durations[2].Milliseconds())
+		closeGlobalIfOpen()
+	})
+
+	t.Run("sqlite-old-index-migration-once", func(t *testing.T) {
+		_, path := statsSQLiteEnv(t)
+		if err := database.InitDB(path); err != nil {
+			t.Fatal(err)
+		}
+		closeGlobalIfOpen()
+		raw := openRawStatsSQLite(t, path)
+		if err := raw.Exec("DROP INDEX idx_stats_bucket").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Exec("DELETE FROM stats").Error; err != nil {
+			t.Fatal(err)
+		}
+		seedStatsScaleRowsSQLite(t, raw, total, duplicateGroups)
+		logSQLiteQueryPlan(t, raw, "historical-dedup-query-old-no-index", "SELECT COUNT(*) FROM (SELECT 1 FROM stats GROUP BY resource, tag, date_time, direction HAVING COUNT(*) > 1)")
+		closeGormTest(raw)
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("SQLITE-OLD-MIGRATION rows=%d dup_groups=%d db_bytes_before=%d", total, duplicateGroups, info.Size())
+		closeGlobalIfOpen()
+		var queries []string
+		database.StatsMigrationQueryHook = func(q string) { queries = append(queries, q) }
+		start := time.Now()
+		err = database.InitDB(path)
+		migrationElapsed := time.Since(start)
+		database.StatsMigrationQueryHook = nil
+		if err != nil {
+			t.Fatalf("sqlite old migration startup: %v", err)
+		}
+		assertHasStatsHistorySQL(t, queries, true)
+		raw = openRawStatsSQLite(t, path)
+		var count int64
+		raw.Model(&model.Stats{}).Count(&count)
+		if count != total-duplicateGroups {
+			t.Fatalf("sqlite migrated rows=%d, want %d", count, total-duplicateGroups)
+		}
+		assertStatsIndexValid(t, raw)
+		logSQLiteQueryPlan(t, raw, "historical-dedup-query-after-index", "SELECT COUNT(*) FROM (SELECT 1 FROM stats GROUP BY resource, tag, date_time, direction HAVING COUNT(*) > 1)")
+		closeGormTest(raw)
+		info, err = os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("SQLITE-OLD-MIGRATION rows=%d rows_after=%d db_bytes_after=%d cold_migration_ms=%d", total, count, info.Size(), migrationElapsed.Milliseconds())
+		for run := 1; run <= 2; run++ {
+			closeGlobalIfOpen()
+			queries, err = captureInitDBQueries(t, path)
+			if err != nil {
+				t.Fatalf("sqlite old warm %d: %v", run, err)
+			}
+			assertNoStatsHistorySQL(t, queries)
+		}
+		t.Logf("SQLITE-OLD-MIGRATION warm_startups=2 no_stats_history_sql=true")
+		closeGlobalIfOpen()
+	})
+
+	t.Run("postgres-valid-index", func(t *testing.T) {
+		closeGlobalIfOpen()
+		dsn := newTestPostgres(t)
+		t.Setenv("SUI_DB_TYPE", config.DBPostgres)
+		t.Setenv("SUI_DB_DSN", dsn)
+		t.Setenv("SUI_DB_FOLDER", t.TempDir())
+		t.Setenv("SUI_DB_ENV_FILE", filepath.Join(t.TempDir(), "missing.env"))
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		db := database.GetDB()
+		rows := make([]model.Stats, 0, total)
+		for i := 0; i < total; i++ {
+			rows = append(rows, model.Stats{Resource: "user", Tag: fmt.Sprintf("tag-%06d", i), DateTime: int64(i), Direction: true, Traffic: 1})
+		}
+		if err := db.CreateInBatches(&rows, 2000).Error; err != nil {
+			t.Fatalf("seed pg scale stats: %v", err)
+		}
+		var count, dbBytes int64
+		db.Model(&model.Stats{}).Count(&count)
+		if err := db.Raw("SELECT pg_database_size(current_database())").Scan(&dbBytes).Error; err != nil {
+			t.Fatal(err)
+		}
+		closeGlobalIfOpen()
+		t.Logf("PG-VALID rows=%d db_bytes=%d", count, dbBytes)
+		var durations []time.Duration
+		for run := 1; run <= 3; run++ {
+			closeGlobalIfOpen()
+			var queries []string
+			database.StatsMigrationQueryHook = func(q string) { queries = append(queries, q) }
+			start := time.Now()
+			err := database.InitDB(config.GetDBPath())
+			elapsed := time.Since(start)
+			database.StatsMigrationQueryHook = nil
+			if err != nil {
+				t.Fatalf("pg startup %d: %v", run, err)
+			}
+			if len(queries) != 0 {
+				t.Fatalf("pg startup unexpectedly called SQLite stats migration SQL: %v", queries)
+			}
+			durations = append(durations, elapsed)
+		}
+		db = database.GetDB()
+		db.Model(&model.Stats{}).Count(&count)
+		if count != total {
+			t.Fatalf("pg startup changed rows=%d", count)
+		}
+		t.Logf("PG-VALID measured_ms cold=%d warm1=%d warm2=%d sqlite_stats_sql_calls=0", durations[0].Milliseconds(), durations[1].Milliseconds(), durations[2].Milliseconds())
+		closeGlobalIfOpen()
 	})
 }
