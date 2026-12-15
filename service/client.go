@@ -770,6 +770,10 @@ func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, er
 		inboundIds = common.UnionUintArray(inboundIds, ids)
 	}
 
+	removedBindings, err := deleteBindingsForClients(tx, clientIDs)
+	if err != nil {
+		return nil, false, err
+	}
 	changed, err := s.removeClientRoutes(tx, names)
 	if err != nil {
 		return nil, false, err
@@ -788,6 +792,13 @@ func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, er
 	}
 	if err = DeleteClientSubscriptions(tx, ids); err != nil {
 		return nil, false, err
+	}
+	bindingChanged, err := cleanupDeletedClientOutbounds(tx, removedBindings)
+	if err != nil {
+		return nil, false, err
+	}
+	if bindingChanged {
+		changed = true
 	}
 	return inboundIds, changed, nil
 }

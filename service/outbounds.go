@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -111,6 +112,14 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			if err != nil && err != os.ErrInvalid {
 				return err
 			}
+		}
+		var existing model.Outbound
+		if err = tx.Where("tag = ?", tag).First(&existing).Error; err == nil {
+			if err = deleteBindingForOutboundTx(tx, existing.Id); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
 		}
 		err = tx.Where("tag = ?", tag).Delete(model.Outbound{}).Error
 		if err != nil {

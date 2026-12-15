@@ -1,0 +1,557 @@
+package service
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/alireza0/s-ui/config"
+	"github.com/alireza0/s-ui/core"
+	"github.com/alireza0/s-ui/database"
+	"github.com/alireza0/s-ui/database/model"
+
+	"gorm.io/gorm"
+)
+
+func setupBindingTest(t *testing.T) (*model.Inbound, *gorm.DB) {
+	t.Helper()
+	if err := database.InitDB(config.GetDBPath()); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() {
+		if db := database.GetDB(); db != nil {
+			if sqlDB, err := db.DB(); err == nil {
+				_ = sqlDB.Close()
+			}
+		}
+	})
+	if _, err := (&SettingService{}).GetAllSetting(); err != nil {
+		t.Fatalf("settings: %v", err)
+	}
+	inbound := &model.Inbound{Type: "mixed", Tag: "mixed-in", Enable: true, Options: json.RawMessage(`{"listen":"127.0.0.1","listen_port":21080}`), Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"server":"panel.example"}`)}
+	if err := database.GetDB().Create(inbound).Error; err != nil {
+		t.Fatalf("inbound: %v", err)
+	}
+	applyImportCore = nil
+	return inbound, database.GetDB()
+}
+
+func TestImportBindingsDryRunReplayAndApplyFailure(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = nil
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		req := importTestRequest(inbound.Id, "192.0.2.10:1080:user1:pw1", "192.0.2.11:1080:user2:pw2")
+		// Dry run writes no binding/client/outbound/config.
+		dry := *req
+		dry.DryRun = true
+		if res, ierr := (&ImportService{}).Import(&dry, "admin", "dry-key", "panel.example"); ierr != nil || !res.Valid {
+			t.Fatalf("dry run: %+v %+v", res, ierr)
+		}
+		var count int64
+		db.Model(&model.ClientEgressBinding{}).Count(&count)
+		if count != 0 {
+			t.Fatalf("dry run wrote %d bindings", count)
+		}
+		res, ierr := (&ImportService{}).Import(req, "admin", "idem-1", "panel.example")
+		if ierr != nil {
+			t.Fatalf("import: %+v", ierr)
+		}
+		var bindings []model.ClientEgressBinding
+		if err := db.Order("client_id").Find(&bindings).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(bindings) != 2 {
+			t.Fatalf("bindings = %d, want 2", len(bindings))
+		}
+		for i, item := range res.Items {
+			if bindings[i].ClientId != item.ClientID {
+				t.Errorf("binding %d client = %d, want %d", i, bindings[i].ClientId, item.ClientID)
+			}
+			var ob model.Outbound
+			if err := db.First(&ob, bindings[i].OutboundId).Error; err != nil || ob.Tag != item.OutboundTag {
+				t.Errorf("binding %d outbound = %+v %v", i, ob, err)
+			}
+		}
+		// Stored config stays manual-only; effective config gets one rule per binding.
+		stored := model.Setting{}
+		db.Where("key = ?", "config").First(&stored)
+		if strings.Contains(stored.Value, "auth_user") && strings.Contains(stored.Value, "US-001") {
+			t.Fatalf("import stored managed rule: %s", stored.Value)
+		}
+		effectiveRouteCount := func() int {
+			raw, err := (&ConfigService{}).GetConfig("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sb struct {
+				Route struct {
+					Rules []json.RawMessage `json:"rules"`
+				} `json:"route"`
+			}
+			_ = json.Unmarshal(*raw, &sb)
+			return len(sb.Route.Rules)
+		}
+		baseCount := effectiveRouteCount()
+		if baseCount != 4 {
+			t.Fatalf("effective rules = %d, want leading 2 + managed 2", baseCount)
+		}
+		if again := effectiveRouteCount(); again != baseCount {
+			t.Fatalf("config build duplicated rules: %d -> %d", baseCount, again)
+		}
+
+		// Replay is idempotent and never creates second bindings.
+		replayed, ierr := (&ImportService{}).Import(req, "admin", "idem-1", "panel.example")
+		if ierr != nil || !replayed.Replayed {
+			t.Fatalf("replay: %+v %+v", replayed, ierr)
+		}
+		db.Model(&model.ClientEgressBinding{}).Count(&count)
+		if count != 2 {
+			t.Fatalf("bindings after replay = %d", count)
+		}
+		var clientsCount, outboundsCount int64
+		db.Model(&model.Client{}).Count(&clientsCount)
+		db.Model(&model.Outbound{}).Count(&outboundsCount)
+		if clientsCount != 2 || outboundsCount != 3 { // 2 imported + default direct
+			t.Fatalf("clients/outbounds after replay = %d/%d", clientsCount, outboundsCount)
+		}
+
+		// A core apply failure leaves exactly one committed batch/binding set;
+		// reapply does not create rows again.
+		applyImportCore = func() error { return errors.New("core down") }
+		req2 := importTestRequest(inbound.Id, "192.0.2.12:1080:user3:pw3")
+		req2.Prefix = "EU"
+		req2.StartID = intPtr(1)
+		_, ierr = (&ImportService{}).Import(req2, "admin", "idem-2", "panel.example")
+		if ierr == nil || ierr.Code != "CORE_APPLY_FAILED" || ierr.BatchID == "" {
+			t.Fatalf("expected apply failure, got %+v", ierr)
+		}
+		db.Model(&model.ClientEgressBinding{}).Count(&count)
+		if count != 3 {
+			t.Fatalf("bindings after apply failure = %d, want 3", count)
+		}
+		applyImportCore = nil
+		reapplied, ierr := (&ImportService{}).Reapply(ierr.BatchID, "admin", "panel.example")
+		if ierr != nil {
+			t.Fatalf("reapply: %+v", ierr)
+		}
+		if len(reapplied.Items) != 1 || reapplied.Items[0].OutboundTag != "out-EU-001" {
+			t.Fatalf("reapply result = %+v", reapplied)
+		}
+		db.Model(&model.ClientEgressBinding{}).Count(&count)
+		if count != 3 {
+			t.Fatalf("bindings after reapply = %d, want 3", count)
+		}
+	})
+}
+
+func TestImportBindingConflictRollsBackWholeTransaction(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		_, db := setupBindingTest(t)
+		clientA := &model.Client{Name: "a", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+		clientB := &model.Client{Name: "b", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+		out1 := &model.Outbound{Type: "socks", Tag: "out-1", Options: json.RawMessage(`{"server":"203.0.113.1","server_port":1080}`)}
+		out2 := &model.Outbound{Type: "socks", Tag: "out-2", Options: json.RawMessage(`{"server":"203.0.113.2","server_port":1080}`)}
+		for _, row := range []any{clientA, clientB, out1, out2} {
+			if err := db.Create(row).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Existing binding on out2.
+		if err := db.Create(&model.ClientEgressBinding{ClientId: clientB.Id, OutboundId: out2.Id}).Error; err != nil {
+			t.Fatal(err)
+		}
+		tx := db.Begin()
+		if tx.Error != nil {
+			t.Fatal(tx.Error)
+		}
+		err := CreateImportBindings(tx, []*model.Client{clientA}, []*model.Outbound{out2})
+		if err == nil || !strings.Contains(err.Error(), "already exclusively bound") {
+			tx.Rollback()
+			t.Fatalf("expected exclusive conflict, got %v", err)
+		}
+		// Also fail if the same transaction tries a new binding for out1 then conflict.
+		err = CreateImportBindings(tx, []*model.Client{clientA}, []*model.Outbound{out1})
+		if err != nil {
+			tx.Rollback()
+			t.Fatalf("first binding in tx: %v", err)
+		}
+		err = CreateImportBindings(tx, []*model.Client{clientA}, []*model.Outbound{out2})
+		if err == nil {
+			tx.Rollback()
+			t.Fatal("expected conflict on already bound outbound")
+		}
+		if err := tx.Rollback().Error; err != nil {
+			t.Fatal(err)
+		}
+		var bindings []model.ClientEgressBinding
+		db.Order("outbound_id").Find(&bindings)
+		if len(bindings) != 1 || bindings[0].OutboundId != out2.Id || bindings[0].ClientId != clientB.Id {
+			t.Fatalf("rollback left bindings %+v", bindings)
+		}
+		// Raw duplicate outbound insert also fails at the DB constraint.
+		if err := db.Create(&model.ClientEgressBinding{ClientId: clientA.Id, OutboundId: out2.Id}).Error; err == nil {
+			t.Fatal("duplicate outbound binding accepted by DB")
+		}
+	})
+}
+
+func TestBindingRenameReplaceDeleteAndManualPreservation(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = core.NewCore()
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		applyImportCore = func() error { return nil }
+		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.10:1080:u:p", "203.0.2.11:1080:u:p"), "admin", "rename-key", "panel.example")
+		if ierr != nil {
+			t.Fatalf("import: %+v", ierr)
+		}
+		itemA, itemB := res.Items[0], res.Items[1]
+		var bindingBefore model.ClientEgressBinding
+		if err := db.Where("client_id = ?", itemA.ClientID).First(&bindingBefore).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		// Rename the client: binding identity stays stable; effective route uses
+		// the new name automatically; stored config stays clean.
+		var client model.Client
+		if err := db.First(&client, itemA.ClientID).Error; err != nil {
+			t.Fatal(err)
+		}
+		inboundMap, err := LoadClientInboundIDsProjection(db, []uint{client.Id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.Inbounds, _ = json.Marshal(inboundMap[client.Id])
+		client.Name = "US-001-renamed"
+		payload, _ := json.Marshal(&client)
+		tx := db.Begin()
+		if _, err := (&ClientService{}).Save(tx, "edit", payload, "panel.example"); err != nil {
+			tx.Rollback()
+			t.Fatalf("rename: %v", err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		var bindingAfter model.ClientEgressBinding
+		if err := db.Where("client_id = ?", itemA.ClientID).First(&bindingAfter).Error; err != nil || bindingAfter.OutboundId != bindingBefore.OutboundId {
+			t.Fatalf("binding changed after rename: %+v vs %+v (%v)", bindingAfter, bindingBefore, err)
+		}
+		rawCfg, err := (&ConfigService{}).GetConfig("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(*rawCfg), `"US-001-renamed"`) || strings.Contains(string(*rawCfg), `"US-001"`) {
+			t.Fatalf("effective config does not use renamed auth_user: %s", *rawCfg)
+		}
+		// Saving the whole effective config (as the admin UI does) must not
+		// duplicate managed rules; manual rules survive.
+		var sb map[string]json.RawMessage
+		if err := json.Unmarshal(*rawCfg, &sb); err != nil {
+			t.Fatal(err)
+		}
+		var route map[string]json.RawMessage
+		_ = json.Unmarshal(sb["route"], &route)
+		var rules []json.RawMessage
+		_ = json.Unmarshal(route["rules"], &rules)
+		manualRule := json.RawMessage(`{"domain_suffix":["manual.example"],"action":"route","outbound":"direct"}`)
+		rules = append(rules, manualRule)
+		route["rules"], _ = json.Marshal(rules)
+		sb["route"], _ = json.Marshal(route)
+		savedConfig, _ := json.Marshal(sb)
+		if _, err := (&ConfigService{}).Save("config", "edit", savedConfig, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("save config with managed rules: %v", err)
+		}
+		for _, name := range []string{"config"} {
+			_ = name
+		}
+		storedCfgRow := model.Setting{}
+		db.Where("key = ?", "config").First(&storedCfgRow)
+		var storedShape struct {
+			Route struct {
+				Rules []map[string]any `json:"rules"`
+			} `json:"route"`
+		}
+		_ = json.Unmarshal([]byte(storedCfgRow.Value), &storedShape)
+		for _, rule := range storedShape.Route.Rules {
+			if _, ok := rule["auth_user"]; ok {
+				t.Fatalf("stored config retained managed auth_user rule: %s", storedCfgRow.Value)
+			}
+		}
+		if !strings.Contains(storedCfgRow.Value, "manual.example") {
+			t.Fatalf("manual rule lost on config save: %s", storedCfgRow.Value)
+		}
+		rawCfg2, _ := (&ConfigService{}).GetConfig("")
+		var sb2 struct {
+			Route struct {
+				Rules []json.RawMessage `json:"rules"`
+			} `json:"route"`
+		}
+		_ = json.Unmarshal(*rawCfg2, &sb2)
+		authRules := 0
+		for _, raw := range sb2.Route.Rules {
+			if strings.Contains(string(raw), `"auth_user"`) {
+				authRules++
+			}
+		}
+		if authRules != 2 {
+			t.Fatalf("effective managed rules = %d, want 2 (no duplicates): %s", authRules, *rawCfg2)
+		}
+
+		// Replace IP keeps the same outbound id/binding and the address shortcut shows it.
+		result, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{{Tag: itemA.OutboundTag, Server: "198.51.100.77", ServerPort: 2080}})
+		if err != nil {
+			t.Fatalf("replace server: %v", err)
+		}
+		if result.Saved != 1 {
+			t.Fatalf("replace saved = %d", result.Saved)
+		}
+		addresses, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{"US-001-renamed"})
+		if err != nil {
+			t.Fatalf("outbound addresses: %v", err)
+		}
+		addr := addresses.Users["US-001-renamed"]
+		if addr.Status != OutboundAddressStatusOK || addr.Address != "198.51.100.77" || addr.Port != 2080 || addr.Reason != OutboundAddressReasonBinding || addr.Outbound != itemA.OutboundTag {
+			t.Fatalf("address after replace = %+v", addr)
+		}
+
+		// Client B is referenced by a manual rule: deleting it must remove its
+		// binding but keep the outbound and manual rule.
+		var storedRow model.Setting
+		db.Where("key = ?", "config").First(&storedRow)
+		var baseMap map[string]json.RawMessage
+		_ = json.Unmarshal([]byte(storedRow.Value), &baseMap)
+		var routeMap map[string]json.RawMessage
+		_ = json.Unmarshal(baseMap["route"], &routeMap)
+		var baseRules []json.RawMessage
+		_ = json.Unmarshal(routeMap["rules"], &baseRules)
+		manualB, _ := json.Marshal(map[string]any{"domain_suffix": []string{"keep.example"}, "action": "route", "outbound": itemB.OutboundTag})
+		baseRules = append(baseRules, manualB)
+		routeMap["rules"], _ = json.Marshal(baseRules)
+		baseMap["route"], _ = json.Marshal(routeMap)
+		encodedBase, _ := json.Marshal(baseMap)
+		if _, err := (&ConfigService{}).Save("config", "edit", encodedBase, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("save manual reference: %v", err)
+		}
+		tx = db.Begin()
+		_, changed, err := (&ClientService{}).DeleteClients(tx, []uint{itemB.ClientID})
+		if err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		if !changed {
+			t.Error("deleting a bound client must report config change")
+		}
+		var keptOutbound model.Outbound
+		if err := db.Where("tag = ?", itemB.OutboundTag).First(&keptOutbound).Error; err != nil {
+			t.Fatalf("manually referenced outbound was deleted: %v", err)
+		}
+		var keptBinding int64
+		db.Model(&model.ClientEgressBinding{}).Where("client_id = ?", itemB.ClientID).Count(&keptBinding)
+		if keptBinding != 0 {
+			t.Fatal("binding remained after client delete")
+		}
+		// Deleting client A removes its unreferenced exclusive outbound too.
+		tx = db.Begin()
+		_, _, err = (&ClientService{}).DeleteClients(tx, []uint{itemA.ClientID})
+		if err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		var gone int64
+		db.Model(&model.Outbound{}).Where("tag = ?", itemA.OutboundTag).Count(&gone)
+		if gone != 0 {
+			t.Fatal("exclusive outbound was not removed with its client")
+		}
+
+	})
+}
+
+func TestExplicitOutboundDeleteAndRecreateDoesNotInheritBinding(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = core.NewCore()
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		applyImportCore = func() error { return nil }
+		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.30:1080:u:p"), "admin", "recreate-key", "panel.example")
+		if ierr != nil {
+			t.Fatalf("import: %+v", ierr)
+		}
+		item := res.Items[0]
+		tx := db.Begin()
+		if err := (&OutboundService{}).Save(tx, "del", json.RawMessage(`"`+item.OutboundTag+`"`)); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		var bindings int64
+		db.Model(&model.ClientEgressBinding{}).Where("client_id = ?", item.ClientID).Count(&bindings)
+		if bindings != 0 {
+			t.Fatalf("binding survived outbound delete: %d", bindings)
+		}
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "new", json.RawMessage(`{"type":"socks","tag":"`+item.OutboundTag+`","server":"203.0.113.99","server_port":1080}`)); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		db.Model(&model.ClientEgressBinding{}).Where("client_id = ?", item.ClientID).Count(&bindings)
+		if bindings != 0 {
+			t.Fatalf("recreated same-tag outbound inherited binding: %d", bindings)
+		}
+		addresses, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{item.ClientName})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if addresses.Users[item.ClientName].Reason == OutboundAddressReasonBinding {
+			t.Fatalf("recreated outbound shown as managed binding: %+v", addresses.Users[item.ClientName])
+		}
+	})
+}
+
+func TestBindingAddressBatchIsBoundedAndIndependentOfRuleCount(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		_, db := setupBindingTest(t)
+		const clientsN = 60
+		clients := make([]model.Client, 0, clientsN)
+		outbounds := make([]model.Outbound, 0, clientsN)
+		bindings := make([]model.ClientEgressBinding, 0, clientsN)
+		names := make([]string, 0, clientsN)
+		for i := 0; i < clientsN; i++ {
+			name := fmt.Sprintf("user-%02d", i)
+			names = append(names, name)
+			clients = append(clients, model.Client{Id: uint(i + 1), Name: name, Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)})
+			tag := fmt.Sprintf("out-%02d", i)
+			outbounds = append(outbounds, model.Outbound{Id: uint(100 + i), Type: "socks", Tag: tag, Options: json.RawMessage(fmt.Sprintf(`{"server":"203.0.113.%d","server_port":%d}`, i+1, 10000+i))})
+			bindings = append(bindings, model.ClientEgressBinding{ClientId: uint(i + 1), OutboundId: uint(100 + i)})
+		}
+		if err := db.CreateInBatches(&clients, 50).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreateInBatches(&outbounds, 50).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreateInBatches(&bindings, 50).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.Client{Id: 61, Name: "loose", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}).Error; err != nil {
+			t.Fatal(err)
+		}
+		makeRules := func(n int) string {
+			rules := make([]map[string]any, 0, n+2)
+			rules = append(rules, map[string]any{"action": "sniff"})
+			for i := 0; i < n; i++ {
+				rules = append(rules, map[string]any{"domain_suffix": []string{fmt.Sprintf("r%d.example", i)}, "action": "route", "outbound": "out-00"})
+			}
+			encoded, _ := json.Marshal(map[string]any{"route": map[string]any{"rules": rules}})
+			return string(encoded)
+		}
+		db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", makeRules(10))
+		capture := &sqlCaptureLogger{}
+		oldLogger := db.Logger
+		db.Logger = capture
+		page := names[:50]
+		res, err := (&OutboundAddressService{}).GetOutboundAddresses(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queries10 := len(capture.all())
+		for _, name := range page {
+			addr := res.Users[name]
+			if addr.Status != OutboundAddressStatusOK || addr.Reason != OutboundAddressReasonBinding || addr.Address == "" || addr.Port == 0 {
+				t.Fatalf("binding address for %s = %+v", name, addr)
+			}
+		}
+		for _, q := range capture.all() {
+			lower := strings.ToLower(q)
+			if strings.Contains(lower, "from inbounds") || strings.Contains(lower, "from \"inbounds\"") || strings.Contains(lower, "from tls") || strings.Contains(lower, "from services") || strings.Contains(lower, "from endpoints") {
+				t.Fatalf("address shortcut built full config: %s", q)
+			}
+		}
+		db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", makeRules(3000))
+		capture.reset()
+		res, err = (&OutboundAddressService{}).GetOutboundAddresses(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queries3000 := len(capture.all())
+		if queries3000 != queries10 || queries3000 > 3 {
+			t.Fatalf("SQL count grew with rule count: 10 rules=%d, 3000 rules=%d", queries10, queries3000)
+		}
+		if res.Users[page[0]].Address != "203.0.113.1" {
+			t.Fatalf("first address = %+v", res.Users[page[0]])
+		}
+		// Mixed page: bound user stays on the shortcut; the unbound user goes
+		// through the legacy resolver and must not be shown as a certain binding.
+		capture.reset()
+		mixed, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{page[0], "loose"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mixed.Users[page[0]].Reason != OutboundAddressReasonBinding {
+			t.Fatalf("bound user lost shortcut in mixed page: %+v", mixed.Users[page[0]])
+		}
+		if mixed.Users["loose"].Reason == OutboundAddressReasonBinding {
+			t.Fatalf("unbound user marked as binding: %+v", mixed.Users["loose"])
+		}
+		db.Logger = oldLogger
+	})
+}
+
+func TestBindingSurvivesOutboundTagRename(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = core.NewCore()
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		applyImportCore = func() error { return nil }
+		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.40:1080:u:p"), "admin", "tag-rename", "panel.example")
+		if ierr != nil {
+			t.Fatalf("import: %+v", ierr)
+		}
+		item := res.Items[0]
+		var outbound model.Outbound
+		if err := db.Where("tag = ?", item.OutboundTag).First(&outbound).Error; err != nil {
+			t.Fatal(err)
+		}
+		edit := fmt.Sprintf(`{"id":%d,"type":"socks","tag":"out-renamed","server":"203.0.2.40","server_port":1080,"username":"u","password":"p"}`, outbound.Id)
+		tx := db.Begin()
+		if err := (&OutboundService{}).Save(tx, "edit", json.RawMessage(edit)); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		binding, err := GetBindingByClientIDs(db, []uint{item.ClientID})
+		if err != nil || binding[item.ClientID] != outbound.Id {
+			t.Fatalf("binding after outbound rename = %v %v, want outbound %d", binding, err, outbound.Id)
+		}
+		rawConfig, err := (&ConfigService{}).GetConfig("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(*rawConfig), `"out-renamed"`) || strings.Contains(string(*rawConfig), `"`+item.OutboundTag+`"`) {
+			t.Fatalf("effective config not regenerated with new outbound tag: %s", *rawConfig)
+		}
+		addresses, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{item.ClientName})
+		if err != nil || addresses.Users[item.ClientName].Outbound != "out-renamed" || addresses.Users[item.ClientName].Address != "203.0.2.40" {
+			t.Fatalf("address after tag rename = %+v %v", addresses, err)
+		}
+	})
+}

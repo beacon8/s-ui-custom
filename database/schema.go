@@ -37,6 +37,7 @@ func schema() []table {
 		{"relay_plans", &model.RelayPlan{}, copyRows[model.RelayPlan]},
 		{"subscription_relay_bindings", &model.SubscriptionRelayBinding{}, copyRows[model.SubscriptionRelayBinding]},
 		{"client_inbounds", &model.ClientInbound{}, copyClientInbounds},
+		{"client_egress_bindings", &model.ClientEgressBinding{}, copyClientEgressBindings},
 	}
 }
 
@@ -69,6 +70,33 @@ func copyRows[T any](src, dst *gorm.DB) error {
 // copyClientInbounds pages by the whole composite key (client_id, inbound_id).
 // FindInBatches only advances one primary-key column, which would loop or skip
 // rows for a client with more than copyBatchSize inbound associations.
+func copyClientEgressBindings(src, dst *gorm.DB) error {
+	var lastClient uint
+	hasLast := false
+	for {
+		q := src.Model(&model.ClientEgressBinding{}).Order("client_id ASC").Limit(copyBatchSize)
+		if hasLast {
+			q = q.Where("client_id > ?", lastClient)
+		}
+		var rows []model.ClientEgressBinding
+		if err := q.Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		if err := dst.CreateInBatches(&rows, len(rows)).Error; err != nil {
+			return err
+		}
+		last := rows[len(rows)-1]
+		lastClient = last.ClientId
+		hasLast = true
+		if len(rows) < copyBatchSize {
+			return nil
+		}
+	}
+}
+
 func copyClientInbounds(src, dst *gorm.DB) error {
 	var lastClient, lastInbound uint
 	hasLast := false
