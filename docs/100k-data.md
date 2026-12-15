@@ -179,3 +179,10 @@
   - SQLite：preflight 7ms / 45ms / 230ms / 470ms；完整升级 19ms / 103ms / 502ms / 1.08s。
   - PG17：preflight 6ms / 46ms / 248ms / 522ms；完整升级 89ms / 281ms / 1.31s / 2.57s。
 - 规模增长近似线性（100k 预检约 0.47–0.52s）；未测真实生产分布中的大量复杂/条件规则比例。
+
+### 02BC 复审返修 2：在线列表线性去重与单一记账链（独立提交）
+
+- `service/stats.go:saveStatsDrained` 移除 `appendUnique` 的逐行线性扫描，改为 `aggregateOnlineFromStats` 每类一个 `seen` map，按首次出现顺序 O(n) 去重（inbound/outbound/user 各自独立，双向重复只保留一次）。
+- 删除仅测试调用的重复记账逻辑 `persistUserTraffic`/`statsTraffic`；`TestStatsStableIDAcrossRenameAndSameNameReuse` 改为直接走实际 `saveStatsDrained` 链路（改名快照后落库、删除后同名重建不串账），保留 `TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError` 的 ID 重试、commit 错误传播与回滚断言。
+- 新增 `TestOnlineAggregationOrderAndBidirectionalDedup`（聚合顺序 + 实际 `GetOnlines` 顺序，双库）与门控 `TestOnlineAggregationScale` 单独量化在线列表聚合（不含落库）：`SUI_STATS_AGG_N=10000` 20k 行 1.64ms，`100000` 200k 行 11.73ms（线性）。
+- 定向 race：`go test -race ./service -run '^(TestStatsStableIDAcrossRenameAndSameNameReuse|TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError|TestOnlineAggregationOrderAndBidirectionalDedup|TestUsageConcurrentAccountingAndReset)$'`（SQLite+PG 私有 socket）通过。未测/遗留：完整 10 万活跃落库吞吐与持久批次仍由阶段 06 负责，本项不冒充实测。

@@ -3,8 +3,11 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
@@ -149,17 +152,18 @@ func TestStatsStableIDAcrossRenameAndSameNameReuse(t *testing.T) {
 		if err != nil || identity["alice"] != aliceID || identity["bob"] != bobID {
 			t.Fatalf("identity snapshot = %v %v", identity, err)
 		}
-		// Rename happens between drain and persist.
+		// Rename happens between drain and persist; the actual save chain uses
+		// the snapshot captured before the drain.
 		editServiceClient(t, db, map[string]any{"id": aliceID, "name": "alice-renamed", "enable": true, "config": map[string]any{}, "inbounds": []uint{}})
-		tx := db.Begin()
-		if err := persistUserTraffic(tx, identity, map[string]*statsTraffic{
-			"alice": {up: 100, down: 200},
-		}, 1700001000); err != nil {
-			tx.Rollback()
-			t.Fatal(err)
-		}
-		if err := tx.Commit().Error; err != nil {
-			t.Fatal(err)
+		statsMu.Lock()
+		pendingStats = nil
+		pendingUsage = nil
+		statsMu.Unlock()
+		if err := (&StatsService{}).saveStatsDrained(db, identity, []model.Stats{
+			{Resource: "user", Tag: "alice", Direction: true, Traffic: 100},
+			{Resource: "user", Tag: "alice", Direction: false, Traffic: 200},
+		}, false, 60); err != nil {
+			t.Fatalf("save after rename: %v", err)
 		}
 		got, _ := (&ClientService{}).Get(fmt.Sprint(aliceID))
 		if (*got)[0].Up != 100 || (*got)[0].Down != 200 || (*got)[0].Name != "alice-renamed" {
@@ -177,7 +181,7 @@ func TestStatsStableIDAcrossRenameAndSameNameReuse(t *testing.T) {
 		if err != nil || identity2["charlie"] != charlieID {
 			t.Fatalf("identity2 = %v %v", identity2, err)
 		}
-		tx = db.Begin()
+		tx := db.Begin()
 		if _, _, err := (&ClientService{}).DeleteClients(tx, []uint{charlieID}); err != nil {
 			tx.Rollback()
 			t.Fatal(err)
@@ -189,15 +193,11 @@ func TestStatsStableIDAcrossRenameAndSameNameReuse(t *testing.T) {
 		if newCharlieID == charlieID {
 			t.Fatalf("recreated client reused primary key %d", newCharlieID)
 		}
-		tx = db.Begin()
-		if err := persistUserTraffic(tx, identity2, map[string]*statsTraffic{
-			"charlie": {up: 500, down: 600},
-		}, 1700002000); err != nil {
-			tx.Rollback()
-			t.Fatal(err)
-		}
-		if err := tx.Commit().Error; err != nil {
-			t.Fatal(err)
+		if err := (&StatsService{}).saveStatsDrained(db, identity2, []model.Stats{
+			{Resource: "user", Tag: "charlie", Direction: true, Traffic: 500},
+			{Resource: "user", Tag: "charlie", Direction: false, Traffic: 600},
+		}, false, 60); err != nil {
+			t.Fatalf("save after same-name recreate: %v", err)
 		}
 		newGot, _ := (&ClientService{}).Get(fmt.Sprint(newCharlieID))
 		if (*newGot)[0].Up != 0 || (*newGot)[0].Down != 0 {
@@ -441,4 +441,78 @@ func TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError(t *testing.T) {
 		}
 		statsMu.Unlock()
 	})
+}
+
+func TestOnlineAggregationOrderAndBidirectionalDedup(t *testing.T) {
+	batch := []model.Stats{
+		{Resource: "inbound", Tag: "in-b", Direction: true, Traffic: 1},
+		{Resource: "inbound", Tag: "in-a", Direction: true, Traffic: 1},
+		{Resource: "inbound", Tag: "in-b", Direction: false, Traffic: 1},
+		{Resource: "outbound", Tag: "out-b", Direction: true, Traffic: 1},
+		{Resource: "outbound", Tag: "out-a", Direction: false, Traffic: 1},
+		{Resource: "outbound", Tag: "out-b", Direction: false, Traffic: 1},
+		{Resource: "user", Tag: "u-b", Direction: true, Traffic: 1},
+		{Resource: "user", Tag: "u-a", Direction: false, Traffic: 1},
+		{Resource: "user", Tag: "u-b", Direction: false, Traffic: 1},
+		{Resource: "user", Tag: "u-a", Direction: true, Traffic: 1},
+	}
+	online := aggregateOnlineFromStats(batch)
+	if fmt.Sprint(online.Inbound) != "[in-b in-a]" || fmt.Sprint(online.Outbound) != "[out-b out-a]" || fmt.Sprint(online.User) != "[u-b u-a]" {
+		t.Fatalf("aggregation order/duplicates wrong: %+v", online)
+	}
+	// The actual save chain exposes the same ordered lists through GetOnlines.
+	prevCore := corePtr
+	corePtr = nil
+	defer func() { corePtr = prevCore }()
+	statsMu.Lock()
+	pendingStats = nil
+	pendingUsage = nil
+	onlineResources = &onlines{}
+	statsMu.Unlock()
+	forEachBackend(t, func(t *testing.T) {
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		defer closeTestDB(t)
+		db := database.GetDB()
+		if _, err := (&SettingService{}).GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&StatsService{}).saveStatsDrained(db, map[string]uint{}, batch, false, 60); err != nil {
+			t.Fatalf("saveStatsDrained: %v", err)
+		}
+		got, err := (&StatsService{}).GetOnlines()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(got.Inbound) != "[in-b in-a]" || fmt.Sprint(got.Outbound) != "[out-b out-a]" || fmt.Sprint(got.User) != "[u-b u-a]" {
+			t.Fatalf("GetOnlines order = %+v", got)
+		}
+	})
+}
+
+func TestOnlineAggregationScale(t *testing.T) {
+	raw := os.Getenv("SUI_STATS_AGG_N")
+	if raw == "" {
+		t.Skip("SUI_STATS_AGG_N is not set")
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		t.Fatalf("invalid SUI_STATS_AGG_N=%q", raw)
+	}
+	batch := make([]model.Stats, 0, n*2)
+	for i := 0; i < n; i++ {
+		tag := fmt.Sprintf("tag-%06d", i)
+		batch = append(batch,
+			model.Stats{Resource: "user", Tag: tag, Direction: true, Traffic: 1},
+			model.Stats{Resource: "outbound", Tag: tag, Direction: false, Traffic: 1},
+		)
+	}
+	start := time.Now()
+	online := aggregateOnlineFromStats(batch)
+	dur := time.Since(start)
+	if len(online.User) != n || len(online.Outbound) != n {
+		t.Fatalf("aggregated sizes = user %d outbound %d, want %d", len(online.User), len(online.Outbound), n)
+	}
+	t.Logf("ONLINE_AGG n=%d rows=%d duration=%s", n, len(batch), dur)
 }
