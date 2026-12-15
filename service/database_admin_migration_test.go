@@ -70,6 +70,15 @@ func seedMigrationSource(t *testing.T) {
 	}
 }
 
+func migrationAdminID(t *testing.T) uint {
+	t.Helper()
+	var id uint
+	if err := database.GetDB().Model(&model.User{}).Where("username = ?", "admin").Select("id").Scan(&id).Error; err != nil || id == 0 {
+		t.Fatalf("finding seeded admin id: id=%d err=%v", id, err)
+	}
+	return id
+}
+
 func sourceSnapshot(t *testing.T) []model.Client {
 	t.Helper()
 	var clients []model.Client
@@ -101,7 +110,7 @@ func TestDatabaseAdminMigrationSQLiteSourceSnapshotToSQLiteTarget(t *testing.T) 
 
 	svc := &DatabaseAdminService{}
 	view, err := svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
+		ActorID: migrationAdminID(t), SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
 	})
 	if err != nil {
 		t.Fatalf("PreflightMigration: %v", err)
@@ -159,18 +168,19 @@ func TestDatabaseAdminMigrationSQLiteSourceSnapshotToSQLiteTarget(t *testing.T) 
 	}
 
 	// Another administrator cannot confirm; the rightful owner's session stays.
-	if _, err := svc.ConfirmMigration("other-admin", view.MigrationID); err == nil || !strings.Contains(err.Error(), "not authorized") {
+	if _, err := svc.ConfirmMigration(migrationAdminID(t)+100000, view.MigrationID); err == nil || !strings.Contains(err.Error(), "not authorized") {
 		t.Fatalf("cross-admin confirm = %v", err)
 	}
 	if _, ok := migrationSessions[view.MigrationID]; !ok {
 		t.Fatal("cross-admin attempt consumed the session")
 	}
 
-	result, err := svc.ConfirmMigration("admin", view.MigrationID)
+	result, err := svc.ConfirmMigration(migrationAdminID(t), view.MigrationID)
 	if err != nil {
 		t.Fatalf("ConfirmMigration: %v (result=%+v)", err, result)
 	}
-	if result == nil || result.Status != "success" || !result.Verified || !result.SnapshotMigration || result.AutoSwitch || result.AutoCatchUp {
+	if result == nil || result.Status != "success" || !result.Verified || !result.SnapshotMigration || result.AutoSwitch || result.AutoCatchUp ||
+		result.SourceWriteStopMeasured || !result.OfflineSwitchRequired || result.TargetMayHaveChanged {
 		t.Fatalf("confirm result = %+v", result)
 	}
 	if result.TargetID != view.TargetID || result.TargetType != "sqlite" {
@@ -223,10 +233,10 @@ func TestDatabaseAdminMigrationSQLiteSourceSnapshotToSQLiteTarget(t *testing.T) 
 	if len(after) != len(before) || after[0].Name != before[0].Name {
 		t.Fatalf("source changed after migration: before=%+v after=%+v", before, after)
 	}
-	if _, err := svc.ConfirmMigration("admin", view.MigrationID); err == nil {
+	if _, err := svc.ConfirmMigration(migrationAdminID(t), view.MigrationID); err == nil {
 		t.Fatal("repeated migration confirmation accepted")
 	}
-	if err := svc.CancelMigration("admin", view.MigrationID); err == nil {
+	if err := svc.CancelMigration(migrationAdminID(t), view.MigrationID); err == nil {
 		t.Fatal("cancel after confirm accepted")
 	}
 	status, err := svc.GetStatus()
@@ -252,7 +262,7 @@ func TestDatabaseAdminMigrationExcludeHistoryAndBackupSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	view, err := svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "backup", BackupID: backupInfo.ID, TargetKind: "sqlite", IncludeHistory: false,
+		ActorID: migrationAdminID(t), SourceKind: "backup", BackupID: backupInfo.ID, TargetKind: "sqlite", IncludeHistory: false,
 	})
 	if err != nil {
 		t.Fatalf("preflight from backup: %v", err)
@@ -260,7 +270,7 @@ func TestDatabaseAdminMigrationExcludeHistoryAndBackupSource(t *testing.T) {
 	if !view.Valid || view.SourceKind != "backup" || len(view.Excluded) != 1 || view.Excluded[0] != "stats" {
 		t.Fatalf("backup preflight view = %+v", view)
 	}
-	result, err := svc.ConfirmMigration("admin", view.MigrationID)
+	result, err := svc.ConfirmMigration(migrationAdminID(t), view.MigrationID)
 	if err != nil || result == nil || !result.Verified {
 		t.Fatalf("confirm from backup: result=%+v err=%v", result, err)
 	}
@@ -283,14 +293,14 @@ func TestDatabaseAdminMigrationExcludeHistoryAndBackupSource(t *testing.T) {
 	if sqlDB, err := targetDB.DB(); err == nil {
 		_ = sqlDB.Close()
 	}
-	if err := svc.CancelMigration("admin", view.MigrationID); err == nil {
+	if err := svc.CancelMigration(migrationAdminID(t), view.MigrationID); err == nil {
 		t.Fatal("cancel after confirm accepted")
 	}
 
 	// Invalid controlled backup id / path traversal is refused before staging.
 	for _, badID := range []string{"", "../s-ui.db", "/etc/passwd", "pre-restore-x.suibak", "scheduled-1-aaaaaaaaaaaaaaaa.suibak"} {
 		if _, err := svc.PreflightMigration(MigrationPreflightRequest{
-			Actor: "admin", SourceKind: "backup", BackupID: badID, TargetKind: "sqlite",
+			ActorID: migrationAdminID(t), SourceKind: "backup", BackupID: badID, TargetKind: "sqlite",
 		}); err == nil {
 			t.Fatalf("invalid backup id %q accepted", badID)
 		}
@@ -309,7 +319,7 @@ func TestDatabaseAdminMigrationUploadRestrictionsAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	view, err := svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "upload", TargetKind: "sqlite", IncludeHistory: true,
+		ActorID: migrationAdminID(t), SourceKind: "upload", TargetKind: "sqlite", IncludeHistory: true,
 		Upload: bytes.NewReader(buf.Bytes()),
 	})
 	if err != nil {
@@ -331,17 +341,17 @@ func TestDatabaseAdminMigrationUploadRestrictionsAndCancel(t *testing.T) {
 	}
 
 	// Cancel by another admin is rejected and leaves the session intact.
-	if err := svc.CancelMigration("other-admin", view.MigrationID); err == nil || !strings.Contains(err.Error(), "not authorized") {
+	if err := svc.CancelMigration(migrationAdminID(t)+100000, view.MigrationID); err == nil || !strings.Contains(err.Error(), "not authorized") {
 		t.Fatalf("cross-admin cancel = %v", err)
 	}
 	if _, ok := migrationSessions[view.MigrationID]; !ok {
 		t.Fatal("cross-admin cancel removed session")
 	}
-	if err := svc.CancelMigration("admin", view.MigrationID); err != nil {
+	if err := svc.CancelMigration(migrationAdminID(t), view.MigrationID); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
 	assertNoMigrationWorkFiles(t, dir)
-	if _, err := svc.ConfirmMigration("admin", view.MigrationID); err == nil {
+	if _, err := svc.ConfirmMigration(migrationAdminID(t), view.MigrationID); err == nil {
 		t.Fatal("confirm after cancel accepted")
 	}
 
@@ -349,7 +359,7 @@ func TestDatabaseAdminMigrationUploadRestrictionsAndCancel(t *testing.T) {
 	sqliteHeader := append([]byte("SQLite format 3\x00"), make([]byte, 1024)...)
 	for _, payload := range [][]byte{sqliteHeader, []byte("CREATE TABLE evil(x);"), []byte("SUIBAK1\nnot-json")} {
 		if _, err := svc.PreflightMigration(MigrationPreflightRequest{
-			Actor: "admin", SourceKind: "upload", TargetKind: "sqlite", IncludeHistory: true,
+			ActorID: migrationAdminID(t), SourceKind: "upload", TargetKind: "sqlite", IncludeHistory: true,
 			Upload: bytes.NewReader(payload),
 		}); err == nil {
 			t.Fatal("non-.suibak or corrupt upload accepted")
@@ -366,14 +376,14 @@ func TestDatabaseAdminMigrationExpiryBusyAndFailureKeepSource(t *testing.T) {
 
 	// Failure after preflight leaves source unchanged and consumes the single-use id.
 	view, err := svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
+		ActorID: migrationAdminID(t), SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	before := sourceSnapshot(t)
 	database.MigrationCommitHook = func() error { return errors.New("injected migration interruption") }
-	failed, failErr := svc.ConfirmMigration("admin", view.MigrationID)
+	failed, failErr := svc.ConfirmMigration(migrationAdminID(t), view.MigrationID)
 	database.MigrationCommitHook = nil
 	if failErr == nil || failed == nil || failed.Status != "failed" || failed.Verified {
 		t.Fatalf("injected failure result=%+v err=%v", failed, failErr)
@@ -389,13 +399,13 @@ func TestDatabaseAdminMigrationExpiryBusyAndFailureKeepSource(t *testing.T) {
 		t.Fatalf("source changed after failed migration: %+v -> %+v", before, after)
 	}
 	assertNoMigrationWorkFiles(t, dir)
-	if _, err := svc.ConfirmMigration("admin", view.MigrationID); err == nil {
+	if _, err := svc.ConfirmMigration(migrationAdminID(t), view.MigrationID); err == nil {
 		t.Fatal("failed one-time confirmation id was reusable")
 	}
 
 	// Busy lock must not consume a pending confirmation; retrying after release succeeds.
 	view2, err := svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
+		ActorID: migrationAdminID(t), SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -411,7 +421,7 @@ func TestDatabaseAdminMigrationExpiryBusyAndFailureKeepSource(t *testing.T) {
 		})
 	}()
 	<-started
-	if _, err := svc.ConfirmMigration("admin", view2.MigrationID); !errors.Is(err, ErrDatabaseOperationInProgress) {
+	if _, err := svc.ConfirmMigration(migrationAdminID(t), view2.MigrationID); !errors.Is(err, ErrDatabaseOperationInProgress) {
 		t.Fatalf("busy confirm error = %v, want busy", err)
 	}
 	if _, ok := migrationSessions[view2.MigrationID]; !ok {
@@ -421,14 +431,14 @@ func TestDatabaseAdminMigrationExpiryBusyAndFailureKeepSource(t *testing.T) {
 	if err := <-holderDone; err != nil {
 		t.Fatal(err)
 	}
-	result, err := svc.ConfirmMigration("admin", view2.MigrationID)
+	result, err := svc.ConfirmMigration(migrationAdminID(t), view2.MigrationID)
 	if err != nil || result == nil || !result.Verified {
 		t.Fatalf("confirm after busy release result=%+v err=%v", result, err)
 	}
 
 	// Expiry cleans staging artifacts and rejects the id.
 	view3, err := svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
+		ActorID: migrationAdminID(t), SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -440,7 +450,7 @@ func TestDatabaseAdminMigrationExpiryBusyAndFailureKeepSource(t *testing.T) {
 		t.Fatal("pending session missing before expiry")
 	}
 	now = time.Unix(expiredSess.ExpiresAt.Unix()+1, 0)
-	if _, err := svc.ConfirmMigration("admin", view3.MigrationID); err == nil || !strings.Contains(err.Error(), "expired") {
+	if _, err := svc.ConfirmMigration(migrationAdminID(t), view3.MigrationID); err == nil || !strings.Contains(err.Error(), "expired") {
 		t.Fatalf("expired confirm error = %v", err)
 	}
 	if _, err := os.Stat(expiredSess.WorkDir); !os.IsNotExist(err) {
@@ -460,7 +470,7 @@ func TestDatabaseAdminMigrationPGTargetConfiguredEmptyOnly(t *testing.T) {
 	// Missing SUI_MIGRATE_TARGET_DSN gives an actionable hint naming the env.
 	t.Setenv(MigrationTargetDSNEnv, "")
 	_, err := svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "snapshot", TargetKind: "postgres", IncludeHistory: false,
+		ActorID: migrationAdminID(t), SourceKind: "snapshot", TargetKind: "postgres", IncludeHistory: false,
 	})
 	if err == nil || !strings.Contains(err.Error(), "SUI_MIGRATE_TARGET_DSN") {
 		t.Fatalf("missing PG target error = %v", err)
@@ -469,7 +479,7 @@ func TestDatabaseAdminMigrationPGTargetConfiguredEmptyOnly(t *testing.T) {
 	// Unreachable target errors must not leak DSN credentials or paths.
 	t.Setenv(MigrationTargetDSNEnv, "postgres://sui:topsecret@127.0.0.1:1/sui_target?sslmode=disable")
 	_, err = svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "snapshot", TargetKind: "postgres", IncludeHistory: false,
+		ActorID: migrationAdminID(t), SourceKind: "snapshot", TargetKind: "postgres", IncludeHistory: false,
 	})
 	if err == nil {
 		t.Fatal("unreachable PG target accepted")
@@ -482,19 +492,19 @@ func TestDatabaseAdminMigrationPGTargetConfiguredEmptyOnly(t *testing.T) {
 	targetDSN := newTestPostgres(t)
 	t.Setenv(MigrationTargetDSNEnv, targetDSN)
 	view, err := svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "snapshot", TargetKind: "postgres", IncludeHistory: false,
+		ActorID: migrationAdminID(t), SourceKind: "snapshot", TargetKind: "postgres", IncludeHistory: false,
 	})
 	if err != nil {
 		t.Fatalf("PG target preflight: %v", err)
 	}
-	if !view.Valid || view.TargetType != "postgres" || view.TargetID != "" || len(view.Excluded) != 1 || view.Excluded[0] != "stats" {
+	if !view.Valid || view.TargetType != "postgres" || view.TargetID == "" || len(view.Excluded) != 1 || view.Excluded[0] != "stats" || view.SourceWriteStopMeasured || !view.OfflineSwitchRequired {
 		t.Fatalf("PG target preflight view = %+v", view)
 	}
 	viewRaw, _ := json.Marshal(view)
 	if strings.Contains(string(viewRaw), "postgres://") || strings.Contains(string(viewRaw), targetDSN) || strings.Contains(string(viewRaw), filepath.Join(dir, migrationWorkDirName)) {
 		t.Fatalf("PG preflight leaked target display/DSN: %s", viewRaw)
 	}
-	result, err := svc.ConfirmMigration("admin", view.MigrationID)
+	result, err := svc.ConfirmMigration(migrationAdminID(t), view.MigrationID)
 	if err != nil || result == nil || !result.Verified || result.TargetType != "postgres" {
 		t.Fatalf("PG target confirm result=%+v err=%v", result, err)
 	}
@@ -526,7 +536,7 @@ func TestDatabaseAdminMigrationPGTargetConfiguredEmptyOnly(t *testing.T) {
 
 	// Existing non-empty PG targets are refused by the panel itself.
 	_, err = svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "snapshot", TargetKind: "postgres", IncludeHistory: false,
+		ActorID: migrationAdminID(t), SourceKind: "snapshot", TargetKind: "postgres", IncludeHistory: false,
 	})
 	if err == nil || !strings.Contains(err.Error(), "independent empty database") {
 		t.Fatalf("existing PG target error = %v", err)
@@ -563,7 +573,7 @@ func TestDatabaseAdminMigrationPGSourceToSQLiteTarget(t *testing.T) {
 
 	svc := &DatabaseAdminService{}
 	view, err := svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
+		ActorID: migrationAdminID(t), SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
 	})
 	if err != nil {
 		t.Fatalf("PG source preflight: %v", err)
@@ -571,7 +581,7 @@ func TestDatabaseAdminMigrationPGSourceToSQLiteTarget(t *testing.T) {
 	if !view.Valid || view.SourceType != config.DBPostgres || view.TargetType != "sqlite" || view.Tables["clients"] != 1 || view.Tables["stats"] != 1 {
 		t.Fatalf("PG source preflight view = %+v", view)
 	}
-	result, err := svc.ConfirmMigration("admin", view.MigrationID)
+	result, err := svc.ConfirmMigration(migrationAdminID(t), view.MigrationID)
 	if err != nil || result == nil || !result.Verified {
 		t.Fatalf("PG source confirm result=%+v err=%v", result, err)
 	}
@@ -602,7 +612,7 @@ func TestDatabaseAdminMigrationConcurrentConfirmOnlyOnce(t *testing.T) {
 	seedMigrationSource(t)
 	svc := &DatabaseAdminService{}
 	view, err := svc.PreflightMigration(MigrationPreflightRequest{
-		Actor: "admin", SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
+		ActorID: migrationAdminID(t), SourceKind: "snapshot", TargetKind: "sqlite", IncludeHistory: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -616,7 +626,7 @@ func TestDatabaseAdminMigrationConcurrentConfirmOnlyOnce(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		go func() {
 			<-start
-			r, e := svc.ConfirmMigration("admin", view.MigrationID)
+			r, e := svc.ConfirmMigration(migrationAdminID(t), view.MigrationID)
 			done <- outcome{r, e}
 		}()
 	}

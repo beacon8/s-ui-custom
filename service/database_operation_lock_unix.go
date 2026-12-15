@@ -74,7 +74,7 @@ func acquireDatabaseOperationFileLock() (func(), error) {
 		logger.Warning("database operation lock directory has unsafe permissions")
 		return nil, errors.New("unable to acquire database maintenance lock")
 	}
-	if stat, ok := dirInfo.Sys().(*syscall.Stat_t); ok && int(stat.Uid) != os.Geteuid() {
+	if !fileOwnedByCurrentUser(dirInfo) {
 		logger.Warning("database operation lock directory is owned by another user")
 		return nil, errors.New("unable to acquire database maintenance lock")
 	}
@@ -102,7 +102,7 @@ func acquireDatabaseOperationFileLock() (func(), error) {
 		logger.Warning("database operation lock file has unsafe permissions")
 		return nil, errors.New("unable to acquire database maintenance lock")
 	}
-	if stat, ok := fileInfo.Sys().(*syscall.Stat_t); ok && int(stat.Uid) != os.Geteuid() {
+	if !fileOwnedByCurrentUser(fileInfo) {
 		_ = f.Close()
 		logger.Warning("database operation lock file is owned by another user")
 		return nil, errors.New("unable to acquire database maintenance lock")
@@ -120,4 +120,12 @@ func acquireDatabaseOperationFileLock() (func(), error) {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 	}, nil
+}
+
+func fileOwnedByCurrentUser(info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Geteuid()
 }

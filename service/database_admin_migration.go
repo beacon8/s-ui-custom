@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,14 +38,20 @@ const (
 
 	lastMigrationSettingKey = "databaseAdminLastMigration"
 	maxMigrationUploadBytes = int64(4 << 30)
+
+	migrationPreviewMarkerName  = ".preview-expiry"
+	migrationPreviewOrphanGrace = time.Hour
 )
+
+var migrationWorkNameRe = regexp.MustCompile(`^work-[0-9a-f]{48}$`)
 
 var migrationConfirmTTL = 15 * time.Minute
 
 const (
-	migrationStopWriteText = "Snapshot migration only: writes made after the snapshot are not included and are never caught up automatically. For fresh data, stop panel/database writes, run preflight again and confirm a new snapshot. The source database and active service configuration remain untouched until an operator switches manually."
-	migrationSwitchText    = "After confirmation, stop the panel and writes, point the service database configuration at the managed target manually, then start the panel and verify login, API tokens, subscriptions, client bindings and usage. The panel never rewrites service configuration or switches the backend automatically."
-	migrationRollbackText  = "A failed preflight or migration leaves the source database unchanged and does not activate an empty target. To roll back after a manual switch, stop writes and point the service database configuration back at the untouched source (or its safety backup), start the panel and verify before reopening traffic. Stop-write and manual switch steps apply to both SQLite and PostgreSQL."
+	migrationStopWriteText          = "Snapshot migration only: writes made after the snapshot are not included and are never caught up automatically. Source write-stop is not measured or enforced by this migration. For fresh data, stop panel/database writes, run preflight again and confirm a new snapshot before an offline manual switch."
+	migrationSwitchText             = "Offline manual switch required: after confirmation, stop the panel and all writes, point the service database configuration at the managed target manually, then start the panel and verify login, API tokens, subscriptions, client bindings and usage. The panel never rewrites service configuration or switches the backend automatically, and target write time is not a measurement of source write-stop."
+	migrationRollbackText           = "If preflight refuses a migration the source database is unchanged and no empty target is activated. If a confirmed execution reports an error or an uncertain outcome, the target may already have been written even when confirmation state is incomplete: keep the source untouched, verify the controlled target identifier before any retry or manual switch, do not automatically retry, and roll back a manual switch by pointing configuration back at the untouched source (or its safety backup) only after stopping writes."
+	migrationExecutionUncertainText = "Migration execution did not produce a verified result. The target database may have been written or the confirmation state may be incomplete. Verify the controlled target and source before any retry or switch; do not automatically retry this confirmation or switch the service backend."
 )
 
 type MigrationTargetCapability struct {
@@ -65,61 +72,74 @@ type MigrationConflictView struct {
 }
 
 type MigrationPreflightView struct {
-	MigrationID          string                  `json:"migrationId"`
-	Valid                bool                    `json:"valid"`
-	SourceKind           string                  `json:"sourceKind"`
-	SourceType           string                  `json:"sourceType"`
-	SourceVersion        string                  `json:"sourceVersion"`
-	SourceSizeBytes      int64                   `json:"sourceSizeBytes"`
-	TargetType           string                  `json:"targetType"`
-	TargetLabel          string                  `json:"targetLabel"`
-	TargetID             string                  `json:"targetId,omitempty"`
-	TargetExists         bool                    `json:"targetExists"`
-	Overwrite            bool                    `json:"overwrite"`
-	Excluded             []string                `json:"excluded,omitempty"`
-	Tables               map[string]int64        `json:"tables"`
-	Conflicts            []MigrationConflictView `json:"conflicts,omitempty"`
-	EstimatedTempBytes   int64                   `json:"estimatedTempBytes"`
-	IssuedAt             int64                   `json:"issuedAt,omitempty"`
-	ExpiresAt            int64                   `json:"expiresAt,omitempty"`
-	SnapshotMigration    bool                    `json:"snapshotMigration"`
-	AutoSwitch           bool                    `json:"autoSwitch"`
-	AutoCatchUp          bool                    `json:"autoCatchUp"`
-	StopWriteImpact      string                  `json:"stopWriteImpact"`
-	SwitchInstructions   string                  `json:"switchInstructions"`
-	RollbackInstructions string                  `json:"rollbackInstructions"`
+	MigrationID             string                  `json:"migrationId"`
+	Valid                   bool                    `json:"valid"`
+	SourceKind              string                  `json:"sourceKind"`
+	SourceType              string                  `json:"sourceType"`
+	SourceVersion           string                  `json:"sourceVersion"`
+	SourceSizeBytes         int64                   `json:"sourceSizeBytes"`
+	TargetType              string                  `json:"targetType"`
+	TargetLabel             string                  `json:"targetLabel"`
+	TargetID                string                  `json:"targetId,omitempty"`
+	TargetExists            bool                    `json:"targetExists"`
+	Overwrite               bool                    `json:"overwrite"`
+	Excluded                []string                `json:"excluded,omitempty"`
+	Tables                  map[string]int64        `json:"tables"`
+	Conflicts               []MigrationConflictView `json:"conflicts,omitempty"`
+	EstimatedTempBytes      int64                   `json:"estimatedTempBytes"`
+	IssuedAt                int64                   `json:"issuedAt,omitempty"`
+	ExpiresAt               int64                   `json:"expiresAt,omitempty"`
+	SnapshotMigration       bool                    `json:"snapshotMigration"`
+	AutoSwitch              bool                    `json:"autoSwitch"`
+	AutoCatchUp             bool                    `json:"autoCatchUp"`
+	SourceWriteStopMeasured bool                    `json:"sourceWriteStopMeasured"`
+	OfflineSwitchRequired   bool                    `json:"offlineSwitchRequired"`
+	StopWriteImpact         string                  `json:"stopWriteImpact"`
+	SwitchInstructions      string                  `json:"switchInstructions"`
+	RollbackInstructions    string                  `json:"rollbackInstructions"`
 }
 
 type MigrationResultView struct {
-	Status               string           `json:"status"`
-	At                   int64            `json:"at"`
-	Error                string           `json:"error,omitempty"`
-	Verified             bool             `json:"verified"`
-	SourceKind           string           `json:"sourceKind"`
-	SourceType           string           `json:"sourceType"`
-	SourceVersion        string           `json:"sourceVersion"`
-	TargetType           string           `json:"targetType"`
-	TargetLabel          string           `json:"targetLabel"`
-	TargetID             string           `json:"targetId,omitempty"`
-	Excluded             []string         `json:"excluded,omitempty"`
-	Tables               map[string]int64 `json:"tables,omitempty"`
-	TotalDurationMs      int64            `json:"totalDurationMs"`
-	StopWriteDurationMs  int64            `json:"stopWriteDurationMs"`
-	PeakMemoryBytes      uint64           `json:"peakMemoryBytes"`
-	TempDiskBytes        int64            `json:"tempDiskBytes"`
-	Verification         []string         `json:"verification,omitempty"`
-	SnapshotMigration    bool             `json:"snapshotMigration"`
-	AutoSwitch           bool             `json:"autoSwitch"`
-	AutoCatchUp          bool             `json:"autoCatchUp"`
-	StopWriteImpact      string           `json:"stopWriteImpact,omitempty"`
-	SwitchInstructions   string           `json:"switchInstructions"`
-	RollbackInstructions string           `json:"rollbackInstructions"`
+	Status                  string           `json:"status"`
+	At                      int64            `json:"at"`
+	Error                   string           `json:"error,omitempty"`
+	Verified                bool             `json:"verified"`
+	SourceKind              string           `json:"sourceKind"`
+	SourceType              string           `json:"sourceType"`
+	SourceVersion           string           `json:"sourceVersion"`
+	TargetType              string           `json:"targetType"`
+	TargetLabel             string           `json:"targetLabel"`
+	TargetID                string           `json:"targetId,omitempty"`
+	Excluded                []string         `json:"excluded,omitempty"`
+	Tables                  map[string]int64 `json:"tables,omitempty"`
+	TotalDurationMs         int64            `json:"totalDurationMs"`
+	TargetSwitchDurationMs  int64            `json:"targetSwitchDurationMs"`
+	PeakMemoryBytes         uint64           `json:"peakMemoryBytes"`
+	TempDiskBytes           int64            `json:"tempDiskBytes"`
+	Verification            []string         `json:"verification,omitempty"`
+	SnapshotMigration       bool             `json:"snapshotMigration"`
+	AutoSwitch              bool             `json:"autoSwitch"`
+	AutoCatchUp             bool             `json:"autoCatchUp"`
+	SourceWriteStopMeasured bool             `json:"sourceWriteStopMeasured"`
+	OfflineSwitchRequired   bool             `json:"offlineSwitchRequired"`
+	TargetMayHaveChanged    bool             `json:"targetMayHaveChanged"`
+	StopWriteImpact         string           `json:"stopWriteImpact,omitempty"`
+	SwitchInstructions      string           `json:"switchInstructions"`
+	RollbackInstructions    string           `json:"rollbackInstructions"`
+}
+
+// MigrationConfirmBusy is the structured busy response for a confirmation
+// request. The UI keeps the current preview on this response instead of
+// parsing human-readable error text.
+type MigrationConfirmBusy struct {
+	Busy      bool `json:"busy"`
+	Retryable bool `json:"retryable"`
 }
 
 // MigrationPreflightRequest is built by the API layer only from fixed fields
 // and a controlled upload stream; no server path, DSN or env name is accepted.
 type MigrationPreflightRequest struct {
-	Actor          string
+	ActorID        uint
 	SourceKind     string
 	BackupID       string
 	TargetKind     string
@@ -129,7 +149,7 @@ type MigrationPreflightRequest struct {
 
 type migrationSession struct {
 	ID                 string
-	Actor              string
+	ActorID            uint
 	Options            database.MigrationOptions
 	DataToken          string
 	ExpiresAt          time.Time
@@ -161,11 +181,48 @@ func migrationTargetRoot() string {
 	return filepath.Join(config.GetDBFolderPath(), migrationTargetDirName)
 }
 
+// ensurePrivateDirectory establishes a panel-owned 0700 directory without
+// changing the mode or owner of an existing operator directory and without
+// following symlinks. Only an absent directory is created; an existing path
+// must already be a real directory owned by this user with mode 0700.
 func ensurePrivateDirectory(path string) error {
-	if err := os.MkdirAll(path, 0o700); err != nil {
+	parent := filepath.Dir(path)
+	parentInfo, err := os.Lstat(parent)
+	if os.IsNotExist(err) {
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if !parentInfo.IsDir() || parentInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("private directory parent is not a real directory")
+	}
+	if createdParent, err := os.Lstat(parent); err != nil || !createdParent.IsDir() || createdParent.Mode()&os.ModeSymlink != 0 {
+		return errors.New("private directory parent is not a real directory")
+	}
+
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		if mkErr := os.Mkdir(path, 0o700); mkErr != nil {
+			if !os.IsExist(mkErr) {
+				return mkErr
+			}
+		}
+		info, err = os.Lstat(path)
+	}
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, 0o700)
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errors.New("private path is not a real directory")
+	}
+	if !fileOwnedByCurrentUser(info) {
+		return errors.New("private directory is not owned by the current user")
+	}
+	if info.Mode().Perm() != 0o700 {
+		return errors.New("private directory has unsafe permissions")
+	}
+	return nil
 }
 
 func newMigrationRandomID() (string, error) {
@@ -187,7 +244,12 @@ func removeMigrationWorkDir(dir string) {
 	if dir == "" {
 		return
 	}
-	// Only remove a direct child of the panel-owned migration work root.
+	// Only remove a direct child of the panel-owned migration work root when
+	// it is a real directory owned by this user (never a symlink or target).
+	rootInfo, err := os.Lstat(migrationWorkRoot())
+	if err != nil || rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() || !fileOwnedByCurrentUser(rootInfo) {
+		return
+	}
 	root, err := filepath.Abs(migrationWorkRoot())
 	if err != nil {
 		return
@@ -199,7 +261,90 @@ func removeMigrationWorkDir(dir string) {
 	if filepath.Dir(abs) != root {
 		return
 	}
+	info, err := os.Lstat(abs)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !fileOwnedByCurrentUser(info) {
+		return
+	}
 	_ = os.RemoveAll(abs)
+}
+
+func writeMigrationPreviewMarker(dir string, expiry time.Time) error {
+	path := filepath.Join(dir, migrationPreviewMarkerName)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(strconv.FormatInt(expiry.Unix(), 10)); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// cleanupOrphanMigrationPreviewDirs removes only work directories that prove
+// they belong to this installation and are expired past the grace period.
+// After a process restart the timer map is gone; these markers let the next
+// panel operation clean old snapshots/uploads without touching targets,
+// safety backups, active sessions or unrecognized/unsafe entries.
+func cleanupOrphanMigrationPreviewDirs(now time.Time) {
+	root := migrationWorkRoot()
+	rootInfo, err := os.Lstat(root)
+	if err != nil || rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() || !fileOwnedByCurrentUser(rootInfo) || rootInfo.Mode().Perm() != 0o700 {
+		return
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return
+	}
+	active := map[string]bool{}
+	migrationSessionsMu.Lock()
+	for _, sess := range migrationSessions {
+		if sess.WorkDir != "" {
+			if abs, err := filepath.Abs(sess.WorkDir); err == nil {
+				active[abs] = true
+			}
+		}
+	}
+	migrationSessionsMu.Unlock()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !migrationWorkNameRe.MatchString(entry.Name()) {
+			continue
+		}
+		path := filepath.Join(root, entry.Name())
+		abs, err := filepath.Abs(path)
+		if err != nil || filepath.Dir(abs) != rootAbs || active[abs] {
+			continue
+		}
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !fileOwnedByCurrentUser(info) || info.Mode().Perm() != 0o700 {
+			continue
+		}
+		markerPath := filepath.Join(path, migrationPreviewMarkerName)
+		markerInfo, err := os.Lstat(markerPath)
+		if err != nil || markerInfo.Mode()&os.ModeSymlink != 0 || !markerInfo.Mode().IsRegular() || !fileOwnedByCurrentUser(markerInfo) || markerInfo.Mode().Perm() != 0o600 || markerInfo.Size() <= 0 || markerInfo.Size() > 32 {
+			continue
+		}
+		raw, err := os.ReadFile(markerPath)
+		if err != nil {
+			continue
+		}
+		expiry, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		if err != nil || expiry <= 0 {
+			continue
+		}
+		if now.Unix() > expiry+int64(migrationPreviewOrphanGrace/time.Second) {
+			removeMigrationWorkDir(path)
+		}
+	}
 }
 
 func migrationTargetCapabilities() []MigrationTargetCapability {
@@ -217,8 +362,8 @@ func migrationTargetCapabilities() []MigrationTargetCapability {
 var (
 	migrationURLRe      = regexp.MustCompile(`(?i)postgres(?:ql)?://[^\s"']+`)
 	migrationPasswordRe = regexp.MustCompile(`(?i)\b(password|pass|pwd)=([^\s&"']+)`)
-	migrationUnixPathRe = regexp.MustCompile(`(^|[\s"'(=:])/([^\s"'<>]+)`)
-	migrationWinPathRe  = regexp.MustCompile(`(^|[\s"'(=:])[A-Za-z]:\\[^\s"'<>]+`)
+	migrationUnixPathRe = regexp.MustCompile(`(^|[\s"'(=:>])/([^\s"'<>]+)`)
+	migrationWinPathRe  = regexp.MustCompile(`(^|[\s"'(=:>])[A-Za-z]:\\[^\s"'<>]+`)
 )
 
 func sanitizeMigrationText(message string, redactions ...string) string {
@@ -262,7 +407,7 @@ func sanitizeMigrationError(err error, opts database.MigrationOptions) error {
 		return err
 	}
 	return errors.New(sanitizeMigrationText(err.Error(),
-		opts.Source.DSN, opts.Target.DSN, opts.Source.Path, opts.Target.Path,
+		opts.Source.DSN, opts.Target.DSN, opts.Source.Path, opts.Target.Path, opts.StateDir,
 		config.GetDBFolderPath(), config.GetDBPath(), migrationWorkRoot(), migrationTargetRoot(), managedBackupDir()))
 }
 
@@ -310,28 +455,30 @@ func buildMigrationPreflightView(report *database.MigrationPreflight, sourceKind
 		targetType = targetKind
 	}
 	return &MigrationPreflightView{
-		Valid:                report.Valid && !report.TargetExists && !report.Overwrite,
-		SourceKind:           sourceKind,
-		SourceType:           report.SourceDBType,
-		SourceVersion:        report.SourceSchemaVersion,
-		SourceSizeBytes:      sourceBytes,
-		TargetType:           targetType,
-		TargetLabel:          targetLabel,
-		TargetID:             targetID,
-		TargetExists:         report.TargetExists,
-		Overwrite:            report.Overwrite,
-		Excluded:             copyMigrationExcluded(report.Excluded, excludeOption),
-		Tables:               copyMigrationSourceTables(report.Tables),
-		Conflicts:            conflicts,
-		EstimatedTempBytes:   report.EstimatedTempBytes,
-		IssuedAt:             report.IssuedAt,
-		ExpiresAt:            report.ExpiresAt,
-		SnapshotMigration:    true,
-		AutoSwitch:           false,
-		AutoCatchUp:          false,
-		StopWriteImpact:      migrationStopWriteText,
-		SwitchInstructions:   migrationSwitchText,
-		RollbackInstructions: migrationRollbackText,
+		Valid:                   report.Valid && !report.TargetExists && !report.Overwrite,
+		SourceKind:              sourceKind,
+		SourceType:              report.SourceDBType,
+		SourceVersion:           report.SourceSchemaVersion,
+		SourceSizeBytes:         sourceBytes,
+		TargetType:              targetType,
+		TargetLabel:             targetLabel,
+		TargetID:                targetID,
+		TargetExists:            report.TargetExists,
+		Overwrite:               report.Overwrite,
+		Excluded:                copyMigrationExcluded(report.Excluded, excludeOption),
+		Tables:                  copyMigrationSourceTables(report.Tables),
+		Conflicts:               conflicts,
+		EstimatedTempBytes:      report.EstimatedTempBytes,
+		IssuedAt:                report.IssuedAt,
+		ExpiresAt:               report.ExpiresAt,
+		SnapshotMigration:       true,
+		AutoSwitch:              false,
+		AutoCatchUp:             false,
+		SourceWriteStopMeasured: false,
+		OfflineSwitchRequired:   true,
+		StopWriteImpact:         migrationStopWriteText,
+		SwitchInstructions:      migrationSwitchText,
+		RollbackInstructions:    migrationRollbackText,
 	}
 }
 
@@ -355,51 +502,57 @@ func buildMigrationResultView(sess *migrationSession, raw *database.MigrationRes
 		targetType = sess.TargetType
 	}
 	return &MigrationResultView{
-		Status:               "success",
-		At:                   at,
-		Verified:             raw.Verified,
-		SourceKind:           sess.SourceKind,
-		SourceType:           sess.SourceType,
-		SourceVersion:        sess.SourceVersion,
-		TargetType:           targetType,
-		TargetLabel:          sess.TargetLabel,
-		TargetID:             sess.TargetID,
-		Excluded:             copyMigrationExcluded(excluded, ""),
-		Tables:               copyMigrationSourceTables(tables),
-		TotalDurationMs:      raw.TotalDurationMs,
-		StopWriteDurationMs:  raw.StopWriteDurationMs,
-		PeakMemoryBytes:      raw.PeakMemoryBytes,
-		TempDiskBytes:        raw.TempDiskBytes,
-		Verification:         verification,
-		SnapshotMigration:    true,
-		AutoSwitch:           false,
-		AutoCatchUp:          false,
-		StopWriteImpact:      migrationStopWriteText,
-		SwitchInstructions:   migrationSwitchText,
-		RollbackInstructions: migrationRollbackText,
+		Status:                  "success",
+		At:                      at,
+		Verified:                raw.Verified,
+		SourceKind:              sess.SourceKind,
+		SourceType:              sess.SourceType,
+		SourceVersion:           sess.SourceVersion,
+		TargetType:              targetType,
+		TargetLabel:             sess.TargetLabel,
+		TargetID:                sess.TargetID,
+		Excluded:                copyMigrationExcluded(excluded, ""),
+		Tables:                  copyMigrationSourceTables(tables),
+		TotalDurationMs:         raw.TotalDurationMs,
+		TargetSwitchDurationMs:  raw.TargetSwitchDurationMs,
+		PeakMemoryBytes:         raw.PeakMemoryBytes,
+		TempDiskBytes:           raw.TempDiskBytes,
+		Verification:            verification,
+		SnapshotMigration:       true,
+		AutoSwitch:              false,
+		AutoCatchUp:             false,
+		SourceWriteStopMeasured: raw.SourceWriteStopMeasured,
+		OfflineSwitchRequired:   true,
+		TargetMayHaveChanged:    false,
+		StopWriteImpact:         migrationStopWriteText,
+		SwitchInstructions:      migrationSwitchText,
+		RollbackInstructions:    migrationRollbackText,
 	}
 }
 
 func buildFailedMigrationResultView(sess *migrationSession, at int64, safeError string) *MigrationResultView {
 	return &MigrationResultView{
-		Status:               "failed",
-		At:                   at,
-		Error:                safeError,
-		Verified:             false,
-		SourceKind:           sess.SourceKind,
-		SourceType:           sess.SourceType,
-		SourceVersion:        sess.SourceVersion,
-		TargetType:           sess.TargetType,
-		TargetLabel:          sess.TargetLabel,
-		TargetID:             sess.TargetID,
-		Excluded:             append([]string(nil), sess.Excluded...),
-		Tables:               copyMigrationSourceTables(sess.Tables),
-		SnapshotMigration:    true,
-		AutoSwitch:           false,
-		AutoCatchUp:          false,
-		StopWriteImpact:      migrationStopWriteText,
-		SwitchInstructions:   migrationSwitchText,
-		RollbackInstructions: migrationRollbackText,
+		Status:                  "failed",
+		At:                      at,
+		Error:                   safeError,
+		Verified:                false,
+		SourceKind:              sess.SourceKind,
+		SourceType:              sess.SourceType,
+		SourceVersion:           sess.SourceVersion,
+		TargetType:              sess.TargetType,
+		TargetLabel:             sess.TargetLabel,
+		TargetID:                sess.TargetID,
+		Excluded:                append([]string(nil), sess.Excluded...),
+		Tables:                  copyMigrationSourceTables(sess.Tables),
+		SnapshotMigration:       true,
+		AutoSwitch:              false,
+		AutoCatchUp:             false,
+		SourceWriteStopMeasured: false,
+		OfflineSwitchRequired:   true,
+		TargetMayHaveChanged:    true,
+		StopWriteImpact:         migrationStopWriteText,
+		SwitchInstructions:      migrationSwitchText,
+		RollbackInstructions:    migrationRollbackText,
 	}
 }
 
@@ -420,6 +573,10 @@ func parseLastMigration(values map[string]string) *MigrationResultView {
 	if err := json.Unmarshal([]byte(raw), &view); err != nil || view.Status == "" {
 		return nil
 	}
+	view.OfflineSwitchRequired = true
+	if view.Status == "failed" {
+		view.TargetMayHaveChanged = true
+	}
 	return &view
 }
 
@@ -436,8 +593,8 @@ func conflictContainsStats(excluded []string) bool {
 // backup/upload, runs database.PreflightMigration against a server-chosen
 // empty target, and stores an unpredictable one-time confirmation session.
 func (s *DatabaseAdminService) PreflightMigration(req MigrationPreflightRequest) (*MigrationPreflightView, error) {
-	actor := strings.TrimSpace(req.Actor)
-	if actor == "" {
+	actorID := req.ActorID
+	if actorID == 0 {
 		return nil, errors.New("not authorized")
 	}
 	sourceKind := strings.ToLower(strings.TrimSpace(req.SourceKind))
@@ -469,23 +626,23 @@ func (s *DatabaseAdminService) PreflightMigration(req MigrationPreflightRequest)
 		}
 	}()
 	var sourcePath string
-	switch sourceKind {
-	case migrationSourceSnapshot, migrationSourceUpload:
-		if err := ensurePrivateDirectory(migrationWorkRoot()); err != nil {
-			return nil, errors.New("unable to prepare private migration staging directory")
-		}
-		workID, err := newMigrationRandomID()
-		if err != nil {
-			return nil, errors.New("unable to create migration staging identifier")
-		}
-		workDir = filepath.Join(migrationWorkRoot(), "work-"+workID)
-		if err := os.Mkdir(workDir, 0o700); err != nil {
-			return nil, errors.New("unable to prepare private migration staging directory")
-		}
-		if err := os.Chmod(workDir, 0o700); err != nil {
-			removeMigrationWorkDir(workDir)
-			return nil, errors.New("unable to prepare private migration staging directory")
-		}
+	// Every preview owns a private work directory (source snapshot/upload,
+	// data-layer confirmation state and expiry marker) removed on confirm,
+	// cancel, expiry or proven orphan cleanup.
+	if err := ensurePrivateDirectory(migrationWorkRoot()); err != nil {
+		return nil, errors.New("unable to prepare private migration staging directory")
+	}
+	workID, err := newMigrationRandomID()
+	if err != nil {
+		return nil, errors.New("unable to create migration staging identifier")
+	}
+	workDir = filepath.Join(migrationWorkRoot(), "work-"+workID)
+	if err := os.Mkdir(workDir, 0o700); err != nil {
+		return nil, errors.New("unable to prepare private migration staging directory")
+	}
+	if err := ensurePrivateDirectory(workDir); err != nil {
+		removeMigrationWorkDir(workDir)
+		return nil, errors.New("unable to prepare private migration staging directory")
 	}
 
 	var excludeOption string
@@ -584,7 +741,6 @@ func (s *DatabaseAdminService) PreflightMigration(req MigrationPreflightRequest)
 				SafetyDir: migrationTargetRoot(),
 			}
 		} else {
-			targetID = ""
 			targetLabel = "Configured PostgreSQL target (SUI_MIGRATE_TARGET_DSN)"
 			opts = database.MigrationOptions{
 				Source:  database.MigrationSource{Type: "backup", Path: sourcePath},
@@ -592,6 +748,7 @@ func (s *DatabaseAdminService) PreflightMigration(req MigrationPreflightRequest)
 				Exclude: excludeOption,
 			}
 		}
+		opts.StateDir = filepath.Join(workDir, "state")
 		report, err := database.PreflightMigration(opts)
 		if err != nil {
 			return sanitizeMigrationError(err, opts)
@@ -620,7 +777,7 @@ func (s *DatabaseAdminService) PreflightMigration(req MigrationPreflightRequest)
 		expires := now.Add(ttl)
 		sess := &migrationSession{
 			ID:                 sessionID,
-			Actor:              actor,
+			ActorID:            actorID,
 			Options:            opts,
 			DataToken:          report.ConfirmToken,
 			ExpiresAt:          expires,
@@ -636,6 +793,9 @@ func (s *DatabaseAdminService) PreflightMigration(req MigrationPreflightRequest)
 			Tables:             copyMigrationSourceTables(view.Tables),
 			Excluded:           append([]string(nil), view.Excluded...),
 			EstimatedTempBytes: view.EstimatedTempBytes,
+		}
+		if err := writeMigrationPreviewMarker(workDir, expires); err != nil {
+			return errors.New("unable to record private migration preview expiry")
 		}
 		sess.Timer = time.AfterFunc(ttl, func() { expireMigrationSession(sessionID) })
 		migrationSessionsMu.Lock()
@@ -656,14 +816,14 @@ func (s *DatabaseAdminService) PreflightMigration(req MigrationPreflightRequest)
 	return view, nil
 }
 
-func migrationSessionPrecheck(actor, id string, now time.Time) error {
+func migrationSessionPrecheck(actorID uint, id string, now time.Time) error {
 	migrationSessionsMu.Lock()
 	sess := migrationSessions[id]
 	if sess == nil {
 		migrationSessionsMu.Unlock()
 		return errors.New("unknown or expired migration request")
 	}
-	if sess.Actor != actor {
+	if sess.ActorID != actorID {
 		migrationSessionsMu.Unlock()
 		return errors.New("not authorized for this migration request")
 	}
@@ -680,14 +840,14 @@ func migrationSessionPrecheck(actor, id string, now time.Time) error {
 	return nil
 }
 
-func consumeMigrationSession(actor, id string, now time.Time) (*migrationSession, error) {
+func consumeMigrationSession(actorID uint, id string, now time.Time) (*migrationSession, error) {
 	migrationSessionsMu.Lock()
 	sess := migrationSessions[id]
 	if sess == nil {
 		migrationSessionsMu.Unlock()
 		return nil, errors.New("unknown or expired migration request")
 	}
-	if sess.Actor != actor {
+	if sess.ActorID != actorID {
 		migrationSessionsMu.Unlock()
 		return nil, errors.New("not authorized for this migration request")
 	}
@@ -727,21 +887,21 @@ func expireMigrationSession(id string) {
 // administrator. Busy lock contention leaves the session available for retry;
 // success, failure, cancellation, expiry or a different administrator consume
 // or reject it according to the one-time confirmation rules.
-func (s *DatabaseAdminService) ConfirmMigration(actor, migrationID string) (*MigrationResultView, error) {
-	actor = strings.TrimSpace(actor)
+func (s *DatabaseAdminService) ConfirmMigration(actorID uint, migrationID string) (*MigrationResultView, error) {
 	migrationID = strings.TrimSpace(migrationID)
-	if actor == "" {
+	if actorID == 0 {
 		return nil, errors.New("not authorized")
 	}
 	if migrationID == "" {
 		return nil, errors.New("missing migration confirmation id")
 	}
-	if err := migrationSessionPrecheck(actor, migrationID, s.now()); err != nil {
+	cleanupExpiredMigrationSessions(s.now())
+	if err := migrationSessionPrecheck(actorID, migrationID, s.now()); err != nil {
 		return nil, err
 	}
 	var result *MigrationResultView
 	lockErr := WithDatabaseOperation(func() error {
-		sess, err := consumeMigrationSession(actor, migrationID, s.now())
+		sess, err := consumeMigrationSession(actorID, migrationID, s.now())
 		if err != nil {
 			return err
 		}
@@ -749,22 +909,27 @@ func (s *DatabaseAdminService) ConfirmMigration(actor, migrationID string) (*Mig
 		raw, runErr := database.RunMigration(sess.Options, sess.DataToken)
 		at := s.now().Unix()
 		if runErr != nil {
-			safe := sanitizeMigrationError(runErr, sess.Options).Error()
-			failed := buildFailedMigrationResultView(sess, at, safe)
+			// The data layer's error classification is internal; treat any
+			// execution error conservatively as possibly having changed the
+			// target. Never return raw internal errors to the browser.
+			logger.Warning("migration confirmation execution failed; target must be verified: ",
+				sanitizeMigrationText(runErr.Error(),
+					sess.Options.Source.DSN, sess.Options.Target.DSN, sess.Options.Source.Path, sess.Options.Target.Path, sess.Options.StateDir,
+					config.GetDBFolderPath(), config.GetDBPath(), migrationWorkRoot(), migrationTargetRoot(), managedBackupDir()))
+			failed := buildFailedMigrationResultView(sess, at, migrationExecutionUncertainText)
 			result = failed
 			if pErr := s.persistLastMigration(failed); pErr != nil {
 				logger.Warning("unable to record failed migration result: ", SanitizeDatabaseError(pErr))
 			}
-			return errors.New(safe)
+			return errors.New(migrationExecutionUncertainText)
 		}
 		if raw == nil || !raw.Verified {
-			safe := "migration result was not verified; source was kept unchanged"
-			failed := buildFailedMigrationResultView(sess, at, safe)
+			failed := buildFailedMigrationResultView(sess, at, migrationExecutionUncertainText)
 			result = failed
 			if pErr := s.persistLastMigration(failed); pErr != nil {
 				logger.Warning("unable to record failed migration result: ", SanitizeDatabaseError(pErr))
 			}
-			return errors.New(safe)
+			return errors.New(migrationExecutionUncertainText)
 		}
 		success := buildMigrationResultView(sess, raw, at)
 		result = success
@@ -787,23 +952,23 @@ func (s *DatabaseAdminService) ConfirmMigration(actor, migrationID string) (*Mig
 
 // CancelMigration removes a pending preflight session, deletes its temporary
 // snapshot/upload artifacts and invalidates the one-time confirmation id.
-func (s *DatabaseAdminService) CancelMigration(actor, migrationID string) error {
-	actor = strings.TrimSpace(actor)
+func (s *DatabaseAdminService) CancelMigration(actorID uint, migrationID string) error {
 	migrationID = strings.TrimSpace(migrationID)
-	if actor == "" {
+	if actorID == 0 {
 		return errors.New("not authorized")
 	}
 	if migrationID == "" {
 		return errors.New("missing migration confirmation id")
 	}
 	now := s.now()
+	cleanupExpiredMigrationSessions(now)
 	migrationSessionsMu.Lock()
 	sess := migrationSessions[migrationID]
 	if sess == nil {
 		migrationSessionsMu.Unlock()
 		return errors.New("unknown or expired migration request")
 	}
-	if sess.Actor != actor {
+	if sess.ActorID != actorID {
 		migrationSessionsMu.Unlock()
 		return errors.New("not authorized for this migration request")
 	}
@@ -844,4 +1009,5 @@ func cleanupExpiredMigrationSessions(now time.Time) {
 	for _, sess := range expired {
 		removeMigrationWorkDir(sess.WorkDir)
 	}
+	cleanupOrphanMigrationPreviewDirs(now)
 }

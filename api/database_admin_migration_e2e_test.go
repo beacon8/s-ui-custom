@@ -148,6 +148,9 @@ func TestDatabaseAdminMigrationAPITokenFlowAndPermissions(t *testing.T) {
 	if view.Tables["clients"] != 1 || view.Tables["stats"] != 1 || view.SourceSizeBytes <= 0 || view.ExpiresAt <= view.IssuedAt {
 		t.Fatalf("preflight counts/size/expiry = %+v", view)
 	}
+	if view.SourceWriteStopMeasured || !view.OfflineSwitchRequired {
+		t.Fatalf("preflight stop-write flags = %+v", view)
+	}
 	if view.StopWriteImpact == "" || view.SwitchInstructions == "" || view.RollbackInstructions == "" {
 		t.Fatal("missing stop-write/switch/rollback guidance")
 	}
@@ -195,8 +198,10 @@ func TestDatabaseAdminMigrationAPITokenFlowAndPermissions(t *testing.T) {
 	}()
 	<-started
 	_, busyConfirm, _ := postAdminJSON(t, client, srv.URL, token, "databaseMigrationConfirm", url.Values{"migrationId": {view.MigrationID}})
-	if busyConfirm.Success || !strings.Contains(busyConfirm.Msg, "another database operation is in progress") {
-		t.Fatalf("busy confirm = %+v", busyConfirm)
+	var busyObj service.MigrationConfirmBusy
+	decodeAdminObj(t, busyConfirm, &busyObj)
+	if busyConfirm.Success || !busyObj.Busy || !busyObj.Retryable {
+		t.Fatalf("busy confirm = %+v obj=%+v", busyConfirm, busyObj)
 	}
 	close(release)
 	if err := <-holderDone; err != nil {
@@ -209,7 +214,8 @@ func TestDatabaseAdminMigrationAPITokenFlowAndPermissions(t *testing.T) {
 	}
 	var result service.MigrationResultView
 	decodeAdminObj(t, confirmMsg, &result)
-	if result.Status != "success" || !result.Verified || result.TargetID != view.TargetID || !result.SnapshotMigration || result.AutoSwitch || result.AutoCatchUp {
+	if result.Status != "success" || !result.Verified || result.TargetID != view.TargetID || !result.SnapshotMigration || result.AutoSwitch || result.AutoCatchUp ||
+		result.SourceWriteStopMeasured || !result.OfflineSwitchRequired || result.TargetMayHaveChanged || result.TargetSwitchDurationMs < 0 {
 		t.Fatalf("confirm result = %+v", result)
 	}
 	for _, forbidden := range []string{config.GetDBFolderPath(), "migration-targets", "targetDisplay", "safetyBackup", "confirmToken", "postgres://"} {
@@ -471,7 +477,7 @@ func TestDatabaseAdminMigrationPanelSessionFlow(t *testing.T) {
 	}
 	var result service.MigrationResultView
 	decodeAdminObj(t, confirmMsg, &result)
-	if !result.Verified || result.TargetID != view.TargetID {
+	if !result.Verified || result.TargetID != view.TargetID || result.TargetMayHaveChanged || result.SourceWriteStopMeasured || !result.OfflineSwitchRequired {
 		t.Fatalf("session confirm result = %+v", result)
 	}
 	clients, stats, usage, totals := targetSQLiteCounts(t, view.TargetID)

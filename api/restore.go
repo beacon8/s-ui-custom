@@ -18,6 +18,7 @@ import (
 
 type pendingRestore struct {
 	path     string
+	actorID  uint
 	manifest database.BackupManifest
 	expires  time.Time
 	timer    *time.Timer
@@ -80,7 +81,8 @@ type restorePreviewResponse struct {
 // returns its manifest/scope without touching the live database. The caller
 // confirms with RestoreConfirm using the returned upload id.
 func (a *ApiService) RestorePreview(c *gin.Context) {
-	if _, ok := requireDatabaseAdmin(c); !ok {
+	identity, ok := requireDatabaseAdmin(c)
+	if !ok {
 		return
 	}
 	file, _, err := c.Request.FormFile("backup")
@@ -144,6 +146,7 @@ func (a *ApiService) RestorePreview(c *gin.Context) {
 	cleanupPendingRestores()
 	entry := pendingRestore{
 		path:     tmpPath,
+		actorID:  identity.ID,
 		manifest: *manifest,
 		expires:  time.Now().Add(pendingRestoreTTL),
 	}
@@ -159,7 +162,8 @@ func (a *ApiService) RestorePreview(c *gin.Context) {
 // RestoreConfirm restores the previously previewed upload after writing a
 // safety backup, inside one transaction with staging tables.
 func (a *ApiService) RestoreConfirm(c *gin.Context) {
-	if _, ok := requireDatabaseAdmin(c); !ok {
+	identity, ok := requireDatabaseAdmin(c)
+	if !ok {
 		return
 	}
 	uploadID := c.PostForm("uploadId")
@@ -179,6 +183,10 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		cleanupPendingRestores()
 		pendingRestoreMu.Lock()
 		pending, ok := pendingRestores[uploadID]
+		if ok && pending.actorID != identity.ID {
+			pendingRestoreMu.Unlock()
+			return common.NewError("not authorized for this restore request")
+		}
 		if ok {
 			if pending.timer != nil {
 				pending.timer.Stop()

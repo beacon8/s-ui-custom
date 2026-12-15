@@ -16,12 +16,22 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// databaseAdminIdentity is the authenticated panel user resolved from the
+// existing session/token username to its current stable users.id row. The
+// browser never supplies the id; deleting and recreating the same username
+// produces a different id, so old previews cannot be taken over.
+type databaseAdminIdentity struct {
+	ID       uint
+	Username string
+}
+
 // requireDatabaseAdmin verifies both that the request authenticated and that
-// the authenticated username still exists as a panel user. Token validation
-// happens in checkToken; session validation in checkLogin. This extra check
-// rejects a cached token/session whose user row was deleted, and gives the
+// the authenticated username still exists as a panel user, returning the
+// current stable user id. Token validation happens in checkToken; session
+// validation in checkLogin. This extra check rejects a cached token/session
+// whose user row was deleted or rebuilt under the same username, and gives
 // database-management actions a single real authorization gate.
-func requireDatabaseAdmin(c *gin.Context) (string, bool) {
+func requireDatabaseAdmin(c *gin.Context) (databaseAdminIdentity, bool) {
 	actor := ""
 	if value, ok := c.Get(tokenUserKey); ok {
 		actor, _ = value.(string)
@@ -32,19 +42,19 @@ func requireDatabaseAdmin(c *gin.Context) (string, bool) {
 	actor = strings.TrimSpace(actor)
 	if actor == "" {
 		c.AbortWithStatusJSON(http.StatusForbidden, Msg{Success: false, Msg: "not authorized"})
-		return "", false
+		return databaseAdminIdentity{}, false
 	}
 	db := database.GetDB()
 	if db == nil {
 		c.AbortWithStatusJSON(http.StatusForbidden, Msg{Success: false, Msg: "not authorized"})
-		return "", false
+		return databaseAdminIdentity{}, false
 	}
-	var count int64
-	if err := db.Model(&model.User{}).Where("username = ?", actor).Count(&count).Error; err != nil || count == 0 {
+	var user model.User
+	if err := db.Model(&model.User{}).Select("id", "username").Where("username = ?", actor).Order("id ASC").First(&user).Error; err != nil || user.Id == 0 {
 		c.AbortWithStatusJSON(http.StatusForbidden, Msg{Success: false, Msg: "not authorized"})
-		return "", false
+		return databaseAdminIdentity{}, false
 	}
-	return actor, true
+	return databaseAdminIdentity{ID: user.Id, Username: user.Username}, true
 }
 
 func databaseAdminError(c *gin.Context, err error) {
@@ -146,7 +156,7 @@ func (a *ApiService) DownloadManagedBackup(c *gin.Context) {
 // one-time confirmation id. Raw database reports, paths, DSNs and confirm
 // tokens never leave the server.
 func (a *ApiService) DatabaseMigrationPreflight(c *gin.Context) {
-	actor, ok := requireDatabaseAdmin(c)
+	identity, ok := requireDatabaseAdmin(c)
 	if !ok {
 		return
 	}
@@ -170,7 +180,7 @@ func (a *ApiService) DatabaseMigrationPreflight(c *gin.Context) {
 		includeHistory = parsed
 	}
 	req := service.MigrationPreflightRequest{
-		Actor:          actor,
+		ActorID:        identity.ID,
 		SourceKind:     sourceKind,
 		BackupID:       backupID,
 		TargetKind:     targetKind,
@@ -194,7 +204,7 @@ func (a *ApiService) DatabaseMigrationPreflight(c *gin.Context) {
 }
 
 func (a *ApiService) DatabaseMigrationConfirm(c *gin.Context) {
-	actor, ok := requireDatabaseAdmin(c)
+	identity, ok := requireDatabaseAdmin(c)
 	if !ok {
 		return
 	}
@@ -210,14 +220,14 @@ func (a *ApiService) DatabaseMigrationConfirm(c *gin.Context) {
 		jsonMsg(c, "", common.NewError("missing migrationId"))
 		return
 	}
-	result, err := (&service.DatabaseAdminService{}).ConfirmMigration(actor, migrationID)
+	result, err := (&service.DatabaseAdminService{}).ConfirmMigration(identity.ID, migrationID)
 	if err != nil {
 		if result != nil {
 			jsonMsgObj(c, "", result, errors.New(service.SanitizeDatabaseError(err)))
 			return
 		}
 		if errors.Is(err, service.ErrDatabaseOperationInProgress) {
-			jsonMsg(c, "", err)
+			jsonMsgObj(c, "", service.MigrationConfirmBusy{Busy: true, Retryable: true}, err)
 			return
 		}
 		databaseAdminError(c, err)
@@ -227,7 +237,7 @@ func (a *ApiService) DatabaseMigrationConfirm(c *gin.Context) {
 }
 
 func (a *ApiService) DatabaseMigrationCancel(c *gin.Context) {
-	actor, ok := requireDatabaseAdmin(c)
+	identity, ok := requireDatabaseAdmin(c)
 	if !ok {
 		return
 	}
@@ -243,7 +253,7 @@ func (a *ApiService) DatabaseMigrationCancel(c *gin.Context) {
 		jsonMsg(c, "", common.NewError("missing migrationId"))
 		return
 	}
-	if err := (&service.DatabaseAdminService{}).CancelMigration(actor, migrationID); err != nil {
+	if err := (&service.DatabaseAdminService{}).CancelMigration(identity.ID, migrationID); err != nil {
 		databaseAdminError(c, err)
 		return
 	}
