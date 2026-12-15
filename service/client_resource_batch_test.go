@@ -80,7 +80,7 @@ func TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency(t *testing.T) {
 		clientSelections.mu.Unlock()
 		t.Cleanup(InvalidateClientSelections)
 		db := clientPageSetup(t)
-		in1, in2, out1, out2 := seedBatchFixtures(t, db)
+		in1, in2, out1, _ := seedBatchFixtures(t, db)
 		svc := &ClientResourceService{}
 		now := time.Now().Unix()
 		c1 := seedBatchClient(t, db, "batch-a", "g1", now+10*86400, 10*(1<<30), []uint{in1.Id})
@@ -334,7 +334,6 @@ func TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency(t *testing.T) {
 			t.Fatalf("delete selection left %d clients want c1 only", stillCount)
 		}
 		db.First(&stillCount, c1.Id)
-		_ = out2
 	})
 }
 

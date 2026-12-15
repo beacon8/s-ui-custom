@@ -171,7 +171,7 @@ func freezeClientSelectionIDs(db *gorm.DB, filter ClientPageFilter, nowMs int64)
 	return ids, nil
 }
 
-func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, actor string) (*ClientSelectionResult, *ClientResourceError) {
+func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, _ string) (*ClientSelectionResult, *ClientResourceError) {
 	db := database.GetDB()
 	norm, ce := normalizeClientPageFilter(filter)
 	if ce != nil {
@@ -234,7 +234,6 @@ func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, act
 	}
 	s.byID[selectionID] = snap
 	s.totalIDs += len(ids)
-	_ = actor
 	return &ClientSelectionResult{SelectionID: selectionID, Count: len(ids), ExpiresAt: snap.expiresAt}, nil
 }
 

@@ -3,7 +3,6 @@ package service
 import (
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"testing"
 	"time"
 
@@ -92,10 +91,6 @@ func TestClientSelectionGroupsAndOptionsGroupCursor(t *testing.T) {
 		cursor := ""
 		seen := map[string]bool{}
 		for i := 0; i < 10; i++ {
-			req := "kind=group&limit=1"
-			if cursor != "" {
-				req += "&cursor=" + url.QueryEscape(cursor)
-			}
 			opts, ce := svc.ClientOptions("group", "", 1, cursor, "")
 			if ce != nil {
 				t.Fatalf("group options page %d: %+v", i, ce)
@@ -113,10 +108,6 @@ func TestClientSelectionGroupsAndOptionsGroupCursor(t *testing.T) {
 				if item.Label != v {
 					t.Fatalf("group option label %q != value %q", item.Label, v)
 				}
-			}
-			if cursor != "" {
-				// keep request deterministic even though API parsing is via params
-				_ = req
 			}
 			cursor = opts.NextCursor
 			if cursor == "" {

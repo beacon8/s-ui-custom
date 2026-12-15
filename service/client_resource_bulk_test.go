@@ -87,11 +87,6 @@ func TestLegacyBulkEditPartialUsesSetSQLAndPreservesSemantics(t *testing.T) {
 		if updated.MaxConns != 1000 || updated.UpMbps != 8 {
 			t.Fatalf("bulk set update not applied: %+v", updated)
 		}
-		var untouched model.Client
-		if err := db.Create(&model.Client{Name: "bulk-untouched", Enable: true, Config: json.RawMessage(`{}`)}).Error; err != nil {
-			t.Fatal(err)
-		}
-		db.Where("name = ?", "bulk-untouched").First(&untouched)
 
 		// Duplicate ids collapse; missing id fails whole batch without writes.
 		before := reload(t, db, ids1000[0])
@@ -175,7 +170,6 @@ func TestLegacyBulkEditPartialUsesSetSQLAndPreservesSemantics(t *testing.T) {
 		if concurrent.UpMbps != 17 || concurrent.Remark != "concurrent-single" {
 			t.Fatalf("concurrent writes lost a field: %+v", concurrent)
 		}
-		_ = untouched
 	})
 }
 
@@ -183,70 +177,71 @@ func TestLegacyBulkEditPartialConcurrentDeleteAndOverflow(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		db := clientPageSetup(t)
 		seedBatchFixtures(t, db)
-		svc := &ClientResourceService{}
+		isPG := db.Dialector.Name() == "postgres"
 		a := seedBatchClient(t, db, "legacy-race-a", "lr", 0, 0, nil)
 		b := seedBatchClient(t, db, "legacy-race-b", "lr", 0, 0, nil)
+		t.Cleanup(func() {
+			clientLegacyBulkAfterVerifyHook = nil
+			clientTargetVerifyBeforeQueryHook = nil
+		})
 
-		// Case A: a concurrent delete commits between the old bare Pluck check
-		// and the UPDATE. Without row locking the legacy path returned success
-		// while silently skipping the deleted row; with lockAndVerify the delete
-		// must wait for commit (or the whole batch fails if it committed first).
-		completedDuringHook := false
+		// Case A: concurrent delete starts while the legacy bulk holds the
+		// verified/locked rows. It must block until the batch commits; if it
+		// somehow commits first the batch must fail whole with no partial write.
+		deleteStarted := false
+		deleteCompleted := false
+		var deleteErr error
+		deleteDone := make(chan error, 1)
 		clientLegacyBulkAfterVerifyHook = func() {
-			done := make(chan error, 1)
+			deleteStarted = true
 			go func() {
 				tx := db.Begin()
 				if tx.Error != nil {
-					done <- tx.Error
+					deleteDone <- tx.Error
 					return
 				}
 				if err := tx.Where("id = ?", b.Id).Delete(&model.Client{}).Error; err != nil {
 					tx.Rollback()
-					done <- err
+					deleteDone <- err
 					return
 				}
-				done <- tx.Commit().Error
+				deleteDone <- tx.Commit().Error
 			}()
 			select {
-			case <-done:
-				completedDuringHook = true
-			case <-time.After(150 * time.Millisecond):
+			case err := <-deleteDone:
+				deleteCompleted = true
+				deleteErr = err
+			case <-time.After(250 * time.Millisecond):
 			}
 		}
-		t.Cleanup(func() { clientLegacyBulkAfterVerifyHook = nil })
 		err := bulkPartialUpdate(t, db, []uint{b.Id, a.Id}, map[string]any{"maxConns": 11})
 		clientLegacyBulkAfterVerifyHook = nil
-		if completedDuringHook && err == nil {
+		if deleteCompleted && err == nil {
 			t.Fatalf("concurrent delete completed before legacy bulk UPDATE but batch reported success")
 		}
 		if err != nil {
-			// If the delete won first, the batch must fail as a whole and leave
-			// no partial update on the surviving client.
 			if !strings.Contains(err.Error(), "no longer exists") {
 				t.Fatalf("delete-first error = %v", err)
 			}
 			if reload(t, db, a.Id).MaxConns == 11 {
 				t.Fatalf("failed legacy bulk partially updated a")
 			}
-		} else {
-			// Batch won the lock; its update committed before the waiting delete.
-			if got := reload(t, db, a.Id); got.MaxConns != 11 {
-				t.Fatalf("lock-first legacy bulk did not update a: %+v", got)
+		} else if got := reload(t, db, a.Id); got.MaxConns != 11 {
+			t.Fatalf("lock-first legacy bulk did not update a: %+v", got)
+		}
+		if deleteStarted && !deleteCompleted {
+			select {
+			case deleteErr = <-deleteDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("concurrent delete did not finish after legacy bulk commit")
 			}
 		}
-		// Wait briefly for any blocked delete to finish before continuing.
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			var count int64
-			db.Model(&model.Client{}).Where("id = ?", b.Id).Count(&count)
-			if count == 0 {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
+		if deleteStarted && deleteErr != nil {
+			t.Fatalf("concurrent delete error: %v", deleteErr)
 		}
 
-		// Case B: delete commits before the legacy bulk starts; whole batch
-		// fails with the legacy missing-client hint and no partial update.
+		// Case B: delete commits while the legacy bulk is waiting to verify/lock
+		// the target rows; whole batch fails with the legacy missing-client hint.
 		c := seedBatchClient(t, db, "legacy-race-c", "lr", 0, 0, nil)
 		d := seedBatchClient(t, db, "legacy-race-d", "lr", 0, 0, nil)
 		delTx := db.Begin()
@@ -258,14 +253,39 @@ func TestLegacyBulkEditPartialConcurrentDeleteAndOverflow(t *testing.T) {
 			t.Fatal(err)
 		}
 		batchDone := make(chan error, 1)
-		go func() {
-			batchDone <- bulkPartialUpdate(t, db, []uint{c.Id, d.Id}, map[string]any{"maxConns": 22})
-		}()
-		time.Sleep(100 * time.Millisecond)
+		if isPG {
+			verifyEntered := make(chan struct{})
+			var once sync.Once
+			clientTargetVerifyBeforeQueryHook = func() { once.Do(func() { close(verifyEntered) }) }
+			go func() {
+				batchDone <- bulkPartialUpdate(t, db, []uint{c.Id, d.Id}, map[string]any{"maxConns": 22})
+			}()
+			select {
+			case <-verifyEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("legacy bulk did not reach target verification")
+			}
+		} else {
+			started := make(chan struct{})
+			go func() {
+				close(started)
+				batchDone <- bulkPartialUpdate(t, db, []uint{c.Id, d.Id}, map[string]any{"maxConns": 22})
+			}()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("legacy bulk goroutine did not start")
+			}
+		}
 		if err := delTx.Commit().Error; err != nil {
 			t.Fatal(err)
 		}
-		err = <-batchDone
+		select {
+		case err = <-batchDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("legacy bulk did not finish after concurrent delete commit")
+		}
+		clientTargetVerifyBeforeQueryHook = nil
 		if err == nil || !strings.Contains(err.Error(), "no longer exists") || !strings.Contains(err.Error(), fmt.Sprint(d.Id)) {
 			t.Fatalf("delete-first legacy bulk error = %v", err)
 		}
@@ -309,6 +329,5 @@ func TestLegacyBulkEditPartialConcurrentDeleteAndOverflow(t *testing.T) {
 		if gotPerm.Expiry != 0 || gotPerm.Volume != 0 {
 			t.Fatalf("legacy negative increments changed permanent client: %+v", gotPerm)
 		}
-		_ = svc
 	})
 }

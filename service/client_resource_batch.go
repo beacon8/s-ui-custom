@@ -17,6 +17,18 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// clientBatchCreateAfterNameCheckHook is a test seam between batch-create
+// name validation and inserts.
+var clientBatchCreateAfterNameCheckHook func()
+
+// clientBatchBeforeNameLockHook is a test seam before batch-create acquires
+// the shared name lock.
+var clientBatchBeforeNameLockHook func()
+
+// clientTargetVerifyBeforeQueryHook is a test seam before the lock/verify query
+// in lockAndVerifyClientTargets.
+var clientTargetVerifyBeforeQueryHook func()
+
 // clientBatchAfterVerifyHook is a test seam for the gap between target
 // verification/locking and the first write.
 var clientBatchAfterVerifyHook func()
@@ -225,21 +237,15 @@ func parseBatchPatchFields(params map[string]json.RawMessage, allowed map[string
 		fields["inbounds"] = true
 	}
 	if _, ok := params["addInbounds"]; ok {
-		raw := params["addInbounds"]
-		ids, ce := parseStrictNonEmptyInboundOp("addInbounds", raw)
-		if ce != nil {
+		if _, ce := parseStrictNonEmptyInboundOp("addInbounds", params["addInbounds"]); ce != nil {
 			return nil, nil, ce
 		}
-		_ = ids
 		fields["addInbounds"] = true
 	}
 	if _, ok := params["removeInbounds"]; ok {
-		raw := params["removeInbounds"]
-		ids, ce := parseStrictNonEmptyInboundOp("removeInbounds", raw)
-		if ce != nil {
+		if _, ce := parseStrictNonEmptyInboundOp("removeInbounds", params["removeInbounds"]); ce != nil {
 			return nil, nil, ce
 		}
-		_ = ids
 		fields["removeInbounds"] = true
 	}
 	if dynSets, ce := parseBatchDynamicRule(params, prefix); ce != nil {
@@ -378,7 +384,7 @@ func loadClientInboundRows(tx *gorm.DB, clientIDs []uint) (map[uint][]model.Clie
 	return result, nil
 }
 
-func applyBatchInbounds(tx *gorm.DB, ids []uint, params map[string]json.RawMessage, allowed bool) (map[uint]bool, map[uint]bool, *ClientResourceError) {
+func applyBatchInbounds(tx *gorm.DB, ids []uint, params map[string]json.RawMessage) (map[uint]bool, map[uint]bool, *ClientResourceError) {
 	changedSet := map[uint]bool{}
 	affected := map[uint]bool{}
 	if raw, ok := params["inbounds"]; ok {
@@ -552,7 +558,6 @@ func applyBatchInbounds(tx *gorm.DB, ids []uint, params map[string]json.RawMessa
 		}
 		return changedSet, affected, nil
 	}
-	_ = allowed
 	return changedSet, affected, nil
 }
 
@@ -631,6 +636,15 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 		return nil, ce
 	}
 	hash := clientRequestHash("batch", 0, action, canonicalTarget, canonicalParams)
+	if stored, found, ce := replayClientIdempotencyIfExists(db, actorID, key, hash); ce != nil {
+		return nil, ce
+	} else if found {
+		var replay ClientBatchResult
+		if err := json.Unmarshal(stored, &replay); err != nil {
+			return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
+		}
+		return &replay, nil
+	}
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, clientDBError("begin batch", tx.Error)
@@ -726,6 +740,12 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 		}
 		// Batch existence checks: names, inbounds and outbounds in one query set
 		// each, never per item.
+		if clientBatchBeforeNameLockHook != nil {
+			clientBatchBeforeNameLockHook()
+		}
+		if err := LockClientName(tx, ""); err != nil {
+			return nil, clientDBError("name lock", err)
+		}
 		names := make([]string, 0, len(clients))
 		for _, client := range clients {
 			names = append(names, client.Name)
@@ -742,6 +762,9 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			if len(existing) > 0 {
 				return nil, &ClientResourceError{Code: "NAME_CONFLICT", Field: "items", Message: "one or more client names are already in use"}
 			}
+		}
+		if clientBatchCreateAfterNameCheckHook != nil {
+			clientBatchCreateAfterNameCheckHook()
 		}
 		if ce := validateClientInboundAccess(tx, allInboundIDs); ce != nil {
 			return nil, ce
@@ -845,7 +868,7 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			apply := clientApplyFor(clientFieldNamesFromBoolMap(patchFields))
 			affected := map[uint]bool{}
 			if patchFields["inbounds"] || patchFields["addInbounds"] || patchFields["removeInbounds"] {
-				inbChanged, affectedIn, ce := applyBatchInbounds(tx, targetIDs, params, true)
+				inbChanged, affectedIn, ce := applyBatchInbounds(tx, targetIDs, params)
 				if ce != nil {
 					return nil, ce
 				}
@@ -998,6 +1021,9 @@ func clientFieldNamesFromBoolMap(m map[string]bool) []string {
 }
 
 func lockAndVerifyClientTargets(tx *gorm.DB, ids []uint) *ClientResourceError {
+	if clientTargetVerifyBeforeQueryHook != nil {
+		clientTargetVerifyBeforeQueryHook()
+	}
 	missing := make([]uint, 0, 8)
 	missingCount := 0
 	for start := 0; start < len(ids); start += dataQueryChunk {

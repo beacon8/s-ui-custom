@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,8 +33,10 @@ type ClientWriteResult struct {
 
 // Test seams for lock-order and name coordination regressions.
 var clientSingleAfterLoadHook func()
-var clientSingleNameRaceHook func()
 var clientSingleAfterNameCheckHook func()
+var clientSingleBeforeRowLockHook func()
+var clientActionBeforeRowLockHook func()
+var clientSingleBeforeNameLockHook func()
 
 var clientMutableFields = map[string]bool{
 	"enable": true, "name": true, "config": true, "inbounds": true, "links": true,
@@ -53,19 +54,21 @@ var clientMetadataFields = map[string]bool{
 	"delayStart": true, "autoReset": true, "resetDays": true, "nextReset": true,
 }
 
-// LockClientName serializes name validation/writes for PostgreSQL, where no
-// unique index exists on clients.name. It uses a transaction-scoped advisory
-// lock keyed by the trimmed name. Old import/05 write paths still need to call
-// this shared helper (or a shared name coordination mechanism) before their
-// own validate+write; this commit only wires the new resource create/patch
-// paths and does not add a schema unique index.
-func LockClientName(tx *gorm.DB, name string) error {
+const clientNameWriteLockKey int64 = 7283940011223344
+
+// LockClientName serializes new-API name validation/writes for PostgreSQL
+// with one dedicated transaction-scoped advisory lock (not one per name and
+// not a lock on all client writes). Options/no-op on SQLite, whose immediate
+// transaction already serializes writers. Callers must take it before name
+// validation; lock order is client row lock (when renaming) then this name
+// lock, while create paths take it before inserting new rows. Old Save/import
+// and 05 paths still need this same helper (or shared name coordination) wired
+// in integration; no schema unique index is added here.
+func LockClientName(tx *gorm.DB, _ string) error {
 	if tx.Dialector.Name() != "postgres" {
 		return nil
 	}
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(strings.TrimSpace(name)))
-	return tx.Exec("SELECT pg_advisory_xact_lock(?)", int64(h.Sum64())).Error
+	return tx.Exec("SELECT pg_advisory_xact_lock(?)", clientNameWriteLockKey).Error
 }
 
 func lockClientResourceRow(tx *gorm.DB, id uint, columns ...string) (*model.Client, error) {
@@ -399,11 +402,10 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 		return nil, ce
 	}
 	db := database.GetDB()
-	actorID, canonicalActor, ce := clientResourceActor(db, actor)
+	_, canonicalActor, ce := clientResourceActor(db, actor)
 	if ce != nil {
 		return nil, ce
 	}
-	_ = actorID
 	clientPtr, inbounds, outboundID, provided, ce := parseCreateClientFields(fields)
 	if ce != nil {
 		return nil, ce
@@ -419,11 +421,11 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 			tx.Rollback()
 		}
 	}()
-	if clientSingleNameRaceHook != nil {
-		clientSingleNameRaceHook()
-	}
 	if ce := validateClientInboundAccess(tx, inbounds); ce != nil {
 		return nil, ce
+	}
+	if clientSingleBeforeNameLockHook != nil {
+		clientSingleBeforeNameLockHook()
 	}
 	if err := LockClientName(tx, client.Name); err != nil {
 		return nil, clientDBError("name lock", err)
@@ -686,7 +688,6 @@ func parseCreateClientFields(fields map[string]json.RawMessage) (*model.Client, 
 			outboundID = &v
 		}
 	}
-	_ = provided
 	if strings.TrimSpace(client.UUID) == "" {
 		client.UUID = util.NewUUID()
 	}
@@ -803,6 +804,9 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 			tx.Rollback()
 		}
 	}()
+	if clientSingleBeforeRowLockHook != nil {
+		clientSingleBeforeRowLockHook()
+	}
 	clientPtr, err := lockClientResourceRow(tx, id)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -841,8 +845,8 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 		if e != nil {
 			return nil, e
 		}
-		if clientSingleNameRaceHook != nil {
-			clientSingleNameRaceHook()
+		if clientSingleBeforeNameLockHook != nil {
+			clientSingleBeforeNameLockHook()
 		}
 		if err := LockClientName(tx, v); err != nil {
 			return nil, clientDBError("name lock", err)
@@ -1098,7 +1102,6 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 		}
 	}
 	if ce := validateClientRates(&candidate); ce != nil {
-		_ = ce
 		if strings.Contains(ce.Error(), "upMbps") {
 			return nil, clientFieldErr("INVALID_FIELD", "upMbps", ce.Error())
 		}
@@ -1214,6 +1217,9 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 			tx.Rollback()
 		}
 	}()
+	if clientSingleBeforeRowLockHook != nil {
+		clientSingleBeforeRowLockHook()
+	}
 	clientPtr, err := lockClientResourceRow(tx, id, "id", "name")
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1347,6 +1353,15 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 		return nil, ce
 	}
 	hash := clientRequestHash("action", id, action, nil, canonicalParams)
+	if stored, found, ce := replayClientIdempotencyIfExists(db, actorID, key, hash); ce != nil {
+		return nil, ce
+	} else if found {
+		var replay ClientWriteResult
+		if err := json.Unmarshal(stored, &replay); err != nil {
+			return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
+		}
+		return &replay, nil
+	}
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, clientDBError("begin action", tx.Error)
@@ -1397,6 +1412,9 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	}
 	if len(params) != 0 {
 		return nil, clientFieldErr("INVALID_PARAMS", "params", action+" params must be {}")
+	}
+	if clientActionBeforeRowLockHook != nil {
+		clientActionBeforeRowLockHook()
 	}
 	clientPtr, err := lockClientResourceRow(tx, id)
 	if err != nil {

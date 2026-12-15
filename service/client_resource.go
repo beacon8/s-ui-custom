@@ -9,7 +9,6 @@ import (
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
-	"github.com/alireza0/s-ui/util/common"
 
 	"gorm.io/gorm"
 )
@@ -43,21 +42,6 @@ func clientDBError(op string, err error) *ClientResourceError {
 		logger.Error("client resource ", op, " failed: ", err)
 	}
 	return clientErr("DB_ERROR", "database operation failed; no changes were committed")
-}
-
-func asClientError(err error) *ClientResourceError {
-	if err == nil {
-		return nil
-	}
-	var ce *ClientResourceError
-	if errors.As(err, &ce) {
-		return ce
-	}
-	var cePtr *ClientResourceError
-	if errors.As(err, &cePtr) && cePtr != nil {
-		return cePtr
-	}
-	return nil
 }
 
 // clientResourceActor resolves the authenticated username to the stable user
@@ -104,16 +88,4 @@ func encodeAuditObj(v any) json.RawMessage {
 		return json.RawMessage(`{}`)
 	}
 	return raw
-}
-
-func safeFieldName(field string) string {
-	if len(field) > 64 {
-		return field[:64]
-	}
-	return field
-}
-
-// Note: helper guards against accidentally returning a nil error as success.
-func clientCommonError(msg string) error {
-	return common.NewError(msg)
 }

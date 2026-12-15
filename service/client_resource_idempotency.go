@@ -86,6 +86,21 @@ func clientIdempotencyReplay(row *model.ClientIdempotency, hash string) (json.Ra
 	return json.RawMessage(row.Result), nil
 }
 
+func replayClientIdempotencyIfExists(db *gorm.DB, actorID uint, key, hash string) (json.RawMessage, bool, *ClientResourceError) {
+	row, err := findClientIdempotency(db, actorID, key)
+	if err != nil {
+		return nil, false, clientDBError("idempotency replay lookup", err)
+	}
+	if row == nil {
+		return nil, false, nil
+	}
+	stored, ce := clientIdempotencyReplay(row, hash)
+	if ce != nil {
+		return nil, true, ce
+	}
+	return stored, true, nil
+}
+
 func clientIdempotencyConflictResolve(db *gorm.DB, actorID uint, key, hash string) (json.RawMessage, bool, *ClientResourceError) {
 	row, err := findClientIdempotency(db, actorID, key)
 	if err != nil {

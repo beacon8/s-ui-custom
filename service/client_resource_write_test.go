@@ -247,12 +247,9 @@ func TestClientSingleCreatePatchDeleteAndActions(t *testing.T) {
 		cfg["route"] = json.RawMessage(`{"final":"direct","rules":[{"action":"sniff"},{"action":"route","outbound":"write-out-a"}]}`)
 		encoded, _ = json.Marshal(cfg)
 		db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encoded))
-		manualOut := &model.Outbound{Type: "socks", Tag: "write-out-c", Options: json.RawMessage(`{"server":"198.51.100.34","server_port":1080}`)}
-		db.Create(manualOut)
 		if _, ce := svc.CreateClient(json.RawMessage(fmt.Sprintf(`{"name":"manual-conflict","outboundId":%d}`, managed.Id)), "admin"); ce == nil || ce.Code != "OUTBOUND_CONFLICT" {
 			t.Fatalf("manual rule binding conflict = %+v", ce)
 		}
-		_ = manualOut
 
 		// Concurrent different-field patches both survive.
 		var wg sync.WaitGroup
