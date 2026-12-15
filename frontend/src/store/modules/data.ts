@@ -3,7 +3,7 @@ import { defineStore } from 'pinia'
 import { push } from 'notivue'
 import { i18n } from '@/locales'
 import { Inbound } from '@/types/inbounds'
-import { Client } from '@/types/clients'
+import { Client, type ClientBootstrap } from '@/types/clients'
 import { Outbound } from '@/types/outbounds'
 import { Srv } from '@/types/services'
 import { Endpoint } from '@/types/endpoints'
@@ -60,9 +60,16 @@ export interface UpdateInfo {
 // one it was handed.
 type Tagged = Inbound | Outbound | Srv | Endpoint
 
+let clientBootstrapSeq = 0
+
 const Data = defineStore('Data', {
   state: () => ({ 
     lastLoad: 0,
+    // Opaque server revision for the client page. It changes on management
+    // writes (even within the same second) and invalidates only the current
+    // page; it deliberately does not replace the global clients array.
+    clientRevision: '',
+    clientBootstrapAt: 0,
     reloadItems: localStorage.getItem("reloadItems")?.split(',')?? <string[]>[],
     subURI: "",
     os: "",
@@ -85,6 +92,28 @@ const Data = defineStore('Data', {
     tlsConfigs: <tls[]>[],
   }),
   actions: {
+    // Lightweight client-route poll: only revision/maintenance/small globals.
+    // Never fetches clients, inbounds, outbounds, config, online or IP maps.
+    async loadClientsBootstrap() {
+      const seq = ++clientBootstrapSeq
+      const msg = await HttpUtils.get<ClientBootstrap>('api/clients/bootstrap')
+      if (seq !== clientBootstrapSeq) return
+      if (!msg.success || !msg.obj) return
+      const obj = msg.obj
+      if (typeof obj.revision === 'string') this.clientRevision = obj.revision
+      this.maintenance = obj.maintenance ?? false
+      this.clientBootstrapAt = Date.now()
+      if (obj.lastLog) {
+        push.error({
+          title: i18n.global.t('error.core'),
+          duration: 5000,
+          message: obj.lastLog
+        })
+      }
+      if (obj.subURI) this.subURI = obj.subURI
+      if (obj.os) this.os = obj.os
+      if (Object.hasOwn(obj, 'enableTraffic')) this.enableTraffic = obj.enableTraffic ?? false
+    },
     async loadData() {
       const msg = await HttpUtils.get<LoadedData>('api/load', this.lastLoad >0 ? {lu: this.lastLoad} : {} )
       if(msg.success) {
@@ -135,11 +164,14 @@ const Data = defineStore('Data', {
       }
       return <Inbound[]>[]
     },
+    // Detail for QR/code views (kept as a store method so existing callers
+    // such as QrCode.vue stay untouched). New client page/modals call the
+    // resource detail endpoint directly.
     async loadClients(id: number): Promise<Client> {
-      const options = id > 0 ? {id: id} : {}
-      const msg = await HttpUtils.get<{ clients: Client[] }>('api/clients', options)
-      if(msg.success) {
-        return <Client>msg.obj.clients[0]??{}
+      if (!Number.isInteger(Number(id)) || Number(id) <= 0) return <Client>{}
+      const msg = await HttpUtils.get<Client>(`api/clients/${Number(id)}`)
+      if (msg.success && msg.obj) {
+        return msg.obj
       }
       return <Client>{}
     },
