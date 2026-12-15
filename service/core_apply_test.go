@@ -58,6 +58,8 @@ func setupProductionApplyCore(t *testing.T, inboundOptions map[string]any) (*gor
 		corePtr = prevCore
 		coreApplyCommitHook = nil
 		coreApplyApplyHook = nil
+		coreApplySkipPublishHook = nil
+		coreApplyFailureWriteHook = nil
 	})
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {

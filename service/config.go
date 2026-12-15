@@ -637,10 +637,6 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		}
 	}
 
-	if err = preValidateCoreApplyTx(tx, plan.req); err != nil {
-		return nil, err
-	}
-
 	dt := time.Now().Unix()
 	err = tx.Create(&model.Changes{
 		DateTime: dt,
@@ -670,7 +666,10 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	coreCommitMu.Unlock()
 	unlocked = true
 
-	result := PublishCoreApply(handle)
+	result := CoreApplyResult{State: "pending", Version: handle.Version}
+	if !coreApplyPublishSkipped(handle) {
+		result = PublishCoreApply(handle)
+	}
 	if result.State == "failed" {
 		logger.Warning("core apply failed for version ", handle.Version, ": ", result.Error)
 	}
