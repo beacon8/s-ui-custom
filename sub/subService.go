@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -53,16 +52,20 @@ func (s *SubService) getSubsForClient(client *model.Client, transform func([]str
 }
 
 func (s *SubService) getClientLinks(client *model.Client) ([]string, error) {
-	clientInfo := ""
 	subShowInfo, _ := s.SettingService.GetSubShowInfo()
-	if subShowInfo {
-		clientInfo = s.getClientInfo(client)
-	}
-	links, err := dropDisabledLinks(client.Links)
+	disabled, err := loadDisabledInboundTags()
 	if err != nil {
 		return nil, err
 	}
-	return s.LinkService.GetLinks(&links, "all", clientInfo), nil
+	return s.renderClientLinks(client, client.Links, nil, nil, disabled, subShowInfo, newExternalMemo())
+}
+
+func loadDisabledInboundTags() (map[string]struct{}, error) {
+	disabled, err := service.LoadDisabledInboundTags(database.GetDB())
+	if err != nil {
+		return nil, err
+	}
+	return disabled, nil
 }
 
 // getClientLinksForGroup uses the same effective relay entries as the JSON and
@@ -72,44 +75,51 @@ func (s *SubService) getClientLinksForGroup(client *model.Client, groupID uint) 
 	if err != nil {
 		return nil, err
 	}
-	if !resolver.hasAssignments() {
-		return s.getClientLinks(client)
+	var inbounds []*model.Inbound
+	if resolver.hasAssignments() {
+		inbounds, err = GetClientInbounds(client)
+		if err != nil {
+			return nil, err
+		}
 	}
-	clientInfo := ""
+	disabled, err := loadDisabledInboundTags()
+	if err != nil {
+		return nil, err
+	}
 	subShowInfo, _ := s.SettingService.GetSubShowInfo()
-	if subShowInfo {
-		clientInfo = s.getClientInfo(client)
-	}
-	links, err := dropDisabledLinks(client.Links)
-	if err != nil {
-		return nil, err
-	}
-	replacements, err := resolver.localReplacements(client, "")
-	if err != nil {
-		return nil, err
-	}
-	return s.LinkService.GetLinksWithLocalReplacement(&links, "all", clientInfo, replacements), nil
+	return s.renderClientLinks(client, client.Links, inbounds, resolver, disabled, subShowInfo, newExternalMemo())
 }
 
 // dropDisabledLinks removes the local links of disabled inbounds. They stay
 // stored on the client so that enabling the inbound again brings them back.
 func dropDisabledLinks(raw json.RawMessage) (json.RawMessage, error) {
-	var disabled []string
-	err := database.GetDB().Model(model.Inbound{}).Where("enable = ?", false).Pluck("tag", &disabled).Error
+	disabled, err := loadDisabledInboundTags()
 	if err != nil || len(disabled) == 0 {
 		return raw, err
 	}
+	return dropDisabledLinksWithSet(raw, disabled), nil
+}
+
+func dropDisabledLinksWithSet(raw json.RawMessage, disabled map[string]struct{}) json.RawMessage {
+	if len(disabled) == 0 {
+		return raw
+	}
 	var links []Link
 	if json.Unmarshal(raw, &links) != nil {
-		return raw, nil
+		return raw
 	}
 	kept := links[:0]
 	for _, link := range links {
-		if link.Type != "local" || !slices.Contains(disabled, link.Remark) {
-			kept = append(kept, link)
+		if _, isDisabled := disabled[link.Remark]; link.Type == "local" && isDisabled {
+			continue
 		}
+		kept = append(kept, link)
 	}
-	return json.Marshal(kept)
+	result, err := json.Marshal(kept)
+	if err != nil {
+		return raw
+	}
+	return result
 }
 
 func (j *SubService) getClientBySubId(subId string) (*model.Client, error) {

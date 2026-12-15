@@ -23,11 +23,19 @@ func (s *LinkService) GetLinks(linkJson *json.RawMessage, types string, clientIn
 	return s.GetLinksWithLocalReplacement(linkJson, types, clientInfo, nil)
 }
 
+func (s *LinkService) getLinksMemo(linkJson *json.RawMessage, types string, clientInfo string, memo *externalMemo) []string {
+	return s.getLinksWithLocalReplacementMemo(linkJson, types, clientInfo, nil, memo)
+}
+
 // GetLinksWithLocalReplacement applies per-inbound replacement links while
 // preserving external and subscription links in their original order. A local
 // row is replaced at most once; later duplicate rows for the same imported
 // inbound are dropped.
 func (s *LinkService) GetLinksWithLocalReplacement(linkJson *json.RawMessage, types string, clientInfo string, replacements map[string][]string) []string {
+	return s.getLinksWithLocalReplacementMemo(linkJson, types, clientInfo, replacements, nil)
+}
+
+func (s *LinkService) getLinksWithLocalReplacementMemo(linkJson *json.RawMessage, types string, clientInfo string, replacements map[string][]string, memo *externalMemo) []string {
 	links := []Link{}
 	var result []string
 	err := json.Unmarshal(*linkJson, &links)
@@ -40,7 +48,7 @@ func (s *LinkService) GetLinksWithLocalReplacement(linkJson *json.RawMessage, ty
 		case "external":
 			result = append(result, link.Uri)
 		case "sub":
-			subLinks := util.GetExternalLink(link.Uri)
+			subLinks := memo.link(link.Uri)
 			result = append(result, strings.Split(subLinks, "\n")...)
 		case "local":
 			if types != "all" {
@@ -86,6 +94,10 @@ func (s *LinkService) GetExternalOutboundsForClash(linkJson *json.RawMessage) ([
 }
 
 func (s *LinkService) getExternalOutbounds(linkJson *json.RawMessage, forClash bool) ([]map[string]interface{}, []string) {
+	return s.getExternalOutboundsWithMemo(linkJson, forClash, nil)
+}
+
+func (s *LinkService) getExternalOutboundsWithMemo(linkJson *json.RawMessage, forClash bool, memo *externalMemo) ([]map[string]interface{}, []string) {
 	links := []Link{}
 	err := json.Unmarshal(*linkJson, &links)
 	if err != nil {
@@ -95,10 +107,8 @@ func (s *LinkService) getExternalOutbounds(linkJson *json.RawMessage, forClash b
 	var outbounds []map[string]interface{}
 	var tags []string
 	parseOutbound := util.GetOutbound
-	parseSub := util.GetExternalSub
 	if forClash {
 		parseOutbound = util.GetOutboundForClash
-		parseSub = util.GetExternalSubForClash
 	}
 
 	for _, link := range links {
@@ -110,7 +120,7 @@ func (s *LinkService) getExternalOutbounds(linkJson *json.RawMessage, forClash b
 				tags = append(tags, tag)
 			}
 		case "sub":
-			subOutbounds, err := parseSub(link.Uri)
+			subOutbounds, err := memo.sub(link.Uri, forClash)
 			if err != nil {
 				logger.Warning("sub: Error getting external sub:", err)
 				continue
