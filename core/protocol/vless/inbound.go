@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -42,7 +43,8 @@ type Inbound struct {
 	router     adapter.ConnectionRouterEx
 	logger     logger.ContextLogger
 	listener   *listener.Listener
-	service    *vless.Service[string]
+	service    *vless.Service[identity.Principal]
+	identities *identity.Registry
 	sessions   *usersession.Registry
 	tlsConfig  tls.ServerConfig
 	transport  adapter.V2RayServerTransport
@@ -51,19 +53,20 @@ type Inbound struct {
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
 	inbound := &Inbound{
-		Adapter: inbound.NewAdapter(C.TypeVLESS, tag),
-		ctx:     ctx,
-		router:  uot.NewRouter(router, logger),
-		logger:  logger,
+		Adapter:    inbound.NewAdapter(C.TypeVLESS, tag),
+		ctx:        ctx,
+		router:     uot.NewRouter(router, logger),
+		logger:     logger,
+		identities: identity.RegistryFromContext(ctx),
 	}
 	var err error
 	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
 	if err != nil {
 		return nil, err
 	}
-	service := vless.NewService[string](logger, adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx))
-	service.UpdateUsers(common.Map(options.Users, func(it option.VLESSUser) string {
-		return it.Name
+	service := vless.NewService[identity.Principal](logger, adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx))
+	service.UpdateUsers(common.Map(options.Users, func(it option.VLESSUser) identity.Principal {
+		return inbound.identities.Principal(it.Name)
 	}), common.Map(options.Users, func(it option.VLESSUser) string {
 		return it.UUID
 	}), common.Map(options.Users, func(it option.VLESSUser) string {
@@ -173,11 +176,13 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	user, loaded := auth.UserFromContext[string](ctx)
+	principal, loaded := auth.UserFromContext[identity.Principal](ctx)
 	if !loaded {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
+	ctx = identity.WithPrincipal(ctx, principal)
+	user := principal.Name
 	if user != "" {
 		metadata.User = user
 	}
@@ -199,11 +204,13 @@ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata a
 func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	user, loaded := auth.UserFromContext[string](ctx)
+	principal, loaded := auth.UserFromContext[identity.Principal](ctx)
 	if !loaded {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
+	ctx = identity.WithPrincipal(ctx, principal)
+	user := principal.Name
 	if user != "" {
 		metadata.User = user
 	}

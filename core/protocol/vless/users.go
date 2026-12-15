@@ -1,6 +1,7 @@
 package vless
 
 import (
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/option"
@@ -8,8 +9,8 @@ import (
 )
 
 func (h *Inbound) UpdateUsers(users []option.VLESSUser) error {
-	h.service.UpdateUsers(common.Map(users, func(it option.VLESSUser) string {
-		return it.Name
+	h.service.UpdateUsers(common.Map(users, func(it option.VLESSUser) identity.Principal {
+		return h.identities.Principal(it.Name)
 	}), common.Map(users, func(it option.VLESSUser) string {
 		return it.UUID
 	}), common.Map(users, func(it option.VLESSUser) string {

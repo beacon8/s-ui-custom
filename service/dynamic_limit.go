@@ -1,6 +1,7 @@
 package service
 
 import (
+	"sort"
 	"sync"
 	"time"
 
@@ -133,6 +134,8 @@ type dynamicLimitManager struct {
 
 var dynamicLimits = &dynamicLimitManager{states: make(map[string]*dynamicObservation)}
 
+const dynamicClientColumns = "id, name, up_mbps, down_mbps, dynamic_down_enabled, dynamic_down_threshold_mbps, dynamic_down_trigger_seconds, dynamic_down_limit_mbps, dynamic_down_limit_seconds"
+
 // loadDynamicRows reads the clients whose fixed caps or dynamic policy are set.
 // A disabled policy with no fixed cap is deliberately absent: its runtime state
 // is stale and must be dropped.
@@ -142,7 +145,7 @@ func loadDynamicRows(db *gorm.DB) ([]dynamicClientRow, error) {
 	}
 	var rows []dynamicClientRow
 	err := db.Model(&model.Client{}).
-		Select("id, name, up_mbps, down_mbps, dynamic_down_enabled, dynamic_down_threshold_mbps, dynamic_down_trigger_seconds, dynamic_down_limit_mbps, dynamic_down_limit_seconds").
+		Select(dynamicClientColumns).
 		Where("up_mbps > 0 OR down_mbps > 0 OR dynamic_down_enabled = ?", true).
 		Order("id").
 		Scan(&rows).Error
@@ -152,21 +155,74 @@ func loadDynamicRows(db *gorm.DB) ([]dynamicClientRow, error) {
 	return rows, nil
 }
 
-// reconcileLocked drops state for deleted, renamed, disabled or materially
-// changed clients, and creates a fresh observation for newly enabled ones.
+// loadDynamicEnabledRows reads only accounts with an enabled dynamic policy.
+// The ten-second tick samples and reconciles just these; fixed-rate-only
+// accounts are fetched by name only when a policy transition touches them.
+func loadDynamicEnabledRows(db *gorm.DB) ([]dynamicClientRow, error) {
+	if db == nil {
+		db = database.GetDB()
+	}
+	var rows []dynamicClientRow
+	err := db.Model(&model.Client{}).
+		Select(dynamicClientColumns).
+		Where("dynamic_down_enabled = ?", true).
+		Order("id").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// loadDynamicRowsByNames reads the named clients regardless of whether their
+// dynamic policy is enabled, so a disabled or deleted account can be restored
+// to its fixed cap (or unlimited). Names are chunked for SQLite's bound
+// variable limit.
+func loadDynamicRowsByNames(db *gorm.DB, names []string) ([]dynamicClientRow, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if db == nil {
+		db = database.GetDB()
+	}
+	const chunk = 400
+	rows := make([]dynamicClientRow, 0, len(names))
+	for start := 0; start < len(names); start += chunk {
+		end := start + chunk
+		if end > len(names) {
+			end = len(names)
+		}
+		var part []dynamicClientRow
+		err := db.Model(&model.Client{}).
+			Select(dynamicClientColumns).
+			Where("name IN ?", names[start:end]).
+			Order("id").
+			Scan(&part).Error
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, part...)
+	}
+	return rows, nil
+}
+
+// reconcileChangedLocked drops state for deleted, renamed, disabled or
+// materially changed clients, creates a fresh observation for newly enabled
+// ones and releases deadlines that passed, returning every affected account.
 // Keeping an unchanged account's state is what preserves its observation
 // progress and running countdown across unrelated saves.
-func (m *dynamicLimitManager) reconcileLocked(rows []dynamicClientRow, nowMs int64) bool {
+func (m *dynamicLimitManager) reconcileChangedLocked(rows []dynamicClientRow, nowMs int64) []string {
 	byName := make(map[string]dynamicClientRow, len(rows))
 	for _, row := range rows {
 		byName[row.Name] = row
 	}
-	changed := false
+	affected := make(map[string]struct{})
+	mark := func(name string) { affected[name] = struct{}{} }
 	for name, state := range m.states {
 		row, ok := byName[name]
 		if !ok || row.ID != state.clientID || !row.DynamicDownEnabled || row.rule() != state.rule {
 			delete(m.states, name)
-			changed = true
+			mark(name)
 			continue
 		}
 		if state.activeUntil > 0 && nowMs >= state.activeUntil {
@@ -174,7 +230,7 @@ func (m *dynamicLimitManager) reconcileLocked(rows []dynamicClientRow, nowMs int
 			state.activeLimit = 0
 			state.hasBaseline = false
 			state.continuous = 0
-			changed = true
+			mark(name)
 		}
 	}
 	for _, row := range rows {
@@ -187,9 +243,20 @@ func (m *dynamicLimitManager) reconcileLocked(rows []dynamicClientRow, nowMs int
 				name:     row.Name,
 				rule:     row.rule(),
 			}
+			mark(row.Name)
 		}
 	}
-	return changed
+	names := make([]string, 0, len(affected))
+	for name := range affected {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// reconcileLocked keeps the original boolean form for callers and tests.
+func (m *dynamicLimitManager) reconcileLocked(rows []dynamicClientRow, nowMs int64) bool {
+	return len(m.reconcileChangedLocked(rows, nowMs)) > 0
 }
 
 // observeLocked folds one sample into an account's window. The interval is the
@@ -232,11 +299,12 @@ func (m *dynamicLimitManager) observeLocked(state *dynamicObservation, instance 
 	return false
 }
 
-// sampleLocked updates every enabled account from one tracker snapshot. A
-// running limit is never extended or removed early: it is only carried forward
-// until its deadline, and expiry clears the observation window.
-func (m *dynamicLimitManager) sampleLocked(rows []dynamicClientRow, snapshot core.UserSpeedSnapshot, nowMs int64) bool {
-	changed := false
+// sampleChangedLocked updates every enabled account from one tracker snapshot
+// and returns the accounts whose effective cap changed. A running limit is
+// never extended or removed early: it is only carried forward until its
+// deadline, and expiry clears the observation window.
+func (m *dynamicLimitManager) sampleChangedLocked(rows []dynamicClientRow, snapshot core.UserSpeedSnapshot, nowMs int64) []string {
+	var changed []string
 	for _, row := range rows {
 		if !row.DynamicDownEnabled {
 			continue
@@ -252,7 +320,7 @@ func (m *dynamicLimitManager) sampleLocked(rows []dynamicClientRow, snapshot cor
 				state.activeLimit = 0
 				state.hasBaseline = false
 				state.continuous = 0
-				changed = true
+				changed = append(changed, row.Name)
 				continue
 			}
 			// Keep the baseline moving while limited, so the first interval
@@ -264,10 +332,15 @@ func (m *dynamicLimitManager) sampleLocked(rows []dynamicClientRow, snapshot cor
 			continue
 		}
 		if m.observeLocked(state, snapshot.Instance, down, nowMs) {
-			changed = true
+			changed = append(changed, row.Name)
 		}
 	}
 	return changed
+}
+
+// sampleLocked keeps the original boolean form for callers and tests.
+func (m *dynamicLimitManager) sampleLocked(rows []dynamicClientRow, snapshot core.UserSpeedSnapshot, nowMs int64) bool {
+	return len(m.sampleChangedLocked(rows, snapshot, nowMs)) > 0
 }
 
 // buildRatesLocked produces the complete per-user rate map that is pushed to
@@ -337,22 +410,105 @@ func DynamicDownStatus(name string, clientID uint, nowMs int64) (active bool, li
 	return true, state.activeLimit, remaining
 }
 
+// uniqueStrings removes duplicates and empty names while preserving order.
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	return out
+}
+
+// applyChangedRates recomputes only the affected accounts from fresh DB rows
+// and pushes just those rates. Reloading by name matters: a save committed
+// between this tick's sample query and the push must not be overwritten with
+// stale fixed caps, and unrelated users' limiter buckets are never touched.
+func applyChangedRates(names []string) error {
+	names = uniqueStrings(names)
+	if len(names) == 0 {
+		return nil
+	}
+	rows, err := loadDynamicRowsByNames(database.GetDB(), names)
+	if err != nil {
+		return err
+	}
+	byName := make(map[string]dynamicClientRow, len(rows))
+	for _, row := range rows {
+		byName[row.Name] = row
+	}
+	nowMs := time.Now().UnixMilli()
+	dynamicLimits.mu.Lock()
+	// Reconcile just these names against the fresh rows so a concurrent
+	// disable or delete cannot reapply a stale dynamic cap.
+	for _, name := range names {
+		row, ok := byName[name]
+		state := dynamicLimits.states[name]
+		if !ok || !row.DynamicDownEnabled {
+			if state != nil {
+				delete(dynamicLimits.states, name)
+			}
+			continue
+		}
+		if state != nil && (state.clientID != row.ID || state.rule != row.rule()) {
+			delete(dynamicLimits.states, name)
+			state = nil
+		}
+		if state == nil {
+			dynamicLimits.states[name] = &dynamicObservation{
+				clientID: row.ID,
+				name:     name,
+				rule:     row.rule(),
+			}
+		} else if state.activeUntil > 0 && nowMs >= state.activeUntil {
+			state.activeUntil = 0
+			state.activeLimit = 0
+			state.hasBaseline = false
+			state.continuous = 0
+		}
+	}
+	rates, err := dynamicLimits.buildRatesLocked(rows, nowMs)
+	if err != nil {
+		dynamicLimits.mu.Unlock()
+		return err
+	}
+	changes := make(map[string]core.UserRate, len(names))
+	for _, name := range names {
+		// A name missing from rates is unlimited or deleted: send an explicit
+		// zero so a previously applied dynamic cap is cleared.
+		changes[name] = rates[name]
+	}
+	dynamicLimits.mu.Unlock()
+	if corePtr == nil {
+		return nil
+	}
+	corePtr.SetUserRateChanges(changes)
+	return nil
+}
+
 // RunDynamicLimitTick samples every account with a dynamic policy in one
-// read-only tracker snapshot and applies the resulting effective limits. It
-// never drains counters and therefore keeps working when historical traffic
+// read-only tracker snapshot and applies only the limits that actually changed.
+// It never drains counters and therefore keeps working when historical traffic
 // storage is disabled.
 func RunDynamicLimitTick() error {
 	if corePtr == nil {
 		return nil
 	}
-	rows, err := loadDynamicRows(database.GetDB())
+	rows, err := loadDynamicEnabledRows(database.GetDB())
 	if err != nil {
 		return err
 	}
 	nowMs := time.Now().UnixMilli()
 
 	dynamicLimits.mu.Lock()
-	changed := dynamicLimits.reconcileLocked(rows, nowMs)
+	affected := dynamicLimits.reconcileChangedLocked(rows, nowMs)
 	enabled := make([]string, 0, len(rows))
 	for _, row := range rows {
 		if row.DynamicDownEnabled {
@@ -361,52 +517,22 @@ func RunDynamicLimitTick() error {
 	}
 	dynamicLimits.mu.Unlock()
 
-	if len(enabled) == 0 {
-		if changed {
-			return applyEffectiveRates()
+	if len(enabled) > 0 && corePtr.IsRunning() {
+		snapshot := (&StatsService{}).GetUserRates(enabled)
+		if snapshot.Running {
+			sampleNow := snapshot.SampledAt
+			if sampleNow <= 0 {
+				sampleNow = nowMs
+			}
+			dynamicLimits.mu.Lock()
+			affected = append(affected, dynamicLimits.sampleChangedLocked(rows, snapshot, sampleNow)...)
+			dynamicLimits.mu.Unlock()
 		}
+	}
+	if len(affected) == 0 {
 		return nil
 	}
-
-	if !corePtr.IsRunning() {
-		// No observations while the core is down; deadlines still advance.
-		if changed {
-			return applyEffectiveRates()
-		}
-		return nil
-	}
-
-	snapshot := (&StatsService{}).GetUserRates(enabled)
-	if !snapshot.Running {
-		return nil
-	}
-
-	sampleNow := snapshot.SampledAt
-	if sampleNow <= 0 {
-		sampleNow = nowMs
-	}
-	dynamicLimits.mu.Lock()
-	if dynamicLimits.sampleLocked(rows, snapshot, sampleNow) {
-		changed = true
-	}
-	dynamicLimits.mu.Unlock()
-	if !changed {
-		return nil
-	}
-	return applyEffectiveRates()
-}
-
-// applyEffectiveRates reloads the clients and pushes the complete map after a
-// state change (trigger, expiry, disable). Reloading matters: a save committed
-// between this tick's first query and the push must not be overwritten with
-// the pre-save fixed caps.
-func applyEffectiveRates() error {
-	rates, err := SyncEffectiveUserRates(database.GetDB())
-	if err != nil {
-		return err
-	}
-	corePtr.SetUserRates(rates)
-	return nil
+	return applyChangedRates(affected)
 }
 
 // enrichClientRuntime fills the read-only limit fields returned by the client
