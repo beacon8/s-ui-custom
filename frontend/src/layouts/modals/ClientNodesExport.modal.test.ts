@@ -99,7 +99,7 @@ describe('ClientNodesExport frozen scope and pagination', () => {
     // Actual export validation rejects the incomplete 100000-client fixture
     // instead of reporting a partial scope as complete.
     await expect(async () => {
-      for await (const _row of vm.iterateScopeRows()) { /* invalid fixture must not yield a complete result */ }
+      for await (const row of vm.iterateScopeRows()) { void row }
     }).rejects.toThrow(/terminal|total/i)
     expect(transport.requests.some(r => r.url === 'api/clients' || r.url === 'api/load')).toBe(false)
   })
@@ -343,7 +343,7 @@ describe('ClientNodesExport cumulative validation and count semantics', () => {
     wrapper = await mountExport({ selectedIds: [1, 2] })
     const vm = wrapper.vm as unknown as Record<string, any>
     await expect(async () => {
-      for await (const _row of vm.iterateScopeRows()) { /* no local nodes */ }
+      for await (const row of vm.iterateScopeRows()) { void row }
     }).rejects.toThrow(/no local nodes/i)
   })
 
@@ -384,7 +384,7 @@ describe('ClientNodesExport cumulative validation and count semantics', () => {
     let vm = wrapper.vm as unknown as Record<string, any>
     expect(vm.loadError).toMatch(/excluded/i)
     await expect(async () => {
-      for await (const _row of vm.iterateScopeRows()) { /* must reject before rendering */ }
+      for await (const row of vm.iterateScopeRows()) { void row }
     }).rejects.toThrow(/excluded/i)
     wrapper.unmount(); wrapper = null
 
@@ -423,7 +423,7 @@ describe('ClientNodesExport cumulative validation and count semantics', () => {
     wrapper = await mountExport({ selectedIds: [1, 2] })
     const vm = wrapper.vm as unknown as Record<string, any>
     await expect(async () => {
-      for await (const _row of vm.iterateScopeRows()) { /* empty non-terminal page */ }
+      for await (const row of vm.iterateScopeRows()) { void row }
     }).rejects.toThrow(/empty/i)
     wrapper.unmount(); wrapper = null
 
@@ -439,7 +439,7 @@ describe('ClientNodesExport cumulative validation and count semantics', () => {
     wrapper = await mountExport({ selectedIds: [1, 2] })
     const vm2 = wrapper.vm as unknown as Record<string, any>
     await expect(async () => {
-      for await (const _row of vm2.iterateScopeRows()) { /* terminal missing client */ }
+      for await (const row of vm2.iterateScopeRows()) { void row }
     }).rejects.toThrow(/terminal|total/i)
   })
 
