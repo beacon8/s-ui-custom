@@ -275,3 +275,22 @@
   - 状态文件损坏/symlink/权限异常、状态目录 0755/symlink/文件、临近切换过期、状态 in_progress/consumed 写失败均明确失败；目标未污染或已应用时磁盘保持 in_progress 拒绝重投。
 - 边界/未测：真实 10 万行大库的磁盘空间不足与断电（kill -9）时间点仅由事务/链接/同步顺序和失败 hook 覆盖，未在真实电源故障下实测；跨平台 Windows 文件锁/硬链接语义未适配；源 SQLite 复制仍要求离线稳定快照（写入期间的复制被哈希/侧车检查拒绝而非使用 SQLite 在线 backup API）；面板外层跨进程互斥和 UI 路径由 dbadmin/集成负责，`MigrationResult` 业务签名未改。
 - 已知红灯：`database/egress_binding_test.go` 的 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes` 正例夹具归 integration 修正，data 树未改该文件；除它之外的 `go test ./database ./cmd/...` 与全部 01F 同库恢复、02D 双向/旧备份/排除/序列回滚/中断用例通过。
+
+## 03 幂等表与历史备份兼容（合并 486b2c7 后）
+
+### 合并核对
+
+- 起点干净 `1517644f5c00fe513cb89d891885ec3c22da0ae9`；授权合并 `486b2c786da856fc5cb213190210371aa3d0234e`（父 `4f0bd8d28a59fc9ab2cebdd6e198f8b8db14b3b1`），共同祖先 `dd4844e5e6708e6a3ea90913369424377fefb391`；相对祖先文件交集为空，`git merge --no-ff --no-edit` 无冲突生成 `c003d9b`。合入目标仅新增 `client_idempotencies` 模型、`schema.go` 注册行及测试，并承接已验 V1/V2/订阅/集成历史；未修改这些历史内容。合并后原 01F/02 严格恢复断言全部保留，仅补齐测试夹具中新增的 20 表象（`backup_test.go` 种子一行、`suibak_test.go` 列表一项）。
+
+### 实现（提交 `0a1f6c0`，`database/schema_compat.go`、`suibak.go`、`migration_transfer.go`）
+
+- 独立布局标识：新备份 manifest 写入 `schemaLayout: "s-ui-20"`（不随发行版本号变化）。显式标记为当前布局时必须恰好包含全部 20 表（含排除项也须在 20 表集合内），缺任一表报 `backup manifest is missing tables`，不会被解释成 19 表旧包；未知布局标识直接拒绝。
+- 无布局标识旧包只接受确证历史集合：16 表（01F）、17（+client_inbounds）、18（+client_egress_bindings）、19（+client_usage），以及合并前现有完整 20 表（走原快速路径）。表集合不连续/缺表/多表、未知/重复/负数/重叠排除、未知列/类型错误仍按原严格校验拒绝；新生成包始终带布局标识。
+- 旧布局恢复/迁移统一先在隔离临时 SQLite 当前 schema 副本恢复旧 payload，再清除“旧布局中不存在的表”对应的 02A/02B/02C 数据迁移标记并执行既有 `runDataMigration`（`client_inbounds` 按旧 clients.inbounds 顺序回填、`client_usage` 由旧 up/down/total 折算、`client_egress_bindings` 只认已证导入+路由证据），最后导出带当前布局标识的 `.suibak` 走原当前布局恢复快速路径；源备份与源库只读不改。旧布局缺少 `client_idempotencies` 时规范化结果包含空表，因此恢复会清掉目标过期幂等行；不会把缺失关系/用量表当空表清掉目标旧数据。旧布局排除被重建输入表（clients/inbounds/outbounds/import_batches/settings）或派生新表（client_inbounds/client_egress_bindings/client_usage/client_idempotencies）时明确拒绝，避免保留目标行与恢复数据不一致；stats/changes 等历史合法排除保留目标行。跨库迁移源为旧包时同样先规范化为当前布局再进入现有 02D 流程。
+- 同库恢复目标保护：`verifyRestoreTargetSchema` 在锁内、安全备份前要求目标已是当前 20 表且列完整、无未知表；旧目标结构明确要求先升级（不静默升级现役库）；旧包规范化只在隔离暂存副本运行。跨库迁移目标仍按 02D 的显式 `prepareSchema` 事务/lock/安全备份路径升级并保持回滚。
+- 验证证据（SQLite 与临时 PG17 私有 socket 禁 TCP，`SUI_SCHEMA_FIXTURE_DIR` 指向只读原件、测试先校验 SHA256 再复制临时副本）：
+  - 规划夹具 `01f-16.suibak`（`f4f5fca0…`）、`01f-16-no-stats.suibak`（`c2fbb317…`）、`02d-19.suibak`（`105aafe5…`）：SQLite 同库恢复均成功；客户 42 入站顺序 `[12,10,11]`（11 停用）、用量累计 117/223 基线 100/200 online_at 1700000001 cycle 0、手工 `auth_user→out-fixture` 保留且 binding=0、目标过期幂等行清空；no-stats 保留目标 stats；02d-19 保留原关系/用量并清幂等；重启 `InitDB` 数据稳定；01f-16-no-stats -> PG 跨库迁移验证通过且 stats/idempotencies 为空。原件 SHA256 前后一致，未提交夹具文件/二进制。
+  - CLI 实测（本树临时构建，隔离 `SUI_DB_*`）：`restore -input 01f-16.suibak -yes` rc=0；`dbmigrate preflight --source-type backup --source 01f-16-no-stats.suibak --target-type sqlite` rc=0、`valid=true excluded=["stats"] tables=20`（规划 `*.before.log` 旧行为为 rc=1 missing tables）；把旧包 manifest 伪标 `schemaLayout=s-ui-20` 且缺表后 `restore` rc=1 `backup manifest is missing tables: client_egress_bindings, client_idempotencies, client_inbounds, client_usage`，未降级为旧布局。
+  - 可复跑内部夹具：16/17/18/19 四布局同库恢复与可证绑定正例（import_batches+简单 auth_user→out-fixture 路由 → 唯一 binding 42->28、自动规则从 stored config 移除）、失败注入（`MigrationCommitHook` 拒绝后目标行/幂等/序列不回退，重试成功）、新布局缺表/未知标记/不连续旧集合拒绝、旧目标 SQLite/PG 结构拒绝、旧 `.db` 升级后存在四张新表且迁移正确、旧包对 SQLite/PG 跨库迁移（含排除 stats 保留目标统计、清幂等）全部通过。
+  - 命令：`SUI_SCHEMA_FIXTURE_DIR=… SUI_TEST_PG_DSN=… go test ./database -count=1`、`go test ./cmd/... -count=1`、`go test -race ./database -run 'TestRestoreBlocksConcurrentWritesFromSafetyBackup|TestSchemaCompatLegacyLayoutRestoreAndNormalization|TestClientIdempotencySchemaUniqueRollbackAndBackup' -count=1`、`go vet ./database ./cmd/...`、`git diff --check` 均通过。
+- 限制/未测：无布局标识旧包仅按确证表集合识别，无法从 manifest 区分相同表集合的不同来源/生成程序（属历史格式固有限制）；当前完整 20 表但无布局标识且 `client_idempotencies` 被显式排除的包按当前排除语义走快速路径，无法与“旧包 + 伪排除末表”区分；旧布局排除部分历史表（重建输入或派生新表）被明确拒绝而要求源升级后重出当前备份；真实 10 万行旧包规范化内存/磁盘未单独压测；未改应用版本、UI/API 业务代码、cmd 或集成测试。
