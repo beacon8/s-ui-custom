@@ -211,9 +211,12 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 		// closing this connection. RouteConnectionEx below blocks for as long as
 		// the multiplex session lives, so the deferred untrack is not early.
 		source := metadata.Source.String()
-		h.sessions.Track(source, conn)
-		h.sessions.Bind(user, source)
-		defer h.sessions.Untrack(source)
+		effective := principal
+		if effective.Name == "" {
+			effective.Name = user
+		}
+		token := h.sessions.TrackIdentity(effective, source, conn)
+		defer h.sessions.Unregister(source, token)
 	}
 	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)

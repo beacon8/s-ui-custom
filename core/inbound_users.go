@@ -138,3 +138,60 @@ func (c *Core) ValidateServiceConfig(config []byte) error {
 	var service option.Service
 	return service.UnmarshalJSONContext(c.ctx, config)
 }
+
+// CloseClientCarriers permanently revokes protocol-level carriers of the listed
+// stable captured ClientIDs across every inbound that indexes identities by ID.
+// One pass over inbounds uses each protocol registry's byClient index; ClientID
+// 0/unmanaged and name-only protocols (e.g. AnyTLS) are never matched. Closers
+// run outside registry locks. Returns the number of protocol carrier entries
+// matched (closed or muted). This is permanent revocation semantics, not an
+// active-user kick.
+func (c *Core) CloseClientCarriers(clientIDs []uint64) int {
+	ids := make([]uint64, 0, len(clientIDs))
+	seen := make(map[uint64]struct{}, len(clientIDs))
+	for _, id := range clientIDs {
+		if id == 0 {
+			continue
+		}
+		if _, loaded := seen[id]; loaded {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return 0
+	}
+	box, err := c.running()
+	if err != nil {
+		return 0
+	}
+	total := 0
+	for _, inb := range box.inbound.Inbounds() {
+		if closer, ok := inb.(usersession.ClientCloser); ok {
+			total += closer.CloseClientSessions(ids)
+		}
+	}
+	return total
+}
+
+// KickClientCarriers actively disconnects the protocol-level carriers of one
+// still-authorized stable ClientID across all ID-indexed inbounds. Fallback
+// mutes lift after kickMuteWindow; ClientID 0 is ignored. This preserves the
+// existing active-kick semantics rather than permanent revocation.
+func (c *Core) KickClientCarriers(clientID uint64) int {
+	if clientID == 0 {
+		return 0
+	}
+	box, err := c.running()
+	if err != nil {
+		return 0
+	}
+	total := 0
+	for _, inb := range box.inbound.Inbounds() {
+		if closer, ok := inb.(usersession.ClientCloser); ok {
+			total += closer.KickClientSessions(clientID)
+		}
+	}
+	return total
+}

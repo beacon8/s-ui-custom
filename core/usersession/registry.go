@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alireza0/s-ui/core/identity"
+
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
@@ -48,6 +50,16 @@ type Closer interface {
 	KickUserSessions(user string) int
 }
 
+// ClientCloser is implemented by inbounds whose protocol carriers bind the
+// captured stable ClientID at authentication. CloseClientSessions is a
+// permanent authorization revocation (unlocatable sessions are muted until the
+// full blockTimeout); KickClientSessions is an active kick of a still-authorized
+// user (unlocatable sessions mute only for kickMuteWindow).
+type ClientCloser interface {
+	CloseClientSessions(clientIDs []uint64) int
+	KickClientSessions(clientID uint64) int
+}
+
 // ErrNotClosed is returned by a closer that found nothing to close, such as a
 // QUIC session that has moved to another address. The address is then muted
 // instead, as it would be without a closer.
@@ -63,71 +75,106 @@ type pending struct {
 
 type entry struct {
 	user     string
+	clientID uint64
 	lastSeen time.Time
 	closer   io.Closer
+	token    uint64
 }
 
 // block mutes one client address. A removal keeps it muted until the backstop;
 // a kick, which must not lock a still-enabled user out, lifts after
 // kickMuteWindow.
 type block struct {
-	at   time.Time
-	kick bool
+	at    time.Time
+	kick  bool
+	token uint64
 }
 
 // Registry maps a client address to the user it authenticated as. One instance
 // per inbound.
 type Registry struct {
-	access  sync.Mutex
-	sources map[string]*entry
-	byUser  map[string]map[string]struct{}
-	blocked map[string]*block
-	swept   time.Time
+	access    sync.Mutex
+	sources   map[string]*entry
+	byUser    map[string]map[string]struct{}
+	byClient  map[uint64]map[string]struct{}
+	blocked   map[string]*block
+	swept     time.Time
+	nextToken uint64
 }
 
 func NewRegistry() *Registry {
 	return &Registry{
-		sources: make(map[string]*entry),
-		byUser:  make(map[string]map[string]struct{}),
-		blocked: make(map[string]*block),
+		sources:  make(map[string]*entry),
+		byUser:   make(map[string]map[string]struct{}),
+		byClient: make(map[uint64]map[string]struct{}),
+		blocked:  make(map[string]*block),
 	}
 }
 
-// setEntryUserLocked moves source to user in the per-user index. The caller
-// must hold access.
-func (r *Registry) setEntryUserLocked(e *entry, source, user string) {
-	if e.user == user {
+func removeFromIndex(index map[string]map[string]struct{}, key, source string) {
+	if key == "" {
 		return
 	}
-	if e.user != "" {
-		if set := r.byUser[e.user]; set != nil {
-			delete(set, source)
-			if len(set) == 0 {
-				delete(r.byUser, e.user)
-			}
+	if set := index[key]; set != nil {
+		delete(set, source)
+		if len(set) == 0 {
+			delete(index, key)
 		}
 	}
-	e.user = user
-	if user == "" {
+}
+
+func addToIndex(index map[string]map[string]struct{}, key, source string) {
+	if key == "" {
 		return
 	}
-	set := r.byUser[user]
+	set := index[key]
 	if set == nil {
 		set = make(map[string]struct{})
-		r.byUser[user] = set
+		index[key] = set
 	}
 	set[source] = struct{}{}
 }
 
-// removeSourceLocked forgets one source and its user index entry in one step.
-func (r *Registry) removeSourceLocked(source string, e *entry) {
-	if e != nil && e.user != "" {
-		if set := r.byUser[e.user]; set != nil {
-			delete(set, source)
-			if len(set) == 0 {
-				delete(r.byUser, e.user)
-			}
+// setEntryIdentityLocked moves source to the captured user name and stable
+// ClientID indexes. The caller must hold access.
+func (r *Registry) setEntryIdentityLocked(e *entry, source, user string, clientID uint64) {
+	if e.user != user {
+		removeFromIndex(r.byUser, e.user, source)
+		e.user = user
+		addToIndex(r.byUser, user, source)
+	}
+	if e.clientID != clientID {
+		r.removeClientIndexLocked(source, e.clientID)
+		e.clientID = clientID
+		if clientID == 0 {
+			return
 		}
+		set := r.byClient[clientID]
+		if set == nil {
+			set = make(map[string]struct{})
+			r.byClient[clientID] = set
+		}
+		set[source] = struct{}{}
+	}
+}
+
+func (r *Registry) removeClientIndexLocked(source string, clientID uint64) {
+	if clientID == 0 {
+		return
+	}
+	if set := r.byClient[clientID]; set != nil {
+		delete(set, source)
+		if len(set) == 0 {
+			delete(r.byClient, clientID)
+		}
+	}
+}
+
+// removeSourceLocked forgets one source and all its index entries in one step.
+func (r *Registry) removeSourceLocked(source string, e *entry) {
+	if e != nil {
+		removeFromIndex(r.byUser, e.user, source)
+		r.removeClientIndexLocked(source, e.clientID)
 	}
 	delete(r.sources, source)
 }
@@ -151,6 +198,12 @@ func (r *Registry) load(source string) *entry {
 func (r *Registry) sweep(now time.Time) {
 	r.swept = now
 	for source, e := range r.sources {
+		// Never forget a live carrier that still owns a closer; its protocol
+		// callback (mux) or explicit revocation/expiry handles it. Untracked
+		// name-only sessions still age out.
+		if e.closer != nil {
+			continue
+		}
 		if now.Sub(e.lastSeen) > idleTimeout {
 			r.removeSourceLocked(source, e)
 		}
@@ -162,8 +215,9 @@ func (r *Registry) sweep(now time.Time) {
 	}
 }
 
-// Bind records which user the session at source authenticated as. Called for
-// every connection the session opens, which doubles as a liveness ping.
+// Bind records which user the session at source authenticated as (legacy
+// name-only binding, stable ClientID 0). Called for every connection the
+// session opens, which doubles as a liveness ping.
 func (r *Registry) Bind(user string, source string) {
 	if source == "" {
 		return
@@ -172,7 +226,21 @@ func (r *Registry) Bind(user string, source string) {
 	defer r.access.Unlock()
 	e := r.load(source)
 	if user != "" {
-		r.setEntryUserLocked(e, source, user)
+		r.setEntryIdentityLocked(e, source, user, 0)
+	}
+}
+
+// BindIdentity records the principal fixed at authentication, including its
+// stable ClientID, without changing the lifecycle token or closer.
+func (r *Registry) BindIdentity(principal identity.Principal, source string) {
+	if source == "" {
+		return
+	}
+	r.access.Lock()
+	defer r.access.Unlock()
+	e := r.load(source)
+	if principal.Name != "" || principal.ClientID != 0 {
+		r.setEntryIdentityLocked(e, source, principal.Name, principal.ClientID)
 	}
 }
 
@@ -184,7 +252,48 @@ func (r *Registry) Track(source string, closer io.Closer) {
 	}
 	r.access.Lock()
 	defer r.access.Unlock()
-	r.load(source).closer = closer
+	e := r.load(source)
+	r.nextToken++
+	e.closer = closer
+	e.token = r.nextToken
+}
+
+// TrackIdentity atomically publishes the captured authentication principal and
+// the carrier closer, returning a registration token. A new registration on a
+// reused source clears an old mute and invalidates earlier tokens, so a delayed
+// Unregister from the previous carrier cannot delete or re-block this one.
+func (r *Registry) TrackIdentity(principal identity.Principal, source string, closer io.Closer) uint64 {
+	if source == "" {
+		return 0
+	}
+	r.access.Lock()
+	defer r.access.Unlock()
+	e := r.load(source)
+	if principal.Name != "" || principal.ClientID != 0 {
+		r.setEntryIdentityLocked(e, source, principal.Name, principal.ClientID)
+	}
+	r.nextToken++
+	e.token = r.nextToken
+	e.closer = closer
+	delete(r.blocked, source)
+	return e.token
+}
+
+// Unregister removes source only if its current registration token matches.
+// It deliberately leaves blocks untouched: a delayed callback from a revoked
+// carrier must not lift a revocation mute; a new registration owns/clears its
+// own block.
+func (r *Registry) Unregister(source string, token uint64) {
+	if source == "" || token == 0 {
+		return
+	}
+	r.access.Lock()
+	defer r.access.Unlock()
+	e := r.sources[source]
+	if e == nil || e.token != token {
+		return
+	}
+	r.removeSourceLocked(source, e)
 }
 
 func (r *Registry) Untrack(source string) {
@@ -232,7 +341,7 @@ func (r *Registry) CloseUsers(keep map[string]struct{}) int {
 	var closers []pending
 	cut := 0
 	for source, e := range r.sources {
-		if now.Sub(e.lastSeen) > idleTimeout {
+		if e.closer == nil && now.Sub(e.lastSeen) > idleTimeout {
 			r.removeSourceLocked(source, e)
 			delete(r.blocked, source)
 			continue
@@ -246,12 +355,12 @@ func (r *Registry) CloseUsers(keep map[string]struct{}) int {
 		}
 		cut++
 		if e.closer != nil {
-			closers = append(closers, pending{source, e.closer, block{at: now}})
+			closers = append(closers, pending{source, e.closer, block{at: now, token: e.token}})
 			r.removeSourceLocked(source, e)
 			delete(r.blocked, source)
 			continue
 		}
-		r.blocked[source] = &block{at: now}
+		r.blocked[source] = &block{at: now, token: e.token}
 	}
 	for source, b := range r.blocked {
 		if now.Sub(b.at) > blockTimeout {
@@ -270,8 +379,12 @@ func (r *Registry) runClosers(closers []pending) {
 	for _, p := range closers {
 		if err := p.closer.Close(); errors.Is(err, ErrNotClosed) {
 			r.access.Lock()
-			b := p.block
-			r.blocked[p.source] = &b
+			// A reused source that registered a newer generation must not be
+			// blocked by this old callback.
+			if e := r.sources[p.source]; e == nil || e.token == p.block.token {
+				b := p.block
+				r.blocked[p.source] = &b
+			}
 			r.access.Unlock()
 		}
 	}
@@ -317,13 +430,75 @@ func (r *Registry) KickUserSessions(user string) int {
 		if e.closer != nil {
 			r.removeSourceLocked(source, e)
 			delete(r.blocked, source)
-			closers = append(closers, pending{source, e.closer, block{at: now, kick: true}})
+			closers = append(closers, pending{source, e.closer, block{at: now, kick: true, token: e.token}})
 			continue
 		}
-		r.blocked[source] = &block{at: now, kick: true}
+		r.blocked[source] = &block{at: now, kick: true, token: e.token}
 	}
 	r.access.Unlock()
 
 	r.runClosers(closers)
 	return kicked
+}
+
+// CloseClients permanently revokes the protocol carriers of every listed
+// stable ClientID using only the byClient index. ClientID 0/unmanaged entries
+// are never matched. A carrier with a closer is removed and closed outside the
+// lock; a carrier without one, or one whose closer cannot locate it
+// (ErrNotClosed), is muted with permanent blockTimeout semantics.
+func (r *Registry) CloseClients(clientIDs []uint64) int {
+	return r.closeClients(clientIDs, false)
+}
+
+// KickClient actively disconnects one still-authorized stable ClientID using
+// only the byClient index. Fallback mutes lift after kickMuteWindow; this is
+// intentionally not permanent revocation semantics.
+func (r *Registry) KickClient(clientID uint64) int {
+	if clientID == 0 {
+		return 0
+	}
+	return r.closeClients([]uint64{clientID}, true)
+}
+
+func (r *Registry) closeClients(clientIDs []uint64, kick bool) int {
+	wanted := make(map[uint64]struct{}, len(clientIDs))
+	for _, id := range clientIDs {
+		if id != 0 {
+			wanted[id] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
+		return 0
+	}
+	now := time.Now()
+	r.access.Lock()
+	var closers []pending
+	cut := 0
+	for id := range wanted {
+		indexed := r.byClient[id]
+		if len(indexed) == 0 {
+			continue
+		}
+		sources := make([]string, 0, len(indexed))
+		for source := range indexed {
+			sources = append(sources, source)
+		}
+		for _, source := range sources {
+			e := r.sources[source]
+			if e == nil || e.clientID != id {
+				continue
+			}
+			cut++
+			if e.closer != nil {
+				closers = append(closers, pending{source, e.closer, block{at: now, kick: kick, token: e.token}})
+				r.removeSourceLocked(source, e)
+				delete(r.blocked, source)
+				continue
+			}
+			r.blocked[source] = &block{at: now, kick: kick, token: e.token}
+		}
+	}
+	r.access.Unlock()
+	r.runClosers(closers)
+	return cut
 }

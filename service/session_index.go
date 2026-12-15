@@ -164,10 +164,11 @@ func (s *SessionIndexService) CloseClientSession(clientID uint64, id string) (bo
 	return tracker.CloseClientSession(clientID, sessionID)
 }
 
-// CloseClientSessions closes every routed connection of one stable client id
-// across its captured display names. Protocol-level multiplex carrier sessions
-// remain name-indexed in core/usersession and need 05/protocol wiring for a
-// stable-id kick; this narrow entry deliberately does not kick by name.
+// CloseClientSessions actively disconnects one still-authorized stable client
+// id: it closes routed connections and kicks its ID-indexed protocol carriers
+// with active-kick semantics (temporary kickMuteWindow fallback), never by
+// name. It returns the routed connection count; name-only protocols such as
+// AnyTLS are not addressable by stable ID.
 func (s *SessionIndexService) CloseClientSessions(clientID uint64) (int, error) {
 	if clientID == 0 {
 		return 0, common.NewError("invalid client id")
@@ -176,5 +177,53 @@ func (s *SessionIndexService) CloseClientSessions(clientID uint64) (int, error) 
 	if tracker == nil {
 		return 0, common.NewError("core is not running")
 	}
-	return tracker.CloseClientSessions(clientID), nil
+	closed := tracker.CloseClientSessions(clientID)
+	if corePtr != nil {
+		corePtr.KickClientCarriers(clientID)
+	}
+	return closed, nil
+}
+
+// ClientSessionRevokeResult reports the scope closed by a permanent stable-ID
+// revocation: routed connections plus protocol-level carriers matched.
+type ClientSessionRevokeResult struct {
+	RoutedSessions  int `json:"routedSessions"`
+	CarrierSessions int `json:"carrierSessions"`
+}
+
+// RevokeClientSessions permanently revokes the listed stable ClientIDs: it
+// closes their routed connections and protocol carriers using stable-ID
+// indexes only (never name lookup), in one inbound pass for the whole batch.
+// Carrier fallback mutes use permanent blockTimeout semantics, not the active
+// kick's 30-second mute. ClientID 0 is ignored; name-only protocols such as
+// AnyTLS are not addressable by stable ID. Returns counts for routed sessions
+// and matched protocol carrier entries (closed or muted).
+func (s *SessionIndexService) RevokeClientSessions(clientIDs []uint64) (ClientSessionRevokeResult, error) {
+	result := ClientSessionRevokeResult{}
+	ids := make([]uint64, 0, len(clientIDs))
+	seen := make(map[uint64]struct{}, len(clientIDs))
+	for _, id := range clientIDs {
+		if id == 0 {
+			continue
+		}
+		if _, loaded := seen[id]; loaded {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return result, nil
+	}
+	tracker := activeSessionTracker()
+	if tracker == nil {
+		return result, common.NewError("core is not running")
+	}
+	for _, id := range ids {
+		result.RoutedSessions += tracker.CloseClientSessions(id)
+	}
+	if corePtr != nil {
+		result.CarrierSessions = corePtr.CloseClientCarriers(ids)
+	}
+	return result, nil
 }

@@ -200,9 +200,12 @@ func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadat
 		// closing this connection. RouteConnection below blocks for as long as
 		// the multiplex session lives, so the deferred untrack is not early.
 		source := metadata.Source.String()
-		h.sessions.Track(source, conn)
-		h.sessions.Bind(user, source)
-		defer h.sessions.Untrack(source)
+		effective := principal
+		if effective.Name == "" {
+			effective.Name = user
+		}
+		token := h.sessions.TrackIdentity(effective, source, conn)
+		defer h.sessions.Unregister(source, token)
 	}
 	if h.tracker != nil {
 		conn = h.tracker.TrackConnection(conn, metadata)
@@ -248,6 +251,20 @@ func (h *MultiInbound) CloseUserSessions(keep map[string]struct{}) int {
 func (h *MultiInbound) KickUserSessions(user string) int {
 	return h.sessions.KickUserSessions(user)
 }
+
+// CloseClientSessions permanently revokes protocol carriers by captured stable
+// ClientID (permanent blockTimeout fallback when a carrier cannot be located).
+func (h *MultiInbound) CloseClientSessions(clientIDs []uint64) int {
+	return h.sessions.CloseClients(clientIDs)
+}
+
+// KickClientSessions actively disconnects one still-authorized stable ClientID
+// (temporary kickMuteWindow fallback), preserving active-kick semantics.
+func (h *MultiInbound) KickClientSessions(clientID uint64) int {
+	return h.sessions.KickClient(clientID)
+}
+
+var _ usersession.ClientCloser = (*MultiInbound)(nil)
 
 //nolint:staticcheck
 func (h *MultiInbound) NewError(ctx context.Context, err error) {
