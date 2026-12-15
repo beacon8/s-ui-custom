@@ -340,3 +340,105 @@ func TestDepleteUsesUsageNotLegacyColumns(t *testing.T) {
 		}
 	})
 }
+
+func TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		defer closeTestDB(t)
+		db := database.GetDB()
+		if _, err := (&SettingService{}).GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+		statsMu.Lock()
+		pendingStats = nil
+		pendingUsage = nil
+		onlineResources = &onlines{}
+		statsMu.Unlock()
+		defer func() {
+			statsMu.Lock()
+			pendingStats = nil
+			pendingUsage = nil
+			statsMu.Unlock()
+			statsCommit = func(tx *gorm.DB) error { return tx.Commit().Error }
+		}()
+
+		aliceID := createServiceClient(t, db, "alice")
+		bobID := createServiceClient(t, db, "bob")
+		identity1, err := loadClientIdentitySnapshot(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drained1 := []model.Stats{
+			{Resource: "user", Tag: "alice", Direction: true, Traffic: 100},
+			{Resource: "user", Tag: "bob", Direction: false, Traffic: 200},
+		}
+		// First cycle fails at commit: the error must reach the caller and the
+		// batch must stay pending with the first snapshot's stable ids.
+		statsCommit = func(tx *gorm.DB) error { return fmt.Errorf("injected commit failure") }
+		err = (&StatsService{}).saveStatsDrained(db, identity1, drained1, false, 60)
+		if err == nil || err.Error() != "injected commit failure" {
+			t.Fatalf("expected propagated commit error, got %v", err)
+		}
+		statsCommit = func(tx *gorm.DB) error { return tx.Commit().Error }
+		usage, _ := database.LoadClientUsage(db, []uint{aliceID, bobID})
+		if usage[aliceID].TotalUp != 0 || usage[bobID].TotalDown != 0 {
+			t.Fatalf("failed commit wrote usage: %+v", usage)
+		}
+		statsMu.Lock()
+		if pendingUsage[aliceID] == nil || pendingUsage[aliceID].Up != 100 || pendingUsage[bobID] == nil || pendingUsage[bobID].Down != 200 {
+			statsMu.Unlock()
+			t.Fatalf("pending usage not preserved by stable id")
+		}
+		statsMu.Unlock()
+
+		// Between attempts: alice renamed (same id), old bob deleted and a new
+		// bob created with the same name (new id), plus a fresh user charlie.
+		editServiceClient(t, db, map[string]any{"id": aliceID, "name": "alice-renamed", "enable": true, "config": map[string]any{}, "inbounds": []uint{}})
+		tx := db.Begin()
+		if _, _, err := (&ClientService{}).DeleteClients(tx, []uint{bobID}); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		newBobID := createServiceClient(t, db, "bob")
+		charlieID := createServiceClient(t, db, "charlie")
+		if newBobID == bobID {
+			t.Fatalf("new bob reused id %d", bobID)
+		}
+		identity2, err := loadClientIdentitySnapshot(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drained2 := []model.Stats{
+			{Resource: "user", Tag: "alice-renamed", Direction: true, Traffic: 5},
+			{Resource: "user", Tag: "bob", Direction: false, Traffic: 7},
+			{Resource: "user", Tag: "charlie", Direction: true, Traffic: 11},
+		}
+		if err := (&StatsService{}).saveStatsDrained(db, identity2, drained2, false, 60); err != nil {
+			t.Fatalf("retry failed: %v", err)
+		}
+		usage, _ = database.LoadClientUsage(db, []uint{aliceID, newBobID, charlieID, bobID})
+		if usage[aliceID].TotalUp != 105 {
+			t.Fatalf("renamed user pending+new = %d, want 105 (not lost): %+v", usage[aliceID].TotalUp, usage[aliceID])
+		}
+		if usage[newBobID].TotalDown != 7 || usage[newBobID].TotalUp != 0 {
+			t.Fatalf("same-name new user = %+v, want only new 7/down and no old 200", usage[newBobID])
+		}
+		if usage[charlieID].TotalUp != 11 {
+			t.Fatalf("new user charlie = %+v, want 11", usage[charlieID])
+		}
+		if _, exists := usage[bobID]; exists {
+			t.Fatalf("deleted bob id unexpectedly has usage row")
+		}
+		statsMu.Lock()
+		if len(pendingStats) != 0 || len(pendingUsage) != 0 {
+			statsMu.Unlock()
+			t.Fatalf("pending not cleared after success")
+		}
+		statsMu.Unlock()
+	})
+}

@@ -131,3 +131,10 @@
 | PG17 | 100,000 | 1.30s | 5.23s | 479ms | 36.8 MB | 6.08ms | 1 | 2.36s | 712 MB |
 
 说明/未测：地址页 50 人查询恒为 1 条 SQL，不随规则数或绑定总数增长；config 构建仍为 O(绑定数+规则数) 且一次性输出 36MB 配置，10 万规模的核内配置加载/热重载未测；HeapAlloc 为探针结束后的 Go 堆快照，不等于进程 RSS 峰值；升级未覆盖真实 10 万用户原库的磁盘/WAL 与中断恢复；1000 节点 dry-run 含完整 sing-box 配置校验，2.36s 为合成配置校验成本，真实导入批量写仍需 03/06 优化。内部复杂逻辑/条件规则数量若很大时仍按候选-复杂规则评估，需在后续规模验证中监控。
+
+### 02C 审核返修：重试保留首次稳定 ID 与提交错误传播（独立提交）
+
+- `service/stats.go`：`SaveStats` 不再在 defer 中吞掉提交错误；拆出 `saveStatsDrained` 显式处理事务失败/提交失败并返回错误。待重试用量改为 `pendingUsage map[clientID]*pendingUserDelta`，首次排空时即按首次 identity 快照解析为稳定 ID；后续新排空按新快照解析，二者**按 client ID 分开合并**（只合并同一 ID 的改名用户，不按名称合并），历史统计行仍保留原排空名称。
+- 任一写入或提交失败时回滚事务并恢复合并后的 `pendingStats`/`pendingUsage`；成功后才清空并更新 onlineResources。`statsCommit` 为测试 seam 模拟 commit 错误。
+- 双库回归 `TestStatsRetryKeepsFirstStableIDAndPropagatesCommitError`：首次排空写入后 commit 失败错误返回调用方且用量落库为 0、pending 保留 alice(100)/bob(200)；改名 alice（同 ID）、删除 bob 后同名重建（新 ID）、新增 charlie，下一轮新排空含新 bob 7/charlie 11/alice-renamed 5；重试成功后 alice-renamed=105（旧量不丢）、新 bob 仅 7（旧 200 不转给新 ID）、charlie=11、旧 bob 用量不存在、pending 清空。
+- 未变范围：认证时绑定 ID、去掉全表快照、持久重放批次仍由 sessions/阶段 06 承担；本分支未改 core/。
