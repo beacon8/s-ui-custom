@@ -773,6 +773,44 @@ func TestSchemaCompatPlannedFixtures(t *testing.T) {
 			})
 		}
 	})
+	t.Run("02d-19-fabricated-excluded-idempotency-rejected", func(t *testing.T) {
+		fixture := prepareFixture(t, "02d-19.suibak", extFixture19SHA)
+		ambiguous := rewriteManifest(t, fixture, func(m map[string]any) {
+			m["excluded"] = []string{"client_idempotencies"}
+		})
+		if _, err := database.InspectBackup(ambiguous); err == nil || !strings.Contains(err.Error(), "indistinguishable") {
+			t.Fatalf("reported red-light fixture preview err = %v", err)
+		}
+		dir := t.TempDir()
+		t.Setenv("SUI_DB_FOLDER", dir)
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		t.Setenv("SUI_DB_ENV_FILE", filepath.Join(t.TempDir(), "missing.env"))
+		closeGlobalIfOpen()
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		db := database.GetDB()
+		if err := db.Create(&model.ClientIdempotency{ActorId: 1, IdemKey: "check-stale", RequestHash: "h", Kind: "batch", Result: "{}"}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.RestoreBackup(ambiguous); err == nil || !strings.Contains(err.Error(), "indistinguishable") {
+			t.Fatalf("reported red-light fixture restore err = %v", err)
+		}
+		var stale int64
+		db.Model(&model.ClientIdempotency{}).Where("actor_id = ? AND idem_key = ?", 1, "check-stale").Count(&stale)
+		if stale != 1 {
+			t.Fatalf("rejected fixture restore modified target idempotency: %d", stale)
+		}
+		if _, err := database.PreflightMigration(database.MigrationOptions{
+			Source:   database.MigrationSource{Type: "backup", Path: ambiguous},
+			Target:   database.MigrationTarget{Type: "sqlite", Path: filepath.Join(t.TempDir(), "target.db")},
+			StateDir: privateStateDir(t),
+		}); err == nil || !strings.Contains(err.Error(), "indistinguishable") {
+			t.Fatalf("reported red-light fixture migration preflight err = %v", err)
+		}
+		closeGlobalIfOpen()
+	})
 	t.Run("pg-cross-database-migration-of-legacy-fixture", func(t *testing.T) {
 		fixture := prepareFixture(t, "01f-16-no-stats.suibak", extFixture16NoStats)
 		pgDSN := newTestPostgres(t)
@@ -943,4 +981,164 @@ func TestSchemaCompatPGOlderTargetSchemaRestoreRefused(t *testing.T) {
 	if check.Migrator().HasTable("client_idempotencies") {
 		t.Fatal("refused PG restore upgraded old target schema")
 	}
+}
+
+func TestSchemaCompatExclusionPolicyAndWriteSide(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		defer closeDB(t)
+		db := database.GetDB()
+		seedLegacySourceData(t, db, false)
+		currentBackup, _ := writeSuibakToFile(t, "")
+
+		t.Run("cli-reported-old19-fabricated-last-exclusion", func(t *testing.T) {
+			// Simulate the confirmed red-light case: 19-table legacy manifest
+			// with excluded=["client_idempotencies"], no layout marker.
+			ambiguous := filterBackup(t, currentBackup, layoutTables("client_inbounds", "client_egress_bindings", "client_usage"), []string{"client_idempotencies"}, "")
+			if _, err := database.InspectBackup(ambiguous); err == nil || !strings.Contains(err.Error(), "indistinguishable") {
+				t.Fatalf("ambiguous 19+excluded idempotencies inspect err = %v", err)
+			}
+			// Target has stale idempotency; restore must fail before touching it.
+			if err := database.GetDB().Create(&model.ClientIdempotency{ActorId: 1, IdemKey: "check-stale", RequestHash: "h", Kind: "batch", Result: "{}"}).Error; err != nil {
+				t.Fatal(err)
+			}
+			beforeClients := countRows(t, database.GetDB(), "clients")
+			if _, err := database.RestoreBackup(ambiguous); err == nil || !strings.Contains(err.Error(), "indistinguishable") {
+				t.Fatalf("ambiguous restore err = %v", err)
+			}
+			if countRows(t, database.GetDB(), "clients") != beforeClients {
+				t.Fatal("rejected ambiguous restore changed clients")
+			}
+			var stale int64
+			database.GetDB().Model(&model.ClientIdempotency{}).Where("idem_key = ?", "check-stale").Count(&stale)
+			if stale != 1 {
+				t.Fatalf("rejected ambiguous restore changed idempotency rows: %d", stale)
+			}
+			if _, err := database.PreflightMigration(database.MigrationOptions{
+				Source:   database.MigrationSource{Type: "backup", Path: ambiguous},
+				Target:   database.MigrationTarget{Type: "sqlite", Path: filepath.Join(t.TempDir(), "target.db")},
+				StateDir: privateStateDir(t),
+			}); err == nil || !strings.Contains(err.Error(), "indistinguishable") {
+				t.Fatalf("migration preflight inconsistent for ambiguous backup: %v", err)
+			}
+		})
+
+		t.Run("unlabeled20-requires-included-idempotency-and-phase-tables", func(t *testing.T) {
+			base20 := layoutTables("client_inbounds", "client_egress_bindings", "client_usage", "client_idempotencies")
+			required := []string{"client_idempotencies", "client_inbounds", "client_egress_bindings", "client_usage"}
+			for _, omitted := range required {
+				keep := make([]string, 0, len(base20))
+				for _, name := range base20 {
+					if name != omitted {
+						keep = append(keep, name)
+					}
+				}
+				bad := filterBackup(t, currentBackup, keep, []string{omitted}, "")
+				if _, err := database.InspectBackup(bad); err == nil || !strings.Contains(err.Error(), "indistinguishable") && !strings.Contains(err.Error(), "cannot be distinguished") && !strings.Contains(err.Error(), "indistinguishable from a legacy layout") {
+					// currentCritical table excluded with idempotency included may hit mixing error
+					if !strings.Contains(err.Error(), "refusing to mix") {
+						t.Fatalf("unlabeled20 with %s excluded err = %v", omitted, err)
+					}
+				}
+			}
+		})
+
+		t.Run("current-marked-mixing-exclusions-rejected-on-read-and-write", func(t *testing.T) {
+			// Current marker with clients excluded but idempotencies included.
+			baseline := layoutTables("client_inbounds", "client_egress_bindings", "client_usage", "client_idempotencies")
+			keepNoClients := make([]string, 0, len(baseline))
+			for _, name := range baseline {
+				if name != "clients" {
+					keepNoClients = append(keepNoClients, name)
+				}
+			}
+			badClients := filterBackup(t, currentBackup, keepNoClients, []string{"clients"}, "s-ui-20")
+			if _, err := database.InspectBackup(badClients); err == nil || !strings.Contains(err.Error(), "refusing to mix") {
+				t.Fatalf("marked current backup excluding clients err = %v", err)
+			}
+			// Writer must not create a package it would reject: excluding clients
+			// or client_idempotencies alone is refused, while stats/changes pass.
+			for _, exclude := range []string{"clients", "client_idempotencies", "users", "settings"} {
+				var buf bytes.Buffer
+				if _, err := database.BuildBackup(&buf, exclude); err == nil || !strings.Contains(err.Error(), "refusing to mix") {
+					t.Fatalf("BuildBackup exclude %q err = %v, want rejection", exclude, err)
+				}
+			}
+			for _, exclude := range []string{"stats", "changes", "stats,changes"} {
+				var buf bytes.Buffer
+				manifest, err := database.BuildBackup(&buf, exclude)
+				if err != nil {
+					t.Fatalf("BuildBackup exclude %q failed: %v", exclude, err)
+				}
+				if manifest.SchemaLayout != "s-ui-20" {
+					t.Fatalf("writer layout marker missing for exclude %q: %+v", exclude, manifest)
+				}
+				// Generated package must round-trip preview compatibility.
+				path := filepath.Join(t.TempDir(), "writer-ok.suibak")
+				if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := database.InspectBackup(path); err != nil {
+					t.Fatalf("writer package exclude %q rejected by InspectBackup: %v", exclude, err)
+				}
+			}
+			// Consistent all-or-nothing exclusion of the coupled state is legal
+			// for both writer and reader: target clients and idempotency rows
+			// remain together on the target side.
+			allCoupled := []string{"clients", "users", "settings", "tokens", "import_batches",
+				"subscription_groups", "subscription_members", "subscription_relay_bindings",
+				"client_inbounds", "client_egress_bindings", "client_usage", "client_idempotencies"}
+			var coupledBuf bytes.Buffer
+			if _, err := database.BuildBackup(&coupledBuf, strings.Join(allCoupled, ",")); err != nil {
+				t.Fatalf("BuildBackup coupled exclusion failed: %v", err)
+			}
+			coupledPath := filepath.Join(t.TempDir(), "coupled.suibak")
+			if err := os.WriteFile(coupledPath, coupledBuf.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := database.InspectBackup(coupledPath); err != nil {
+				t.Fatalf("coupled writer package rejected: %v", err)
+			}
+			if err := database.GetDB().Create(&model.ClientIdempotency{ActorId: 1, IdemKey: "coupled-keep", RequestHash: "h", Kind: "batch", Result: "{}"}).Error; err != nil {
+				t.Fatal(err)
+			}
+			clientsBefore := countRows(t, database.GetDB(), "clients")
+			if _, err := database.RestoreBackup(coupledPath); err != nil {
+				t.Fatalf("coupled marked backup restore failed: %v", err)
+			}
+			if countRows(t, database.GetDB(), "clients") != clientsBefore {
+				t.Fatal("coupled exclusion did not preserve target clients")
+			}
+			var coupledKeep int64
+			database.GetDB().Model(&model.ClientIdempotency{}).Where("idem_key = ?", "coupled-keep").Count(&coupledKeep)
+			if coupledKeep != 1 {
+				t.Fatalf("coupled exclusion did not preserve target idempotency: %d", coupledKeep)
+			}
+		})
+
+		t.Run("legacy-does-not-guess-or-clear-stats-with-stats-excluded", func(t *testing.T) {
+			// Legacy layout 16 excluding changes is a legal historical exclusion:
+			// target changes stay, relation/usage are upgraded, stats included.
+			legacyNoChanges := filterBackup(t, currentBackup, layout16Tables, []string{"changes"}, "")
+			if err := database.GetDB().Create(&model.Changes{DateTime: 999, Actor: "target-keep", Key: "clients", Action: "custom", Obj: json.RawMessage(`"keep"`)}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := database.GetDB().Where("key = ?", "norway-noop").Delete(&model.Changes{}).Error; err != nil {
+				t.Fatal(err)
+			}
+			var changesBefore int64
+			database.GetDB().Model(&model.Changes{}).Where("actor = ?", "target-keep").Count(&changesBefore)
+			if _, err := database.RestoreBackup(legacyNoChanges); err != nil {
+				t.Fatalf("restore legacy excluding changes: %v", err)
+			}
+			verifyFixtureClientState(t, database.GetDB(), false)
+			var targetKeep int64
+			database.GetDB().Model(&model.Changes{}).Where("actor = ?", "target-keep").Count(&targetKeep)
+			if targetKeep != 1 {
+				t.Fatalf("excluded legacy changes target row lost: %d", targetKeep)
+			}
+		})
+	})
 }

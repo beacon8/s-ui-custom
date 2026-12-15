@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -176,6 +177,14 @@ func BuildBackupFromDB(db *gorm.DB, dbType, exclude string, w io.Writer) (Backup
 		return BackupManifest{}, err
 	}
 	excluded := parseBackupExclude(exclude, specs)
+	excludedNames := make([]string, 0, len(excluded))
+	for name := range excluded {
+		excludedNames = append(excludedNames, name)
+	}
+	sort.Strings(excludedNames)
+	if err := validateCurrentBackupExclusions(excludedNames); err != nil {
+		return BackupManifest{}, err
+	}
 	var manifest BackupManifest
 	if err := withBackupSnapshot(dbType, db, func(tx *gorm.DB) error {
 		m, err := buildBackupWithTx(tx, dbType, specs, excluded, w)

@@ -227,36 +227,25 @@ func writeCraftedBackupRaw(t *testing.T, manifest map[string]any, ndjson string)
 func writeCraftedBackupOpt(t *testing.T, manifest map[string]any, ndjson string, fillExcluded bool) string {
 	t.Helper()
 	if fillExcluded {
+		// Crafted current-layout fixtures list the requested test tables first
+		// (in their original order) and all remaining schema tables as empty
+		// included tables, with the independent current layout marker. Explicit
+		// manifest["excluded"] entries are preserved for negative tests.
+		tables, _ := manifest["tables"].([]map[string]any)
 		included := map[string]bool{}
-		if tables, ok := manifest["tables"].([]map[string]any); ok {
-			for _, row := range tables {
-				if name, ok := row["name"].(string); ok {
-					included[name] = true
-				}
-			}
-		}
-		excluded := map[string]bool{}
-		var excludedList []string
-		switch ex := manifest["excluded"].(type) {
-		case []string:
-			for _, name := range ex {
-				excluded[name] = true
-				excludedList = append(excludedList, name)
-			}
-		case []any:
-			for _, v := range ex {
-				if name, ok := v.(string); ok {
-					excluded[name] = true
-					excludedList = append(excludedList, name)
-				}
+		for _, row := range tables {
+			if name, ok := row["name"].(string); ok {
+				included[name] = true
 			}
 		}
 		for _, name := range allBackupTables {
-			if !included[name] && !excluded[name] {
-				excludedList = append(excludedList, name)
+			if !included[name] {
+				tables = append(tables, map[string]any{"name": name, "rows": 0})
+				included[name] = true
 			}
 		}
-		manifest["excluded"] = excludedList
+		manifest["tables"] = tables
+		manifest["schemaLayout"] = "s-ui-20"
 	}
 	var compressed bytes.Buffer
 	gz := gzip.NewWriter(&compressed)

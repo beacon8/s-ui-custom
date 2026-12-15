@@ -95,13 +95,61 @@ func missingTableNames(current map[string]bool, seen map[string]bool) []string {
 // (unlabeled) manifests are accepted only when their included+excluded table
 // set exactly equals one confirmed released layout (16/17/18/19), plus the
 // complete current 20-table set for pre-marker current backups.
+// currentCriticalStateTables must stay on the same source side as
+// client_idempotencies in a current-layout backup: restoring idempotency
+// results whose actor/customer state was excluded (or preserving target
+// idempotency keys while replacing actor/customer state) would mix two
+// databases. Excluding idempotency together with all of these tables is
+// consistent because both sides stay on the target.
+var currentCriticalStateTables = map[string]bool{
+	"clients":                     true,
+	"users":                       true,
+	"settings":                    true,
+	"tokens":                      true,
+	"import_batches":              true,
+	"subscription_groups":         true,
+	"subscription_members":        true,
+	"subscription_relay_bindings": true,
+	"client_inbounds":             true,
+	"client_egress_bindings":      true,
+	"client_usage":                true,
+}
+
+func validateCurrentLayoutExclusionSet(excluded map[string]bool) error {
+	idemExcluded := excluded["client_idempotencies"]
+	if !idemExcluded {
+		for name := range currentCriticalStateTables {
+			if excluded[name] {
+				return fmt.Errorf("current layout backup includes client_idempotencies but excludes customer/admin state table %q; refusing to mix restored idempotency results with another database's state", name)
+			}
+		}
+		return nil
+	}
+	for name := range currentCriticalStateTables {
+		if !excluded[name] {
+			return fmt.Errorf("current layout backup excludes client_idempotencies but includes customer/admin state table %q; refusing to mix restored state with another database's idempotency results", name)
+		}
+	}
+	return nil
+}
+
+func validateCurrentBackupExclusions(excludedNames []string) error {
+	excluded := make(map[string]bool, len(excludedNames))
+	for _, name := range excludedNames {
+		excluded[name] = true
+	}
+	return validateCurrentLayoutExclusionSet(excluded)
+}
+
 func resolveBackupLayout(manifest *BackupManifest, specs []backupTableSpec) (*backupLayout, error) {
 	if manifest == nil {
 		return nil, errors.New("backup manifest is missing")
 	}
 	currentSet := tableSetFromSpecs(specs)
+	included := make(map[string]bool)
 	seen := make(map[string]bool)
 	for _, t := range manifest.Tables {
+		included[t.Name] = true
 		seen[t.Name] = true
 	}
 	for _, name := range manifest.Excluded {
@@ -118,11 +166,30 @@ func resolveBackupLayout(manifest *BackupManifest, specs []backupTableSpec) (*ba
 			}
 			return nil, errors.New("backup manifest table set does not match its schema layout")
 		}
+		if err := validateCurrentLayoutExclusionSet(excludedSetFromManifest(manifest)); err != nil {
+			return nil, err
+		}
 		return &backupLayout{Key: "20", Tables: currentSet, Legacy: false}, nil
 	}
 	// No layout marker: accept only an exact confirmed layout.
 	for _, layout := range legacyLayouts() {
 		if sameTableSet(seen, layout.Tables) {
+			if layout.Key == "20" {
+				// An unlabeled 20-table package is current only when the
+				// idempotency table and all required phase-02 tables are really
+				// present in payload; otherwise it is indistinguishable from
+				// an old layout with a fabricated exclusion.
+				for _, required := range []string{"client_idempotencies", "client_inbounds", "client_egress_bindings", "client_usage"} {
+					if !included[required] {
+						return nil, fmt.Errorf("unlabeled 20-table backup has %q only in excluded, indistinguishable from a legacy layout with a fabricated exclusion; run preflight/upgrade source and create a marked backup", required)
+					}
+				}
+				if err := validateCurrentLayoutExclusionSet(excludedSetFromManifest(manifest)); err != nil {
+					return nil, err
+				}
+			} else if err := legacyExclusionsSafeForRebuild(manifest); err != nil {
+				return nil, err
+			}
 			return layout, nil
 		}
 	}
@@ -136,6 +203,14 @@ func resolveBackupLayout(manifest *BackupManifest, specs []backupTableSpec) (*ba
 // legacyExclusionsSafeForRebuild rejects legacy backups that exclude tables
 // used as inputs to the controlled upgrade/backfill; otherwise normalization
 // would treat preserved target rows as absent and derive empty dependent tables.
+func excludedSetFromManifest(manifest *BackupManifest) map[string]bool {
+	out := make(map[string]bool, len(manifest.Excluded))
+	for _, name := range manifest.Excluded {
+		out[name] = true
+	}
+	return out
+}
+
 func legacyExclusionsSafeForRebuild(manifest *BackupManifest) error {
 	for _, name := range manifest.Excluded {
 		switch name {
@@ -250,10 +325,6 @@ func normalizeLegacyBackup(path string, manifest *BackupManifest, specs []backup
 	return normPath, &normManifest, cleanup, nil
 }
 
-// verifyRestoreTargetSchema protects same-library restore from writing a
-// current-layout backup into an older or unfamiliar target schema. Migration
-// targets that explicitly prepare/upgrade their schema in one locked
-// transaction skip this check.
 func setBackupManifestField(path, key string, value any) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -285,6 +356,10 @@ func setBackupManifestField(path, key string, value any) error {
 	return os.WriteFile(path, out.Bytes(), 0o600)
 }
 
+// verifyRestoreTargetSchema protects same-library restore from writing a
+// current-layout backup into an older or unfamiliar target schema. Migration
+// targets that explicitly prepare/upgrade their schema in one locked
+// transaction skip this check.
 func verifyRestoreTargetSchema(tx *gorm.DB, specs []backupTableSpec) error {
 	known := make(map[string]bool, len(specs))
 	for _, spec := range specs {
