@@ -981,7 +981,7 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 // explicit target handle inside one transaction. "postgres" selects PostgreSQL
 // locking/sequence behaviour; SQLite handles composite tables without an id.
 func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manifest *BackupManifest, specs []backupTableSpec, safetyDir string, writeSafety bool, prepareSchema bool, verify func(tx *gorm.DB) error, preSwitchVerify func(tx *gorm.DB) error, afterLockVerify func(tx *gorm.DB) error, afterSafetyVerify func(tx *gorm.DB) error) (string, error) {
-	specByName, err := validateManifestTables(manifest, specs)
+	specByName, layout, err := validateManifestTablesWithLayout(manifest, specs)
 	if err != nil {
 		return "", err
 	}
@@ -1222,6 +1222,14 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		if err := tx.Exec("DROP TABLE " + quoteIdentifier(tmp)).Error; err != nil {
 			return safetyPath, err
 		}
+	}
+	// A verified layout-20/21 package carries authoritative relation/binding/
+	// usage tables even when historical markers are absent (for example an old
+	// package whose marker row was removed). Record the missing minimal layout
+	// state inside this same transaction after the original manifest row-count
+	// verification, so a later InitDB does not re-authorize old JSON/columns.
+	if err := ensureAuthoritativeLayoutMarkers(tx, layout.Key, manifest.Excluded); err != nil {
+		return safetyPath, err
 	}
 	if verify != nil {
 		if err := verify(tx); err != nil {

@@ -89,6 +89,45 @@ func setDataMarker(tx *gorm.DB, key, value string) error {
 	return tx.Create(&model.Setting{Key: key, Value: value}).Error
 }
 
+// authoritativeLayoutMarkerValue is the minimal state written for a verified
+// authoritative layout package whose historical phase-02 migration marker is
+// missing. It intentionally records only the layout that already carries the
+// authoritative tables, never fabricated business counts.
+func authoritativeLayoutMarkerValue(layoutKey string) string {
+	return "authoritative_layout=s-ui-" + layoutKey
+}
+
+// ensureAuthoritativeLayoutMarkers marks a verified layout-20/21 restore as
+// already containing authoritative relation/binding/usage tables. It runs
+// only inside the restore transaction after manifest/layout validation and
+// row-count verification, preserves every existing non-empty marker value, and
+// does nothing when settings are excluded (the preserved target settings must
+// not be touched). Layouts 16-19 still use the existing marker-based backfill.
+func ensureAuthoritativeLayoutMarkers(tx *gorm.DB, layoutKey string, excludedNames []string) error {
+	if layoutKey != "20" && layoutKey != "21" {
+		return nil
+	}
+	for _, name := range excludedNames {
+		if name == "settings" {
+			return nil
+		}
+	}
+	value := authoritativeLayoutMarkerValue(layoutKey)
+	for _, key := range []string{dataMarker02A, dataMarker02B, dataMarker02C} {
+		done, err := hasDataMarker(tx, key)
+		if err != nil {
+			return err
+		}
+		if done {
+			continue
+		}
+		if err := setDataMarker(tx, key, value); err != nil {
+			return fmt.Errorf("recording authoritative layout %s for %s: %w", layoutKey, key, err)
+		}
+	}
+	return nil
+}
+
 // ensureDataSchema adds the constraints GORM migrations do not create for new
 // phase-02 tables. PostgreSQL has foreign-key generation disabled globally, so
 // the constraints are added explicitly. SQLite keeps foreign_keys off for the
