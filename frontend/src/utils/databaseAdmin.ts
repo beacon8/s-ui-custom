@@ -97,6 +97,8 @@ export interface MigrationPreflightView {
   snapshotMigration: boolean
   autoSwitch: boolean
   autoCatchUp: boolean
+  sourceWriteStopMeasured: boolean
+  offlineSwitchRequired: boolean
   stopWriteImpact: string
   switchInstructions: string
   rollbackInstructions: string
@@ -116,16 +118,24 @@ export interface MigrationResultView {
   excluded?: string[]
   tables?: Record<string, number>
   totalDurationMs: number
-  stopWriteDurationMs: number
+  targetSwitchDurationMs: number
   peakMemoryBytes: number
   tempDiskBytes: number
   verification?: string[]
   snapshotMigration: boolean
   autoSwitch: boolean
   autoCatchUp: boolean
+  sourceWriteStopMeasured: boolean
+  offlineSwitchRequired: boolean
+  targetMayHaveChanged: boolean
   stopWriteImpact?: string
   switchInstructions: string
   rollbackInstructions: string
+}
+
+export interface MigrationConfirmBusy {
+  busy: boolean
+  retryable: boolean
 }
 
 export interface DatabaseRestoreCapabilities {
@@ -236,6 +246,10 @@ export function formatUnixInTimezone(unixSeconds: number | null | undefined, tim
   }
 }
 
+export function isMigrationBusyResponse(value: unknown): value is MigrationConfirmBusy {
+  return Boolean(value && typeof value === 'object' && (value as { busy?: unknown }).busy === true)
+}
+
 export function buildMigrationConfirmText(view: MigrationPreflightView): string {
   const t = (key: string) => i18n.global.t(`ui.dbAdmin.${key}`)
   const tables = Object.entries(view.tables || {})
@@ -250,6 +264,8 @@ export function buildMigrationConfirmText(view: MigrationPreflightView): string 
   if (view.excluded && view.excluded.length > 0) {
     lines.push(`${t('migrationExcludedTables')}: ${view.excluded.join(', ')}`)
   }
+  lines.push(`${t('migrationSourceStopUnmeasured')}`)
+  lines.push(`${t('migrationOfflineSwitchRequired')}`)
   lines.push(`${t('migrationStopWrite')}: ${view.stopWriteImpact}`)
   lines.push(`${t('migrationSwitch')}: ${view.switchInstructions}`)
   lines.push(`${t('migrationRollback')}: ${view.rollbackInstructions}`)

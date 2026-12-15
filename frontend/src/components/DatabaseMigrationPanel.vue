@@ -10,6 +10,13 @@
       class="db-admin-block"
       :message="$t('ui.dbAdmin.migrationSnapshotNotice')"
     />
+    <a-alert
+      type="warning"
+      show-icon
+      class="db-admin-block db-migration-offline-note"
+      :message="$t('ui.dbAdmin.migrationOfflineSwitchRequired')"
+      :description="$t('ui.dbAdmin.migrationSourceStopUnmeasured')"
+    />
 
     <a-form layout="vertical" class="db-migration-form">
       <a-row :gutter="[12, 0]">
@@ -120,6 +127,12 @@
         </a-descriptions-item>
         <a-descriptions-item :label="$t('ui.dbAdmin.migrationEstimateTemp')">
           {{ formatBytes(view.estimatedTempBytes) }}
+        </a-descriptions-item>
+        <a-descriptions-item :label="$t('ui.dbAdmin.migrationSourceStopMeasured')">
+          {{ view.sourceWriteStopMeasured ? $t('ui.dbAdmin.yes') : $t('ui.dbAdmin.no') }}
+        </a-descriptions-item>
+        <a-descriptions-item :label="$t('ui.dbAdmin.migrationOfflineSwitchRequired')">
+          {{ view.offlineSwitchRequired ? $t('ui.dbAdmin.yes') : $t('ui.dbAdmin.no') }}
         </a-descriptions-item>
         <a-descriptions-item :label="$t('ui.dbAdmin.migrationOverwriteRisk')">
           {{ $t('ui.dbAdmin.migrationOverwriteSafe') }}
@@ -239,8 +252,14 @@
         <a-descriptions-item :label="$t('ui.dbAdmin.migrationDuration')">
           {{ lastResult.totalDurationMs }} ms
         </a-descriptions-item>
-        <a-descriptions-item :label="$t('ui.dbAdmin.migrationStopWriteDuration')">
-          {{ lastResult.stopWriteDurationMs }} ms
+        <a-descriptions-item :label="$t('ui.dbAdmin.migrationTargetSwitchDuration')">
+          {{ lastResult.targetSwitchDurationMs }} ms
+        </a-descriptions-item>
+        <a-descriptions-item :label="$t('ui.dbAdmin.migrationSourceStopMeasured')">
+          {{ lastResult.sourceWriteStopMeasured ? $t('ui.dbAdmin.yes') : $t('ui.dbAdmin.no') }}
+        </a-descriptions-item>
+        <a-descriptions-item :label="$t('ui.dbAdmin.migrationOfflineSwitchRequired')">
+          {{ lastResult.offlineSwitchRequired ? $t('ui.dbAdmin.yes') : $t('ui.dbAdmin.no') }}
         </a-descriptions-item>
         <a-descriptions-item :label="$t('ui.dbAdmin.migrationPeakMemory')">
           {{ formatBytes(lastResult.peakMemoryBytes) }}
@@ -259,6 +278,14 @@
           {{ lastResult.verification.join(', ') }}
         </a-descriptions-item>
       </a-descriptions>
+      <a-alert
+        v-if="lastResult.targetMayHaveChanged"
+        type="error"
+        show-icon
+        class="db-admin-block db-migration-may-have-changed"
+        :message="$t('ui.dbAdmin.migrationTargetMayHaveChanged')"
+        :description="$t('ui.dbAdmin.migrationTargetMayHaveChangedHint')"
+      />
       <a-alert
         type="info"
         show-icon
@@ -287,6 +314,7 @@ import {
   buildMigrationConfirmText,
   formBoolean,
   formatBytes,
+  isMigrationBusyResponse,
   type DatabaseAdminStatus,
   type MigrationPreflightView,
   type MigrationResultView,
@@ -404,15 +432,19 @@ async function executeConfirm() {
     })
     if (!msg || !msg.success) {
       const obj = msg?.obj as unknown
+      if (isMigrationBusyResponse(obj)) {
+        // Structured busy response from the server: keep the current preview
+        // for retry without parsing any human-readable error text.
+        error.value = t('ui.dbAdmin.migrationBusy')
+        return
+      }
       if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
         result.value = obj as MigrationResultView
+        error.value = ''
+      } else {
+        error.value = msg?.msg || t('ui.dbAdmin.migrationFailed')
       }
-      error.value = msg?.msg || t('ui.dbAdmin.migrationFailed')
-      // The server keeps a pending confirmation only when the maintenance
-      // lock was busy; any other failure/expiry consumes or invalidates it.
-      if (!msg?.msg || !msg.msg.includes('another database operation')) {
-        view.value = null
-      }
+      view.value = null
       return
     }
     const obj = msg.obj as unknown

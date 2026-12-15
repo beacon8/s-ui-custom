@@ -77,6 +77,8 @@ describe('buildMigrationConfirmText', () => {
     snapshotMigration: true,
     autoSwitch: false,
     autoCatchUp: false,
+    sourceWriteStopMeasured: false,
+    offlineSwitchRequired: true,
     stopWriteImpact: 'Snapshot migration only; stop writes for fresh data.',
     switchInstructions: 'Stop the panel and point configuration manually.',
     rollbackInstructions: 'Point configuration back to the untouched source.',
@@ -91,6 +93,8 @@ describe('buildMigrationConfirmText', () => {
     expect(text).toContain('Snapshot migration only')
     expect(text).toContain('point configuration manually')
     expect(text).toContain('untouched source')
+    expect(text).toContain('not measured')
+    expect(text).toContain('Offline switch required')
     expect(text).not.toContain('mig-123')
   })
 })

@@ -64,6 +64,8 @@ const preflight: MigrationPreflightView = {
   snapshotMigration: true,
   autoSwitch: false,
   autoCatchUp: false,
+  sourceWriteStopMeasured: false,
+  offlineSwitchRequired: true,
   stopWriteImpact: 'Snapshot migration only; stop writes and re-run preflight for fresh data.',
   switchInstructions: 'Stop the panel and point the configuration manually.',
   rollbackInstructions: 'Point the configuration back to the untouched source.',
@@ -104,6 +106,7 @@ describe('DatabaseMigrationPanel', () => {
     expect(text).toContain('stats')
     expect(text).toContain('Snapshot migration only')
     expect(text).toContain('Stop the panel and point the configuration manually.')
+    expect(wrapper.find('.db-migration-offline-note').exists()).toBe(true)
 
     postMock.mockResolvedValueOnce({ success: true, msg: '', obj: { cancelled: true } })
     await wrapper.find('.db-migration-cancel').trigger('click')
@@ -146,9 +149,10 @@ describe('DatabaseMigrationPanel', () => {
         status: 'success', at: 1768500100, verified: true,
         sourceKind: 'snapshot', sourceType: 'sqlite', sourceVersion: '1.9.0',
         targetType: 'sqlite', targetLabel: 'Panel-managed SQLite target', targetId: 'target-controlled-id',
-        excluded: ['stats'], tables: { clients: 1 }, totalDurationMs: 12, stopWriteDurationMs: 3,
+        excluded: ['stats'], tables: { clients: 1 }, totalDurationMs: 12, targetSwitchDurationMs: 3,
         peakMemoryBytes: 1024, tempDiskBytes: 2048, verification: ['tables_verified=18'],
         snapshotMigration: true, autoSwitch: false, autoCatchUp: false,
+        sourceWriteStopMeasured: false, offlineSwitchRequired: true, targetMayHaveChanged: false,
         switchInstructions: 'Stop the panel and point the configuration manually.',
         rollbackInstructions: 'Point the configuration back to the untouched source.',
       },
@@ -159,22 +163,56 @@ describe('DatabaseMigrationPanel', () => {
     expect(postMock).toHaveBeenLastCalledWith('api/databaseMigrationConfirm', { migrationId: 'migration-one-time-id' })
     expect(wrapper.text()).toContain('Migration verified')
     expect(wrapper.text()).toContain('tables_verified=18')
+    expect(wrapper.text()).toContain('3 ms')
+    expect(wrapper.find('.db-migration-may-have-changed').exists()).toBe(false)
     confirmSpy.mockRestore()
   })
 
-  it('shows server failure inline and keeps the result retryable only while busy', async () => {
+  it('keeps the preview only for the structured busy response', async () => {
     const wrapper = await mountPanel()
     await wrapper.find('.db-migration-preflight').trigger('click')
     await flushPromises()
-    postMock.mockResolvedValueOnce({ success: false, msg: 'another database operation is in progress', obj: null })
+    postMock.mockResolvedValueOnce({ success: false, msg: 'structured busy', obj: { busy: true, retryable: true } })
     const confirmSpy = vi.spyOn(Modal, 'confirm').mockImplementation(((config: { onOk?: () => Promise<void> | void }) => {
       void config.onOk?.()
       return { destroy: vi.fn(), update: vi.fn() } as never
     }) as never)
     await wrapper.find('.db-migration-confirm').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('another database operation is in progress')
     expect(wrapper.find('.db-migration-confirm').exists()).toBe(true)
+    expect(wrapper.text()).toContain('target-controlled-id')
+    expect(wrapper.find('.db-migration-error').exists()).toBe(true)
+    confirmSpy.mockRestore()
+  })
+
+  it('warns conservatively when execution failed and the target may already be written', async () => {
+    const wrapper = await mountPanel()
+    await wrapper.find('.db-migration-preflight').trigger('click')
+    await flushPromises()
+    postMock.mockResolvedValueOnce({
+      success: false,
+      msg: 'execution uncertain',
+      obj: {
+        status: 'failed', at: 1768500100, error: 'execution uncertain', verified: false,
+        sourceKind: 'snapshot', sourceType: 'sqlite', sourceVersion: '1.9.0',
+        targetType: 'sqlite', targetLabel: 'Panel-managed SQLite target', targetId: 'target-controlled-id',
+        excluded: ['stats'], tables: { clients: 1 }, totalDurationMs: 12, targetSwitchDurationMs: 3,
+        peakMemoryBytes: 1024, tempDiskBytes: 2048,
+        snapshotMigration: true, autoSwitch: false, autoCatchUp: false,
+        sourceWriteStopMeasured: false, offlineSwitchRequired: true, targetMayHaveChanged: true,
+        switchInstructions: 'Stop the panel and point the configuration manually.',
+        rollbackInstructions: 'Point the configuration back to the untouched source.',
+      },
+    })
+    const confirmSpy = vi.spyOn(Modal, 'confirm').mockImplementation(((config: { onOk?: () => Promise<void> | void }) => {
+      void config.onOk?.()
+      return { destroy: vi.fn(), update: vi.fn() } as never
+    }) as never)
+    await wrapper.find('.db-migration-confirm').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.db-migration-may-have-changed').exists()).toBe(true)
+    expect(wrapper.text()).toContain('target-controlled-id')
+    expect(wrapper.find('.db-migration-confirm').exists()).toBe(false)
     confirmSpy.mockRestore()
   })
 })
