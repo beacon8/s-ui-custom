@@ -177,7 +177,7 @@ func TestClientPageScaleSynthetic(t *testing.T) {
 			args []any
 		}{
 			{"overview-counts", `SELECT COALESCE(SUM(CASE WHEN clients.expiry > 0 AND clients.expiry <= ? THEN 1 ELSE 0 END), 0) AS expired FROM clients`, []any{nowMs / 1000}},
-			{"volume-sort", `SELECT clients.id, (` + clientPageUsageExpr + `) AS sort_key FROM clients ORDER BY ` + clientPageUsageExpr + ` DESC, clients.id ASC LIMIT 51`, nil},
+			{"volume-sort", `SELECT clients.id, (` + clientPageUsageExpr + `) AS sort_key FROM clients LEFT JOIN client_usage cu ON cu.client_id = clients.id ORDER BY ` + clientPageUsageExpr + ` DESC, clients.id ASC LIMIT 51`, nil},
 		}
 		for _, q := range planQueries {
 			prefix := "EXPLAIN QUERY PLAN "

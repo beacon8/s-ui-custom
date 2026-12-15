@@ -162,11 +162,11 @@ type clientSortSpec struct {
 	kind string // string | int
 }
 
-const clientPageUsageExpr = "COALESCE((SELECT (cu.total_up - cu.base_up) + (cu.total_down - cu.base_down) FROM client_usage cu WHERE cu.client_id = clients.id), COALESCE(clients.up, 0) + COALESCE(clients.down, 0))"
+const clientPageUsageExpr = "COALESCE((cu.total_up - cu.base_up) + (cu.total_down - cu.base_down), COALESCE(clients.up, 0) + COALESCE(clients.down, 0))"
 
 // onlineAt is authoritative in client_usage when a row exists; the legacy
 // clients.online_at column is only a fallback for pre-backfill fixtures.
-const clientPageOnlineAtExpr = "COALESCE((SELECT cu.online_at FROM client_usage cu WHERE cu.client_id = clients.id), COALESCE(clients.online_at, 0))"
+const clientPageOnlineAtExpr = "COALESCE(cu.online_at, COALESCE(clients.online_at, 0))"
 
 func normalizeClientPageFilter(f ClientPageFilter) (ClientPageFilter, *ClientResourceError) {
 	out := ClientPageFilter{
@@ -218,7 +218,7 @@ func escapeClientLike(value string) string {
 }
 
 func clientPageBaseQuery(db *gorm.DB, filter ClientPageFilter, anchorMs int64) *gorm.DB {
-	q := db.Model(&model.Client{})
+	q := db.Model(&model.Client{}).Joins("LEFT JOIN client_usage cu ON cu.client_id = clients.id")
 	nowSec := anchorMs / 1000
 	weekEndSec := (anchorMs + 7*86400*1000) / 1000
 	switch filter.State {
@@ -448,7 +448,7 @@ func clientPageOverviewCounts(db *gorm.DB, nowMs int64) (ClientOverviewCounts, *
 	sel := `COALESCE(SUM(CASE WHEN clients.expiry > 0 AND clients.expiry <= ? THEN 1 ELSE 0 END), 0) AS expired,
 		COALESCE(SUM(CASE WHEN clients.expiry > 0 AND clients.expiry > ? AND clients.expiry <= ? THEN 1 ELSE 0 END), 0) AS expiring,
 		COALESCE(SUM(CASE WHEN clients.volume > 0 AND CAST(` + clientPageUsageExpr + ` AS FLOAT) >= CAST(clients.volume AS FLOAT) * 0.9 THEN 1 ELSE 0 END), 0) AS quota`
-	if err := db.Model(&model.Client{}).Select(sel, nowSec, nowSec, weekEndSec).Scan(&row).Error; err != nil {
+	if err := db.Model(&model.Client{}).Joins("LEFT JOIN client_usage cu ON cu.client_id = clients.id").Select(sel, nowSec, nowSec, weekEndSec).Scan(&row).Error; err != nil {
 		return ClientOverviewCounts{}, clientDBError("overview counts", err)
 	}
 	return ClientOverviewCounts{Expired: row.Expired, Expiring: row.Expiring, Quota: row.Quota}, nil

@@ -471,3 +471,42 @@ func TestClientSingleCreatePatchDeleteAndActions(t *testing.T) {
 		}
 	})
 }
+
+func TestClientPatchSensitiveFieldsApplyAndAudit(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := clientPageSetup(t)
+		seedClientWriteFixtures(t, db)
+		svc := &ClientResourceService{}
+		create, ce := svc.CreateClient(json.RawMessage(`{"name":"sensitive-user","enable":true,"config":{"mixed":{"username":"sensitive-user","password":"initial-secret"}}}`), "admin")
+		if ce != nil {
+			t.Fatalf("create: %+v", ce)
+		}
+		newUUID := "55555555-5555-5555-5555-555555555555"
+		patch, ce := svc.PatchClient(create.ID, json.RawMessage(fmt.Sprintf(`{"uuid":%q,"config":{"mixed":{"username":"sensitive-user","password":"changed-secret"}}}`, newUUID)), "admin")
+		if ce != nil || patch.Apply.State != "pending" {
+			t.Fatalf("sensitive patch = %+v %+v", patch, ce)
+		}
+		raw, _ := json.Marshal(patch)
+		if strings.Contains(string(raw), newUUID) || strings.Contains(string(raw), "changed-secret") || strings.Contains(string(raw), "initial-secret") {
+			t.Fatalf("sensitive patch response leaked secret: %s", raw)
+		}
+		var stored model.Client
+		db.First(&stored, create.ID)
+		if stored.UUID != newUUID || !strings.Contains(string(stored.Config), "changed-secret") {
+			t.Fatalf("sensitive patch not stored: %+v", stored)
+		}
+		var audit model.Changes
+		db.Where("key = ? AND action = ?", "clients", "patch").Order("id desc").First(&audit)
+		if strings.Contains(string(audit.Obj), newUUID) || strings.Contains(string(audit.Obj), "changed-secret") {
+			t.Fatalf("audit leaked sensitive value: %s", audit.Obj)
+		}
+		linksPatch, ce := svc.PatchClient(create.ID, json.RawMessage(`{"links":[{"type":"external","uri":"https://external.invalid/new"}]}`), "admin")
+		if ce != nil || linksPatch.Apply.State != "notRequired" {
+			t.Fatalf("links patch = %+v %+v", linksPatch, ce)
+		}
+		rawLinks, _ := json.Marshal(linksPatch.Changes)
+		if strings.Contains(string(rawLinks), "external.invalid") {
+			t.Fatalf("links patch echoed link: %s", rawLinks)
+		}
+	})
+}
