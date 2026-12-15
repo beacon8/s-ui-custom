@@ -424,3 +424,61 @@ closedAll, _ := svc.CloseClientSessions(42)
 - 协议级 mux 载体会话（VLESS/VMess/Trojan/Shadowsocks 多路复用载体、QUIC 等）仍在 `usersession` 按名字索引；稳定 ID 关闭目前只涵盖路由会话，按 ID 踢载体需 05/协议层接线。
 - 连接/并发限制、IP 限制、限速键仍按 name；本轮仅把按稳定 ID 查询与关闭的窄入口做好，未扩大到限制键或全协议。
 - PG17 仅跑三例双库 -race 与相关定向；5 万/10 万真实并发、持久化吞吐、其他协议真实握手未测；规模数字均来自合成原子计数微测。
+
+---
+
+# 第六轮：迟到连接撤权、缓存缓冲生命周期与非透明包装边界、摘要轻量路径
+
+## 起点与提交
+
+- 起点：`b95fd83dbd47c02942ad2d20ce1aa6456bc1ce61`（干净，未合其他 SHA；本轮无合并）。
+- 独立提交：
+  - `11d25d987e94eab1da058be48644327f6cee52f0` `fix(sessions): close late revoked connections before copy and attach closer under lock`
+  - `acb3afe99d62380e14c05846a6a2c27c2672ffba` `fix(sessions): hold managed buffers through writes and absorb only transparent cache chains`
+  - `b704f95ea085a1a916e25fbd9c8071e81503c04b` `perf(sessions): add stable-id runtime summary path without per-IP detail copy`
+  - 本文件所在文档提交。
+- 仅改 `core/tracker_session.go`、`core/tracker*` 新增专属测试、`service/session_index.go`、`service/session_index_stable_id_test.go`、`docs/100k-sessions.md`。
+
+## 1. 迟到连接与并发撤权竞态
+
+- 修前红灯（测试 `TestLateConnectionRevokedDuringAbsorbIsClosedBeforeReturn`、`TestLatePacketConnectionRevokedDuringAbsorbIsClosedBeforeReturn`，日志 `tmp/06a-apply/late-before.log`）：用可控 `pauseUpstreamConn`/`pausePacketUpstreamConn` 在 absorb 的 `Upstream()` 处暂停，session 已由 `newSessionWithContext` 在锁内发布但 `session.closer` 尚未赋值；并发撤权移除索引后，暂停释放的迟到连接仍可读出缓存字节（TCP `n=1`、UDP `"p"`）。撤权路径 `CloseByInboundUsers` 当时因 nil closer 的 `takeSessions` 计数为 0；存在幽灵连接与 `closer` 字段竞争风险。
+- 修复：
+  - 新增 `attachSessionCloser`：在 `t.access` 同一把锁内确认 `t.sessions[session.ID]` 仍是该 session 后才赋值 `session.closer`；若撤权已先移除会话则返回 false，`RoutedConnection`/`RoutedPacketConnection` 在交给 copy **之前** 调用 `tracked.Close()` 关闭底层连接并取消 rate context。
+  - 不在全局锁内做 `absorb`、Upstream、Close 或阻塞 I/O；`newSessionWithContext` 仍先发布索引，使撤权能抢先发现并移除；迟到 attach 失败时自行关闭，无幽灵、无重复计费/计数泄漏；重复关闭仍幂等（`leave` 仅释放一次，已移除会话不二次扣减）。
+  - `takeSessions` 改为返回实际移除的 session 数（同时锁外关闭已挂载 closer），因此撤权先于 attach 时 `CloseByInbound`/`CloseByInboundUsers` 计数为 1，与 `CloseByUser`/`CloseClientSessions` 语义一致；`CloseSession`/`CloseClientSession` 错误语义保持。
+- 测试覆盖（`-race` 通过，日志 `tmp/06a-apply/late-after.log`）：TCP 的 `CloseByUser`、`CloseByInboundUsers`、`CloseClientSessions`、`CloseClientSession` 四条并发撤权路径与 UDP `CloseClientSessions` 均在撤权先抢到时关闭迟到连接、返回后不可读、索引/计数清零、重复撤权不再发现幽灵。
+
+## 2. WriteBuffer 托管缓冲生命周期与 absorb 边界收敛
+
+- 修前红灯（测试 `TestCachedStreamWriteBufferHoldsBufferUntilWriteCompletes`、`TestCachedStreamWriteBufferShortWriteAndError`、`TestAbsorbSkipsNonTransparentUpstreamTransform`，日志 `tmp/06a-apply/adapter-before.log`）：
+  - 非 `ExtendedWriter` 分支在 `Write` 前 `buffer.Release()` 令托管缓冲立即归零/回池：阻塞 Write 期间 `buffer.Len()==0`；短写（`n<len,nil`）返回 `nil` 而非 `io.ErrShortWrite`。
+  - `absorbCachedStreamBuffers` 沿任意 `Upstream()` 穿透非透明大写入包装，把下层缓存直接提到上层，绕过上层转换（测试 `upperConn` 应输出 `ABC` 却得到原始 `abc`）。
+- 修复：
+  - `cachedStreamConn.WriteBuffer` 在非 `ExtendedWriter` 时复用 `bufio.ExtendedWriterWrapper`：缓冲持有到 `Write` 返回后由适配器 defer 释放一次；通过小型 `shortWriteGuard` 将 `n<len && err==nil` 转成 `io.ErrShortWrite`，错误路径只释放一次，空白/短写/错误语义有测试。
+  - `ReadBuffer` 复用 `bufio.ExtendedReaderWrapper`（缓存路径包当前 cachedStreamConn、底层非扩展路径包底层 Conn），删除原来的手写读取循环；缓存耗尽后仍走底层 `N.ExtendedReader` 快路径。
+  - absorb 不再沿任意 `Upstream` 穿透：只处理 route 创建的连续 `CachedConn`/`CachedPacketConn` 链及其上方的已知透明包装（`*bufio.CounterConn`/`*bufio.CounterPacketConn`、`trafficcontrol.Tracker`、同时声明 `ReaderReplaceable=true` + `WriterReplaceable=true` 的透明包装），遇到 `deadline.Conn`/`deadline.PacketConn` 或第一个非透明/非缓存包装即停止；不绕过解码/计数/限速/读语义，不触碰上游依赖缓存或协议。
+  - 复核测试：`TestAbsorbSkipsNonTransparentUpstreamTransform`（非透明 `upperConn` 缓存输出 `ABC`）、`TestAbsorbThroughRealCounterWrapperAndReadBufferSemantics`（真实 `bufio.NewInt64CounterConn` 包装 + 双层缓存 `ab`/`cd` 顺序 + 2 字节小缓冲 `ReadBuffer` 得到 `efgh`）、原多段顺序/字节守恒/短读关闭/真实 VLESS TCP/smux 全部通过。
+
+## 3. `ClientRuntimeSnapshot` IP 摘要轻量路径
+
+- 新增核心 `SessionTracker.ClientRuntimeSummarySnapshot(clientIDs []uint64) ClientRuntimeSnapshot` 与服务 `SessionIndexService.ClientRuntimeSummarySnapshot(clientIDs []uint64) core.ClientRuntimeSnapshot`：
+  - 与详情方法使用同一 stable-ID 样本（同 `Running/Instance/SampledAt/Connections/Up/Down`），锁内只 `len(t.clientIPs[id])` 取 `IPCount`，不复制/排序 IP 明细，`IPs` 固定为空切片；未知 ID 仍返回零值项，`ClientID=0` 忽略，core 停止时 `Running=false`、`SampledAt=0`、`Clients` 空，不消费计费批次。
+  - 原 `ClientRuntimeSnapshot` 详情方法/字段/测试保持不变；调用边界：页面/客户列表每两秒轮询用 Summary，只有真正展示 IP 明细时才调用详情方法。摘要/详情共用一个内部实现按 `includeIPs` 分支，避免重复逻辑。
+- 验证：
+  - 功能对等：`TestClientRuntimeSummaryMatchesCountsAndSkipsIPDetails` 与 `service/session_index_stable_id_test.go` 校验与详情逐项相同（连接/IP 数/流量），摘要无 IP 明细、详情仍带 3/2/1 条 IP；旧 42/99/unmanaged 隔离与批次不消费断言保留。
+  - 成本独立：`TestClientRuntimeSummaryCostIndependentOfIPDetailCount` 50 客户×20 IP 与 50×500 IP 摘要均 6 allocs/次，不变；同规模详情 500 IP 为 25,256 allocs/次。
+  - `SUI_RUN_SCALE_MICRO=1` 微测（日志 `tmp/06a-apply/summary-scale.log`，Apple M5 Pro，仅合成 IP map）：50 客户每客户 200/1000/5000 IP 时摘要 alloc 恒 8,520B，耗时约 47.7µs（首次）/3.3µs/3.9µs；详情 1.34ms/5.06ms/26.5ms、分配 1.23MB/5.74MB/28.59MB，随 IP 明细线性增长。
+  - 基准（`tmp/06a-apply/summary-bench.log`，50 客户×1000 IP）：summary 9.1µs/op、8,520 B/op、6 allocs/op；detail 6.26ms/op、5.73MB/op、50,258 allocs/op。均仅内存合成微测，不是数据库/真实在线数据。
+
+## 复核命令与结果
+
+- `go test ./core/... ./service -count=1 -timeout 240s`：通过（`tmp/06a-apply/full-core-service-round6.log`）。
+- `go test ./core -run 'TestLateConnectionRevoked|TestLatePacketConnectionRevoked|TestCachedStreamWriteBuffer|TestAbsorbSkipsNonTransparent|TestAbsorbThroughRealCounter|TestCachedConn|TestCachedPacketConn|TestClientRuntimeSummary|TestClientIndexStableID|TestPanel|TestTrafficBatch|TestGetStatsToBatch|TestStableIdentity|TestSessionTracker|TestUserSpeedSnapshot|TestSetUserRates|TestIPKey|TestUserSessionPageAllocation' -count=1 -race -timeout 240s`：通过（`tmp/06a-apply/round6-core-race.log`）。
+- 原三例 SQLite + 私有 Unix socket PG17（`listen_addresses=''` 禁 TCP）`-race` 六子项全 PASS、0 DATA RACE（`tmp/06a-apply/final-race-both.log`）。
+- `TestStableIdentityRealVless*` 真实本机 VLESS TCP/smux、服务动态限速与 09 SOCKS 回归、`go build ./...`、`go vet ./core/... ./service`、`git diff --check`：通过。
+
+## 仍未放行/待下游
+
+- 05 未放行；06B/API/前端未接线；协议级 mux 载体会话与连接/IP/限速键仍按 name，需后续插件/05 接线。
+- `absorb` 对未知非透明包装采取保守停止（不绕过变换），因此此类包装若自身与并发 Close 不安全不在缓存吸收范围；实际已登记透明链（Counter/Stats/route cache）由本轮和原真实 VLESS 路径覆盖。
+- 其余协议真实握手与 5 万/10 万真实并发仍未测；本轮所有规模/成本结论为合成原子/内存微测，不代表落库吞吐或真实在线容量。
