@@ -75,11 +75,18 @@ func startExternalLockHolder(t *testing.T, dir string) (*exec.Cmd, io.WriteClose
 }
 
 func TestDatabaseOperationLockCrossProcessAndExitRelease(t *testing.T) {
-	dir := t.TempDir()
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "shared-data")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("SUI_DB_FOLDER", dir)
 
 	cmd, stdin, _, stderr := startExternalLockHolder(t, dir)
-	lockPath := filepath.Join(dir, databaseOperationLockFileName)
+	lockPath := databaseOperationLockPath()
 	st, err := os.Stat(lockPath)
 	if err != nil {
 		t.Fatalf("lock file missing: %v", err)
@@ -87,9 +94,13 @@ func TestDatabaseOperationLockCrossProcessAndExitRelease(t *testing.T) {
 	if st.Mode().Perm() != 0o600 {
 		t.Errorf("lock file mode = %o, want 0600", st.Mode().Perm())
 	}
-	dirInfo, err := os.Stat(dir)
-	if err != nil || dirInfo.Mode().Perm() != 0o700 {
-		t.Errorf("lock dir mode = %v err=%v, want 0700", dirInfo.Mode().Perm(), err)
+	lockDirInfo, err := os.Stat(databaseOperationLockDir())
+	if err != nil || lockDirInfo.Mode().Perm() != 0o700 {
+		t.Errorf("lock subdir mode = %v err=%v, want 0700", lockDirInfo.Mode().Perm(), err)
+	}
+	parentInfo, err := os.Stat(dir)
+	if err != nil || parentInfo.Mode().Perm() != 0o755 {
+		t.Errorf("existing data folder mode changed: %v err=%v, want 0755", parentInfo.Mode().Perm(), err)
 	}
 	if err := WithDatabaseOperation(func() error { return nil }); !errors.Is(err, ErrDatabaseOperationInProgress) {
 		t.Fatalf("parent acquired while child held lock: %v (child stderr=%s)", err, stderr.String())
@@ -159,6 +170,155 @@ func TestScheduledBackupSkipsWhileExternalProcessHoldsLock(t *testing.T) {
 		}
 		if n := countManagedFiles(t, backupKindScheduled); n != 1 {
 			t.Fatalf("scheduled files = %d, want 1", n)
+		}
+	})
+}
+
+func TestDatabaseOperationLockRejectsUnsafePathsAndPreservesParentMode(t *testing.T) {
+	t.Run("parent mode preserved", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "data")
+		if err := os.Mkdir(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SUI_DB_FOLDER", dir)
+		if err := WithDatabaseOperation(func() error { return nil }); err != nil {
+			t.Fatalf("lock failed: %v", err)
+		}
+		info, err := os.Stat(dir)
+		if err != nil || info.Mode().Perm() != 0o750 {
+			t.Fatalf("parent mode = %v err=%v, want unchanged 0750", info.Mode().Perm(), err)
+		}
+	})
+
+	t.Run("data folder symlink rejected", func(t *testing.T) {
+		realDir := t.TempDir()
+		if err := os.Chmod(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(t.TempDir(), "data-link")
+		if err := os.Symlink(realDir, link); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		t.Setenv("SUI_DB_FOLDER", link)
+		if err := WithDatabaseOperation(func() error { return nil }); err == nil {
+			t.Fatal("symlinked data folder accepted")
+		}
+		info, err := os.Stat(realDir)
+		if err != nil || info.Mode().Perm() != 0o755 {
+			t.Fatalf("symlink target mode changed: %v err=%v", info.Mode().Perm(), err)
+		}
+	})
+
+	t.Run("lock directory replaced by file rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SUI_DB_FOLDER", dir)
+		bad := databaseOperationLockDir()
+		if err := os.WriteFile(bad, []byte("not-a-dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(bad, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := WithDatabaseOperation(func() error { return nil }); err == nil {
+			t.Fatal("non-directory lock path accepted")
+		}
+		info, err := os.Stat(bad)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o644 {
+			t.Fatalf("abnormal lock path was modified: %v err=%v", info.Mode(), err)
+		}
+		parentInfo, _ := os.Stat(dir)
+		if parentInfo.Mode().Perm() != 0o755 {
+			t.Fatalf("parent mode changed: %o", parentInfo.Mode().Perm())
+		}
+	})
+
+	t.Run("lock directory symlink rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("SUI_DB_FOLDER", dir)
+		outside := t.TempDir()
+		if err := os.Chmod(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, databaseOperationLockDir()); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		if err := WithDatabaseOperation(func() error { return nil }); err == nil {
+			t.Fatal("symlinked lock directory accepted")
+		}
+		info, err := os.Stat(outside)
+		if err != nil || info.Mode().Perm() != 0o755 {
+			t.Fatalf("symlink target mode changed: %v err=%v", info.Mode().Perm(), err)
+		}
+	})
+
+	t.Run("lock file symlink rejected without touching target", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("SUI_DB_FOLDER", dir)
+		if err := os.Mkdir(databaseOperationLockDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		outsideFile := filepath.Join(t.TempDir(), "outside.lock")
+		if err := os.WriteFile(outsideFile, []byte("keep"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, databaseOperationLockPath()); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		if err := WithDatabaseOperation(func() error { return nil }); err == nil {
+			t.Fatal("symlinked lock file accepted")
+		}
+		data, err := os.ReadFile(outsideFile)
+		if err != nil || string(data) != "keep" {
+			t.Fatalf("symlink target changed: %q err=%v", data, err)
+		}
+		info, _ := os.Stat(outsideFile)
+		if info.Mode().Perm() != 0o640 {
+			t.Fatalf("symlink target mode changed: %o", info.Mode().Perm())
+		}
+	})
+
+	t.Run("existing unsafe lock file mode rejected not chmodded", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("SUI_DB_FOLDER", dir)
+		if err := os.Mkdir(databaseOperationLockDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(databaseOperationLockPath(), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(databaseOperationLockPath(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := WithDatabaseOperation(func() error { return nil }); err == nil {
+			t.Fatal("unsafe lock file permissions accepted")
+		}
+		info, err := os.Stat(databaseOperationLockPath())
+		if err != nil || info.Mode().Perm() != 0o644 {
+			t.Fatalf("recorded lock file mode = %v err=%v, want unchanged 0644", info, err)
+		}
+	})
+
+	t.Run("unsafe lock directory mode rejected not chmodded", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("SUI_DB_FOLDER", dir)
+		if err := os.Mkdir(databaseOperationLockDir(), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(databaseOperationLockDir(), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := WithDatabaseOperation(func() error { return nil }); err == nil {
+			t.Fatal("unsafe lock directory permissions accepted")
+		}
+		info, _ := os.Stat(databaseOperationLockDir())
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("lock dir mode changed to %o", info.Mode().Perm())
 		}
 	})
 }

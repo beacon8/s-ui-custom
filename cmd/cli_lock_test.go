@@ -43,6 +43,9 @@ func TestCmdLockHelperProcess(t *testing.T) {
 	case "restore-wait":
 		restoreDb(os.Getenv("SUI_CMD_INPUT"), false)
 		os.Exit(0)
+	case "restore-yes":
+		restoreDb(os.Getenv("SUI_CMD_INPUT"), true)
+		os.Exit(0)
 	default:
 		os.Exit(2)
 	}
