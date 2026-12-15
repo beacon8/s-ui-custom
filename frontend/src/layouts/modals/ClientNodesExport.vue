@@ -149,11 +149,12 @@
                 >
                   <span class="export-socks-name">{{ item.clientName }}</span>
                   <a-select
-                    v-model:value="socksChoice[item.clientId]"
+                    :value="socksChoice[item.clientId]"
                     size="small"
                     class="export-socks-select"
                     :options="socksOptions(item.clientId, item.clientName)"
                     :aria-label="$t('client.exportSocksEntry')"
+                    @change="(value: any) => onSocksChoiceChange(item.clientId, Number(value))"
                   />
                   <span class="export-socks-value">{{ socksCellForClient(item.clientId) }}</span>
                 </div>
@@ -185,13 +186,14 @@
                 </template>
                 <template v-else-if="column.key === 'server'">
                   <a-auto-complete
-                    v-model:value="record.server"
+                    :value="record.server"
                     class="export-server-autocomplete"
                     :options="relayOptions"
                     :filter-option="false"
                     size="small"
                     :status="serverError(record) ? 'error' : undefined"
                     :aria-label="$t('client.exportRelayAddress')"
+                    @update:value="(value: string) => updateRowEdit(record.key, { server: value })"
                   />
                   <div
                     v-if="serverError(record)"
@@ -208,7 +210,7 @@
                 </template>
                 <template v-else-if="column.key === 'port'">
                   <a-input-number
-                    v-model:value="record.serverPort"
+                    :value="record.serverPort"
                     size="small"
                     :min="1"
                     :max="65535"
@@ -216,6 +218,7 @@
                     style="width: 105px;"
                     :status="portError(record) ? 'error' : undefined"
                     :aria-label="$t('client.exportRelayPort')"
+                    @update:value="(value: number | string | null) => updateRowEdit(record.key, { serverPort: Number(value ?? 0) })"
                   />
                   <div
                     v-if="portError(record)"
@@ -325,8 +328,8 @@
                 :loading="exporting"
                 @click="downloadZip"
               >
-                <template v-if="exporting && exportTotal">
-                  {{ $t('client.exportZipPreparing', { current: exportProgress, total: exportTotal }) }}
+                <template v-if="exporting">
+                  {{ $t('client.exportZipVolumeProgress', { volume: exportVolume, rows: exportRows }) }}
                 </template>
                 <template v-else>
                   {{ $t('client.exportDownloadZip') }}
@@ -486,7 +489,12 @@ import {
   upsertRelayAddress,
   type RelayAddressEntry,
 } from '@/utils/relayAddresses'
-import { createZip, type ZipEntry } from '@/utils/zip'
+import { type ZipEntry } from '@/utils/zip'
+import {
+  DEFAULT_EXPORT_VOLUME_LIMITS,
+  ExportCancelledError,
+  zipExportVolumes,
+} from '@/clients/exportVolumes'
 import { drawQrCard, QR_CARD_HEIGHT, QR_CARD_SCALE, QR_CARD_WIDTH } from '@/utils/qrCard'
 
 interface ExportSelectionInput extends ClientSelection {
@@ -508,10 +516,23 @@ const props = defineProps<{
 
 const emit = defineEmits<{ close: [] }>()
 
+const cancelExport = (): void => {
+  exportRunId++
+  exportCancelled.value = true
+}
+
+const close = (): void => {
+  if (exporting.value) cancelExport()
+  emit('close')
+}
+
 const loading = ref(false)
 const exporting = ref(false)
 const exportProgress = ref(0)
-const exportTotal = ref(0)
+const exportVolume = ref(0)
+const exportRows = ref(0)
+const exportCancelled = ref(false)
+let exportRunId = 0
 const loadError = ref('')
 const scope = ref<'selected' | 'filtered'>('selected')
 const scopeLoading = ref(false)
@@ -521,6 +542,8 @@ const rows = ref<ExportRow[]>([])
 const addresses = reactive<Record<string, OutboundAddressEntry>>({})
 const socksByClient = reactive<Record<number, SocksEntry[]>>({})
 const socksChoice = reactive<Record<number, number>>({})
+const socksChoiceSignatures = reactive<Record<number, string>>({})
+const rowEdits = reactive<Record<string, { server?: string, serverPort?: number }>>({})
 const socksHost = ref('')
 const serviceCode = ref('')
 const persistedServiceCode = ref('')
@@ -631,7 +654,8 @@ const serverError = (row: ExportRow): string =>
   String(row.server ?? '').trim() ? '' : i18n.global.t('client.exportRelayRequired')
 const portError = (row: ExportRow): string =>
   isValidNodePort(Number(row.serverPort)) ? '' : i18n.global.t('client.exportPortInvalid')
-const landingEntry = (row: ExportRow): OutboundAddressEntry | null => addresses[row.clientName] ?? null
+const landingEntry = (row: ExportRow): OutboundAddressEntry | null =>
+  ((row as ExportRow & { landing?: OutboundAddressEntry | null }).landing ?? addresses[row.clientName] ?? null)
 const ipText = (row: ExportRow): string => outboundIpText(landingEntry(row), {
   direct: i18n.global.t('client.outboundDirect'),
   multi: i18n.global.t('client.outboundMulti'),
@@ -727,14 +751,6 @@ const persistRelayLibrary = async (): Promise<void> => {
   }
 }
 
-const rememberRelayAddresses = async (list: ExportRow[]): Promise<void> => {
-  const addresses = Array.from(new Set(list.map(row => row.server)))
-  relayLibrary.value = mergeRelayUsage(relayLibrary.value, addresses, Date.now())
-  await persistRelayLibrary()
-}
-
-const close = () => emit('close')
-
 const loadSettings = async (): Promise<void> => {
   try {
     const res = await api.get<{ success: boolean, obj: Record<string, string> }>('api/settings', {
@@ -771,6 +787,56 @@ const persistServiceCode = async (): Promise<void> => {
   }
 }
 
+const socksSignature = (entry: SocksEntry): string =>
+  `${entry.label}|${entry.host}|${entry.port}|${entry.username}|${entry.password}`
+
+const hashLinkUri = (uri: string): string => {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < uri.length; i++) {
+    hash ^= uri.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return `${(hash >>> 0).toString(16).padStart(8, '0')}-${uri.length}`
+}
+
+const updateRowEdit = (key: string, patch: { server?: string, serverPort?: number }): void => {
+  rowEdits[key] = { ...(rowEdits[key] ?? {}), ...patch }
+  const row = rows.value.find(item => item.key === key)
+  if (!row) return
+  if (patch.server !== undefined) row.server = patch.server
+  if (patch.serverPort !== undefined) row.serverPort = patch.serverPort
+}
+
+const applyRowEdit = (row: ExportRow): ExportRow => {
+  const edit = rowEdits[row.key]
+  if (!edit) return row
+  return {
+    ...row,
+    ...(edit.server !== undefined ? { server: edit.server } : {}),
+    ...(edit.serverPort !== undefined ? { serverPort: edit.serverPort } : {}),
+  }
+}
+
+const resolveSocksIndex = (clientId: number, entries: SocksEntry[]): number => {
+  const chosen = socksChoiceSignatures[clientId]
+  if (!chosen) return 0
+  const index = entries.findIndex(entry => socksSignature(entry) === chosen)
+  if (index >= 0) return index
+  // The source link changed and the previously chosen SOCKS node no longer
+  // exists: never point the selection at a different node.
+  delete socksChoiceSignatures[clientId]
+  return 0
+}
+
+const onSocksChoiceChange = (clientId: number, index: number): void => {
+  const entries = socksByClient[clientId] ?? []
+  const safeIndex = Number.isInteger(index) && index >= 0 && index < entries.length ? index : 0
+  socksChoice[clientId] = safeIndex
+  const entry = entries[safeIndex]
+  if (entry) socksChoiceSignatures[clientId] = socksSignature(entry)
+  else delete socksChoiceSignatures[clientId]
+}
+
 const collectSocks = (links: Link[]): SocksEntry[] => {
   const entries: SocksEntry[] = []
   const seen = new Set<string>()
@@ -792,19 +858,35 @@ const rememberProtocols = (rowsToScan: ExportRow[]): void => {
   discoveredProtocols.value = Array.from(known).sort()
 }
 
-const buildRowsFromItems = (items: ClientExportItem[]): ExportRow[] => {
+const buildRowsFromItems = (items: ClientExportItem[], preview = false): ExportRow[] => {
   const next: ExportRow[] = []
+  if (preview) {
+    Object.keys(addresses).forEach(key => { delete addresses[key] })
+    Object.keys(socksByClient).forEach(key => { delete socksByClient[Number(key)] })
+  }
   for (const item of items) {
-    if (item.outboundAddress) {
-      addresses[item.name] = item.outboundAddress as OutboundAddressEntry
-    }
+    const landing = (item.outboundAddress ?? null) as OutboundAddressEntry | null
+    if (preview && landing) addresses[item.name] = landing
     const links = (item.links ?? []).filter(link => link.type === 'local')
-    links.forEach((link, index) => {
+    const socks = collectSocks(links)
+    const clientId = Number(item.id)
+    const socksIndex = resolveSocksIndex(clientId, socks)
+    const resolvedSocks = socks[socksIndex]
+    if (preview) {
+      socksByClient[clientId] = socks
+      socksChoice[clientId] = socksIndex
+    }
+    const occurrence = new Map<string, number>()
+    links.forEach((link) => {
       const protocol = protocolOfUri(link.uri)
       const parsed = parseNodeAddress(link.uri)
-      next.push({
-        key: `${item.id}::${index}::${protocol}`,
-        clientId: Number(item.id),
+      const base = `${clientId}::${hashLinkUri(link.uri)}::${protocol}`
+      const count = occurrence.get(base) ?? 0
+      occurrence.set(base, count + 1)
+      const key = count === 0 ? base : `${base}#${count}`
+      const row = applyRowEdit({
+        key,
+        clientId,
         clientName: item.name,
         inboundTag: link.remark ?? '-',
         protocol,
@@ -812,15 +894,19 @@ const buildRowsFromItems = (items: ClientExportItem[]): ExportRow[] => {
         server: parsed?.server ?? '',
         serverPort: parsed?.serverPort ?? 0,
         credential: nodeCredential(link.uri),
-      })
+      } as ExportRow)
+      ;(row as ExportRow & {
+        landing?: OutboundAddressEntry | null
+        socksEntries?: SocksEntry[]
+        resolvedSocks?: SocksEntry
+      }).landing = landing
+      ;(row as ExportRow & {
+        socksEntries?: SocksEntry[]
+        resolvedSocks?: SocksEntry
+      }).socksEntries = socks
+      ;(row as ExportRow & { resolvedSocks?: SocksEntry }).resolvedSocks = resolvedSocks
+      next.push(row)
     })
-    const socks = collectSocks(links)
-    socksByClient[Number(item.id)] = socks
-    if (socksChoice[Number(item.id)] === undefined) {
-      socksChoice[Number(item.id)] = 0
-    } else if (socksChoice[Number(item.id)] >= socks.length) {
-      socksChoice[Number(item.id)] = 0
-    }
   }
   rememberProtocols(next)
   return next
@@ -945,7 +1031,7 @@ const fetchPreview = async (): Promise<void> => {
   loadError.value = ''
   try {
     const data = await fetchExportPage(spec, previewCursor.value, 100)
-    rows.value = buildRowsFromItems(data.items ?? [])
+    rows.value = buildRowsFromItems(data.items ?? [], true)
     previewNextCursor.value = data.nextCursor ?? ''
     if (previewPageNumber.value === 1) previewTotal.value = spec.expectedTotal
   } catch (error) {
@@ -1027,7 +1113,15 @@ const reloadScope = async (): Promise<void> => {
 }
 
 watch(() => props.visible, (visible) => {
-  if (!visible) return
+  if (!visible) {
+    exportRunId++
+    exportCancelled.value = true
+    return
+  }
+  exportRunId++
+  exportCancelled.value = false
+  Object.keys(rowEdits).forEach(key => { delete rowEdits[key] })
+  Object.keys(socksChoiceSignatures).forEach(key => { delete socksChoiceSignatures[Number(key)] })
   suppressScopeWatch = true
   scope.value = (props.selection || (props.selectedIds ?? []).length) ? 'selected' : 'filtered'
   suppressScopeWatch = false
@@ -1056,6 +1150,8 @@ watch(scope, () => {
 }, { flush: 'sync' })
 
 onUnmounted(() => {
+  exportRunId++
+  exportCancelled.value = true
   currentSpecs.value = []
 })
 
@@ -1067,18 +1163,57 @@ const escapeHtml = (value: string): string => value
 
 const yieldToUi = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0))
 
+const sheetHeaders = (): SheetHeaders => ({
+  name: i18n.global.t('client.name'),
+  ip: i18n.global.t('client.exportIp'),
+  socks: i18n.global.t('client.exportSocksLink'),
+  credential: i18n.global.t('client.exportCredential'),
+  nodeLink: i18n.global.t('client.exportNodeLink'),
+  linkWithProtocol: protocol => i18n.global.t('client.exportLinkWithProtocol', { protocol: protocol.toUpperCase() }),
+})
+
+const rowSocksCell = (row: ExportRow): string => {
+  const meta = row as ExportRow & { resolvedSocks?: SocksEntry }
+  if (Object.hasOwn(row, 'resolvedSocks')) {
+    return meta.resolvedSocks ? formatSocksCell(normalizedSocksHost.value, meta.resolvedSocks) : ''
+  }
+  return socksCell(row)
+}
+
+const buildSheetRows = (list: ExportRow[]): ExportSheetRow[] => list.map(row => ({
+  clientName: row.clientName,
+  ip: ipText(row),
+  socks: rowSocksCell(row),
+  credential: row.credential,
+  link: rowLink(row),
+}))
+
+const buildZipEntries = (volumeRows: ExportRow[], pngs: Uint8Array[], suffix: string, baseName: string): ZipEntry[] => {
+  const protocols = Array.from(new Set(volumeRows.map(row => row.protocol)))
+  const xlsx = buildExportXlsx(buildSheetRows(volumeRows), sheetHeaders(), protocols.length === 1 ? protocols[0] : null)
+  const names = assignPngNames(volumeRows)
+  const entries: ZipEntry[] = [{ name: `${baseName}${suffix}.xlsx`, data: xlsx }]
+  volumeRows.forEach((row, index) => {
+    entries.push({ name: `二维码/${names[index]}`, data: pngs[index] })
+  })
+  return entries
+}
+
 // Read the whole export scope (not only the preview page) in bounded pages,
-// releasing each raw response after turning it into lightweight rows.
-const collectExportRows = async (onProgress: (rows: number) => void): Promise<ExportRow[]> => {
-  const collected: ExportRow[] = []
+// yielding lightweight rows and releasing each raw page. Preview edits and
+// SOCKS choices are keyed by stable client id + original link identity.
+async function* iterateScopeRows(): AsyncGenerator<ExportRow> {
+  let yielded = 0
   for (const spec of currentSpecs.value) {
     let cursor = ''
     const seenCursors = new Set<string>()
     do {
       const data = await fetchExportPage(spec, cursor, 100)
-      const pageRows = buildRowsFromItems(data.items ?? [])
-      collected.push(...pageRows)
-      onProgress(collected.length)
+      const pageRows = buildRowsFromItems(data.items ?? [], false)
+      for (const row of pageRows) {
+        yielded++
+        yield row
+      }
       await yieldToUi()
       const next = data.nextCursor ?? ''
       if (next && seenCursors.has(next)) throw new Error(i18n.global.t('client.selectionExpired'))
@@ -1086,48 +1221,41 @@ const collectExportRows = async (onProgress: (rows: number) => void): Promise<Ex
       cursor = next
     } while (cursor !== '')
   }
-  if (collected.length === 0) throw new Error(i18n.global.t('client.exportNoNodes'))
-  return collected
+  if (yielded === 0) throw new Error(i18n.global.t('client.exportNoNodes'))
 }
 
-const protocolsForExport = (list: ExportRow[]): ExportRow[] => selectedProtocols.value.length
-  ? list.filter(row => selectedProtocols.value.includes(row.protocol))
-  : list
-
-const qrDataUrls = async (list: ExportRow[]): Promise<Record<string, string>> => {
-  const result: Record<string, string> = {}
-  for (const row of list) {
-    const source = await renderQrSource(row)
-    result[row.key] = source.toDataURL('image/png')
-    await yieldToUi()
-  }
-  return result
-}
-
-const downloadHtml = async (): Promise<void> => {
-  if (exporting.value || !canExport.value || loadError.value) return
-  exporting.value = true
-  exportProgress.value = 0
-  exportTotal.value = scopeCount.value
-  try {
-    const allRows = protocolsForExport(await collectExportRows((n) => { exportProgress.value = n }))
-    if (!allRows.length) throw new Error(i18n.global.t('client.exportNoNodes'))
-    const invalid = allRows.find(row => rowError(row))
-    if (invalid) throw new Error(rowError(invalid))
-    if (allRows.some(row => (socksByClient[row.clientId] ?? []).length > 0)
-      && !isValidSocksHost(normalizedSocksHost.value)) {
+async function* exportRowsForScope(): AsyncGenerator<ExportRow> {
+  let yielded = 0
+  for await (const row of iterateScopeRows()) {
+    if (selectedProtocols.value.length && !selectedProtocols.value.includes(row.protocol)) continue
+    const invalid = rowError(row)
+    if (invalid) throw new Error(invalid)
+    const socks = (row as ExportRow & { socksEntries?: SocksEntry[] }).socksEntries ?? []
+    if (socks.length > 0 && !isValidSocksHost(normalizedSocksHost.value)) {
       throw new Error(i18n.global.t('client.exportSocksInvalid'))
     }
-    await rememberRelayAddresses(allRows)
-    const urls = await qrDataUrls(allRows)
-    const order = new Map(allRows.map((row, index) => [row.key, index]))
-    const groups = new Map<string, ExportRow[]>()
-    for (const row of allRows) {
-      const list = groups.get(row.clientName) ?? []
-      list.push(row)
-      groups.set(row.clientName, list)
-    }
-    const sections = Array.from(groups.entries()).map(([clientName, list]) => `
+    yielded++
+    yield row
+  }
+  if (yielded === 0) throw new Error(i18n.global.t('client.exportNoNodes'))
+}
+
+const rememberRelayServers = async (servers: Iterable<string>): Promise<void> => {
+  const list = Array.from(servers).filter(Boolean)
+  if (!list.length) return
+  relayLibrary.value = mergeRelayUsage(relayLibrary.value, list, Date.now())
+  await persistRelayLibrary()
+}
+
+const buildHtmlDocument = (volumeRows: ExportRow[], urls: Record<string, string>): string => {
+  const order = new Map(volumeRows.map((row, index) => [row.key, index]))
+  const groups = new Map<string, ExportRow[]>()
+  for (const row of volumeRows) {
+    const list = groups.get(row.clientName) ?? []
+    list.push(row)
+    groups.set(row.clientName, list)
+  }
+  const sections = Array.from(groups.entries()).map(([clientName, list]) => `
       <section>
         <h2>${escapeHtml(clientName)}</h2>
         <div class="grid">
@@ -1139,12 +1267,12 @@ const downloadHtml = async (): Promise<void> => {
               <div class="rank">#${order.get(row.key)! + 1} · ${escapeHtml(row.protocol)}</div>
               <div class="addr">${escapeHtml(formatNodeAddress(row.server, row.serverPort))}</div>
               <div class="cred">${escapeHtml(row.credential)}</div>
-              <div class="socks">${escapeHtml(socksCell(row))}</div>
+              <div class="socks">${escapeHtml(rowSocksCell(row))}</div>
             </article>`
           }).join('')}
         </div>
       </section>`).join('')
-    const html = `<!doctype html>
+  return `<!doctype html>
 <html lang="zh">
 <head><meta charset="utf-8"><title>${escapeHtml(i18n.global.t('client.exportTitle'))}</title>
 <style>
@@ -1156,23 +1284,82 @@ article{border:1px solid #e5e7eb;border-radius:10px;padding:12px;text-align:cent
 img{width:180px;height:180px}
 </style></head>
 <body><h1>${escapeHtml(i18n.global.t('client.exportTitle'))}</h1>${sections}</body></html>`
-    const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `s-ui-nodes-${exportDate()}.html`
-    a.click()
-    URL.revokeObjectURL(url)
+}
+
+const downloadHtmlBlob = (html: string, name: string): void => {
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = name
+  a.click()
+  // Keep the URL alive briefly so browsers can start the download.
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+const downloadHtml = async (): Promise<void> => {
+  if (exporting.value || !canExport.value || loadError.value) return
+  const runId = ++exportRunId
+  exportCancelled.value = false
+  exporting.value = true
+  exportProgress.value = 0
+  let volumes = 0
+  try {
+    const baseName = `s-ui-nodes-${exportDate()}`
+    const limits = DEFAULT_EXPORT_VOLUME_LIMITS
+    const relayServers = new Set<string>()
+    let currentRows: ExportRow[] = []
+    let currentUrls: Record<string, string> = {}
+    let currentBytes = 0
+    let processed = 0
+    const flushVolume = async (finalFlush: boolean): Promise<void> => {
+      if (!currentRows.length) return
+      if (exportCancelled.value || runId !== exportRunId) throw new ExportCancelledError()
+      const multi = volumes > 0 || !finalFlush
+      const suffix = multi ? `-part${String(volumes + 1).padStart(2, '0')}` : ''
+      downloadHtmlBlob(buildHtmlDocument(currentRows, currentUrls), `${baseName}${suffix}.html`)
+      volumes++
+      exportVolume.value = volumes
+      currentRows = []
+      currentUrls = {}
+      currentBytes = 0
+      await yieldToUi()
+    }
+    for await (const row of exportRowsForScope()) {
+      if (exportCancelled.value || runId !== exportRunId) throw new ExportCancelledError()
+      if (currentRows.length >= limits.maxRows) await flushVolume(false)
+      const source = await renderQrSource(row)
+      if (exportCancelled.value || runId !== exportRunId) throw new ExportCancelledError()
+      const dataUrl = source.toDataURL('image/png')
+      if (currentRows.length > 0 && currentBytes + dataUrl.length > limits.maxBytes) {
+        await flushVolume(false)
+      }
+      relayServers.add(row.server)
+      currentRows.push(row)
+      currentUrls[row.key] = dataUrl
+      currentBytes += dataUrl.length + row.uri.length + row.credential.length
+      processed++
+      exportProgress.value = processed
+      await yieldToUi()
+    }
+    await flushVolume(true)
+    await rememberRelayServers(relayServers)
     push.success({ title: i18n.global.t('success'), message: i18n.global.t('client.exportDone') })
   } catch (error) {
-    push.error({
-      title: i18n.global.t('failed'),
-      message: `${i18n.global.t('client.exportLoadFailed')}: ${error instanceof Error ? error.message : String(error)}`,
-    })
+    const cancelled = error instanceof ExportCancelledError
+    if (cancelled) {
+      push.error({ title: i18n.global.t('failed'), message: i18n.global.t('client.exportCancelled') })
+    } else {
+      const partial = volumes > 0 ? ` · ${i18n.global.t('client.exportPartialVolumes', { volumes })}` : ''
+      push.error({
+        title: i18n.global.t('failed'),
+        message: `${i18n.global.t('client.exportLoadFailed')}: ${error instanceof Error ? error.message : String(error)}${partial}`,
+      })
+    }
   } finally {
     exporting.value = false
-    exportTotal.value = 0
     exportProgress.value = 0
+    exportVolume.value = 0
   }
 }
 
@@ -1237,68 +1424,75 @@ const downloadBytes = (name: string, bytes: Uint8Array, type: string): void => {
 
 const downloadZip = async (): Promise<void> => {
   if (!canExport.value || exporting.value) return
+  const runId = ++exportRunId
+  exportCancelled.value = false
   exporting.value = true
   exportProgress.value = 0
-  exportTotal.value = scopeCount.value
+  exportRows.value = 0
+  exportVolume.value = 1
+  let volumes = 0
+  let processed = 0
   try {
     await persistServiceCode()
-    const allRows = protocolsForExport(await collectExportRows((n) => { exportProgress.value = n }))
-    if (!allRows.length) throw new Error(i18n.global.t('client.exportNoNodes'))
-    const invalid = allRows.find(row => rowError(row))
-    if (invalid) throw new Error(rowError(invalid))
-    if (allRows.some(row => (socksByClient[row.clientId] ?? []).length > 0)
-      && !isValidSocksHost(normalizedSocksHost.value)) {
-      throw new Error(i18n.global.t('client.exportSocksInvalid'))
+    const baseName = `s-ui-nodes-${exportDate()}`
+    const relayServers = new Set<string>()
+    async function* sourceRows(): AsyncGenerator<ExportRow> {
+      for await (const row of exportRowsForScope()) {
+        relayServers.add(row.server)
+        processed++
+        exportRows.value = processed
+        yield row
+      }
     }
-    await rememberRelayAddresses(allRows)
-    exportTotal.value = allRows.length
-    exportProgress.value = 0
-    const protocols = Array.from(new Set(allRows.map(row => row.protocol)))
-    const headers: SheetHeaders = {
-      name: i18n.global.t('client.name'),
-      ip: i18n.global.t('client.exportIp'),
-      socks: i18n.global.t('client.exportSocksLink'),
-      credential: i18n.global.t('client.exportCredential'),
-      nodeLink: i18n.global.t('client.exportNodeLink'),
-      linkWithProtocol: protocol => i18n.global.t('client.exportLinkWithProtocol', { protocol: protocol.toUpperCase() }),
-    }
-    const sheetRows: ExportSheetRow[] = allRows.map(row => ({
-      clientName: row.clientName,
-      ip: ipText(row),
-      socks: socksCell(row),
-      credential: row.credential,
-      link: rowLink(row),
-    }))
-    const xlsx = buildExportXlsx(sheetRows, headers, protocols.length === 1 ? protocols[0] : null)
-    const names = assignPngNames(allRows)
-    const entries: ZipEntry[] = [{
-      name: `s-ui-nodes-${exportDate()}.xlsx`,
-      data: xlsx,
-    }]
-    for (let index = 0; index < allRows.length; index++) {
-      const qr = await renderQrCanvas(allRows[index])
-      const png = await canvasToBytes(qr)
-      exportProgress.value = index + 1
-      entries.push({ name: `二维码/${names[index]}`, data: png })
+    const stream = zipExportVolumes(sourceRows(), {
+      baseName,
+      limits: DEFAULT_EXPORT_VOLUME_LIMITS,
+      renderEntry: async (row) => {
+        if (exportCancelled.value || runId !== exportRunId) throw new ExportCancelledError()
+        const canvas = await renderQrCanvas(row)
+        return canvasToBytes(canvas)
+      },
+      buildEntries: (volumeRows, pngs, suffix) => buildZipEntries(volumeRows, pngs, suffix, baseName),
+      isCancelled: () => exportCancelled.value || runId !== exportRunId,
+      onProgress: (progress) => {
+        exportRows.value = progress.rows
+        exportProgress.value = progress.rows
+        exportVolume.value = progress.phase === 'volume' ? progress.volumes : progress.volumes + 1
+      },
+    })
+    let images = 0
+    for await (const volume of stream) {
+      volumes++
+      images += volume.rows.length
+      exportVolume.value = volumes
+      downloadBytes(volume.name, volume.zip, 'application/zip')
       await yieldToUi()
     }
-    const zip = createZip(entries)
-    downloadBytes(`s-ui-nodes-${exportDate()}.zip`, zip, 'application/zip')
+    await rememberRelayServers(relayServers)
     push.success({
       title: i18n.global.t('success'),
-      message: i18n.global.t('client.exportZipDone', { rows: allRows.length, images: allRows.length }),
+      message: volumes > 1
+        ? i18n.global.t('client.exportZipVolumesDone', { rows: processed, images, volumes })
+        : i18n.global.t('client.exportZipDone', { rows: processed, images }),
     })
   } catch (error) {
-    push.error({
-      title: i18n.global.t('failed'),
-      message: `${i18n.global.t('client.exportZipFailed')}: ${error instanceof Error ? error.message : String(error)}`,
-    })
+    if (error instanceof ExportCancelledError) {
+      push.error({ title: i18n.global.t('failed'), message: i18n.global.t('client.exportCancelled') })
+    } else {
+      const partial = volumes > 0 ? ` · ${i18n.global.t('client.exportPartialVolumes', { volumes })}` : ''
+      push.error({
+        title: i18n.global.t('failed'),
+        message: `${i18n.global.t('client.exportZipFailed')}: ${error instanceof Error ? error.message : String(error)}${partial}`,
+      })
+    }
   } finally {
     exporting.value = false
-    exportTotal.value = 0
     exportProgress.value = 0
+    exportRows.value = 0
+    exportVolume.value = 0
   }
 }
+
 </script>
 
 <style scoped>

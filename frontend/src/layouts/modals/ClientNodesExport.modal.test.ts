@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import antd from '@/plugins/antd'
@@ -96,8 +97,9 @@ describe('ClientNodesExport frozen scope and pagination', () => {
     expect(transport.find('POST', 'api/clients/export')[2].data).toEqual({ target: { selectionId: 'sel-100k' }, limit: 100 })
 
     // Actual export collection reads every page and releases raw items per page.
-    const rows = await vm.collectExportRows(() => {})
-    expect(rows.map((r: { clientId: number }) => r.clientId)).toEqual([1, 2])
+    const rows: Array<{ clientId: number }> = []
+    for await (const row of vm.iterateScopeRows()) rows.push(row)
+    expect(rows.map((r) => r.clientId)).toEqual([1, 2])
     expect(transport.find('POST', 'api/clients/export')).toHaveLength(5)
     expect(transport.requests.some(r => r.url === 'api/clients' || r.url === 'api/load')).toBe(false)
   })
@@ -120,7 +122,8 @@ describe('ClientNodesExport frozen scope and pagination', () => {
     await flushPromises()
     expect(transport.find('POST', 'api/clients/export')[1].data).toEqual({ target: { ids: ids.slice(100, 200) }, limit: 100 })
     transport.reset()
-    const rows = await vm.collectExportRows(() => {})
+    const rows: unknown[] = []
+    for await (const row of vm.iterateScopeRows()) rows.push(row)
     expect(rows).toHaveLength(3)
     const targets = transport.find('POST', 'api/clients/export').map(r => (r.data as { target: { ids: number[] } }).target.ids)
     expect(targets).toHaveLength(3)
@@ -180,5 +183,109 @@ describe('ClientNodesExport frozen scope and pagination', () => {
     const vm = wrapper.vm as unknown as Record<string, any>
     expect(vm.loadError).toContain('selection expired')
     expect(vm.rows).toEqual([])
+  })
+})
+
+
+describe('ClientNodesExport preview edits, socks choices and failures', () => {
+  const socksItem = (): ClientExportItem => ({
+    id: 10,
+    name: 'user-10',
+    links: [
+      { type: 'local', remark: 'socks-a', uri: 'socks5://u1:p1@s1.example:1080#socks-a' },
+      { type: 'local', remark: 'socks-b', uri: 'socks5://u2:p2@s2.example:1081#socks-b' },
+      { type: 'local', remark: 'edge', uri: 'vless://11111111-1111-4111-8111-000000000010@origin.example:443?security=tls#user-10' },
+    ],
+    outboundAddress: { status: 'ok', outbound: 'out-10', address: '203.0.113.10', port: 443 },
+  })
+
+  it('keeps preview relay/port edits and SOCKS choice across next/prev pages and applies them to export rows', async () => {
+    const version = ref(1)
+    transport.setHandler((req) => {
+      if (req.url === 'api/settings') return ok({ serviceCode: '', relayAddresses: '[]', webDomain: 'panel.example' })
+      if (req.url === 'api/clients/export') {
+        const cursor = (req.data as { cursor?: string }).cursor
+        if (!cursor) {
+          const item = socksItem()
+          if (version.value === 2) {
+            item.links = [
+              { type: 'local', remark: 'socks-a', uri: 'socks5://u9:p9@s9.example:1090#new-socks' },
+              { type: 'local', remark: 'edge', uri: 'vless://11111111-1111-4111-8111-000000000010@new.example:444?security=tls#user-10' },
+            ]
+          }
+          return ok({ items: [item], total: 2, nextCursor: 'c2' })
+        }
+        return ok({ items: [{
+          id: 11, name: 'user-11',
+          links: [{ type: 'local', remark: 'edge', uri: 'vless://11111111-1111-4111-8111-000000000011@other.example:443?security=tls#user-11' }],
+          outboundAddress: { status: 'ok', outbound: 'out-11', address: '203.0.113.11', port: 443 },
+        }], total: 2, nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = await mountExport({ selectedIds: [10, 11] })
+    const vm = wrapper.vm as unknown as Record<string, any>
+    const vless = vm.rows.find((r: any) => r.protocol === 'vless')
+    vm.updateRowEdit(vless.key, { server: 'relay.edited', serverPort: 9443 })
+    vm.onSocksChoiceChange(10, 1)
+    expect(vm.socksChoice[10]).toBe(1)
+
+    await vm.previewNext()
+    await flushPromises()
+    expect(vm.rows.map((r: any) => r.clientId)).toEqual([11])
+    await vm.previewPrev()
+    await flushPromises()
+    const edited = vm.rows.find((r: any) => r.protocol === 'vless')
+    expect(edited.server).toBe('relay.edited')
+    expect(edited.serverPort).toBe(9443)
+    expect(vm.socksChoice[10]).toBe(1)
+    expect(vm.rowSocksCell(edited)).toContain('panel.example:1081:u2:p2')
+
+    // Export stream rows carry the same override and socks choice.
+    transport.reset()
+    const streamed: any[] = []
+    for await (const row of vm.iterateScopeRows()) streamed.push(row)
+    const exportedVless = streamed.find(r => r.clientId === 10 && r.protocol === 'vless')
+    expect(exportedVless.server).toBe('relay.edited')
+    expect(exportedVless.serverPort).toBe(9443)
+    expect(vm.rowSocksCell(exportedVless)).toContain('panel.example:1081:u2:p2')
+    const sheet = vm.buildSheetRows([exportedVless])
+    expect(sheet[0].link).toContain('relay.edited:9443')
+    expect(sheet[0].socks).toContain('panel.example:1081:u2:p2')
+
+    // Changing the source link invalidates both edits and the old socks choice.
+    version.value = 2
+    await vm.reloadScope()
+    await flushPromises()
+    const changed = vm.rows.find((r: any) => r.protocol === 'vless')
+    expect(changed.key).not.toBe(vless.key)
+    expect(changed.server).toBe('new.example')
+    expect(changed.serverPort).toBe(444)
+    expect(vm.socksChoice[10] ?? 0).toBe(0)
+    expect(vm.rowSocksCell(changed)).toContain('panel.example:1090:u9:p9')
+  })
+
+  it('propagates a later-page export failure without reporting success', async () => {
+    const { push } = await import('notivue')
+    const successSpy = vi.mocked(push.success)
+    successSpy.mockClear()
+    let failCursor = false
+    transport.setHandler((req) => {
+      if (req.url === 'api/settings') return ok({ serviceCode: '', relayAddresses: '[]', webDomain: 'panel.example' })
+      if (req.url === 'api/clients/export') {
+        const cursor = (req.data as { cursor?: string }).cursor
+        if (!cursor) return ok({ items: [exportItem(1)], total: 2, nextCursor: 'c2' })
+        if (failCursor) return { status: 503, data: { success: false, msg: 'page2 lost', obj: { code: 'UPSTREAM' } } }
+        return ok({ items: [exportItem(2)], total: 2, nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = await mountExport({ selectedIds: [1, 2] })
+    const vm = wrapper.vm as unknown as Record<string, any>
+    failCursor = true
+    const iterator = vm.iterateScopeRows()
+    await expect(iterator.next()).resolves.toMatchObject({ done: false })
+    await expect(iterator.next()).rejects.toThrow()
+    expect(successSpy).not.toHaveBeenCalled()
   })
 })

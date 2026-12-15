@@ -1,0 +1,173 @@
+import { describe, it, expect, vi } from 'vitest'
+import { ExportCancelledError, zipExportVolumes, type ZipExportVolume } from './exportVolumes'
+import type { ZipEntry } from '@/utils/zip'
+
+const readU16 = (b: Uint8Array, o: number) => b[o] | (b[o + 1] << 8)
+const readU32 = (b: Uint8Array, o: number) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0
+const dec = new TextDecoder()
+
+const unzipEntries = (zip: Uint8Array): Array<{ name: string, data: Uint8Array }> => {
+  let eocd = -1
+  for (let i = zip.length - 22; i >= 0; i--) {
+    if (readU32(zip, i) === 0x06054b50) { eocd = i; break }
+  }
+  if (eocd < 0) throw new Error('no EOCD')
+  const count = readU16(zip, eocd + 10)
+  const centralOffset = readU32(zip, eocd + 16)
+  const out: Array<{ name: string, data: Uint8Array }> = []
+  let p = centralOffset
+  for (let i = 0; i < count; i++) {
+    expect(readU32(zip, p)).toBe(0x02014b50)
+    const nameLen = readU16(zip, p + 28)
+    const extraLen = readU16(zip, p + 30)
+    const commentLen = readU16(zip, p + 32)
+    const localOffset = readU32(zip, p + 42)
+    const name = dec.decode(zip.slice(p + 46, p + 46 + nameLen))
+    const localNameLen = readU16(zip, localOffset + 26)
+    const localExtraLen = readU16(zip, localOffset + 28)
+    const size = readU32(zip, localOffset + 18)
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen
+    out.push({ name, data: zip.slice(dataStart, dataStart + size) })
+    p += 46 + nameLen + extraLen + commentLen
+  }
+  return out
+}
+
+const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ id: i + 1, name: `c${i + 1}` }))
+const buildEntries = (list: Array<{ id: number, name: string }>, pngs: Uint8Array[], suffix: string): ZipEntry[] => [
+  { name: `nodes${suffix}.xlsx`, data: new TextEncoder().encode(`xlsx:${list.map(r => r.id).join(',')}`) },
+  ...list.map((row, index) => ({ name: `二维码/${row.id}.png`, data: pngs[index] })),
+]
+const png = (size: number, fill = 1) => new Uint8Array(size).fill(fill)
+
+const collect = async (gen: AsyncGenerator<ZipExportVolume<{ id: number, name: string }>>) => {
+  const out: ZipExportVolume<{ id: number, name: string }>[] = []
+  for await (const volume of gen) out.push(volume)
+  return out
+}
+
+describe('zipExportVolumes safe splitting', () => {
+  it('splits by maxRows and keeps each volume XLSX matched to its PNG entries', async () => {
+    const source = rows(5)
+    const volumes = await collect(zipExportVolumes(source, {
+      baseName: 's-ui-nodes-2026-12-16',
+      limits: { maxRows: 2, maxBytes: 1024 * 1024 },
+      renderEntry: async () => png(64),
+      buildEntries,
+    }))
+    expect(volumes).toHaveLength(3)
+    expect(volumes.map(v => v.rows.map(r => r.id))).toEqual([[1, 2], [3, 4], [5]])
+    expect(volumes.map(v => v.name)).toEqual([
+      's-ui-nodes-2026-12-16-part01.zip',
+      's-ui-nodes-2026-12-16-part02.zip',
+      's-ui-nodes-2026-12-16-part03.zip',
+    ])
+    for (const [index, volume] of volumes.entries()) {
+      const entries = unzipEntries(volume.zip)
+      expect(entries).toHaveLength(volume.rows.length + 1)
+      const xlsx = entries.find(e => e.name.endsWith('.xlsx'))!
+      expect(dec.decode(xlsx.data)).toBe(`xlsx:${volume.rows.map(r => r.id).join(',')}`)
+      const pngNames = entries.filter(e => e.name.startsWith('二维码/')).map(e => e.name)
+      expect(pngNames).toEqual(volume.rows.map(r => `二维码/${r.id}.png`))
+      expect(xlsx.name).toBe(`nodes-part${String(index + 1).padStart(2, '0')}.xlsx`)
+    }
+  })
+
+  it('uses the original single filename when everything fits one volume', async () => {
+    const volumes = await collect(zipExportVolumes(rows(2), {
+      baseName: 's-ui-nodes-2026-12-16',
+      limits: { maxRows: 10, maxBytes: 1024 * 1024 },
+      renderEntry: async () => png(32),
+      buildEntries,
+    }))
+    expect(volumes.map(v => v.name)).toEqual(['s-ui-nodes-2026-12-16.zip'])
+    expect(unzipEntries(volumes[0].zip).map(e => e.name)).toEqual(['nodes.xlsx', '二维码/1.png', '二维码/2.png'])
+  })
+
+  it('splits by actual ZIP byte budget and every emitted archive stays within the limit', async () => {
+    const big = png(300)
+    const limit = 1000
+    const volumes = await collect(zipExportVolumes(rows(6), {
+      baseName: 'nodes',
+      limits: { maxRows: 999, maxBytes: limit },
+      renderEntry: async () => big,
+      buildEntries,
+    }))
+    expect(volumes.length).toBeGreaterThan(1)
+    expect(volumes.flatMap(v => v.rows.map(r => r.id))).toEqual([1, 2, 3, 4, 5, 6])
+    for (const volume of volumes) {
+      expect(volume.zip.length).toBeLessThanOrEqual(limit)
+      expect(unzipEntries(volume.zip)).toHaveLength(volume.rows.length + 1)
+    }
+  })
+
+  it('throws instead of emitting a single row larger than the byte budget', async () => {
+    await expect(collect(zipExportVolumes(rows(1), {
+      baseName: 'nodes',
+      limits: { maxRows: 10, maxBytes: 100 },
+      renderEntry: async () => png(500),
+      buildEntries,
+    }))).rejects.toThrow(/byte|size|volume/i)
+  })
+
+  it('streams lazily: later rows are not rendered before an earlier volume is emitted', async () => {
+    const rendered: number[] = []
+    let rowsSeenAtFirstYield = 0
+    const gen = zipExportVolumes(rows(4), {
+      baseName: 'nodes',
+      limits: { maxRows: 2, maxBytes: 1024 * 1024 },
+      renderEntry: async (row) => { rendered.push(row.id); return png(32) },
+      buildEntries,
+    })
+    const first = await gen.next()
+    rowsSeenAtFirstYield = rendered.length
+    expect(first.done).toBe(false)
+    expect(first.value!.rows.map((r: { id: number }) => r.id)).toEqual([1, 2])
+    expect(rowsSeenAtFirstYield).toBeLessThanOrEqual(3)
+    await gen.return(undefined)
+  })
+
+  it('cancellation and render failure stop before claiming further volumes', async () => {
+    let renderedCount = 0
+    const gen = zipExportVolumes(rows(4), {
+      baseName: 'nodes',
+      limits: { maxRows: 1, maxBytes: 1024 * 1024 },
+      renderEntry: async () => { renderedCount++; return png(32) },
+      buildEntries,
+      isCancelled: () => renderedCount >= 2,
+    })
+    const first = await gen.next()
+    expect(first.done).toBe(false)
+    expect(first.value!.rows.map((r: { id: number }) => r.id)).toEqual([1])
+    await expect(gen.next()).rejects.toBeInstanceOf(ExportCancelledError)
+    expect(renderedCount).toBe(2)
+
+    let count = 0
+    const failing = zipExportVolumes(rows(3), {
+      baseName: 'nodes',
+      limits: { maxRows: 1, maxBytes: 1024 * 1024 },
+      renderEntry: async () => {
+        count++
+        if (count === 2) throw new Error('qr render failed')
+        return png(32)
+      },
+      buildEntries,
+    })
+    const firstFail = await failing.next()
+    expect(firstFail.value!.rows.map((r: { id: number }) => r.id)).toEqual([1])
+    await expect(failing.next()).rejects.toThrow('qr render failed')
+  })
+
+  it('reports progress with rows and emitted volumes', async () => {
+    const progress = vi.fn()
+    await collect(zipExportVolumes(rows(3), {
+      baseName: 'nodes',
+      limits: { maxRows: 2, maxBytes: 1024 * 1024 },
+      renderEntry: async () => png(16),
+      buildEntries,
+      onProgress: progress,
+    }))
+    expect(progress).toHaveBeenCalled()
+    expect(progress.mock.calls.at(-1)?.[0]).toMatchObject({ rows: 3, volumes: 2 })
+  })
+})
