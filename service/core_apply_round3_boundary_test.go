@@ -4,16 +4,13 @@ import (
 	"testing"
 )
 
-// TestCoreApplyCredentialRotationOldMuxBoundary documents a known boundary:
-// after rotating credentials for the SAME stable ClientID and display name,
-// new connections with the old credential are rejected, but an already
-// authenticated multiplex carrier keeps its captured Principal and can still
-// open new streams. Distinguishing old-credential carriers from new-credential
-// carriers of the same ClientID requires a credential generation/fingerprint
-// in the authentication principal or carrier registry; the merged sessions
-// CarrierCloser only indexes by Captured ClientID (no generation). Until
-// sessions provides (ClientID, generation) carrier revocation, this test keeps
-// the observed behaviour explicit instead of claiming it is solved.
+// TestCoreApplyCredentialRotationOldMuxBoundary verifies the safe contract
+// after wiring Core.RevokeInvalidInboundAuth on the VLESS in-place auth-table
+// switch: old existing streams/carriers for the rotated credential are cut,
+// the old mux carrier cannot open new streams, old credentials cannot create
+// new carriers, and the new credential works on a new carrier with the same
+// stable ClientID/name. (The former known-boundary probe that asserted old
+// carriers may keep opening streams was recorded red before wiring.)
 func TestCoreApplyCredentialRotationOldMuxBoundary(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		_, inbound, port := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
@@ -38,12 +35,12 @@ func TestCoreApplyCredentialRotationOldMuxBoundary(t *testing.T) {
 		if ok, _ := tryOpenSocks(t, freshOld, echoPort); ok {
 			t.Fatal("old credential authenticated a brand-new carrier after rotation")
 		}
-		// Known boundary: the already-authenticated old carrier keeps its
-		// captured Principal and can continue opening streams.
-		oldConn.exchange(t, "old-existing-stream-after-rotation")
-		oldExtra := iv306aOpenSocks(t, oldPort, echoPort)
-		oldExtra.exchange(t, "old-new-stream-on-existing-carrier")
-		t.Logf("KNOWN BOUNDARY: old same-id carrier still opens new streams after credential rotation (needs carrier credential generation)")
+		// Safe contract: the already-authenticated old carrier and its stream
+		// are cut and cannot open new streams after the in-place switch revoke.
+		exchangeOrClosed(t, oldConn, true, "old-existing-stream-after-rotation")
+		if ok, _ := tryOpenSocks(t, oldPort, echoPort); ok {
+			t.Fatal("old same-id mux carrier opened a new stream after credential rotation")
+		}
 		// New credential works on a new carrier and remains isolated by ID.
 		newPort := startApplySmuxClient(t, port, uuid2)
 		newConn := iv306aOpenSocks(t, newPort, echoPort)

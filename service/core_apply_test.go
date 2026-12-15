@@ -676,8 +676,10 @@ func caseCoreApplyVlessSmuxProductionLifecycle(t *testing.T) {
 	conn1.exchange(t, "m1")
 	iv306aWaitSession(t, corePtr, "alice", uint64(alice.Id))
 
-	// Credential rotation with the same name and id: existing carrier keeps its
-	// captured id/name; new carrier must use the new credential, old rejected.
+	// Credential rotation with the same name and id: the old authenticated
+	// carrier/stream is cut by per-inbound auth-generation revocation, old
+	// credential cannot create a new carrier/stream, and the new credential
+	// works while keeping the same stable id.
 	if err := saveClientEdit(t, alice, func(p map[string]any) {
 		p["uuid"] = uuid2
 		p["config"] = map[string]any{"vless": map[string]any{"name": "alice", "uuid": uuid2, "flow": ""}}
@@ -687,7 +689,10 @@ func caseCoreApplyVlessSmuxProductionLifecycle(t *testing.T) {
 	if corePtr.ClientIdentities()["alice"] != uint64(alice.Id) {
 		t.Fatalf("identity after credential rotation = %+v", corePtr.ClientIdentities())
 	}
-	conn1.exchange(t, "m2")
+	exchangeOrClosed(t, conn1, true, "old-carrier-after-credential-rotation")
+	if ok, _ := tryOpenSocks(t, client1, echoPort); ok {
+		t.Fatal("old same-id mux carrier opened a new stream after credential rotation")
+	}
 	client2 := startApplySmuxClient(t, port, uuid2)
 	conn2 := iv306aOpenSocks(t, client2, echoPort)
 	conn2.exchange(t, "m3")
