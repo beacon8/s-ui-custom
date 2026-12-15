@@ -271,3 +271,56 @@
 - identity/unmanaged/legacy 计数 map 当前不会自动回收，长期多改名/同名重建会增加条目。**可安全回收条件**（尚未实现自动清理）：该键没有仍存活会话（无 future 写入和未关闭路由连接持计数器指针）、当前累计值两方向均等于 ack 水位（无未确认增量）、当前 pending 批次快照不包含该键、且没有正在进行的 `GetStats`/`ReadTrafficBatch`/`Ack` 临界区；满足时可在 `t.access` 内同时删除计数器和对应 ack 水位（未来同键重新从 0 开始不会丢旧量/重复计旧量）。不得删除仍可写入、有未确认字节或仍在 pending snapshot 中的条目；旧 `t.users` 占位也仅在无存活会话且无未确认/历史含义时清理。
 - 未持久化窗口不变：core 只提供内存单调计数与单 pending 批次；进程崩溃/核心重启会丢失尚未确认的字节，窗口 = 最后一次成功 ack 到进程丢失之间的未确认量；06B 需按 10 秒周期提交并确认、失败重试、核心重启前尽量结清。
 - 其余未测/待下游：`service/stats.go` 06B 未接线；`service/config.go`/`inbounds.go` 05 身份快照同步未接线；VMess/Trojan/Shadowsocks multi/Snell/Hysteria/Hysteria2/TUIC 未逐一跑真实握手；连接/IP 计数仍按名字索引待 05/03；5 万/10 万微测只覆盖核心合成原子计数，不含 SQL/落库/真实网络。
+
+---
+
+# 第四轮：修复 06A 引入的 09 读性能回退
+
+- 起点：`0331ee18e43807a7c898b0634e8e127a1da08c09`（干净，不合其他 SHA）。
+- 独立提交：`a7cff64 perf(sessions): index panel traffic by stable id and bound page reads`、本文件所在文档提交。
+- 未碰 `service/stats.go`、未接 06B、未改其他工作树/真实凭据/外联/连接/IP 键；单 pending、读写守恒、无 ID 兼容与 `0331ee1` 复审契约保持。
+
+## 根因与有界修前复现
+
+- 根因：`userTrafficLocked` 为每个受管名称遍历全部 `t.identities`；`UserSpeedSnapshot`（含空参数全量）和 `UserRuntimeSnapshot` 在同一个 `t.access` 临界区逐名调用。100k 受管 × 50 行 = 500 万次比较，全量可能 100 亿次，并长时间阻塞建连/关闭/计数。
+- 修前小样（仅 `n=1000` 合成映射身份，未跑百亿扫描；日志 `tmp/06a-panel/before-small.log`）：
+  - `speed50=493.417µs runtime50=539.458µs full=7.93375ms`（50 行仍逐名扫 1000 个 identity；全量为 100 万元素比较）。
+- 修复后索引与路径：
+  - `identityByID map[uint64]identityBuckets`：与 `loadOrCreateIdentityCounterLocked`/真实建桶同一路径维护；主桶内联存放，改名历史才追加 `extra` 小切片；复用同一对原子 Counter，不增加每字节锁/第二套记账。
+  - `userTrafficLocked(user)`：`registry.Lookup(user)` 或独立 tracker `activeIdentity[user]` O(1) 得到当前稳定 ID，再只汇总该 ID 的改名历史桶；未管/旧名回退只读对应 `unmanaged`/legacy，不扫全体 identity。
+  - 全量 `UserSpeedSnapshot(nil)`：`Registry.ForEachName` 访问当前授权名，O(1) 按 ID 汇总桶（O(当前授权数 + 桶数 + unmanaged/legacy)），不再按名二次扫描；改名旧名聚合到当前名且不重复；当前授权名尚无新连接时由 registry 名称与 ID 桶正确给出零或同 ID 旧存量；registry 切换后旧 ID/未管同名不归给新人。
+  - 独立 tracker 无 registry：仅在无 registry 时维护 `activeIdentity`/`activeNameByID` 回退（真实 Core 有 registry 时保持空，避免额外常驻 map），同名重建替换旧 ID、改名同 ID 合并旧桶并删除旧名映射；旧无 ID 展示兼容。
+  - 明确边界不变：connections/IP/限速键仍按 09 的 name 索引，本任务未扩大到连接/IP/限速键或 05 服务端接线。
+
+## 防退化检查与规模微测
+
+- `TestPanelTrafficMappedRenameHistoryAndRegistrySwitch`：改名同 ID 旧桶计入当前名不重复、授权名登记后尚无新连接时按名/全量正确、registry 切换 42→99 不把旧量算给新人、未管同名分离、批次 ID 归属。
+- `TestPanelNoIdentityModeAndFallbackStillCompatible`：无 ID 旧兼容、独立 tracker 同名重建/改名回退。
+- `TestRoutedSessionUsesSingleCanonicalUserBucket`、`TestTrafficBatchReadRetryAndInterleavedAck`、`TestTrafficBatchCommitAckLostRecoveryContract`、`TestGetStatsToBatchBoundaryConservation` 等前轮守恒/单 pending 测试全部保持通过。
+- `TestPanelTrafficScaleMicro`（`SUI_RUN_SCALE_MICRO=1`，日志 `tmp/06a-panel/after-scale2.log`）：用 `loadOrCreateIdentityCounterLocked` 真实建桶路径 + registry 映射构建 1k/10k/50k/100k 受管身份（每 10 个含一条改名旧桶），另含 N/10 unmanaged 和 10 个 inbound/outbound tag；每次逐项断言 50 行 speed/runtime、全量 speed、批次条目数与 Ack 非空且值精确相等（active 值：主桶 10/20，改名旧桶额外 5/7，unmanaged 3/4）。结果如下（Apple M5 Pro darwin/arm64 go1.27.3；仅合成原子计数，不是真实连接/落库吞吐）：
+
+| N | 50 行 speed | 50 行 runtime | 全量 speed | 批次 Read | 批次 Ack | 批次条目 | 持有堆~ |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 30.1 µs | 15.0 µs | 130.8 µs | 205.1 µs | 95.5 µs | 1,220 | 444 KB |
+| 10,000 | 12.7 µs | 12.4 µs | 1.41 ms | 2.39 ms | 711 µs | 12,020 | 4.06 MB |
+| 50,000 | 17.2 µs | 17.9 µs | 10.65 ms | 12.54 ms | 4.07 ms | 60,020 | 19.86 MB |
+| 100,000 | 20.8 µs | 16.7 µs | 31.23 ms | 27.54 ms | 10.11 ms | 120,020 | 39.33 MB |
+
+  - 对比修前小样（n=1000）：50 行 speed 493 µs → 30 µs，runtime 539 µs → 15 µs，全量 7.93 ms → 0.13 ms；50 行随 N 基本持平（仅随 50 个目标及改名历史增长），全量线性增长。
+  - 批次规模微测夹具也改为同一真实建桶路径 + registry 映射（此前未建 map），更新后 active/idle 100k：Read 24.9/1.85 ms、Ack 7.70 ms/500 ns、持有堆约 31.9/32.1 MB；旧微测 10.57 MB 不包含本次 fixture 的 registry 映射、identityByID 索引、t.users 占位与改名历史，不能直接相减当作单索引开销。
+  - **锁影响口径**：`UserSpeedSnapshot`/`UserRuntimeSnapshot`/`fullUserTrafficLocked` 在 `t.access` 内完成，表中耗时即锁持有上限；全量 100k 约 31 ms 且同时持 registry 读锁（`Registry.Replace` 会等待），50 行约 12–30 µs；批次 Read 的耗时含锁外排序，锁内时间是其上限，Ack 约 95 µs–10 ms。每字节写入仍仅原子计数、不拿锁。
+  - **新增内存口径**：`identityByID` 每受管 ID 一个 map 项（内联首桶 `identityBuckets`，改名额外切片才追加），不复制 Counter；registry 当前快照增加 O(当前授权名) 反向遍历能力但不新增 byID map；真实 Core 有 registry 时不再写 `activeIdentity` fallback map。上表持有堆含 tracker 全部计数/映射、registry 映射、t.users 占位、改名历史与 unmanaged 桶。
+
+## 复核命令
+
+- `go test ./core/... ./service -count=1 -timeout 240s`：通过。
+- `go test ./core -run 'TestPanel|TestTrafficBatch|TestGetStatsToBatch|TestStableIdentity|TestSessionTracker|TestUserSpeedSnapshot|TestSetUserRates|TestIPKey|TestUserSessionPageAllocation' -count=1 -race -timeout 240s`：通过。
+- `go test ./core -run 'TestStableIdentityRealVless' -count=1 -v`：真实本机 VLESS TCP 与 smux 多路复用通过。
+- `go test ./service -run 'TestDynamicLimit|TestSessionIndexService' -count=1 -v`：动态限速与 09 真实 SOCKS 会话/踢人回归通过。
+- `go vet ./core/... ./service`、`git diff --check`：通过。
+
+## 剩余边界
+
+- 本轮只修 09 面板读性能与稳定 ID 桶定位；连接/IP/限速键仍按 name 索引，全协议身份真实握手、05 身份快照服务端接线、06B 持久化批次落库仍未接（不宣称 06 全链路通过）。
+- 全量 speed 在 100k 合成规模约 31 ms 线性扫描并持 tracker/registry 读锁，这是当前单锁设计代价；50 行页读已与总身份数脱钩。若后续全量快照在更大规模成为瓶颈，可评估分片/增量视图，但本任务不扩范围。
+- 规模数据均为合成原子计数微测，不代表真实 10 万连接、落库吞吐或 SQL 性能；未跑真实大连接/外联。
