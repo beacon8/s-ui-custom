@@ -168,8 +168,13 @@
             {{ $t('ui.restoreBackup') }}
           </a-button>
         </a-space>
+        <DatabaseMigrationPanel
+          v-if="status.restore.crossDatabaseMigration"
+          :status="status"
+          @refresh="load(false)"
+        />
         <a-alert
-          v-if="!status.restore.crossDatabaseMigration"
+          v-else
           type="warning"
           show-icon
           class="db-admin-block"
@@ -307,6 +312,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { i18n } from '@/locales'
 import HttpUtils from '@/plugins/httputil'
 import { pickBackupFile } from '@/utils/restoreBackup'
+import DatabaseMigrationPanel from '@/components/DatabaseMigrationPanel.vue'
 import { formatDateTime } from '@/utils/formatDate'
 import {
   formBoolean,

@@ -69,8 +69,12 @@ const status: DatabaseAdminStatus = {
   restore: {
     sameBackendRestore: true,
     requiresPreview: true,
-    crossDatabaseMigration: false,
-    crossDatabaseNote: 'Cross-database migration belongs to the 02D data integration.',
+    crossDatabaseMigration: true,
+    crossDatabaseNote: 'Controlled snapshot migration is available.',
+    migrationTargets: [
+      { type: 'sqlite', available: true, hint: 'managed sqlite' },
+      { type: 'postgres', available: false, hint: 'Set SUI_MIGRATE_TARGET_DSN on the server.' },
+    ],
   },
 }
 
@@ -100,7 +104,7 @@ describe('DatabaseAdminPanel', () => {
     expect(text).toContain('42')
     expect((wrapper.find('.db-admin-timezone').element as HTMLInputElement).value).toBe('Asia/Shanghai')
     expect((wrapper.find('.db-admin-retention input').element as HTMLInputElement).value).toBe('2')
-    expect(text).toContain('Cross-database migration belongs to the 02D data integration.')
+    expect(text).toContain('Controlled snapshot migration')
     expect(wrapper.find('.db-admin-cross-migrate').exists()).toBe(false)
     expect(getMock).toHaveBeenCalledWith('api/databaseAdmin')
   })

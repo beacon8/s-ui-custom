@@ -1,7 +1,9 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -137,4 +139,113 @@ func (a *ApiService) DownloadManagedBackup(c *gin.Context) {
 	c.Header("Content-Type", "application/octet-stream")
 	c.Header("Content-Disposition", "attachment; filename="+strings.TrimSpace(id))
 	c.File(path)
+}
+
+// DatabaseMigrationPreflight validates a panel-controlled migration source and
+// an independent empty server-managed target, returning only a safe DTO and a
+// one-time confirmation id. Raw database reports, paths, DSNs and confirm
+// tokens never leave the server.
+func (a *ApiService) DatabaseMigrationPreflight(c *gin.Context) {
+	actor, ok := requireDatabaseAdmin(c)
+	if !ok {
+		return
+	}
+	if strings.HasPrefix(c.ContentType(), "multipart/form-data") {
+		if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
+			jsonMsg(c, "", common.NewError("invalid migration upload"))
+			return
+		}
+		defer c.Request.MultipartForm.RemoveAll()
+	}
+	sourceKind := strings.TrimSpace(c.PostForm("sourceKind"))
+	backupID := strings.TrimSpace(c.PostForm("backupId"))
+	targetKind := strings.TrimSpace(c.PostForm("targetKind"))
+	includeHistory := false
+	if raw := strings.TrimSpace(c.PostForm("includeHistory")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			jsonMsg(c, "", common.NewError("includeHistory must be true or false"))
+			return
+		}
+		includeHistory = parsed
+	}
+	req := service.MigrationPreflightRequest{
+		Actor:          actor,
+		SourceKind:     sourceKind,
+		BackupID:       backupID,
+		TargetKind:     targetKind,
+		IncludeHistory: includeHistory,
+	}
+	if strings.EqualFold(sourceKind, service.MigrationSourceUploadKind) {
+		file, _, err := c.Request.FormFile("sourceUpload")
+		if err != nil {
+			jsonMsg(c, "", common.NewError("missing sourceUpload .suibak file"))
+			return
+		}
+		defer file.Close()
+		req.Upload = io.Reader(file)
+	}
+	view, err := (&service.DatabaseAdminService{}).PreflightMigration(req)
+	if err != nil {
+		databaseAdminError(c, err)
+		return
+	}
+	jsonObj(c, view, nil)
+}
+
+func (a *ApiService) DatabaseMigrationConfirm(c *gin.Context) {
+	actor, ok := requireDatabaseAdmin(c)
+	if !ok {
+		return
+	}
+	migrationID := strings.TrimSpace(c.PostForm("migrationId"))
+	if migrationID == "" {
+		var body struct {
+			MigrationID string `json:"migrationId"`
+		}
+		_ = json.NewDecoder(io.LimitReader(c.Request.Body, 1<<20)).Decode(&body)
+		migrationID = strings.TrimSpace(body.MigrationID)
+	}
+	if migrationID == "" {
+		jsonMsg(c, "", common.NewError("missing migrationId"))
+		return
+	}
+	result, err := (&service.DatabaseAdminService{}).ConfirmMigration(actor, migrationID)
+	if err != nil {
+		if result != nil {
+			jsonMsgObj(c, "", result, errors.New(service.SanitizeDatabaseError(err)))
+			return
+		}
+		if errors.Is(err, service.ErrDatabaseOperationInProgress) {
+			jsonMsg(c, "", err)
+			return
+		}
+		databaseAdminError(c, err)
+		return
+	}
+	jsonObj(c, result, nil)
+}
+
+func (a *ApiService) DatabaseMigrationCancel(c *gin.Context) {
+	actor, ok := requireDatabaseAdmin(c)
+	if !ok {
+		return
+	}
+	migrationID := strings.TrimSpace(c.PostForm("migrationId"))
+	if migrationID == "" {
+		var body struct {
+			MigrationID string `json:"migrationId"`
+		}
+		_ = json.NewDecoder(io.LimitReader(c.Request.Body, 1<<20)).Decode(&body)
+		migrationID = strings.TrimSpace(body.MigrationID)
+	}
+	if migrationID == "" {
+		jsonMsg(c, "", common.NewError("missing migrationId"))
+		return
+	}
+	if err := (&service.DatabaseAdminService{}).CancelMigration(actor, migrationID); err != nil {
+		databaseAdminError(c, err)
+		return
+	}
+	jsonObj(c, map[string]bool{"cancelled": true}, nil)
 }

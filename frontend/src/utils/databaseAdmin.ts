@@ -1,3 +1,5 @@
+import { i18n } from '@/locales'
+
 export interface DatabaseEngineInfo {
   type: string
   connected: boolean
@@ -57,11 +59,81 @@ export interface ScheduledBackupConfig {
   lastSuccessFileId?: string
 }
 
+export interface MigrationTargetCapability {
+  type: 'sqlite' | 'postgres' | string
+  available: boolean
+  hint?: string
+}
+
+export interface MigrationConflictView {
+  severity: string
+  kind: string
+  table: string
+  objectId?: number
+  relatedId?: number
+  field?: string
+  count?: number
+  message: string
+}
+
+export interface MigrationPreflightView {
+  migrationId: string
+  valid: boolean
+  sourceKind: string
+  sourceType: string
+  sourceVersion: string
+  sourceSizeBytes: number
+  targetType: string
+  targetLabel: string
+  targetId?: string
+  targetExists: boolean
+  overwrite: boolean
+  excluded?: string[]
+  tables: Record<string, number>
+  conflicts?: MigrationConflictView[]
+  estimatedTempBytes: number
+  issuedAt?: number
+  expiresAt?: number
+  snapshotMigration: boolean
+  autoSwitch: boolean
+  autoCatchUp: boolean
+  stopWriteImpact: string
+  switchInstructions: string
+  rollbackInstructions: string
+}
+
+export interface MigrationResultView {
+  status: string
+  at: number
+  error?: string
+  verified: boolean
+  sourceKind: string
+  sourceType: string
+  sourceVersion: string
+  targetType: string
+  targetLabel: string
+  targetId?: string
+  excluded?: string[]
+  tables?: Record<string, number>
+  totalDurationMs: number
+  stopWriteDurationMs: number
+  peakMemoryBytes: number
+  tempDiskBytes: number
+  verification?: string[]
+  snapshotMigration: boolean
+  autoSwitch: boolean
+  autoCatchUp: boolean
+  stopWriteImpact?: string
+  switchInstructions: string
+  rollbackInstructions: string
+}
+
 export interface DatabaseRestoreCapabilities {
   sameBackendRestore: boolean
   requiresPreview: boolean
   crossDatabaseMigration: boolean
   crossDatabaseNote: string
+  migrationTargets?: MigrationTargetCapability[]
 }
 
 export interface DatabaseAdminStatus {
@@ -73,6 +145,7 @@ export interface DatabaseAdminStatus {
   scheduled: ScheduledBackupConfig
   backups: ManagedBackupInfo[]
   restore: DatabaseRestoreCapabilities
+  lastMigration?: MigrationResultView
 }
 
 export interface ScheduledBackupUpdate {
@@ -161,4 +234,24 @@ export function formatUnixInTimezone(unixSeconds: number | null | undefined, tim
   } catch {
     return date.toLocaleString()
   }
+}
+
+export function buildMigrationConfirmText(view: MigrationPreflightView): string {
+  const t = (key: string) => i18n.global.t(`ui.dbAdmin.${key}`)
+  const tables = Object.entries(view.tables || {})
+    .map(([name, rows]) => `${name}: ${rows}`)
+    .join(', ')
+  const lines = [
+    `${t('migrationSource')}: ${view.sourceKind} (${view.sourceType}, ${view.sourceVersion})`,
+    `${t('migrationTarget')}: ${view.targetType} - ${view.targetLabel}${view.targetId ? ' [' + view.targetId + ']' : ''}`,
+    `${t('migrationSourceSize')}: ${formatBytes(view.sourceSizeBytes)}`,
+    `${t('migrationIncludedTables')}: ${tables || '-'}`,
+  ]
+  if (view.excluded && view.excluded.length > 0) {
+    lines.push(`${t('migrationExcludedTables')}: ${view.excluded.join(', ')}`)
+  }
+  lines.push(`${t('migrationStopWrite')}: ${view.stopWriteImpact}`)
+  lines.push(`${t('migrationSwitch')}: ${view.switchInstructions}`)
+  lines.push(`${t('migrationRollback')}: ${view.rollbackInstructions}`)
+  return lines.join('\n')
 }

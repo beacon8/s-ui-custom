@@ -107,7 +107,7 @@ func TestDatabaseAdminStatusAndBackupBothBackends(t *testing.T) {
 		if status.Caliber.DatabaseBytes == "" || status.Caliber.Counts == "" || status.Caliber.ManagedBackups == "" {
 			t.Fatalf("caliber missing: %+v", status.Caliber)
 		}
-		if !status.Restore.SameBackendRestore || !status.Restore.RequiresPreview || status.Restore.CrossDatabaseMigration {
+		if !status.Restore.SameBackendRestore || !status.Restore.RequiresPreview || !status.Restore.CrossDatabaseMigration || len(status.Restore.MigrationTargets) != 2 {
 			t.Fatalf("restore capabilities = %+v", status.Restore)
 		}
 		if status.Scheduled.Enabled || status.Scheduled.Time != defaultScheduledBackupTime ||

@@ -52,6 +52,7 @@ const (
 	lastBackupSizeKey           = "databaseAdminLastBackupSize"
 	lastBackupTriggerKey        = "databaseAdminLastBackupTrigger"
 	lastBackupIncludeHistoryKey = "databaseAdminLastBackupIncludeHistory"
+	lastMigrationKey            = lastMigrationSettingKey
 	defaultScheduledBackupTime  = "03:00"
 	defaultScheduledRetention   = 7
 	minScheduledRetention       = 1
@@ -142,21 +143,23 @@ type ScheduledBackupConfig struct {
 }
 
 type DatabaseRestoreCapabilities struct {
-	SameBackendRestore     bool   `json:"sameBackendRestore"`
-	RequiresPreview        bool   `json:"requiresPreview"`
-	CrossDatabaseMigration bool   `json:"crossDatabaseMigration"`
-	CrossDatabaseNote      string `json:"crossDatabaseNote"`
+	SameBackendRestore     bool                        `json:"sameBackendRestore"`
+	RequiresPreview        bool                        `json:"requiresPreview"`
+	CrossDatabaseMigration bool                        `json:"crossDatabaseMigration"`
+	CrossDatabaseNote      string                      `json:"crossDatabaseNote"`
+	MigrationTargets       []MigrationTargetCapability `json:"migrationTargets,omitempty"`
 }
 
 type DatabaseAdminStatus struct {
-	At         int64                       `json:"at"`
-	Engine     DatabaseEngineInfo          `json:"engine"`
-	Capacity   DatabaseCapacity            `json:"capacity"`
-	Caliber    MetricsCaliber              `json:"caliber"`
-	LastBackup BackupResult                `json:"lastBackup"`
-	Scheduled  ScheduledBackupConfig       `json:"scheduled"`
-	Backups    []ManagedBackupInfo         `json:"backups"`
-	Restore    DatabaseRestoreCapabilities `json:"restore"`
+	At            int64                       `json:"at"`
+	Engine        DatabaseEngineInfo          `json:"engine"`
+	Capacity      DatabaseCapacity            `json:"capacity"`
+	Caliber       MetricsCaliber              `json:"caliber"`
+	LastBackup    BackupResult                `json:"lastBackup"`
+	Scheduled     ScheduledBackupConfig       `json:"scheduled"`
+	Backups       []ManagedBackupInfo         `json:"backups"`
+	Restore       DatabaseRestoreCapabilities `json:"restore"`
+	LastMigration *MigrationResultView        `json:"lastMigration,omitempty"`
 }
 
 // ScheduledBackupUpdate is the validated input for saving the schedule.
@@ -283,7 +286,7 @@ func loadBackupSettings() (map[string]string, error) {
 		scheduledLastStatusKey, scheduledLastErrorKey, scheduledLastSuccessAtKey,
 		scheduledLastSuccessFileKey, lastBackupAtKey, lastBackupStatusKey,
 		lastBackupErrorKey, lastBackupWarningKey, lastBackupFileKey, lastBackupSizeKey,
-		lastBackupTriggerKey, lastBackupIncludeHistoryKey,
+		lastBackupTriggerKey, lastBackupIncludeHistoryKey, lastMigrationKey,
 	}
 	backupSettingsMu.Lock()
 	defer backupSettingsMu.Unlock()
@@ -810,6 +813,7 @@ func (s *DatabaseAdminService) OpenManagedBackup(id string) (*os.File, string, e
 // GetStatus collects engine state, capacity, counts, schedule and managed
 // backup metadata. Connection secrets and full server paths never leave here.
 func (s *DatabaseAdminService) GetStatus() (*DatabaseAdminStatus, error) {
+	cleanupExpiredMigrationSessions(s.now())
 	dbType, err := config.GetDBType()
 	if err != nil {
 		return nil, errors.New(SanitizeDatabaseError(err))
@@ -829,8 +833,9 @@ func (s *DatabaseAdminService) GetStatus() (*DatabaseAdminStatus, error) {
 		Restore: DatabaseRestoreCapabilities{
 			SameBackendRestore:     true,
 			RequiresPreview:        true,
-			CrossDatabaseMigration: false,
-			CrossDatabaseNote:      "Cross-database migration (02D) is owned by the data integration contract; this panel exposes same-backend .suibak restore only.",
+			CrossDatabaseMigration: true,
+			CrossDatabaseNote:      "Controlled snapshot migration is available for SQLite and PostgreSQL. It migrates a frozen snapshot only, never catches up later writes and never switches the service backend automatically; stop writes and run preflight again for fresh data.",
+			MigrationTargets:       migrationTargetCapabilities(),
 		},
 	}
 	db := database.GetDB()
@@ -907,6 +912,7 @@ func (s *DatabaseAdminService) GetStatus() (*DatabaseAdminStatus, error) {
 	}
 	status.Scheduled = cfg
 	status.LastBackup = parseLastBackup(values)
+	status.LastMigration = parseLastMigration(values)
 	return status, nil
 }
 

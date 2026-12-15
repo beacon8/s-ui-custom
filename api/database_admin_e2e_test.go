@@ -155,7 +155,7 @@ func TestDatabaseAdminAPIWorkflowAndPermissions(t *testing.T) {
 	if adminStatus.Scheduled.Enabled || adminStatus.Scheduled.Retention != 7 || adminStatus.Scheduled.Time != "03:00" {
 		t.Fatalf("default schedule = %+v", adminStatus.Scheduled)
 	}
-	if !adminStatus.Restore.SameBackend || adminStatus.Restore.CrossDatabaseMigration {
+	if !adminStatus.Restore.SameBackend || !adminStatus.Restore.CrossDatabaseMigration {
 		t.Fatalf("restore contract = %+v", adminStatus.Restore)
 	}
 	if strings.Contains(string(raw), "SUI_DB_DSN") || strings.Contains(string(raw), "password") {

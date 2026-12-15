@@ -78,6 +78,12 @@ func (a *APIv2Handler) postHandler(c *gin.Context) {
 		a.ApiService.BackupNow(c)
 	case "databaseScheduleSave":
 		a.ApiService.SaveBackupSchedule(c)
+	case "databaseMigrationPreflight":
+		a.ApiService.DatabaseMigrationPreflight(c)
+	case "databaseMigrationConfirm":
+		a.ApiService.DatabaseMigrationConfirm(c)
+	case "databaseMigrationCancel":
+		a.ApiService.DatabaseMigrationCancel(c)
 	case "addToken":
 		a.ApiService.AddToken(c, username)
 		a.ReloadTokens()

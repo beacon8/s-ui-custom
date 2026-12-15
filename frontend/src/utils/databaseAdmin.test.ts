@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildMigrationConfirmText,
   formatBytes,
   formatUnixInTimezone,
   isManagedBackupId,
   managedBackupDownloadUrl,
   scheduleFormParams,
   validateScheduleInput,
+  type MigrationPreflightView,
 } from './databaseAdmin'
 
 describe('managed backup identifiers', () => {
@@ -54,5 +56,41 @@ describe('formatting', () => {
     expect(formatUnixInTimezone(unix, 'UTC')).toBe('2026-01-15 19:00:00')
     expect(formatUnixInTimezone(unix, 'Asia/Shanghai')).toBe('2026-01-16 03:00:00')
     expect(formatUnixInTimezone(0, 'UTC')).toBe('')
+  })
+})
+
+describe('buildMigrationConfirmText', () => {
+  const view: MigrationPreflightView = {
+    migrationId: 'mig-123',
+    valid: true,
+    sourceKind: 'snapshot',
+    sourceType: 'sqlite',
+    sourceVersion: '1.9.0',
+    sourceSizeBytes: 2048,
+    targetType: 'postgres',
+    targetLabel: 'Configured PostgreSQL target (SUI_MIGRATE_TARGET_DSN)',
+    targetExists: false,
+    overwrite: false,
+    excluded: ['stats'],
+    tables: { clients: 2, stats: 0 },
+    estimatedTempBytes: 4096,
+    snapshotMigration: true,
+    autoSwitch: false,
+    autoCatchUp: false,
+    stopWriteImpact: 'Snapshot migration only; stop writes for fresh data.',
+    switchInstructions: 'Stop the panel and point configuration manually.',
+    rollbackInstructions: 'Point configuration back to the untouched source.',
+  }
+
+  it('includes source, target, scope, excluded tables and manual switch/rollback guidance', () => {
+    const text = buildMigrationConfirmText(view)
+    expect(text).toContain('snapshot')
+    expect(text).toContain('postgres')
+    expect(text).toContain('clients: 2')
+    expect(text).toContain('stats')
+    expect(text).toContain('Snapshot migration only')
+    expect(text).toContain('point configuration manually')
+    expect(text).toContain('untouched source')
+    expect(text).not.toContain('mig-123')
   })
 })
