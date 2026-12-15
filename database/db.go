@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path"
 	"strings"
@@ -261,39 +260,6 @@ func IsFresh() (bool, error) {
 		return false, err
 	}
 	return count == 0, nil
-}
-
-// dedupStats merges traffic for duplicate groups of (resource, tag, date_time, direction)
-func dedupStats() error {
-	if !db.Migrator().HasTable(&model.Stats{}) {
-		return nil
-	}
-
-	var dupGroups int64
-	err := db.Raw("SELECT COUNT(*) FROM (SELECT 1 FROM stats GROUP BY resource, tag, date_time, direction HAVING COUNT(*) > 1)").Scan(&dupGroups).Error
-	if err != nil {
-		return err
-	}
-	if dupGroups == 0 {
-		return nil
-	}
-	log.Printf("stats: collapsing %d duplicate group(s) before adding unique index", dupGroups)
-
-	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(`CREATE TEMP TABLE stats_dedup AS
-			SELECT MIN(id) AS id, resource, tag, date_time, direction, SUM(traffic) AS traffic
-			FROM stats GROUP BY resource, tag, date_time, direction`).Error; err != nil {
-			return err
-		}
-		if err := tx.Exec("DELETE FROM stats").Error; err != nil {
-			return err
-		}
-		if err := tx.Exec(`INSERT INTO stats (id, resource, tag, date_time, direction, traffic)
-			SELECT id, resource, tag, date_time, direction, traffic FROM stats_dedup`).Error; err != nil {
-			return err
-		}
-		return tx.Exec("DROP TABLE stats_dedup").Error
-	})
 }
 
 func GetDB() *gorm.DB {
