@@ -92,6 +92,19 @@ func (r *Registry) Lookup(name string) (uint64, bool) {
 	return id, ok && id != 0
 }
 
+// ForEachName visits the current name -> id authorization snapshot without
+// allocating a copy. The callback must not mutate the registry.
+func (r *Registry) ForEachName(fn func(name string, id uint64)) {
+	if r == nil || fn == nil {
+		return
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for name, id := range r.byName {
+		fn(name, id)
+	}
+}
+
 // Snapshot returns a copy of the current name->id authorization map.
 func (r *Registry) Snapshot() map[string]uint64 {
 	if r == nil {

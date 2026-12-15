@@ -265,6 +265,115 @@ func TestTrafficBatchUnmanagedSameNameIsNotChargedToClientID(t *testing.T) {
 	}
 }
 
+func TestPanelTrafficMappedRenameHistoryAndRegistrySwitch(t *testing.T) {
+	tracker := NewSessionTracker()
+	registry := identity.NewRegistry()
+	registry.Replace(map[string]uint64{"alice": 42})
+	tracker.SetIdentityRegistry(registry)
+
+	pOld := identity.Principal{ClientID: 42, Name: "alice"}
+	oldClient, oldTracked := trackConnWithIdentity(t, tracker, "in", "alice", &pOld)
+	defer oldClient.Close()
+	defer oldTracked.Close()
+	exchangeTraffic(t, oldClient, oldTracked, 10, 2)
+
+	// Rename in the authorization snapshot before any new connection exists.
+	// The old bucket still belongs to id 42 and must appear under the current
+	// name alice2 in both by-name and full snapshots, without duplicate keys.
+	registry.Replace(map[string]uint64{"alice2": 42})
+	speed := tracker.UserSpeedSnapshot([]string{"alice2", "alice", "ghost"})
+	if got := speed.Users["alice2"]; got.Up != 10 || got.Down != 2 {
+		t.Fatalf("renamed current name with no new session = %+v, want 10/2", got)
+	}
+	if got := speed.Users["alice"]; got.Up != 0 || got.Down != 0 {
+		t.Fatalf("old name leaked under registry: %+v", got)
+	}
+	if got := speed.Users["ghost"]; got.Up != 0 || got.Down != 0 {
+		t.Fatalf("unknown name = %+v", got)
+	}
+	runtime := tracker.UserRuntimeSnapshot([]string{"alice2", "alice"})
+	if runtime.Users[0].Up != 10 || runtime.Users[0].Down != 2 {
+		t.Fatalf("renamed runtime = %+v", runtime.Users[0])
+	}
+	if runtime.Users[1].Up != 0 || runtime.Users[1].Down != 0 {
+		t.Fatalf("old runtime name leaked: %+v", runtime.Users[1])
+	}
+	full := tracker.UserSpeedSnapshot(nil)
+	if got := full.Users["alice2"]; got.Up != 10 || got.Down != 2 {
+		t.Fatalf("full renamed current name = %+v, want 10/2", got)
+	}
+	if _, ok := full.Users["alice"]; ok {
+		t.Fatalf("full snapshot duplicated renamed bucket under old name: %+v", full.Users)
+	}
+	if len(full.Users) != 1 {
+		t.Fatalf("full snapshot keys = %+v, want only alice2", full.Users)
+	}
+
+	// A new session after rename adds into the new captured-name bucket; the
+	// same id total is old+new and never double counted.
+	pRenamed := identity.Principal{ClientID: 42, Name: "alice2"}
+	newClient, newTracked := trackConnWithIdentity(t, tracker, "in", "alice2", &pRenamed)
+	defer newClient.Close()
+	defer newTracked.Close()
+	exchangeTraffic(t, newClient, newTracked, 3, 1)
+	speed = tracker.UserSpeedSnapshot([]string{"alice2"})
+	if got := speed.Users["alice2"]; got.Up != 13 || got.Down != 3 {
+		t.Fatalf("renamed history total = %+v, want 13/3", got)
+	}
+	full = tracker.UserSpeedSnapshot(nil)
+	if got := full.Users["alice2"]; got.Up != 13 || got.Down != 3 {
+		t.Fatalf("full renamed history total = %+v, want 13/3", got)
+	}
+	batch := tracker.ReadTrafficBatch()
+	if up, down := sumClient(batch, 42); up != 13 || down != 3 {
+		t.Fatalf("batch id42 = %d/%d, want 13/3", up, down)
+	}
+	if !tracker.AckTrafficBatch(batch.ID) {
+		t.Fatal("ack failed")
+	}
+
+	// Registry switches the same name to a new client id 99 while old 42
+	// sessions still exist and send traffic. Nothing from 42 may be attributed
+	// to 99; unmanaged same-name traffic stays separate too.
+	registry.Replace(map[string]uint64{"alice2": 99})
+	exchangeTraffic(t, newClient, newTracked, 2, 2)
+	unmanagedClient, unmanagedTracked := trackConnWithIdentity(t, tracker, "in", "alice2", nil)
+	defer unmanagedClient.Close()
+	defer unmanagedTracked.Close()
+	exchangeTraffic(t, unmanagedClient, unmanagedTracked, 6, 6)
+	if got := tracker.UserSpeedSnapshot([]string{"alice2"}).Users["alice2"]; got.Up != 0 || got.Down != 0 {
+		t.Fatalf("registry switch attributed old/unmanaged traffic to new id: %+v", got)
+	}
+	if got := tracker.UserSpeedSnapshot(nil).Users["alice2"]; got.Up != 0 || got.Down != 0 {
+		t.Fatalf("full snapshot after switch attributed old traffic: %+v", got)
+	}
+	// New id 99 session starts clean, still excluding 42 and unmanaged.
+	pNew := identity.Principal{ClientID: 99, Name: "alice2"}
+	newIDClient, newIDTracked := trackConnWithIdentity(t, tracker, "in", "alice2", &pNew)
+	defer newIDClient.Close()
+	defer newIDTracked.Close()
+	exchangeTraffic(t, newIDClient, newIDTracked, 4, 1)
+	if got := tracker.UserSpeedSnapshot([]string{"alice2"}).Users["alice2"]; got.Up != 4 || got.Down != 1 {
+		t.Fatalf("new id speed = %+v, want 4/1", got)
+	}
+	if got := tracker.UserRuntimeSnapshot([]string{"alice2"}).Users[0]; got.Up != 4 || got.Down != 1 {
+		t.Fatalf("new id runtime = %+v, want 4/1", got)
+	}
+	if got := tracker.UserSpeedSnapshot(nil).Users["alice2"]; got.Up != 4 || got.Down != 1 {
+		t.Fatalf("new id full speed = %+v, want 4/1", got)
+	}
+	batch = tracker.ReadTrafficBatch()
+	if up, down := sumClient(batch, 42); up != 2 || down != 2 {
+		t.Fatalf("old id post-switch = %d/%d, want 2/2", up, down)
+	}
+	if up, down := sumClient(batch, 99); up != 4 || down != 1 {
+		t.Fatalf("new id post-switch = %d/%d, want 4/1", up, down)
+	}
+	if len(batch.Unmanaged) != 1 || batch.Unmanaged[0].Tag != "alice2" || batch.Unmanaged[0].Up != 6 || batch.Unmanaged[0].Down != 6 {
+		t.Fatalf("unmanaged same-name = %+v", batch.Unmanaged)
+	}
+}
+
 func TestTrafficBatchReadRetryAndInterleavedAck(t *testing.T) {
 	tracker := NewSessionTracker()
 	principal := identity.Principal{ClientID: 42, Name: "alice"}
@@ -674,5 +783,24 @@ func TestPanelNoIdentityModeAndFallbackStillCompatible(t *testing.T) {
 	fallback := speedSnapshotFor(t, tracker, "alice").Users["alice"]
 	if fallback.Up != 3 || fallback.Down != 2 {
 		t.Fatalf("same-name fallback speed = %+v, want 3/2", fallback)
+	}
+
+	// Fallback rename of the same id: old captured-name bytes move to the
+	// current name and are neither lost nor duplicated.
+	renamed := identity.Principal{ClientID: 99, Name: "alice2"}
+	renamedClient, renamedTracked := trackConnWithIdentity(t, tracker, "in", "alice2", &renamed)
+	defer renamedClient.Close()
+	defer renamedTracked.Close()
+	exchangeTraffic(t, renamedClient, renamedTracked, 4, 1)
+	renamedSpeed := speedSnapshotFor(t, tracker, "alice2").Users["alice2"]
+	if renamedSpeed.Up != 7 || renamedSpeed.Down != 3 {
+		t.Fatalf("fallback renamed speed = %+v, want 7/3", renamedSpeed)
+	}
+	fullFallback := tracker.UserSpeedSnapshot(nil)
+	if got := fullFallback.Users["alice2"]; got.Up != 7 || got.Down != 3 {
+		t.Fatalf("fallback full renamed = %+v, want 7/3", got)
+	}
+	if _, ok := fullFallback.Users["alice"]; ok {
+		t.Fatalf("fallback full kept stale renamed name: %+v", fullFallback.Users)
 	}
 }

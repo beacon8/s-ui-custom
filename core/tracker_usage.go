@@ -81,6 +81,15 @@ func (t *SessionTracker) loadOrCreateIdentityCounterLocked(key identityKey) Coun
 	}
 	counter = Counter{read: &atomic.Int64{}, write: &atomic.Int64{}}
 	t.identities[key] = counter
+	buckets := t.identityByID[key.ClientID]
+	bucket := identityBucket{name: key.Name, counter: counter}
+	if !buckets.hasFirst {
+		buckets.first = bucket
+		buckets.hasFirst = true
+	} else {
+		buckets.extra = append(buckets.extra, bucket)
+	}
+	t.identityByID[key.ClientID] = buckets
 	return counter
 }
 

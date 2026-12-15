@@ -256,6 +256,19 @@ type userSessionIndex struct {
 	order *list.List
 }
 
+// identityBuckets keeps the primary captured-name counter inline and only
+// allocates a slice for rename history, so a 100k-client index stays compact.
+type identityBucket struct {
+	name    string
+	counter Counter
+}
+
+type identityBuckets struct {
+	first    identityBucket
+	hasFirst bool
+	extra    []identityBucket
+}
+
 var _ adapter.ConnectionTracker = (*SessionTracker)(nil)
 
 // SessionTracker replaces the former StatsTracker/ConnTracker pair: one wrap
@@ -282,6 +295,7 @@ type SessionTracker struct {
 	// Stable-id accounting ledger (see tracker_usage.go): monotonic counters
 	// plus per-category acknowledgment watermarks and immutable read batches.
 	identities      map[identityKey]Counter
+	identityByID    map[uint64]identityBuckets
 	unmanaged       map[string]Counter
 	inboundAcked    map[string]userTrafficTotal
 	outboundAcked   map[string]userTrafficTotal
@@ -297,6 +311,7 @@ type SessionTracker struct {
 	// back to the newest authenticated identity seen per name.
 	identityRegistry atomic.Pointer[identity.Registry]
 	activeIdentity   map[string]uint64
+	activeNameByID   map[uint64]string
 	// nextID only has to be unique among live sessions, so it is a counter
 	// rather than a UUID: this runs on every connection.
 	nextID uint64
@@ -318,6 +333,7 @@ func NewSessionTracker() *SessionTracker {
 		ipv6PrefixLen:  64,
 		instanceID:     fmt.Sprintf("%d-%d", time.Now().UnixNano(), trackerInstanceSeq.Add(1)),
 		identities:     make(map[identityKey]Counter),
+		identityByID:   make(map[uint64]identityBuckets),
 		unmanaged:      make(map[string]Counter),
 		inboundAcked:   make(map[string]userTrafficTotal),
 		outboundAcked:  make(map[string]userTrafficTotal),
@@ -326,6 +342,7 @@ func NewSessionTracker() *SessionTracker {
 		unmanagedAcked: make(map[string]userTrafficTotal),
 		nextBatchID:    uint64(time.Now().UnixNano()),
 		activeIdentity: make(map[string]uint64),
+		activeNameByID: make(map[uint64]string),
 	}
 }
 
@@ -1043,7 +1060,24 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 		t.trackIPLocked(session)
 	}
 	if clientID > 0 {
-		t.activeIdentity[identityName] = clientID
+		// Track the newest authenticated id/name pair only for standalone
+		// trackers without an authorization registry. A same-name recreation
+		// replaces the old id; a rename of the same id drops the old name
+		// mapping so old and new names never double count in fallback mode.
+		if t.identityRegistry.Load() == nil {
+			if oldName, ok := t.activeNameByID[clientID]; ok && oldName != identityName {
+				if t.activeIdentity[oldName] == clientID {
+					delete(t.activeIdentity, oldName)
+				}
+			}
+			if oldID, ok := t.activeIdentity[identityName]; ok && oldID != clientID {
+				if t.activeNameByID[oldID] == identityName {
+					delete(t.activeNameByID, oldID)
+				}
+			}
+			t.activeIdentity[identityName] = clientID
+			t.activeNameByID[clientID] = identityName
+		}
 		counter := t.loadOrCreateIdentityCounterLocked(identityKey{ClientID: clientID, Name: identityName})
 		readCounter = append(readCounter, counter.read)
 		writeCounter = append(writeCounter, counter.write)
@@ -1240,42 +1274,125 @@ func (t *SessionTracker) GetStats() *[]model.Stats {
 // UserSpeedSnapshot returns cumulative per-user byte counters without draining
 // them. Counters are monotonic, so speed polling never consumes accounting data
 // and short connections stay visible between two 10s cycles. For a name that
-// maps to a current stable client id, only that id's captured sessions are
-// included (old deleted ids and unmanaged same-name traffic are excluded).
-func (t *SessionTracker) userTrafficLocked(user string) UserTraffic {
+// maps to a current stable client id, only that id's captured-name buckets are
+// summed (old deleted ids and unmanaged same-name traffic are excluded).
+func (t *SessionTracker) identityTrafficByIDLocked(id uint64) UserTraffic {
 	var total UserTraffic
+	buckets := t.identityByID[id]
+	if buckets.hasFirst {
+		total.Up += buckets.first.counter.read.Load()
+		total.Down += buckets.first.counter.write.Load()
+	}
+	for _, bucket := range buckets.extra {
+		total.Up += bucket.counter.read.Load()
+		total.Down += bucket.counter.write.Load()
+	}
+	return total
+}
+
+func (t *SessionTracker) unmanagedTrafficLocked(name string) UserTraffic {
+	var total UserTraffic
+	if counter, loaded := t.unmanaged[name]; loaded {
+		total.Up += counter.read.Load()
+		total.Down += counter.write.Load()
+	}
+	if counter, loaded := t.users[name]; loaded {
+		total.Up += counter.read.Load()
+		total.Down += counter.write.Load()
+	}
+	return total
+}
+
+func (t *SessionTracker) userTrafficLocked(user string) UserTraffic {
+	if user == "" {
+		return UserTraffic{}
+	}
 	registry := t.identityRegistry.Load()
 	if registry != nil {
 		if currentID, ok := registry.Lookup(user); ok {
-			for key, counter := range t.identities {
-				if key.ClientID == currentID {
-					total.Up += counter.read.Load()
-					total.Down += counter.write.Load()
-				}
-			}
-			return total
+			return t.identityTrafficByIDLocked(currentID)
 		}
 		// Name is not a current managed client under the authorization snapshot:
 		// old managed sessions and renamed-away names are excluded; only
 		// unmanaged/legacy no-ID traffic can belong to this display name.
 	} else if currentID, ok := t.activeIdentity[user]; ok {
-		for key, counter := range t.identities {
-			if key.ClientID == currentID {
-				total.Up += counter.read.Load()
-				total.Down += counter.write.Load()
-			}
+		return t.identityTrafficByIDLocked(currentID)
+	}
+	return t.unmanagedTrafficLocked(user)
+}
+
+// fullUserTrafficLocked builds the unfiltered speed map in one linear pass:
+// managed buckets are attributed through id -> current display name, never by
+// scanning all identities for each requested name.
+func (t *SessionTracker) fullUserTrafficLocked(users map[string]UserTraffic) {
+	registry := t.identityRegistry.Load()
+	if registry != nil {
+		// Visit the current authorized names once and sum that id's captured
+		// buckets (including rename history) through the direct by-id index.
+		registry.ForEachName(func(currentName string, id uint64) {
+			users[currentName] = t.identityTrafficByIDLocked(id)
+		})
+		// unmanaged/legacy names: skip any name that maps to a current managed
+		// client; ensure a known current name exists even with zero traffic.
+		names := make(map[string]struct{}, len(t.unmanaged)+len(t.users))
+		for name := range t.unmanaged {
+			names[name] = struct{}{}
 		}
-		return total
+		for name := range t.users {
+			names[name] = struct{}{}
+		}
+		for name := range names {
+			if _, ok := registry.Lookup(name); ok {
+				if _, exists := users[name]; !exists {
+					users[name] = UserTraffic{}
+				}
+				continue
+			}
+			total := t.unmanagedTrafficLocked(name)
+			_, unmanagedExists := t.unmanaged[name]
+			if !unmanagedExists && total.Up == 0 && total.Down == 0 {
+				continue
+			}
+			existing := users[name]
+			existing.Up += total.Up
+			existing.Down += total.Down
+			users[name] = existing
+		}
+		return
 	}
-	if counter, loaded := t.unmanaged[user]; loaded {
-		total.Up += counter.read.Load()
-		total.Down += counter.write.Load()
+
+	// Standalone tracker without registry: use newest authenticated identity
+	// per id/name; stale ids skipped so same-name recreation does not leak.
+	for id := range t.identityByID {
+		name, ok := t.activeNameByID[id]
+		if !ok || t.activeIdentity[name] != id {
+			continue
+		}
+		users[name] = t.identityTrafficByIDLocked(id)
 	}
-	if counter, loaded := t.users[user]; loaded {
-		total.Up += counter.read.Load()
-		total.Down += counter.write.Load()
+	names := make(map[string]struct{}, len(t.unmanaged)+len(t.users))
+	for name := range t.unmanaged {
+		names[name] = struct{}{}
 	}
-	return total
+	for name := range t.users {
+		names[name] = struct{}{}
+	}
+	for name := range names {
+		if _, ok := t.activeIdentity[name]; ok {
+			if _, exists := users[name]; !exists {
+				users[name] = UserTraffic{}
+			}
+			continue
+		}
+		total := t.unmanagedTrafficLocked(name)
+		if _, unmanagedExists := t.unmanaged[name]; !unmanagedExists && total.Up == 0 && total.Down == 0 {
+			continue
+		}
+		existing := users[name]
+		existing.Up += total.Up
+		existing.Down += total.Down
+		users[name] = existing
+	}
 }
 
 func (t *SessionTracker) UserSpeedSnapshot(users []string) UserSpeedSnapshot {
@@ -1287,31 +1404,20 @@ func (t *SessionTracker) UserSpeedSnapshot(users []string) UserSpeedSnapshot {
 		SampledAt: time.Now().UnixMilli(),
 		Users:     make(map[string]UserTraffic, len(users)),
 	}
+	if len(users) == 0 {
+		t.fullUserTrafficLocked(snapshot.Users)
+		return snapshot
+	}
 	seen := make(map[string]struct{}, len(users))
-	addUser := func(user string) {
+	for _, user := range users {
 		if user == "" {
-			return
+			continue
 		}
 		if _, loaded := seen[user]; loaded {
-			return
+			continue
 		}
 		seen[user] = struct{}{}
 		snapshot.Users[user] = t.userTrafficLocked(user)
-	}
-	if len(users) == 0 {
-		for user := range t.users {
-			addUser(user)
-		}
-		for name := range t.unmanaged {
-			addUser(name)
-		}
-		for key := range t.identities {
-			addUser(key.Name)
-		}
-		return snapshot
-	}
-	for _, user := range users {
-		addUser(user)
 	}
 	return snapshot
 }
