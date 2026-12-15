@@ -1716,3 +1716,126 @@ func TestIntegrationV2V3BackupRestoreBindingsUsage(t *testing.T) {
 		}
 	})
 }
+
+// TestIntegrationV2DeterministicDefaultAfterOutboundUpdate verifies that the
+// implicit default outbound (route.final unset) stays the lowest-id outbound
+// after a real outbound edit/UPDATE moves the row's physical tuple (notably on
+// PostgreSQL), and that unmanaged default resolution, the address page and the
+// effective GetConfig outbound order/options all agree.
+func TestIntegrationV2DeterministicDefaultAfterOutboundUpdate(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		inbound, db := iv2Setup(t, "socks", "iv2-order-in", iv2FreePort(t))
+		// There is no bound outbound yet, so removing the seeded unbound direct
+		// outbound is a legal change; afterwards the lowest-id outbound is the
+		// unbound manual-first one.
+		tx := db.Begin()
+		if tx.Error != nil {
+			t.Fatal(tx.Error)
+		}
+		if err := (&OutboundService{}).Save(tx, "del", json.RawMessage(`"direct"`)); err != nil {
+			tx.Rollback()
+			t.Fatalf("delete seeded direct before bindings exist: %v", err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		portFirst := iv2FreePort(t)
+		portSecond := iv2FreePort(t)
+		iv2WithIdleCore(func() {
+			tx := db.Begin()
+			if tx.Error != nil {
+				t.Fatal(tx.Error)
+			}
+			if err := (&OutboundService{}).Save(tx, "new", json.RawMessage(fmt.Sprintf(`{"type":"socks","tag":"manual-first","server":"127.0.0.1","server_port":%d}`, portFirst))); err != nil {
+				tx.Rollback()
+				t.Fatalf("create manual-first: %v", err)
+			}
+			if err := tx.Commit().Error; err != nil {
+				t.Fatal(err)
+			}
+		})
+		iv2WithIdleCore(func() {
+			tx := db.Begin()
+			if tx.Error != nil {
+				t.Fatal(tx.Error)
+			}
+			if err := (&OutboundService{}).Save(tx, "new", json.RawMessage(fmt.Sprintf(`{"type":"socks","tag":"manual-second","server":"127.0.0.1","server_port":%d}`, portSecond))); err != nil {
+				tx.Rollback()
+				t.Fatalf("create manual-second: %v", err)
+			}
+			if err := tx.Commit().Error; err != nil {
+				t.Fatal(err)
+			}
+		})
+		importPort := iv2FreePort(t)
+		res := iv2Import(t, inbound.Id, "IV2ORD", "iv2-order-import", fmt.Sprintf("127.0.0.1:%d:ord-user:ord-pass", importPort))
+		managed := res.Items[0]
+		loose := iv2CreateUnmanagedClient(t, db, "loose-order", "loose-order", "loose-pass", inbound.Id)
+		var first model.Outbound
+		if err := db.Where("tag = ?", "manual-first").First(&first).Error; err != nil {
+			t.Fatal(err)
+		}
+		var second model.Outbound
+		if err := db.Where("tag = ?", "manual-second").First(&second).Error; err != nil {
+			t.Fatal(err)
+		}
+		if first.Id >= second.Id {
+			t.Fatalf("manual-first id %d is not lower than manual-second id %d", first.Id, second.Id)
+		}
+
+		checkConsistent := func(label string, wantPort int) {
+			t.Helper()
+			_, eff := iv2EffectiveConfig(t)
+			outs := iv2EffectiveOutbounds(t, eff)
+			if len(outs) < 3 {
+				t.Fatalf("%s: effective outbounds = %v", label, outs)
+			}
+			if outs[0]["tag"] != "manual-first" {
+				t.Fatalf("%s: effective first outbound = %v, want manual-first", label, outs[0]["tag"])
+			}
+			if int(outs[0]["server_port"].(float64)) != wantPort || outs[0]["server"] != "127.0.0.1" {
+				t.Fatalf("%s: effective first outbound options = %+v, want port %d", label, outs[0], wantPort)
+			}
+			gotAll, err := (&OutboundService{}).GetAll()
+			if err != nil || gotAll == nil || len(*gotAll) < 3 {
+				t.Fatalf("%s: OutboundService.GetAll = %v %v", label, gotAll, err)
+			}
+			if (*gotAll)[0]["tag"] != "manual-first" {
+				t.Fatalf("%s: GetAll first outbound = %v, want manual-first", label, (*gotAll)[0]["tag"])
+			}
+			page, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{loose.Name, managed.ClientName})
+			if err != nil {
+				t.Fatalf("%s: GetOutboundAddresses: %v", label, err)
+			}
+			looseAddr := page.Users[loose.Name]
+			if looseAddr.Reason == OutboundAddressReasonBinding || looseAddr.Outbound != "manual-first" || looseAddr.Address != "127.0.0.1" || int(looseAddr.Port) != wantPort {
+				t.Fatalf("%s: unmanaged default address = %+v, want manual-first port %d", label, looseAddr, wantPort)
+			}
+			managedAddr := page.Users[managed.ClientName]
+			if managedAddr.Reason != OutboundAddressReasonBinding || managedAddr.Outbound != managed.OutboundTag {
+				t.Fatalf("%s: managed binding address = %+v, want %s", label, managedAddr, managed.OutboundTag)
+			}
+		}
+		checkConsistent("before update", portFirst)
+
+		// Real outbound edit updates the first row (PostgreSQL writes a new tuple,
+		// SQLite keeps rowid); order must remain id ASC and every projection must
+		// follow the new address/port.
+		newPort := iv2FreePort(t)
+		iv2WithIdleCore(func() {
+			tx := db.Begin()
+			if tx.Error != nil {
+				t.Fatal(tx.Error)
+			}
+			payload := fmt.Sprintf(`{"id":%d,"type":"socks","tag":"manual-first","server":"127.0.0.1","server_port":%d,"username":"ord","password":"ord-pass"}`, first.Id, newPort)
+			if err := (&OutboundService{}).Save(tx, "edit", json.RawMessage(payload)); err != nil {
+				tx.Rollback()
+				t.Fatalf("edit manual-first: %v", err)
+			}
+			if err := tx.Commit().Error; err != nil {
+				t.Fatal(err)
+			}
+		})
+		checkConsistent("after first-row update", newPort)
+	})
+}
