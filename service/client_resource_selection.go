@@ -55,9 +55,10 @@ type clientSelectionSnapshot struct {
 }
 
 type clientSelectionStore struct {
-	mu       sync.Mutex
-	byID     map[string]*clientSelectionSnapshot
-	totalIDs int
+	mu         sync.Mutex
+	byID       map[string]*clientSelectionSnapshot
+	totalIDs   int
+	generation uint64
 }
 
 var clientSelections = &clientSelectionStore{byID: map[string]*clientSelectionSnapshot{}}
@@ -71,7 +72,14 @@ func InvalidateClientSelections() {
 	clientSelections.totalIDs = 0
 	clientExportSessions.byID = map[string]*clientExportSession{}
 	clientExportSessions.secret = newClientExportCursorSecret()
+	clientSelections.generation++
 	clientSelections.mu.Unlock()
+}
+
+func (s *clientSelectionStore) currentGeneration() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.generation
 }
 
 // withClientSelectionSnapshotRead runs fn in one consistent read snapshot on
@@ -79,17 +87,22 @@ func InvalidateClientSelections() {
 // SQLite borrows a production pooled connection, explicitly issues BEGIN
 // (deferred default, preserving one WAL snapshot without taking the panel
 // write lock) and rolls back once. No new file path or database is opened.
-func withClientSelectionSnapshotRead(db *gorm.DB, fn func(tx *gorm.DB) error) error {
+func withClientSelectionSnapshotRead(db *gorm.DB, fn func(tx *gorm.DB) error) (err error) {
 	if db.Dialector.Name() == "postgres" {
 		tx := db.Begin(&sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		if tx.Error != nil {
 			return tx.Error
 		}
-		err := fn(tx)
-		rbErr := tx.Rollback().Error
-		if err == nil {
-			err = rbErr
-		}
+		defer func() {
+			rbErr := tx.Rollback().Error
+			if r := recover(); r != nil {
+				panic(r)
+			}
+			if err == nil && rbErr != nil {
+				err = rbErr
+			}
+		}()
+		err = fn(tx)
 		return err
 	}
 	ctx := context.Background()
@@ -102,20 +115,22 @@ func withClientSelectionSnapshotRead(db *gorm.DB, fn func(tx *gorm.DB) error) er
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+	if _, err = conn.ExecContext(ctx, "BEGIN"); err != nil {
 		return err
 	}
+	defer func() {
+		_, rbErr := conn.ExecContext(ctx, "ROLLBACK")
+		if r := recover(); r != nil {
+			panic(r)
+		}
+		if err == nil && rbErr != nil {
+			err = rbErr
+		}
+	}()
 	snap := db.Session(&gorm.Session{NewDB: true, Context: ctx})
 	snap.Statement.ConnPool = conn
 	snap.Config.ConnPool = conn
 	err = fn(snap)
-	rbErr := error(nil)
-	if _, e := conn.ExecContext(ctx, "ROLLBACK"); e != nil {
-		rbErr = e
-	}
-	if err == nil {
-		err = rbErr
-	}
 	return err
 }
 
@@ -171,7 +186,7 @@ func freezeClientSelectionIDs(db *gorm.DB, filter ClientPageFilter, nowMs int64)
 	return ids, nil
 }
 
-func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, _ string) (*ClientSelectionResult, *ClientResourceError) {
+func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, _ string, generation uint64) (*ClientSelectionResult, *ClientResourceError) {
 	db := database.GetDB()
 	norm, ce := normalizeClientPageFilter(filter)
 	if ce != nil {
@@ -219,6 +234,9 @@ func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, _ s
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.generation != generation {
+		return nil, clientFieldErr("SELECTION_EXPIRED", "filter", "selection was invalidated before publication; confirm the selection again")
+	}
 	s.pruneExpiredLocked(now)
 	perActor := 0
 	for _, existing := range s.byID {
@@ -266,6 +284,7 @@ func (s *clientSelectionStore) lookup(actorID uint, selectionID string) (*client
 }
 
 func (s *ClientResourceService) CreateClientSelection(raw json.RawMessage, actor string) (*ClientSelectionResult, *ClientResourceError) {
+	generation := clientSelections.currentGeneration()
 	fields, ce := parseClientObject(raw)
 	if ce != nil {
 		return nil, ce
@@ -367,7 +386,7 @@ func (s *ClientResourceService) CreateClientSelection(raw json.RawMessage, actor
 	if ce != nil {
 		return nil, ce
 	}
-	return clientSelections.create(actorID, filter, canonicalActor)
+	return clientSelections.create(actorID, filter, canonicalActor, generation)
 }
 
 // ---- target parsing and resolution --------------------------------------
@@ -630,6 +649,7 @@ type ClientExportResponse struct {
 }
 
 func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostname string) (*ClientExportResponse, *ClientResourceError) {
+	generation := clientSelections.currentGeneration()
 	fields, ce := parseClientObject(raw)
 	if ce != nil {
 		return nil, ce
@@ -694,7 +714,7 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 		if spec.HasIDs && cur.Target != hash {
 			return nil, clientFieldErr("CURSOR_MISMATCH", "target", "cursor belongs to another target; restart export from the first page")
 		}
-		session, ce = clientSelections.lookupExportSession(cur.SessionID, actorID, now)
+		session, ce = clientSelections.lookupExportSession(cur.SessionID, actorID, generation)
 		if ce != nil {
 			return nil, ce
 		}
@@ -739,7 +759,7 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 			if newAnchor <= cursorAnchor {
 				return nil, clientFieldErr("CURSOR_MISMATCH", "cursor", "cursor anchor did not advance")
 			}
-			signed, ce := clientSelections.advanceAndSignExportSession(session, actorID, newAnchor, now)
+			signed, ce := clientSelections.advanceAndSignExportSession(session, actorID, newAnchor, generation)
 			if ce != nil {
 				return nil, ce
 			}
@@ -756,18 +776,18 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 			if resolved.Snapshot == nil {
 				sess.ExplicitIDs = append([]uint(nil), resolved.Explicit...)
 			}
-			signed, ce := clientSelections.createAndSignFirstExportSession(sess, newAnchor, now)
+			signed, ce := clientSelections.createAndSignFirstExportSession(sess, newAnchor, generation)
 			if ce != nil {
 				return nil, ce
 			}
 			nextCursor = signed
 		}
 	} else if continuation {
-		if ce := clientSelections.completeExportSession(session, actorID, now); ce != nil {
+		if ce := clientSelections.completeExportSession(session, actorID, generation); ce != nil {
 			return nil, ce
 		}
 	} else {
-		if ce := clientSelections.verifySnapshotCurrent(resolved.Snapshot, now); ce != nil {
+		if ce := clientSelections.verifyExportGenerationAndSnapshot(generation, resolved.Snapshot); ce != nil {
 			return nil, ce
 		}
 	}

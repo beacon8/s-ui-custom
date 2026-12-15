@@ -229,9 +229,14 @@ func newClientExportSessionID() (string, *ClientResourceError) {
 	return "exp_" + base64.RawURLEncoding.EncodeToString(raw[:]), nil
 }
 
-func (s *clientSelectionStore) lookupExportSession(id string, actorID uint, now int64) (*clientExportSession, *ClientResourceError) {
+func (s *clientSelectionStore) lookupExportSession(id string, actorID uint, generation uint64) (*clientExportSession, *ClientResourceError) {
+	now := clientResourceNow().Unix()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.generation != generation {
+		s.pruneExpiredLocked(now)
+		return nil, clientFieldErr("INVALID_CURSOR", "cursor", "cursor was invalidated; restart export from the first page")
+	}
 	sess, ok := clientExportSessions.byID[id]
 	if !ok {
 		s.pruneExpiredLocked(now)
@@ -249,9 +254,13 @@ func (s *clientSelectionStore) lookupExportSession(id string, actorID uint, now 
 	return &copied, nil
 }
 
-func (s *clientSelectionStore) createAndSignFirstExportSession(sess *clientExportSession, newAnchor uint, now int64) (string, *ClientResourceError) {
+func (s *clientSelectionStore) createAndSignFirstExportSession(sess *clientExportSession, newAnchor uint, generation uint64) (string, *ClientResourceError) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := clientResourceNow().Unix()
+	if s.generation != generation {
+		return "", clientFieldErr("SELECTION_EXPIRED", "target", "export request was invalidated before publication; restart export from the first page")
+	}
 	if ce := s.createExportSessionLocked(sess, now); ce != nil {
 		return "", ce
 	}
@@ -267,21 +276,26 @@ func (s *clientSelectionStore) createAndSignFirstExportSession(sess *clientExpor
 	return signed, nil
 }
 
-func (s *clientSelectionStore) advanceAndSignExportSession(session *clientExportSession, actorID uint, newAnchor uint, now int64) (string, *ClientResourceError) {
+func (s *clientSelectionStore) advanceAndSignExportSession(session *clientExportSession, actorID uint, newAnchor uint, generation uint64) (string, *ClientResourceError) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := clientResourceNow().Unix()
+	if s.generation != generation {
+		s.pruneExpiredLocked(now)
+		return "", clientFieldErr("INVALID_CURSOR", "cursor", "cursor was invalidated; restart export from the first page")
+	}
 	current, ok := clientExportSessions.byID[session.ID]
 	if !ok {
 		s.pruneExpiredLocked(now)
 		return "", clientFieldErr("INVALID_CURSOR", "cursor", "cursor session is no longer active; restart export from the first page")
 	}
-	if current.ActorID != actorID {
-		return "", clientFieldErr("SELECTION_FORBIDDEN", "target", "cursor belongs to another administrator")
-	}
 	if exportSessionExpired(current, now) {
 		delete(clientExportSessions.byID, current.ID)
 		s.pruneExpiredLocked(now)
 		return "", clientFieldErr("SELECTION_EXPIRED", "cursor", "export continuation expired; restart export with a fresh selection")
+	}
+	if current.ActorID != actorID {
+		return "", clientFieldErr("SELECTION_FORBIDDEN", "target", "cursor belongs to another administrator")
 	}
 	if newAnchor > current.HighestAnchor {
 		current.HighestAnchor = newAnchor
@@ -295,21 +309,26 @@ func (s *clientSelectionStore) advanceAndSignExportSession(session *clientExport
 	})
 }
 
-func (s *clientSelectionStore) completeExportSession(session *clientExportSession, actorID uint, now int64) *ClientResourceError {
+func (s *clientSelectionStore) completeExportSession(session *clientExportSession, actorID uint, generation uint64) *ClientResourceError {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := clientResourceNow().Unix()
+	if s.generation != generation {
+		s.pruneExpiredLocked(now)
+		return clientFieldErr("INVALID_CURSOR", "cursor", "cursor was invalidated; restart export from the first page")
+	}
 	current, ok := clientExportSessions.byID[session.ID]
 	if !ok {
 		s.pruneExpiredLocked(now)
 		return clientFieldErr("INVALID_CURSOR", "cursor", "cursor session is no longer active; restart export from the first page")
 	}
-	if current.ActorID != actorID {
-		return clientFieldErr("SELECTION_FORBIDDEN", "target", "cursor belongs to another administrator")
-	}
 	if exportSessionExpired(current, now) {
 		delete(clientExportSessions.byID, current.ID)
 		s.pruneExpiredLocked(now)
 		return clientFieldErr("SELECTION_EXPIRED", "cursor", "export continuation expired; restart export with a fresh selection")
+	}
+	if current.ActorID != actorID {
+		return clientFieldErr("SELECTION_FORBIDDEN", "target", "cursor belongs to another administrator")
 	}
 	if !current.Completed {
 		current.Completed = true
@@ -318,12 +337,16 @@ func (s *clientSelectionStore) completeExportSession(session *clientExportSessio
 	return nil
 }
 
-func (s *clientSelectionStore) verifySnapshotCurrent(snap *clientSelectionSnapshot, now int64) *ClientResourceError {
+func (s *clientSelectionStore) verifyExportGenerationAndSnapshot(generation uint64, snap *clientSelectionSnapshot) *ClientResourceError {
+	now := clientResourceNow().Unix()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != generation {
+		return clientFieldErr("SELECTION_EXPIRED", "target", "export request was invalidated before completion; restart export from the first page")
+	}
 	if snap == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	current, ok := s.byID[snap.id]
 	if !ok || current != snap || snap.expiresAt <= now {
 		return clientFieldErr("SELECTION_EXPIRED", "target.selectionId", "selection is no longer valid; restart export from the first page")
