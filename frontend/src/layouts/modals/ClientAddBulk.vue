@@ -101,6 +101,7 @@
               v-model:value="bulkData.group"
               :options="groupSelectOptions"
               @search="onGroupSearch"
+              @popup-scroll="onGroupPopupScroll"
               style="width: 100%"
               allow-clear
             />
@@ -190,7 +191,7 @@
               align="center"
             >
               <a-select
-                v-model:value="bulkData.clientInbounds"
+                v-model:value="clientInbounds"
                 :options="inboundSelectOptions"
                 :field-names="{ label: 'title', value: 'value' }"
                 show-search
@@ -304,6 +305,17 @@ export default {
     }
   },
   computed: {
+    clientInbounds: {
+      get(): number[] { return [...(this.bulkData.clientInbounds ?? [])] },
+      set(v: number[]) {
+        const next = (v ?? []).map(Number).filter(id => Number.isInteger(id) && id > 0)
+        const current = this.bulkData.clientInbounds ?? []
+        const nextSet = new Set(next)
+        const kept = current.filter(id => nextSet.has(id))
+        const added = next.filter(id => !current.includes(id))
+        this.bulkData.clientInbounds = [...kept, ...added]
+      },
+    },
     inboundSelectOptions(): { title: string, value: number }[] {
       return this.inboundRemote.options.map((o: { value: number | string, label: string }) => ({ title: o.label, value: Number(o.value) }))
     },
@@ -365,6 +377,20 @@ export default {
     },
     onInboundSearch(q: string) { this.inboundRemote.search(q) },
     onGroupSearch(q: string) { this.groupRemote.search(q) },
+    onInboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target
+      if (!el || !this.inboundRemote.hasMore) return
+      if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+        void this.inboundRemote.loadMore()
+      }
+    },
+    onGroupPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target
+      if (!el || !this.groupRemote.hasMore) return
+      if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+        void this.groupRemote.loadMore()
+      }
+    },
     closeModal() {
       this.$emit('close')
     },
@@ -386,7 +412,7 @@ export default {
             enable: true,
             name: name,
             config: randomConfigs(name),
-            inbounds: this.bulkData.clientInbounds.length > 0 ? [...this.bulkData.clientInbounds].sort() : [],
+            inbounds: this.bulkData.clientInbounds.length > 0 ? [...this.bulkData.clientInbounds] : [],
             links: [],
             volume: this.bulkData.Volume*(1024 ** 3),
             expiry: (this.bulkData.delayStart && !this.bulkData.autoReset) ? 0 : this.bulkData.expiry,
@@ -460,8 +486,17 @@ export default {
     setDate(v:number){
       this.bulkData.expiry = v
     },
-    setAllInbounds(){
-      this.bulkData.clientInbounds = this.inboundSelectOptions.map(i => i.value).sort()
+    async setAllInbounds() {
+      try {
+        const all = await this.inboundRemote.fetchAll()
+        const unique = Array.from(new Set(
+          all.map(option => Number(option.value)).filter(id => Number.isInteger(id) && id > 0),
+        )).sort((a, b) => a - b)
+        this.bulkData.clientInbounds = unique
+        await this.inboundRemote.resolveIds(unique)
+      } catch (error) {
+        push.error({ title: i18n.global.t('failed'), message: error instanceof Error ? error.message : String(error) })
+      }
     }
   },
   beforeUnmount() {

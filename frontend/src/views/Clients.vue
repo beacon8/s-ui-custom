@@ -424,6 +424,7 @@
                   style="width: 100%"
                   @search="onGroupSearch"
                   @dropdown-visible-change="onGroupDropdown"
+                  @popup-scroll="onGroupPopupScroll"
                 />
               </a-space>
             </a-form-item>
@@ -1356,6 +1357,13 @@ const rowSelection = computed(() => ({
 }))
 
 const onGroupSearch = (query: string) => { groupOptions.search(query) }
+const onGroupPopupScroll = (event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) => {
+  const el = event?.target
+  if (!el || !groupOptions.hasMore.value) return
+  if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+    void groupOptions.loadMore()
+  }
+}
 const onGroupDropdown = (open: boolean) => {
   if (open) void groupOptions.searchNow('')
 }

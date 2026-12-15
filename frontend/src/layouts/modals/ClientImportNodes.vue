@@ -84,6 +84,7 @@
                 :loading="inboundRemote.loading"
                 style="width: 100%"
                 @search="onInboundSearch"
+                @popup-scroll="onInboundPopupScroll"
               />
             </a-form-item>
           </a-col>
@@ -482,6 +483,13 @@ const inboundSelectOptions = computed(() =>
   inboundRemote.options.value.map(o => ({ title: o.label, value: Number(o.value) }))
 )
 function onInboundSearch(q: string) { inboundRemote.search(q) }
+function onInboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+  const el = event?.target
+  if (!el || !inboundRemote.hasMore) return
+  if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+    void inboundRemote.loadMore()
+  }
+}
 
 const emptyForm = () => ({
   prefix: 'US',

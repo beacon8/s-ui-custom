@@ -61,6 +61,7 @@
                         v-model:value="client.group"
                         :options="groupSelectOptions"
                         @search="onGroupSearch"
+                        @popup-scroll="onGroupPopupScroll"
                         style="width: 100%"
                         allow-clear
                       />
@@ -433,6 +434,7 @@
                     :filter-option="false"
                     :loading="inboundRemote.loading"
                     @search="onInboundSearch"
+                    @popup-scroll="onInboundPopupScroll"
                     mode="multiple"
                     allow-clear
                     :aria-label="$t('client.inboundTags')"
@@ -469,6 +471,7 @@
                   :not-found-content="null"
                   style="width: 100%"
                   @search="onOutboundSearch"
+                  @popup-scroll="onOutboundPopupScroll"
                 />
               </section>
             </a-form>
@@ -886,8 +889,15 @@ export default {
       },
     },
     clientInbounds: {
-      get() { return this.client.inbounds.length>0 ? [...this.client.inbounds].sort() : [] },
-      set(v:number[]) { this.client.inbounds = v.length == 0 ?  [] : v.sort() }
+      get() { return [...(this.client.inbounds ?? [])] },
+      set(v: number[]) {
+        const next = (v ?? []).map(Number).filter(id => Number.isInteger(id) && id > 0)
+        const current = this.client.inbounds ?? []
+        const nextSet = new Set(next)
+        const kept = current.filter(id => nextSet.has(id))
+        const added = next.filter(id => !current.includes(id))
+        this.client.inbounds = [...kept, ...added]
+      },
     },
     expDate: {
       get() { return this.client.expiry},
@@ -1111,6 +1121,27 @@ export default {
     onInboundSearch(q: string) { this.inboundRemote.search(q) },
     onOutboundSearch(q: string) { this.outboundRemote.search(q) },
     onGroupSearch(q: string) { this.groupRemote.search(q) },
+    onInboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target
+      if (!el || !this.inboundRemote.hasMore) return
+      if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+        void this.inboundRemote.loadMore()
+      }
+    },
+    onOutboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target
+      if (!el || !this.outboundRemote.hasMore) return
+      if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+        void this.outboundRemote.loadMore()
+      }
+    },
+    onGroupPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target
+      if (!el || !this.groupRemote.hasMore) return
+      if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+        void this.groupRemote.loadMore()
+      }
+    },
     durationUnitLabel(unit: 'minutes' | 'hours', value?: number): string {
       const singular = Number(value) === 1
       if (singular) return unit === 'hours' ? this.$t('client.dynamicHour') : this.$t('client.dynamicMinute')
@@ -1255,8 +1286,21 @@ export default {
     setDate(newDate:number){
       this.client.expiry = newDate
     },
-    setAllInbounds(){
-      this.client.inbounds = this.inboundSelectOptions.map(i => i.value).sort()
+    async setAllInbounds() {
+      // Explicit select-all reads every unfiltered inbound page by cursor and
+      // applies the result only once complete; failure leaves the old
+      // selection untouched.
+      try {
+        const all = await this.inboundRemote.fetchAll()
+        const values = all
+          .map(option => Number(option.value))
+          .filter(id => Number.isInteger(id) && id > 0)
+        const unique = Array.from(new Set(values)).sort((a, b) => a - b)
+        this.client.inbounds = unique
+        await this.inboundRemote.resolveIds(unique)
+      } catch (error) {
+        push.error({ title: i18n.global.t('failed'), message: error instanceof Error ? error.message : String(error) })
+      }
     },
     shuffle(k?:string) {
       const uuid = shuffleConfigs(this.clientConfig, k)

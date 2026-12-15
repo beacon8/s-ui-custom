@@ -191,3 +191,66 @@ describe('QrCode detail loading', () => {
     expect(transport.requests.filter(r => r.url === 'api/clients')).toHaveLength(0)
   })
 })
+
+
+describe('Client inbound selector order and explicit select-all', () => {
+  const orderedDetail = (): Client => ({ ...detail(), inbounds: [12, 10, 11] })
+
+  beforeEach(() => {
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/clients/1') return ok(orderedDetail())
+      if (req.method === 'GET' && req.url === 'api/clients/options') {
+        if (req.params.ids) {
+          const ids = String(req.params.ids).split(',').map(Number)
+          return ok({ items: ids.map(id => ({ value: id, label: `in-${id}` })), nextCursor: '' })
+        }
+        if (req.params.kind === 'inbound') {
+          if (req.params.cursor === 'c2') return ok({ items: [{ value: 9, label: 'in-9' }, { value: 8, label: 'in-8' }], nextCursor: '' })
+          return ok({ items: [{ value: 12, label: 'in-12' }, { value: 10, label: 'in-10' }, { value: 11, label: 'in-11' }], nextCursor: 'c2' })
+        }
+        return ok({ items: [], nextCursor: '' })
+      }
+      if (req.method === 'GET' && req.url === 'api/clients/options') return ok({ items: [], nextCursor: '' })
+      return ok({})
+    })
+  })
+
+  it('keeps existing inbound order and does not reorder on add/remove', async () => {
+    wrapper = await mountClient(1)
+    const vm = wrapper.vm as unknown as { client: Client, clientInbounds: number[] }
+    expect(vm.client.inbounds).toEqual([12, 10, 11])
+    expect(vm.clientInbounds).toEqual([12, 10, 11])
+    vm.clientInbounds = [12, 11]
+    expect(vm.client.inbounds).toEqual([12, 11])
+    vm.clientInbounds = [12, 11, 5]
+    expect(vm.client.inbounds).toEqual([12, 11, 5])
+  })
+
+  it('select-all reads all unfiltered pages once and sets a deterministic order; failure keeps old selection', async () => {
+    wrapper = await mountClient(1)
+    const vm = wrapper.vm as unknown as { client: Client, setAllInbounds: () => Promise<void> }
+    await vm.setAllInbounds()
+    expect(vm.client.inbounds).toEqual([8, 9, 10, 11, 12])
+    const allCalls = transport.requests.filter(r => r.url === 'api/clients/options'
+      && r.params.kind === 'inbound' && r.params.ids === undefined && r.params.q === undefined)
+    expect(allCalls.map(r => r.params.cursor ?? '')).toEqual(['', 'c2'])
+
+    // Second page failure must leave the previous selection untouched.
+    const before = [...vm.client.inbounds]
+    let call = 0
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/clients/1') return ok(orderedDetail())
+      if (req.method === 'GET' && req.url === 'api/clients/options') {
+        if (req.params.kind === 'inbound' && req.params.ids === undefined && req.params.q === undefined) {
+          call++
+          if (call === 1) return ok({ items: [{ value: 2, label: 'in-2' }], nextCursor: 'next' })
+          return { status: 503, data: { success: false, msg: 'second page down', obj: { code: 'UPSTREAM' } } }
+        }
+        return ok({ items: [], nextCursor: '' })
+      }
+      return ok({})
+    })
+    await vm.setAllInbounds()
+    expect(vm.client.inbounds).toEqual(before)
+  })
+})

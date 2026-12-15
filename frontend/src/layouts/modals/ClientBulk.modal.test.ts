@@ -283,3 +283,51 @@ describe('ClientImportNodes refresh contract', () => {
     expect(transport.requests.some(r => r.url === 'api/load')).toBe(false)
   })
 })
+
+
+describe('ClientAddBulk inbound order and select-all', () => {
+  it('keeps selection order and select-all pages without filter, failure keeps old selection', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/options') {
+        if (req.params.kind === 'inbound' && req.params.ids === undefined && req.params.q === undefined) {
+          if (req.params.cursor === 'c2') return ok({ items: [{ value: 7, label: 'in-7' }], nextCursor: '' })
+          return ok({ items: [{ value: 12, label: 'in-12' }, { value: 10, label: 'in-10' }, { value: 11, label: 'in-11' }], nextCursor: 'c2' })
+        }
+        return ok({ items: [], nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = mount(ClientAddBulk, { props: { visible: false }, global: { plugins: [antd, i18n] } })
+    await wrapper.setProps({ visible: true })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as Record<string, any>
+    vm.bulkData = { ...vm.bulkData, clientInbounds: [12, 10, 11] }
+    vm.clientInbounds = [12, 11]
+    expect(vm.bulkData.clientInbounds).toEqual([12, 11])
+    vm.clientInbounds = [12, 11, 5]
+    expect(vm.bulkData.clientInbounds).toEqual([12, 11, 5])
+    transport.reset()
+    vm.bulkData = { ...vm.bulkData, clientInbounds: [12, 10, 11] }
+    await vm.setAllInbounds()
+    expect(vm.bulkData.clientInbounds).toEqual([7, 10, 11, 12])
+    const allCalls = transport.requests.filter(r => r.url === 'api/clients/options'
+      && r.params.kind === 'inbound' && r.params.ids === undefined && r.params.q === undefined)
+    expect(allCalls.map(r => r.params.cursor ?? '')).toEqual(['', 'c2'])
+
+    const before = [...vm.bulkData.clientInbounds]
+    let count = 0
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/options') {
+        if (req.params.kind === 'inbound' && req.params.ids === undefined && req.params.q === undefined) {
+          count++
+          if (count === 1) return ok({ items: [{ value: 5, label: 'in-5' }], nextCursor: 'c2' })
+          return { status: 503, data: { success: false, msg: 'page2 failed', obj: { code: 'UPSTREAM' } } }
+        }
+        return ok({ items: [], nextCursor: '' })
+      }
+      return ok({})
+    })
+    await vm.setAllInbounds()
+    expect(vm.bulkData.clientInbounds).toEqual(before)
+  })
+})

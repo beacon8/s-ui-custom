@@ -282,7 +282,7 @@
               style="margin-bottom: 0;"
             >
               <a-select
-                v-model:value="editData.inboundTags"
+                v-model:value="inboundTagsSelection"
                 :options="inboundSelectOptions"
                 :field-names="{ label: 'title', value: 'value' }"
                 mode="multiple"
@@ -290,6 +290,7 @@
                 :filter-option="false"
                 :loading="inboundRemote.loading"
                 @search="onInboundSearch"
+                @popup-scroll="onInboundPopupScroll"
                 style="width: 100%"
               />
             </a-form-item>
@@ -350,6 +351,7 @@
             style="width: 100%"
             @search="onGroupSearch"
             @dropdown-visible-change="onGroupDropdown"
+            @popup-scroll="onGroupPopupScroll"
             @change="onGroupsChange"
           />
         </a-form-item>
@@ -516,6 +518,17 @@ export default {
     }
   },
   computed: {
+    inboundTagsSelection: {
+      get(): number[] { return [...(this.editData.inboundTags ?? [])] },
+      set(v: number[]) {
+        const next = (v ?? []).map(Number).filter(id => Number.isInteger(id) && id > 0)
+        const current = this.editData.inboundTags ?? []
+        const nextSet = new Set(next)
+        const kept = current.filter(id => nextSet.has(id))
+        const added = next.filter(id => !current.includes(id))
+        this.editData.inboundTags = [...kept, ...added]
+      },
+    },
     inboundSelectOptions(): { title: string, value: number }[] {
       return this.inboundRemote.options.map((o: { value: number | string, label: string }) => ({ title: o.label, value: Number(o.value) }))
     },
@@ -695,6 +708,20 @@ export default {
     },
     onInboundSearch(q: string) { this.inboundRemote.search(q) },
     onGroupSearch(q: string) { this.groupRemote.search(q) },
+    onInboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target
+      if (!el || !this.inboundRemote.hasMore) return
+      if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+        void this.inboundRemote.loadMore()
+      }
+    },
+    onGroupPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+      const el = event?.target
+      if (!el || !this.groupRemote.hasMore) return
+      if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+        void this.groupRemote.loadMore()
+      }
+    },
     onGroupDropdown(open: boolean) {
       if (open && !this.groupRemote.options.length) void this.groupRemote.searchNow('')
     },
