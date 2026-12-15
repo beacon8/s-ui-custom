@@ -81,6 +81,10 @@ type CoreApplyRequest struct {
 	ServiceRemovals   []string `json:"serviceRemovals,omitempty"`
 	RestartServiceIDs []uint   `json:"restartServiceIds,omitempty"`
 
+	// RevokeClientIDs explicitly revokes sessions/carriers for stable client
+	// ids whose credentials changed while name and id stayed the same.
+	RevokeClientIDs []uint64 `json:"revokeClientIds,omitempty"`
+
 	SyncLimits        bool `json:"syncLimits,omitempty"`
 	SyncProxyPolicies bool `json:"syncProxyPolicies,omitempty"`
 	ReloadConfig      bool `json:"reloadConfig,omitempty"`
@@ -279,6 +283,26 @@ func normalizeUintList(in []uint) []uint {
 	return out
 }
 
+func normalizeUint64List(in []uint64) []uint64 {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[uint64]struct{}, len(in))
+	out := make([]uint64, 0, len(in))
+	for _, id := range in {
+		if id == 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
 func normalizeStringList(in []string) []string {
 	if len(in) == 0 {
 		return nil
@@ -314,6 +338,7 @@ func normalizeCoreApplyRequest(req CoreApplyRequest) CoreApplyRequest {
 		ServiceUpsertIDs:  normalizeUintList(req.ServiceUpsertIDs),
 		ServiceRemovals:   normalizeStringList(req.ServiceRemovals),
 		RestartServiceIDs: normalizeUintList(req.RestartServiceIDs),
+		RevokeClientIDs:   normalizeUint64List(req.RevokeClientIDs),
 		SyncLimits:        req.SyncLimits,
 		SyncProxyPolicies: req.SyncProxyPolicies,
 		ReloadConfig:      req.ReloadConfig,
@@ -325,7 +350,7 @@ func (req CoreApplyRequest) needsApply() bool {
 	return len(req.InboundIDs) > 0 || len(req.InboundUpsertIDs) > 0 || len(req.InboundRemovals) > 0 ||
 		len(req.RestartInboundIDs) > 0 || len(req.OutboundUpsertIDs) > 0 || len(req.OutboundRemovals) > 0 ||
 		len(req.EndpointUpsertIDs) > 0 || len(req.EndpointRemovals) > 0 || len(req.ServiceUpsertIDs) > 0 ||
-		len(req.ServiceRemovals) > 0 || len(req.RestartServiceIDs) > 0 || req.SyncLimits ||
+		len(req.ServiceRemovals) > 0 || len(req.RestartServiceIDs) > 0 || len(req.RevokeClientIDs) > 0 || req.SyncLimits ||
 		req.SyncProxyPolicies || req.ReloadConfig || req.IdentityChanged
 }
 
@@ -344,6 +369,7 @@ func unionCoreApplyRequest(into *CoreApplyRequest, add CoreApplyRequest) {
 	into.ServiceUpsertIDs = append(into.ServiceUpsertIDs, add.ServiceUpsertIDs...)
 	into.ServiceRemovals = append(into.ServiceRemovals, add.ServiceRemovals...)
 	into.RestartServiceIDs = append(into.RestartServiceIDs, add.RestartServiceIDs...)
+	into.RevokeClientIDs = append(into.RevokeClientIDs, add.RevokeClientIDs...)
 	into.SyncLimits = into.SyncLimits || add.SyncLimits
 	into.SyncProxyPolicies = into.SyncProxyPolicies || add.SyncProxyPolicies
 	into.ReloadConfig = into.ReloadConfig || add.ReloadConfig
@@ -505,6 +531,7 @@ func RegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHandle, er
 	if err := saveCoreApplyStateTx(tx, state); err != nil {
 		return CoreApplyHandle{}, err
 	}
+	resetCoreApplyPrepareFailures()
 	return handle, nil
 }
 
@@ -701,6 +728,7 @@ func RetryCoreApply() (CoreApplyResult, error) {
 		return CoreApplyResult{}, err
 	}
 	coreCommitMu.Unlock()
+	resetCoreApplyPrepareFailures()
 	if err := applyPendingCore(); err != nil {
 		summary := coreApplyErrorSummary(err)
 		logger.Warning("core apply retry failed: ", summary)
@@ -866,14 +894,14 @@ func loadIPOptionsTx(tx *gorm.DB) (int, int, bool) {
 }
 
 type preparedInbound struct {
-	ID        uint
-	Tag       string
-	Enabled   bool
-	Config    []byte
-	KeepNames map[string]struct{}
-	Upsert    bool
-	Restart   bool
-	UsersOnly bool
+	ID         uint
+	Tag        string
+	Enabled    bool
+	Config     []byte
+	KeepNames  map[string]struct{}
+	Upsert     bool
+	Restart    bool
+	NeedsUsers bool
 }
 
 type preparedResource struct {
@@ -919,47 +947,51 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 	if len(state.Pending) == 0 {
 		return prepared, nil
 	}
+	if coreApplyPendingCapped(state.Pending) {
+		return prepared, nil
+	}
 	prepared.Request = unionPendingRequest(state.Pending)
 	req := prepared.Request
 	// Only identity-affecting work loads the complete name->id snapshot.
 	if req.IdentityChanged || req.ReloadConfig {
 		prepared.Identities, err = loadClientIdentitiesTx(tx)
 		if err != nil {
-			return nil, err
+			return prepared, err
 		}
 	}
 	if req.ReloadConfig {
 		raw, err := (&ConfigService{}).getConfigFromDB(tx, "")
 		if err != nil {
-			return nil, err
+			return prepared, err
 		}
 		prepared.FullConfig = append([]byte(nil), (*raw)...)
 		prepared.Limits, err = (&ClientService{}).GetMaxConnsMap(tx)
 		if err != nil {
-			return nil, err
+			return prepared, err
 		}
 		prepared.Rates, err = SyncEffectiveUserRates(tx)
 		if err != nil {
-			return nil, err
+			return prepared, err
 		}
 		prepared.IPLimits, err = (&ClientService{}).GetIPLimitMap(tx)
 		if err != nil {
-			return nil, err
+			return prepared, err
 		}
 		prepared.IPv4Prefix, prepared.IPv6Prefix, prepared.DryRun = loadIPOptionsTx(tx)
 		prepared.Policies, err = (&InboundService{}).GetProxyProtocolPolicies(tx)
 		if err != nil {
-			return nil, err
+			return prepared, err
 		}
-		return prepared, nil
 	}
 	// Inbounds: structural upserts, restarts and user updates, each rendered
-	// from this same committed snapshot and deduplicated by inbound id.
+	// from this same committed snapshot and deduplicated by inbound id. These
+	// are prepared even for ReloadConfig so a failed reload can still revoke
+	// users in the same pending round.
 	inboundIDs := normalizeUintList(append(append(append([]uint{}, req.InboundIDs...), req.InboundUpsertIDs...), req.RestartInboundIDs...))
 	if len(inboundIDs) > 0 {
 		rows, err := loadInboundsByIDsTx(tx, inboundIDs)
 		if err != nil {
-			return nil, err
+			return prepared, err
 		}
 		byID := make(map[uint]*model.Inbound, len(rows))
 		for _, row := range rows {
@@ -976,86 +1008,88 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 			item := preparedInbound{ID: id, Tag: row.Tag, Enabled: row.Enable}
 			item.Upsert = upsertSet[id]
 			item.Restart = restartSet[id]
-			item.UsersOnly = userSet[id] && !item.Upsert && !item.Restart && row.Enable
+			item.NeedsUsers = userSet[id]
 			if row.Enable {
 				rendered, err := (&InboundService{}).renderInboundConfig(tx, row)
 				if err != nil {
-					return nil, err
+					return prepared, err
 				}
 				item.Config = rendered
 				keep, err := (&InboundService{}).enabledClientNames(tx, row.Id)
 				if err != nil {
-					return nil, err
+					return prepared, err
 				}
 				item.KeepNames = keep
 			}
 			prepared.Inbounds = append(prepared.Inbounds, item)
 		}
 	}
-	if len(req.OutboundUpsertIDs) > 0 {
-		rows, err := loadOutboundsByIDsTx(tx, req.OutboundUpsertIDs)
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			encoded, err := row.MarshalJSON()
+	if !req.ReloadConfig {
+		if len(req.OutboundUpsertIDs) > 0 {
+			rows, err := loadOutboundsByIDsTx(tx, req.OutboundUpsertIDs)
 			if err != nil {
-				return nil, err
+				return prepared, err
 			}
-			prepared.Outbounds = append(prepared.Outbounds, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded})
+			for _, row := range rows {
+				encoded, err := row.MarshalJSON()
+				if err != nil {
+					return prepared, err
+				}
+				prepared.Outbounds = append(prepared.Outbounds, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded})
+			}
 		}
-	}
-	if len(req.EndpointUpsertIDs) > 0 {
-		rows, err := loadEndpointsByIDsTx(tx, req.EndpointUpsertIDs)
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			encoded, err := row.MarshalJSON()
+		if len(req.EndpointUpsertIDs) > 0 {
+			rows, err := loadEndpointsByIDsTx(tx, req.EndpointUpsertIDs)
 			if err != nil {
-				return nil, err
+				return prepared, err
 			}
-			prepared.Endpoints = append(prepared.Endpoints, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded})
-		}
-	}
-	serviceIDs := normalizeUintList(append(append([]uint{}, req.ServiceUpsertIDs...), req.RestartServiceIDs...))
-	if len(serviceIDs) > 0 {
-		rows, err := loadServicesByIDsTx(tx, serviceIDs)
-		if err != nil {
-			return nil, err
-		}
-		upsertSet := toUintSet(req.ServiceUpsertIDs)
-		restartSet := toUintSet(req.RestartServiceIDs)
-		for _, row := range rows {
-			if !upsertSet[row.Id] && !restartSet[row.Id] {
-				continue
+			for _, row := range rows {
+				encoded, err := row.MarshalJSON()
+				if err != nil {
+					return prepared, err
+				}
+				prepared.Endpoints = append(prepared.Endpoints, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded})
 			}
-			encoded, err := row.MarshalJSON()
+		}
+		serviceIDs := normalizeUintList(append(append([]uint{}, req.ServiceUpsertIDs...), req.RestartServiceIDs...))
+		if len(serviceIDs) > 0 {
+			rows, err := loadServicesByIDsTx(tx, serviceIDs)
 			if err != nil {
-				return nil, err
+				return prepared, err
 			}
-			prepared.Services = append(prepared.Services, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded, Restart: restartSet[row.Id]})
+			upsertSet := toUintSet(req.ServiceUpsertIDs)
+			restartSet := toUintSet(req.RestartServiceIDs)
+			for _, row := range rows {
+				if !upsertSet[row.Id] && !restartSet[row.Id] {
+					continue
+				}
+				encoded, err := row.MarshalJSON()
+				if err != nil {
+					return prepared, err
+				}
+				prepared.Services = append(prepared.Services, preparedResource{ID: row.Id, Tag: row.Tag, Config: encoded, Restart: restartSet[row.Id]})
+			}
 		}
-	}
-	if req.SyncLimits {
-		prepared.Limits, err = (&ClientService{}).GetMaxConnsMap(tx)
-		if err != nil {
-			return nil, err
+		if req.SyncLimits {
+			prepared.Limits, err = (&ClientService{}).GetMaxConnsMap(tx)
+			if err != nil {
+				return prepared, err
+			}
+			prepared.Rates, err = SyncEffectiveUserRates(tx)
+			if err != nil {
+				return prepared, err
+			}
+			prepared.IPLimits, err = (&ClientService{}).GetIPLimitMap(tx)
+			if err != nil {
+				return prepared, err
+			}
+			prepared.IPv4Prefix, prepared.IPv6Prefix, prepared.DryRun = loadIPOptionsTx(tx)
 		}
-		prepared.Rates, err = SyncEffectiveUserRates(tx)
-		if err != nil {
-			return nil, err
-		}
-		prepared.IPLimits, err = (&ClientService{}).GetIPLimitMap(tx)
-		if err != nil {
-			return nil, err
-		}
-		prepared.IPv4Prefix, prepared.IPv6Prefix, prepared.DryRun = loadIPOptionsTx(tx)
-	}
-	if req.SyncProxyPolicies || len(req.InboundUpsertIDs) > 0 || len(req.InboundRemovals) > 0 {
-		prepared.Policies, err = (&InboundService{}).GetProxyProtocolPolicies(tx)
-		if err != nil {
-			return nil, err
+		if req.SyncProxyPolicies || len(req.InboundUpsertIDs) > 0 || len(req.InboundRemovals) > 0 {
+			prepared.Policies, err = (&InboundService{}).GetProxyProtocolPolicies(tx)
+			if err != nil {
+				return prepared, err
+			}
 		}
 	}
 	return prepared, nil
@@ -1247,6 +1281,46 @@ func clearCoreApplyMemFailureVersion(version uint64) {
 	delete(coreApplyMemFailures, version)
 }
 
+var (
+	coreApplyPrepareMu       sync.Mutex
+	coreApplyPrepareFailures int
+)
+
+func coreApplyPrepareFailureCapped() bool {
+	coreApplyPrepareMu.Lock()
+	defer coreApplyPrepareMu.Unlock()
+	return coreApplyPrepareFailures >= maxCoreApplyTries
+}
+
+func rememberCoreApplyPrepareFailure() int {
+	coreApplyPrepareMu.Lock()
+	defer coreApplyPrepareMu.Unlock()
+	coreApplyPrepareFailures++
+	return coreApplyPrepareFailures
+}
+
+func resetCoreApplyPrepareFailures() {
+	coreApplyPrepareMu.Lock()
+	coreApplyPrepareFailures = 0
+	coreApplyPrepareMu.Unlock()
+}
+
+func coreApplyPendingCapped(tasks []coreApplyTask) bool {
+	if len(tasks) == 0 {
+		return false
+	}
+	for _, task := range tasks {
+		attempts := task.Attempts
+		if memAttempts, _, ok := coreApplyMemFailureOf(task.Version); ok && memAttempts > attempts {
+			attempts = memAttempts
+		}
+		if attempts < maxCoreApplyTries {
+			return false
+		}
+	}
+	return true
+}
+
 func coreApplyFault(version uint64, kind string, target string) error {
 	if coreApplyApplyHook == nil {
 		return nil
@@ -1278,12 +1352,31 @@ func applyPendingCoreLocked() error {
 	if !corePtr.IsRunning() {
 		return nil
 	}
+	if coreApplyPrepareFailureCapped() {
+		return nil
+	}
 	const maxRounds = 16
 	for round := 0; round < maxRounds; round++ {
 		prepared, err := loadPreparedCoreApply()
 		if err != nil {
-			return err
+			summary := coreApplyErrorSummary(err)
+			if prepared != nil && prepared.State.Version > 0 {
+				rememberCoreApplyFailure(prepared.State.Pending, prepared.State.Version, summary)
+				if recErr := recordCoreApplyFailure(prepared.State.Version, summary); recErr != nil {
+					logger.Warning("unable to persist core apply failure state: ", coreApplyErrorSummary(recErr))
+					return fmt.Errorf("%s; failure state not persisted", summary)
+				}
+				return errors.New(summary)
+			}
+			attempts := rememberCoreApplyPrepareFailure()
+			if attempts >= maxCoreApplyTries {
+				logger.Warning("core apply prepare failed repeatedly; automatic retries paused until retry or a new version")
+			} else {
+				logger.Warning("core apply prepare failed: ", summary)
+			}
+			return errors.New(summary)
 		}
+		resetCoreApplyPrepareFailures()
 		pruneCoreApplyMemFailures(prepared.State.Pending)
 		if len(prepared.State.Pending) == 0 {
 			if prepared.State.Applied < prepared.State.Version {
@@ -1293,18 +1386,7 @@ func applyPendingCoreLocked() error {
 			}
 			return nil
 		}
-		allCapped := true
-		for _, task := range prepared.State.Pending {
-			attempts := task.Attempts
-			if memAttempts, _, ok := coreApplyMemFailureOf(task.Version); ok && memAttempts > attempts {
-				attempts = memAttempts
-			}
-			if attempts < maxCoreApplyTries {
-				allCapped = false
-				break
-			}
-		}
-		if allCapped {
+		if coreApplyPendingCapped(prepared.State.Pending) {
 			return nil
 		}
 		maxVersion := prepared.State.Version
@@ -1339,74 +1421,39 @@ func closeStaleInboundUsers(tag string, keep map[string]struct{}) {
 	corePtr.CloseInboundUserSessions(tag, keep)
 }
 
-// closeRevokedClientSessions cuts sessions whose stable client id was revoked
-// even if another client now reuses the same display name (delete + same-name
-// recreate merged into one apply round). Routed connections are matched by the
-// ClientID captured at authentication and closed through the existing
-// per-session API; protocol-level carriers for a reused name are kicked by name
-// as a conservative fallback until sessions exposes a stable-id closer.
-func closeRevokedClientSessions(revokedIDs map[uint64]struct{}, reusedNames map[string]struct{}) error {
-	if corePtr == nil || (len(revokedIDs) == 0 && len(reusedNames) == 0) {
+// closeRevokedClientSessions permanently revokes routed connections and
+// protocol carriers for the listed stable client ids through the narrow
+// SessionIndexService batch entry. It only closes sessions/carriers captured
+// with a revoked ClientID; same-name new ids, unmanaged sessions and still
+// authorized ids are untouched. Name-only protocols (AnyTLS/external) remain a
+// documented boundary and are never approximated with a global name kick.
+func closeRevokedClientSessions(version uint64, revokedIDs map[uint64]struct{}) error {
+	if corePtr == nil || len(revokedIDs) == 0 {
 		return nil
 	}
-	var errs []error
-	if len(revokedIDs) > 0 {
-		if box := corePtr.GetInstance(); box != nil && box.SessionTracker() != nil {
-			tracker := box.SessionTracker()
-			for _, info := range tracker.Sessions() {
-				if info.ClientID == 0 {
-					continue
-				}
-				if _, revoked := revokedIDs[info.ClientID]; !revoked {
-					continue
-				}
-				sessionID, err := strconv.ParseUint(info.ID, 10, 64)
-				if err != nil || sessionID == 0 {
-					continue
-				}
-				if _, err := tracker.CloseSession(info.User, sessionID); err != nil {
-					errs = append(errs, err)
-				}
-			}
+	ids := make([]uint64, 0, len(revokedIDs))
+	for id := range revokedIDs {
+		if id != 0 {
+			ids = append(ids, id)
 		}
 	}
-	for name := range reusedNames {
-		corePtr.KickUserSessions(name)
+	if len(ids) == 0 {
+		return nil
 	}
-	return errors.Join(errs...)
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	hookErr := coreApplyFault(version, "revoke_client_sessions", "")
+	_, revokeErr := (&SessionIndexService{}).RevokeClientSessions(ids)
+	return errors.Join(hookErr, revokeErr)
 }
 
-func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
+// applyInboundRevocationPhasesLocked applies structural inbound removals,
+// upserts/restarts and per-inbound user updates, then revokes the stable ids.
+// A failed upsert/restart still falls back to applying the user list update for
+// that inbound (so a merged client revocation is never skipped by a structural
+// failure), and all inbounds continue independently.
+func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uint64, revokedIDs map[uint64]struct{}) []error {
 	req := prepared.Request
-	if req.ReloadConfig {
-		if err := coreApplyFault(version, "reload_config", ""); err != nil {
-			return err
-		}
-		return restartCoreFromPrepared(prepared)
-	}
 	var errs []error
-	revokedIDs := make(map[uint64]struct{})
-	reusedNames := make(map[string]struct{})
-	if req.IdentityChanged {
-		oldIdentities := corePtr.ClientIdentities()
-		newIDs := make(map[uint64]struct{}, len(prepared.Identities))
-		for _, id := range prepared.Identities {
-			newIDs[id] = struct{}{}
-		}
-		for oldName, oldID := range oldIdentities {
-			if _, still := newIDs[oldID]; still {
-				continue
-			}
-			revokedIDs[oldID] = struct{}{}
-			if newID, ok := prepared.Identities[oldName]; ok && newID != oldID {
-				reusedNames[oldName] = struct{}{}
-			}
-		}
-		corePtr.SetClientIdentities(prepared.Identities)
-	}
-
-	// --- structural inbounds: removals first (revocation/delete), then
-	// upserts/restarts rebuilt from the committed snapshot.
 	enabledTags := make(map[string]bool)
 	for _, item := range prepared.Inbounds {
 		if item.Enabled && (item.Upsert || item.Restart) {
@@ -1429,6 +1476,7 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 			box.SessionTracker().CloseByInbound(tag)
 		}
 	}
+	structuralDone := make(map[uint]bool)
 	for _, item := range prepared.Inbounds {
 		if !item.Upsert && !item.Restart {
 			continue
@@ -1453,6 +1501,7 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 			if box != nil && box.SessionTracker() != nil {
 				box.SessionTracker().CloseByInbound(item.Tag)
 			}
+			structuralDone[item.ID] = true
 			continue
 		}
 		if err := corePtr.AddInbound(item.Config); err != nil {
@@ -1462,12 +1511,10 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 		if item.Upsert {
 			closeStaleInboundUsers(item.Tag, item.KeepNames)
 		}
+		structuralDone[item.ID] = true
 	}
-
-	// --- in-place inbound user updates (one pass per inbound). A failure on
-	// one inbound must not skip the revocation/update of the other inbounds.
 	for _, item := range prepared.Inbounds {
-		if !item.UsersOnly {
+		if !item.NeedsUsers || structuralDone[item.ID] {
 			continue
 		}
 		if err := applyInboundUsersLocked(prepared, item, version); err != nil {
@@ -1475,11 +1522,56 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 			continue
 		}
 	}
-	// Close sessions for revoked stable ids even if some earlier phase failed
-	// (for example a same-name recreate merged with delete in one round).
-	if err := closeRevokedClientSessions(revokedIDs, reusedNames); err != nil {
+	if err := closeRevokedClientSessions(version, revokedIDs); err != nil {
 		errs = append(errs, err)
 	}
+	return errs
+}
+
+func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
+	req := prepared.Request
+	var errs []error
+	revokedIDs := make(map[uint64]struct{})
+	for _, id := range req.RevokeClientIDs {
+		if id != 0 {
+			revokedIDs[id] = struct{}{}
+		}
+	}
+	if req.IdentityChanged && corePtr != nil {
+		oldIdentities := corePtr.ClientIdentities()
+		newIDs := make(map[uint64]struct{}, len(prepared.Identities))
+		for _, id := range prepared.Identities {
+			newIDs[id] = struct{}{}
+		}
+		for _, oldID := range oldIdentities {
+			if _, still := newIDs[oldID]; !still && oldID != 0 {
+				revokedIDs[oldID] = struct{}{}
+			}
+		}
+		corePtr.SetClientIdentities(prepared.Identities)
+	}
+	if req.ReloadConfig {
+		var restartErr error
+		if fault := coreApplyFault(version, "reload_config", ""); fault != nil {
+			restartErr = fault
+		} else {
+			restartErr = restartCoreFromPrepared(prepared)
+		}
+		if restartErr == nil {
+			return nil
+		}
+		errs = append(errs, restartErr)
+		// A failed reload before Stop leaves the old core serving old auth
+		// tables; still apply the same-round inbound revocation updates and
+		// stable-id closes. If Stop succeeded and Start failed, the core is
+		// down (no old credentials served) and fallback is unnecessary.
+		if corePtr != nil && corePtr.IsRunning() {
+			errs = append(errs, applyInboundRevocationPhasesLocked(prepared, version, revokedIDs)...)
+		}
+		return errors.Join(errs...)
+	}
+
+	errs = append(errs, applyInboundRevocationPhasesLocked(prepared, version, revokedIDs)...)
 
 	// --- outbounds / endpoints / services: independent operations; one
 	// failure is recorded and the rest still reconcile.
@@ -1570,6 +1662,19 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 }
 
 func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, version uint64) error {
+	if !item.Enabled {
+		if err := coreApplyFault(version, "inbound_users", item.Tag); err != nil && corePtr == nil {
+			return err
+		}
+		corePtr.CloseInboundUserSessions(item.Tag, nil)
+		if removeErr := corePtr.RemoveInbound(item.Tag); removeErr != nil && !errors.Is(removeErr, os.ErrInvalid) {
+			return removeErr
+		}
+		if box := corePtr.GetInstance(); box != nil && box.SessionTracker() != nil {
+			box.SessionTracker().CloseByInbound(item.Tag)
+		}
+		return nil
+	}
 	var handled bool
 	var err error
 	if fault := coreApplyFault(version, "inbound_users", item.Tag); fault != nil {
@@ -1595,9 +1700,6 @@ func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, 
 		// inbound keep their established long connections while the listener
 		// is down (no new authentication until rebuild succeeds).
 		box.SessionTracker().CloseByInboundUsers(item.Tag, item.KeepNames)
-	}
-	if !item.Enabled {
-		return nil
 	}
 	if fallbackErr := coreApplyFault(version, "inbound_rebuild_add", item.Tag); fallbackErr != nil {
 		return fallbackErr
