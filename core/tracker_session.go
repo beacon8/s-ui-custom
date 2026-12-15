@@ -20,6 +20,7 @@ import (
 	"github.com/alireza0/s-ui/util/rateconv"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -1275,20 +1276,45 @@ type cachedStreamConn struct {
 
 var _ N.ExtendedConn = (*cachedStreamConn)(nil)
 
-// absorbCachedStreamBuffers walks the conn/upstream wrapper chain without
-// touching any in-flight I/O (called before copy goroutines start) and claims
-// every CachedConn's initial buffer in stream order.
+func isTransparentStreamWrapper(current any) bool {
+	switch current.(type) {
+	case *bufio.CounterConn, trafficcontrol.Tracker:
+		return true
+	}
+	replaceable, ok := current.(interface {
+		ReaderReplaceable() bool
+		WriterReplaceable() bool
+	})
+	return ok && replaceable.ReaderReplaceable() && replaceable.WriterReplaceable()
+}
+
+func isTransparentPacketWrapper(current any) bool {
+	switch current.(type) {
+	case *bufio.CounterPacketConn, trafficcontrol.Tracker:
+		return true
+	}
+	replaceable, ok := current.(interface {
+		ReaderReplaceable() bool
+		WriterReplaceable() bool
+	})
+	return ok && replaceable.ReaderReplaceable() && replaceable.WriterReplaceable()
+}
+
+// absorbCachedStreamBuffers claims only the route's contiguous CachedConn
+// chain (possibly wrapped by known transparent counters/trackers above it)
+// before copy starts. It never walks through arbitrary Upstream transforms or
+// below the cache chain (protocol/deadline layers), so cached bytes cannot
+// bypass decoding, counting/rate limits, or read semantics.
 func absorbCachedStreamBuffers(conn net.Conn) []*buf.Buffer {
 	var buffers []*buf.Buffer
 	current := any(conn)
+	seenCached := false
 	for depth := 0; depth < 64 && current != nil; depth++ {
-		// deadline.Conn may still have a sniff timeout pipeRead goroutine
-		// reading below it; never detach buffers under that boundary.
 		switch current.(type) {
 		case *deadline.Conn, *deadline.SerialConn:
 			return buffers
-		}
-		if cached, ok := current.(*bufio.CachedConn); ok {
+		case *bufio.CachedConn:
+			cached := current.(*bufio.CachedConn)
 			if buffer := cached.ReadCached(); buffer != nil {
 				if buffer.Len() > 0 {
 					buffers = append(buffers, buffer)
@@ -1296,13 +1322,25 @@ func absorbCachedStreamBuffers(conn net.Conn) []*buf.Buffer {
 					buffer.Release()
 				}
 			}
+			seenCached = true
+			next := cached.Upstream()
+			if next == nil {
+				return buffers
+			}
+			current = next
+			continue
 		}
-		var next any
-		if upstream, ok := current.(interface{ Upstream() any }); ok {
-			next = upstream.Upstream()
-		} else if upstream, ok := current.(N.WithUpstreamReader); ok {
-			next = upstream.UpstreamReader()
+		if seenCached {
+			return buffers
 		}
+		if !isTransparentStreamWrapper(current) {
+			break
+		}
+		upstream, ok := current.(interface{ Upstream() any })
+		if !ok {
+			break
+		}
+		next := upstream.Upstream()
 		if next == nil {
 			break
 		}
@@ -1371,72 +1409,34 @@ func (c *cachedStreamConn) Read(p []byte) (int, error) {
 }
 
 func (c *cachedStreamConn) ReadBuffer(buffer *buf.Buffer) error {
-	for {
-		c.mu.Lock()
-		if len(c.buffers) == 0 {
-			c.mu.Unlock()
-			if reader, ok := c.Conn.(N.ExtendedReader); ok {
-				return reader.ReadBuffer(buffer)
-			}
-			p := buffer.FreeBytes()
-			if len(p) == 0 {
-				return nil
-			}
-			n, err := c.Conn.Read(p)
-			if n > 0 {
-				oldLen := buffer.Len()
-				buffer.Truncate(oldLen + n)
-			}
-			if n > 0 && errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
-		}
-		bufferHead := c.buffers[0]
-		if bufferHead.Len() == 0 {
-			c.buffers = c.buffers[1:]
-			c.hasBuffered.Store(len(c.buffers) > 0)
-			c.mu.Unlock()
-			bufferHead.Release()
-			continue
-		}
-		p := buffer.FreeBytes()
-		if len(p) == 0 {
-			c.mu.Unlock()
-			return nil
-		}
-		n, err := bufferHead.Read(p)
-		exhausted := bufferHead.Len() == 0
-		if exhausted {
-			c.buffers = c.buffers[1:]
-			c.hasBuffered.Store(len(c.buffers) > 0)
-		}
-		c.mu.Unlock()
-		if exhausted {
-			bufferHead.Release()
-		}
-		if n > 0 {
-			oldLen := buffer.Len()
-			buffer.Truncate(oldLen + n)
-			if err != nil && !errors.Is(err, io.EOF) {
-				return err
-			}
-			return nil
-		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
+	if c.hasBuffered.Load() {
+		return (&bufio.ExtendedReaderWrapper{Reader: c}).ReadBuffer(buffer)
 	}
+	if reader, ok := c.Conn.(N.ExtendedReader); ok {
+		return reader.ReadBuffer(buffer)
+	}
+	return (&bufio.ExtendedReaderWrapper{Reader: c.Conn}).ReadBuffer(buffer)
+}
+
+type shortWriteGuard struct {
+	writer io.Writer
+}
+
+func (w shortWriteGuard) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	if err == nil && n != len(p) {
+		return n, io.ErrShortWrite
+	}
+	return n, err
 }
 
 func (c *cachedStreamConn) WriteBuffer(buffer *buf.Buffer) error {
 	if writer, ok := c.Conn.(N.ExtendedWriter); ok {
 		return writer.WriteBuffer(buffer)
 	}
-	data := buffer.Bytes()
-	buffer.Release()
-	_, err := c.Conn.Write(data)
-	return err
+	// Reuse the installed adapter: it defers buffer.Release until Write
+	// returns, and shortWriteGuard turns a short nil-error write into an error.
+	return (&bufio.ExtendedWriterWrapper{Writer: shortWriteGuard{writer: c.Conn}}).WriteBuffer(buffer)
 }
 
 func (c *cachedStreamConn) ReadCached() *buf.Buffer {
@@ -1535,12 +1535,13 @@ type cachedPacketConn struct {
 func absorbCachedPacketBuffers(conn N.PacketConn) []cachedPacketEntry {
 	var entries []cachedPacketEntry
 	current := any(conn)
+	seenCached := false
 	for depth := 0; depth < 64 && current != nil; depth++ {
 		switch current.(type) {
 		case *deadline.PacketConn, *deadline.SerialPacketConn:
 			return entries
-		}
-		if cached, ok := current.(*bufio.CachedPacketConn); ok {
+		case *bufio.CachedPacketConn:
+			cached := current.(*bufio.CachedPacketConn)
 			if packet := cached.ReadCachedPacket(); packet != nil {
 				if packet.Buffer != nil && packet.Buffer.Len() > 0 {
 					entries = append(entries, cachedPacketEntry{buffer: packet.Buffer, destination: packet.Destination})
@@ -1549,13 +1550,25 @@ func absorbCachedPacketBuffers(conn N.PacketConn) []cachedPacketEntry {
 				}
 				N.PutPacketBuffer(packet)
 			}
+			seenCached = true
+			next := cached.Upstream()
+			if next == nil {
+				return entries
+			}
+			current = next
+			continue
 		}
-		var next any
-		if upstream, ok := current.(interface{ Upstream() any }); ok {
-			next = upstream.Upstream()
-		} else if upstream, ok := current.(N.WithUpstreamReader); ok {
-			next = upstream.UpstreamReader()
+		if seenCached {
+			return entries
 		}
+		if !isTransparentPacketWrapper(current) {
+			break
+		}
+		upstream, ok := current.(interface{ Upstream() any })
+		if !ok {
+			break
+		}
+		next := upstream.Upstream()
 		if next == nil {
 			break
 		}

@@ -32,7 +32,9 @@ type upstreamWrapper struct {
 	net.Conn
 }
 
-func (w *upstreamWrapper) Upstream() any { return w.Conn }
+func (w *upstreamWrapper) Upstream() any           { return w.Conn }
+func (w *upstreamWrapper) ReaderReplaceable() bool { return true }
+func (w *upstreamWrapper) WriterReplaceable() bool { return true }
 
 func cachedSessionPair(t *testing.T, tracker *SessionTracker, inbound, user, prefix string, wrap bool) (net.Conn, net.Conn, *syncReadConn) {
 	t.Helper()
