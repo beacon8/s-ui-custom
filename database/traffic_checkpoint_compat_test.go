@@ -657,11 +657,7 @@ func TestTrafficCheckpointLegacy20AndOldLayouts(t *testing.T) {
 		if err := db.Where("idem_key = ?", "old20-idem").First(&idem).Error; err != nil || idem.ActorId != 4 || idem.CreatedAt != 1700000004 {
 			t.Fatalf("old20 restore changed idempotency: %+v err=%v", idem, err)
 		}
-		var markers int64
-		db.Model(&model.Setting{}).Where("key LIKE ?", "migration_02%").Count(&markers)
-		if markers != 0 {
-			t.Fatalf("old20 restore reran 02 migration markers: %d", markers)
-		}
+		assertAuthoritativeMarkers(t, db, "s-ui-20", nil)
 
 		// Unlabeled complete old20 package keeps old rules and clears target
 		// checkpoint when backed-up business rows are restored.
@@ -814,11 +810,11 @@ func TestTrafficCheckpointLegacy20AndOldLayouts(t *testing.T) {
 		if err := migrated.Where("idem_key = ?", "old20-idem").First(&migratedIdem).Error; err != nil || migratedIdem.ActorId != 4 {
 			t.Fatalf("old20 migration changed idempotency: %+v err=%v", migratedIdem, err)
 		}
-		var migratedMarkers, migratedCP int64
-		migrated.Model(&model.Setting{}).Where("key LIKE ?", "migration_02%").Count(&migratedMarkers)
+		assertAuthoritativeMarkers(t, migrated, "s-ui-20", nil)
+		var migratedCP int64
 		migrated.Model(&model.TrafficCheckpoint{}).Count(&migratedCP)
-		if migratedMarkers != 0 || migratedCP != 0 {
-			t.Fatalf("old20 migration markers=%d checkpoint=%d, want 0/0", migratedMarkers, migratedCP)
+		if migratedCP != 0 {
+			t.Fatalf("old20 migration checkpoint=%d, want 0", migratedCP)
 		}
 		closeGormTest(migrated)
 	})
