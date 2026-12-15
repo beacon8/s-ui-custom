@@ -29,7 +29,6 @@ func pauseExport(t *testing.T, action func()) func() {
 	finish := func() {
 		once.Do(func() {
 			close(release)
-			clientExportBeforeSessionHook = nil
 		})
 	}
 	go func() {
