@@ -128,15 +128,18 @@ func (j *JsonService) getJsonForClientsWithEnv(env *subscriptionRenderEnv, clien
 	return &resultStr, headers, nil
 }
 
-// GetClientInbounds loads the enabled inbounds bound to one client.
+// GetClientInbounds loads the enabled inbounds bound to one client from the
+// ordered 02A relation projection (position order, TLS included). The legacy
+// clients.inbounds JSON column is not authoritative.
 func GetClientInbounds(client *model.Client) ([]*model.Inbound, error) {
-	var clientInbounds []uint
-	if err := json.Unmarshal(client.Inbounds, &clientInbounds); err != nil {
+	if client == nil || client.Id == 0 {
+		return nil, nil
+	}
+	projection, err := service.LoadClientInboundProjection(database.GetDB(), []uint{client.Id})
+	if err != nil {
 		return nil, err
 	}
-	var inbounds []*model.Inbound
-	err := database.GetDB().Model(model.Inbound{}).Preload("Tls").Where("id in ? AND enable = ?", clientInbounds, true).Find(&inbounds).Error
-	return inbounds, err
+	return projection[client.Id], nil
 }
 
 // uniqueOutboundTag keeps a name as the operator wrote it, falling back to a
@@ -173,6 +176,10 @@ func (j *JsonService) getData(subId string) (*model.Client, []*model.Inbound, er
 	if legacySubscriptionBlocked(client) {
 		return nil, nil, common.NewError("this client uses a protected subscription link")
 	}
+	// JSON/Clash only consume external/sub links from client.Links; strip any
+	// residual legacy local entries and rely on the ordered relation projection
+	// for outbounds.
+	client.Links = service.SubscriptionExternalLinksJSON(client)
 	inbounds, err := GetClientInbounds(client)
 	if err != nil {
 		return nil, nil, err

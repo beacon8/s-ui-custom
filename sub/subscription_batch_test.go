@@ -47,9 +47,9 @@ func newBatchFixture(t *testing.T, size int) *batchFixture {
 	seq := atomic.AddUint64(&batchFixtureSeq, 1)
 	unique := fmt.Sprintf("u%04d", seq)
 	inbound := &model.Inbound{
-		Type: "mixed", Tag: "in-" + unique, Enable: true,
+		Type: "vless", Tag: "in-" + unique, Enable: true,
 		Addrs:   json.RawMessage(`[]`),
-		OutJson: json.RawMessage(`{"type":"mixed","tag":"mixed","listen":"127.0.0.1","listen_port":2080}`),
+		OutJson: json.RawMessage(`{"type":"vless","tag":"vless","server":"sub.example","server_port":443}`),
 		Options: json.RawMessage(`{"listen":"127.0.0.1","listen_port":2080}`),
 	}
 	if err := db.Create(inbound).Error; err != nil {
@@ -65,18 +65,24 @@ func newBatchFixture(t *testing.T, size int) *batchFixture {
 	clients := make([]*model.Client, 0, size)
 	for i := 0; i < size; i++ {
 		name := fmt.Sprintf("%s-c%04d", unique, i)
-		links := fmt.Sprintf(`[{"type":"local","remark":"%s","uri":"socks://user:pass@192.0.2.%d:1080#%s"}]`,
-			inbound.Tag, 10+i%200, name)
+		links := fmt.Sprintf(`[{"type":"local","remark":"%s","uri":"vless://stale-local"}]`, inbound.Tag)
 		clients = append(clients, &model.Client{
 			Name: name, Enable: true,
 			Remark:   fmt.Sprintf("%s-r%04d", unique, i),
 			Expiry:   1_900_000_000 + int64(i),
-			Config:   json.RawMessage(fmt.Sprintf(`{"mixed":{"username":"%s-u%04d","password":"p%04d"}}`, unique, i, i)),
-			Inbounds: json.RawMessage("[" + strconv.FormatUint(uint64(inbound.Id), 10) + "]"),
+			Config:   json.RawMessage(fmt.Sprintf(`{"vless":{"uuid":"11111111-1111-4111-8111-%012d","name":"c"}}`, i+1)),
+			Inbounds: json.RawMessage(`[11,12]`),
 			Links:    json.RawMessage(links),
 		})
 	}
 	if err := db.CreateInBatches(clients, 100).Error; err != nil {
+		t.Fatal(err)
+	}
+	relations := make([]model.ClientInbound, 0, size)
+	for _, client := range clients {
+		relations = append(relations, model.ClientInbound{ClientId: client.Id, InboundId: inbound.Id, Position: 0})
+	}
+	if err := db.CreateInBatches(relations, 100).Error; err != nil {
 		t.Fatal(err)
 	}
 	members := make([]*model.SubscriptionMember, 0, size)
@@ -206,7 +212,7 @@ func TestSubscriptionBatchMatrixOnBothBackends(t *testing.T) {
 				t.Fatalf("size %d lines=%d want %d", size, len(lines), size*fixture.linksPerClient)
 			}
 			for i, line := range lines {
-				if !strings.Contains(line, fixture.clients[i].Name) {
+				if !strings.Contains(line, fixture.clients[i].Remark) {
 					t.Fatalf("size %d line %d order/content changed: %q", size, i, line)
 				}
 			}
@@ -431,10 +437,10 @@ func TestSubscriptionInvalidationAndAuthorizationIsolation(t *testing.T) {
 			}
 			return decodeSubBody(t, *body)
 		}
-		if got := warmGroup(); !strings.Contains(got, fixture.clients[0].Name) || !strings.Contains(got, fixture.clients[1].Name) {
+		if got := warmGroup(); !strings.Contains(got, fixture.clients[0].Remark) || !strings.Contains(got, fixture.clients[1].Remark) {
 			t.Fatalf("group body missing members: %q", got)
 		}
-		if got := warmPersonal(); !strings.Contains(got, fixture.clients[0].Name) || strings.Contains(got, fixture.clients[1].Name) {
+		if got := warmPersonal(); !strings.Contains(got, fixture.clients[0].Remark) || strings.Contains(got, fixture.clients[1].Remark) {
 			t.Fatalf("personal body scope wrong: %q", got)
 		}
 		// Cross-group/cross-personal access must fail even with warm cache entries.
@@ -445,7 +451,7 @@ func TestSubscriptionInvalidationAndAuthorizationIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(decodeSubBody(t, *otherBody), fixture.clients[0].Name) {
+		if strings.Contains(decodeSubBody(t, *otherBody), fixture.clients[0].Remark) {
 			t.Fatal("other group response leaked first group")
 		}
 		for _, tc := range []struct {
@@ -464,12 +470,13 @@ func TestSubscriptionInvalidationAndAuthorizationIsolation(t *testing.T) {
 			t.Fatal("group token must not unlock personal route")
 		}
 
-		// Link/config edit is visible on the very next request (warm cache has old key).
-		updateClientLinks(t, fixture.clients[0].Id, fmt.Sprintf(`[
-		{"type":"local","remark":"%s","uri":"socks://user:pass@192.0.2.99:1080#edited"}
-	]`, fixture.inbound.Tag))
-		if got := warmGroup(); !strings.Contains(got, "192.0.2.99") {
-			t.Fatalf("link edit not immediately visible: %q", got)
+		// Inbound config edit is visible on the very next request (warm cache has old key).
+		if err := db.Model(&model.Inbound{}).Where("id = ?", fixture.inbound.Id).
+			Update("addrs", json.RawMessage(`[{"server":"edited.example","server_port":443,"remark":"edited"}]`)).Error; err != nil {
+			t.Fatal(err)
+		}
+		if got := warmGroup(); !strings.Contains(got, "edited.example") {
+			t.Fatalf("inbound edit not immediately visible: %q", got)
 		}
 
 		// Dynamic usage change invalidates key (render fingerprint) rather than
@@ -488,13 +495,13 @@ func TestSubscriptionInvalidationAndAuthorizationIsolation(t *testing.T) {
 		if err := db.Model(&model.Inbound{}).Where("id = ?", fixture.inbound.Id).Update("enable", false).Error; err != nil {
 			t.Fatal(err)
 		}
-		if got := warmGroup(); strings.Contains(got, "edited") {
+		if got := warmGroup(); strings.Contains(got, "edited.example") {
 			t.Fatalf("disabled inbound link still served: %q", got)
 		}
 		if err := db.Model(&model.Inbound{}).Where("id = ?", fixture.inbound.Id).Update("enable", true).Error; err != nil {
 			t.Fatal(err)
 		}
-		if got := warmGroup(); !strings.Contains(got, "edited") {
+		if got := warmGroup(); !strings.Contains(got, "edited.example") {
 			t.Fatalf("re-enabled inbound link not restored: %q", got)
 		}
 
@@ -588,7 +595,7 @@ func TestSubscriptionInvalidationAndAuthorizationIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		groupAfterDisable := warmGroup()
-		if strings.Contains(groupAfterDisable, fixture.clients[1].Name) {
+		if len(strings.Split(strings.TrimSpace(groupAfterDisable), "\n")) != 1 {
 			t.Fatalf("disabled client still in group body: %q", groupAfterDisable)
 		}
 		otherMember, err := service.LoadSubscriptionMemberByClientID(db, fixture.clients[1].Id)
@@ -601,7 +608,7 @@ func TestSubscriptionInvalidationAndAuthorizationIsolation(t *testing.T) {
 		if err := db.Model(&model.Client{}).Where("id = ?", fixture.clients[1].Id).Update("enable", true).Error; err != nil {
 			t.Fatal(err)
 		}
-		if got := warmGroup(); len(strings.Split(strings.TrimSpace(got), "\n")) != 4 {
+		if got := warmGroup(); len(strings.Split(strings.TrimSpace(got), "\n")) != 2 {
 			t.Fatalf("re-enabled client missing from group: %q", got)
 		}
 		if _, _, err := svc.PersonalContent(fixture.memberCode, "", ""); err != nil {
@@ -615,7 +622,7 @@ func TestSubscriptionInvalidationAndAuthorizationIsolation(t *testing.T) {
 		if _, _, err := svc.PersonalContent(fixture.memberCode, "", ""); err == nil {
 			t.Fatal("removed member personal link still served")
 		}
-		if got := warmGroup(); len(strings.Split(strings.TrimSpace(got), "\n")) != 2 {
+		if got := warmGroup(); len(strings.Split(strings.TrimSpace(got), "\n")) != 1 {
 			t.Fatalf("removed member still rendered in group: %q", got)
 		}
 	})
@@ -684,11 +691,14 @@ func TestSubscriptionCacheBoundsAndClientVariants(t *testing.T) {
 		legacyName := "legacy-" + strconv.FormatUint(atomic.AddUint64(&batchFixtureSeq, 1), 10)
 		legacyClient := model.Client{
 			Name: legacyName, Enable: true,
-			Config:   json.RawMessage(`{"mixed":{"username":"user","password":"pass"}}`),
-			Inbounds: json.RawMessage("[" + strconv.FormatUint(uint64(fixture.inbound.Id), 10) + "]"),
-			Links:    json.RawMessage(fmt.Sprintf(`[{"type":"local","remark":"%s","uri":"socks://user:pass@192.0.2.77:1080#legacy"}]`, fixture.inbound.Tag)),
+			Config:   json.RawMessage(`{"vless":{"uuid":"11111111-1111-4111-8111-111111111111","name":"c"}}`),
+			Inbounds: json.RawMessage(`[12]`),
+			Links:    json.RawMessage(fmt.Sprintf(`[{"type":"local","remark":"%s","uri":"vless://stale-local"}]`, fixture.inbound.Tag)),
 		}
 		if err := db.Create(&legacyClient).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.ClientInbound{ClientId: legacyClient.Id, InboundId: fixture.inbound.Id, Position: 0}).Error; err != nil {
 			t.Fatal(err)
 		}
 
@@ -848,7 +858,7 @@ func TestSubscriptionRenderCacheCoalescesAndIsolatesConcurrentRequests(t *testin
 							return
 						}
 						decoded := decodeBodyNoT(body)
-						if !strings.Contains(decoded, groupA.clients[0].Name) || strings.Contains(decoded, groupB.clients[0].Name) {
+						if !strings.Contains(decoded, groupA.clients[0].Remark) || strings.Contains(decoded, groupB.clients[0].Remark) {
 							errs <- fmt.Errorf("group A isolation broken")
 							return
 						}
@@ -869,7 +879,7 @@ func TestSubscriptionRenderCacheCoalescesAndIsolatesConcurrentRequests(t *testin
 							return
 						}
 						decoded := decodeBodyNoT(body)
-						if !strings.Contains(decoded, groupA.clients[0].Name) || strings.Contains(decoded, groupA.clients[1].Name) {
+						if !strings.Contains(decoded, groupA.clients[0].Remark) || strings.Contains(decoded, groupA.clients[1].Remark) {
 							errs <- fmt.Errorf("personal isolation broken")
 							return
 						}

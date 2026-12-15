@@ -203,6 +203,10 @@ func lineFromURL(link string, index int) viewLine {
 				}
 				if port, ok := body["port"].(float64); ok {
 					line.Port = int(port)
+				} else if portText, ok := body["port"].(string); ok {
+					if port, err := strconv.Atoi(portText); err == nil {
+						line.Port = port
+					}
 				}
 				if netValue, ok := body["net"].(string); ok && netValue != "" {
 					line.Transport = strings.ToUpper(netValue)
@@ -407,13 +411,9 @@ func (s *SubHandler) groupView(c *gin.Context) {
 	members := batch.Members
 	base := s.subBase(c)
 	now := time.Now().Unix()
-	env := newSubscriptionRenderEnv(batch.Settings)
-	resolver := newRelayResolverFromEntries(batch.RelayByInbound)
-	linksByClient, err := s.GroupSubService.linksByClient(batch, env, resolver)
-	if err != nil {
-		s.renderViewError(c, 500, "无法读取线路配置")
-		return
-	}
+	snapshot := newSubscriptionRenderSnapshot(batch, 0)
+	env := newSubscriptionRenderEnv(snapshot.settings)
+	linksByClient := s.GroupSubService.linksByClient(snapshot, env.memo)
 	if s.customer != nil {
 		s.renderCustomerPage(c, s.customerBoot(c, batch, linksByClient))
 		return
@@ -475,21 +475,14 @@ func (s *SubHandler) groupMemberData(c *gin.Context) {
 	base := s.subBase(c)
 	now := time.Now().Unix()
 	subURL, _ := service.MemberSubscriptionLink(base, selected)
-	env := newSubscriptionRenderEnv(batch.Settings)
-	resolver := newRelayResolverFromEntries(batch.RelayByInbound)
-	links, err := s.GroupSubService.SubService.renderClientLinks(
-		client,
-		batch.LinksByClient[client.Id],
-		batch.InboundsByClient[client.Id],
-		resolver,
-		batch.DisabledInboundTags,
-		env.settings.ShowInfo,
-		env.memo,
-	)
-	if err != nil {
-		c.JSON(500, gin.H{"error": "read failed"})
+	snapshot := newSubscriptionRenderSnapshot(batch, client.Id)
+	if len(snapshot.clients) == 0 {
+		c.JSON(404, gin.H{"error": "not found"})
 		return
 	}
+	env := newSubscriptionRenderEnv(snapshot.settings)
+	item := snapshot.clients[0]
+	links := s.GroupSubService.SubService.renderSnapshotLinks(item.Client, item.Links, snapshot.settings.ShowInfo, env.memo)
 	lines := make([]viewLine, 0, len(links))
 	for i, link := range links {
 		line := lineFromURL(link, i)
@@ -513,30 +506,23 @@ func (s *SubHandler) clientView(c *gin.Context) {
 		s.renderViewError(c, 404, "订阅不存在或链接已失效")
 		return
 	}
-	batch, err := service.LoadSubscriptionMemberBatch(database.GetDB(), member, false)
+	batch, err := service.LoadSubscriptionMemberBatch(database.GetDB(), member)
 	if err != nil {
 		s.renderViewError(c, 404, "订阅不存在、已被撤销或用户已禁用")
 		return
 	}
-	client := batch.Clients[0]
+	snapshot := newSubscriptionRenderSnapshot(batch, 0)
+	if len(snapshot.clients) == 0 {
+		s.renderViewError(c, 404, "订阅不存在、已被撤销或用户已禁用")
+		return
+	}
+	item := snapshot.clients[0]
+	client := item.Client
 	base := s.subBase(c)
 	now := time.Now().Unix()
 	subURL, _ := service.MemberSubscriptionLink(base, member)
-	env := newSubscriptionRenderEnv(batch.Settings)
-	resolver := newRelayResolverFromEntries(batch.RelayByInbound)
-	links, err := s.GroupSubService.SubService.renderClientLinks(
-		client,
-		batch.LinksByClient[client.Id],
-		batch.InboundsByClient[client.Id],
-		resolver,
-		batch.DisabledInboundTags,
-		env.settings.ShowInfo,
-		env.memo,
-	)
-	if err != nil {
-		s.renderViewError(c, 500, "无法读取线路配置")
-		return
-	}
+	env := newSubscriptionRenderEnv(snapshot.settings)
+	links := s.GroupSubService.SubService.renderSnapshotLinks(client, item.Links, snapshot.settings.ShowInfo, env.memo)
 	lines := make([]viewLine, 0, len(links))
 	for i, link := range links {
 		line := lineFromURL(link, i)

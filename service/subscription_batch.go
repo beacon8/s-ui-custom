@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -32,16 +33,29 @@ type SubscriptionSettingsSnapshot struct {
 	ClashSprtAll  bool
 	SubURI        string
 	SubDomain     string
+	WebDomain     string
 	SubPort       string
 	SubPath       string
 	SubCertFile   string
 	SubKeyFile    string
 }
 
+// ProjectionHostname mirrors projectClientData's fallback host choice: web
+// domain first, then the subscription domain. Request Host is never used.
+func (s *SubscriptionSettingsSnapshot) ProjectionHostname() string {
+	if s == nil {
+		return ""
+	}
+	if value := strings.TrimSpace(s.WebDomain); value != "" {
+		return value
+	}
+	return strings.TrimSpace(s.SubDomain)
+}
+
 var subscriptionSettingsKeys = []string{
 	"subEncode", "subUpdates", "subShowInfo", "subRemarkPrefix",
 	"subJsonExt", "subClashExt", "subClashUdp", "subClashNoDefGrp", "subClashSprtAll",
-	"subURI", "subDomain", "subPort", "subPath", "subCertFile", "subKeyFile",
+	"subURI", "subDomain", "webDomain", "subPort", "subPath", "subCertFile", "subKeyFile",
 }
 
 func subscriptionSettingsFromValues(lookup func(string) string) *SubscriptionSettingsSnapshot {
@@ -66,6 +80,7 @@ func subscriptionSettingsFromValues(lookup func(string) string) *SubscriptionSet
 		ClashSprtAll:  boolValue("subClashSprtAll"),
 		SubURI:        lookup("subURI"),
 		SubDomain:     lookup("subDomain"),
+		WebDomain:     lookup("webDomain"),
 		SubPort:       lookup("subPort"),
 		SubPath:       lookup("subPath"),
 		SubCertFile:   lookup("subCertFile"),
@@ -101,49 +116,46 @@ func LoadSubscriptionSettingsSnapshot(db *gorm.DB) (*SubscriptionSettingsSnapsho
 	}), nil
 }
 
-// SubscriptionBatchData is the immutable per-request snapshot consumed by the
-// subscription renderers. It is assembled once, before rendering and cache
-// lookup, so authorization/membership changes are always visible to the very
-// next request.
-type SubscriptionBatchData struct {
-	Group               *model.SubscriptionGroup
-	Members             []*model.SubscriptionMember
-	Clients             []*model.Client
-	LinksByClient       map[uint]json.RawMessage
-	InboundsByClient    map[uint][]*model.Inbound
-	DisabledInboundTags map[string]struct{}
-	RelayByInbound      map[uint][]RelayEntry
-	Settings            *SubscriptionSettingsSnapshot
+// SubscriptionLink is one projected link row in clients.links shape.
+type SubscriptionLink struct {
+	Type   string `json:"type"`
+	Remark string `json:"remark"`
+	Uri    string `json:"uri"`
 }
 
-func newSubscriptionBatchData(groupID uint) *SubscriptionBatchData {
+// SubscriptionBatchData is the immutable per-request snapshot consumed by the
+// subscription renderers. Clients and enabled inbounds come from data's single
+// LoadSubscriptionClientProjection batch per member order; legacy clients.links
+// is reduced to external/sub entries and is never treated as the local source.
+type SubscriptionBatchData struct {
+	Group            *model.SubscriptionGroup
+	Members          []*model.SubscriptionMember
+	Projections      []SubscriptionClientProjection
+	Clients          []*model.Client
+	InboundsByClient map[uint][]*model.Inbound
+	RelayByInbound   map[uint][]RelayEntry
+	Settings         *SubscriptionSettingsSnapshot
+}
+
+func newSubscriptionBatchData() *SubscriptionBatchData {
 	return &SubscriptionBatchData{
-		LinksByClient:       map[uint]json.RawMessage{},
-		InboundsByClient:    map[uint][]*model.Inbound{},
-		DisabledInboundTags: map[string]struct{}{},
-		RelayByInbound:      map[uint][]RelayEntry{},
+		InboundsByClient: map[uint][]*model.Inbound{},
+		RelayByInbound:   map[uint][]RelayEntry{},
 	}
 }
 
 // LoadSubscriptionGroupBatch assembles a whole group in a bounded number of
-// SQL statements: members, enabled clients (chunked IN), link projections,
-// disabled inbound tags, relay bindings/plans and, when needed, enabled
-// inbounds with their TLS rows.
-//
-// Integration seam: loadSubscriptionClientLinks and
-// loadSubscriptionClientInbounds below are the only places that read the legacy
-// JSON columns. Once data exposes ordered client_inbounds / client_links /
-// usage projections, replace those two loaders (and add usage to the render
-// key if it ever appears in a subscription body). No new table or dual write
-// is introduced here.
-func LoadSubscriptionGroupBatch(db *gorm.DB, group *model.SubscriptionGroup, needInbounds bool) (*SubscriptionBatchData, error) {
+// SQL statements: members, one LoadSubscriptionClientProjection batch (enabled
+// clients + ordered enabled inbounds with TLS), relay bindings/plans and the
+// settings snapshot. No legacy clients.inbounds JSON is parsed.
+func LoadSubscriptionGroupBatch(db *gorm.DB, group *model.SubscriptionGroup) (*SubscriptionBatchData, error) {
 	if db == nil {
 		db = database.GetDB()
 	}
 	if group == nil {
 		return nil, common.NewError("subscription not found")
 	}
-	data := newSubscriptionBatchData(group.Id)
+	data := newSubscriptionBatchData()
 	data.Group = group
 	var members []*model.SubscriptionMember
 	if err := db.Where("group_id = ?", group.Id).Order("id").Find(&members).Error; err != nil {
@@ -154,79 +166,66 @@ func LoadSubscriptionGroupBatch(db *gorm.DB, group *model.SubscriptionGroup, nee
 	for _, member := range members {
 		ids = append(ids, member.ClientId)
 	}
-	clients, err := loadSubscriptionBatchClients(db, ids, true)
+	projections, err := LoadSubscriptionClientProjection(db, ids)
 	if err != nil {
 		return nil, err
 	}
-	data.Clients = clients
-	if err := data.fill(db, needInbounds); err != nil {
+	if err := data.fill(db, projections, group.Id); err != nil {
 		return nil, err
 	}
 	return data, nil
 }
 
 // LoadSubscriptionMemberBatch assembles one member's projection. The caller
-// must already have authenticated member access; this loader additionally
-// requires the underlying client to be enabled, same as the legacy path.
-func LoadSubscriptionMemberBatch(db *gorm.DB, member *model.SubscriptionMember, needInbounds bool) (*SubscriptionBatchData, error) {
+// must already have authenticated member access; LoadSubscriptionClientProjection
+// additionally filters disabled/missing clients.
+func LoadSubscriptionMemberBatch(db *gorm.DB, member *model.SubscriptionMember) (*SubscriptionBatchData, error) {
 	if db == nil {
 		db = database.GetDB()
 	}
 	if member == nil {
 		return nil, common.NewError("subscription not found")
 	}
-	var client model.Client
-	if err := db.Where("id = ? AND enable = ?", member.ClientId, true).First(&client).Error; err != nil {
+	projections, err := LoadSubscriptionClientProjection(db, []uint{member.ClientId})
+	if err != nil {
+		return nil, err
+	}
+	if len(projections) != 1 || projections[0].Client == nil || projections[0].Client.Id != member.ClientId {
 		return nil, common.NewError("subscription not found")
 	}
-	data := newSubscriptionBatchData(member.GroupId)
+	data := newSubscriptionBatchData()
 	data.Members = []*model.SubscriptionMember{member}
-	data.Clients = []*model.Client{&client}
-	if err := data.fill(db, needInbounds); err != nil {
+	if err := data.fill(db, projections, member.GroupId); err != nil {
 		return nil, err
 	}
 	return data, nil
 }
 
-func (d *SubscriptionBatchData) fill(db *gorm.DB, needInbounds bool) error {
-	links, err := loadSubscriptionClientLinks(db, d.Clients)
-	if err != nil {
-		return err
-	}
-	d.LinksByClient = links
-	// Point the client rows at the loaded projection so the existing JSON,
-	// Clash and link builders keep their signatures and consume the same links.
-	for _, client := range d.Clients {
-		if raw, ok := d.LinksByClient[client.Id]; ok {
-			client.Links = raw
+func (d *SubscriptionBatchData) fill(db *gorm.DB, projections []SubscriptionClientProjection, groupID uint) error {
+	d.Projections = projections
+	clients := make([]*model.Client, 0, len(projections))
+	for i := range projections {
+		p := projections[i]
+		if p.Client == nil {
+			continue
 		}
+		external, err := stripLocalLinks(p.Client.Links)
+		if err != nil {
+			external = json.RawMessage("[]")
+		}
+		// In-memory only: downstream JSON/Clash builders read external links
+		// from client.Links and must never see residual old local entries.
+		p.Client.Links = external
+		d.InboundsByClient[p.Client.Id] = p.Inbounds
+		clients = append(clients, p.Client)
 	}
+	d.Clients = clients
 
-	disabled, err := LoadDisabledInboundTags(db)
-	if err != nil {
-		return err
-	}
-	d.DisabledInboundTags = disabled
-
-	groupID := uint(0)
-	if d.Group != nil {
-		groupID = d.Group.Id
-	} else if len(d.Members) > 0 {
-		groupID = d.Members[0].GroupId
-	}
 	relay, err := LoadRelayEntriesByGroup(db, groupID)
 	if err != nil {
 		return err
 	}
 	d.RelayByInbound = relay
-
-	if needInbounds || len(relay) > 0 {
-		inbounds, err := loadSubscriptionClientInbounds(db, d.Clients)
-		if err != nil {
-			return err
-		}
-		d.InboundsByClient = inbounds
-	}
 
 	settings, err := LoadSubscriptionSettingsSnapshot(db)
 	if err != nil {
@@ -236,92 +235,47 @@ func (d *SubscriptionBatchData) fill(db *gorm.DB, needInbounds bool) error {
 	return nil
 }
 
-// loadSubscriptionClientLinks is the legacy ordered-link projection. It reads
-// each client's Links JSON column; no query per client is needed because the
-// rows are already loaded. Integration replaces this with data's ordered link
-// projection keyed by the same client IDs.
-func loadSubscriptionClientLinks(db *gorm.DB, clients []*model.Client) (map[uint]json.RawMessage, error) {
-	out := make(map[uint]json.RawMessage, len(clients))
-	for _, client := range clients {
-		out[client.Id] = client.Links
+// SubscriptionLinksForClient reuses the same 02A helpers as the admin
+// projection: generated local links from the ordered enabled inbounds (with
+// address overrides, TLS and remark-prefix semantics) followed by preserved
+// external/sub links in their original order. Residual local entries are never
+// resurrected. Inbounds passed in may already have relay address overrides.
+func SubscriptionLinksForClient(client *model.Client, inbounds []*model.Inbound, hostname string, remarkPrefix bool) []SubscriptionLink {
+	if client == nil {
+		return nil
 	}
-	return out, nil
+	local := localLinksForClient(client, inbounds, hostname, remarkPrefix)
+	externalRaw, err := stripLocalLinks(client.Links)
+	if err != nil {
+		externalRaw = json.RawMessage("[]")
+	}
+	var external []SubscriptionLink
+	if len(externalRaw) > 0 {
+		_ = json.Unmarshal(externalRaw, &external)
+	}
+	links := make([]SubscriptionLink, 0, len(local)+len(external))
+	for _, item := range local {
+		links = append(links, SubscriptionLink{
+			Type:   item["type"],
+			Remark: item["remark"],
+			Uri:    item["uri"],
+		})
+	}
+	links = append(links, external...)
+	return links
 }
 
-// loadSubscriptionClientInbounds reads the ordered inbound membership from the
-// legacy client.Inbounds JSON column and batch-loads the enabled Inbound rows
-// (plus their TLS row) with chunked IN queries. Order matches the legacy
-// per-client "WHERE id IN (...) AND enable" result: ascending inbound id.
-// Integration replaces the JSON decode with data's ordered client_inbounds
-// projection while keeping this batch query for the inbound rows.
-func loadSubscriptionClientInbounds(db *gorm.DB, clients []*model.Client) (map[uint][]*model.Inbound, error) {
-	out := make(map[uint][]*model.Inbound, len(clients))
-	idsByClient := make(map[uint][]uint, len(clients))
-	unique := make(map[uint]struct{})
-	for _, client := range clients {
-		var ids []uint
-		if err := json.Unmarshal(client.Inbounds, &ids); err != nil {
-			return nil, err
-		}
-		idsByClient[client.Id] = ids
-		for _, id := range ids {
-			unique[id] = struct{}{}
-		}
-		out[client.Id] = nil
+// SubscriptionExternalLinksJSON returns only the external/sub links from a
+// persisted client row, stripping residual local entries.
+func SubscriptionExternalLinksJSON(client *model.Client) json.RawMessage {
+	if client == nil {
+		return json.RawMessage("[]")
 	}
-	if len(unique) == 0 {
-		return out, nil
+	external, err := stripLocalLinks(client.Links)
+	if err != nil {
+		return json.RawMessage("[]")
 	}
-	allIDs := make([]uint, 0, len(unique))
-	for id := range unique {
-		allIDs = append(allIDs, id)
-	}
-	sort.Slice(allIDs, func(i, j int) bool { return allIDs[i] < allIDs[j] })
-	var inbounds []*model.Inbound
-	for start := 0; start < len(allIDs); start += subscriptionBatchChunk {
-		end := start + subscriptionBatchChunk
-		if end > len(allIDs) {
-			end = len(allIDs)
-		}
-		var part []*model.Inbound
-		if err := db.Model(model.Inbound{}).Preload("Tls").
-			Where("id IN ? AND enable = ?", allIDs[start:end], true).
-			Find(&part).Error; err != nil {
-			return nil, err
-		}
-		inbounds = append(inbounds, part...)
-	}
-	sort.SliceStable(inbounds, func(i, j int) bool { return inbounds[i].Id < inbounds[j].Id })
-	for _, client := range clients {
-		wanted := make(map[uint]struct{}, len(idsByClient[client.Id]))
-		for _, id := range idsByClient[client.Id] {
-			wanted[id] = struct{}{}
-		}
-		for _, inbound := range inbounds {
-			if _, ok := wanted[inbound.Id]; ok {
-				out[client.Id] = append(out[client.Id], inbound)
-			}
-		}
-	}
-	return out, nil
-}
-
-// LoadDisabledInboundTags returns the tags of disabled inbounds once per
-// request. The legacy link filter removes local links whose remark matches a
-// disabled inbound tag.
-func LoadDisabledInboundTags(db *gorm.DB) (map[string]struct{}, error) {
-	if db == nil {
-		db = database.GetDB()
-	}
-	var tags []string
-	if err := db.Model(model.Inbound{}).Where("enable = ?", false).Pluck("tag", &tags).Error; err != nil {
-		return nil, err
-	}
-	out := make(map[string]struct{}, len(tags))
-	for _, tag := range tags {
-		out[tag] = struct{}{}
-	}
-	return out, nil
+	return external
 }
 
 // LoadRelayEntriesByGroup batch-loads relay bindings and their plans: one
