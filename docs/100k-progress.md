@@ -114,3 +114,26 @@ git diff --check                                               # PASS
   - 服务端 `TestIntegrationV2*`/`TestIntegrationV3*`：正向用例与 V3 用例两库 PASS；三个 V2 红灯复现仍 FAIL（见下节，data 尚未合入返修）；日志 `v2v3_service_after53d9c7c.log`。
   - 相关既有定向用例（非全仓）：`go test ./service -run 'TestImportBindings|TestImportBindingConflict|TestBinding|TestExplicitOutbound|TestConfigSaveRejects|TestUsageProjection|TestStatsStableID|TestUsageConcurrent|TestDepleteUses|TestStatsRetry|TestClientInboundOccurrencesAreOrderedAndProjected' -count=1` 双库 PASS；`go test ./database -run 'TestOldSampleUpgradeTwicePreservesMembershipAndOrder|TestBackupRestoreCompositeMembershipAcross500|TestEgress|TestClientUsage|TestOldSample' -count=1` 双库 PASS。
 - 当前 c9f2ba1 仍非最终通过：V2 三项红灯（new 携已有 ID 劫持、new 显式主键落库、删除 direct 后隐式默认落到独占绑定）未修复，等待 data 返修候选合并；sessions/dbadmin/02D 尚未引入；不标验收、不合 main、不推送/发布。
+
+## V2 三项返修候选 2a298d1 合入（当前联合候选，不自动放行）
+
+- 合入前工作区干净，`HEAD=189ae2f3d002a90cb87d89b3cfcce897713e5187`（是 `c9f2ba1` 后代，仅 `docs/100k-integration.md`、`docs/100k-progress.md`、`sub/integration_02c_usage_test.go` 增量）。按精确 SHA `git merge --no-ff --no-edit 2a298d1aa11cb2d8c21590817a15eaa1832be9d5`；链 `77e5b11 → 35ecba9（02D 初版）→ 266d44d → a192adb → 2a5c28f → b981e2b → b0fec64 → 2a298d1` 逐父核验通过，无授权外 data SHA、sessions、dbadmin；合并提交 `c509cbb3d12eed79b612955939743bb4e6c4ea47`。02D 仅按新授权引入并做隔离临时库基础复验，**35ecba9 仍在安全返修，不等于迁移验收通过**；未接管理入口、未在非临时库执行迁移。
+
+### V2 三项红灯修复前后实际值（两库一致）
+
+| 缺陷复现 | 上次基线（eb93f84/8b89dd5）实际值 | 本候选实际值 |
+|---|---|---|
+| `TestIntegrationV2ReproNewWithExistingIDBypass` | FAIL：`new` 带已有 id=1 被接受，原客户名 `IV2ID-001`→`iv2-id-hijack`，原 binding outbound=2 保留，原 usage total_up=50 保留 | PASS：`new` 携带非零 id 被拒绝（`new client must not carry an id; use edit to change an existing client`），原客户名/config/绑定/用量不变 |
+| `TestIntegrationV2ReproNewWithExplicitUnusedID` | FAIL：`new` 带未用 id=90001 被接受并落库 id=90001 | PASS：拒绝非零 id，无 id=90001/name 行落库；客户主键保持服务端分配 |
+| `TestIntegrationV2ReproImplicitDefaultSharedBound` | FAIL：无 `route.final` 删除 `direct` 后，未受管 `iv2-loose` 落到独占绑定 `out-IV2DEF-001`（reason=final） | PASS：删除 `direct` 被隐式默认守卫拒绝（`validateNoBoundImplicitDefaultAfterChange`），无共享泄漏，原出站/绑定不变 |
+
+### 复验结果（隔离 SQLite + 私有 Unix socket PG17 禁 TCP）
+
+- `go test ./service -run 'TestIntegrationV2|TestIntegrationV3' -count=1 -v`：两库全部 PASS（V2 生命周期+真实回环核心路由、地址页 SQL、三项返修、V3 用量/重试、备份恢复），日志 `tmp/v1-evidence/v2_candidate_service.log`。50 受管绑定页 SQL=1（10 人=1）；混合页 SQL=8，条件用户保持 `split` 候选。真实回环 mock 出口两次核心小样：修复后仍 A→`EXIT-A`、B→`EXIT-B`，ReplaceServers 后 A→`EXIT-A`、B→`EXIT-C`，未受管共享 final→`DIRECT-ECHO`，reject 无数据。
+- `go test ./sub -count=1 -v`：两库整包 PASS（V1 旧库/顺序回归、V3 独立用量、订阅 02C/有效期/续期/旋转撤权/缓存/视图等），日志 `tmp/v1-evidence/v2_candidate_sub_full.log`；10/100/1000 组冷/热 SQL `8/8/14`、个人 `7`。
+- `go test -race ./service -run 'TestBindingRenameReplaceDeleteAndManualPreservation|TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound|TestIntegrationV2' -count=1 -v`：两库 PASS、无 DATA RACE，日志 `tmp/v1-evidence/v2_candidate_service_race.log`；V2 页 SQL=1/混合=8，未出现 maintenance SQL 干扰。
+- 相关既有定向（非全仓）：`go test ./service -run 'TestImportBindings|TestImportBindingConflict|TestBinding|TestExplicitOutbound|TestConfigSaveRejects|TestUsageProjection|TestStatsStableID|TestUsageConcurrent|TestDepleteUses|TestStatsRetry|TestClientInboundOccurrencesAreOrderedAndProjected' -count=1` 双库 PASS；`go test ./database` 的旧库升级/复合键恢复/EgressBinding 迁移/共享 final 预检/用量回填用例 PASS（日志 `v2_candidate_database_remaining.log`）。
+- **新增失败（保留证据，退回 data）**：`go test ./database -run 'Test...Egress...'` 中既有 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes` 在 SQLite/PG 均 FAIL：`only renamed alice should be bound, got []`（`egress_binding_test.go:191`）。原因是 2a298d1 预检在 `route.final` 未设时把 DB 首个出站 `out-alice` 判为隐式共享默认并抑制绑定；属于待 data 修补的“缺省 final 下首项顺序/预检语义”范围，未改测试/生产代码。日志 `tmp/v1-evidence/v2_candidate_database_existing.log`。
+- 02D 隔离临时库复验全部 PASS：`cmd` CLI preflight/confirm/replay；`database` 迁移 Old SQLite→SQLite/PG、双向 round-trip、备份排除 stats、损坏输入/中断回滚、PG 中断目标可用、01F 晚失败序列回滚；日志 `tmp/v1-evidence/v2_candidate_02d_isolated.log`。未做管理入口或真实库迁移验收，35ecba9 安全返修未完成。
+- 当前候选 bundle（完整分支引用）保存于 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v2-candidate-<最终短SHA>/`，含 `s-ui-custom.bundle`、`VERIFY.txt`（`git bundle verify`/`list-heads`/SHA256）与克隆校验。
+- 遗留/未测：上述新增 database 旧预检失败与 data 已知待补“缺省 final 下首项顺序、无 route、干跑/实际一致性”；06A 未接入；sessions/dbadmin/02D 管理入口不在本候选；真实公网/协议外联、5 万/10 万规模、Linux 安装升级、前端构建、全仓 `go test ./...` 未做；不自动放行，未合 main/未推送/未发布/未打标签。

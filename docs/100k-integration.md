@@ -83,3 +83,16 @@
   - 定向 `-race`（V1、V3 独立、订阅 02C 缓存/投影、有效期）：**PASS**，日志 `v2v3_sub_race_after53d9c7c.log`。
   - 服务端 V2/V3 独立套件：正向用例 PASS，三个 V2 缺陷复现仍 FAIL（两库实际值与上节一致），日志 `v2v3_service_after53d9c7c.log`；既有 02B/02C 服务与 database 定向用例双库 PASS。
 - 结论：订阅侧 53d9c7c 复验通过；整体候选仍因 data 三项缺陷未通过，未放行；未测项同前（真实公网/协议外联、5 万/10 万规模、Linux 安装升级、前端构建、sessions 06A 采集/持久重放）。
+
+## V2 三项返修候选 2a298d1 合入（联合候选终点，待决）
+
+- 合入前 `HEAD=189ae2f3d002a90cb87d89b3cfcce897713e5187` 干净且为 `c9f2ba1` 后代（仅本树独立 V3 用例契约修正与文档增量）。精确 `git merge --no-ff --no-edit 2a298d1aa11cb2d8c21590817a15eaa1832be9d5`（合并提交 `c509cbb3d12eed79b612955939743bb4e6c4ea47`）。链 `77e5b11 → 35ecba9（02D 初版）→ 266d44d → a192adb → 2a5c28f → b981e2b → b0fec64 → 2a298d1` 逐父核验；仅授权范围，无 sessions/dbadmin/其他 data SHA。
+- 三项 V2 红灯实际值对比（SQLite 与 PG 一致）：
+  - `new` 带已有 id：旧实现接受并覆盖原客户名 `IV2ID-001`→`iv2-id-hijack`、保留原 binding outbound=2 与 usage total_up=50；现在拒绝携带非零 id，原客户/绑定/用量不变。
+  - `new` 带未用 id=90001：旧实现落库 id=90001；现在拒绝且无行。
+  - 无 final 删除 direct 隐式默认：旧实现使未受管 `iv2-loose` 落到独占绑定 `out-IV2DEF-001`（reason=final）；现在拒绝删除（隐式默认守卫），无泄漏。
+- 复验（两库隔离）：V2/V3 独立 service 用例全部 PASS（含真实回环核心路由、ReplaceServers 后再次路由、50/10 绑定页 SQL=1、混合页 SQL=8 保留 split、排除 stats 恢复绑定/usage/序列）；订阅整包 `go test ./sub` 两库 PASS（V1 旧库回归、V3 契约修正后 hits 增加/renders 不变、02C/有效期/续期/撤权/缓存/视图均通过；SQL 8/8/14，个人 7）；service 三组 -race 定向 PASS 且无 maintenance SQL 干扰；相关既有 service 02B/02C 与 database 定向通过（除下项）。
+- 新增失败证据：`database` 旧用例 `TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes` 在 SQLite/PG 均报 `only renamed alice should be bound, got []`（新预检在无 final 时把首个出站 out-alice 当隐式默认而抑制绑定）。属 data 待修补的缺省 final 首项顺序/预检语义；未改测试/生产代码，保留日志 `tmp/v1-evidence/v2_candidate_database_existing.log`。
+- 02D 仅按新授权引入，隔离临时库复验既有迁移基础、双向 round-trip、排除 stats、损坏/中断回滚、01F 晚失败序列回滚全部 PASS（日志 `v2_candidate_02d_isolated.log`）；35ecba9 安全返修未完，不能宣称迁移验收通过；未接管理入口、未在非临时库迁移。
+- 当前候选完整分支 bundle 位于 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v2-candidate-<最终短SHA>/`（refs/heads/beacon8/sui100k-integration，`git bundle verify` + 克隆 + SHA256 见 `VERIFY.txt`）。
+- 未测/遗留：缺省 final 首项顺序、无 route、干跑/实际一致性另待 data 修补；06A 未接入；sessions/dbadmin/02D 管理入口未接；真实公网/协议外联、5 万/10 万规模、Linux 安装升级、前端构建、全仓测试未做。候选不自动放行，未合 main/未推送/未发布/未打标签。
