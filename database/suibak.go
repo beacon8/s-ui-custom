@@ -865,9 +865,9 @@ func RestoreBackup(path string) (RestoreResult, error) {
 
 // RestoreBackupConfirmed restores path only if the current file still matches
 // the exact immutable manifest the operator previewed and confirmed. For
-// legacy 16-19 table packages confirmed must be the original legacy manifest
-// (SchemaLayout empty and historical tables/exclusions), not the normalized
-// s-ui-20 manifest generated internally after upgrade. The confirmed manifest
+// legacy 16-20 table packages (unlabeled or s-ui-20) confirmed must be the
+// original historical manifest, not the normalized s-ui-21 manifest generated
+// internally after upgrade. The confirmed manifest
 // is cloned and carried through normalization and the existing reopened-stream
 // validation/import checks, so the single inner validation protects the
 // confirmed content even if the path changes again.

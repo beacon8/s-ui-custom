@@ -43,6 +43,7 @@ func seedEveryTable(t *testing.T) {
 		&model.ClientEgressBinding{ClientId: 1, OutboundId: 1, CreatedAt: 1},
 		&model.ClientUsage{ClientId: 1, TotalUp: 10, TotalDown: 20, BaseUp: 4, BaseDown: 8, OnlineAt: 1, Cycle: 1},
 		&model.ClientIdempotency{ActorId: 1, IdemKey: "seed-key", RequestHash: "seed-hash", Kind: "test", Result: "{}", CreatedAt: 1},
+		&model.TrafficCheckpoint{Instance: "seed-instance", LastBatchID: 1, LastDigest: strings.Repeat("a", 64), UpdatedAt: 1},
 	}
 	for _, row := range rows {
 		if err := db.Create(row).Error; err != nil {
