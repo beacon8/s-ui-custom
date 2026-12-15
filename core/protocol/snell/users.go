@@ -1,6 +1,8 @@
 package snell
 
 import (
+	"github.com/alireza0/s-ui/core/identity"
+
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -15,10 +17,10 @@ func (h *Inbound) UpdateUsers(users []option.SnellUser) error {
 	if h.multiService == nil {
 		return E.New("snell: inbound is not multi-user")
 	}
-	userList := make([]int, len(users))
+	userList := make([]identity.Principal, len(users))
 	keyList := make([][]byte, len(users))
 	for index, user := range users {
-		userList[index] = index
+		userList[index] = h.principalAt(index, user.Name)
 		keyList[index] = []byte(user.UserKey)
 	}
 	// Store first: the service is what hands out the indexes read from this

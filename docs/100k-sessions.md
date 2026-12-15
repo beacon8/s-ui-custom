@@ -1,0 +1,326 @@
+# 100k sessions 分支执行记录（分工 sessions：09 + 04 按页运行状态）
+
+## 状态与边界
+
+- 分支：`beacon8/sui100k-sessions`，工作树 `/Users/yuzai/orca/workspaces/s-ui-custom/sui100k-sessions`
+- 起点：`fedb52c376f671ff3b647cbc15a93b41f25d4f6b`
+- 状态：代码与定向测试完成，本地提交，未合并、未推送、未发布；`service/stats.go`、API、前端、数据库与 `GetStats` 记账协议均未改动。
+- 实现提交：`de75a8b feat(sessions): indexed per-user session and runtime queries with narrow dynamic rates`
+- 文档提交：本文件所在提交（在实现提交之后）。
+
+### 修改文件
+
+- `core/tracker_session.go`：按用户会话索引、批量运行状态/连接/IP 查询、单用户有界分页与单会话关闭、窄速率更新。
+- `core/main.go`：`Core.SetUserRateChanges`，把动态策略的窄更新同时写入 Core 缓存和运行中 tracker。
+- `core/usersession/registry.go`：按用户维护 source 索引，`KickUserSessions` 只遍历目标用户。
+- `service/dynamic_limit.go`：动态 tick 只查启用动态策略的账号，只重算并推送受影响账号。
+- `service/session_index.go`（新增）：按页运行状态、按用户有界会话分页、单会话/整用户关闭的窄业务入口。
+- `core/tracker_session_index_test.go`、`core/usersession/index_test.go`、`service/dynamic_limit_partial_test.go`、`service/session_index_test.go`（新增测试）。
+- `docs/100k-sessions.md`（本文件）。
+
+## 连接建销与限制语义核查
+
+核对 `core/tracker_session.go` 与 `core/usersession/registry.go` 后的实际语义，保持原导出签名、窗口和统计口径：
+
+- `newSession` 在 tracker 全局锁内检查并发连接上限与 IP 上限；超限直接返回 nil 并关闭底层连接，不占连接数/IP 计数。`dry-run` 只打日志并计数。IP 前缀按 IPv4 `/32`、IPv6 `/64`（可由 `SetIPPrefixes` 放宽）折叠；限流拒绝新 IP 不驱逐已有 IP。
+- TCP/UDP 都经同一个 `Session`、`sessionConn`/`sessionPacketConn` 与原子计数器；关闭由 `sync.Once` 保证 `leave` 只执行一次。`GetStats` 仍是破坏性排空，`userTotals` 累积已排空字节，速率快照 = 已排空 + 实时计数，读取面板不消耗用量。
+- 踢人分两层：`SessionTracker.CloseByUser` 关路由连接；`Core.KickUserSessions` 遍历各入站协议 `usersession.Closer.KickUserSessions`。`usersession.Registry` 对无 closer 的会话用 block 静默：移除最长 `blockTimeout`，踢人只静默 `kickMuteWindow`（30s），并且 `Allowed` 在窗口后自动解除，避免 QUIC 长会话被永久锁死。
+- 失败/重复关闭：先摘除索引与计数，再在锁外调用 closer；closer 报错也会释放计数，重复关闭因会话已不在索引而返回 false/0，不会二次扣减或误踢他人。
+- 隔离协议小样验证：本分支用本机 SOCKS 入站（两个账号、一个回显服务）验证了建销、按用户分页、单连接关闭、整用户关闭以及无关用户 bob 连接继续收发；未扩大为大规模真实连接。
+
+## 新增接口
+
+### `core`（`SessionTracker`）
+
+保持既有导出方法不变：`Sessions()`、`UserSpeedSnapshot(users)`、`UserIPs(user)`、`UserIPSummary`、`ActiveConns`、`ActiveConnections`、`ActiveIPCounts`、`CloseByUser`、`CloseByInbound`、`CloseByInboundUsers`、`SetUserRates`、`SetUserLimits`、`SetUserIPLimits`、`SetIPPrefixes`、`GetStats`。
+
+新增：
+
+- `UserSessions(user string, beforeID uint64, limit int) UserSessionPage`
+  - 按用户索引读取，不扫全体会话；最新在前（ID 降序），`limit<=0` 用 `DefaultSessionPageLimit=50`，上限 `MaxSessionPageLimit=200`。
+  - 返回 `{user,total,sessions,nextCursor,sampledAt}`；`beforeID` 为上一页 `NextCursor`，游标会话已关闭时退回按 ID 过滤，不会重复或漏行。
+  - 锁内只拷贝该用户命中页的 `*Session`，地址/字符串格式化与排序在锁外完成。
+- `CloseSession(user string, id uint64) (bool, error)`
+  - 只允许关闭属于 `user` 的会话；跨用户、重复关闭返回 `false,nil`；锁外 close，错误向上返回但计数已释放。
+- `ActiveConnectionsFor(users []string) map[string]int`
+- `ActiveIPCountsFor(users []string) map[string]int`
+- `UserIPSummaries(users []string) map[string]UserIPSummary`（`UserIPs` 复用为单用户批形式）
+- `UserRuntimeSnapshot(users []string) UserRuntimeSnapshot`
+  - 同一把锁一次取一批用户的活动连接数、IP 数量/明细、累计上下行和 `instance/sampledAt`；只读不排空 `GetStats` 计数；空批次不读任何用户；请求顺序去重输出。
+- `SetUserRateChanges(changes map[string]UserRate)` / `SetUserRate(user, caps)`
+  - 只检查/替换被列用户的方向限速桶，未列用户的 limiter 指针和 token 不变；显式 `{0,0}` 变无限并关闭旧 `changed` 通道唤醒排队等待。`SetUserRates` 完整替换语义保持原样。
+- 内部 `userSessions` 索引：每用户一个 `live` map + 双向链表（newest 在表头），`Session` 持有链表元素指针，删除 O(1)。会话建销、超限拒绝、`takeSessions`、`leave` 同步维护；测试断言清理后 `sessions/userSessions/userConns/userIPs` 均无残留。
+
+### `core/usersession`（`Registry`）
+
+- 新增内部 `byUser map[string]map[string]struct{}`，`Bind` 改绑、`Untrack`、空闲 `sweep`、`CloseUsers` 摘除/静默与 `KickUserSessions` 均同步维护。
+- `KickUserSessions(user)` 只访问该用户索引下的 source，不再全量扫描 `sources`；无关用户不被扫描、不被静默、closer 不被调用。`CloseUsers(keep)` 仍需按 keep 集合全量判定（入站授权变更语义，不是单人查询）。
+
+### `service.SessionIndexService`（新增窄入口）
+
+- `UserRuntimeSnapshot(users []string) core.UserRuntimeSnapshot`
+- `UserSessions(user, cursor string, limit int) (core.UserSessionPage, error)`（`cursor` 为空或 `"0"` 从最新开始，非法游标报错）
+- `CloseSession(user, id string) (bool, error)`
+- `CloseUserSessions(user string) (int, error)`（路由连接 + 协议会话，返回路由关闭数）
+- Core 未运行时：快照 `Running=false`、会话分页返回空页；关闭操作返回明确错误。
+
+### 动态限速窄更新（`service/dynamic_limit.go` + `Core.SetUserRateChanges`）
+
+- 原导出签名 `SyncEffectiveUserRates`、`DynamicDownStatus`、`RunDynamicLimitTick`、`DynamicDownRule`、`MaxDynamicDownSeconds` 和原观察窗口/阈值/到期语义保持不变。
+- 新增 `loadDynamicEnabledRows`：10 秒 tick 只查询 `dynamic_down_enabled = true` 的账号；固定限速账号不再每 tick 全量读取。
+- `reconcileChangedLocked` / `sampleChangedLocked` 返回受影响用户名列表；原 `reconcileLocked` / `sampleLocked` 保留为布尔包装，旧测试继续可用。
+- 变更只对受影响账号用 `loadDynamicRowsByNames`（400 名分块）重新读取最新行，后台 `applyChangedRates` 只调用 `Core.SetUserRateChanges`，只推变化用户；保存/禁用/删除与 tick 并发时不会被旧固定值覆盖，未受影响用户的限速桶不会被重建或补满 token。
+- 动态触发、到期、禁用/删除恢复固定限速（或清空为无限）仍按原规则计算，`buildRatesLocked` 完整映射继续供启动和配置保存的 `SyncEffectiveUserRates` 使用。
+
+## 后续接线（未在本分支修改）
+
+### `service/stats.go`
+
+本分支按要求未改 `service/stats.go`；以下是 04/06 集成时的最小接线差异：
+
+1. `StatsService.GetSessions(resource, tag)`：当 `resource == "user" && tag != ""` 时改走 `SessionIndexService.UserSessions(tag, cursor, limit)`（04 API 增加 `cursor/limit` 参数并映射 `NextCursor`）；旧的 `inbound/outbound/endpoint` 过滤仍暂用 `Sessions()`，待后续按需加对应索引。旧无参数调用可保持全量返回以兼容旧客户端，但页面不得再拉全量。
+2. `StatsService.GetConnections` / `GetActiveIPCounts`：`/api/load` 的全局概览可继续读汇总；04 客户页 50 人刷新应调用 `SessionIndexService.UserRuntimeSnapshot(pageUsers)`（或 `ActiveConnectionsFor`/`ActiveIPCountsFor`/`UserIPSummaries`），不再拉全体 map。
+3. `StatsService.GetUserRates`：已只取请求用户且非破坏性；可保留给旧接口。04 新页直接使用 `UserRuntimeSnapshot` 时不要重复调用，以免出现两个采样时刻。
+4. `StatsService.GetUserIPs`：单用户可改 `UserIPSummaries([]string{user})`，输出 `UserIPSummary` 字段不变。
+5. `StatsService.CloseUserSessions`：现有 `CloseByUser` 已改为按用户索引关闭，`KickUserSessions` 已按用户索引定向；03A 单会话关闭动作改调 `SessionIndexService.CloseSession`，不要改成关闭整用户。
+
+### 04 按页运行状态与 06 记账
+
+- 04：快照字段已有 `running/instance/sampledAt/users[]{user,connections,ipCount,ips,up,down}`；速率仍由前端按两次快照的字节差 / 实际间隔计算，`instance` 变化时重置基线。分页会话字段复用原 `SessionInfo` 投影（`id` 为字符串，保留 `in/up/down/source/client/...`），`total` 与 `nextCursor` 支持服务端翻页。
+- 06：`GetStats` 排空协议、`statsJob` 聚合和 `client_usage` 记账均未改；动态 tick 仍只读非破坏性快照，不消耗用量。data 分支把用量身份改到稳定客户 ID 后，动态限速仍按核心认证名订阅，跨改名/重建需由集成层把稳定 ID 用量映射到当前客户端名，本分支不假称端到端完成。
+
+## 定向验证
+
+### 命令与结果
+
+- `go test ./core ./service ./core/usersession -count=1`：全部通过。
+- `go test ./core -run 'TestSessionTracker|TestUserSpeedSnapshot|TestSetUserRateChanges|TestUserSessionPageAllocation|TestSetUserRates|TestSavingAnotherUser|TestIPKey' -count=1 -race -timeout 120s`：通过。
+- `go test ./core/usersession -count=1 -race`：通过。
+- `go test ./service -run 'TestSessionIndexService|TestDynamicLimit|TestValidateDynamicRule|TestApplyChangedRates|TestDynamicManager|TestDynamicReconcile|TestDynamicDBQueries|TestBulkEditPartial' -count=1 -race -timeout 120s`：通过。
+- `go vet ./core ./core/usersession ./service`：无输出。
+- `git diff --check`：无空白错误。
+
+### 覆盖点
+
+- 建销/清理：`TestSessionTrackerCountsAndForgets`、新增并发建销/读取/关闭测试及索引空表断言。
+- 并发连接上限、IP 前缀 `/64` 与 `/24`、超限拒绝不占连接数、dry-run、同 IP 多连接：原测试回跑通过；新增批量 IP 汇总/IP 计数测试。
+- 动态限速：原触发/阈值/下降重置/真实间隔/实例与断档回归/到期恢复/规则变更/改名重建测试全过；新增只报告变化账号、到期只报告目标、禁用/删除/改名 reconcile 列表、tick 只查动态账号、按名刷新恢复禁用账号固定限速/清理已删除账号状态测试。
+- 失败/重复关闭：`TestSessionTrackerCloseFailureReleasesOnce`（closer 返回错误只释放一次，重复关闭不再调 closer，后续 `leave` 不二次扣减）、`TestSessionTrackerCloseSessionIsOwnedAndIdempotent`。
+- 踢会话与无关用户不断线：`TestSessionIndexServiceRealSocksPageCloseAndKick`（隔离小规模 SOCKS，关闭/踢 alice 后 bob 继续回显）、`TestKickUserSessionsUsesOnlyThatUsersIndex`（50 个无关 source 不被关闭/静默）、`TestRegistryIndexFollowsRebindUntrackAndSweep`、`TestCloseUsersIndexCleanup`、并发 Bind/Kick race 测试。
+- 读取不吃用量：`TestSessionTrackerBatchUserRuntimeAndForQueries` 与真实 SOCKS 测试在 `GetStats` 排空前后核对累计快照不变。
+- 查询成本（合成会话样本，非真实在线容量）：`TestUserSessionPageAllocationIsBounded` 在 2,000 会话（40 用户 × 50）下测得单用户分页 77 allocs，全量 `Sessions()` 15,903 allocs，批量 runtime 179 allocs。
+
+### 对照基准
+
+环境：Apple M5 Pro，darwin/arm64，go1.27.3。夹具：2,000 用户 × 10 会话 = 20,000 个合成会话（每用户独立 IP），`go test ./core -run '^$' -bench 'BenchmarkUserSessionsPageVsFullSessions|BenchmarkBatchUserRuntimeVsFullMaps' -benchtime=200ms -benchmem -count=1`：
+
+| 基准 | ns/op | B/op | allocs/op |
+|---|---:|---:|---:|
+| `all-sessions`（`Sessions()` 全量复制/格式化） | 7,481,369 | 5,702,273 | 159,903 |
+| `single-user-page`（`UserSessions` limit=50，该用户 10 条） | 4,284 | 7,248 | 86 |
+| `full-maps-and-speed`（全量连接+IP+速率三份 map） | 677,542 | 760,868 | 80 |
+| `batch-50-users`（`UserRuntimeSnapshot` 50 人） | 12,632 | 22,456 | 219 |
+
+说明：以上是单机合成微基准，不含网络与 SQL，不是 5 万/10 万规模 P95 结论；真实容量验收按总单在集成阶段统一进行。
+
+## 未测项与遗留风险
+
+- 未改 `service/stats.go`、`api/`、前端、数据库；04 的 API 契约/分页参数/缓存与 03A 单会话关闭动作待集成接线，旧 `/api/load` 仍会全量读取连接与 IP map。
+- 未在 5 万/10 万真实并发连接上跑内存/RSS/GC/FD/锁等待分位数；本分支只验证了合成 2 万会话微基准与隔离小规模 SOCKS。每会话新增一个 `userSessionIndex.live` map 条目和一个 `list.Element`，100k 规模下的额外内存需在集成压测中测量。
+- `usersession.CloseUsers(keep)` 仍为入站整体授权更新扫描全部 sources（按语义需要判断 keep 集合），未对大规模 QUIC source 做分片；单人踢除已走索引。
+- 动态 tick 的 `name IN` 分块查询（每块 400）在目标数据库的执行计划/索引命中与 10 万动态账号下的 tick 耗时未实测；若全量账号都启用动态策略，仍会按启用数量线性扫描。
+- 未修改 `GetStats` 记账与 06 稳定 ID 链路；06 集成时需按上文接线核对动态限速身份与 `client_usage` 的关系。
+
+---
+
+# 第二轮：09 × 06A 核心稳定身份采集与批次确认
+
+## 起点、授权合并与提交
+
+- 工作树/分支：`sui100k-sessions` / `beacon8/sui100k-sessions`，起点 `150d53026c10dd5c14839785edb6aa593507adfd`，干净状态。
+- 按本轮授权执行 `git merge --no-ff --no-edit c0d4043f0b3b9938415568be188814c27b84b8d7`（无冲突，合并提交 `a44dea2`）；未合入 02B/C/D 或任何未验收 data 分支。
+- 本轮独立提交：
+  - `ab0ae69 feat(identity): bind stable client id into protocol auth principals`
+  - `8a07ce0 feat(accounting): stable-id traffic batches with ack and legacy GetStats bridge`
+  - 本文件所在文档提交。
+- 仅改动 `core/` 身份/会话计数相关文件、专门测试与 `docs/100k-sessions.md`；未改 `service/stats.go`、`service/config.go`、数据库、API、cron、前端。
+
+## 已实现接口
+
+### 认证身份（`core/identity` + `Core`）
+
+- `type Principal struct { ClientID uint64; Name string; Index int }`：`ClientID` 是结算键（0 = 非受管/未标识），`Name` 是认证时捕获的展示/历史名；`Managed()` 判断是否绑定客户行。
+- `type Registry`：完整授权快照 `name -> client_id`，`Replace(map[string]uint64)` 整体替换（改名/删除旧名消失，同名重建得到新 ID），`Principal(name)` / `Lookup(name)` / `Snapshot()` / `Revision()`。
+- `Core.SetClientIdentities(map[string]uint64)`（完整快照）与 `Core.ClientIdentities()`；`NewCore` 把 registry 挂到核心上下文，`NewBox` 在缺失时补空 registry，协议构造与热更新均从该 registry 取当前授权映射，不做每连接查库。
+- 上下文工具：`ContextWithPrincipal` / `PrincipalFromContext`（认证成功后在连接/载体会话上下文固定身份）；`ContextWithRegistry` / `RegistryFromContext`。
+- 已修改协议认证键，使 `ClientID+Name` 直接嵌入协议服务自己的认证表键中（认证成功返回的就是该键，路由代码不再查名称映射）：
+  - VLESS、VMess、Trojan、TUIC、Hysteria、Hysteria2、Shadowsocks multi-user、Snell。
+- `SessionTracker` 在建会话时从上下文一次性读取 `Principal`，写入 `Session.ClientID`、`Session.IdentityName`，并挂到该身份专属计数原子；之后改名、删除、同名重建都不影响已建会话。`SessionInfo` 新增可选 `clientId`（旧字段原样保留）。
+- 多路复用：协议在认证回调把 `Principal` 放入 ctx 后再进入 mux/路由；mux stream ctx 继承载体认证值，流在载体之后打开仍用载体认证时的身份。隔离实测 VLESS smux：改名/同名重建更新认证表后，旧载体上新开的流仍记旧身份，新载体记新身份。
+- TCP/UDP：`RoutedConnection` 与 `RoutedPacketConnection` 都使用同一 ctx 身份捕获路径；UDP 由合成计数测试覆盖。
+
+### 稳定身份计数与批次确认（`core/tracker_usage.go` + `tracker_session.go`）
+
+计数字段全部改为**单调累计**，不再用 `Swap(0)` 清零；读取不消耗，确认用逐键高水位推进。第三轮复审后契约收紧为“**单未确认批次 + 每项每方向只采样一次**”：
+
+- `TrafficBatch { ID, Instance, SampledAt, Inbound []TagTraffic, Outbound []TagTraffic, Users []UserTrafficDelta, Unmanaged []TagTraffic }`
+  - `UserTrafficDelta { ClientID, Name, Up, Down }`：按 `(ClientID, Name)` 记录认证时捕获名，结算按 `ClientID` 汇总；同一 ID 改名前后可同时出现不同 Name 的条目（旧会话旧名、新会话新名），总量都归同 ID。
+  - `Unmanaged []TagTraffic`：有名字但无稳定 ID 的流量（仅名字协议、静态/非受管用户）以及兼容旧 `t.users` 计数器的直接写入；不得记进任何客户行。
+  - 未标识（无用户）流量只进 inbound/outbound 与 session 自身计数。
+  - `ID` 每 tracker 以纳秒起点单调递增，另带 `Instance`（跨进程/重启必须同时校验）；空批次也有 ID，可确认一次。
+- `SessionTracker.ReadTrafficBatch() TrafficBatch`：每项每个方向只 `Load` 一次，`delta = sampled - acked` 与待确认快照上限来自**同一份采样值**（修复原双 Load 丢量）。返回不可变增量快照（排序在锁外完成），不重置计数。
+  - **同一时刻只存在一个未确认批次**：已有 pending 时再次调用 `ReadTrafficBatch()` 原样返回同一 `(Instance, ID, SampledAt, payload)`；不会生成新的重叠 ID。期间新流量留在单调计数中，旧批确认后的下一次读取才以新 ID 只返回增量。
+- `SessionTracker.PendingTrafficBatch() (TrafficBatch, bool)`：新增极小只读查询，供 06B 在响应丢失后核对当前待确认批次，不创建新批、不切换模式。
+- `SessionTracker.AckTrafficBatch(batchID uint64) bool`：仅当 `batchID` 等于当前 pending 批次时推进其快照包含键的高水位并清空 pending：
+  - 确认前失败可重读同一批，期间新量不丢；
+  - 确认时新增流量：ack 只推进到旧快照，读后新量在下一批出现；
+  - 重复确认、未知 ID、已被新批取代的迟到 ID 返回 `false` 且不改任何水位；
+  - `MaxOutstandingTrafficBatches` 兼容常量为 1；已移除旧的 32 批快照驱逐与锁内 warning 日志。
+- `SessionTracker.TrafficBatchMode() bool`：是否已切到批次模式。
+
+### 与现有 `GetStats` 的互斥、统一样本来源和面板读数
+
+- 旧 `GetStats() *[]model.Stats` 签名、返回结构、按资源/标签投影、只返回有增量方向、第二次读为空的行为保持。
+- **统一样本来源与确认边界**：路由会话的用户级计数不再各写一份旧 name 计数器和 identity/unmanaged 计数器；每个路由会话只把字节写入一个 canonical 用户桶（受管写 identity，非受管/无 ID 写 unmanaged）。旧 `t.users[name]` 只保留零值占位/兼容直接写入，不再挂到路由会话的计数切片。
+  - `GetStats` 对 `identities`、`unmanaged`、旧 `t.users` 分别每项每方向只采样一次，按**原展示名**聚合输出 `user` 行，并用同一次采样值推进与 `ReadTrafficBatch/AckTrafficBatch` 完全相同的 ack 水位；因此跨 `GetStats → ReadTrafficBatch` 不会漏计或重计。
+  - 默认仍是旧路径；首次 `ReadTrafficBatch()` 切到批次模式后 `GetStats()` 返回空且不消费，避免双重消费方；旧 `GetStats` 先运行会同时推进共享水位，之后切批次不重计。反向切换只能重建核心/Box/tracker。
+- 面板只读与身份隔离：
+  - `UserSpeedSnapshot` / `UserRuntimeSnapshot`（traffic 字段）/ `userTrafficLocked` 不再直接按 `t.users[name]` 混加。若当前授权 registry 能把 `name` 映射到稳定 `ClientID`，只累计该 ID 的会话（同一 ID 改名前后不同捕获名合并）；旧 42/alice 与新 99/alice 并存时新名字只算 99，旧 42 和同名 `Unmanaged` 流量不计入新客户速率采样。若 registry 存在但名字不是当前受管客户，只返回 unmanaged/legacy 流量；独立 tracker 无 registry 时回退为“该名字最近认证的受管 ID”，且只要存在受管映射就不把 unmanaged/同名旧量混入。无 ID 模式仍按名字展示旧兼容。
+  - `Core.NewBox` 自动把核心的 identity registry 指针挂到 tracker（`SessionTracker.SetIdentityRegistry`）；05 需在启动/授权更新时调用 `Core.SetClientIdentities` 才会启用当前 ID 过滤（见接线）。
+  - `UserSessions`/`UserRuntimeSnapshot` 的 connections/IP 计数仍按 09 的 name 索引；需要按稳定 ID 统计连接/IP 或限速键时由 05/03 后续接线，本轮只在流量采样与计费归属上隔离。
+
+## 认证到首次计数的竞态边界
+
+- 对上述 8 个协议：身份随用户授权表（协议服务内部的 auth map/slice）一起进入认证匹配；认证成功返回的 `Principal` 已在同一表条目中，随后立即写入 ctx，再延迟路由/多路复用开流/建立会话都不会重新按当前名字认领。实测覆盖：VLESS TCP 改名保持同 ID、同名重建新 ID、旧会话继续到达与关闭余量、VLESS smux 载体认证后改名/重建、合成认证后延迟路由与 UDP。
+- 仍存在的边界：
+  1. 上游协议服务的 `UpdateUsers` 直接替换普通 map，本身未与本项目锁同步；在极窄的“授权表替换瞬间与并发握手认证”窗口内，单条连接采用旧表还是新表由上游决定，但该表条目内的 `ClientID+Name` 始终成对，不会把旧凭据记到新 ID 或把新凭据记到旧 ID。05 接入时应按完整快照先更新 `Core.SetClientIdentities`，再对受影响入站调用 `Core.UpdateInboundUsers`（或全量重启），并避免对该进程内旧表做部分双写。
+  2. 仅能提供名字的协议/入口：AnyTLS（外部模块认证只返回 name）、sing-box 外部 SOCKS/HTTP/Mixed/Naive/ShadowTLS、Shadowsocks Relay 目标模式、未认证/无用户流量，当前一律落 `Unmanaged`（ClientID=0），不会冒充已绑定客户 ID。若要把这些入口也计入 `client_usage`，需 05 配合替换/包装其认证表，使认证结果本身携带 `ClientID`（或上游模块支持），不能用路由时查当前名称替代。
+  3. `Core.SetClientIdentities` 只更新授权快照源；正在运行的协议认证表要等 `UpdateInboundUsers`/重启才重建。只调用 Set 不应用入站时，现有连接与新认证仍沿用核心当前有效认证表，这是有意的“跟随有效授权”。
+
+## 06B / 05 服务接线（本轮未改，待集成）
+
+### 06B：`service/stats.go.SaveStats`（及单消费者恢复契约）
+
+1. **服务端只允许一个结算消费者**（单 cron/单 worker），且同一 tracker 同一时刻只有一个 pending 批次。`SaveStats` 用 `batch, ok := st.ReadTrafficBatch()` 取代 `st.GetStats()`；用 `Instance + batch.ID` 作为批次身份，与用量增量/去重进度在**同一数据库事务**提交；提交成功后才调用 `st.AckTrafficBatch(batch.ID)`。
+2. 未确认批次必须按**原 `(Instance, ID, payload)`** 重试，不能把再次 `ReadTrafficBatch()` 当作新的独立增量：在 pending 未 ack 时 `ReadTrafficBatch()` 总是返回同一份 payload/ID（`PendingTrafficBatch()` 可在响应丢失后核对）；必须先确认当前批，下一次读取才会以新 ID 只返回新流量。
+3. 恢复边界契约（`TestTrafficBatchCommitAckLostRecoveryContract` 覆盖）：
+   - 提交成功、确认丢失、新流量到达：用原 `PendingTrafficBatch()`/同 ID payload 重试；确认原 ID 成功后，下一批才出现新流量（不会用新 ID 重投重叠区间）。
+   - 提交失败在确认前：不 ack；期间新流量保留，重读同一 pending，确认后下一批只含增量。
+   - ack 晚于新流量到达：只推进到旧快照，不吞新量；重复/迟到 ack 返回 false，不影响当前 pending/新批。
+4. `batch.Users` 按 `ClientID` 聚合（同名不同 ID 分开，改名前后不同 Name 归同 ID）写 `client_usage`；`Unmanaged` 不写 `client_usage`（如需历史统计可单独按 Tag 写 stats）；`Inbound/Outbound` 投影继续写资源统计。校验 `batch.Instance` 等于当前 tracker 实例，跨核心重启/进程重启不混用实例 ID。
+5. 当前 `service/stats.go` 未在本分支修改，仍调用 `GetStats`；因此 06 全链路尚未启用，未宣称端到端完成。service 层既有 `GetUserRates`、`GetSessions`、`SessionIndexService` 面板读取已非破坏性，不受批次切换影响。
+
+### 05：核心身份快照应用
+
+- 在 `ConfigService.syncUserLimits`/核心启动前同步完整 `name -> client_id` 快照调用 `corePtr.SetClientIdentities(identities)`，再 `Start`；`Core.NewBox` 已自动把同一个 identity registry 挂到 tracker，初始协议认证键与面板 ID 过滤同时生效。
+- 在 `InboundService.UpdateInboundsUsers` 更新允许列表前，用同一完整授权快照调用 `corePtr.SetClientIdentities`，随后对受影响入站调用现有 `corePtr.UpdateInboundUsers`，使协议认证表的键在同一业务提交流程内换成新 `ClientID/Name`；旧会话、旧载体继续持有旧认证键。
+- 删除/禁用/改名由完整快照自动移除旧名；同名重建必须给出新 ID，不能复用旧 ID。删除后清理旧会话仍沿用 09 的 `CloseByInboundUsers`/`KickUserSessions` 按有效授权名集合执行；若要按稳定 ID 踢人或按 ID 统计连接/IP/限速键，需 05/03 后续把 keep 集与 identity 连接起来。
+- 未接线前所有流量保持旧的 name 投影（`GetStats`）与 `Unmanaged`，不会错误归到某个客户 ID。
+
+## 本轮复审修复证据（第三轮）
+
+- 起点：`a3c3612eb3548c8051b34b107ceef5e936b1b70e`（干净，不合其他 SHA）。
+- 独立提交：`74e1e43 fix(accounting): single-sample traffic reads and shared GetStats/batch boundary`、`4ecf240 test(accounting): synthetic 1k-100k scale micro measurements`、本文件所在文档提交。
+- 本轮未改 `service/stats.go`、未启用 06B、未碰其他工作树/真实凭据/外联。
+
+### 缺陷 1：ReadTrafficBatch 双 Load 导致丢量
+
+- 根因：原实现对 inbound/outbound/identities/unmanaged 每项先 `Load` 算 delta，再 `Load` 写 snapshot；网络计数器原子写不持 `t.access`，两次 load 之间到达的字节未进批次却进入 ack 水位。
+- 修复：每项每方向只 `Load` 一次，delta 与 snapshot 用同一份采样值；`GetStats` 同样单次采样并推进同一 ack 水位。新增 `TestTrafficBatchConcurrentWritersExactConservation`：并发写原子计数（上下行、identity、unmanaged、inbound、outbound），单消费者逐批累加再 ack，最后留余量，断言每项 `已确认增量 + 余量 == 输入`。
+- 修复前复现（提交 `a3c3612` 旧代码，日志 `tmp/06a-fix/before.log`）：
+  - `TestTrafficBatchConcurrentWritersExactConservation` FAIL：`inbound/in conserved 296065/297993, want 300000/300000`（上下行丢 3,935 / 2,007 字节）。
+  - 旧测试 `TestTrafficBatchConcurrentReadAck` 仅查非空/不 panic，`-race` 无法发现该逻辑丢量；新测试按精确字节守恒。
+- 修复后（提交 `74e1e43`，日志 `tmp/06a-fix/after-conservation.log`）：`TestTrafficBatchConcurrentWritersExactConservation` PASS，四项均精确 `300000/300000`，最终排空为空。
+
+### 缺陷 2：GetStats → ReadTrafficBatch 边界与同名面板混算
+
+- 根因：旧实现路由会话同时写 legacy `t.users[name]` 与 identity/unmanaged 两套计数，`GetStats` 先读 `t.users` 后分别读 identities/unmanaged 并推进第二套水位；中间到达的字节会漏计或重计。面板读数按 `t.users[name]` 累积，旧 ID/unmanaged 同名流量会算给新客户。
+- 修复：路由会话只写一个 canonical 用户桶；`GetStats` 按原展示名聚合 identity/unmanaged/legacy 增量并共享同一采样边界；panel speed/runtime 用授权 registry 过滤当前稳定 ID（及无 registry 的最近认证 ID 回退），无 ID 模式保持旧展示兼容。
+- 修复前复现（旧代码，日志 `tmp/06a-fix/before.log`）：`TestGetStatsToBatchBoundaryConservation` FAIL：`display/alice conserved 568305/576102, want 600000/600000`（旧实现 legacy `0/1727` + batch `568305/574375`，跨边界丢 31,695/23,898 字节）。
+- 修复后：`TestGetStatsToBatchBoundaryConservation` PASS，`display/alice 600000/600000`，`inbound/in 800000/800000`、`outbound/direct 800000/800000`；新增 `TestRoutedSessionUsesSingleCanonicalUserBucket`、`TestPanelTrafficExcludesOldAndUnmanagedSameName`（42/alice 旧量、99/alice 新量、无 ID 同名并存时只给当前 99；改名同 ID 合并）、`TestPanelNoIdentityModeAndFallbackStillCompatible`。
+
+### 缺陷 3：重叠批次与单消费者恢复契约
+
+- 修复：`ReadTrafficBatch` 在 pending 未确认时返回同一不可变 `(Instance, ID, payload)`；`AckTrafficBatch` 只接受当前 pending ID；新增 `PendingTrafficBatch()` 查询。移除 32 批快照驱逐与锁内 warning 日志。
+- 测试：`TestTrafficBatchReadRetryAndInterleavedAck`、`TestTrafficBatchCommitAckLostRecoveryContract`（提交成功/ack 丢失/新流量到达恢复边界）、`TestTrafficBatchAndLegacyGetStatsAreMutuallyExclusive`、`TestTrafficBatchPanelReadsDoNotConsume` 全部通过；迟到、重复、确认时新增、关闭余量、只读面板原断言保留并按新契约更新。
+
+### 合成规模微测（非落库吞吐/非真实在线）
+
+命令：`SUI_RUN_SCALE_MICRO=1 go test ./core -run TestTrafficAccountingScaleMicro -count=1 -v`（Apple M5 Pro darwin/arm64 go1.27.3；仅合成原子计数，无真实连接）。夹具：N 个受管 identity（active 时每项预置 10/20 字节）+ N/10 个 unmanaged + 10 个 inbound/outbound tag；idle 同规模全零。`items` 是活跃批次条目数，`retained_heap` 为 GC 后近似持有堆（含 map/字符串/计数器，约值）。
+
+| 场景 | N | items | Read | Ack | retained_heap |
+|---|---:|---:|---:|---:|---:|
+| active | 1,000 | 1,120 | 310.5 µs | 119.1 µs | ~52 KB |
+| active | 10,000 | 11,020 | 3.33 ms | 1.31 ms | ~1.23 MB |
+| active | 50,000 | 55,020 | 15.39 ms | 4.78 ms | ~5.28 MB |
+| active | 100,000 | 110,020 | 26.27 ms | 8.70 ms | ~10.57 MB |
+| idle | 1,000 | 0 | 12.6 µs | 292 ns | ~140 KB |
+| idle | 10,000 | 0 | 89.5 µs | 250 ns | ~1.22 MB |
+| idle | 50,000 | 0 | 401.4 µs | 208 ns | ~5.27 MB |
+| idle | 100,000 | 0 | 969.0 µs | 417 ns | ~10.54 MB |
+
+日志：`tmp/06a-fix/scale-micro.log`。微测中 active 100k 的约 26 ms 是单核单次内存批次采样/排序并经 `Ack` 处理，不代表数据库落库吞吐，也不代表 10 万真实连接在线容量；active read 仅用于评估核心采集成本。
+
+### 面板只读与限速采样回归
+
+- `UserSpeedSnapshot`/`UserRuntimeSnapshot`/`UserSessions` 读取不消费计数；动态限速测试与 09 队列全部通过。旧 42/alice 与新 99/alice 并存时，当前名称指向 99 的 speed/runtime 只计入 99；unmanaged 同名流量不计入受管客户；无 ID 模式保持旧展示。
+- 认证与真实协议回归：隔离本机 `TestStableIdentityRealVlessRenameRecreate`（TCP）与 `TestStableIdentityRealVlessMultiplexKeepsCarrierAuth`（smux）通过；`go test ./core/... ./service -count=1`、定向 `-race`、`go vet ./core/... ./service`、`git diff --check` 通过。
+
+### 未标记安全回收条件与未测项
+
+- identity/unmanaged/legacy 计数 map 当前不会自动回收，长期多改名/同名重建会增加条目。**可安全回收条件**（尚未实现自动清理）：该键没有仍存活会话（无 future 写入和未关闭路由连接持计数器指针）、当前累计值两方向均等于 ack 水位（无未确认增量）、当前 pending 批次快照不包含该键、且没有正在进行的 `GetStats`/`ReadTrafficBatch`/`Ack` 临界区；满足时可在 `t.access` 内同时删除计数器和对应 ack 水位（未来同键重新从 0 开始不会丢旧量/重复计旧量）。不得删除仍可写入、有未确认字节或仍在 pending snapshot 中的条目；旧 `t.users` 占位也仅在无存活会话且无未确认/历史含义时清理。
+- 未持久化窗口不变：core 只提供内存单调计数与单 pending 批次；进程崩溃/核心重启会丢失尚未确认的字节，窗口 = 最后一次成功 ack 到进程丢失之间的未确认量；06B 需按 10 秒周期提交并确认、失败重试、核心重启前尽量结清。
+- 其余未测/待下游：`service/stats.go` 06B 未接线；`service/config.go`/`inbounds.go` 05 身份快照同步未接线；VMess/Trojan/Shadowsocks multi/Snell/Hysteria/Hysteria2/TUIC 未逐一跑真实握手；连接/IP 计数仍按名字索引待 05/03；5 万/10 万微测只覆盖核心合成原子计数，不含 SQL/落库/真实网络。
+
+---
+
+# 第四轮：修复 06A 引入的 09 读性能回退
+
+- 起点：`0331ee18e43807a7c898b0634e8e127a1da08c09`（干净，不合其他 SHA）。
+- 独立提交：`a7cff64 perf(sessions): index panel traffic by stable id and bound page reads`、本文件所在文档提交。
+- 未碰 `service/stats.go`、未接 06B、未改其他工作树/真实凭据/外联/连接/IP 键；单 pending、读写守恒、无 ID 兼容与 `0331ee1` 复审契约保持。
+
+## 根因与有界修前复现
+
+- 根因：`userTrafficLocked` 为每个受管名称遍历全部 `t.identities`；`UserSpeedSnapshot`（含空参数全量）和 `UserRuntimeSnapshot` 在同一个 `t.access` 临界区逐名调用。100k 受管 × 50 行 = 500 万次比较，全量可能 100 亿次，并长时间阻塞建连/关闭/计数。
+- 修前小样（仅 `n=1000` 合成映射身份，未跑百亿扫描；日志 `tmp/06a-panel/before-small.log`）：
+  - `speed50=493.417µs runtime50=539.458µs full=7.93375ms`（50 行仍逐名扫 1000 个 identity；全量为 100 万元素比较）。
+- 修复后索引与路径：
+  - `identityByID map[uint64]identityBuckets`：与 `loadOrCreateIdentityCounterLocked`/真实建桶同一路径维护；主桶内联存放，改名历史才追加 `extra` 小切片；复用同一对原子 Counter，不增加每字节锁/第二套记账。
+  - `userTrafficLocked(user)`：`registry.Lookup(user)` 或独立 tracker `activeIdentity[user]` O(1) 得到当前稳定 ID，再只汇总该 ID 的改名历史桶；未管/旧名回退只读对应 `unmanaged`/legacy，不扫全体 identity。
+  - 全量 `UserSpeedSnapshot(nil)`：`Registry.ForEachName` 访问当前授权名，O(1) 按 ID 汇总桶（O(当前授权数 + 桶数 + unmanaged/legacy)），不再按名二次扫描；改名旧名聚合到当前名且不重复；当前授权名尚无新连接时由 registry 名称与 ID 桶正确给出零或同 ID 旧存量；registry 切换后旧 ID/未管同名不归给新人。
+  - 独立 tracker 无 registry：仅在无 registry 时维护 `activeIdentity`/`activeNameByID` 回退（真实 Core 有 registry 时保持空，避免额外常驻 map），同名重建替换旧 ID、改名同 ID 合并旧桶并删除旧名映射；旧无 ID 展示兼容。
+  - 明确边界不变：connections/IP/限速键仍按 09 的 name 索引，本任务未扩大到连接/IP/限速键或 05 服务端接线。
+
+## 防退化检查与规模微测
+
+- `TestPanelTrafficMappedRenameHistoryAndRegistrySwitch`：改名同 ID 旧桶计入当前名不重复、授权名登记后尚无新连接时按名/全量正确、registry 切换 42→99 不把旧量算给新人、未管同名分离、批次 ID 归属。
+- `TestPanelNoIdentityModeAndFallbackStillCompatible`：无 ID 旧兼容、独立 tracker 同名重建/改名回退。
+- `TestRoutedSessionUsesSingleCanonicalUserBucket`、`TestTrafficBatchReadRetryAndInterleavedAck`、`TestTrafficBatchCommitAckLostRecoveryContract`、`TestGetStatsToBatchBoundaryConservation` 等前轮守恒/单 pending 测试全部保持通过。
+- `TestPanelTrafficScaleMicro`（`SUI_RUN_SCALE_MICRO=1`，日志 `tmp/06a-panel/after-scale2.log`）：用 `loadOrCreateIdentityCounterLocked` 真实建桶路径 + registry 映射构建 1k/10k/50k/100k 受管身份（每 10 个含一条改名旧桶），另含 N/10 unmanaged 和 10 个 inbound/outbound tag；每次逐项断言 50 行 speed/runtime、全量 speed、批次条目数与 Ack 非空且值精确相等（active 值：主桶 10/20，改名旧桶额外 5/7，unmanaged 3/4）。结果如下（Apple M5 Pro darwin/arm64 go1.27.3；仅合成原子计数，不是真实连接/落库吞吐）：
+
+| N | 50 行 speed | 50 行 runtime | 全量 speed | 批次 Read | 批次 Ack | 批次条目 | 持有堆~ |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 30.1 µs | 15.0 µs | 130.8 µs | 205.1 µs | 95.5 µs | 1,220 | 444 KB |
+| 10,000 | 12.7 µs | 12.4 µs | 1.41 ms | 2.39 ms | 711 µs | 12,020 | 4.06 MB |
+| 50,000 | 17.2 µs | 17.9 µs | 10.65 ms | 12.54 ms | 4.07 ms | 60,020 | 19.86 MB |
+| 100,000 | 20.8 µs | 16.7 µs | 31.23 ms | 27.54 ms | 10.11 ms | 120,020 | 39.33 MB |
+
+  - 对比修前小样（n=1000）：50 行 speed 493 µs → 30 µs，runtime 539 µs → 15 µs，全量 7.93 ms → 0.13 ms；50 行随 N 基本持平（仅随 50 个目标及改名历史增长），全量线性增长。
+  - 批次规模微测夹具也改为同一真实建桶路径 + registry 映射（此前未建 map），更新后 active/idle 100k：Read 24.9/1.85 ms、Ack 7.70 ms/500 ns、持有堆约 31.9/32.1 MB；旧微测 10.57 MB 不包含本次 fixture 的 registry 映射、identityByID 索引、t.users 占位与改名历史，不能直接相减当作单索引开销。
+  - **锁影响口径**：`UserSpeedSnapshot`/`UserRuntimeSnapshot`/`fullUserTrafficLocked` 在 `t.access` 内完成，表中耗时即锁持有上限；全量 100k 约 31 ms 且同时持 registry 读锁（`Registry.Replace` 会等待），50 行约 12–30 µs；批次 Read 的耗时含锁外排序，锁内时间是其上限，Ack 约 95 µs–10 ms。每字节写入仍仅原子计数、不拿锁。
+  - **新增内存口径**：`identityByID` 每受管 ID 一个 map 项（内联首桶 `identityBuckets`，改名额外切片才追加），不复制 Counter；registry 当前快照增加 O(当前授权名) 反向遍历能力但不新增 byID map；真实 Core 有 registry 时不再写 `activeIdentity` fallback map。上表持有堆含 tracker 全部计数/映射、registry 映射、t.users 占位、改名历史与 unmanaged 桶。
+
+## 复核命令
+
+- `go test ./core/... ./service -count=1 -timeout 240s`：通过。
+- `go test ./core -run 'TestPanel|TestTrafficBatch|TestGetStatsToBatch|TestStableIdentity|TestSessionTracker|TestUserSpeedSnapshot|TestSetUserRates|TestIPKey|TestUserSessionPageAllocation' -count=1 -race -timeout 240s`：通过。
+- `go test ./core -run 'TestStableIdentityRealVless' -count=1 -v`：真实本机 VLESS TCP 与 smux 多路复用通过。
+- `go test ./service -run 'TestDynamicLimit|TestSessionIndexService' -count=1 -v`：动态限速与 09 真实 SOCKS 会话/踢人回归通过。
+- `go vet ./core/... ./service`、`git diff --check`：通过。
+
+## 剩余边界
+
+- 本轮只修 09 面板读性能与稳定 ID 桶定位；连接/IP/限速键仍按 name 索引，全协议身份真实握手、05 身份快照服务端接线、06B 持久化批次落库仍未接（不宣称 06 全链路通过）。
+- 全量 speed 在 100k 合成规模约 31 ms 线性扫描并持 tracker/registry 读锁，这是当前单锁设计代价；50 行页读已与总身份数脱钩。若后续全量快照在更大规模成为瓶颈，可评估分片/增量视图，但本任务不扩范围。
+- 规模数据均为合成原子计数微测，不代表真实 10 万连接、落库吞吐或 SQL 性能；未跑真实大连接/外联。

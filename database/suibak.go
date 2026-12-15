@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +56,7 @@ type BackupManifest struct {
 	Format        string            `json:"format"`
 	FormatVersion int               `json:"formatVersion"`
 	SchemaVersion string            `json:"schemaVersion"`
+	SchemaLayout  string            `json:"schemaLayout,omitempty"`
 	DBType        string            `json:"dbType"`
 	CreatedAt     string            `json:"createdAt"`
 	Excluded      []string          `json:"excluded,omitempty"`
@@ -170,14 +172,26 @@ func BuildBackup(w io.Writer, exclude string) (BackupManifest, error) {
 // handle. Cross-database migration and tests use it on isolated source handles
 // without touching the globally configured database.
 func BuildBackupFromDB(db *gorm.DB, dbType, exclude string, w io.Writer) (BackupManifest, error) {
+	return buildBackupFromDBTypes(db, dbType, dbType, exclude, w)
+}
+
+func buildBackupFromDBTypes(db *gorm.DB, snapshotType, manifestDBType, exclude string, w io.Writer) (BackupManifest, error) {
 	specs, err := backupTableSpecs(db)
 	if err != nil {
 		return BackupManifest{}, err
 	}
 	excluded := parseBackupExclude(exclude, specs)
+	excludedNames := make([]string, 0, len(excluded))
+	for name := range excluded {
+		excludedNames = append(excludedNames, name)
+	}
+	sort.Strings(excludedNames)
+	if err := validateCurrentBackupExclusions(excludedNames); err != nil {
+		return BackupManifest{}, err
+	}
 	var manifest BackupManifest
-	if err := withBackupSnapshot(dbType, db, func(tx *gorm.DB) error {
-		m, err := buildBackupWithTx(tx, dbType, specs, excluded, w)
+	if err := withBackupSnapshot(snapshotType, db, func(tx *gorm.DB) error {
+		m, err := buildBackupWithTxManifest(tx, manifestDBType, specs, excluded, w)
 		if err != nil {
 			return err
 		}
@@ -193,6 +207,10 @@ func BuildBackupFromDB(db *gorm.DB, dbType, exclude string, w io.Writer) (Backup
 // through tx. Restore uses it inside its own locked transaction so the safety
 // backup and the data being replaced share one consistency boundary.
 func buildBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec, excluded map[string]bool, w io.Writer) (BackupManifest, error) {
+	return buildBackupWithTxManifest(tx, dbType, specs, excluded, w)
+}
+
+func buildBackupWithTxManifest(tx *gorm.DB, manifestDBType string, specs []backupTableSpec, excluded map[string]bool, w io.Writer) (BackupManifest, error) {
 	payload, err := os.CreateTemp("", "s-ui-backup-*.payload")
 	if err != nil {
 		return BackupManifest{}, err
@@ -230,7 +248,8 @@ func buildBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec, excl
 		Format:        suibakFormat,
 		FormatVersion: suibakFormatVersion,
 		SchemaVersion: config.GetVersion(),
-		DBType:        dbType,
+		SchemaLayout:  currentBackupLayout,
+		DBType:        manifestDBType,
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 		Tables:        make([]BackupTableInfo, 0, len(specs)),
 		PayloadSHA256: hex.EncodeToString(hasher.Sum(nil)),
@@ -630,6 +649,11 @@ func CheckRestoreCompatibility(manifest *BackupManifest) error {
 }
 
 func validateManifestTables(manifest *BackupManifest, specs []backupTableSpec) (map[string]backupTableSpec, error) {
+	specByName, _, err := validateManifestTablesWithLayout(manifest, specs)
+	return specByName, err
+}
+
+func validateManifestTablesWithLayout(manifest *BackupManifest, specs []backupTableSpec) (map[string]backupTableSpec, *backupLayout, error) {
 	specByName := make(map[string]backupTableSpec, len(specs))
 	for _, s := range specs {
 		specByName[s.name] = s
@@ -637,39 +661,34 @@ func validateManifestTables(manifest *BackupManifest, specs []backupTableSpec) (
 	excluded := make(map[string]bool, len(manifest.Excluded))
 	for _, name := range manifest.Excluded {
 		if _, ok := specByName[name]; !ok {
-			return nil, fmt.Errorf("backup excludes unknown table %q", name)
+			return nil, nil, fmt.Errorf("backup excludes unknown table %q", name)
 		}
 		if excluded[name] {
-			return nil, fmt.Errorf("backup excludes table %q twice", name)
+			return nil, nil, fmt.Errorf("backup excludes table %q twice", name)
 		}
 		excluded[name] = true
 	}
 	included := make(map[string]bool, len(manifest.Tables))
 	for _, table := range manifest.Tables {
 		if _, ok := specByName[table.Name]; !ok {
-			return nil, fmt.Errorf("backup contains unknown table %q", table.Name)
+			return nil, nil, fmt.Errorf("backup contains unknown table %q", table.Name)
 		}
 		if included[table.Name] {
-			return nil, fmt.Errorf("backup lists table %q twice", table.Name)
+			return nil, nil, fmt.Errorf("backup lists table %q twice", table.Name)
 		}
 		if excluded[table.Name] {
-			return nil, fmt.Errorf("backup table %q is both included and excluded", table.Name)
+			return nil, nil, fmt.Errorf("backup table %q is both included and excluded", table.Name)
 		}
 		if table.Rows < 0 {
-			return nil, fmt.Errorf("backup lists a negative row count for %q", table.Name)
+			return nil, nil, fmt.Errorf("backup lists a negative row count for %q", table.Name)
 		}
 		included[table.Name] = true
 	}
-	var missing []string
-	for _, spec := range specs {
-		if !included[spec.name] && !excluded[spec.name] {
-			missing = append(missing, spec.name)
-		}
+	layout, err := resolveBackupLayout(manifest, specs)
+	if err != nil {
+		return nil, nil, err
 	}
-	if len(missing) > 0 {
-		return nil, fmt.Errorf("backup manifest is missing tables: %s", strings.Join(missing, ", "))
-	}
-	return specByName, nil
+	return specByName, layout, nil
 }
 
 // InspectBackup validates the whole .suibak stream: header, manifest, payload
@@ -814,6 +833,11 @@ func quoteIdentifier(name string) string {
 // are blocked between the safety backup and the switch. Nil in production.
 var afterSafetyBackupHook func()
 
+// RestoreBeforeOpenHook is a test seam invoked immediately before a restore
+// reopens the backup file (after validation/confirmation), to inject a
+// post-validation file swap or payload rewrite in tests. Nil in production.
+var RestoreBeforeOpenHook func(path string)
+
 // MigrationCommitHook is a test seam for controlled cross-database migration:
 // it runs after all target validations but before the target transaction
 // commits, so an injected error proves rollback leaves source/target intact.
@@ -838,11 +862,23 @@ func RestoreBackup(path string) (RestoreResult, error) {
 	if err := CheckRestoreCompatibility(manifest); err != nil {
 		return RestoreResult{}, err
 	}
-	safety, err := restoreBackupInTransaction(path, manifest)
+	db := GetDB()
+	specs, err := backupTableSpecs(db)
 	if err != nil {
-		return RestoreResult{Manifest: *manifest, SafetyBackup: safety}, err
+		return RestoreResult{}, err
 	}
-	return RestoreResult{Manifest: *manifest, SafetyBackup: safety}, nil
+	normPath, normManifest, cleanup, err := normalizeLegacyBackup(path, manifest, specs)
+	if err != nil {
+		return RestoreResult{Manifest: *manifest}, err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	safety, err := restoreBackupInTransaction(normPath, normManifest)
+	if err != nil {
+		return RestoreResult{Manifest: *normManifest, SafetyBackup: safety}, err
+	}
+	return RestoreResult{Manifest: *normManifest, SafetyBackup: safety}, nil
 }
 
 func writeSafetyBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec) (string, error) {
@@ -910,11 +946,17 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		expected[t.Name] = t.Rows
 	}
 
-	f, _, payloadReader, err := openBackupPayload(path)
+	if RestoreBeforeOpenHook != nil {
+		RestoreBeforeOpenHook(path)
+	}
+	f, openedManifest, payloadReader, err := openBackupPayload(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	if manifest == nil || !reflect.DeepEqual(*openedManifest, *manifest) {
+		return "", errors.New("backup file changed after confirmation; refusing to restore")
+	}
 
 	tx := db.Begin()
 	if tx.Error != nil {
@@ -929,6 +971,11 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 	if targetType == config.DBPostgres {
 		if err := tx.Exec("SET LOCAL search_path TO public").Error; err != nil {
 			return "", fmt.Errorf("setting target search_path: %w", err)
+		}
+	}
+	if !prepareSchema {
+		if err := verifyRestoreTargetSchema(tx, specs); err != nil {
+			return "", err
 		}
 	}
 	if preSwitchVerify != nil {
@@ -1000,7 +1047,10 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		}
 	}
 
-	gz, err := gzip.NewReader(payloadReader)
+	counting := &countingReader{r: payloadReader}
+	hasher := sha256.New()
+	tee := io.TeeReader(counting, hasher)
+	gz, err := gzip.NewReader(tee)
 	if err != nil {
 		return safetyPath, fmt.Errorf("backup payload is corrupt: %w", err)
 	}
@@ -1040,6 +1090,15 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 	}
 	if err := gz.Close(); err != nil {
 		return safetyPath, fmt.Errorf("backup payload is corrupt: %w", err)
+	}
+	if _, err := io.Copy(io.Discard, tee); err != nil {
+		return safetyPath, fmt.Errorf("backup payload is corrupt: %w", err)
+	}
+	if counting.n != manifest.PayloadBytes {
+		return safetyPath, fmt.Errorf("backup payload size %d does not match confirmed manifest %d; backup file changed after confirmation", counting.n, manifest.PayloadBytes)
+	}
+	if hex.EncodeToString(hasher.Sum(nil)) != manifest.PayloadSHA256 {
+		return safetyPath, errors.New("backup payload checksum does not match confirmed manifest; backup file changed after confirmation")
 	}
 	for name, want := range expected {
 		if imported[name] != want {

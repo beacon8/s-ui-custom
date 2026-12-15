@@ -66,6 +66,11 @@ func makeRelayClient(t *testing.T, name string, inbounds []*model.Inbound) *mode
 	if err := database.GetDB().Create(client).Error; err != nil {
 		t.Fatal(err)
 	}
+	for pos, inbound := range inbounds {
+		if err := database.GetDB().Create(&model.ClientInbound{ClientId: client.Id, InboundId: inbound.Id, Position: pos}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	return client
 }
 
@@ -201,6 +206,9 @@ func TestRelayAssignmentScopesGroupAndKeepsOtherInboundsIndependent(t *testing.T
 	if err := database.GetDB().Model(&model.Client{}).Where("id = ?", f.a1.Id).Updates(map[string]any{
 		"links": linksJSON, "inbounds": inboundsJSON,
 	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.GetDB().Create(&model.ClientInbound{ClientId: f.a1.Id, InboundId: f.jp.Id, Position: 1}).Error; err != nil {
 		t.Fatal(err)
 	}
 	f.a1.Links = linksJSON

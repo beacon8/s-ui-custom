@@ -80,6 +80,7 @@ type block struct {
 type Registry struct {
 	access  sync.Mutex
 	sources map[string]*entry
+	byUser  map[string]map[string]struct{}
 	blocked map[string]*block
 	swept   time.Time
 }
@@ -87,8 +88,48 @@ type Registry struct {
 func NewRegistry() *Registry {
 	return &Registry{
 		sources: make(map[string]*entry),
+		byUser:  make(map[string]map[string]struct{}),
 		blocked: make(map[string]*block),
 	}
+}
+
+// setEntryUserLocked moves source to user in the per-user index. The caller
+// must hold access.
+func (r *Registry) setEntryUserLocked(e *entry, source, user string) {
+	if e.user == user {
+		return
+	}
+	if e.user != "" {
+		if set := r.byUser[e.user]; set != nil {
+			delete(set, source)
+			if len(set) == 0 {
+				delete(r.byUser, e.user)
+			}
+		}
+	}
+	e.user = user
+	if user == "" {
+		return
+	}
+	set := r.byUser[user]
+	if set == nil {
+		set = make(map[string]struct{})
+		r.byUser[user] = set
+	}
+	set[source] = struct{}{}
+}
+
+// removeSourceLocked forgets one source and its user index entry in one step.
+func (r *Registry) removeSourceLocked(source string, e *entry) {
+	if e != nil && e.user != "" {
+		if set := r.byUser[e.user]; set != nil {
+			delete(set, source)
+			if len(set) == 0 {
+				delete(r.byUser, e.user)
+			}
+		}
+	}
+	delete(r.sources, source)
 }
 
 func (r *Registry) load(source string) *entry {
@@ -111,7 +152,7 @@ func (r *Registry) sweep(now time.Time) {
 	r.swept = now
 	for source, e := range r.sources {
 		if now.Sub(e.lastSeen) > idleTimeout {
-			delete(r.sources, source)
+			r.removeSourceLocked(source, e)
 		}
 	}
 	for source, b := range r.blocked {
@@ -131,7 +172,7 @@ func (r *Registry) Bind(user string, source string) {
 	defer r.access.Unlock()
 	e := r.load(source)
 	if user != "" {
-		e.user = user
+		r.setEntryUserLocked(e, source, user)
 	}
 }
 
@@ -152,7 +193,7 @@ func (r *Registry) Untrack(source string) {
 	}
 	r.access.Lock()
 	defer r.access.Unlock()
-	delete(r.sources, source)
+	r.removeSourceLocked(source, r.sources[source])
 	delete(r.blocked, source)
 }
 
@@ -192,7 +233,7 @@ func (r *Registry) CloseUsers(keep map[string]struct{}) int {
 	cut := 0
 	for source, e := range r.sources {
 		if now.Sub(e.lastSeen) > idleTimeout {
-			delete(r.sources, source)
+			r.removeSourceLocked(source, e)
 			delete(r.blocked, source)
 			continue
 		}
@@ -206,7 +247,7 @@ func (r *Registry) CloseUsers(keep map[string]struct{}) int {
 		cut++
 		if e.closer != nil {
 			closers = append(closers, pending{source, e.closer, block{at: now}})
-			delete(r.sources, source)
+			r.removeSourceLocked(source, e)
 			delete(r.blocked, source)
 			continue
 		}
@@ -261,13 +302,20 @@ func (r *Registry) KickUserSessions(user string) int {
 	r.access.Lock()
 	var closers []pending
 	kicked := 0
-	for source, e := range r.sources {
-		if e.user != user {
+	// Only this user's sources are visited; other users are never touched.
+	indexed := r.byUser[user]
+	sources := make([]string, 0, len(indexed))
+	for source := range indexed {
+		sources = append(sources, source)
+	}
+	for _, source := range sources {
+		e := r.sources[source]
+		if e == nil || e.user != user {
 			continue
 		}
 		kicked++
 		if e.closer != nil {
-			delete(r.sources, source)
+			r.removeSourceLocked(source, e)
 			delete(r.blocked, source)
 			closers = append(closers, pending{source, e.closer, block{at: now, kick: true}})
 			continue

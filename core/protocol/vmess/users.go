@@ -1,6 +1,7 @@
 package vmess
 
 import (
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/option"
@@ -8,8 +9,8 @@ import (
 )
 
 func (h *Inbound) UpdateUsers(users []option.VMessUser) error {
-	return h.service.UpdateUsers(common.Map(users, func(it option.VMessUser) string {
-		return it.Name
+	return h.service.UpdateUsers(common.Map(users, func(it option.VMessUser) identity.Principal {
+		return h.identities.Principal(it.Name)
 	}), common.Map(users, func(it option.VMessUser) string {
 		return it.UUID
 	}), common.Map(users, func(it option.VMessUser) int {

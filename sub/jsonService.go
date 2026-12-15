@@ -63,19 +63,44 @@ func (j *JsonService) GetJson(subId string, format string) (*string, []string, e
 // tags are made unique across all members before the default selector groups
 // are added.
 func (j *JsonService) GetJsonForClients(clients []*model.Client, inbounds [][]*model.Inbound, headers []string) (*string, []string, error) {
+	return j.getJsonForClientsWithEnv(nil, clients, inbounds, headers)
+}
+
+func (j *JsonService) getJsonForClientsWithEnv(env *subscriptionRenderEnv, clients []*model.Client, inbounds [][]*model.Inbound, headers []string) (*string, []string, error) {
+	var settings *service.SubscriptionSettingsSnapshot
+	if env != nil && env.settings != nil {
+		settings = env.settings
+	} else {
+		loaded, err := service.LoadSubscriptionSettingsSnapshot(database.GetDB())
+		if err != nil {
+			return nil, nil, err
+		}
+		settings = loaded
+	}
+	memo := (*externalMemo)(nil)
+	if env != nil {
+		memo = env.memo
+	} else {
+		memo = newExternalMemo()
+	}
+
 	var jsonConfig map[string]interface{}
 	var outbounds []map[string]interface{}
 	var outTags []string
 	takenTags := make(map[string]bool)
 
 	for i, client := range clients {
-		clientOutbounds, clientTags, err := j.getOutboundsShared(client.Config, inbounds[i], nodeRemark(&j.SettingService, client), takenTags)
+		clientRemark := ""
+		if settings.RemarkPrefix {
+			clientRemark = client.Remark
+		}
+		clientOutbounds, clientTags, err := j.getOutboundsShared(client.Config, inbounds[i], clientRemark, takenTags)
 		if err != nil {
 			return nil, nil, err
 		}
 		outbounds = append(outbounds, *clientOutbounds...)
 		outTags = append(outTags, *clientTags...)
-		extOutbounds, extTags := j.LinkService.GetExternalOutbounds(&client.Links)
+		extOutbounds, extTags := j.LinkService.getExternalOutboundsWithMemo(&client.Links, false, memo)
 		for n, tag := range extTags {
 			unique := uniqueOutboundTag(tag, takenTags)
 			takenTags[unique] = true
@@ -91,7 +116,7 @@ func (j *JsonService) GetJsonForClients(clients []*model.Client, inbounds [][]*m
 		return nil, nil, err
 	}
 	jsonConfig["outbounds"] = outbounds
-	if err := j.addOthers(&jsonConfig); err != nil {
+	if err := j.addOthersWithExt(&jsonConfig, settings.JsonExt); err != nil {
 		return nil, nil, err
 	}
 
@@ -103,15 +128,18 @@ func (j *JsonService) GetJsonForClients(clients []*model.Client, inbounds [][]*m
 	return &resultStr, headers, nil
 }
 
-// GetClientInbounds loads the enabled inbounds bound to one client.
+// GetClientInbounds loads the enabled inbounds bound to one client from the
+// ordered 02A relation projection (position order, TLS included). The legacy
+// clients.inbounds JSON column is not authoritative.
 func GetClientInbounds(client *model.Client) ([]*model.Inbound, error) {
-	var clientInbounds []uint
-	if err := json.Unmarshal(client.Inbounds, &clientInbounds); err != nil {
+	if client == nil || client.Id == 0 {
+		return nil, nil
+	}
+	projection, err := service.LoadClientInboundProjection(database.GetDB(), []uint{client.Id})
+	if err != nil {
 		return nil, err
 	}
-	var inbounds []*model.Inbound
-	err := database.GetDB().Model(model.Inbound{}).Preload("Tls").Where("id in ? AND enable = ?", clientInbounds, true).Find(&inbounds).Error
-	return inbounds, err
+	return projection[client.Id], nil
 }
 
 // uniqueOutboundTag keeps a name as the operator wrote it, falling back to a
@@ -148,6 +176,13 @@ func (j *JsonService) getData(subId string) (*model.Client, []*model.Inbound, er
 	if legacySubscriptionBlocked(client) {
 		return nil, nil, common.NewError("this client uses a protected subscription link")
 	}
+	if service.SubscriptionClientExpired(client, subscriptionNowUnix()) {
+		return nil, nil, common.NewError("this client subscription has expired")
+	}
+	// JSON/Clash only consume external/sub links from client.Links; strip any
+	// residual legacy local entries and rely on the ordered relation projection
+	// for outbounds.
+	client.Links = service.SubscriptionExternalLinksJSON(client)
 	inbounds, err := GetClientInbounds(client)
 	if err != nil {
 		return nil, nil, err
@@ -333,6 +368,14 @@ func (j *JsonService) addDefaultOutbounds(outbounds *[]map[string]interface{}, o
 }
 
 func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
+	othersStr, err := j.SettingService.GetSubJsonExt()
+	if err != nil {
+		return err
+	}
+	return j.addOthersWithExt(jsonConfig, othersStr)
+}
+
+func (j *JsonService) addOthersWithExt(jsonConfig *map[string]interface{}, othersStr string) error {
 	// Default routing rules, used only when the template doesn't define its own.
 	// When the template provides `rules`, they are used verbatim so the user has
 	// full control over ordering (e.g. rules before sniff) and which rules exist.
@@ -357,16 +400,12 @@ func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
 		"rules":                 defaultRules,
 	}
 
-	othersStr, err := j.SettingService.GetSubJsonExt()
-	if err != nil {
-		return err
-	}
 	if len(othersStr) == 0 {
 		(*jsonConfig)["route"] = route
 		return nil
 	}
 	var othersJson map[string]interface{}
-	err = json.Unmarshal([]byte(othersStr), &othersJson)
+	err := json.Unmarshal([]byte(othersStr), &othersJson)
 	if err != nil {
 		return err
 	}
