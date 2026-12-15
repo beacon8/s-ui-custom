@@ -567,3 +567,103 @@ closedAll, _ := svc.CloseClientSessions(42)
 - 05 未改业务/放行接线；06B 持久结算、04 API/前端仍未接入。`RevokeClientSessions` 只关闭路由会话和 ID-indexed 协议载体，不修改认证表。
 - AnyTLS 若需稳定 ID 撤权，需后续在认证层将凭据固定为 `Principal` 并嵌入上下文；当前只有 legacy 按名兼容。外部代理/Relay 仍为 unmanaged。
 - 多路复用/QUIC 载体关闭仅关闭载体本身；连接/IP/限速键仍按 name；QUIC 无法定位地址与无退出清理边界、其余协议真实握手、大规模真实并发与落库吞吐均未在本轮覆盖。
+
+---
+
+# 第八轮：VLESS 入站认证代际、迟到登记同步判据与按入站精准撤旧
+
+## 起点与提交
+
+- 起点：`b35365c20385e3923bf56d93bf1a2b72f6a9fde7`（干净；未合并任何其他 SHA、未切树、未动 main/推送/发布/版本）。
+- 独立分项提交：
+  - `e4419442043d0de079310fff9fcc6fd3841edf81` `feat(identity): add opaque process-local auth generation token`
+  - `af5f5cb551383d8184455b8ff8e0d6372d1ddc99` `feat(sessions): index carriers and routed sessions by auth generation`
+  - `767ac54e003d5c5e0fc5dbfd9f24b37c19d99df1` `feat(vless): bind inbound auth generations and revoke stale credentials after switch`
+  - 本文件所在文档提交。
+- 本轮仅改：`core/identity/`（Principal 内部字段与代际辅助）、`core/usersession/`、`core/protocol/vless/`、`core/inbound_users.go`、`core/tracker_session.go` 必要窄入口、专属新增测试、`docs/100k-sessions.md`。未改 service/05、计费批次、依赖缓存/版本、其他协议或已有测试；旧低层认证更新测试和旧 05 行为保留到下一轮 05 显式调用新入口。
+
+## 1. 不可伪造的进程内认证代际（`core/identity`）
+
+- `Principal` 新增不可导出的 `authGen *AuthGeneration` 内部字段；`AuthGeneration` 字段全部不可导出，只能由协议认证表通过 `identity.NewAuthGeneration(inbound)` 分配，按**指针身份**做进程内比较，客户端不能从显示名、UUID、JSON 或协议报文构造/推导。
+- 辅助签名：
+  - `func NewAuthGeneration(inbound string) *AuthGeneration`
+  - `func (g *AuthGeneration) Retire() bool`（CAS 首次有效→失效返回 true，重复 false）
+  - `func (g *AuthGeneration) Retired() bool` / `Inbound() string`
+  - `func (p Principal) WithAuthGeneration(gen *AuthGeneration) Principal`
+  - `func (p Principal) AuthGeneration() *AuthGeneration` / `AuthInbound() string`
+  - `func (p Principal) AuthValidForInbound(inbound string) bool`
+  - `func (p Principal) String() string`
+- 可见性与兼容：`Principal` 的 JSON 仅保留既有 `clientId/name`（`Index` 仍 `json:"-"`），代际字段不序列化、不进 `SessionInfo`/日志/面板/审计/数据库/计费键/事件；`String()` 只输出 `principal{id=...,name=...}`。无代际的旧 `Principal`（其他协议/原测试）仍 `AuthValidForInbound` 为 true，原稳定 ID 读写契约与计费键不变（`identity/auth_generation_test.go` 验证 JSON、格式化、retire 唯一性及旧 principal 兼容）。
+
+## 2. VLESS 有效认证快照与代际滚动规则（`core/protocol/vless`）
+
+- 上游 `sing-vmess/vless.Service` 的 `userMap/userFlow` 在 `UpdateUsers` 中无同步整体赋值，也不携带逐凭据代际；为满足并发更新/撤权与迟到登记同步判据且不改依赖缓存，本地 `core/protocol/vless/service.go` 用既有导出协议片段实现相同 VLESS 线协议行为（`ReadRequest`/`NewVisionConn`/`vmess.HandleMuxConnection`、同样的 `serverConn`/`serverPacketConn`、相同错误文案与 UDP/TCP/legacy mux/vision 流程），并把认证表改为**不可变快照 + 原子发布**：
+  - `service.UpdateUsers(users []option.VLESSUser) error` 在内存中构建下一份有效表；`authenticated` 查表只做一次原子指针读取，网络 `ReadRequest`/路由/关闭都不持认证状态锁。
+  - 有效认证内容按实际协议语义：
+    - UUID 用与上游相同的 `uuid.FromString(user.UUID)`，解析失败回退 `uuid.NewV5(uuid.Nil, user.UUID)`；等价大小写规范化后同一 `[16]byte` 键视为同一凭据。
+    - 重复 UUID 的 `userMap` 后项覆盖前项；`userFlow` 按 `Principal` 后项覆盖，再取 `userFlow[userMap[uuid]]` 作为该 UUID 的有效 flow（与上游逐行语义一致）。
+    - 代际复用键为该有效 UUID 的 `(ClientID, flow)`；**显示名不是凭据**，不改 `(ClientID, flow)` 的重命名复用同一 token（旧载体保留捕获的旧名，新连接捕获新名，计费仍按同一稳定 ID）。UUID 变更/删除后重加、flow 变更、同 UUID 改绑不同 ClientID 均分配新 token 指针。
+    - 相同实际认证内容重下发、列表重排、无关客户端更新、重试：未变化的 UUID 复用原 token；无关客户仅其变化条目分配新 token；不滚动全员。
+    - A→B→A、删后重加：只有连续有效表中同一 UUID 且 `(ClientID, flow)` 相同且旧 token 未失效才复用；已撤 token 永不复活，重加必得新指针。
+  - `retireInvalidGenerations() []*identity.AuthGeneration`：在状态锁内把 `known` 中不属于当前有效表任何条目的 token 永久 `Retire()`，仅首次失效返回；当前有效 token 永不 retire；重复调用为空。`UpdateUsers` 先完整构建/校验后一次替换 `active/known/snapshot`，失败/解码错误不会发布部分状态；旧低层测试只调用 `UpdateInboundUsers` 不调用显式撤权入口时旧 token 仍保持有效，维持旧 05 行为。
+- 协议入口接线（`vless/inbound.go`、`vless/users.go`）：
+  - 认证后的连接/数据报在 `newConnectionEx`/`newPacketConnectionEx` 首先检查 `principal.AuthValidForInbound(h.Tag())`，失效代际连接在其进入路由前关闭；mux 载体 `TrackIdentity` 返回 0（竞态退役）也立即关闭、不注册。
+  - 实现 `usersession.AuthGenerationRevoker`：
+    - `func (h *Inbound) RetireInvalidAuth() []*identity.AuthGeneration`
+    - `func (h *Inbound) CloseRetiredAuthCarriers(generations []*identity.AuthGeneration) int`
+  - `Inbound.UpdateUsers` 保持签名，直接调用本地 `service.UpdateUsers`；`NewInbound` 初始化同一服务。
+
+## 3. 载体/路由会话代际索引与同步判据
+
+- `core/usersession`：
+  - 新增 `AuthGenerationRevoker` 接口；`Registry` 增加 `byAuthGen map[*identity.AuthGeneration]map[string]struct{}` 与 entry 的 `authGen` 字段，`setEntryIdentityLocked` 统一维护 user/client/authGen 索引，清理/复用/关闭按名按 ID 路径都同步清索引。
+  - `TrackIdentity` 在 `r.access` 锁内检查 `principal.AuthValidForInbound(...)`，已失效代际返回 0 拒绝登记；`BindIdentity` 同样在锁内拒绝失效代际。
+  - `func (r *Registry) CloseAuthGenerations(generations []*identity.AuthGeneration) int`：只按 `byAuthGen` 精确取失效代际的条目，锁内摘除、锁外执行 closer；当前代际（包括同一 ID 新凭据、另一入站、同名新 ID、unmanaged）不动；重复调用 0；`ErrNotClosed` 兜底沿用 token 保护，不封禁同 source 的新代际。
+  - 同步判据：先 `Retire` token，再调用 `CloseAuthGenerations`；登记与关闭共用同一把 registry 锁，旧代际若抢在退役前登记会被随后关闭，若在退役后登记则检查返回 0；旧 closer 在锁外阻塞不阻止新代际登记（`core/usersession/auth_generation_test.go` 可控阻塞 closer 屏障验证，无 sleep）。
+- `core/tracker_session.go`：
+  - `Session` 增加不可导出 `authGen`，`SessionTracker` 增加 `authSessions map[*identity.AuthGeneration]map[uint64]*Session` 索引，`removeSessionLocked` 同步清理。
+  - `newSessionWithContext` 在构造前和持 `t.access` 锁内都检查 `principal.AuthValidForInbound(metadata.Inbound)`；失效代际不创建会话/计数，`RoutedConnection`/`RoutedPacketConnection` 关闭底层连接，撤权后迟到 TCP/UDP 登记及迟到流量均不进入记账。
+  - `func (t *SessionTracker) CloseByAuthGenerations(generations []*identity.AuthGeneration) int`：只按 `authSessions` 精确关闭指定失效代际的旧路由会话，锁内移除、锁外 closer；其他代际、其他入站、无关长连接、unmanaged 不动；重复调用 0；旧会话关闭余量按原稳定 ID 计数守恒（`core/tracker_auth_generation_test.go` 验证精确 42/77/unmanaged 守恒、迟到 TCP/UDP 拒绝、阻塞 closer 屏障下并发登记/关闭，无 sleep）。
+
+## 4. 供 05 调用的窄入口与调用时序（`core/inbound_users.go`）
+
+- 新增导出签名：
+  ```go
+  type InboundAuthRevokeResult struct {
+      Supported bool
+      Carriers  int
+      Sessions  int
+  }
+  func (c *Core) RevokeInvalidInboundAuth(tag string) (InboundAuthRevokeResult, error)
+  ```
+- 行为：`c.running()` 失败返回错误；inbound 不存在或协议未实现 `usersession.AuthGenerationRevoker` 时返回 `Supported:false`、`nil`（不按名/ID 兜底误踢）；VLESS 支持时严格按顺序：`RetireInvalidAuth()` 退役失效 token → `box.SessionTracker().CloseByAuthGenerations(gens)` 关闭旧路由会话 → `CloseRetiredAuthCarriers(gens)` 关闭旧协议载体。token 退役先于两次关闭扫描且登记检查在锁内，迟到认证/登记无法穿透；关闭动作在锁外。重复调用返回 `Supported:true, Carriers:0, Sessions:0`。
+- **05 调用时序**（下一轮 apply 显式接线；本轮 service/05 未改）：
+  ```go
+  handled, err := corePtr.UpdateInboundUsers(item.Config)
+  if err == nil && handled {
+      result, revokeErr := corePtr.RevokeInvalidInboundAuth(item.Tag)
+      // result.Supported/Carriers/Sessions 用于诊断；revokeErr 仅核心未运行等
+  }
+  ```
+  仅在 `UpdateInboundUsers` 成功（`handled=true, err=nil`）后调用对应入站 `tag`；更新失败不调用新入口且旧认证快照保持原状。本轮只打通 VLESS **原地用户表更新** (`UpdateInboundUsers`) 路径；VLESS 结构重建（`RemoveInbound`/`AddInbound`）、`ReloadConfig`、重启/停用、以及 VMess/Trojan/Shadowsocks multi/TUIC/Hysteria/Hysteria2/AnyTLS/外部协议尚未接代际，`Supported:false`，保留原 05 行为/已知边界，不能用按名或全 ClientID 踢替代，也不声称所有协议完成；05 这些路径的显式接线与精确撤旧另派下一轮。
+
+## 5. 验证：先红后绿、真实回环、屏障与回归
+
+- 修前红灯（临时测试 `TestAuthGenerationRedRotationBoundary`，日志 `tmp/06a-authgen/red-rotation.log`）：同一 ID 轮换凭据后旧 VLESS smux 载体仍能新开流并回显；本轮前行为如 `9cf9e6d` 复核所述。
+- 真实本机回环 VLESS（日志 `tmp/06a-authgen/e2e-real.log`）：
+  - `TestAuthGenerationRealVlessSameIDCredentialRotationKeepsNewCredential`：同一稳定 ID 42、同名 alice 的旧 UUID1 与新 UUID2 在撤旧前均真实建立 smux+TCP 连接；切换后旧凭据不能新建；`RevokeInvalidInboundAuth("vless-a")` 返回 `Carriers=1,Sessions=2`，旧 smux/TCP 连接断开且旧载体不能开新流，新凭据原连接与新流、同 ID 另一入站 `vless-b` 原连接与新流全部保留；重复调用 0；撤旧前后按 ID42 双向计数精确守恒（25/25、30/30、重复后 10/10）。
+  - `TestAuthGenerationRealVlessSmuxAndTCPRotationRevokesOnlyOldCredential`：旧 ID42 旧凭据与同名新 ID99 新凭据、另一入站同 ID42、无关 `bob` ID77、未受管 `ghost` 在执行撤旧前均已有活跃连接；切换 A 用户表后只撤 A 的旧代际：旧 A smux/TCP 断开且不可新开流/旧凭据不可新建，新 A（新 ID99）、B（旧 ID42）、C（同名新 ID99）、bob、ghost 原连接/新流全部保留；重复撤权 0；撤旧前后 ID42/99/77/unmanaged 与双向流量精确守恒（15/15、15/15、5/5、5/5；撤后 30/30、10/10、10/10、10/10）。
+- 可控屏障（无 sleep，阻塞 closer/通道同步，`-race`）：
+  - `core/usersession/auth_generation_test.go`：退役代际只关旧 carrier；旧 closer 阻塞期间旧代际迟到登记返回 0，新代际可在同 source 立即登记且旧回调不干扰；重复关闭 0。
+  - `core/protocol/vless/auth_generation_test.go`：认证完成捕获旧 Principal → 更新认证表（旧表语义仍保留到显式撤权）→ 退役旧 token → 旧 closer 阻塞期间迟到旧登记拒绝、新登记成功；另验证同内容重发/重排/无关更新、UUID 大小写规范化与非法 V5 回退、重复 UUID last-wins/shared-flow、flow/ClientID 变更轮换、A→B→A 与删后重加不复活、并发切换/查表/退役循环无 stale token 逃逸。
+  - `core/tracker_auth_generation_test.go`：只关闭指定旧代际 TCP/UDP 会话；当前新代际、同 ID 另一入站、无关 ID、unmanaged 保留；迟到旧代际 TCP/UDP 不建会话不计量；阻塞旧 closer 期间迟到旧登记拒绝、新代际登记/计费正常；并发登记/退役最终收敛只余新代际；稳定 ID 双向计数守恒。
+- 回归与静态检查：
+  - 红灯/绿灯、`go test ./core/... -count=1`（`tmp/06a-authgen/full-core.log`）、`go test ./core/identity ./core/usersession ./core/protocol/vless -race`（`tmp/06a-authgen/unit-race.log`）、核心定向/全包 `-race`（`tmp/06a-authgen/core-authgen-race.log`、`tmp/06a-authgen/core-full-race.log`）、`go test ./service -count=1`（`tmp/06a-authgen/service-full.log`，含原 VLESS 生命周期/索引回归）均通过。
+  - `go build ./...`、`go vet ./core/... ./service`、`git diff --check`：通过（`tmp/06a-authgen/build-vet-diff.log`）。
+  - 真实回环范围：VLESS TCP + smux；VLESS UDP 数据报为合成 tracker/协议路径覆盖，未做真实 UDP 回环握手；其余协议仅编译回归，未接代际；无 5 万/10 万真实并发或落库吞吐结论。
+
+## 未支持/待下一轮
+
+- 仅 VLESS 原地 `UpdateInboundUsers` 垂直链支持按入站认证代际撤旧；其余协议、QUIC、AnyTLS、外部仅名协议、VLESS 结构重建/重启/`ReloadConfig` 未接；05 生产接线、业务落库和放行未改，下一轮由 apply 按上述签名与调用时序接线并另验。
+- `RevokeInvalidInboundAuth` 的 `Supported:false` 明确暴露未接能力，禁止调用方回退为全局按名/ClientID 踢；旧 05 行为本轮原样保留。
+- 认证代际为进程内指针，不跨进程重启；入站实例移除/重建时的旧实例载体与路由清理沿用现有 `RemoveInbound`/`CloseByInbound*` 行为，不在本轮代际入口范围。
