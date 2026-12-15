@@ -166,8 +166,8 @@ func TestTrafficAccountingRealVlessEndToEndBothBackends(t *testing.T) {
 			t.Fatalf("history rows before settle = %d", statCount)
 		}
 		cp, err := database.LoadTrafficCheckpoint(db, pending1.Instance, false)
-		if err != nil || cp.Exists {
-			t.Fatalf("checkpoint before settle = %+v err=%v", cp, err)
+		if err != nil || !cp.Exists || cp.LastBatchID != 0 || cp.LastDigest != "" || cp.Status != model.TrafficCheckpointActive {
+			t.Fatalf("zero-watermark checkpoint before settle = %+v err=%v", cp, err)
 		}
 
 		// Re-sampling the same pending batch with different options/time reuses

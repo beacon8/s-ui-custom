@@ -407,6 +407,12 @@ func TestTrafficAccountingDurableReplayFailureAndACKLossBothBackends(t *testing.
 		if quarantineCount(t, acc.spool.quarantineDir) != 1 {
 			t.Fatalf("quarantine count = %d, want 1", quarantineCount(t, acc.spool.quarantineDir))
 		}
+		if st, err := acc.ReconciliationStatus(); err != nil || !st.Blocked || st.Reason != "same_id_digest_conflict" {
+			t.Fatalf("reconciliation status after conflict = %+v err=%v", st, err)
+		}
+		if err := acc.ClearTrafficReconciliation("reviewed same-id conflict fixture"); err != nil {
+			t.Fatalf("clear reconciliation after conflict: %v", err)
+		}
 		usage, _ = database.LoadClientUsage(db, []uint{c2.Id})
 		if u := usage[c2.Id]; u.TotalUp != 10 || u.TotalDown != 13 {
 			t.Fatalf("same-id conflict changed usage: %+v", u)
@@ -424,6 +430,9 @@ func TestTrafficAccountingDurableReplayFailureAndACKLossBothBackends(t *testing.
 		_, err = acc.Settle(nil, db)
 		if !errors.As(err, &qerr) || !errors.Is(err, ErrTrafficBatchOrder) {
 			t.Fatalf("gap batch err = %v", err)
+		}
+		if err := acc.ClearTrafficReconciliation("reviewed gap fixture"); err != nil {
+			t.Fatalf("clear reconciliation after gap: %v", err)
 		}
 		usage, _ = database.LoadClientUsage(db, []uint{c1.Id})
 		if u := usage[c1.Id]; u.TotalUp != 15 || u.TotalDown != 26 {
@@ -472,6 +481,9 @@ func TestTrafficAccountingDurableReplayFailureAndACKLossBothBackends(t *testing.
 		}
 		if quarantineCount(t, acc.spool.quarantineDir) != 3 {
 			t.Fatalf("quarantine count after late replay = %d, want 3", quarantineCount(t, acc.spool.quarantineDir))
+		}
+		if err := acc.ClearTrafficReconciliation("reviewed late replay fixture"); err != nil {
+			t.Fatalf("clear reconciliation after late replay: %v", err)
 		}
 		usage, _ = database.LoadClientUsage(db, []uint{c1.Id})
 		if u := usage[c1.Id]; u.TotalUp != 15 || u.TotalDown != 26 {
@@ -719,6 +731,12 @@ func TestTrafficAccountingTargetBoundaryRetireAndRestoreBothBackends(t *testing.
 		if quarantineCount(t, acc.spool.quarantineDir) != 1 {
 			t.Fatalf("target mismatch not quarantined")
 		}
+		if st, err := acc.ReconciliationStatus(); err != nil || !st.Blocked || st.Reason != "target_mismatch" {
+			t.Fatalf("reconciliation status after target mismatch = %+v err=%v", st, err)
+		}
+		if err := acc.ClearTrafficReconciliation("reviewed target mismatch fixture"); err != nil {
+			t.Fatalf("clear reconciliation after target mismatch: %v", err)
+		}
 		otherUsage, _ := database.LoadClientUsage(otherDB, []uint{otherClient.Id})
 		if u := otherUsage[otherClient.Id]; u.TotalUp != 0 || u.TotalDown != 0 {
 			t.Fatalf("pending entry was blindly applied to new target db: %+v", u)
@@ -793,6 +811,14 @@ func TestTrafficAccountingTargetBoundaryRetireAndRestoreBothBackends(t *testing.
 		if err := db2.Where("instance = ?", inst2).Delete(&model.TrafficCheckpoint{}).Error; err != nil {
 			t.Fatal(err)
 		}
+		// Early detection at Sample too (ledger anchor ahead of checkpoint).
+		tracker := newMinimalTracker(t)
+		if _, err := acc2.Sample(tracker, db2, TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}); !errors.Is(err, ErrTrafficRestoredSnapshot) {
+			t.Fatalf("sample after restored snapshot err = %v", err)
+		}
+		if spoolEntryCount(t, acc2) != 0 {
+			t.Fatal("sample after restored snapshot persisted a new entry")
+		}
 		persistSyntheticEntry(t, acc2, trafficSpoolEntry{
 			Instance: inst2, BatchID: 5002, EnableTraffic: false, BucketSeconds: 60,
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c2.Id): 0},
@@ -812,13 +838,8 @@ func TestTrafficAccountingTargetBoundaryRetireAndRestoreBothBackends(t *testing.
 		if u := usage2[c2.Id]; u.TotalUp != 0 || u.TotalDown != 0 {
 			t.Fatalf("restored snapshot entry was applied: %+v", u)
 		}
-		// Early detection at Sample too (ledger ahead of checkpoint).
-		tracker := newMinimalTracker(t)
-		if _, err := acc2.Sample(tracker, db2, TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}); !errors.Is(err, ErrTrafficRestoredSnapshot) {
-			t.Fatalf("sample after restored snapshot err = %v", err)
-		}
-		if spoolEntryCount(t, acc2) != 0 {
-			t.Fatal("sample after restored snapshot persisted a new entry")
+		if err := acc2.ClearTrafficReconciliation("reviewed restored snapshot fixture"); err != nil {
+			t.Fatalf("clear reconciliation after restored snapshot: %v", err)
 		}
 
 		// ---- entry sampled before the installation ever proved a target cannot

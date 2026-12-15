@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -49,6 +50,7 @@ type trafficSpoolEntry struct {
 	BatchID         uint64            `json:"batchId"`
 	BatchDigest     string            `json:"batchDigest"`
 	PreviousKnown   bool              `json:"previousKnown"`
+	PreviousExists  bool              `json:"previousExists,omitempty"`
 	PreviousBatchID uint64            `json:"previousBatchId"`
 	PreviousDigest  string            `json:"previousDigest"`
 	CyclesKnown     bool              `json:"cyclesKnown"`
@@ -68,14 +70,20 @@ type trafficLedgerInstance struct {
 }
 
 type trafficSpoolLedger struct {
-	Version        int                              `json:"version"`
-	InstallationID string                           `json:"installationId"`
-	Target         string                           `json:"target"`
-	LastInstance   string                           `json:"lastInstance,omitempty"`
-	LastBatchID    uint64                           `json:"lastBatchId,omitempty"`
-	LastDigest     string                           `json:"lastDigest,omitempty"`
-	Instances      map[string]trafficLedgerInstance `json:"instances"`
-	Checksum       string                           `json:"checksum"`
+	Version         int                              `json:"version"`
+	InstallationID  string                           `json:"installationId"`
+	Target          string                           `json:"target"`
+	LastInstance    string                           `json:"lastInstance,omitempty"`
+	LastBatchID     uint64                           `json:"lastBatchId,omitempty"`
+	LastDigest      string                           `json:"lastDigest,omitempty"`
+	BlockedReason   string                           `json:"blockedReason,omitempty"`
+	BlockedInstance string                           `json:"blockedInstance,omitempty"`
+	BlockedBatchID  uint64                           `json:"blockedBatchId,omitempty"`
+	BlockedDigest   string                           `json:"blockedDigest,omitempty"`
+	BlockedFile     string                           `json:"blockedFile,omitempty"`
+	BlockedAt       int64                            `json:"blockedAt,omitempty"`
+	Instances       map[string]trafficLedgerInstance `json:"instances"`
+	Checksum        string                           `json:"checksum"`
 }
 
 type trafficAccountingSpool struct {
@@ -355,6 +363,16 @@ func (s *trafficAccountingSpool) loadLedger() (*trafficSpoolLedger, error) {
 	} else if ledger.LastInstance == "" || len(ledger.LastDigest) != 64 {
 		return nil, fmt.Errorf("%w: ledger anchor identity invalid", ErrTrafficSpoolUnsafe)
 	}
+	if ledger.BlockedReason != "" {
+		if ledger.BlockedAt <= 0 || len(ledger.BlockedReason) > 64 || len(ledger.BlockedInstance) > 128 {
+			return nil, fmt.Errorf("%w: ledger blocked metadata invalid", ErrTrafficSpoolUnsafe)
+		}
+		if ledger.BlockedDigest != "" && len(ledger.BlockedDigest) != 64 {
+			return nil, fmt.Errorf("%w: ledger blocked digest invalid", ErrTrafficSpoolUnsafe)
+		}
+	} else if ledger.BlockedInstance != "" || ledger.BlockedBatchID != 0 || ledger.BlockedDigest != "" || ledger.BlockedFile != "" || ledger.BlockedAt != 0 {
+		return nil, fmt.Errorf("%w: ledger blocked metadata inconsistent", ErrTrafficSpoolUnsafe)
+	}
 	if ledger.Instances == nil {
 		ledger.Instances = map[string]trafficLedgerInstance{}
 	}
@@ -474,6 +492,9 @@ func (s *trafficAccountingSpool) validateEntry(e *trafficSpoolEntry, path string
 	if got := trafficBatchDigest(e.Batch); got != e.BatchDigest {
 		return fmt.Errorf("%w: entry payload digest mismatch", ErrTrafficEntryCorrupt)
 	}
+	if e.PreviousExists && !e.PreviousKnown {
+		return fmt.Errorf("%w: entry previousExists without previousKnown", ErrTrafficEntryCorrupt)
+	}
 	if e.PreviousBatchID == 0 {
 		if e.PreviousDigest != "" {
 			return fmt.Errorf("%w: entry previous watermark invalid", ErrTrafficEntryCorrupt)
@@ -516,6 +537,10 @@ func (s *trafficAccountingSpool) readEntryFile(path string) (*trafficSpoolEntry,
 	}
 	if err := s.validateEntry(&entry, path); err != nil {
 		return nil, 0, err
+	}
+	canonical, err := json.Marshal(&entry)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return nil, 0, fmt.Errorf("%w: entry bytes are not canonical/immutable", ErrTrafficEntryCorrupt)
 	}
 	return &entry, info.Size(), nil
 }

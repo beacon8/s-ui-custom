@@ -33,6 +33,7 @@ var (
 	ErrTrafficEntryCorrupt        = errors.New("traffic accounting spool entry is corrupt")
 	ErrTrafficSpoolReplayRequired = errors.New("traffic accounting has unconfirmed pending entries that must be replayed first")
 	ErrTrafficCheckpointConflict  = errors.New("traffic accounting checkpoint changed concurrently")
+	ErrTrafficNeedsReconciliation = errors.New("traffic accounting requires manual reconciliation before continuing")
 )
 
 // TrafficQuarantineError reports an entry that was isolated instead of being
@@ -59,6 +60,7 @@ var (
 	trafficAccountingAfterApplyHook   func(entry *trafficSpoolEntry) error
 	trafficAccountingBeforeCommitHook func(tx *gorm.DB) error
 	trafficAccountingAfterCommitHook  func(entry *trafficSpoolEntry) error
+	trafficAccountingBeforeACKHook    func(entry *trafficSpoolEntry) error
 )
 
 // trafficAccountingResetMu is the reset/sampling serialization boundary:
@@ -113,6 +115,20 @@ type TrafficAccountingSettlementResult struct {
 // combines the tracker's immutable pending batch with a private write-ahead
 // spool, a per-instance traffic_checkpoints high watermark and bounded
 // set-based usage/history writes in one database transaction.
+// TrafficReconciliationState reports a persistent quarantine block recorded in
+// the durable ledger. While blocked, Sample/Settle/reset boundaries refuse to
+// consume or rebind live pending batches until ClearTrafficReconciliation is
+// explicitly called after an operator review.
+type TrafficReconciliationState struct {
+	Blocked         bool
+	Reason          string
+	Instance        string
+	BatchID         uint64
+	Digest          string
+	QuarantinedFile string
+	At              int64
+}
+
 type TrafficAccounting struct {
 	spool *trafficAccountingSpool
 	opMu  sync.Mutex
@@ -309,10 +325,236 @@ func checkTrafficLedgerAnchor(db *gorm.DB, ledger *trafficSpoolLedger) error {
 	if err != nil {
 		return wrapTrafficDBError(err)
 	}
-	if !cp.Exists || cp.LastBatchID != ledger.LastBatchID || cp.LastDigest != ledger.LastDigest {
+	// A database checkpoint behind the ledger anchor means a restored old
+	// snapshot. A checkpoint ahead of the ledger is the crash-after-commit /
+	// ledger-stale window and is proven by the pending/entry batch digest at
+	// recovery time, so it is allowed here.
+	if !cp.Exists || cp.LastBatchID < ledger.LastBatchID ||
+		(cp.LastBatchID == ledger.LastBatchID && cp.LastDigest != ledger.LastDigest) {
 		return fmt.Errorf("%w: ledger anchor instance %s last=%d does not match database checkpoint", ErrTrafficRestoredSnapshot, ledger.LastInstance, ledger.LastBatchID)
 	}
+	if inst, ok := ledger.Instances[ledger.LastInstance]; ok && inst.Retired && cp.Status != model.TrafficCheckpointRetired {
+		return fmt.Errorf("%w: ledger anchor retired state differs from database", ErrTrafficRestoredSnapshot)
+	}
 	return nil
+}
+
+func trafficReconciliationError(ledger *trafficSpoolLedger) error {
+	if ledger == nil || ledger.BlockedReason == "" {
+		return nil
+	}
+	return fmt.Errorf("%w: reason=%s instance=%s batch=%d file=%s", ErrTrafficNeedsReconciliation, ledger.BlockedReason, ledger.BlockedInstance, ledger.BlockedBatchID, ledger.BlockedFile)
+}
+
+func setTrafficLedgerBlock(ledger *trafficSpoolLedger, reason, instance string, batchID uint64, digest, file string) {
+	ledger.BlockedReason = reason
+	ledger.BlockedInstance = instance
+	ledger.BlockedBatchID = batchID
+	ledger.BlockedDigest = digest
+	ledger.BlockedFile = file
+	ledger.BlockedAt = time.Now().Unix()
+}
+
+func (a *TrafficAccounting) recordQuarantineBlock(ledger *trafficSpoolLedger, err error) error {
+	var qe *TrafficQuarantineError
+	if ledger == nil || !errors.As(err, &qe) {
+		return err
+	}
+	setTrafficLedgerBlock(ledger, qe.Reason, "", 0, "", qe.QuarantinePath)
+	if saveErr := a.spool.saveLedger(ledger); saveErr != nil {
+		return fmt.Errorf("%v; recording reconciliation block failed: %w", err, saveErr)
+	}
+	return err
+}
+
+// confirmTrafficLedgerInstance updates one instance's confirmed watermark and
+// advances the global restore-detection anchor without ever regressing it on a
+// repeated old already-committed replay. zero-watermark rows are not confirmed
+// batches and do not alter the anchor/instances map.
+func confirmTrafficLedgerInstance(ledger *trafficSpoolLedger, instance string, cp database.TrafficCheckpointState, forceAnchor bool) {
+	if cp.LastBatchID == 0 && cp.LastDigest == "" {
+		return
+	}
+	existing, hasExisting := ledger.Instances[instance]
+	if hasExisting && existing.LastBatchID > cp.LastBatchID {
+		return
+	}
+	retired := existing.Retired || cp.Status == model.TrafficCheckpointRetired
+	ledger.Instances[instance] = trafficLedgerInstance{
+		LastBatchID: cp.LastBatchID,
+		LastDigest:  cp.LastDigest,
+		Retired:     retired,
+		UpdatedAt:   cp.UpdatedAt,
+	}
+	anchorSet := ledger.LastInstance != "" && ledger.LastBatchID != 0
+	if forceAnchor || !anchorSet {
+		ledger.LastInstance = instance
+		ledger.LastBatchID = cp.LastBatchID
+		ledger.LastDigest = cp.LastDigest
+		return
+	}
+	if ledger.LastInstance == instance {
+		if cp.LastBatchID > ledger.LastBatchID || (cp.LastBatchID == ledger.LastBatchID && cp.LastDigest != "") {
+			ledger.LastInstance = instance
+			ledger.LastBatchID = cp.LastBatchID
+			ledger.LastDigest = cp.LastDigest
+		}
+		return
+	}
+	if !hasExisting || existing.LastBatchID < cp.LastBatchID {
+		ledger.LastInstance = instance
+		ledger.LastBatchID = cp.LastBatchID
+		ledger.LastDigest = cp.LastDigest
+	}
+}
+
+func (a *TrafficAccounting) verifyPendingCommittedLocked(ledger *trafficSpoolLedger, pending core.TrafficBatch, digest string, db *gorm.DB, ledgerClaims bool) (bool, database.TrafficCheckpointState, error) {
+	var cp database.TrafficCheckpointState
+	if db == nil {
+		return false, cp, fmt.Errorf("%w: database handle is nil", ErrTrafficDatabaseUnavailable)
+	}
+	currentTarget, err := database.UsageBatchTargetIdentity(db)
+	if err != nil {
+		return false, cp, wrapTrafficDBError(err)
+	}
+	if ledger.Target == "" || ledger.Target != currentTarget {
+		return false, cp, fmt.Errorf("%w: target binding cannot prove committed pending batch", ErrTrafficTargetMismatch)
+	}
+	if err := checkTrafficLedgerAnchor(db, ledger); err != nil {
+		return false, cp, err
+	}
+	cp, err = database.LoadTrafficCheckpoint(db, pending.Instance, false)
+	if err != nil {
+		return false, cp, wrapTrafficDBError(err)
+	}
+	if cp.Exists && cp.LastBatchID == pending.ID {
+		if cp.LastDigest != digest {
+			return false, cp, fmt.Errorf("%w: committed checkpoint id %d has different digest", ErrTrafficBatchConflict, pending.ID)
+		}
+		if li, ok := ledger.Instances[pending.Instance]; ok && li.LastBatchID > cp.LastBatchID {
+			return false, cp, fmt.Errorf("%w: ledger instance is ahead of database checkpoint", ErrTrafficRestoredSnapshot)
+		}
+		return true, cp, nil
+	}
+	if cp.Exists && cp.LastBatchID > pending.ID {
+		return false, cp, fmt.Errorf("%w: database checkpoint is ahead of live pending batch", ErrTrafficRestoredSnapshot)
+	}
+	if ledgerClaims {
+		return false, cp, fmt.Errorf("%w: ledger records pending batch %d committed but database checkpoint does not match", ErrTrafficRestoredSnapshot, pending.ID)
+	}
+	return false, cp, nil
+}
+
+func (a *TrafficAccounting) reconcileAckLostPendingLocked(ledger *trafficSpoolLedger, tracker *core.SessionTracker, db *gorm.DB) (*TrafficAccountingSettlementResult, error) {
+	if tracker == nil {
+		return nil, nil
+	}
+	pending, ok := tracker.PendingTrafficBatch()
+	if !ok || pending.ID == 0 {
+		return nil, nil
+	}
+	digest := trafficBatchDigest(pending)
+	li, hasInstance := ledger.Instances[pending.Instance]
+	claim := hasInstance && li.LastBatchID == pending.ID
+	claimDigest := ""
+	if claim {
+		claimDigest = li.LastDigest
+	}
+	if ledger.LastInstance == pending.Instance && ledger.LastBatchID == pending.ID {
+		claim = true
+		if claimDigest == "" {
+			claimDigest = ledger.LastDigest
+		} else if ledger.LastDigest != "" && claimDigest != ledger.LastDigest {
+			return nil, fmt.Errorf("%w: ledger instance/anchor claim digests differ", ErrTrafficBatchConflict)
+		}
+	}
+	if claim && claimDigest != "" && claimDigest != digest {
+		return nil, fmt.Errorf("%w: live pending digest differs from ledger claim", ErrTrafficBatchConflict)
+	}
+	if !claim && ledger.Target == "" {
+		return nil, nil
+	}
+	committed, cp, err := a.verifyPendingCommittedLocked(ledger, pending, digest, db, claim)
+	if err != nil {
+		if !claim && errors.Is(err, ErrTrafficDatabaseUnavailable) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !committed {
+		if claim {
+			return nil, fmt.Errorf("%w: ledger claim for pending batch %d could not be proven", ErrTrafficRestoredSnapshot, pending.ID)
+		}
+		return nil, nil
+	}
+	confirmTrafficLedgerInstance(ledger, pending.Instance, cp, false)
+	if err := a.spool.saveLedger(ledger); err != nil {
+		return nil, err
+	}
+	acked := tracker.AckTrafficBatch(pending.ID)
+	return &TrafficAccountingSettlementResult{
+		Instance:         pending.Instance,
+		BatchID:          pending.ID,
+		BatchDigest:      digest,
+		AlreadyCommitted: true,
+		ACKed:            acked,
+	}, nil
+}
+
+// ReconciliationStatus reports whether a persistent quarantine block needs
+// operator review.
+func (a *TrafficAccounting) ReconciliationStatus() (TrafficReconciliationState, error) {
+	var state TrafficReconciliationState
+	unlock, err := a.lockOp()
+	if err != nil {
+		return state, err
+	}
+	defer unlock()
+	ledger, err := a.spool.loadLedger()
+	if err != nil {
+		return state, err
+	}
+	if ledger.BlockedReason == "" {
+		return state, nil
+	}
+	return TrafficReconciliationState{
+		Blocked:         true,
+		Reason:          ledger.BlockedReason,
+		Instance:        ledger.BlockedInstance,
+		BatchID:         ledger.BlockedBatchID,
+		Digest:          ledger.BlockedDigest,
+		QuarantinedFile: ledger.BlockedFile,
+		At:              ledger.BlockedAt,
+	}, nil
+}
+
+// ClearTrafficReconciliation is the explicit operator recovery boundary after
+// inspecting the preserved quarantine evidence and restoring/confirming the
+// intended target database. A non-empty note is required; it does not delete
+// quarantine files or replay batches automatically.
+func (a *TrafficAccounting) ClearTrafficReconciliation(note string) error {
+	if strings.TrimSpace(note) == "" {
+		return errors.New("manual reconciliation note is required")
+	}
+	unlock, err := a.lockOp()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	ledger, err := a.spool.loadLedger()
+	if err != nil {
+		return err
+	}
+	if ledger.BlockedReason == "" {
+		return errors.New("traffic accounting is not blocked for reconciliation")
+	}
+	ledger.BlockedReason = ""
+	ledger.BlockedInstance = ""
+	ledger.BlockedBatchID = 0
+	ledger.BlockedDigest = ""
+	ledger.BlockedFile = ""
+	ledger.BlockedAt = 0
+	return a.spool.saveLedger(ledger)
 }
 
 func loadSampleCycles(db *gorm.DB, batch core.TrafficBatch) (map[uint64]int64, error) {
@@ -381,9 +623,12 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 	if err != nil {
 		return result, err
 	}
+	if err := trafficReconciliationError(ledger); err != nil {
+		return result, err
+	}
 	entries, err := a.spool.loadEntries()
 	if err != nil {
-		return result, err
+		return result, a.recordQuarantineBlock(ledger, err)
 	}
 
 	pending, hasPending := tracker.PendingTrafficBatch()
@@ -410,6 +655,16 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 			if entry.BatchDigest != digest {
 				return result, fmt.Errorf("%w: pending id %d has different content than persisted entry", ErrTrafficBatchConflict, pending.ID)
 			}
+			if db != nil && ledger.Target != "" {
+				if currentTarget, tErr := database.UsageBatchTargetIdentity(db); tErr == nil {
+					if ledger.Target != currentTarget {
+						return result, fmt.Errorf("%w: ledger target does not match current database", ErrTrafficTargetMismatch)
+					}
+					if err := checkTrafficLedgerAnchor(db, ledger); err != nil {
+						return result, err
+					}
+				}
+			}
 			result.Persisted = true
 			result.ReusedExisting = true
 			result.Target = entry.Target
@@ -425,12 +680,40 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 		return result, fmt.Errorf("%w: %d pending spool entries belong to another batch/instance", ErrTrafficSpoolReplayRequired, len(entries))
 	}
 
-	// ACK-lost recovery: the ledger proves this exact (instance, id, digest)
-	// already committed and its spool entry was removed. Acknowledge the live
-	// tracker pending batch only for the same instance and digest.
-	if li, ok := ledger.Instances[pending.Instance]; ok && li.LastBatchID == pending.ID {
-		if li.LastDigest != digest {
-			return result, fmt.Errorf("%w: tracker pending id %d digest differs from committed ledger digest", ErrTrafficBatchConflict, pending.ID)
+	// ACK-lost recovery: require both durable target proof and the database
+	// checkpoint (instance, ID, payload digest) before acknowledging. A local
+	// ledger claim alone is never sufficient.
+	li, hasInstance := ledger.Instances[pending.Instance]
+	claim := hasInstance && li.LastBatchID == pending.ID
+	claimDigest := ""
+	if claim {
+		claimDigest = li.LastDigest
+	}
+	if ledger.LastInstance == pending.Instance && ledger.LastBatchID == pending.ID {
+		claim = true
+		if claimDigest == "" {
+			claimDigest = ledger.LastDigest
+		} else if ledger.LastDigest != "" && claimDigest != ledger.LastDigest {
+			return result, fmt.Errorf("%w: ledger instance/anchor claim digests differ", ErrTrafficBatchConflict)
+		}
+	}
+	if claim && claimDigest != "" && claimDigest != digest {
+		return result, fmt.Errorf("%w: tracker pending id %d digest differs from committed ledger digest", ErrTrafficBatchConflict, pending.ID)
+	}
+	if claim {
+		if db == nil {
+			return result, fmt.Errorf("%w: cannot verify committed pending batch while database unavailable", ErrTrafficDatabaseUnavailable)
+		}
+		committed, cp, err := a.verifyPendingCommittedLocked(ledger, pending, digest, db, true)
+		if err != nil {
+			return result, err
+		}
+		if !committed {
+			return result, fmt.Errorf("%w: ledger claim for pending batch %d could not be proven", ErrTrafficRestoredSnapshot, pending.ID)
+		}
+		confirmTrafficLedgerInstance(ledger, pending.Instance, cp, false)
+		if err := a.spool.saveLedger(ledger); err != nil {
+			return result, err
 		}
 		result.AlreadyCommitted = true
 		if tracker.AckTrafficBatch(pending.ID) {
@@ -438,10 +721,32 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 		}
 		return result, nil
 	}
+	// Even without a ledger claim, the database may already prove this pending
+	// batch committed (crash after commit before local ledger update). Verify
+	// target/anchor/checkpoint before falling through to normal sampling.
+	if db != nil && ledger.Target != "" {
+		committed, cp, verifyErr := a.verifyPendingCommittedLocked(ledger, pending, digest, db, false)
+		if verifyErr != nil {
+			if !errors.Is(verifyErr, ErrTrafficDatabaseUnavailable) {
+				return result, verifyErr
+			}
+		} else if committed {
+			confirmTrafficLedgerInstance(ledger, pending.Instance, cp, false)
+			if err := a.spool.saveLedger(ledger); err != nil {
+				return result, err
+			}
+			result.AlreadyCommitted = true
+			if tracker.AckTrafficBatch(pending.ID) {
+				result.ACKed = true
+			}
+			return result, nil
+		}
+	}
 
 	target := ledger.Target
 	dbUnavailable := false
 	previousKnown := false
+	previousExists := false
 	var previousBatchID uint64
 	previousDigest := ""
 	cyclesKnown := false
@@ -470,37 +775,51 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 			if cpErr != nil {
 				dbUnavailable = true
 			} else {
-				if li, ok := ledger.Instances[pending.Instance]; ok {
-					if li.Retired {
-						return result, fmt.Errorf("%w: instance %s", ErrTrafficInstanceRetired, pending.Instance)
-					}
-					if li.LastBatchID > 0 {
-						if !cp.Exists || cp.LastBatchID != li.LastBatchID || cp.LastDigest != li.LastDigest || (cp.Status == model.TrafficCheckpointRetired) != li.Retired {
-							return result, fmt.Errorf("%w: checkpoint for instance %s differs from durable ledger", ErrTrafficRestoredSnapshot, pending.Instance)
-						}
-					}
-				}
-				if cp.Exists && cp.Status == model.TrafficCheckpointRetired {
-					return result, fmt.Errorf("%w: instance %s", ErrTrafficInstanceRetired, pending.Instance)
-				}
-				previousKnown = true
-				previousBatchID = cp.LastBatchID
-				previousDigest = cp.LastDigest
-				if len(pending.Users) == 0 {
-					cyclesKnown = true
-				} else {
-					cycles, cyErr := loadSampleCycles(db, pending)
-					if cyErr == nil {
-						cyclesKnown = true
-						sampleCycles = cycles
-					} else {
+				if !cp.Exists {
+					cp, cpErr = database.EnsureZeroTrafficCheckpoint(db, pending.Instance, time.Now().Unix())
+					if cpErr != nil {
 						dbUnavailable = true
 					}
+				}
+				if cpErr == nil && cp.Exists {
+					if li, ok := ledger.Instances[pending.Instance]; ok {
+						if cp.Status == model.TrafficCheckpointRetired {
+							return result, fmt.Errorf("%w: instance %s", ErrTrafficInstanceRetired, pending.Instance)
+						}
+						if li.Retired {
+							return result, fmt.Errorf("%w: ledger retired state differs for instance %s", ErrTrafficRestoredSnapshot, pending.Instance)
+						}
+						if li.LastBatchID > 0 {
+							if cp.LastBatchID < li.LastBatchID || (cp.LastBatchID == li.LastBatchID && cp.LastDigest != li.LastDigest) {
+								return result, fmt.Errorf("%w: checkpoint for instance %s is behind/mismatched with durable ledger", ErrTrafficRestoredSnapshot, pending.Instance)
+							}
+						}
+					}
+					if cp.Status == model.TrafficCheckpointRetired {
+						return result, fmt.Errorf("%w: instance %s", ErrTrafficInstanceRetired, pending.Instance)
+					}
+					previousKnown = true
+					previousExists = true
+					previousBatchID = cp.LastBatchID
+					previousDigest = cp.LastDigest
+					if len(pending.Users) == 0 {
+						cyclesKnown = true
+					} else {
+						cycles, cyErr := loadSampleCycles(db, pending)
+						if cyErr == nil {
+							cyclesKnown = true
+							sampleCycles = cycles
+						} else {
+							dbUnavailable = true
+						}
+					}
+				} else if cpErr == nil {
+					dbUnavailable = true
 				}
 			}
 		}
 	}
-	result.DBUnavailable = dbUnavailable
+	result.DBUnavailable = dbUnavailable || !cyclesKnown || !previousKnown
 	result.Target = target
 	result.CyclesKnown = cyclesKnown
 	result.PreviousKnown = previousKnown
@@ -519,6 +838,7 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 		BatchID:         pending.ID,
 		BatchDigest:     digest,
 		PreviousKnown:   previousKnown,
+		PreviousExists:  previousExists,
 		PreviousBatchID: previousBatchID,
 		PreviousDigest:  previousDigest,
 		CyclesKnown:     cyclesKnown,
@@ -559,8 +879,16 @@ func (a *TrafficAccounting) Settle(tracker *core.SessionTracker, db *gorm.DB) ([
 			}
 			return nil, err
 		}
+		if err := trafficReconciliationError(ledger); err != nil {
+			unlock()
+			if heldBoundary {
+				trafficAccountingResetMu.Unlock()
+			}
+			return nil, err
+		}
 		entries, err := a.spool.loadEntries()
 		if err != nil {
+			err = a.recordQuarantineBlock(ledger, err)
 			unlock()
 			if heldBoundary {
 				trafficAccountingResetMu.Unlock()
@@ -622,14 +950,26 @@ func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker
 	if err != nil {
 		return err
 	}
+	initialLedger, err := a.spool.loadLedger()
+	if err != nil {
+		unlock()
+		return err
+	}
+	if err := trafficReconciliationError(initialLedger); err != nil {
+		unlock()
+		return err
+	}
 	settleAll := func() error {
 		ledger, err := a.spool.loadLedger()
 		if err != nil {
 			return err
 		}
+		if err := trafficReconciliationError(ledger); err != nil {
+			return err
+		}
 		entries, err := a.spool.loadEntries()
 		if err != nil {
-			return err
+			return a.recordQuarantineBlock(ledger, err)
 		}
 		if len(entries) == 0 {
 			return nil
@@ -665,21 +1005,12 @@ func (a *TrafficAccounting) settleEntriesLocked(ledger *trafficSpoolLedger, entr
 		results = append(results, res)
 	}
 	if tracker != nil {
-		if pending, ok := tracker.PendingTrafficBatch(); ok && pending.ID != 0 {
-			digest := trafficBatchDigest(pending)
-			if li, exists := ledger.Instances[pending.Instance]; exists && li.LastBatchID == pending.ID {
-				if li.LastDigest != digest {
-					return results, fmt.Errorf("%w: live pending id %d digest differs from durable ledger", ErrTrafficBatchConflict, pending.ID)
-				}
-				acked := tracker.AckTrafficBatch(pending.ID)
-				results = append(results, TrafficAccountingSettlementResult{
-					Instance:         pending.Instance,
-					BatchID:          pending.ID,
-					BatchDigest:      digest,
-					AlreadyCommitted: true,
-					ACKed:            acked,
-				})
-			}
+		res, err := a.reconcileAckLostPendingLocked(ledger, tracker, db)
+		if err != nil {
+			return results, err
+		}
+		if res != nil {
+			results = append(results, *res)
 		}
 	}
 	return results, nil
@@ -697,6 +1028,10 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 		qpath, qerr := a.spool.quarantineFile(path, reason)
 		if qerr != nil {
 			return fmt.Errorf("quarantine entry %s (%s): %v; original error: %v", trafficEntryFilename(entry.Instance, entry.BatchID), reason, qerr, cause)
+		}
+		setTrafficLedgerBlock(ledger, reason, entry.Instance, entry.BatchID, entry.BatchDigest, qpath)
+		if saveErr := a.spool.saveLedger(ledger); saveErr != nil {
+			return fmt.Errorf("quarantined entry at %s but failed to record reconciliation block: %w (original: %v)", qpath, saveErr, cause)
 		}
 		return &TrafficQuarantineError{
 			Reason:         reason,
@@ -754,11 +1089,7 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 	finishAlreadyCommitted := func() (TrafficAccountingSettlementResult, error) {
 		_ = tx.Rollback().Error
 		result.AlreadyCommitted = true
-		inst := trafficLedgerInstance{LastBatchID: cp.LastBatchID, LastDigest: cp.LastDigest, Retired: cp.Status == model.TrafficCheckpointRetired, UpdatedAt: cp.UpdatedAt}
-		ledger.Instances[entry.Instance] = inst
-		ledger.LastInstance = entry.Instance
-		ledger.LastBatchID = cp.LastBatchID
-		ledger.LastDigest = cp.LastDigest
+		confirmTrafficLedgerInstance(ledger, entry.Instance, cp, false)
 		if err := a.spool.saveLedger(ledger); err != nil {
 			return result, err
 		}
@@ -770,23 +1101,36 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 			return result, err
 		}
 		result.RemovedEntry = true
+		if trafficAccountingBeforeACKHook != nil {
+			if err := trafficAccountingBeforeACKHook(entry); err != nil {
+				return result, err
+			}
+		}
 		result.ACKed = a.ackLiveTracker(entry, tracker)
 		return result, nil
 	}
 
-	if cp.Exists && cp.LastBatchID == entry.BatchID {
-		if cp.LastDigest != entry.BatchDigest {
-			_ = tx.Rollback().Error
-			return result, quarantine("same_id_digest_conflict", ErrTrafficBatchConflict)
-		}
-		return finishAlreadyCommitted()
-	}
 	if err := checkTrafficLedgerAnchor(tx, ledger); err != nil {
 		_ = tx.Rollback().Error
 		if errors.Is(err, ErrTrafficRestoredSnapshot) {
 			return result, quarantine("restored_snapshot", err)
 		}
 		return result, err
+	}
+	if cp.Exists && cp.LastBatchID == entry.BatchID {
+		if cp.LastDigest != entry.BatchDigest {
+			_ = tx.Rollback().Error
+			return result, quarantine("same_id_digest_conflict", ErrTrafficBatchConflict)
+		}
+		if hasLedger {
+			if ledgerInst.LastBatchID > cp.LastBatchID ||
+				(ledgerInst.LastBatchID == cp.LastBatchID && ledgerInst.LastDigest != cp.LastDigest) ||
+				(ledgerInst.Retired && cp.Status != model.TrafficCheckpointRetired) {
+				_ = tx.Rollback().Error
+				return result, quarantine("restored_snapshot", ErrTrafficRestoredSnapshot)
+			}
+		}
+		return finishAlreadyCommitted()
 	}
 	if cp.Exists && cp.Status == model.TrafficCheckpointRetired {
 		_ = tx.Rollback().Error
@@ -798,7 +1142,8 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 			return result, quarantine("retired_mismatch", ErrTrafficRestoredSnapshot)
 		}
 		if ledgerInst.LastBatchID > 0 {
-			if !cp.Exists || cp.LastBatchID != ledgerInst.LastBatchID || cp.LastDigest != ledgerInst.LastDigest {
+			if !cp.Exists || cp.LastBatchID < ledgerInst.LastBatchID ||
+				(cp.LastBatchID == ledgerInst.LastBatchID && cp.LastDigest != ledgerInst.LastDigest) {
 				_ = tx.Rollback().Error
 				return result, quarantine("checkpoint_mismatch", ErrTrafficRestoredSnapshot)
 			}
@@ -808,19 +1153,20 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 	var prevID uint64
 	prevDigest := ""
 	if entry.PreviousKnown {
+		requirePreviousRow := entry.PreviousExists || entry.PreviousBatchID > 0 || entry.PreviousDigest != ""
 		if cp.Exists {
 			if cp.LastBatchID != entry.PreviousBatchID || cp.LastDigest != entry.PreviousDigest {
 				_ = tx.Rollback().Error
 				return result, quarantine("previous_mismatch", ErrTrafficRestoredSnapshot)
 			}
-		} else if entry.PreviousBatchID != 0 || entry.PreviousDigest != "" {
+		} else if requirePreviousRow {
 			_ = tx.Rollback().Error
 			return result, quarantine("previous_missing", ErrTrafficRestoredSnapshot)
 		}
 		prevID, prevDigest = entry.PreviousBatchID, entry.PreviousDigest
-	} else if hasLedger && ledgerInst.LastBatchID > 0 {
-		prevID, prevDigest = ledgerInst.LastBatchID, ledgerInst.LastDigest
 	} else if cp.Exists {
+		// DB checkpoint is authoritative for an entry sampled while the
+		// database was unavailable; a ledger that lags behind the DB is allowed.
 		prevID, prevDigest = cp.LastBatchID, cp.LastDigest
 	}
 	if prevID > 0 && cp.Exists && (cp.LastBatchID != prevID || cp.LastDigest != prevDigest) {
@@ -924,15 +1270,14 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 		}
 	}
 
-	ledger.Instances[entry.Instance] = trafficLedgerInstance{
+	confirmTrafficLedgerInstance(ledger, entry.Instance, database.TrafficCheckpointState{
+		Exists:      true,
+		Instance:    entry.Instance,
 		LastBatchID: entry.BatchID,
 		LastDigest:  entry.BatchDigest,
-		Retired:     false,
+		Status:      model.TrafficCheckpointActive,
 		UpdatedAt:   now,
-	}
-	ledger.LastInstance = entry.Instance
-	ledger.LastBatchID = entry.BatchID
-	ledger.LastDigest = entry.BatchDigest
+	}, true)
 	if err := a.spool.saveLedger(ledger); err != nil {
 		return result, err
 	}
@@ -944,6 +1289,11 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 		return result, err
 	}
 	result.RemovedEntry = true
+	if trafficAccountingBeforeACKHook != nil {
+		if err := trafficAccountingBeforeACKHook(entry); err != nil {
+			return result, err
+		}
+	}
 	result.ACKed = a.ackLiveTracker(entry, tracker)
 	return result, nil
 }

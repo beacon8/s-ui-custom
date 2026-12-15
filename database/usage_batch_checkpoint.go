@@ -3,6 +3,7 @@ package database
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/alireza0/s-ui/database/model"
@@ -54,15 +55,7 @@ func LoadTrafficCheckpoint(tx *gorm.DB, instance string, forUpdate bool) (Traffi
 	if len(rows) == 0 {
 		return TrafficCheckpointState{Instance: instance}, nil
 	}
-	row := rows[0]
-	return TrafficCheckpointState{
-		Exists:      true,
-		Instance:    row.Instance,
-		LastBatchID: row.LastBatchID,
-		LastDigest:  row.LastDigest,
-		Status:      row.Status,
-		UpdatedAt:   row.UpdatedAt,
-	}, nil
+	return trafficCheckpointStateFromRow(rows[0]), nil
 }
 
 // CreateTrafficCheckpoint inserts the first confirmed batch watermark for a
@@ -127,9 +120,53 @@ func RetireTrafficCheckpoint(db *gorm.DB, instance string, now int64) (bool, err
 	return res.RowsAffected == 1, nil
 }
 
+// EnsureZeroTrafficCheckpoint ensures an active zero-watermark checkpoint row
+// exists for the instance. The zero row is a durable credential that the
+// database reached this instance before any batch; a restored snapshot taken
+// before that row no longer proves ownership and is quarantined instead of
+// accepting the batch as a fresh first batch. Existing rows are never updated.
+func EnsureZeroTrafficCheckpoint(db *gorm.DB, instance string, now int64) (TrafficCheckpointState, error) {
+	if strings.TrimSpace(instance) == "" || len(instance) > 128 {
+		return TrafficCheckpointState{}, errors.New("invalid traffic checkpoint instance")
+	}
+	var rows []model.TrafficCheckpoint
+	if err := db.Model(&model.TrafficCheckpoint{}).Where("instance = ?", instance).Limit(1).Find(&rows).Error; err != nil {
+		return TrafficCheckpointState{}, err
+	}
+	if len(rows) > 0 {
+		return trafficCheckpointStateFromRow(rows[0]), nil
+	}
+	row := &model.TrafficCheckpoint{
+		Instance:  instance,
+		Status:    model.TrafficCheckpointActive,
+		UpdatedAt: now,
+	}
+	if err := db.Create(row).Error; err != nil {
+		var retry []model.TrafficCheckpoint
+		if reloadErr := db.Model(&model.TrafficCheckpoint{}).Where("instance = ?", instance).Limit(1).Find(&retry).Error; reloadErr == nil && len(retry) > 0 {
+			return trafficCheckpointStateFromRow(retry[0]), nil
+		}
+		return TrafficCheckpointState{}, err
+	}
+	return trafficCheckpointStateFromRow(*row), nil
+}
+
+func trafficCheckpointStateFromRow(row model.TrafficCheckpoint) TrafficCheckpointState {
+	return TrafficCheckpointState{
+		Exists:      true,
+		Instance:    row.Instance,
+		LastBatchID: row.LastBatchID,
+		LastDigest:  row.LastDigest,
+		Status:      row.Status,
+		UpdatedAt:   row.UpdatedAt,
+	}
+}
+
 // UsageBatchTargetIdentity derives a credential-free identity for the target
-// database: canonical SQLite path, or PostgreSQL cluster system_identifier /
-// database oid / current schema. It never returns a DSN or connection string.
+// database: canonical SQLite path plus file device:inode (so replacing the
+// file at the same path is a different target), or PostgreSQL cluster
+// system_identifier / database oid / current schema (never a sequence name,
+// file path or connection string). It never returns a DSN or credential.
 func UsageBatchTargetIdentity(db *gorm.DB) (string, error) {
 	if db == nil {
 		return "", errors.New("database is nil")
@@ -162,7 +199,15 @@ func UsageBatchTargetIdentity(db *gorm.DB) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			return "sqlite:" + canonical, nil
+			info, err := os.Stat(canonical)
+			if err != nil {
+				return "", fmt.Errorf("stat sqlite target file: %w", err)
+			}
+			fileID, err := sqliteTargetFileIdentity(info)
+			if err != nil {
+				return "", err
+			}
+			return "sqlite:" + canonical + "#" + fileID, nil
 		}
 	}
 	return "", errors.New("cannot determine sqlite target database identity")

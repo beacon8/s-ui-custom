@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,7 +13,9 @@ import (
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 
+	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 func openUsageBatchDB(t *testing.T) *gorm.DB {
@@ -291,7 +294,24 @@ func TestUsageBatchCheckpointHelpersAndTransactionAtomicityBothBackends(t *testi
 			if !filepath.IsAbs(strings.TrimPrefix(target, "sqlite:")) {
 				t.Fatalf("sqlite target identity is not an absolute path: %q", target)
 			}
-		} else if !strings.HasPrefix(target, "postgres:") {
+			if !strings.Contains(target, "#") {
+				t.Fatalf("sqlite target identity lacks file identity: %q", target)
+			}
+		} else if strings.HasPrefix(target, "postgres:") {
+			var pgRow struct {
+				SystemID string `gorm:"column:system_id"`
+				DBOID    string `gorm:"column:db_oid"`
+			}
+			if err := db.Raw(`SELECT system_identifier::text AS system_id,
+				(SELECT oid::text FROM pg_database WHERE datname = current_database()) AS db_oid
+				FROM pg_control_system()`).Scan(&pgRow).Error; err != nil {
+				t.Fatal(err)
+			}
+			want := "postgres:" + pgRow.SystemID + "/" + pgRow.DBOID + "/public"
+			if target != want {
+				t.Fatalf("postgres target identity = %q, want cluster identity %q (not sequence/path)", target, want)
+			}
+		} else {
 			t.Fatalf("unexpected target identity %q", target)
 		}
 
@@ -374,4 +394,49 @@ func TestUsageBatchCheckpointHelpersAndTransactionAtomicityBothBackends(t *testi
 			t.Fatalf("rolled-back checkpoint was committed: %+v", cp)
 		}
 	})
+}
+
+func TestUsageBatchTargetIdentitySQLiteFileIdentityStableAcrossReopenAndReplacement(t *testing.T) {
+	open := func(path string) (*gorm.DB, string) {
+		db, err := gorm.Open(sqlite.Open(path+"?_busy_timeout=10000"), &gorm.Config{Logger: gormlogger.Discard})
+		if err != nil {
+			t.Fatalf("open sqlite %s: %v", path, err)
+		}
+		id, err := database.UsageBatchTargetIdentity(db)
+		if err != nil {
+			t.Fatalf("target identity: %v", err)
+		}
+		sqlDB, err := db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return db, id
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "same-path.db")
+	_, id1 := open(path)
+	if !strings.HasPrefix(id1, "sqlite:") || !strings.Contains(id1, "#") {
+		t.Fatalf("unexpected sqlite identity %q", id1)
+	}
+	orig := path + ".orig"
+	if err := os.Rename(path, orig); err != nil {
+		t.Fatal(err)
+	}
+	_, id2 := open(path)
+	if id2 == id1 {
+		t.Fatalf("same-path replacement kept identical target identity %q", id2)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(orig, path); err != nil {
+		t.Fatal(err)
+	}
+	_, id3 := open(path)
+	if id3 != id1 {
+		t.Fatalf("reopening same sqlite file changed identity: %q != %q", id3, id1)
+	}
 }
