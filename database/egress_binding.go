@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,12 +22,14 @@ type EgressBindingPlan struct {
 	ClientName  string `json:"clientName"`
 	OutboundTag string `json:"outboundTag"`
 	ImportBatch string `json:"importBatch"`
+	RemoveRules []int  `json:"-"`
 }
 
 type storedRoute struct {
 	Config map[string]json.RawMessage
 	Route  map[string]json.RawMessage
 	Rules  []json.RawMessage
+	Final  string
 }
 
 func readStoredRoute(db *gorm.DB) (*storedRoute, error) {
@@ -55,6 +58,10 @@ func readStoredRoute(db *gorm.DB) (*storedRoute, error) {
 		if err := json.Unmarshal(rawRules, &out.Rules); err != nil {
 			return nil, fmt.Errorf("stored route rules are not a JSON array: %w", err)
 		}
+	}
+	if rawFinal, ok := out.Route["final"]; ok {
+		_ = json.Unmarshal(rawFinal, &out.Final)
+		out.Final = strings.TrimSpace(out.Final)
 	}
 	return out, nil
 }
@@ -146,6 +153,7 @@ func PreflightEgressBindings(db *gorm.DB) (*DataMigrationReport, []EgressBinding
 		return report, plans, nil
 	}
 
+	routeIndex := BuildRouteIndex(route.Rules, route.Final)
 	type claim struct {
 		item    EgressBindingPlan
 		verdict string
@@ -225,6 +233,7 @@ func PreflightEgressBindings(db *gorm.DB) (*DataMigrationReport, []EgressBinding
 				if boundOutbound, ok := existingByClient[item.ClientID]; ok {
 					if boundOutbound == outbound.ID {
 						report.Counts["already_bound"]++
+						plan.RemoveRules = routeIndex.RemoveIndices(currentName, item.OutboundTag)
 						plans = append(plans, plan)
 					} else {
 						addConflict("warning", "client_already_bound", item.ClientID, boundOutbound, "clientId", "client already has a different managed binding", 1)
@@ -235,18 +244,12 @@ func PreflightEgressBindings(db *gorm.DB) (*DataMigrationReport, []EgressBinding
 					addConflict("warning", "outbound_conflict", item.ClientID, outbound.ID, "outboundId", "outbound is already bound to another client", 1)
 					continue
 				}
-				finalTag := ""
-				var finalRaw json.RawMessage
-				if raw, okFinal := route.Route["final"]; okFinal {
-					_ = json.Unmarshal(raw, &finalTag)
-				} else {
-					_ = finalRaw
-				}
-				_, reason, ok := ExclusiveRouteRule(route.Rules, strings.TrimSpace(finalTag), currentName, item.OutboundTag)
+				_, reason, ok := routeIndex.Exclusive(currentName, item.OutboundTag)
 				if !ok {
 					addConflict("warning", reason, item.ClientID, outbound.ID, "route", "route evidence does not prove an exclusive first-match route; old rules preserved", 1)
 					continue
 				}
+				plan.RemoveRules = routeIndex.RemoveIndices(currentName, item.OutboundTag)
 				claims = append(claims, claim{item: plan, verdict: "ok"})
 			}
 		}
@@ -276,6 +279,12 @@ func PreflightEgressBindings(db *gorm.DB) (*DataMigrationReport, []EgressBinding
 		// Deduplicate same client/outbound repeated across batches.
 		plans = append(plans, group[0])
 	}
+	sort.Slice(plans, func(i, j int) bool {
+		if plans[i].ClientID == plans[j].ClientID {
+			return plans[i].OutboundID < plans[j].OutboundID
+		}
+		return plans[i].ClientID < plans[j].ClientID
+	})
 	report.Counts["bindings_planned"] = int64(len(plans))
 	report.Counts["conflicts"] = int64(len(report.Conflicts))
 
@@ -344,7 +353,13 @@ func backfillEgressBindings(tx *gorm.DB) error {
 	// was lost). The pre-input state is empty for a real upgrade.
 	toInsert := make([]model.ClientEgressBinding, 0, len(plans))
 	now := time.Now().Unix()
+	seenBinding := make(map[string]bool, len(plans))
 	for _, p := range plans {
+		key := fmt.Sprintf("%d/%d", p.ClientID, p.OutboundID)
+		if seenBinding[key] {
+			continue
+		}
+		seenBinding[key] = true
 		toInsert = append(toInsert, model.ClientEgressBinding{
 			ClientId: p.ClientID, OutboundId: p.OutboundID, CreatedAt: now,
 		})
@@ -357,17 +372,16 @@ func backfillEgressBindings(tx *gorm.DB) error {
 	// Remove the verified auto rules from stored config; generated managed
 	// rules are added at config build time in the same position (after leading
 	// sniff/hijack-dns rules), while all manual rules stay untouched.
+	removeIndices := make(map[int]bool)
+	for _, p := range plans {
+		for _, idx := range p.RemoveRules {
+			removeIndices[idx] = true
+		}
+	}
 	keptRules := make([]json.RawMessage, 0, len(route.Rules))
 	removed := int64(0)
-	for _, raw := range route.Rules {
-		remove := false
-		for _, p := range plans {
-			if IsExactManagedRule(raw, p.ClientName, p.OutboundTag) {
-				remove = true
-				break
-			}
-		}
-		if remove {
+	for i, raw := range route.Rules {
+		if removeIndices[i] {
 			removed++
 			continue
 		}

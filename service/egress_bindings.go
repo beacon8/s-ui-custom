@@ -115,17 +115,13 @@ func injectManagedRouteRules(db *gorm.DB, routeRaw json.RawMessage) (json.RawMes
 			return nil, common.NewError("cannot read route rules: ", err.Error())
 		}
 	}
-	pairs := bindingPairSet(rows)
+	pairs := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		pairs[row.ClientName+"\x00"+row.OutboundTag] = true
+	}
 	filtered := make([]json.RawMessage, 0, len(rules))
 	for _, rule := range rules {
-		managed := false
-		for _, pair := range pairs {
-			if database.IsExactManagedRule(rule, pair[0], pair[1]) {
-				managed = true
-				break
-			}
-		}
-		if managed {
+		if user, tag, ok := database.ExactManagedRulePair(rule); ok && pairs[user+"\x00"+tag] {
 			continue
 		}
 		filtered = append(filtered, rule)
@@ -218,12 +214,18 @@ func stripManagedRouteRules(db *gorm.DB, data json.RawMessage) (json.RawMessage,
 		expected[key] = true
 		owner[key] = row.ClientName
 	}
+	type parsedPair struct {
+		key string
+		ok  bool
+	}
+	rulePairs := make([]parsedPair, len(rules))
 	hasManaged := false
-	for _, rule := range rules {
+	for i, rule := range rules {
 		if user, tag, ok := database.ExactManagedRulePair(rule); ok {
-			if expected[user+"\x00"+tag] {
+			key := user + "\x00" + tag
+			rulePairs[i] = parsedPair{key: key, ok: expected[key]}
+			if rulePairs[i].ok {
 				hasManaged = true
-				break
 			}
 		}
 	}
@@ -247,26 +249,21 @@ func stripManagedRouteRules(db *gorm.DB, data json.RawMessage) (json.RawMessage,
 	}
 	seen := make(map[string]bool, len(expected))
 	for i := insertAt; i < insertAt+len(expected); i++ {
-		user, tag, ok := database.ExactManagedRulePair(rules[i])
-		if !ok {
+		pair := rulePairs[i]
+		if !pair.ok {
 			return nil, common.NewErrorf("managed route rules were moved or modified at rule #%d; rebind through the exclusive binding instead of editing generated rules", i+1)
 		}
-		key := user + "\x00" + tag
-		if !expected[key] {
-			return nil, common.NewErrorf("managed route rule for client %q is not part of the current binding set (rule #%d)", user, i+1)
+		if seen[pair.key] {
+			return nil, common.NewErrorf("duplicate managed route rule at rule #%d", i+1)
 		}
-		if seen[key] {
-			return nil, common.NewErrorf("duplicate managed route rule for client %q at rule #%d", user, i+1)
-		}
-		seen[key] = true
+		seen[pair.key] = true
 	}
 	if len(seen) != len(expected) {
 		return nil, common.NewError("the managed route block is incomplete; all exclusive bindings must keep their generated rules together")
 	}
 	for i := insertAt + len(expected); i < len(rules); i++ {
-		user, tag, ok := database.ExactManagedRulePair(rules[i])
-		if ok && expected[user+"\x00"+tag] {
-			return nil, common.NewErrorf("managed route rule for client %q was moved after manual rules (rule #%d); update the binding instead", user, i+1)
+		if rulePairs[i].ok {
+			return nil, common.NewErrorf("managed route rule was moved after manual rules (rule #%d); update the binding instead", i+1)
 		}
 	}
 	kept := make([]json.RawMessage, 0, len(rules)-len(expected))
@@ -314,8 +311,10 @@ func validateBindingsAgainstManualRules(db *gorm.DB, data json.RawMessage) error
 		return common.NewError("cannot read route: ", err.Error())
 	}
 	tagOwner := make(map[string]string, len(rows))
+	boundUsers := make(map[string]string, len(rows))
 	for _, row := range rows {
 		tagOwner[row.OutboundTag] = row.ClientName
+		boundUsers[row.ClientName] = row.OutboundTag
 	}
 	if owner, exists := tagOwner[strings.TrimSpace(route.Final)]; exists {
 		return common.NewErrorf("route.final %q is exclusively bound to client %q; change the binding or route.final before saving", route.Final, owner)
@@ -333,9 +332,9 @@ func validateBindingsAgainstManualRules(db *gorm.DB, data json.RawMessage) error
 				return common.NewErrorf("manual rule #%d references exclusively bound outbound %q of client %q; rebind or remove the binding first", i+1, outbound, owner)
 			}
 		}
-		for _, row := range rows {
-			if database.RouteRuleMentionsUser(raw, row.ClientName) {
-				return common.NewErrorf("manual rule #%d targets client %q whose egress is exclusively bound to %q; update the binding or remove the manual rule first", i+1, row.ClientName, row.OutboundTag)
+		for _, user := range database.RouteRuleAuthUsers(raw) {
+			if boundTag, bound := boundUsers[user]; bound {
+				return common.NewErrorf("manual rule #%d targets client %q whose egress is exclusively bound to %q; update the binding or remove the manual rule first", i+1, user, boundTag)
 			}
 		}
 	}
@@ -371,93 +370,131 @@ func deleteBindingForOutboundTx(tx *gorm.DB, outboundID uint) error {
 	return tx.Where("outbound_id = ?", outboundID).Delete(&model.ClientEgressBinding{}).Error
 }
 
-func storedConfigReferencesOutbound(tx *gorm.DB, tag string) (bool, error) {
+func storedConfigReferencedOutboundTags(tx *gorm.DB) (map[string]bool, error) {
+	referenced := make(map[string]bool)
 	var row model.Setting
 	if err := tx.Where("key = ?", "config").Limit(1).Find(&row).Error; err != nil {
-		return false, err
+		return nil, err
 	}
 	if strings.TrimSpace(row.Value) == "" {
-		return false, nil
+		return referenced, nil
 	}
 	var cfg map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(row.Value), &cfg); err != nil {
-		return true, nil
+		return referenced, nil
 	}
 	rawRoute := cfg["route"]
 	if len(rawRoute) == 0 {
-		return false, nil
+		return referenced, nil
 	}
 	var value any
 	if err := json.Unmarshal(rawRoute, &value); err != nil {
-		return true, nil
+		return referenced, nil
 	}
-	return jsonValueReferencesOutbound(value, tag), nil
+	collectOutboundTags(value, referenced)
+	return referenced, nil
 }
 
-func jsonValueReferencesOutbound(value any, tag string) bool {
+func collectOutboundTags(value any, out map[string]bool) {
 	switch typed := value.(type) {
 	case map[string]any:
 		for k, v := range typed {
-			if (k == "outbound" || k == "final") && v == tag {
-				return true
+			if k == "outbound" || k == "final" {
+				if s, ok := v.(string); ok && s != "" {
+					out[s] = true
+				}
 			}
-			if jsonValueReferencesOutbound(v, tag) {
-				return true
-			}
+			collectOutboundTags(v, out)
 		}
 	case []any:
 		for _, item := range typed {
-			if jsonValueReferencesOutbound(item, tag) {
-				return true
-			}
+			collectOutboundTags(item, out)
 		}
 	}
-	return false
 }
 
 // cleanupDeletedClientOutbounds removes generated outbounds whose bound client
 // was deleted, unless another binding, a manual rule or route.final still uses
-// the tag. Returns true when the effective config changed.
+// the tag. All lookups are batched per deletion set; stored config is parsed
+// once. Returns true when the effective config changed.
 func cleanupDeletedClientOutbounds(tx *gorm.DB, removed []model.ClientEgressBinding) (bool, error) {
 	if len(removed) == 0 {
 		return false, nil
 	}
-	changed := true
+	outboundIDs := make([]uint, 0, len(removed))
 	seen := map[uint]bool{}
 	for _, binding := range removed {
-		if seen[binding.OutboundId] {
-			continue
+		if !seen[binding.OutboundId] {
+			seen[binding.OutboundId] = true
+			outboundIDs = append(outboundIDs, binding.OutboundId)
 		}
-		seen[binding.OutboundId] = true
-		var outbound model.Outbound
-		if err := tx.First(&outbound, binding.OutboundId).Error; err != nil {
-			if database.IsNotFound(err) {
-				continue
-			}
+	}
+	outboundByID := make(map[uint]model.Outbound, len(outboundIDs))
+	for start := 0; start < len(outboundIDs); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(outboundIDs) {
+			end = len(outboundIDs)
+		}
+		var rows []model.Outbound
+		if err := tx.Where("id IN ?", outboundIDs[start:end]).Find(&rows).Error; err != nil {
 			return false, err
 		}
-		var otherBindings int64
-		if err := tx.Model(&model.ClientEgressBinding{}).Where("outbound_id = ?", outbound.Id).Count(&otherBindings).Error; err != nil {
+		for _, row := range rows {
+			outboundByID[row.Id] = row
+		}
+	}
+	stillBound := make(map[uint]bool)
+	var countRows []struct {
+		OutboundId uint
+		Count      int64
+	}
+	for start := 0; start < len(outboundIDs); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(outboundIDs) {
+			end = len(outboundIDs)
+		}
+		var chunk []struct {
+			OutboundId uint
+			Count      int64
+		}
+		if err := tx.Model(&model.ClientEgressBinding{}).
+			Select("outbound_id, COUNT(*) AS count").
+			Where("outbound_id IN ?", outboundIDs[start:end]).
+			Group("outbound_id").Scan(&chunk).Error; err != nil {
 			return false, err
 		}
-		if otherBindings > 0 {
-			continue
+		countRows = append(countRows, chunk...)
+	}
+	for _, row := range countRows {
+		if row.Count > 0 {
+			stillBound[row.OutboundId] = true
 		}
-		referenced, err := storedConfigReferencesOutbound(tx, outbound.Tag)
-		if err != nil {
-			return false, err
-		}
-		if referenced {
+	}
+	referencedTags, err := storedConfigReferencedOutboundTags(tx)
+	if err != nil {
+		return false, err
+	}
+	toDelete := make([]uint, 0)
+	for id := range seen {
+		outbound, ok := outboundByID[id]
+		if !ok || stillBound[id] || referencedTags[outbound.Tag] {
 			continue
 		}
 		if outbound.Type == "direct" || outbound.Type == "block" {
 			continue
 		}
-		if err := tx.Where("id = ?", outbound.Id).Delete(&model.Outbound{}).Error; err != nil {
+		toDelete = append(toDelete, id)
+	}
+	for start := 0; start < len(toDelete); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(toDelete) {
+			end = len(toDelete)
+		}
+		if err := tx.Where("id IN ?", toDelete[start:end]).Delete(&model.Outbound{}).Error; err != nil {
 			return false, err
 		}
 	}
-	return changed, nil
+	return true, nil
 }
 
 // loadBindingAddresses resolves the page's users through their stable bindings

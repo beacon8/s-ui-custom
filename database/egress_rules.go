@@ -206,64 +206,219 @@ func ruleIsSimpleUserRoute(raw json.RawMessage, user, tag string) bool {
 	return true
 }
 
-// ExclusiveRouteRule proves that rule index idx is the first rule that can
-// route or reject any traffic of this user, and that it sends all of that
-// user's traffic to outboundTag. Any earlier conditional/overriding rule is a
-// conflict; a shared route.final also breaks exclusivity.
-func ExclusiveRouteRule(rules []json.RawMessage, final, user, outboundTag string) (int, string, bool) {
-	if outboundTag != "" && final == outboundTag {
-		return -1, "outbound_shared", false
+type routeRuleIndex struct {
+	rules        []json.RawMessage
+	final        string
+	invalid      bool
+	simpleByUID  map[string][]int
+	simpleByTag  map[string]map[string]bool
+	tagComplex   map[string]bool
+	globalIdx    int
+	globalInfo   int // index into rules; -1 none
+	complexByUID map[string][]int
+	complexAll   []int
+	parsed       []parsedRuleLite
+}
+
+type parsedRuleLite struct {
+	action   string
+	outbound string
+	ok       bool
+}
+
+func newRouteIndex(rules []json.RawMessage, final string) *routeRuleIndex {
+	idx := &routeRuleIndex{
+		rules: rules, final: final, globalInfo: -1,
+		simpleByUID:  make(map[string][]int),
+		simpleByTag:  make(map[string]map[string]bool),
+		tagComplex:   make(map[string]bool),
+		complexByUID: make(map[string][]int),
+		parsed:       make([]parsedRuleLite, len(rules)),
 	}
-	candidate := -1
 	for i, raw := range rules {
-		object, verdict, ok := decodeRouteRule(raw, user)
-		if !ok {
-			// Unparseable rules are preserved as manual; cannot prove safe.
-			return -1, "invalid_rule", false
-		}
-		if verdict == RuleVerdictNo {
+		var object map[string]json.RawMessage
+		if json.Unmarshal(raw, &object) != nil {
+			idx.invalid = true
 			continue
 		}
 		action := ruleAction(object)
+		outbound := ruleOutbound(object)
+		idx.parsed[i] = parsedRuleLite{action: action, outbound: outbound, ok: true}
 		if action != "" && action != "route" && action != "reject" {
-			// sniff/hijack-dns/resolve and other non-routing actions do not
-			// choose an egress.
 			continue
 		}
-		if action == "reject" || ruleOutbound(object) != outboundTag {
-			if verdict == RuleVerdictYes {
-				return -1, "route_override", false
+		if user, tag, ok := ExactManagedRulePair(raw); ok {
+			idx.simpleByUID[user] = append(idx.simpleByUID[user], i)
+			if idx.simpleByTag[tag] == nil {
+				idx.simpleByTag[tag] = make(map[string]bool)
 			}
-			return -1, "conditional_or_priority_conflict", false
+			idx.simpleByTag[tag][user] = true
+			continue
 		}
-		// Action is route with the same outbound.
-		if !ruleIsSimpleUserRoute(raw, user, outboundTag) {
-			return -1, "conditional_or_priority_conflict", false
+		if outbound != "" {
+			idx.tagComplex[outbound] = true
 		}
-		candidate = i
-		break
+		nameSet, hasAuth, logical, invert := collectRuleAuthInfo(raw)
+		if !hasAuth {
+			verdict := RouteRuleUserVerdict(raw, "")
+			if verdict != RuleVerdictNo && idx.globalInfo < 0 {
+				idx.globalInfo = i
+			}
+			continue
+		}
+		for name := range nameSet {
+			idx.complexByUID[name] = append(idx.complexByUID[name], i)
+		}
+		if logical || invert {
+			idx.complexAll = append(idx.complexAll, i)
+		}
 	}
-	if candidate < 0 {
+	return idx
+}
+
+// collectRuleAuthInfo lists explicit auth_user names in a rule (including
+// nested logical children) and whether the rule can also affect other users.
+func collectRuleAuthInfo(raw json.RawMessage) (map[string]bool, bool, bool, bool) {
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return map[string]bool{}, false, false, false
+	}
+	names := map[string]bool{}
+	logical := false
+	invert := false
+	var walk func(any)
+	walk = func(v any) {
+		switch typed := v.(type) {
+		case map[string]any:
+			for k, child := range typed {
+				if k == "auth_user" {
+					switch users := child.(type) {
+					case string:
+						names[users] = true
+					case []any:
+						for _, item := range users {
+							if name, ok := item.(string); ok {
+								names[name] = true
+							}
+						}
+					}
+					continue
+				}
+				if k == "type" {
+					if s, ok := child.(string); ok && s == "logical" {
+						logical = true
+					}
+				}
+				if k == "invert" {
+					if b, ok := child.(bool); ok && b {
+						invert = true
+					}
+				}
+				walk(child)
+			}
+		case []any:
+			for _, item := range typed {
+				walk(item)
+			}
+		}
+	}
+	walk(value)
+	return names, len(names) > 0, logical, invert
+}
+
+func conflictKindForVerdict(verdict RuleMatchVerdict, action, outbound, wantedTag string) string {
+	if verdict == RuleVerdictYes && (action == "reject" || outbound != wantedTag) {
+		return "route_override"
+	}
+	return "conditional_or_priority_conflict"
+}
+
+func (idx *routeRuleIndex) earliestApplicableConflict(user, wantedTag string, limit int) (int, string) {
+	best := -1
+	bestKind := ""
+	consider := func(i int) {
+		if i < 0 || i >= limit || (best >= 0 && i >= best) {
+			return
+		}
+		verdict := RouteRuleUserVerdict(idx.rules[i], user)
+		if verdict == RuleVerdictNo {
+			return
+		}
+		info := idx.parsed[i]
+		best = i
+		bestKind = conflictKindForVerdict(verdict, info.action, info.outbound, wantedTag)
+	}
+	if idx.globalInfo >= 0 && idx.globalInfo < limit {
+		consider(idx.globalInfo)
+	}
+	for _, i := range idx.complexByUID[user] {
+		if i >= limit {
+			break
+		}
+		consider(i)
+	}
+	for _, i := range idx.complexAll {
+		if i >= limit {
+			break
+		}
+		consider(i)
+	}
+	return best, bestKind
+}
+
+// Exclusive proves that the first rule that can route or reject any traffic
+// of this user is the generated exclusive route for outboundTag.
+func (idx *routeRuleIndex) Exclusive(user, outboundTag string) (int, string, bool) {
+	if idx.invalid {
+		return -1, "invalid_rule", false
+	}
+	if outboundTag != "" && idx.final == outboundTag {
+		return -1, "outbound_shared", false
+	}
+	simple := idx.simpleByUID[user]
+	if len(simple) == 0 {
+		if i, kind := idx.earliestApplicableConflict(user, outboundTag, len(idx.rules)+1); i >= 0 {
+			return -1, kind, false
+		}
 		return -1, "no_matching_rule", false
 	}
-	// The outbound must not also be used by another user or a conditional/
-	// shared rule; otherwise it is not an exclusive managed outbound.
-	for i, raw := range rules {
-		if i == candidate {
-			continue
-		}
-		object, _, ok := decodeRouteRule(raw, user)
-		if !ok {
-			return -1, "invalid_rule", false
-		}
-		if ruleOutbound(object) != outboundTag {
-			continue
-		}
-		if !ruleIsSimpleUserRoute(raw, user, outboundTag) {
-			return -1, "outbound_shared", false
+	first := simple[0]
+	if conflictIdx, kind := idx.earliestApplicableConflict(user, outboundTag, first); conflictIdx >= 0 {
+		return -1, kind, false
+	}
+	info := idx.parsed[first]
+	if info.outbound != outboundTag {
+		return -1, "route_override", false
+	}
+	users := idx.simpleByTag[outboundTag]
+	if idx.tagComplex[outboundTag] || len(users) != 1 || !users[user] {
+		return -1, "outbound_shared", false
+	}
+	return first, "", true
+}
+
+// RemoveIndices returns every exact simple rule index for this pair.
+func (idx *routeRuleIndex) RemoveIndices(user, tag string) []int {
+	var out []int
+	for _, i := range idx.simpleByUID[user] {
+		if idx.parsed[i].outbound == tag {
+			out = append(out, i)
 		}
 	}
-	return candidate, "", true
+	return out
+}
+
+// ExclusiveRouteRule is the single-rule helper used by callers/tests; the
+// migration preflight builds routeRuleIndex once and reuses it.
+func ExclusiveRouteRule(rules []json.RawMessage, final, user, outboundTag string) (int, string, bool) {
+	return newRouteIndex(rules, final).Exclusive(user, outboundTag)
+}
+
+// NewRouteIndex is exported so the preflight can parse each stored rule once.
+type RouteIndex = routeRuleIndex
+
+func BuildRouteIndex(rules []json.RawMessage, final string) *RouteIndex {
+	return newRouteIndex(rules, final)
 }
 
 // ManagedRuleIndices returns every exact simple auth_user rule for the pair
@@ -370,4 +525,19 @@ func valueMentionsUser(value any, user string) bool {
 		}
 	}
 	return false
+}
+
+// RouteRuleAuthUsers returns the explicit auth_user names mentioned by a rule
+// (including nested logical rules) so callers can check bindings in O(1)
+// instead of testing each binding against every rule.
+func RouteRuleAuthUsers(raw json.RawMessage) []string {
+	names, has, _, _ := collectRuleAuthInfo(raw)
+	if !has {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	for name := range names {
+		out = append(out, name)
+	}
+	return out
 }

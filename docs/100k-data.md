@@ -106,3 +106,28 @@
 - 修复 `validateBindingsAgainstManualRules` 曾把整份 config 误当 `route.rules` 解码、且只检查 sniff/hijack 前缀导致永远无法命中 route/reject 的问题：现在解析 `config.route.rules` 与 `route.final`，在事务内拒绝以下变更并回滚：`route.final` 指向独占绑定出站、其他用户手工规则引用独占出站 tag、手工/逻辑规则显式点名独占客户、移动/修改/部分删除生成的受管规则块。拒绝时返回明确错误，stored 与有效配置保持原样。
 - `stripManagedRouteRules` 要求受管规则块完整且紧接 sniff/hijack-dns 前缀，检测重复/缺失/被移动到手工规则之后；不再静默重排或丢弃操作者规则。合法全局手工规则（domain 等）与其他未绑定用户规则仍保留。
 - 迁移预检 `ExclusiveRouteRule` 增加 `route.final` 检查（final 占用专属 tag 判 `outbound_shared`），保留受管前条件拒绝/优先级冲突 `route_override` / `conditional_or_priority_conflict`；测试 `TestEgressBindingPreflightRejectsSharedFinalAndEarlierReject` 与 `TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound` 双库通过。客户端删除时若存在旧手工引用仍保守保留出站（测试改为直接构造历史配置行以覆盖该路径）。
+
+### 02B 审核返修：规则索引与批量清理（独立提交）
+
+- 预检先构建一次 `RouteIndex`：每条规则只解码/摘要一次，建立 `simpleByUID`、`simpleByTag`、`tagComplex`、全局/复杂规则索引；每个导入项查询为 O(1) 加少量复杂规则评估，不再对每条导入项重复遍历解码全规则。`Exclusive` 同时检查 `route.final` 共享、受管前条件/拒绝规则、多用户/条件规则共享出站；无法证明的保持手工并报告。
+- `backfillEgressBindings` 删除规则改为预计算索引集合（O(R+B)），插入 binding 去重按稳定对排序；`injectManagedRouteRules`/`stripManagedRouteRules` 用 pair map 单次解析规则，`validateBindingsAgainstManualRules` 用 bound user/tag map + 一次 auth_user 提取，避免规则×绑定嵌套。
+- `cleanupDeletedClientOutbounds` 改为按删除集合批量查询 outbounds、一次分组统计剩余 binding、一次解析 stored config 引用集合后批量删除，不再逐出站查询/解析配置。
+
+### 合成规模实测（隔离临时 SQLite / 临时 PG17 私有 socket，禁 TCP）
+
+样本为旧版 schema 直接造数：N 个客户端/等量独立 socks 出站/binding 候选、N 条简单自动路由 + 100 条全局手工规则、导入批次按 1000 条分组、每 100 个客户端多入站 `[2,1]`，配置字段为合成常量。命令：
+`SUI_DATA_SCALE=<n> [SUI_DB_TYPE=postgres SUI_TEST_PG_DSN=...] go test ./database -run TestDataScaleSynthetic -v -count=1`。
+环境：macOS arm64，Go 1.27.3，PostgreSQL 17.10（私有 socket），SQLite 本机库。计时为单次观测（不是 P95），未做真实外联。
+
+| 后端 | N | 造数 | 旧库升级(含 02A/02B/02C) | GetConfig 构建 | 配置字节 | 50 人地址页 | 页 SQL 数 | 1000 节点导入 dry-run | 探针后 HeapAlloc |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SQLite | 1,000 | 12ms | 22ms | 6ms | 0.38 MB | 0.18ms | 1 | 75ms | 21 MB |
+| SQLite | 10,000 | 81ms | 128ms | 46ms | 3.68 MB | 0.24ms | 1 | 262ms | 76 MB |
+| SQLite | 50,000 | 360ms | 1.16s | 212ms | 18.4 MB | 0.28ms | 1 | 1.13s | 255 MB |
+| SQLite | 100,000 | 712ms | 3.70s | 425ms | 36.8 MB | 0.26ms | 1 | 2.17s | 515 MB |
+| PG17 | 1,000 | 21ms | 89ms | 6ms | 0.38 MB | 0.36ms | 1 | 72ms | 17 MB |
+| PG17 | 10,000 | 127ms | 303ms | 50ms | 3.68 MB | 0.91ms | 1 | 284ms | 58 MB |
+| PG17 | 50,000 | 580ms | 2.06s | 240ms | 18.4 MB | 3.14ms | 1 | 1.21s | 253 MB |
+| PG17 | 100,000 | 1.30s | 5.23s | 479ms | 36.8 MB | 6.08ms | 1 | 2.36s | 712 MB |
+
+说明/未测：地址页 50 人查询恒为 1 条 SQL，不随规则数或绑定总数增长；config 构建仍为 O(绑定数+规则数) 且一次性输出 36MB 配置，10 万规模的核内配置加载/热重载未测；HeapAlloc 为探针结束后的 Go 堆快照，不等于进程 RSS 峰值；升级未覆盖真实 10 万用户原库的磁盘/WAL 与中断恢复；1000 节点 dry-run 含完整 sing-box 配置校验，2.36s 为合成配置校验成本，真实导入批量写仍需 03/06 优化。内部复杂逻辑/条件规则数量若很大时仍按候选-复杂规则评估，需在后续规模验证中监控。
