@@ -17,7 +17,7 @@ func newDBMigrateFlagSet(name string, args *[]string) (*flag.FlagSet, *database.
 	opts := &database.MigrationOptions{}
 	var sourceDSNEnv, targetDSNEnv string
 	var sourceType, sourcePath, targetType, targetPath string
-	var exclude, safetyDir string
+	var exclude, safetyDir, stateDir string
 	var confirm string
 	fs.StringVar(&sourceType, "source-type", "auto", "source type: auto, sqlite, backup, postgres")
 	fs.StringVar(&sourcePath, "source", "", "source SQLite .db or .suibak path")
@@ -26,7 +26,8 @@ func newDBMigrateFlagSet(name string, args *[]string) (*flag.FlagSet, *database.
 	fs.StringVar(&targetPath, "target", "", "target SQLite file path")
 	fs.StringVar(&targetDSNEnv, "target-dsn-env", "SUI_MIGRATE_TARGET_DSN", "environment variable holding the target PostgreSQL DSN")
 	fs.StringVar(&exclude, "exclude", "", "comma-separated tables to exclude (controlled migration supports only stats)")
-	fs.StringVar(&safetyDir, "safety-dir", "", "directory for safety backup of an existing SQLite target")
+	fs.StringVar(&safetyDir, "safety-dir", "", "directory for safety backup of an existing target")
+	fs.StringVar(&stateDir, "state-dir", "", "directory for short-lived one-time confirmation state (default SUI_MIGRATE_STATE_DIR)")
 	fs.StringVar(&confirm, "confirm", "", "preflight confirmation token (run subcommand)")
 	if err := fs.Parse(*args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -38,6 +39,7 @@ func newDBMigrateFlagSet(name string, args *[]string) (*flag.FlagSet, *database.
 	opts.Target.Path = targetPath
 	opts.Exclude = exclude
 	opts.SafetyDir = safetyDir
+	opts.StateDir = stateDir
 	if strings.EqualFold(sourceType, "postgres") || strings.EqualFold(sourceType, "pg") {
 		opts.Source.DSN = os.Getenv(sourceDSNEnv)
 	}

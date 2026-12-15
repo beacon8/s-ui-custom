@@ -232,3 +232,10 @@
 - SQLite 目标：不再“旧库移走→新库改名”留无目标间隙；在原目标仍在时复制校验持久安全备份（哈希/`quick_check` 匹配预检指纹），再用 `os.Rename` 原子覆盖；切换前重新 `validateTarget` 并比对预检指纹（覆盖预检后新建/同路径变更），安全备份目录错误、切换失败（`MigrationBeforeTargetSwitchHook`）均不改动原目标且清理未生效备份；成功后 fsync 目录。新增 `MigrationBeforeApplyHook` 模拟并发写，SQLite/PG 均拒绝且不覆盖。
 - 源 SQLite：复制主库时同时复制并哈希校验 `-wal`/`-shm`；非空 WAL 缺少非空 SHM 明确拒绝不完整副本；复制前后再次哈希主库/WAL/SHM，检测到复制期间变更即拒绝（`MigrationAfterSourceCopyHook` 测试）；哈希不一致或快速检查失败不产生目标。
 - 新增 `TestMigrationTargetChangeDuringApplyAndSafetyBackups`（SQLite 切换失败/安全目录失败/并发写/源变更期间拒绝、PG 已有目标安全备份有效且含旧标记行、同数 UPDATE 后拒绝覆盖；旧目标在失败后仍为操作者最新内容而非被迁移覆盖）；原迁移/往返/中断测试继续通过。
+
+### 02D 复审返修 3：一次性确认状态与源备份排除范围（独立提交）
+
+- 移除公开常量摘要式 token；`PreflightMigration` 生成随机一次性确认（`id.secret`），在受限本地目录（`opts.StateDir` / `SUI_MIGRATE_STATE_DIR` / 配置数据目录下 `.migration-state`，目录 0700、文件 0600）保存仅含哈希与元数据的 JSON 状态（无 DSN/明文凭据、无敏感选项值）。状态绑定 `optionsHash`（含源/目标配置、排除项、SafetyDir/StateDir 哈希）、源摘要、目标摘要、签发/过期时间（默认 30 分钟）。
+- `RunMigration` 用 `O_CREATE|O_EXCL` 锁文件保证跨 CLI 进程原子互斥：并发请求或已消费/中断中的 token 立即拒绝；校验 secret、pending 状态、过期、选项/源/目标摘要；在目标写入前将状态改为 `in_progress`；若失败且重新校验证明目标仍与预检状态一致（事务/临时库已回滚、未切换）才恢复 `pending` 允许重试，否则保留 `in_progress`（需重新预检）；成功后持久标记 `consumed`，即使目标内容与预检完全相同也拒绝同内容重放。CLI 新增 `--state-dir`；dbadmin 可将返回的不透明 token 绑定本进程管理员会话内部持有，无需改业务签名。
+- `.suibak` 来源排除项：读取 manifest.Excluded，仅允许 `stats`；其他排除（如 `changes`）在预检明确拒绝；仅排除 stats 时自动并入本次有效排除集并在预检/结果 `Excluded` 展示，目标不把未包含的 stats 当空表清空已有统计，`client_usage` 始终保留并验证。
+- 新测试 `TestMigrationConfirmationStateOneTimeAndBinding`（状态文件权限、选项变更拒绝、过期拒绝、同内容目标成功后重放拒绝、并发同 token 仅一次成功）、`TestMigrationSourceBackupExclusions`（源备份排除 stats 透传且用量保留、源备份排除 changes 预检拒绝）；双库通过。

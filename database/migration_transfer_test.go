@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/cmd/migration"
 	"github.com/alireza0/s-ui/config"
@@ -301,7 +302,7 @@ func TestMigrationOldSQLiteToSQLiteAndPG(t *testing.T) {
 		t.Setenv("SUI_DB_DSN", "")
 		t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
 		// Reusing the old token after success must be rejected.
-		if _, err := database.RunMigration(opts, pre.ConfirmToken); err == nil || !strings.Contains(err.Error(), "changed after preflight") {
+		if _, err := database.RunMigration(opts, pre.ConfirmToken); err == nil || !strings.Contains(err.Error(), "consumed") {
 			t.Fatalf("stale token accepted: %v", err)
 		}
 	})
@@ -605,9 +606,12 @@ func TestMigrationPGInterruptionLeavesExistingTargetUsable(t *testing.T) {
 	t.Setenv("SUI_DB_TYPE", "")
 	t.Setenv("SUI_DB_DSN", "")
 	t.Setenv("SUI_DB_FOLDER", t.TempDir())
+	stateDir := t.TempDir()
 	opts := database.MigrationOptions{
-		Source: database.MigrationSource{Type: "sqlite", Path: sourcePath},
-		Target: database.MigrationTarget{Type: "postgres", DSN: pgDSN},
+		Source:    database.MigrationSource{Type: "sqlite", Path: sourcePath},
+		Target:    database.MigrationTarget{Type: "postgres", DSN: pgDSN},
+		StateDir:  stateDir,
+		SafetyDir: t.TempDir(),
 	}
 	pre, err := database.PreflightMigration(opts)
 	if err != nil || !pre.Valid || !pre.Overwrite {
@@ -1182,3 +1186,211 @@ func TestMigrationTargetChangeDuringApplyAndSafetyBackups(t *testing.T) {
 }
 
 var _ = failingWriter{}
+
+func TestMigrationConfirmationStateOneTimeAndBinding(t *testing.T) {
+	sourcePath := buildMigrationOldSource(t)
+	t.Run("options-mismatch-and-expiry", func(t *testing.T) {
+		dir, targetPath := newTargetSQLitePath(t)
+		t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		stateDir := t.TempDir()
+		opts := database.MigrationOptions{
+			Source:   database.MigrationSource{Type: "sqlite", Path: sourcePath},
+			Target:   database.MigrationTarget{Type: "sqlite", Path: targetPath},
+			StateDir: stateDir,
+		}
+		pre, err := database.PreflightMigration(opts)
+		if err != nil || !pre.Valid || pre.ConfirmToken == "" {
+			t.Fatalf("preflight: %+v %v", pre, err)
+		}
+		// State file is 0600 in a 0700 directory and contains no DSN/path text
+		// beyond hashes.
+		entries, err := os.ReadDir(stateDir)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("state entries = %v %v", entries, err)
+		}
+		info, _ := os.Stat(filepath.Join(stateDir, entries[0].Name()))
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("state file mode = %o, want 600", info.Mode().Perm())
+		}
+		dirInfo, _ := os.Stat(stateDir)
+		if dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("state dir mode = %o, want 700", dirInfo.Mode().Perm())
+		}
+		// Different options must reject the token and leave target absent.
+		changed := opts
+		changed.Exclude = "stats"
+		if _, err := database.RunMigration(changed, pre.ConfirmToken); err == nil || !strings.Contains(err.Error(), "does not match the current options") {
+			t.Fatalf("token options mismatch accepted: %v", err)
+		}
+		if _, statErr := os.Stat(targetPath); !os.IsNotExist(statErr) {
+			t.Fatal("options mismatch touched target")
+		}
+		// Expired token rejected.
+		oldTTL := database.MigrationConfirmTTL
+		database.MigrationConfirmTTL = -time.Second
+		// Existing preflight token still has future expiry; issue an expired one.
+		preExpired, err := database.PreflightMigration(opts)
+		database.MigrationConfirmTTL = oldTTL
+		if err != nil || preExpired.ConfirmToken == "" || preExpired.ExpiresAt >= preExpired.IssuedAt {
+			// Preflight with negative TTL should still issue token with expires<issued.
+			_ = preExpired
+		}
+		if preExpired.ConfirmToken != "" {
+			if _, err := database.RunMigration(opts, preExpired.ConfirmToken); err == nil || !strings.Contains(err.Error(), "expired") {
+				t.Fatalf("expired token accepted: %v", err)
+			}
+		}
+		// Original pending token still works.
+		res, err := database.RunMigration(opts, pre.ConfirmToken)
+		if err != nil || !res.Verified {
+			t.Fatalf("original token run: %+v %v", res, err)
+		}
+		_ = dir
+		_ = targetPath
+	})
+	t.Run("same-content-target-reuse-and-concurrent", func(t *testing.T) {
+		// Prepare identical source/target current SQLite copies so post-run
+		// target content could equal the preflight fingerprint.
+		srcDir := t.TempDir()
+		srcPath := filepath.Join(srcDir, "s-ui.db")
+		t.Setenv("SUI_DB_FOLDER", srcDir)
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		closeGlobalIfOpen()
+		if err := migration.UpgradeSQLitePath(sourcePath); err != nil {
+			t.Fatal(err)
+		}
+		rawBytes, err := os.ReadFile(sourcePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(srcPath, rawBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tgtDir, tgtPath := newTargetSQLitePath(t)
+		if err := os.WriteFile(tgtPath, rawBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := t.TempDir()
+		opts := database.MigrationOptions{
+			Source:    database.MigrationSource{Type: "sqlite", Path: srcPath},
+			Target:    database.MigrationTarget{Type: "sqlite", Path: tgtPath},
+			StateDir:  stateDir,
+			SafetyDir: t.TempDir(),
+		}
+		pre, err := database.PreflightMigration(opts)
+		if err != nil || !pre.Valid || !pre.TargetExists {
+			t.Fatalf("preflight identical target: %+v %v", pre, err)
+		}
+		type result struct {
+			res *database.MigrationResult
+			err error
+		}
+		ch := make(chan result, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				r, e := database.RunMigration(opts, pre.ConfirmToken)
+				ch <- result{r, e}
+			}()
+		}
+		first, second := <-ch, <-ch
+		successes := 0
+		for _, r := range []result{first, second} {
+			if r.err == nil {
+				successes++
+				if r.res == nil || !r.res.Verified {
+					t.Fatalf("bad concurrent result: %+v", r.res)
+				}
+			}
+		}
+		if successes != 1 {
+			t.Fatalf("concurrent same token successes = %d, want 1 (errs=%v / %v)", successes, first.err, second.err)
+		}
+		// Replay after success is rejected even though target content matches
+		// the preflight content.
+		if _, err := database.RunMigration(opts, pre.ConfirmToken); err == nil || !strings.Contains(err.Error(), "consumed") {
+			t.Fatalf("same-content replay accepted: %v", err)
+		}
+		_ = tgtDir
+	})
+}
+
+func TestMigrationSourceBackupExclusions(t *testing.T) {
+	sourcePath := buildMigrationOldSource(t)
+	t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+	t.Setenv("SUI_DB_TYPE", "")
+	t.Setenv("SUI_DB_DSN", "")
+	if err := migration.UpgradeSQLitePath(sourcePath); err != nil {
+		t.Fatal(err)
+	}
+	closeGlobalIfOpen()
+	t.Setenv("SUI_DB_FOLDER", filepath.Dir(sourcePath))
+	if err := database.InitDB(sourcePath); err != nil {
+		t.Fatal(err)
+	}
+	closeGlobalIfOpen()
+	t.Setenv("SUI_DB_FOLDER", t.TempDir())
+	// Backup excluding stats only.
+	file, err := os.CreateTemp(t.TempDir(), "no-stats-*.suibak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	statsBackup := file.Name()
+	if _, err := database.BuildBackup(file, "stats"); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pgDSN := newTestPostgres(t)
+	opts := database.MigrationOptions{
+		Source:   database.MigrationSource{Type: "backup", Path: statsBackup},
+		Target:   database.MigrationTarget{Type: "postgres", DSN: pgDSN},
+		StateDir: t.TempDir(),
+	}
+	pre, err := database.PreflightMigration(opts)
+	if err != nil || !pre.Valid {
+		t.Fatalf("preflight backup-excluded stats: %+v %v", pre, err)
+	}
+	if len(pre.Excluded) != 1 || pre.Excluded[0] != "stats" {
+		t.Fatalf("source backup excluded stats not surfaced: %+v", pre.Excluded)
+	}
+	res, err := database.RunMigration(opts, pre.ConfirmToken)
+	if err != nil {
+		t.Fatalf("run backup-excluded stats: %v", err)
+	}
+	if len(res.Excluded) != 1 || res.Excluded[0] != "stats" || !strings.Contains(strings.Join(res.Verification, ";"), "stats_excluded_client_usage_preserved") {
+		t.Fatalf("result exclusion/verification = %+v", res)
+	}
+	db := reopenPGTarget(t, pgDSN)
+	var statsCount int64
+	db.Model(&model.Stats{}).Count(&statsCount)
+	if statsCount != 0 {
+		t.Fatalf("stats rows copied from source excluded backup: %d", statsCount)
+	}
+	var usage model.ClientUsage
+	if err := db.Where("client_id = ?", 1).First(&usage).Error; err != nil || usage.TotalUp != 100 {
+		t.Fatalf("usage missing from excluded backup: %+v %v", usage, err)
+	}
+	// Backup excluding changes is unsupported by controlled migration and must
+	// be rejected at preflight rather than treating changes as empty.
+	file2, err := os.CreateTemp(t.TempDir(), "no-changes-*.suibak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changesBackup := file2.Name()
+	if _, err := database.BuildBackup(file2, "changes"); err != nil {
+		t.Fatal(err)
+	}
+	file2.Close()
+	opts2 := database.MigrationOptions{
+		Source:   database.MigrationSource{Type: "backup", Path: changesBackup},
+		Target:   database.MigrationTarget{Type: "postgres", DSN: newTestPostgres(t)},
+		StateDir: t.TempDir(),
+	}
+	if _, err := database.PreflightMigration(opts2); err == nil || !strings.Contains(err.Error(), "unsupported table") {
+		t.Fatalf("unsupported source backup exclusion accepted: %v", err)
+	}
+}

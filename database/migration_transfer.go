@@ -3,6 +3,7 @@ package database
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -37,7 +38,7 @@ var MigrationBeforeApplyHook func() error
 
 // MigrationConfirmTTL bounds how long a preflight confirmation token stays
 // valid. Execute revalidates source/target fingerprints and options.
-const MigrationConfirmTTL = 30 * time.Minute
+var MigrationConfirmTTL = 30 * time.Minute
 
 type MigrationSource struct {
 	Type string `json:"type"` // auto, sqlite, backup, postgres
@@ -56,6 +57,7 @@ type MigrationOptions struct {
 	Target    MigrationTarget
 	Exclude   string // only "stats" is supported for controlled migration
 	SafetyDir string
+	StateDir  string // directory for short-lived one-time confirmation state (default SUI_MIGRATE_STATE_DIR or db folder)
 }
 
 type MigrationPreflight struct {
@@ -119,6 +121,7 @@ type preparedSource struct {
 	TableCounts   map[string]int64
 	TableDigests  map[string]tableDigest
 	Conflicts     []DataConflict
+	Excluded      []string
 	Valid         bool
 	TempBytes     int64
 	workDir       string
@@ -138,11 +141,11 @@ type targetState struct {
 	PresentTables []string
 }
 
-func migrationOptionsHash(opts MigrationOptions) string {
+func migrationOptionsHash(opts MigrationOptions, stateDir string) string {
 	parts := []string{
 		strings.ToLower(strings.TrimSpace(opts.Source.Type)), opts.Source.Path, dsnHash(opts.Source.DSN),
 		strings.ToLower(strings.TrimSpace(opts.Target.Type)), opts.Target.Path, dsnHash(opts.Target.DSN),
-		normalizeMigrationExclude(opts.Exclude), opts.SafetyDir,
+		normalizeMigrationExclude(opts.Exclude), opts.SafetyDir, stateDir,
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])
@@ -181,40 +184,142 @@ func parseMigrationExclude(raw string) ([]string, string, error) {
 	return []string{"stats"}, "stats", nil
 }
 
-func signMigrationToken(p migrationTokenPayload) (string, error) {
-	raw, err := json.Marshal(p)
+type migrationConfirmState struct {
+	TokenHash   string `json:"tokenHash"`
+	OptionsHash string `json:"optionsHash"`
+	SourceHash  string `json:"sourceHash"`
+	TargetHash  string `json:"targetHash"`
+	IssuedAt    int64  `json:"issuedAt"`
+	ExpiresAt   int64  `json:"expiresAt"`
+	Status      string `json:"status"` // pending, in_progress, consumed
+	ConsumedAt  int64  `json:"consumedAt,omitempty"`
+}
+
+func resolveMigrationStateDir(dir string) (string, error) {
+	if strings.TrimSpace(dir) == "" {
+		dir = os.Getenv("SUI_MIGRATE_STATE_DIR")
+	}
+	if strings.TrimSpace(dir) == "" {
+		dir = filepath.Join(config.GetDBFolderPath(), ".migration-state")
+	}
+	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(append([]byte("sui-migration-confirm-v1|"), raw...))
-	return base64.RawURLEncoding.EncodeToString(raw) + "." + hex.EncodeToString(sum[:]), nil
+	abs = filepath.Clean(abs)
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return "", fmt.Errorf("preparing migration confirmation state directory: %w", err)
+	}
+	if err := os.Chmod(abs, 0o700); err != nil {
+		return "", fmt.Errorf("restricting migration confirmation state directory: %w", err)
+	}
+	return abs, nil
 }
 
-func parseMigrationToken(token string, now int64) (*migrationTokenPayload, error) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 2 {
-		return nil, errors.New("invalid migration confirmation token")
+func randomTokenPart(n int) (string, error) {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func createMigrationConfirmState(stateDir, optionsHash, sourceHash, targetHash string, issuedAt, expiresAt int64) (string, error) {
+	id, err := randomTokenPart(18)
 	if err != nil {
-		return nil, errors.New("invalid migration confirmation token encoding")
+		return "", err
 	}
-	sig, err := hex.DecodeString(parts[1])
-	if err != nil || len(sig) != sha256.Size {
-		return nil, errors.New("invalid migration confirmation token signature")
+	secret, err := randomTokenPart(32)
+	if err != nil {
+		return "", err
 	}
-	expected := sha256.Sum256(append([]byte("sui-migration-confirm-v1|"), raw...))
-	if hex.EncodeToString(expected[:]) != parts[1] {
-		return nil, errors.New("migration confirmation token signature mismatch")
+	secretHash := sha256.Sum256([]byte(secret))
+	state := migrationConfirmState{
+		TokenHash: hex.EncodeToString(secretHash[:]), OptionsHash: optionsHash,
+		SourceHash: sourceHash, TargetHash: targetHash,
+		IssuedAt: issuedAt, ExpiresAt: expiresAt, Status: "pending",
 	}
-	var payload migrationTokenPayload
-	if err := json.Unmarshal(raw, &payload); err != nil || payload.Version != 1 {
-		return nil, errors.New("unsupported migration confirmation token")
+	raw, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return "", err
 	}
-	if now > payload.ExpiresAt {
-		return nil, errors.New("migration confirmation token expired; run preflight again")
+	path := filepath.Join(stateDir, id+".json")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
 	}
-	return &payload, nil
+	if _, err := f.Write(raw); err != nil {
+		f.Close()
+		os.Remove(path)
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	return id + "." + secret, nil
+}
+
+func stateFilePath(stateDir, token string) (string, string, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", errors.New("invalid migration confirmation token")
+	}
+	for _, r := range parts[0] {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return "", "", errors.New("invalid migration confirmation token")
+		}
+	}
+	return parts[0], filepath.Join(stateDir, parts[0]+".json"), nil
+}
+
+func readMigrationConfirmState(path string) (*migrationConfirmState, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, errors.New("migration confirmation token not found; run preflight again")
+		}
+		return nil, err
+	}
+	var state migrationConfirmState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return nil, errors.New("migration confirmation state is corrupt")
+	}
+	return &state, nil
+}
+
+func writeMigrationConfirmState(path string, state *migrationConfirmState) error {
+	raw, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".confirm-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }
 
 func redactDSN(dsn string) string {
@@ -993,6 +1098,12 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if manifest.SchemaVersion != config.GetVersion() {
 			return fail(fmt.Errorf("backup schema version %s is not compatible with current version %s", manifest.SchemaVersion, config.GetVersion()))
 		}
+		for _, excludedTable := range manifest.Excluded {
+			if excludedTable != "stats" {
+				return fail(fmt.Errorf("source backup excludes unsupported table %q; controlled migration only supports excluding stats", excludedTable))
+			}
+			src.Excluded = append(src.Excluded, excludedTable)
+		}
 		src.SchemaVersion = manifest.SchemaVersion
 		src.DBType = manifest.DBType
 		src.Kind = "suibak"
@@ -1165,16 +1276,31 @@ func PreflightMigration(opts MigrationOptions) (*MigrationPreflight, error) {
 	if !report.Valid {
 		return report, nil
 	}
+	// Merge exclusions already present in a .suibak source with requested ones.
+	effectiveExcluded := append([]string(nil), excluded...)
+	for _, e := range src.Excluded {
+		found := false
+		for _, existing := range effectiveExcluded {
+			if existing == e {
+				found = true
+				break
+			}
+		}
+		if !found {
+			effectiveExcluded = append(effectiveExcluded, e)
+		}
+	}
+	sort.Strings(effectiveExcluded)
+	report.Excluded = effectiveExcluded
+
+	stateDir, err := resolveMigrationStateDir(opts.StateDir)
+	if err != nil {
+		return report, err
+	}
 	now := time.Now().Unix()
 	issued := now
 	expires := now + int64(MigrationConfirmTTL/time.Second)
-	tokenPayload := migrationTokenPayload{
-		Version: 1, IssuedAt: issued, ExpiresAt: expires,
-		OptionsHash: migrationOptionsHash(opts),
-		SourceHash:  src.Digest,
-		TargetHash:  target.Fingerprint,
-	}
-	token, err := signMigrationToken(tokenPayload)
+	token, err := createMigrationConfirmState(stateDir, migrationOptionsHash(opts, stateDir), src.Digest, target.Fingerprint, issued, expires)
 	if err != nil {
 		return report, err
 	}
@@ -1200,18 +1326,48 @@ func RunMigration(opts MigrationOptions, confirmToken string) (*MigrationResult,
 	if err != nil {
 		return nil, err
 	}
-	tokenPayload, err := parseMigrationToken(confirmToken, time.Now().Unix())
+	stateDir, err := resolveMigrationStateDir(opts.StateDir)
 	if err != nil {
 		return nil, err
 	}
-	if tokenPayload.OptionsHash != migrationOptionsHash(opts) {
+	tokenID, statePath, err := stateFilePath(stateDir, confirmToken)
+	if err != nil {
+		return nil, err
+	}
+	lockPath := statePath + ".lock"
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return nil, errors.New("migration confirmation token is already in use or was already consumed; run preflight again")
+		}
+		return nil, err
+	}
+	_ = lockFile.Close()
+	defer os.Remove(lockPath)
+	state, err := readMigrationConfirmState(statePath)
+	if err != nil {
+		return nil, err
+	}
+	secretPart := strings.SplitN(confirmToken, ".", 2)[1]
+	secretHash := sha256.Sum256([]byte(secretPart))
+	if hex.EncodeToString(secretHash[:]) != state.TokenHash {
+		return nil, errors.New("migration confirmation token is invalid")
+	}
+	if state.Status != "pending" {
+		return nil, fmt.Errorf("migration confirmation token is %s; run preflight again", state.Status)
+	}
+	now := time.Now().Unix()
+	if now > state.ExpiresAt {
+		return nil, errors.New("migration confirmation token expired; run preflight again")
+	}
+	if state.OptionsHash != migrationOptionsHash(opts, stateDir) {
 		return nil, errors.New("migration confirmation token does not match the current options")
 	}
 	target, err := validateTarget(opts, opts.Source.Path)
 	if err != nil {
 		return nil, err
 	}
-	if target.Fingerprint != tokenPayload.TargetHash {
+	if target.Fingerprint != state.TargetHash {
 		return nil, errors.New("target database changed after preflight; run preflight again")
 	}
 	src, err := prepareSource(opts, opts.Source.Path)
@@ -1226,15 +1382,35 @@ func RunMigration(opts MigrationOptions, confirmToken string) (*MigrationResult,
 		merged := append([]DataConflict(nil), src.Conflicts...)
 		return nil, &DataMigrationError{Report: &DataMigrationReport{Step: "migration", Valid: false, Conflicts: merged}}
 	}
-	if src.Digest != tokenPayload.SourceHash {
+	if src.Digest != state.SourceHash {
 		return nil, errors.New("source database changed after preflight; run preflight again")
+	}
+	// Merge source-backup exclusions; validate all are supported before writes.
+	for _, e := range src.Excluded {
+		if e != "stats" {
+			return nil, fmt.Errorf("source backup excludes unsupported table %q; controlled migration only supports stats", e)
+		}
+		found := false
+		for _, existing := range excluded {
+			if existing == e {
+				found = true
+				break
+			}
+		}
+		if !found {
+			excluded = append(excluded, e)
+		}
+	}
+	sort.Strings(excluded)
+	if len(excluded) > 0 {
+		excludeStr = strings.Join(excluded, ",")
 	}
 	// Revalidate target immediately before touching it.
 	targetNow, err := validateTarget(opts, opts.Source.Path)
 	if err != nil {
 		return nil, err
 	}
-	if targetNow.Fingerprint != tokenPayload.TargetHash {
+	if targetNow.Fingerprint != state.TargetHash {
 		return nil, errors.New("target database changed after preflight; run preflight again")
 	}
 	target = targetNow
@@ -1281,24 +1457,26 @@ func RunMigration(opts MigrationOptions, confirmToken string) (*MigrationResult,
 		expected[spec.name] = d
 	}
 	var verification []string
-	var verifyErr error
 	verify := func(tx *gorm.DB) error {
 		checks, err := verifyMigrationTarget(tx, src.workDB, includedNames, expected, specs, excludedSet)
 		if err != nil {
-			verifyErr = err
 			return err
 		}
 		verification = checks
 		return nil
-	}
-	if verifyErr != nil {
-		return nil, verifyErr
 	}
 
 	if MigrationBeforeApplyHook != nil {
 		if err := MigrationBeforeApplyHook(); err != nil {
 			return nil, err
 		}
+	}
+	// Consume the confirmation state atomically under the lock before target
+	// writes. Failures proven to have left the target unchanged revert to
+	// pending so the operator may retry; success marks consumed permanently.
+	state.Status = "in_progress"
+	if err := writeMigrationConfirmState(statePath, state); err != nil {
+		return nil, err
 	}
 	var safetyBackup string
 	var stopDuration time.Duration
@@ -1312,8 +1490,20 @@ func RunMigration(opts MigrationOptions, confirmToken string) (*MigrationResult,
 		err = fmt.Errorf("unsupported target type %q", target.Type)
 	}
 	if err != nil {
+		// Revert to pending only when the target still matches its preflight
+		// state, proving this attempt did not switch any data.
+		if fresh, vErr := validateTarget(opts, opts.Source.Path); vErr == nil && fresh.Exists == target.Exists && fresh.Fingerprint == target.Fingerprint {
+			state.Status = "pending"
+			_ = writeMigrationConfirmState(statePath, state)
+		}
 		return nil, err
 	}
+	state.Status = "consumed"
+	state.ConsumedAt = time.Now().Unix()
+	if err := writeMigrationConfirmState(statePath, state); err != nil {
+		return nil, fmt.Errorf("migration applied but confirmation state could not be marked consumed: %w", err)
+	}
+	_ = tokenID
 	sampleMemPeak(&peak)
 	tempBytes := dirBytes(src.workDir) + tempTargetBytes
 	if src.TempBytes > tempBytes {
