@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/service"
 
@@ -202,6 +203,10 @@ func lineFromURL(link string, index int) viewLine {
 				}
 				if port, ok := body["port"].(float64); ok {
 					line.Port = int(port)
+				} else if portText, ok := body["port"].(string); ok {
+					if port, err := strconv.Atoi(portText); err == nil {
+						line.Port = port
+					}
 				}
 				if netValue, ok := body["net"].(string); ok && netValue != "" {
 					line.Transport = strings.ToUpper(netValue)
@@ -319,17 +324,12 @@ func groupTitle(group *model.SubscriptionGroup) string {
 	return group.Name
 }
 
-func memberLineCount(service *GroupSubService, client *model.Client, groupID uint) int {
-	links, err := service.getClientLinksForGroup(client, groupID)
-	if err != nil {
-		return 0
-	}
-	return len(links)
-}
-
-func (s *SubHandler) customerBoot(c *gin.Context, group *model.SubscriptionGroup, clients []*model.Client, members []*model.SubscriptionMember) *customerGroupBoot {
+func (s *SubHandler) customerBoot(c *gin.Context, batch *service.SubscriptionBatchData, linksByClient map[uint][]string) *customerGroupBoot {
 	base := s.subBase(c)
 	now := time.Now().Unix()
+	group := batch.Group
+	clients := batch.Clients
+	members := batch.Members
 	groupSub, _ := service.GroupSubscriptionLink(base, group)
 	lineCount := 0
 	rows := make([]customerMemberRow, 0, len(clients))
@@ -342,7 +342,7 @@ func (s *SubHandler) customerBoot(c *gin.Context, group *model.SubscriptionGroup
 		if member == nil {
 			continue
 		}
-		count := memberLineCount(&s.GroupSubService, client, group.Id)
+		count := len(linksByClient[client.Id])
 		lineCount += count
 		subURL, _ := service.MemberSubscriptionLink(base, member)
 		viewURL, _ := service.MemberViewLink(base, member)
@@ -401,26 +401,27 @@ func (s *SubHandler) renderCustomerPage(c *gin.Context, boot any) {
 }
 
 func (s *SubHandler) groupView(c *gin.Context) {
-	group, clients, err := s.GroupSubService.groupClients(c.Param("subid"), c.Query("token"))
+	batch, err := s.GroupSubService.loadGroupViewBatch(c.Param("subid"), c.Query("token"))
 	if err != nil {
 		s.renderViewError(c, 404, "订阅不存在或链接已失效")
 		return
 	}
+	group := batch.Group
+	clients := batch.Clients
+	members := batch.Members
 	base := s.subBase(c)
 	now := time.Now().Unix()
-	members, err := service.SubscriptionGroupMembers(nil, group.Id)
-	if err != nil {
-		s.renderViewError(c, 500, "无法读取订阅信息")
-		return
-	}
+	snapshot := newSubscriptionRenderSnapshot(batch, 0)
+	env := newSubscriptionRenderEnv(snapshot.settings)
+	linksByClient := s.GroupSubService.linksByClient(snapshot, env.memo)
 	if s.customer != nil {
-		s.renderCustomerPage(c, s.customerBoot(c, group, clients, members))
+		s.renderCustomerPage(c, s.customerBoot(c, batch, linksByClient))
 		return
 	}
 	groupSub, _ := service.GroupSubscriptionLink(base, group)
 	lineCount := 0
 	for _, client := range clients {
-		lineCount += memberLineCount(&s.GroupSubService, client, group.Id)
+		lineCount += len(linksByClient[client.Id])
 	}
 	android, ios := buildApps(groupSub)
 	data := &groupViewData{
@@ -438,23 +439,19 @@ func (s *SubHandler) groupView(c *gin.Context) {
 }
 
 func (s *SubHandler) groupMemberData(c *gin.Context) {
-	group, clients, err := s.GroupSubService.groupClients(c.Param("subid"), c.Query("token"))
+	batch, err := s.GroupSubService.loadGroupViewBatch(c.Param("subid"), c.Query("token"))
 	if err != nil {
 		c.JSON(404, gin.H{"error": "not found"})
 		return
 	}
+	group := batch.Group
 	memberID, err := strconv.ParseUint(c.Param("memberId"), 10, 64)
 	if err != nil || memberID == 0 {
 		c.JSON(404, gin.H{"error": "not found"})
 		return
 	}
-	members, err := service.SubscriptionGroupMembers(nil, group.Id)
-	if err != nil {
-		c.JSON(500, gin.H{"error": "read failed"})
-		return
-	}
 	var selected *model.SubscriptionMember
-	for _, item := range members {
+	for _, item := range batch.Members {
 		if item.Id == uint(memberID) && item.GroupId == group.Id {
 			selected = item
 			break
@@ -465,7 +462,7 @@ func (s *SubHandler) groupMemberData(c *gin.Context) {
 		return
 	}
 	var client *model.Client
-	for _, item := range clients {
+	for _, item := range batch.Clients {
 		if item.Id == selected.ClientId {
 			client = item
 			break
@@ -478,11 +475,14 @@ func (s *SubHandler) groupMemberData(c *gin.Context) {
 	base := s.subBase(c)
 	now := time.Now().Unix()
 	subURL, _ := service.MemberSubscriptionLink(base, selected)
-	links, err := s.GroupSubService.getClientLinksForGroup(client, group.Id)
-	if err != nil {
-		c.JSON(500, gin.H{"error": "read failed"})
+	snapshot := newSubscriptionRenderSnapshot(batch, client.Id)
+	if len(snapshot.clients) == 0 {
+		c.JSON(404, gin.H{"error": "not found"})
 		return
 	}
+	env := newSubscriptionRenderEnv(snapshot.settings)
+	item := snapshot.clients[0]
+	links := s.GroupSubService.SubService.renderSnapshotLinks(item.Client, item.Links, snapshot.settings.ShowInfo, env.memo)
 	lines := make([]viewLine, 0, len(links))
 	for i, link := range links {
 		line := lineFromURL(link, i)
@@ -501,24 +501,28 @@ func (s *SubHandler) groupMemberData(c *gin.Context) {
 }
 
 func (s *SubHandler) clientView(c *gin.Context) {
-	client, err := s.GroupSubService.memberClient(c.Param("subid"), c.Query("token"))
-	if err != nil {
-		s.renderViewError(c, 404, "订阅不存在、已被撤销或用户已禁用")
-		return
-	}
 	member, err := service.LoadSubscriptionMemberForAccess(nil, c.Param("subid"), c.Query("token"))
 	if err != nil || member.Revoked {
 		s.renderViewError(c, 404, "订阅不存在或链接已失效")
 		return
 	}
+	batch, err := service.LoadSubscriptionMemberBatch(database.GetDB(), member)
+	if err != nil {
+		s.renderViewError(c, 404, "订阅不存在、已被撤销或用户已禁用")
+		return
+	}
+	snapshot := newSubscriptionRenderSnapshot(batch, 0)
+	if len(snapshot.clients) == 0 {
+		s.renderViewError(c, 404, "订阅不存在、已被撤销或用户已禁用")
+		return
+	}
+	item := snapshot.clients[0]
+	client := item.Client
 	base := s.subBase(c)
 	now := time.Now().Unix()
 	subURL, _ := service.MemberSubscriptionLink(base, member)
-	links, err := s.GroupSubService.getClientLinksForGroup(client, member.GroupId)
-	if err != nil {
-		s.renderViewError(c, 500, "无法读取线路配置")
-		return
-	}
+	env := newSubscriptionRenderEnv(snapshot.settings)
+	links := s.GroupSubService.SubService.renderSnapshotLinks(client, item.Links, snapshot.settings.ShowInfo, env.memo)
 	lines := make([]viewLine, 0, len(links))
 	for i, link := range links {
 		line := lineFromURL(link, i)

@@ -179,6 +179,12 @@ func InitDB(dbPath string) error {
 	if err != nil {
 		return err
 	}
+	if err = ensureDataSchema(db); err != nil {
+		return err
+	}
+	if err = runDataMigration(db, dbType); err != nil {
+		return err
+	}
 	err = initUser()
 	if err != nil {
 		return err
@@ -192,6 +198,12 @@ func InitDB(dbPath string) error {
 // PostgreSQL schema to upgrade from, and their SQL is SQLite-only.
 func initPostgres() error {
 	if err := db.AutoMigrate(schemaModels()...); err != nil {
+		return err
+	}
+	if err := ensureDataSchema(db); err != nil {
+		return err
+	}
+	if err := runDataMigration(db, config.DBPostgres); err != nil {
 		return err
 	}
 

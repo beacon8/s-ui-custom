@@ -21,7 +21,7 @@ func jsonBlobTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	if err := db.AutoMigrate(&model.Client{}); err != nil {
+	if err := db.AutoMigrate(&model.Client{}, &model.ClientInbound{}, &model.Inbound{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	clients := []model.Client{
@@ -34,6 +34,13 @@ func jsonBlobTestDB(t *testing.T) *gorm.DB {
 		if err := db.Create(&clients[i]).Error; err != nil {
 			t.Fatalf("seed: %v", err)
 		}
+	}
+	relations := []model.ClientInbound{
+		{ClientId: 1, InboundId: 1, Position: 0}, {ClientId: 1, InboundId: 2, Position: 1},
+		{ClientId: 2, InboundId: 1, Position: 0}, {ClientId: 2, InboundId: 23, Position: 1},
+	}
+	if err := db.Create(&relations).Error; err != nil {
+		t.Fatalf("seed relations: %v", err)
 	}
 	return db
 }

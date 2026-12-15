@@ -88,8 +88,12 @@ func pgToolEnv(dsn string) []string {
 	if err != nil {
 		return os.Environ()
 	}
+	host := u.Hostname()
+	if socketHost := u.Query().Get("host"); socketHost != "" {
+		host = socketHost
+	}
 	env := append(os.Environ(),
-		"PGHOST="+u.Hostname(),
+		"PGHOST="+host,
 		"PGDATABASE="+strings.TrimPrefix(u.Path, "/"),
 	)
 	if port := u.Port(); port != "" {
@@ -353,8 +357,11 @@ func TestDualDBDataFlow(t *testing.T) {
 				t.Fatalf("create client %s: %v", c.Name, err)
 			}
 		}
+		if err := db.Create(&model.ClientInbound{ClientId: alice.Id, InboundId: inbound.Id, Position: 0}).Error; err != nil {
+			t.Fatalf("create alice membership: %v", err)
+		}
 
-		// Inbound listing joins clients by the inbounds JSON array.
+		// Inbound listing joins clients through client_inbounds.
 		inbounds, err := (&service.InboundService{}).GetAll()
 		if err != nil {
 			t.Fatalf("InboundService.GetAll: %v", err)
@@ -413,20 +420,14 @@ func TestDualDBDataFlow(t *testing.T) {
 			}
 		}
 
-		// Removing the inbound drops it from every client's inbounds array.
+		// Removing the inbound drops its membership rows.
 		if err := (&service.ClientService{}).UpdateClientsOnInboundDelete(db, inbound.Id, inbound.Tag); err != nil {
 			t.Fatalf("UpdateClientsOnInboundDelete: %v", err)
 		}
-		var aliceAfter model.Client
-		if err := db.First(&aliceAfter, alice.Id).Error; err != nil {
-			t.Fatal(err)
-		}
-		var inboundsAfter []uint
-		if err := json.Unmarshal(aliceAfter.Inbounds, &inboundsAfter); err != nil {
-			t.Fatalf("alice inbounds after delete: %q: %v", aliceAfter.Inbounds, err)
-		}
-		if len(inboundsAfter) != 0 {
-			t.Fatalf("alice inbounds after delete = %v", inboundsAfter)
+		var relationsAfter int64
+		db.Model(&model.ClientInbound{}).Where("inbound_id = ?", inbound.Id).Count(&relationsAfter)
+		if relationsAfter != 0 {
+			t.Fatalf("memberships after inbound delete = %d", relationsAfter)
 		}
 	})
 }

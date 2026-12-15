@@ -973,7 +973,7 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 		if err := tx.Exec(fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s", tableName, colList, colList, tmpName)).Error; err != nil {
 			return safetyPath, fmt.Errorf("switching %s: %w", spec.name, err)
 		}
-		if postgres {
+		if postgres && backupSpecHasColumn(spec, "id") {
 			if err := resetPostgresSequence(tx, spec.name); err != nil {
 				return safetyPath, fmt.Errorf("resetting sequence for %s: %w", spec.name, err)
 			}
@@ -982,6 +982,10 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 	if !postgres {
 		for _, table := range manifest.Tables {
 			spec := specByName[table.Name]
+			if !backupSpecHasColumn(spec, "id") {
+				// Composite-key tables have no sqlite_sequence entry.
+				continue
+			}
 			var maxID sql.NullInt64
 			if err := tx.Raw("SELECT MAX(\"id\") FROM " + quoteIdentifier(spec.name)).Row().Scan(&maxID); err != nil {
 				return safetyPath, err
@@ -1063,6 +1067,15 @@ func insertBackupRows(tx *gorm.DB, stagingTable string, spec backupTableSpec, ro
 		}
 	}
 	return nil
+}
+
+func backupSpecHasColumn(spec backupTableSpec, name string) bool {
+	for _, c := range spec.columns {
+		if c.name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // resetPostgresSequence makes the next generated id follow the restored rows.

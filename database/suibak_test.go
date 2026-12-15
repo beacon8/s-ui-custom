@@ -210,7 +210,7 @@ var allBackupTables = []string{
 	"settings", "tls", "inbounds", "outbounds", "services", "endpoints",
 	"users", "tokens", "stats", "clients", "changes", "import_batches",
 	"subscription_groups", "subscription_members", "relay_plans",
-	"subscription_relay_bindings",
+	"subscription_relay_bindings", "client_inbounds",
 }
 
 func writeCraftedBackup(t *testing.T, manifest map[string]any, ndjson string) string {

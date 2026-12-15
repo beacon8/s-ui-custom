@@ -72,7 +72,7 @@ func (s *SubHandler) subs(c *gin.Context) {
 	}
 
 	s.addHeaders(c, headers)
-
+	c.Header("Cache-Control", "no-store")
 	c.String(200, *result)
 }
 
@@ -87,6 +87,7 @@ func (s *SubHandler) subHeaders(c *gin.Context) {
 
 	headers := s.SubService.getClientHeaders(client)
 	s.addHeaders(c, headers)
+	c.Header("Cache-Control", "no-store")
 
 	c.Status(200)
 }
