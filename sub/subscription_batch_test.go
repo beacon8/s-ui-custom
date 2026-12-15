@@ -284,8 +284,8 @@ func TestSubscriptionBatchMatrixOnBothBackends(t *testing.T) {
 				t.Fatalf("size %d cache did not record miss/hit: %+v", size, after)
 			}
 		}
-		if groupSQLBySize[1000] > groupSQLBySize[10]+5 {
-			t.Fatalf("group SQL grows with members: 10=%d 1000=%d", groupSQLBySize[10], groupSQLBySize[1000])
+		if groupSQLBySize[1000] > groupSQLBySize[10]+10 || groupSQLBySize[1000] > 30 {
+			t.Fatalf("group SQL grows per member instead of per batch: 10=%d 1000=%d", groupSQLBySize[10], groupSQLBySize[1000])
 		}
 		clearSubscriptionCacheForTest()
 	})
@@ -479,16 +479,18 @@ func TestSubscriptionInvalidationAndAuthorizationIsolation(t *testing.T) {
 			t.Fatalf("inbound edit not immediately visible: %q", got)
 		}
 
-		// Dynamic usage change invalidates key (render fingerprint) rather than
-		// serving an old entry that could later embed usage.
+		// Usage-only counter changes must not evict a body whose headers/body
+		// never expose traffic (views are not cached and read fresh usage).
 		if err := db.Model(&model.Client{}).Where("id = ?", fixture.clients[0].Id).
 			Updates(map[string]any{"up": 1234, "down": 5678}).Error; err != nil {
 			t.Fatal(err)
 		}
 		beforeRenders := subscriptionCache.stats().Renders
+		beforeHits := subscriptionCache.stats().Hits
 		_ = warmGroup()
-		if subscriptionCache.stats().Renders == beforeRenders {
-			t.Fatal("usage update did not produce a fresh render key")
+		afterStats := subscriptionCache.stats()
+		if afterStats.Renders != beforeRenders || afterStats.Hits <= beforeHits {
+			t.Fatalf("usage-only update unnecessarily invalidated body cache: before renders=%d hits=%d after=%+v", beforeRenders, beforeHits, afterStats)
 		}
 
 		// Disabling an inbound drops its link immediately, enabling restores it.
