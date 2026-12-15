@@ -163,7 +163,10 @@ func ParseCmd() {
 			fmt.Println(err)
 			return
 		}
-		backupDb(output, exclude)
+		if err := backupDb(output, exclude); err != nil {
+			fmt.Fprintln(os.Stderr, "backup failed:", err)
+			os.Exit(1)
+		}
 
 	case "restore":
 		err := restoreCmd.Parse(os.Args[2:])

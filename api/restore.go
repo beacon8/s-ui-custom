@@ -19,6 +19,7 @@ type pendingRestore struct {
 	path     string
 	manifest database.BackupManifest
 	expires  time.Time
+	timer    *time.Timer
 }
 
 var (
@@ -26,7 +27,8 @@ var (
 	pendingRestores  = map[string]pendingRestore{}
 )
 
-const pendingRestoreTTL = 15 * time.Minute
+// pendingRestoreTTL is a variable so tests can exercise expiry without waiting 15 minutes.
+var pendingRestoreTTL = 15 * time.Minute
 
 // triggerRestart is a variable so tests can avoid sending SIGHUP to the test
 // binary; production reloads the panel after a successful restore.
@@ -34,13 +36,32 @@ var triggerRestart = database.SendSighup
 
 func cleanupPendingRestores() {
 	now := time.Now()
+	var expired []string
 	pendingRestoreMu.Lock()
-	defer pendingRestoreMu.Unlock()
 	for id, p := range pendingRestores {
 		if now.After(p.expires) {
-			os.Remove(p.path)
+			if p.timer != nil {
+				p.timer.Stop()
+			}
 			delete(pendingRestores, id)
+			expired = append(expired, p.path)
 		}
+	}
+	pendingRestoreMu.Unlock()
+	for _, path := range expired {
+		os.Remove(path)
+	}
+}
+
+func expirePendingRestore(uploadID string) {
+	pendingRestoreMu.Lock()
+	p, ok := pendingRestores[uploadID]
+	if ok {
+		delete(pendingRestores, uploadID)
+	}
+	pendingRestoreMu.Unlock()
+	if ok {
+		os.Remove(p.path)
 	}
 }
 
@@ -117,12 +138,14 @@ func (a *ApiService) RestorePreview(c *gin.Context) {
 	uploadID := hex.EncodeToString(raw[:])
 
 	cleanupPendingRestores()
-	pendingRestoreMu.Lock()
-	pendingRestores[uploadID] = pendingRestore{
+	entry := pendingRestore{
 		path:     tmpPath,
 		manifest: *manifest,
 		expires:  time.Now().Add(pendingRestoreTTL),
 	}
+	entry.timer = time.AfterFunc(pendingRestoreTTL, func() { expirePendingRestore(uploadID) })
+	pendingRestoreMu.Lock()
+	pendingRestores[uploadID] = entry
 	pendingRestoreMu.Unlock()
 
 	resp.UploadID = uploadID
@@ -148,6 +171,9 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 	pendingRestoreMu.Lock()
 	pending, ok := pendingRestores[uploadID]
 	if ok {
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
 		delete(pendingRestores, uploadID)
 	}
 	pendingRestoreMu.Unlock()

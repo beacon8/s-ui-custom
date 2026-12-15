@@ -6,7 +6,9 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -177,5 +179,95 @@ func TestBackupDownloadAndRestoreAPI(t *testing.T) {
 	resp.Body.Close()
 	if unknown.Success {
 		t.Fatal("unknown upload id accepted")
+	}
+}
+
+func TestRestorePreviewExpiresWithoutNewRequests(t *testing.T) {
+	previousRestart := triggerRestart
+	triggerRestart = func() error { return nil }
+	defer func() { triggerRestart = previousRestart }()
+	previousTTL := pendingRestoreTTL
+	pendingRestoreTTL = 500 * time.Millisecond
+	defer func() { pendingRestoreTTL = previousTTL }()
+
+	srv, token, _ := apiv2TestServer(t)
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/apiv2/getdb", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Token", token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupBytes, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("getdb: %v %d", err, resp.StatusCode)
+	}
+
+	body, contentType := multipartBackupBody(t, "backup.suibak", backupBytes)
+	req, _ = http.NewRequest(http.MethodPost, srv.URL+"/apiv2/restorePreview", body)
+	req.Header.Set("Token", token)
+	req.Header.Set("Content-Type", contentType)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var preview Msg
+	if err := json.NewDecoder(resp.Body).Decode(&preview); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !preview.Success {
+		t.Fatalf("preview failed: %+v", preview)
+	}
+	raw, _ := json.Marshal(preview.Obj)
+	var obj struct {
+		UploadID string `json:"uploadId"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatal(err)
+	}
+	pendingRestoreMu.Lock()
+	pending, ok := pendingRestores[obj.UploadID]
+	pendingRestoreMu.Unlock()
+	if !ok {
+		t.Fatal("pending upload not recorded")
+	}
+	if _, err := os.Stat(pending.path); err != nil {
+		t.Fatalf("pending upload file missing: %v", err)
+	}
+
+	// No further API requests: the timer must remove the temp file on expiry.
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		_, statErr := os.Stat(pending.path)
+		pendingRestoreMu.Lock()
+		_, stillPending := pendingRestores[obj.UploadID]
+		pendingRestoreMu.Unlock()
+		if os.IsNotExist(statErr) && !stillPending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expired preview temp file not removed without new requests: stat=%v pending=%v", statErr, stillPending)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	confirmBody, _ := json.Marshal(map[string]string{"uploadId": obj.UploadID})
+	req, _ = http.NewRequest(http.MethodPost, srv.URL+"/apiv2/restoreConfirm", bytes.NewReader(confirmBody))
+	req.Header.Set("Token", token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var confirm Msg
+	_ = json.NewDecoder(resp.Body).Decode(&confirm)
+	resp.Body.Close()
+	if confirm.Success {
+		t.Fatal("expired upload could still be confirmed")
 	}
 }

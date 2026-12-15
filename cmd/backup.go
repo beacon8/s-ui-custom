@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,26 +10,22 @@ import (
 	"github.com/alireza0/s-ui/database"
 )
 
-func backupDb(output string, exclude string) {
+func backupDb(output string, exclude string) error {
 	if output == "" {
-		fmt.Println("backup failed: -output is required (use - for stdout)")
-		return
+		return errors.New("-output is required (use - for stdout)")
 	}
 	if err := database.InitDB(config.GetDBPath()); err != nil {
-		fmt.Println("backup failed:", err)
-		return
+		return err
 	}
 	if output == "-" {
 		if _, err := database.BuildBackup(os.Stdout, exclude); err != nil {
-			fmt.Fprintln(os.Stderr, "backup failed:", err)
-			os.Exit(1)
+			return err
 		}
-		return
+		return nil
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(output), ".s-ui-backup-*.tmp")
 	if err != nil {
-		fmt.Println("backup failed:", err)
-		return
+		return err
 	}
 	tmpPath := tmp.Name()
 	manifest, buildErr := database.BuildBackup(tmp, exclude)
@@ -38,18 +35,16 @@ func backupDb(output string, exclude string) {
 	}
 	if buildErr != nil {
 		os.Remove(tmpPath)
-		fmt.Println("backup failed:", buildErr)
-		os.Exit(1)
+		return buildErr
 	}
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		os.Remove(tmpPath)
-		fmt.Println("backup failed:", err)
-		os.Exit(1)
+		return err
 	}
 	if err := os.Rename(tmpPath, output); err != nil {
 		os.Remove(tmpPath)
-		fmt.Println("backup failed:", err)
-		os.Exit(1)
+		return err
 	}
 	fmt.Printf("backup saved to %s (%s, %d tables)\n", output, manifest.DBType, len(manifest.Tables))
+	return nil
 }
