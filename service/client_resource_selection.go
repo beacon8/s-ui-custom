@@ -23,6 +23,10 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
+// clientResourceNow is a clock seam for selection/export TTL tests; production
+// uses time.Now.
+var clientResourceNow = time.Now
+
 const (
 	clientSelectionMaxTotalIDs = 500000
 	clientExportDefaultLimit   = 100
@@ -68,17 +72,37 @@ func InvalidateClientSelections() {
 	clientSelections.byID = map[string]*clientSelectionSnapshot{}
 	clientSelections.totalIDs = 0
 	clientSelections.mu.Unlock()
+	clientExportSessions.invalidateAll()
 }
 
 func (s *clientSelectionStore) purgeExpiredLocked(now int64) {
 	for id, snap := range s.byID {
-		if snap.expiresAt <= now {
+		if snap.expiresAt <= now && !clientExportSessions.hasSnapshot(id) {
 			s.totalIDs -= len(snap.ids)
 			delete(s.byID, id)
 		}
 	}
 	if s.totalIDs < 0 {
 		s.totalIDs = 0
+	}
+}
+
+func (s *clientSelectionStore) releaseIfExpired(snap *clientSelectionSnapshot, now int64) {
+	if snap == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := s.byID[snap.id]
+	if !ok || current != snap {
+		return
+	}
+	if snap.expiresAt <= now && !clientExportSessions.hasSnapshot(snap.id) {
+		s.totalIDs -= len(snap.ids)
+		delete(s.byID, snap.id)
+		if s.totalIDs < 0 {
+			s.totalIDs = 0
+		}
 	}
 }
 
@@ -185,7 +209,7 @@ func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, act
 	if norm.State == "online" {
 		return nil, clientFieldErr("DEPENDENCY_UNAVAILABLE", "filter.state", "online filtering requires the session index (09), which is not connected on this branch")
 	}
-	nowMs := time.Now().UnixMilli()
+	nowMs := clientResourceNow().UnixMilli()
 	var ids []uint
 	var changeID int64
 	err := withClientSelectionSnapshotRead(db, func(rtx *gorm.DB) error {
@@ -216,7 +240,7 @@ func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, act
 		return nil, clientErr("INTERNAL", "unable to create selection id")
 	}
 	selectionID := "sel_" + base64.RawURLEncoding.EncodeToString(rawID[:])
-	now := time.Now().Unix()
+	now := clientResourceNow().Unix()
 	snap := &clientSelectionSnapshot{
 		id: selectionID, actorID: actorID, ids: ids, idSet: idSet,
 		filterHash: clientFilterFingerprint(norm),
@@ -248,7 +272,7 @@ func (s *clientSelectionStore) lookup(actorID uint, selectionID string) (*client
 	if selectionID == "" {
 		return nil, clientFieldErr("INVALID_TARGET", "target.selectionId", "selectionId is required")
 	}
-	now := time.Now().Unix()
+	now := clientResourceNow().Unix()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap, ok := s.byID[selectionID]
@@ -257,8 +281,10 @@ func (s *clientSelectionStore) lookup(actorID uint, selectionID string) (*client
 		return nil, &ClientResourceError{Code: "SELECTION_NOT_FOUND", Message: "selection snapshot was not found, expired or lost after restart; confirm the selection again", Field: "target.selectionId"}
 	}
 	if snap.expiresAt <= now {
-		s.totalIDs -= len(snap.ids)
-		delete(s.byID, selectionID)
+		if !clientExportSessions.hasSnapshot(selectionID) {
+			s.totalIDs -= len(snap.ids)
+			delete(s.byID, selectionID)
+		}
 		return nil, &ClientResourceError{Code: "SELECTION_EXPIRED", Message: "selection snapshot expired; confirm the selection again", Field: "target.selectionId"}
 	}
 	s.purgeExpiredLocked(now)
@@ -632,13 +658,6 @@ type ClientExportResponse struct {
 	NextCursor string             `json:"nextCursor"`
 }
 
-type clientExportCursor struct {
-	Version int    `json:"v"`
-	ActorID uint   `json:"a"`
-	Target  string `json:"t"`
-	LastID  uint   `json:"l"`
-}
-
 func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostname string) (*ClientExportResponse, *ClientResourceError) {
 	fields, ce := parseClientObject(raw)
 	if ce != nil {
@@ -676,106 +695,61 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 	if ce != nil {
 		return nil, ce
 	}
-	resolved, ce := resolveClientTarget(db, actorID, spec, false)
-	if ce != nil {
-		return nil, ce
-	}
-	if resolved.Snapshot == nil {
-		if ce := verifyClientIDListExistence(db, resolved.Explicit, "target"); ce != nil {
-			return nil, ce
-		}
-	}
-	hash := resolved.targetHash(actorID)
-	var lastID uint
 	cursorRaw := ""
 	if rawCursor, ok := fields["cursor"]; ok {
 		if ce := rejectNullField("cursor", rawCursor); ce != nil {
 			return nil, ce
 		}
-		var s string
-		if err := json.Unmarshal(rawCursor, &s); err != nil {
+		var cur string
+		if err := json.Unmarshal(rawCursor, &cur); err != nil {
 			return nil, clientFieldErr("INVALID_CURSOR", "cursor", "cursor must be a string")
 		}
-		cursorRaw = strings.TrimSpace(s)
+		cursorRaw = strings.TrimSpace(cur)
 	}
-	if cursorRaw != "" {
-		rawCursor, err := base64.RawURLEncoding.DecodeString(cursorRaw)
-		if err != nil {
-			return nil, clientErr("INVALID_CURSOR", "cursor is not valid; restart export from the first page")
+	now := clientResourceNow().Unix()
+	var resolved *resolvedClientTarget
+	var session *clientExportSession
+	var cursorAnchor uint
+	continuation := cursorRaw != ""
+	if continuation {
+		cur, ce := clientExportSessions.parseCursor(cursorRaw)
+		if ce != nil {
+			return nil, ce
 		}
-		var cur clientExportCursor
-		if json.Unmarshal(rawCursor, &cur) != nil || cur.Version != 1 || cur.LastID == 0 {
-			return nil, clientErr("INVALID_CURSOR", "cursor is not valid; restart export from the first page")
+		if cur.ActorID != actorID {
+			return nil, clientFieldErr("SELECTION_FORBIDDEN", "target", "cursor belongs to another administrator")
 		}
-		if cur.ActorID != actorID || cur.Target != hash {
-			return nil, clientErr("CURSOR_MISMATCH", "cursor belongs to another target or administrator; restart export from the first page")
-		}
-		lastID = cur.LastID
-	}
-	// Validate full target existence when small or when an audited change has
-	// happened since the snapshot froze. Large unchanged selections stay
-	// O(page) rather than walking all ids on every page.
-	if resolved.Snapshot != nil {
-		snap := resolved.Snapshot
-		currentChange, err := currentClientChangesID(db)
-		if err != nil {
-			return nil, clientDBError("export revision", err)
-		}
-		needVerify := resolved.Total <= clientExportVerifySmall
-		snap.mu.Lock()
-		if !snap.verifiedOK || snap.verifiedChange != currentChange || snap.verifiedExcludeHash != resolved.ExcludeHash {
-			needVerify = true
-		}
-		snap.mu.Unlock()
-		if needVerify {
-			effective := effectiveSelectionIDs(snap, resolved.Exclude)
-			if ce := verifyClientIDListExistence(db, effective, "target.selectionId"); ce != nil {
-				return nil, ce
+		if spec.HasIDs {
+			reqHash := clientRequestHash("target", actorID, "", spec.Canonical, nil)
+			if cur.Target != reqHash {
+				return nil, clientFieldErr("CURSOR_MISMATCH", "target", "cursor belongs to another target; restart export from the first page")
 			}
-			snap.mu.Lock()
-			snap.verifiedOK = true
-			snap.verifiedChange = currentChange
-			snap.verifiedExcludeHash = resolved.ExcludeHash
-			snap.mu.Unlock()
 		}
-	}
-
-	// Collect the next page of ids from the frozen target without rescanning
-	// earlier pages.
-	pageIDs := make([]uint, 0, limit)
-	hasMore := false
-	effectiveAtOrBefore := func(id uint) bool {
-		if _, skip := resolved.Exclude[id]; skip {
-			return false
+		session, ce = clientExportSessions.lookup(cur.SessionID, actorID, now)
+		if ce != nil {
+			return nil, ce
 		}
-		_ = id
-		return true
-	}
-	if resolved.Snapshot == nil {
-		ids := resolved.Explicit
-		start := sort.Search(len(ids), func(i int) bool { return ids[i] > lastID })
-		for i := start; i < len(ids); i++ {
-			if len(pageIDs) == limit {
-				hasMore = true
-				break
-			}
-			pageIDs = append(pageIDs, ids[i])
+		if cur.Target != session.TargetHash || cur.ExcludeHash != session.ExcludeHash {
+			return nil, clientFieldErr("CURSOR_MISMATCH", "target", "cursor belongs to another target or exclusion set; restart export from the first page")
 		}
+		resolved, ce = resolveClientTargetFromSession(db, actorID, spec, session)
+		if ce != nil {
+			return nil, ce
+		}
+		if cur.Anchor > session.HighestAnchor {
+			return nil, clientFieldErr("CURSOR_MISMATCH", "cursor", "cursor anchor is ahead of the issued page; restart export from the first page")
+		}
+		cursorAnchor = cur.Anchor
 	} else {
-		ids := resolved.Snapshot.ids
-		start := sort.Search(len(ids), func(i int) bool { return ids[i] > lastID })
-		for i := start; i < len(ids); i++ {
-			id := ids[i]
-			if !effectiveAtOrBefore(id) {
-				continue
-			}
-			if len(pageIDs) == limit {
-				hasMore = true
-				break
-			}
-			pageIDs = append(pageIDs, id)
+		resolved, ce = resolveClientTarget(db, actorID, spec, false)
+		if ce != nil {
+			return nil, ce
 		}
 	}
+	if ce := verifyClientExportTarget(db, resolved); ce != nil {
+		return nil, ce
+	}
+	pageIDs, hasMore := collectClientExportPage(resolved, cursorAnchor, limit)
 	items := make([]ClientExportItem, 0, len(pageIDs))
 	nextCursor := ""
 	if len(pageIDs) > 0 {
@@ -784,14 +758,54 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 			return nil, ce
 		}
 		if len(items) != len(pageIDs) {
-			// buildClientExportItems validates every requested id; this is a
-			// defensive check that never silently drops a deleted row.
 			return nil, clientErr("TARGET_MISSING", "a target client disappeared during export; confirm the selection again")
 		}
-		if hasMore {
-			rawCur, _ := json.Marshal(clientExportCursor{Version: 1, ActorID: actorID, Target: hash, LastID: pageIDs[len(pageIDs)-1]})
-			nextCursor = base64.RawURLEncoding.EncodeToString(rawCur)
+	}
+	if hasMore {
+		newAnchor := pageIDs[len(pageIDs)-1]
+		if continuation {
+			if newAnchor <= cursorAnchor {
+				return nil, clientFieldErr("CURSOR_MISMATCH", "cursor", "cursor anchor did not advance")
+			}
+			if ce := clientExportSessions.advance(session.ID, newAnchor, now); ce != nil {
+				return nil, ce
+			}
+			signed, ce := clientExportSessions.signCursor(clientExportCursor{
+				SessionID: session.ID, ActorID: actorID, Target: session.TargetHash,
+				ExcludeHash: session.ExcludeHash, Anchor: newAnchor,
+			})
+			if ce != nil {
+				return nil, ce
+			}
+			nextCursor = signed
+		} else {
+			hash := clientRequestHash("target", actorID, "", spec.Canonical, nil)
+			sessionID, ce := newClientExportSessionID()
+			if ce != nil {
+				return nil, ce
+			}
+			sess := &clientExportSession{
+				ID: sessionID, ActorID: actorID, TargetHash: hash, ExcludeHash: resolved.ExcludeHash,
+				Snapshot: resolved.Snapshot, StartedAt: now, LastProgressAt: now, HighestAnchor: newAnchor,
+			}
+			if resolved.Snapshot == nil {
+				sess.ExplicitIDs = append([]uint(nil), resolved.Explicit...)
+			}
+			if ce := clientExportSessions.create(sess, now); ce != nil {
+				return nil, ce
+			}
+			signed, ce := clientExportSessions.signCursor(clientExportCursor{
+				SessionID: sessionID, ActorID: actorID, Target: hash,
+				ExcludeHash: resolved.ExcludeHash, Anchor: newAnchor,
+			})
+			if ce != nil {
+				clientExportSessions.remove(sessionID, now)
+				return nil, ce
+			}
+			nextCursor = signed
 		}
+	} else if continuation {
+		clientExportSessions.remove(session.ID, now)
 	}
 	return &ClientExportResponse{Items: items, Total: resolved.Total, NextCursor: nextCursor}, nil
 }
