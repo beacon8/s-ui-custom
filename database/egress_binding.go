@@ -157,7 +157,7 @@ func PreflightEgressBindings(db *gorm.DB) (*DataMigrationReport, []EgressBinding
 	implicitDefaultTag := ""
 	if route.Final == "" {
 		var first model.Outbound
-		res := db.Model(&model.Outbound{}).Limit(1).Scan(&first)
+		res := db.Model(&model.Outbound{}).Select("id", "tag").Order("id ASC").Limit(1).Scan(&first)
 		if res.Error != nil {
 			return nil, nil, res.Error
 		}

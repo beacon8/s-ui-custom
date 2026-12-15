@@ -209,3 +209,10 @@
 
 - 新增 `validateNoBoundImplicitDefaultAfterChange` 并在 `OutboundService.Save` 的 `new`/`edit`/`del` 全部路径调用：当 stored config 的 `route.final` 未设置时，模拟变更后的有效出站顺序（与 `GetAllConfig` 同扫描顺序），若首个有效出站为独占绑定出口则明确拒绝（错误列出该 tag 与绑定客户，不猜默认、不自动改 `route.final`）。删除未绑定首个 `direct`、把未绑定/受管出口编辑成首个默认等路径都被拦截；显式设置 `route.final` 后删除安全，实际 `GetConfig` 与地址页展示/解析一致。
 - 双库测试 `TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault`：删首个 direct 被拒且 direct/受管出口/有效配置不变；删绑定出口仍被拒；显式 `route.final=manual-default` 后删除 direct 成功，绑定客户仍走 binding 出口、未绑定用户走 manual-default。
+
+### 02B 同根因收口：默认首项确定性、删除保护复用与导入预检一致（独立提交）
+
+- 默认首个出站（`route.final` 未设置时）统一按主键升序：`OutboundService.GetAllConfig`、`firstEffectiveOutbound`、删除/编辑后模拟首项、`database.PreflightEgressBindings` 均使用 `ORDER BY id ASC`，不再依赖 PG UPDATE 后无 ORDER BY 的物理顺序；有疑义/冲突继续保留手工规则并报告。
+- 删除/编辑后模拟首项改为 `WHERE id <> removed ORDER BY id ASC LIMIT 1` 只取首行 id/tag + 绑定查询，不再加载十万出站完整 options；`validateBindingsAgainstManualRules` 即使 `route` 缺失或为 null 也不再跳过隐式默认检查，空路由/无 route/删除 direct 后受管首项均拒绝（不改变核心/数据）；合法手工默认出口与显式 final 保持可用。
+- `ImportService.prospectiveConfig` 的 dry-run 传入本批新增出站 tag 集合，与写事务内已有 binding 一起判断首项，空出站/无 final 时 dry-run 与真实导入一致拒绝且不落行；`ClientService.Save` 的 `addbulk`/`editbulk` 对 null 元素返回业务错误并整批回滚，无 panic。
+- 双库回归：`TestImportRejectedWhenImplicitDefaultWouldBeBound`（新增强制 dry-run 一致性）、`TestConfigSaveWithoutRouteStillRejectsImplicitDefault`、`TestClientCreateRejectsNonZeroIDAndEditNeverCreates`（新增 null 元素整批失败）、`TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault`、`TestManagedOutboundEditAndNewSafety`、`TestEgressBindingPreflightRejectsImplicitDefaultOutbound` 全通过。

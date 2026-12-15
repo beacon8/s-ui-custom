@@ -939,6 +939,13 @@ func TestImportRejectedWhenImplicitDefaultWouldBeBound(t *testing.T) {
 		// Remove the default direct outbound and leave route.final unset.
 		db.Where("tag = ?", "direct").Delete(&model.Outbound{})
 		req := importTestRequest(inbound.Id, "203.0.2.70:1080:u:p")
+		// Dry-run must reach the same verdict as the real import.
+		dry := *req
+		dry.DryRun = true
+		dryRes, dryErr := (&ImportService{}).Import(&dry, "admin", "implicit-dry", "panel.example")
+		if dryErr != nil || dryRes == nil || dryRes.Valid || len(dryRes.Errors) == 0 || !strings.Contains(dryRes.Errors[0].Message, "route.final") {
+			t.Fatalf("dry run should reject implicit default consistently: res=%+v err=%+v", dryRes, dryErr)
+		}
 		_, ierr := (&ImportService{}).Import(req, "admin", "implicit-key", "panel.example")
 		if ierr == nil || !strings.Contains(ierr.Message, "route.final") {
 			t.Fatalf("expected implicit-default rejection, got %+v", ierr)
@@ -1045,6 +1052,44 @@ func TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault(t *testing
 		}
 		if addrAfter.Users[item.ClientName].Reason != OutboundAddressReasonBinding || addrAfter.Users["manual-user"].Outbound != "manual-default" {
 			t.Fatalf("addresses after explicit-final delete = %+v", addrAfter.Users)
+		}
+	})
+}
+
+func TestConfigSaveWithoutRouteStillRejectsImplicitDefault(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = nil
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		applyImportCore = nil
+		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.90:1080:u:p"), "admin", "no-route-guard", "panel.example")
+		if ierr != nil {
+			t.Fatalf("import: %+v", ierr)
+		}
+		_ = res
+		// Simulate the legacy/DB state where the first outbound is the bound
+		// one and route.final is absent or route is missing/null.
+		db.Where("tag = ?", "direct").Delete(&model.Outbound{})
+		var opts map[string]any
+		for _, payload := range []map[string]any{
+			{"log": map[string]any{"level": "info"}},
+			{"log": map[string]any{"level": "info"}, "route": nil},
+			{"log": map[string]any{"level": "info"}, "route": map[string]any{"rules": []any{}}},
+		} {
+			_ = opts
+			// Remember stored config before attempt.
+			row := model.Setting{}
+			db.Where("key = ?", "config").First(&row)
+			before := row.Value
+			encoded, _ := json.Marshal(payload)
+			if _, err := (&ConfigService{}).Save("config", "edit", encoded, "", "admin", "panel.example"); err == nil || !strings.Contains(err.Error(), "route.final is unset") {
+				t.Fatalf("payload %s: expected implicit-default rejection, got %v", string(encoded), err)
+			}
+			db.Where("key = ?", "config").First(&row)
+			if row.Value != before {
+				t.Fatalf("rejected config save changed stored config")
+			}
 		}
 	})
 }

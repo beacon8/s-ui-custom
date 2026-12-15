@@ -299,16 +299,14 @@ func validateBindingsAgainstManualRules(db *gorm.DB, data json.RawMessage) error
 	if err := json.Unmarshal(data, &config); err != nil {
 		return common.NewError("cannot read config: ", err.Error())
 	}
-	rawRoute, ok := config["route"]
-	if !ok || len(bytes.TrimSpace(rawRoute)) == 0 || bytes.Equal(bytes.TrimSpace(rawRoute), []byte("null")) {
-		return nil
-	}
 	var route struct {
 		Rules []json.RawMessage `json:"rules"`
 		Final string            `json:"final"`
 	}
-	if err := json.Unmarshal(rawRoute, &route); err != nil {
-		return common.NewError("cannot read route: ", err.Error())
+	if rawRoute, ok := config["route"]; ok && len(bytes.TrimSpace(rawRoute)) > 0 && !bytes.Equal(bytes.TrimSpace(rawRoute), []byte("null")) {
+		if err := json.Unmarshal(rawRoute, &route); err != nil {
+			return common.NewError("cannot read route: ", err.Error())
+		}
 	}
 	tagOwner := make(map[string]string, len(rows))
 	boundUsers := make(map[string]string, len(rows))
@@ -600,9 +598,12 @@ func GetBindingByClientIDs(db *gorm.DB, clientIDs []uint) (map[uint]uint, error)
 // firstEffectiveOutbound returns the outbound that sing-box would treat as the
 // implicit default when route.final is unset. It uses the same DB scan order as
 // OutboundService.GetAllConfig; it never guesses or rewrites route.final.
+// firstEffectiveOutbound returns the first outbound in the same stable order
+// used by OutboundService.GetAllConfig (primary key ascending when no explicit
+// position exists). It avoids reading full options rows for every outbound.
 func firstEffectiveOutbound(db *gorm.DB) (model.Outbound, bool, error) {
 	var outbound model.Outbound
-	res := db.Model(&model.Outbound{}).Limit(1).Scan(&outbound)
+	res := db.Model(&model.Outbound{}).Select("id", "tag").Order("id ASC").Limit(1).Scan(&outbound)
 	if res.Error != nil {
 		return model.Outbound{}, false, res.Error
 	}
@@ -685,7 +686,7 @@ func validateManagedOutboundChange(tx *gorm.DB, existing model.Outbound, edited 
 // ensureNoBoundImplicitDefault rejects a prospective config where route.final
 // is unset and the first declared outbound is exclusively bound: sing-box would
 // use it as the default for every unbound user, sharing an exclusive exit.
-func ensureNoBoundImplicitDefault(db *gorm.DB, routeRaw json.RawMessage, outboundsJSON []json.RawMessage) error {
+func ensureNoBoundImplicitDefault(db *gorm.DB, routeRaw json.RawMessage, outboundsJSON []json.RawMessage, extraBoundTags map[string]bool) error {
 	var route struct {
 		Final string `json:"final"`
 	}
@@ -702,6 +703,9 @@ func ensureNoBoundImplicitDefault(db *gorm.DB, routeRaw json.RawMessage, outboun
 	}
 	if err := json.Unmarshal(outboundsJSON[0], &first); err != nil || first.Tag == "" {
 		return nil
+	}
+	if extraBoundTags[first.Tag] {
+		return common.NewErrorf("route.final is unset and the first outbound %q would be exclusively bound after this change; configure route.final before this change", first.Tag)
 	}
 	rows, err := loadBindingRules(db)
 	if err != nil {
@@ -728,24 +732,20 @@ func validateNoBoundImplicitDefaultAfterChange(tx *gorm.DB, removedID uint, upda
 	if final != "" {
 		return nil
 	}
-	var outbounds []model.Outbound
-	if err := tx.Model(&model.Outbound{}).Scan(&outbounds).Error; err != nil {
+	var first model.Outbound
+	q := tx.Model(&model.Outbound{}).Select("id", "tag")
+	if removedID != 0 {
+		q = q.Where("id <> ?", removedID)
+	}
+	if err := q.Order("id ASC").Limit(1).Scan(&first).Error; err != nil {
 		return err
 	}
-	var first *model.Outbound
-	for i := range outbounds {
-		row := outbounds[i]
-		if removedID != 0 && row.Id == removedID {
-			continue
-		}
-		if updated != nil && row.Id == updated.Id {
-			row = *updated
-		}
-		first = &row
-		break
-	}
-	if first == nil {
+	if first.Id == 0 {
 		return nil
+	}
+	if updated != nil && updated.Id == first.Id {
+		first.Id = updated.Id
+		first.Tag = updated.Tag
 	}
 	bound, err := isBoundOutbound(tx, first.Id)
 	if err != nil {
