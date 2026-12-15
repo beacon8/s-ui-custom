@@ -1217,3 +1217,99 @@ func TestIntegrationV604SelectionExportPagingUIAndSubscriptionDualBackend(t *tes
 		}
 	})
 }
+
+// TestIntegrationV604RestoreFrozenSelectionInvalidation freezes a selection and
+// starts a read-only continuation, performs a real same-backend HTTP restore in
+// the isolated target, then checks whether the pre-restore selection/continuation
+// can still serve post-restore data. Restore/DB-switch must invalidate frozen
+// selections (service.InvalidateClientSelections); until that wiring exists this
+// test is expected to remain red and is handed off to the restore owners.
+func TestIntegrationV604RestoreFrozenSelectionInvalidation(t *testing.T) {
+	clientResourceForEachBackend(t, func(t *testing.T) {
+		service.InvalidateClientSelections()
+		t.Cleanup(service.InvalidateClientSelections)
+		previousRestart := triggerRestart
+		triggerRestart = func() error { return nil }
+		t.Cleanup(func() { triggerRestart = previousRestart })
+		srv, _, _ := clientResourceServer(t)
+		db := database.GetDB()
+		iv6SeedBase(t, db)
+		panel := loginClientResource(t, srv)
+
+		var ids []uint
+		for _, name := range []string{"v6-restore-a", "v6-restore-b", "v6-restore-c"} {
+			id, _, _ := iv6CreateClient(t, panel, srv.URL, "/api", "", true, fmt.Sprintf(`{"name":%q,"enable":true,"group":"v6restore","inbounds":[12,10]}`, name))
+			ids = append(ids, id)
+		}
+		var backup bytes.Buffer
+		if _, err := database.BuildBackup(&backup, ""); err != nil {
+			t.Fatalf("BuildBackup: %v", err)
+		}
+
+		status, _, msg, raw := iv6Req(t, panel, http.MethodPost, srv.URL+"/api/clients/selection", "", "", `{"filter":{"group":"v6restore"}}`, true)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("freeze selection status=%d body=%s", status, raw)
+		}
+		var sel struct {
+			SelectionID string `json:"selectionId"`
+			Count       int    `json:"count"`
+		}
+		iv5DecodeObj(t, msg, &sel)
+		if sel.SelectionID == "" || sel.Count != 3 {
+			t.Fatalf("selection = %+v raw=%s", sel, raw)
+		}
+		target := map[string]any{"selectionId": sel.SelectionID}
+		status, _, msg, raw = iv6ExportCall(t, panel, srv.URL, "/api", "", true, map[string]any{"target": target, "limit": 1})
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("pre-restore export status=%d body=%s", status, raw)
+		}
+		pre := iv6DecodeExport(t, msg)
+		if len(pre.Items) != 1 || pre.NextCursor == "" || pre.Total != 3 {
+			t.Fatalf("pre-restore export = %+v", pre)
+		}
+		preCursor := pre.NextCursor
+
+		// Mutate live data after backup; restore must replace it with the backup snapshot.
+		mutatedID, _, _ := iv6CreateClient(t, panel, srv.URL, "/api", "", true, `{"name":"v6-restore-mutated","enable":true,"group":"v6restore","inbounds":[]}`)
+		status, previewMsg, previewRaw := iv6Multipart(t, panel, srv.URL, "", "/api/restorePreview", "v6-restore.suibak", backup.Bytes(), true)
+		if status != http.StatusOK || !previewMsg.Success {
+			t.Fatalf("restorePreview status=%d body=%s", status, previewRaw)
+		}
+		var preview struct {
+			UploadID   string `json:"uploadId"`
+			Compatible bool   `json:"compatible"`
+		}
+		iv5DecodeObj(t, previewMsg, &preview)
+		if preview.UploadID == "" || !preview.Compatible {
+			t.Fatalf("restore preview = %+v raw=%s", preview, previewRaw)
+		}
+		status, _, confirmMsg, confirmRaw := iv6Req(t, panel, http.MethodPost, srv.URL+"/api/restoreConfirm", "", "", fmt.Sprintf(`{"uploadId":%q}`, preview.UploadID), true)
+		if status != http.StatusOK || !confirmMsg.Success {
+			t.Fatalf("restoreConfirm status=%d body=%s", status, confirmRaw)
+		}
+		var liveCount, mutatedCount int64
+		db.Model(&model.Client{}).Where("id IN ?", ids).Count(&liveCount)
+		db.Model(&model.Client{}).Where("id = ?", mutatedID).Count(&mutatedCount)
+		if liveCount != 3 || mutatedCount != 0 {
+			t.Fatalf("restore did not replace live data: kept=%d mutated=%d", liveCount, mutatedCount)
+		}
+
+		// Do NOT call InvalidateClientSelections manually here: the restore entry
+		// itself is expected to invalidate the pre-restore selection and cursor.
+		firstStatus, _, firstMsg, _ := iv6ExportCall(t, panel, srv.URL, "/api", "", true, map[string]any{"target": target, "limit": 1})
+		cursorStatus, _, cursorMsg, _ := iv6ExportCall(t, panel, srv.URL, "/api", "", true, map[string]any{"target": target, "cursor": preCursor, "limit": 1})
+		if firstMsg.Success || cursorMsg.Success {
+			firstObj := iv6DedactedExportSummary(t, firstMsg)
+			cursorObj := iv6DedactedExportSummary(t, cursorMsg)
+			t.Fatalf("pre-restore selection/cursor remained usable after successful restore: selection(HTTP %d success=%v msg=%q summary=%s) cursor(HTTP %d success=%v msg=%q summary=%s); restore call sites api/restore.go RestoreConfirm and cmd/restore.go restoreDb do not call service.InvalidateClientSelections (service/client_resource_selection.go)",
+				firstStatus, firstMsg.Success, firstMsg.Msg, firstObj, cursorStatus, cursorMsg.Success, cursorMsg.Msg, cursorObj)
+		}
+		for _, code := range []string{iv6ErrorCode(t, firstMsg), iv6ErrorCode(t, cursorMsg)} {
+			switch code {
+			case "SELECTION_NOT_FOUND", "SELECTION_EXPIRED", "INVALID_CURSOR":
+			default:
+				t.Fatalf("unexpected pre-restore rejection codes: selection=%q cursor=%q", iv6ErrorCode(t, firstMsg), iv6ErrorCode(t, cursorMsg))
+			}
+		}
+	})
+}
