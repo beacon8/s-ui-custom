@@ -2,24 +2,76 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"io"
 	"os"
+	"reflect"
 	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
+	"github.com/alireza0/s-ui/service"
 	"github.com/alireza0/s-ui/util/common"
 
 	"github.com/gin-gonic/gin"
 )
 
 type pendingRestore struct {
-	path     string
-	manifest database.BackupManifest
-	expires  time.Time
-	timer    *time.Timer
+	path        string
+	actorID     uint
+	fingerprint string
+	manifest    database.BackupManifest
+	expires     time.Time
+	timer       *time.Timer
+}
+
+// restoreUploadFingerprint identifies the exact uploaded bytes the operator
+// previewed so a replacement file cannot be restored under the same preview id.
+func restoreUploadFingerprint(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// revalidatePendingRestore reuses the existing backup inspector and
+// same-backend compatibility check, and refuses content that differs from the
+// exact file and manifest shown at preview time. It runs inside the
+// maintenance lock before RestoreBackupConfirmed writes anything; the original
+// preview manifest is also carried into RestoreBackupConfirmed so the inner
+// reopened-stream validation binds that confirmed manifest rather than a fresh
+// inspection of a later file.
+func revalidatePendingRestore(p *pendingRestore) error {
+	fingerprint, err := restoreUploadFingerprint(p.path)
+	if err != nil {
+		return common.NewError("previewed backup file is no longer readable; restore aborted")
+	}
+	if p.fingerprint == "" || fingerprint != p.fingerprint {
+		return common.NewError("backup file changed after preview; restore aborted")
+	}
+	manifest, err := database.InspectBackup(p.path)
+	if err != nil {
+		return common.NewError("backup file changed or became invalid after preview; restore aborted")
+	}
+	if !reflect.DeepEqual(manifest, &p.manifest) {
+		return common.NewError("backup content changed after preview; restore aborted")
+	}
+	if err := database.CheckRestoreCompatibility(manifest); err != nil {
+		return common.NewError("previewed backup is no longer compatible: ", err)
+	}
+	again, err := restoreUploadFingerprint(p.path)
+	if err != nil || again != p.fingerprint {
+		return common.NewError("backup file changed before restore; restore aborted")
+	}
+	return nil
 }
 
 var (
@@ -33,6 +85,12 @@ var pendingRestoreTTL = 15 * time.Minute
 // triggerRestart is a variable so tests can avoid sending SIGHUP to the test
 // binary; production reloads the panel after a successful restore.
 var triggerRestart = database.SendSighup
+
+// afterRestorePreviewRevalidate is a test seam invoked after the outer
+// fingerprint/manifest/compatibility revalidation and immediately before the
+// restore call, to reproduce a swap at the last outer boundary. Nil in
+// production; it is never read from request data or environment settings.
+var afterRestorePreviewRevalidate func(path string)
 
 func cleanupPendingRestores() {
 	now := time.Now()
@@ -79,6 +137,10 @@ type restorePreviewResponse struct {
 // returns its manifest/scope without touching the live database. The caller
 // confirms with RestoreConfirm using the returned upload id.
 func (a *ApiService) RestorePreview(c *gin.Context) {
+	identity, ok := requireDatabaseAdmin(c)
+	if !ok {
+		return
+	}
 	file, _, err := c.Request.FormFile("backup")
 	if err != nil {
 		jsonMsg(c, "", common.NewError("missing backup file"))
@@ -115,6 +177,12 @@ func (a *ApiService) RestorePreview(c *gin.Context) {
 		jsonMsg(c, "", err)
 		return
 	}
+	fingerprint, err := restoreUploadFingerprint(tmpPath)
+	if err != nil {
+		os.Remove(tmpPath)
+		jsonMsg(c, "", common.NewError("unable to read uploaded backup"))
+		return
+	}
 
 	compatErr := database.CheckRestoreCompatibility(manifest)
 	currentType, _ := config.GetDBType()
@@ -139,9 +207,11 @@ func (a *ApiService) RestorePreview(c *gin.Context) {
 
 	cleanupPendingRestores()
 	entry := pendingRestore{
-		path:     tmpPath,
-		manifest: *manifest,
-		expires:  time.Now().Add(pendingRestoreTTL),
+		path:        tmpPath,
+		actorID:     identity.ID,
+		fingerprint: fingerprint,
+		manifest:    *manifest,
+		expires:     time.Now().Add(pendingRestoreTTL),
 	}
 	entry.timer = time.AfterFunc(pendingRestoreTTL, func() { expirePendingRestore(uploadID) })
 	pendingRestoreMu.Lock()
@@ -155,6 +225,10 @@ func (a *ApiService) RestorePreview(c *gin.Context) {
 // RestoreConfirm restores the previously previewed upload after writing a
 // safety backup, inside one transaction with staging tables.
 func (a *ApiService) RestoreConfirm(c *gin.Context) {
+	identity, ok := requireDatabaseAdmin(c)
+	if !ok {
+		return
+	}
 	uploadID := c.PostForm("uploadId")
 	if uploadID == "" {
 		var body struct {
@@ -167,25 +241,39 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		jsonMsg(c, "", common.NewError("missing uploadId"))
 		return
 	}
-	cleanupPendingRestores()
-	pendingRestoreMu.Lock()
-	pending, ok := pendingRestores[uploadID]
-	if ok {
-		if pending.timer != nil {
-			pending.timer.Stop()
+	var result database.RestoreResult
+	err := service.WithDatabaseOperation(func() error {
+		cleanupPendingRestores()
+		pendingRestoreMu.Lock()
+		pending, ok := pendingRestores[uploadID]
+		if ok && pending.actorID != identity.ID {
+			pendingRestoreMu.Unlock()
+			return common.NewError("not authorized for this restore request")
 		}
-		delete(pendingRestores, uploadID)
-	}
-	pendingRestoreMu.Unlock()
-	if !ok {
-		jsonMsg(c, "", common.NewError("unknown or expired restore upload"))
-		return
-	}
-	defer os.Remove(pending.path)
+		if ok {
+			if pending.timer != nil {
+				pending.timer.Stop()
+			}
+			delete(pendingRestores, uploadID)
+		}
+		pendingRestoreMu.Unlock()
+		if !ok {
+			return common.NewError("unknown or expired restore upload")
+		}
+		defer os.Remove(pending.path)
 
-	result, err := database.RestoreBackup(pending.path)
+		if err := revalidatePendingRestore(&pending); err != nil {
+			return err
+		}
+		if afterRestorePreviewRevalidate != nil {
+			afterRestorePreviewRevalidate(pending.path)
+		}
+		restored, restoreErr := database.RestoreBackupConfirmed(pending.path, &pending.manifest)
+		result = restored
+		return restoreErr
+	})
 	if err != nil {
-		jsonMsg(c, "", err)
+		databaseAdminError(c, err)
 		return
 	}
 	_ = triggerRestart()

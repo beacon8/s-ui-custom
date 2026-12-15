@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -37,7 +38,8 @@ type Inbound struct {
 	router                   adapter.ConnectionRouterEx
 	logger                   log.ContextLogger
 	listener                 *listener.Listener
-	service                  *trojan.Service[string]
+	service                  *trojan.Service[identity.Principal]
+	identities               *identity.Registry
 	sessions                 *usersession.Registry
 	tlsConfig                tls.ServerConfig
 	fallbackAddr             M.Socksaddr
@@ -48,9 +50,10 @@ type Inbound struct {
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TrojanInboundOptions) (adapter.Inbound, error) {
 	inbound := &Inbound{
-		Adapter: inbound.NewAdapter(C.TypeTrojan, tag),
-		router:  router,
-		logger:  logger,
+		Adapter:    inbound.NewAdapter(C.TypeTrojan, tag),
+		router:     router,
+		logger:     logger,
+		identities: identity.RegistryFromContext(ctx),
 	}
 	if options.TLS != nil {
 		tlsConfig, err := tls.NewServerWithOptions(tls.ServerOptions{
@@ -92,9 +95,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}
 		fallbackHandler = adapter.NewUpstreamContextHandler(inbound.fallbackConnection, nil)
 	}
-	service := trojan.NewService[string](adapter.NewUpstreamContextHandler(inbound.newConnection, inbound.newPacketConnection), fallbackHandler, logger)
-	err := service.UpdateUsers(common.Map(options.Users, func(it option.TrojanUser) string {
-		return it.Name
+	service := trojan.NewService[identity.Principal](adapter.NewUpstreamContextHandler(inbound.newConnection, inbound.newPacketConnection), fallbackHandler, logger)
+	err := service.UpdateUsers(common.Map(options.Users, func(it option.TrojanUser) identity.Principal {
+		return inbound.identities.Principal(it.Name)
 	}), common.Map(options.Users, func(it option.TrojanUser) string {
 		return it.Password
 	}))
@@ -191,11 +194,13 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	user, loaded := auth.UserFromContext[string](ctx)
+	principal, loaded := auth.UserFromContext[identity.Principal](ctx)
 	if !loaded {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
+	ctx = identity.WithPrincipal(ctx, principal)
+	user := principal.Name
 	if user != "" {
 		metadata.User = user
 	}
@@ -217,11 +222,13 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 func (h *Inbound) newPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	user, loaded := auth.UserFromContext[string](ctx)
+	principal, loaded := auth.UserFromContext[identity.Principal](ctx)
 	if !loaded {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
+	ctx = identity.WithPrincipal(ctx, principal)
+	user := principal.Name
 	if user != "" {
 		metadata.User = user
 	}

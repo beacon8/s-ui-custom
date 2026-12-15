@@ -6,6 +6,8 @@ import (
 	"os"
 	"sync/atomic"
 
+	"github.com/alireza0/s-ui/core/identity"
+
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/listener"
@@ -32,10 +34,11 @@ var _ adapter.TCPInjectableInbound = (*Inbound)(nil)
 
 type Inbound struct {
 	inbound.Adapter
-	router   adapter.ConnectionRouterEx
-	logger   logger.ContextLogger
-	listener *listener.Listener
-	service  snellprotocol.Service
+	router     adapter.ConnectionRouterEx
+	logger     logger.ContextLogger
+	listener   *listener.Listener
+	identities *identity.Registry
+	service    snellprotocol.Service
 	// multiService is the same value as service when the inbound is
 	// multi-user, kept typed so users can be updated in place.
 	multiService multiUserService
@@ -45,23 +48,30 @@ type Inbound struct {
 
 // multiUserService is implemented by the v5 and v6 multi-user services.
 type multiUserService interface {
-	UpdateUsers(users []int, userKeys [][]byte) error
+	UpdateUsers(users []identity.Principal, userKeys [][]byte) error
+}
+
+func (h *Inbound) principalAt(index int, name string) identity.Principal {
+	principal := h.identities.Principal(name)
+	principal.Index = index
+	return principal
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SnellInboundOptions) (adapter.Inbound, error) {
 	inbound := &Inbound{
-		Adapter: inbound.NewAdapter(C.TypeSnell, tag),
-		router:  uot.NewRouter(router, logger),
-		logger:  logger,
+		Adapter:    inbound.NewAdapter(C.TypeSnell, tag),
+		router:     uot.NewRouter(router, logger),
+		logger:     logger,
+		identities: identity.RegistryFromContext(ctx),
 	}
 	inbound.users.Store(&options.Users)
-	var userList []int
+	var userList []identity.Principal
 	var keyList [][]byte
 	if len(options.Users) > 0 {
-		userList = make([]int, len(options.Users))
+		userList = make([]identity.Principal, len(options.Users))
 		keyList = make([][]byte, len(options.Users))
 		for index, user := range options.Users {
-			userList[index] = index
+			userList[index] = inbound.principalAt(index, user.Name)
 			keyList[index] = []byte(user.UserKey)
 		}
 	}
@@ -79,8 +89,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			Handler:  inbound,
 		}
 		if len(options.Users) > 0 {
-			var service *snellv5.MultiService[int]
-			service, err = snellv5.NewMultiService[int](serviceOptions)
+			var service *snellv5.MultiService[identity.Principal]
+			service, err = snellv5.NewMultiService[identity.Principal](serviceOptions)
 			if err != nil {
 				return nil, err
 			}
@@ -102,8 +112,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			Handler: inbound,
 		}
 		if len(options.Users) > 0 {
-			var service *snellv6.MultiService[int]
-			service, err = snellv6.NewMultiService[int](serviceOptions)
+			var service *snellv6.MultiService[identity.Principal]
+			service, err = snellv6.NewMultiService[identity.Principal](serviceOptions)
 			if err != nil {
 				return nil, err
 			}
@@ -181,17 +191,15 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
 	if users := *h.users.Load(); len(users) > 0 {
-		userIndex, loaded := auth.UserFromContext[int](ctx)
+		principal, loaded := auth.UserFromContext[identity.Principal](ctx)
 		if !loaded {
 			N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 			return
 		}
-		var user string
-		if userIndex < len(users) {
-			user = users[userIndex].Name
-		}
+		ctx = identity.WithPrincipal(ctx, principal)
+		user := principal.Name
 		if user == "" {
-			user = F.ToString(userIndex)
+			user = F.ToString(principal.Index)
 		} else {
 			metadata.User = user
 		}
@@ -208,17 +216,15 @@ func (h *Inbound) newPacketConnection(ctx context.Context, conn N.PacketConn, me
 	// The snell client in Surge rejects UDP responses with domain addresses.
 	metadata.UDPDisableDomainUnmapping = true
 	if users := *h.users.Load(); len(users) > 0 {
-		userIndex, loaded := auth.UserFromContext[int](ctx)
+		principal, loaded := auth.UserFromContext[identity.Principal](ctx)
 		if !loaded {
 			N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 			return
 		}
-		var user string
-		if userIndex < len(users) {
-			user = users[userIndex].Name
-		}
+		ctx = identity.WithPrincipal(ctx, principal)
+		user := principal.Name
 		if user == "" {
-			user = F.ToString(userIndex)
+			user = F.ToString(principal.Index)
 		} else {
 			metadata.User = user
 		}
