@@ -107,6 +107,9 @@ func TestCLIBackupRespectsInterprocessLock(t *testing.T) {
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
 		t.Fatalf("busy CLI backup created output: %v", err)
 	}
+	if _, err := os.Stat(filepath.Join(dir, "s-ui.db")); !os.IsNotExist(err) {
+		t.Fatalf("busy CLI backup initialized database before acquiring lock: %v", err)
+	}
 
 	release()
 	cmd = helperCommand("backup", "SUI_CMD_OUTPUT="+out)
@@ -303,6 +306,9 @@ func TestCLIDBMigrateRespectsInterprocessLock(t *testing.T) {
 	}
 	if _, err := os.Stat(tgtPath); !os.IsNotExist(err) {
 		t.Fatalf("locked CLI dbmigrate created target: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(activeDir, "s-ui.db")); !os.IsNotExist(err) {
+		t.Fatalf("locked CLI dbmigrate initialized active database before lock: %v", err)
 	}
 	release2()
 	out.Reset()

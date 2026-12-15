@@ -271,3 +271,95 @@ func TestCLIRestoreRejectsFileChangedDuringConfirmation(t *testing.T) {
 		t.Fatalf("target data changed after rejected restore: current-data count=%d", keep)
 	}
 }
+
+func TestCLIRestoreCancelDoesNotInitializeDatabase(t *testing.T) {
+	backupPath := createRestoreTestBackup(t, "cancel-restore-marker")
+	t.Run("cancel with absent database creates nothing", func(t *testing.T) {
+		dir := setupRestoreTargetEnv(t)
+		cmd := helperCommand("restore-wait", "SUI_CMD_INPUT="+backupPath)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		prompt, readerDone := waitRestorePrompt(t, stdout)
+		select {
+		case <-prompt:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatalf("restore prompt not reached; stderr=%s", stderr.String())
+		}
+		_, _ = io.WriteString(stdin, "n\n")
+		_ = stdin.Close()
+		waitErr := cmd.Wait()
+		stdoutText := <-readerDone
+		if waitErr != nil {
+			t.Fatalf("cancelled restore exited non-zero: %v stdout=%s stderr=%s", waitErr, stdoutText, stderr.String())
+		}
+		if !strings.Contains(stdoutText, "cancelled") {
+			t.Fatalf("cancelled restore output = %s", stdoutText)
+		}
+		for _, name := range []string{"s-ui.db", "s-ui.db-wal", "s-ui.db-shm"} {
+			if _, statErr := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(statErr) {
+				t.Fatalf("cancelled restore created %s: %v", name, statErr)
+			}
+		}
+	})
+
+	t.Run("cancel leaves existing database unchanged", func(t *testing.T) {
+		dir := setupRestoreTargetEnv(t)
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		client := &model.Client{Name: "cancel-keep", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+		if err := database.GetDB().Create(client).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := database.GetDB().Create(&model.ClientUsage{ClientId: client.Id, TotalUp: 3}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if sqlDB, err := database.GetDB().DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+		before := fileTreeDigest(t, dir)
+		cmd := helperCommand("restore-wait", "SUI_CMD_INPUT="+backupPath)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		prompt, readerDone := waitRestorePrompt(t, stdout)
+		select {
+		case <-prompt:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatalf("restore prompt not reached; stderr=%s", stderr.String())
+		}
+		_, _ = io.WriteString(stdin, "n\n")
+		_ = stdin.Close()
+		if err := cmd.Wait(); err != nil {
+			<-readerDone
+			t.Fatalf("cancelled restore failed: %v stderr=%s", err, stderr.String())
+		}
+		<-readerDone
+		if after := fileTreeDigest(t, dir); after != before {
+			t.Fatalf("cancelled restore changed database: %s -> %s", before, after)
+		}
+	})
+}

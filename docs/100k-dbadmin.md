@@ -143,7 +143,7 @@ npm run build   # vue-tsc + vite build passed
   - 取消/上传：挂起取消后再确认拒绝且暂存清空；上传 `.db` 拒绝、上传合法 `.suibak` 可预检/取消；受管备份来源；非法备份 ID/缺文件/未配置 PG 拒绝。
   - 面板会话：未登录 POST 401；Cookie 登录后预检→确认→目标数据一致→确认后取消/重复拒绝→新预检取消清理。
 - `service/database_operation_lock_test.go`：子进程持锁父进程繁忙、进程退出/被杀释放、锁目录 0700/锁文件 0600、既有父目录 0750/0755 模式保持不变、父目录 symlink/锁路径非目录/锁目录 symlink/锁文件 symlink/既有不安全权限均拒绝且不 chmod 原目标、外部进程持锁时定时任务跳过不推进 `nextRunAt`/不产生备份、释放后运行。
-- `cmd/cli_lock_test.go`、`cmd/restore_cli_test.go`：真实独立 `go test` 子进程调用 CLI backup/restore/dbmigrate，父进程持锁时 busy 且不产生备份/目标；restore 提示确认期间不持锁；restore busy 不创建 DB 文件、不迁移空 SQLite 文件、不改已有数据；确认期间替换备份文件被拒绝、目标数据与文件摘要不变、不生成 `pre-restore-*` 安全备份；解锁后 CLI restore 正常恢复。
+- `cmd/cli_lock_test.go`、`cmd/restore_cli_test.go`：真实独立 `go test` 子进程调用 CLI backup/restore/dbmigrate，父进程持锁时 busy 且不产生备份/目标、不在取锁前初始化当前库；restore 提示确认期间不持锁；restore busy 不创建 DB 文件、不迁移空 SQLite 文件、不改已有数据；确认期间替换备份文件被拒绝、目标数据与文件摘要不变、不生成 `pre-restore-*` 安全备份；交互取消（`n`）不建库/不改已有库；解锁后 CLI restore 正常恢复。
 - 前端：`DatabaseMigrationPanel.test.ts`（预检参数/安全展示、取消、冲突禁用确认、显式确认一次、busy 错误内联保持可重试）、`DatabaseAdminPanel.test.ts`（迁移面板接入与状态）、`databaseAdmin.test.ts`（迁移确认摘要、字节/时区/校验/受控 ID）、`restoreBackup.test.ts`、i18n 编译测试。
 
 ## 五、与 data 修复的最终重测项（待集成）
