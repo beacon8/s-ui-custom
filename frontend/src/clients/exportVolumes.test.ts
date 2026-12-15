@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { ExportCancelledError, zipExportVolumes, type ZipExportVolume } from './exportVolumes'
-import type { ZipEntry } from '@/utils/zip'
+import { createZip, type ZipEntry } from '@/utils/zip'
 
 const readU16 = (b: Uint8Array, o: number) => b[o] | (b[o + 1] << 8)
 const readU32 = (b: Uint8Array, o: number) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0
@@ -167,5 +167,52 @@ describe('zipExportVolumes safe splitting', () => {
     }))
     expect(progress).toHaveBeenCalled()
     expect(progress.mock.calls.at(-1)?.[0]).toMatchObject({ rows: 3, volumes: 2 })
+  })
+})
+
+
+describe('export volume build reuse and real volume-number byte boundary', () => {
+  it('builds each normal volume once and reuses the successful ZIP (no probe rebuild)', async () => {
+    const calls: string[] = []
+    const volumes = await collect(zipExportVolumes(rows(10), {
+      baseName: 'nodes',
+      limits: { maxRows: 2, maxBytes: 1024 * 1024 },
+      renderEntry: async () => png(16),
+      buildEntries: (list, pngs, suffix) => {
+        calls.push(suffix)
+        return buildEntries(list, pngs, suffix)
+      },
+    }))
+    expect(volumes).toHaveLength(5)
+    expect(calls).toEqual(['-part01', '-part02', '-part03', '-part04', '-part05'])
+  })
+
+  it('uses the actual -part100+ suffix for byte checks and splits instead of over-limit failure', async () => {
+    const entry = (list: Array<{ id: number, name: string }>, pngs: Uint8Array[], suffix: string): ZipEntry[] => [
+      { name: `nodes${suffix}.xlsx`, data: new TextEncoder().encode(`xlsx:${list.length}:${suffix}`) },
+      ...list.map((row, index) => ({ name: `二维码/${String(row.id).padStart(3, '0')}.png`, data: pngs[index] })),
+    ]
+    const twoRows = [{ id: 1, name: 'c1' }, { id: 2, name: 'c2' }]
+    const twoPng = [png(80), png(80)]
+    const sizeAt99 = createZip(entry(twoRows, twoPng, '-part99')).length
+    const sizeAt100 = createZip(entry(twoRows, twoPng, '-part100')).length
+    expect(sizeAt100).toBeGreaterThan(sizeAt99)
+    const maxBytes = sizeAt99
+    const volumes: Array<ZipExportVolume<{ id: number, name: string }>> = []
+    for await (const volume of zipExportVolumes(rows(200), {
+      baseName: 'nodes',
+      limits: { maxRows: 2, maxBytes },
+      renderEntry: async () => png(80),
+      buildEntries: entry,
+    })) {
+      volumes.push(volume)
+    }
+    expect(volumes).toHaveLength(101)
+    expect(volumes.slice(-3).map(v => v.name)).toEqual(['nodes-part99.zip', 'nodes-part100.zip', 'nodes-part101.zip'])
+    expect(volumes.slice(-2).flatMap(v => v.rows.map(r => r.id))).toEqual([199, 200])
+    for (const volume of volumes) {
+      expect(volume.zip.length).toBeLessThanOrEqual(maxBytes)
+      expect(unzipEntries(volume.zip)).toHaveLength(volume.rows.length + 1)
+    }
   })
 })

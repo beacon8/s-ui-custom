@@ -86,7 +86,6 @@ export async function* zipExportVolumes<T>(
   )
   const maxRows = Math.min(limits.maxRows, maxZipEntries - 1)
   const baseName = options.baseName.replace(/\.zip$/i, '')
-  const probeSuffix = suffixFor(true, 1)
 
   const zipFor = (payloads: Payload<T>[], suffix: string): Uint8Array => {
     const entries = options.buildEntries(
@@ -97,19 +96,31 @@ export async function* zipExportVolumes<T>(
     return createZip(entries)
   }
 
-  const partition = (payloads: Payload<T>[]): Payload<T>[][] => {
-    if (payloads.length === 0) return []
-    if (payloads.length <= maxRows && zipFor(payloads, probeSuffix).length <= limits.maxBytes) {
-      return [payloads]
-    }
-    if (payloads.length <= 1) {
-      throw new Error(`export row exceeds volume byte limit (${limits.maxBytes} bytes)`)
+  // Partition multi-volume groups sequentially with the REAL volume number so
+  // suffix length changes at 99->100 are measured accurately. Each successful
+  // group ZIP is built once and reused for yielding.
+  const partitionMulti = function* (
+    payloads: Payload<T>[],
+    nextIndex: { value: number },
+  ): Generator<{ payloads: Payload<T>[], suffix: string, zip: Uint8Array }> {
+    if (!payloads.length) return
+    if (options.isCancelled?.()) throw new ExportCancelledError()
+    if (payloads.length <= maxRows) {
+      const start = nextIndex.value
+      const suffix = suffixFor(true, start)
+      const zip = zipFor(payloads, suffix)
+      if (zip.length <= limits.maxBytes) {
+        nextIndex.value = start + 1
+        yield { payloads, suffix, zip }
+        return
+      }
+      if (payloads.length <= 1) {
+        throw new Error(`export row exceeds volume byte limit (${limits.maxBytes} bytes)`)
+      }
     }
     const middle = Math.ceil(payloads.length / 2)
-    return [
-      ...partition(payloads.slice(0, middle)),
-      ...partition(payloads.slice(middle)),
-    ]
+    yield* partitionMulti(payloads.slice(0, middle), nextIndex)
+    yield* partitionMulti(payloads.slice(middle), nextIndex)
   }
 
   const iterator = asyncIteratorOf(source)
@@ -119,22 +130,36 @@ export async function* zipExportVolumes<T>(
   let emitted = 0
 
   const flush = function* (payloads: Payload<T>[], finalFlush: boolean): Generator<ZipExportVolume<T>> {
-    const groups = partition(payloads)
-    for (let i = 0; i < groups.length; i++) {
+    if (!payloads.length) return
+    if (finalFlush && emitted === 0 && payloads.length <= maxRows) {
       if (options.isCancelled?.()) throw new ExportCancelledError()
-      const group = groups[i]
-      const isLastGroup = finalFlush && i === groups.length - 1
-      const multi = emitted > 0 || !finalFlush || !isLastGroup
-      const suffix = suffixFor(multi, emitted + 1)
-      const zip = zipFor(group, suffix)
-      if (zip.length > limits.maxBytes) {
+      const singleZip = zipFor(payloads, '')
+      if (singleZip.length <= limits.maxBytes) {
+        emitted = 1
+        yield {
+          index: 1,
+          name: `${baseName}.zip`,
+          zip: singleZip,
+          rows: payloads.map(item => item.row),
+        }
+        options.onProgress?.({ rows: processed, volumes: emitted, phase: 'volume' })
+        return
+      }
+      if (payloads.length <= 1) {
+        throw new Error(`export row exceeds volume byte limit (${limits.maxBytes} bytes)`)
+      }
+    }
+    const nextIndex = { value: emitted + 1 }
+    for (const built of partitionMulti(payloads, nextIndex)) {
+      if (options.isCancelled?.()) throw new ExportCancelledError()
+      if (built.zip.length > limits.maxBytes) {
         throw new Error(`export volume exceeds byte limit (${limits.maxBytes} bytes)`)
       }
       const volume: ZipExportVolume<T> = {
         index: emitted + 1,
-        name: `${baseName}${suffix}.zip`,
-        zip,
-        rows: group.map(item => item.row),
+        name: `${baseName}${built.suffix}.zip`,
+        zip: built.zip,
+        rows: built.payloads.map(item => item.row),
       }
       emitted++
       yield volume
