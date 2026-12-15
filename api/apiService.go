@@ -526,12 +526,39 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 		return
 	}
 	defer file.Close()
+	if err := precheckImportDBFile(file); err != nil {
+		jsonMsg(c, "", err)
+		return
+	}
+	outcomeUncertain := false
+	committedPostFailure := false
 	err = service.WithDatabaseOperation(func() error {
 		if importErr := database.ImportDB(file); importErr != nil {
-			return importErr
+			// database.ImportDB has no stage signal: even a failure after the
+			// file replacement/rollback is indistinguishable from a certified
+			// pre-write failure here, so isolate the panel conservatively.
+			outcomeUncertain = true
+			quarantineDatabaseSwitch(importOutcomeUncertainMessage)
+			return common.NewError(importOutcomeUncertainMessage)
 		}
-		return service.EnsureSubscriptionShortCodes()
+		// ImportDB returned nil, so the SQLite file was definitely replaced.
+		// Invalidate old selections/previews even if the post-import step fails.
+		invalidateAfterDatabaseSwitch()
+		if ensureErr := ensureSubscriptionShortCodesAfterImport(); ensureErr != nil {
+			committedPostFailure = true
+			quarantineDatabaseSwitch(importPostFailureMessage)
+			return common.NewError(importPostFailureMessage)
+		}
+		return nil
 	})
+	if outcomeUncertain {
+		writeDatabaseSwitchFailure(c, importOutcomeUncertainMessage)
+		return
+	}
+	if committedPostFailure {
+		writeDatabaseSwitchFailure(c, importPostFailureMessage)
+		return
+	}
 	jsonMsg(c, "", err)
 }
 
