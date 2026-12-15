@@ -320,6 +320,9 @@ func TestRetireInboundAuthGenerationsExplicitRestartDisableAndSameTagRecreate(t 
 	if err != nil || !repeatWhilePresent.Supported || repeatWhilePresent.Carriers != 0 || repeatWhilePresent.Sessions != 0 {
 		t.Fatalf("repeat retire while present = %+v, %v", repeatWhilePresent, err)
 	}
+	if _, err := server.PrepareInboundRebuild([]byte(configANew)); err == nil {
+		t.Fatal("PrepareInboundRebuild succeeded on an explicitly retired/sealed inbound")
+	}
 	if err := server.RemoveInbound("vless-a"); err != nil {
 		t.Fatalf("remove retired inbound: %v", err)
 	}

@@ -1,6 +1,8 @@
 package core
 
 import (
+	"sync"
+
 	"github.com/alireza0/s-ui/core/identity"
 	suiAnytls "github.com/alireza0/s-ui/core/protocol/anytls"
 	suiHysteria "github.com/alireza0/s-ui/core/protocol/hysteria"
@@ -251,20 +253,45 @@ func coreNotRunningError() error {
 	return common.NewError("sing-box is not running")
 }
 
-func (c *Core) pendingInboundHandover(tag string) *suiVless.RebuildPlan {
-	c.authHandoverMu.Lock()
-	defer c.authHandoverMu.Unlock()
-	return c.authHandovers[tag]
+// inboundHandoverState is box-scoped: pending plans and per-tag busy owners are
+// never shared across Core.Stop/Start boxes, and the mutex protects only
+// in-memory map/token transitions (never network close or listener bind).
+type inboundHandoverState struct {
+	mu        sync.Mutex
+	plans     map[string]*suiVless.RebuildPlan
+	busy      map[string]uint64
+	nextToken uint64
 }
 
-func (c *Core) completeInboundHandover(tag string, plan *suiVless.RebuildPlan) bool {
-	c.authHandoverMu.Lock()
-	defer c.authHandoverMu.Unlock()
-	if c.authHandovers[tag] != plan {
-		return false
+func (s *inboundHandoverState) claimLocked(tag string) (uint64, bool) {
+	if _, occupied := s.busy[tag]; occupied {
+		return 0, false
 	}
-	delete(c.authHandovers, tag)
-	return true
+	if s.busy == nil {
+		s.busy = make(map[string]uint64)
+	}
+	s.nextToken++
+	s.busy[tag] = s.nextToken
+	return s.nextToken, true
+}
+
+func (s *inboundHandoverState) releaseLocked(tag string, token uint64) {
+	if s.busy[tag] == token {
+		delete(s.busy, tag)
+	}
+}
+
+func (s *inboundHandoverState) takeAll() map[string]*suiVless.RebuildPlan {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	plans := s.plans
+	s.plans = make(map[string]*suiVless.RebuildPlan)
+	s.busy = make(map[string]uint64)
+	return plans
+}
+
+func inboundHandoverBusyError(tag string) error {
+	return common.NewErrorf("inbound %s auth handover is in progress", tag)
 }
 
 func (c *Core) closeRetiredAuthGenerations(tracker *SessionTracker, generations []*identity.AuthGeneration, closeCarriers func([]*identity.AuthGeneration) int) (sessions int, carriers int) {
@@ -316,32 +343,44 @@ func (c *Core) PrepareInboundRebuild(config []byte) (InboundAuthRevokeResult, er
 	}
 	identities := c.identities.Acquire()
 	tag := inboundConfig.Tag
-	c.authHandoverMu.Lock()
+	state := &box.handovers
+	state.mu.Lock()
 	if !c.isCurrentBox(box) {
-		c.authHandoverMu.Unlock()
+		state.mu.Unlock()
 		return result, coreNotRunningError()
 	}
-	existing := c.authHandovers[tag]
+	if _, occupied := state.busy[tag]; occupied {
+		state.mu.Unlock()
+		return result, inboundHandoverBusyError(tag)
+	}
+	existing := state.plans[tag]
 	if existing != nil {
 		retired := existing.Replan(vlessOptions.Users, identities)
-		c.authHandoverMu.Unlock()
+		state.mu.Unlock()
 		result.Supported = true
 		result.Sessions, result.Carriers = c.closeRetiredAuthGenerations(box.SessionTracker(), retired, existing.CloseRetiredAuthCarriers)
 		return result, nil
 	}
 	inbound, found := box.inbound.Get(tag)
 	if !found {
-		c.authHandoverMu.Unlock()
+		state.mu.Unlock()
 		return result, nil
 	}
 	vlessInbound, ok := inbound.(*suiVless.Inbound)
 	if !ok {
-		c.authHandoverMu.Unlock()
+		state.mu.Unlock()
 		return result, nil
 	}
 	plan, retired := vlessInbound.PrepareRebuild(vlessOptions.Users, identities)
-	c.authHandovers[tag] = plan
-	c.authHandoverMu.Unlock()
+	if plan == nil {
+		state.mu.Unlock()
+		return result, common.NewErrorf("inbound %s authentication is already sealed", tag)
+	}
+	if state.plans == nil {
+		state.plans = make(map[string]*suiVless.RebuildPlan)
+	}
+	state.plans[tag] = plan
+	state.mu.Unlock()
 	result.Supported = true
 	result.Sessions, result.Carriers = c.closeRetiredAuthGenerations(box.SessionTracker(), retired, vlessInbound.CloseRetiredAuthCarriers)
 	return result, nil
@@ -353,18 +392,51 @@ func (c *Core) PrepareInboundRebuild(config []byte) (InboundAuthRevokeResult, er
 // explicit restart/disable/delete/type change (or to cancel a failed pending
 // rebuild) so all old carriers are gone; it never scans other inbounds and
 // never touches a newly added instance once its plan has been consumed.
+var (
+	coreRetireInboundAuthAfterBoxLookupHook func(tag string)
+	coreRetireInboundAuthAfterCaptureHook   func(tag string)
+)
+
 func (c *Core) RetireInboundAuthGenerations(tag string) (InboundAuthRevokeResult, error) {
 	var result InboundAuthRevokeResult
 	box, err := c.running()
 	if err != nil {
 		return result, err
 	}
-	c.authHandoverMu.Lock()
-	plan := c.authHandovers[tag]
-	if plan != nil {
-		delete(c.authHandovers, tag)
+	if hook := coreRetireInboundAuthAfterBoxLookupHook; hook != nil {
+		hook(tag)
 	}
-	c.authHandoverMu.Unlock()
+	state := &box.handovers
+	state.mu.Lock()
+	if _, occupied := state.busy[tag]; occupied {
+		state.mu.Unlock()
+		return result, inboundHandoverBusyError(tag)
+	}
+	plan := state.plans[tag]
+	var capturedInbound *suiVless.Inbound
+	if inbound, found := box.inbound.Get(tag); found {
+		capturedInbound, _ = inbound.(*suiVless.Inbound)
+	}
+	if plan == nil && capturedInbound == nil {
+		state.mu.Unlock()
+		return result, nil
+	}
+	token, _ := state.claimLocked(tag)
+	state.mu.Unlock()
+	defer func() {
+		state.mu.Lock()
+		// Keep the plan in the box map while this busy operation closes its
+		// carriers so a concurrent Core.Stop still sees and retires it; only
+		// clear our own entry before releasing the busy token.
+		if plan != nil && state.plans[tag] == plan {
+			delete(state.plans, tag)
+		}
+		state.releaseLocked(tag, token)
+		state.mu.Unlock()
+	}()
+	if hook := coreRetireInboundAuthAfterCaptureHook; hook != nil {
+		hook(tag)
+	}
 	if plan != nil {
 		result.Supported = true
 		retired := plan.RetireAll()
@@ -372,14 +444,12 @@ func (c *Core) RetireInboundAuthGenerations(tag string) (InboundAuthRevokeResult
 		result.Sessions += sessions
 		result.Carriers += carriers
 	}
-	if inbound, found := box.inbound.Get(tag); found {
-		if vlessInbound, ok := inbound.(*suiVless.Inbound); ok {
-			result.Supported = true
-			retired := vlessInbound.RetireAllAuth()
-			sessions, carriers := c.closeRetiredAuthGenerations(box.SessionTracker(), retired, vlessInbound.CloseRetiredAuthCarriers)
-			result.Sessions += sessions
-			result.Carriers += carriers
-		}
+	if capturedInbound != nil {
+		result.Supported = true
+		retired := capturedInbound.RetireAllAuth()
+		sessions, carriers := c.closeRetiredAuthGenerations(box.SessionTracker(), retired, capturedInbound.CloseRetiredAuthCarriers)
+		result.Sessions += sessions
+		result.Carriers += carriers
 	}
 	return result, nil
 }

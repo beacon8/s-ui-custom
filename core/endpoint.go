@@ -15,6 +15,8 @@ import (
 // package-level vars, so an add cannot be applied to a manager belonging to a
 // box that has since been replaced by a restart.
 
+var coreInboundHandoverAfterCreateHook func(tag string)
+
 func (c *Core) AddInbound(config []byte) error {
 	box, err := c.running()
 	if err != nil {
@@ -24,14 +26,37 @@ func (c *Core) AddInbound(config []byte) error {
 	if err = inbound_config.UnmarshalJSONContext(box.scope.Context(), config); err != nil {
 		return err
 	}
-	plan := c.pendingInboundHandover(inbound_config.Tag)
-	if plan != nil {
+	tag := inbound_config.Tag
+	_, vlessTarget := inbound_config.Options.(*option.VLESSInboundOptions)
+	var plan *suiVless.RebuildPlan
+	var busyToken uint64
+	state := &box.handovers
+	if vlessTarget {
+		state.mu.Lock()
 		if !c.isCurrentBox(box) {
+			state.mu.Unlock()
 			return coreNotRunningError()
 		}
-		if _, ok := inbound_config.Options.(*option.VLESSInboundOptions); !ok {
-			return fmt.Errorf("inbound %s has a pending VLESS auth handover but target config is not VLESS", inbound_config.Tag)
+		if _, occupied := state.busy[tag]; occupied {
+			state.mu.Unlock()
+			return inboundHandoverBusyError(tag)
 		}
+		plan = state.plans[tag]
+		busyToken, _ = state.claimLocked(tag)
+		state.mu.Unlock()
+	} else {
+		// A pending VLESS handover or in-flight VLESS operation for this tag
+		// cannot be bypassed by adding another protocol under the same tag.
+		state.mu.Lock()
+		if _, occupied := state.busy[tag]; occupied {
+			state.mu.Unlock()
+			return inboundHandoverBusyError(tag)
+		}
+		if state.plans[tag] != nil {
+			state.mu.Unlock()
+			return fmt.Errorf("inbound %s has a pending VLESS auth handover but target config is not VLESS", tag)
+		}
+		state.mu.Unlock()
 	}
 	createCtx := box.scope.Context()
 	if plan != nil {
@@ -40,20 +65,55 @@ func (c *Core) AddInbound(config []byte) error {
 	if err = box.inbound.Create(
 		createCtx,
 		box.router,
-		box.logFactory.NewLogger("inbound/"+inbound_config.Type+"["+inbound_config.Tag+"]"),
-		inbound_config.Tag,
+		box.logFactory.NewLogger("inbound/"+inbound_config.Type+"["+tag+"]"),
+		tag,
 		inbound_config.Type,
 		inbound_config.Options); err != nil {
+		if vlessTarget {
+			state.mu.Lock()
+			if state.busy[tag] == busyToken {
+				delete(state.busy, tag)
+			}
+			state.mu.Unlock()
+		}
 		// Keep a prepared handover retryable when the replacement cannot be
 		// created/started (port, TLS, etc.); no old listener was resumed.
 		return err
 	}
-	if plan != nil && !c.completeInboundHandover(inbound_config.Tag, plan) {
-		// A concurrent Stop/Retire cancelled the handover while creation ran;
-		// do not leave a listener using a retired plan.
-		_ = box.inbound.Remove(inbound_config.Tag)
-		return fmt.Errorf("inbound %s auth handover was cancelled during rebuild", inbound_config.Tag)
+	if !vlessTarget {
+		return nil
 	}
+	if plan != nil && coreInboundHandoverAfterCreateHook != nil {
+		coreInboundHandoverAfterCreateHook(tag)
+	}
+	state.mu.Lock()
+	ownsBusy := state.busy[tag] == busyToken
+	currentBox := c.isCurrentBox(box)
+	if plan != nil {
+		if !ownsBusy || state.plans[tag] != plan || !currentBox {
+			if ownsBusy {
+				delete(state.busy, tag)
+			}
+			state.mu.Unlock()
+			// Busy ownership prevented another AddInbound for this tag on this
+			// box, and a new Box has its own manager/state; removing by tag here
+			// only removes the instance this cancelled call created.
+			_ = box.inbound.Remove(tag)
+			return fmt.Errorf("inbound %s auth handover was cancelled during rebuild", tag)
+		}
+		delete(state.plans, tag)
+	} else if !currentBox {
+		if ownsBusy {
+			delete(state.busy, tag)
+		}
+		state.mu.Unlock()
+		_ = box.inbound.Remove(tag)
+		return coreNotRunningError()
+	}
+	if ownsBusy {
+		delete(state.busy, tag)
+	}
+	state.mu.Unlock()
 	return nil
 }
 
