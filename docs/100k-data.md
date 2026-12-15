@@ -171,3 +171,11 @@
   - 损坏输入：截断 `.suibak` 与损坏 SQLite 均在预检拒绝且目标不变；目标替换事务内注入 `MigrationCommitHook` 失败后已有 SQLite/PG 目标文件/数据完全不变、源不变，清除故障后用同一 token 重试成功（SQLite 生成安全备份）；预检后篡改目标使旧 token 被拒绝；成功后再用旧 token 被拒绝。
   - `cmd/dbmigrate_test.go`：CLI `preflight` 输出有效 token，`run --confirm` 成功写入目标，重复 token 非零退出并提示目标已变化。
 - 未测/遗留：真实大库（10 万行）迁移的磁盘峰值、空间不足精确注入、PG 原生 dump 路径（仅可信运维）、面板 03D UI 接线与真实面板停写切换/回退流程待集成；`Exclude` 目前只支持 `stats`（符合排除历史统计要求，其他表排除会明确拒绝）。
+
+### 02BC 复审返修 1：预检手工规则收录去除平方扫描（独立提交）
+
+- `database/egress_binding.go:PreflightEgressBindings` 手工规则清单原先对每条规则遍历 `plans` 找 `covered`（一一命中时为 O(规则数×绑定数)）；改为在已确定、排序后的 `plans` 上构建 `coveredClients` ID 集合并 O(1) 查询；冲突/歧义/未批准候选不进入集合，冲突报告、手工路由保留与移除顺序不变。原 `TestOldSampleEgressBindingMigration`、`TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes`、`TestEgressBindingPreflightRejectsSharedFinalAndEarlierReject` 双库通过。
+- 复用 `TestDataScaleSynthetic`（先建空 `client_egress_bindings` 后单独计时 `PreflightEgressBindings`，再走完整升级）实测 1k/10k/50k/100k（同机同夹具，单次观测）：
+  - SQLite：preflight 7ms / 45ms / 230ms / 470ms；完整升级 19ms / 103ms / 502ms / 1.08s。
+  - PG17：preflight 6ms / 46ms / 248ms / 522ms；完整升级 89ms / 281ms / 1.31s / 2.57s。
+- 规模增长近似线性（100k 预检约 0.47–0.52s）；未测真实生产分布中的大量复杂/条件规则比例。

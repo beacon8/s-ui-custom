@@ -288,11 +288,16 @@ func PreflightEgressBindings(db *gorm.DB) (*DataMigrationReport, []EgressBinding
 	report.Counts["bindings_planned"] = int64(len(plans))
 	report.Counts["conflicts"] = int64(len(report.Conflicts))
 
-	// List simple manual routes for clients not covered by evidence so the
-	// operator can see exactly what was intentionally left untouched.
+	// List simple manual routes for clients not covered by approved binding
+	// plans so the operator can see exactly what was intentionally left
+	// untouched. Rejected/conflicting candidates are never marked covered.
 	nameToClientID := make(map[string]uint, len(clientNames))
 	for id, name := range clientNames {
 		nameToClientID[name] = id
+	}
+	coveredClients := make(map[uint]bool, len(plans))
+	for _, plan := range plans {
+		coveredClients[plan.ClientID] = true
 	}
 	for _, raw := range route.Rules {
 		var object map[string]json.RawMessage
@@ -315,14 +320,7 @@ func PreflightEgressBindings(db *gorm.DB) (*DataMigrationReport, []EgressBinding
 		if clientID == 0 || conflictedClients[clientID] {
 			continue
 		}
-		covered := false
-		for _, p := range plans {
-			if p.ClientID == clientID {
-				covered = true
-				break
-			}
-		}
-		if covered {
+		if coveredClients[clientID] {
 			continue
 		}
 		// Conditional rules for this user are not exclusive either; still list
