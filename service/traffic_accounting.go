@@ -378,18 +378,6 @@ func setTrafficLedgerBlock(ledger *trafficSpoolLedger, reason, instance string, 
 	ledger.BlockedAt = time.Now().Unix()
 }
 
-func (a *TrafficAccounting) recordQuarantineBlock(ledger *trafficSpoolLedger, err error) error {
-	var qe *TrafficQuarantineError
-	if ledger == nil || !errors.As(err, &qe) {
-		return err
-	}
-	setTrafficLedgerBlock(ledger, qe.Reason, "", 0, "", qe.QuarantinePath)
-	if saveErr := a.spool.saveLedger(ledger); saveErr != nil {
-		return fmt.Errorf("%v; recording reconciliation block failed: %w", err, saveErr)
-	}
-	return err
-}
-
 // confirmTrafficLedgerInstance updates one instance's confirmed watermark and
 // advances the global restore-detection anchor without ever regressing it on a
 // repeated old already-committed replay. zero-watermark rows are not confirmed
@@ -647,9 +635,9 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 	if err := trafficReconciliationError(ledger); err != nil {
 		return result, err
 	}
-	entries, err := a.spool.loadEntries()
+	entries, err := a.spool.loadEntriesWithLedger(ledger)
 	if err != nil {
-		return result, a.recordQuarantineBlock(ledger, err)
+		return result, err
 	}
 	keepInstances := keepTrafficEntryInstances(entries)
 
@@ -870,7 +858,7 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 		Batch:           normalizeTrafficBatch(pending),
 		PersistedAt:     time.Now().Unix(),
 	}
-	if err := a.spool.writeEntry(entry); err != nil {
+	if err := a.spool.writeEntry(entry, ledger); err != nil {
 		return result, err
 	}
 	result.Persisted = true
@@ -908,9 +896,8 @@ func (a *TrafficAccounting) Settle(tracker *core.SessionTracker, db *gorm.DB) ([
 			}
 			return nil, err
 		}
-		entries, err := a.spool.loadEntries()
+		entries, err := a.spool.loadEntriesWithLedger(ledger)
 		if err != nil {
-			err = a.recordQuarantineBlock(ledger, err)
 			unlock()
 			if heldBoundary {
 				trafficAccountingResetMu.Unlock()
@@ -989,9 +976,9 @@ func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker
 		if err := trafficReconciliationError(ledger); err != nil {
 			return err
 		}
-		entries, err := a.spool.loadEntries()
+		entries, err := a.spool.loadEntriesWithLedger(ledger)
 		if err != nil {
-			return a.recordQuarantineBlock(ledger, err)
+			return err
 		}
 		// Always run settleEntriesLocked when a tracker exists: even with no
 		// disk entries it performs the verified ACK-lost reconciliation for a
@@ -1085,13 +1072,9 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 	}
 	quarantine := func(reason string, cause error) error {
 		path := a.spool.entryPath(entry.Instance, entry.BatchID)
-		qpath, qerr := a.spool.quarantineFile(path, reason)
+		qpath, qerr := a.spool.quarantineWithBlock(ledger, keepInstances, path, reason, entry.Instance, entry.BatchID, entry.BatchDigest)
 		if qerr != nil {
 			return fmt.Errorf("quarantine entry %s (%s): %v; original error: %v", trafficEntryFilename(entry.Instance, entry.BatchID), reason, qerr, cause)
-		}
-		setTrafficLedgerBlock(ledger, reason, entry.Instance, entry.BatchID, entry.BatchDigest, qpath)
-		if saveErr := a.spool.saveLedgerKeep(ledger, keepInstances); saveErr != nil {
-			return fmt.Errorf("quarantined entry at %s but failed to record reconciliation block: %w (original: %v)", qpath, saveErr, cause)
 		}
 		return &TrafficQuarantineError{
 			Reason:         reason,

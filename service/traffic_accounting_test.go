@@ -119,7 +119,7 @@ func persistSyntheticEntry(t *testing.T, acc *TrafficAccounting, entry trafficSp
 	}
 	entry.Version = trafficSpoolVersion
 	entry.InstallationID = acc.spool.installationID
-	if err := acc.spool.writeEntry(&entry); err != nil {
+	if err := acc.spool.writeEntry(&entry, ledger); err != nil {
 		t.Fatalf("write synthetic entry: %v", err)
 	}
 	return &entry
@@ -602,8 +602,19 @@ func TestTrafficAccountingSpoolUnsafeLimitsAndCorruption(t *testing.T) {
 		Batch: core.TrafficBatch{Instance: "full-instance", ID: 9999, SampledAt: 1700000000000},
 	}
 	extra.BatchDigest = trafficBatchDigest(extra.Batch)
-	if err := acc.spool.writeEntry(extra); !errors.Is(err, ErrTrafficSpoolFull) {
-		t.Fatalf("queue entry cap err = %v, want ErrTrafficSpoolFull", err)
+	releaseQueue, err := acc.spool.lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueLedger, err := acc.spool.loadLedger()
+	if err != nil {
+		releaseQueue()
+		t.Fatal(err)
+	}
+	queueErr := acc.spool.writeEntry(extra, queueLedger)
+	releaseQueue()
+	if !errors.Is(queueErr, ErrTrafficSpoolFull) {
+		t.Fatalf("queue entry cap err = %v, want ErrTrafficSpoolFull", queueErr)
 	}
 	if err := acc.spool.checkQueueCapacity(TrafficAccountingMaxPendingBytes + 1); !errors.Is(err, ErrTrafficSpoolFull) {
 		t.Fatalf("queue byte cap err = %v, want ErrTrafficSpoolFull", err)

@@ -18,9 +18,13 @@ import (
 	"github.com/alireza0/s-ui/core"
 )
 
-// trafficAccountingSpoolWriteHook is a deterministic test seam for disk-write
-// failures during durable spool persistence. Nil in production.
-var trafficAccountingSpoolWriteHook func() error
+// Deterministic test seams for durable-write/quarantine ordering. Nil in
+// production.
+var (
+	trafficAccountingSpoolWriteHook           func() error
+	trafficAccountingBeforeLedgerSaveHook     func() error
+	trafficAccountingBeforeQuarantineMoveHook func() error
+)
 
 const (
 	trafficSpoolVersion = 1
@@ -411,6 +415,11 @@ func (s *trafficAccountingSpool) saveLedgerKeep(ledger *trafficSpoolLedger, keep
 	if ledger == nil {
 		return errors.New("nil traffic ledger")
 	}
+	if trafficAccountingBeforeLedgerSaveHook != nil {
+		if err := trafficAccountingBeforeLedgerSaveHook(); err != nil {
+			return err
+		}
+	}
 	mandatory := make(map[string]bool, len(keep)+1)
 	if ledger.LastInstance != "" {
 		mandatory[ledger.LastInstance] = true
@@ -606,6 +615,17 @@ func (s *trafficAccountingSpool) readEntryFile(path string) (*trafficSpoolEntry,
 }
 
 func (s *trafficAccountingSpool) loadEntries() ([]trafficSpoolEntry, error) {
+	ledger, err := s.loadLedger()
+	if err != nil {
+		return nil, err
+	}
+	return s.loadEntriesWithLedger(ledger)
+}
+
+// loadEntriesWithLedger reads/validates pending entries. Corrupt or duplicate
+// entries are isolated through quarantineWithBlock: the durable reconciliation
+// block is persisted BEFORE any pending evidence is moved or removed.
+func (s *trafficAccountingSpool) loadEntriesWithLedger(ledger *trafficSpoolLedger) ([]trafficSpoolEntry, error) {
 	dirEntries, err := os.ReadDir(s.pendingDir)
 	if err != nil {
 		return nil, err
@@ -624,7 +644,7 @@ func (s *trafficAccountingSpool) loadEntries() ([]trafficSpoolEntry, error) {
 		path := filepath.Join(s.pendingDir, name)
 		entry, _, err := s.readEntryFile(path)
 		if err != nil {
-			qpath, qerr := s.quarantineFile(path, "corrupt")
+			qpath, qerr := s.quarantineWithBlock(ledger, nil, path, "corrupt", "", 0, "")
 			if qerr != nil {
 				return nil, fmt.Errorf("quarantine corrupt entry %s: %v (original: %v)", name, qerr, err)
 			}
@@ -632,7 +652,7 @@ func (s *trafficAccountingSpool) loadEntries() ([]trafficSpoolEntry, error) {
 		}
 		key := entry.Instance + "\x00" + strconv.FormatUint(entry.BatchID, 10)
 		if seen[key] {
-			qpath, qerr := s.quarantineFile(path, "duplicate")
+			qpath, qerr := s.quarantineWithBlock(ledger, nil, path, "duplicate", entry.Instance, entry.BatchID, entry.BatchDigest)
 			if qerr != nil {
 				return nil, fmt.Errorf("quarantine duplicate entry %s: %v", name, qerr)
 			}
@@ -650,7 +670,7 @@ func (s *trafficAccountingSpool) loadEntries() ([]trafficSpoolEntry, error) {
 	return entries, nil
 }
 
-func (s *trafficAccountingSpool) writeEntry(entry *trafficSpoolEntry) error {
+func (s *trafficAccountingSpool) writeEntry(entry *trafficSpoolEntry, ledger *trafficSpoolLedger) error {
 	path := s.entryPath(entry.Instance, entry.BatchID)
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !trafficFileOwnedByUser(info) {
@@ -658,7 +678,7 @@ func (s *trafficAccountingSpool) writeEntry(entry *trafficSpoolEntry) error {
 		}
 		existing, _, readErr := s.readEntryFile(path)
 		if readErr != nil {
-			qpath, qerr := s.quarantineFile(path, "corrupt")
+			qpath, qerr := s.quarantineWithBlock(ledger, nil, path, "corrupt", "", 0, "")
 			if qerr != nil {
 				return fmt.Errorf("quarantine corrupt pending entry: %v (original: %v)", qerr, readErr)
 			}
@@ -721,7 +741,11 @@ func (s *trafficAccountingSpool) writeEntry(entry *trafficSpoolEntry) error {
 				return nil
 			}
 			if readErr != nil {
-				return readErr
+				qpath, qerr := s.quarantineWithBlock(ledger, nil, path, "corrupt", "", 0, "")
+				if qerr != nil {
+					return fmt.Errorf("quarantine concurrent corrupt pending entry: %v (original: %v)", qerr, readErr)
+				}
+				return &TrafficQuarantineError{Reason: "corrupt", File: filepath.Base(path), QuarantinePath: qpath, Err: readErr}
 			}
 			return fmt.Errorf("%w: pending entry %s appeared concurrently with different content", ErrTrafficBatchConflict, filepath.Base(path))
 		}
@@ -773,54 +797,139 @@ func (s *trafficAccountingSpool) removeEntry(instance string, batchID uint64) er
 	return syncTrafficDir(s.pendingDir)
 }
 
-func (s *trafficAccountingSpool) quarantineFile(path, reason string) (string, error) {
-	if err := s.validate(); err != nil {
+func (s *trafficAccountingSpool) hashPrivateRegularFile(path string) (string, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
 		return "", err
 	}
-	cleanReason := sanitizeTrafficReason(reason)
-	hash := quarantineContentHash(path)
-	target := filepath.Join(s.quarantineDir, filepath.Base(path)+"."+cleanReason+"."+hash+".quarantine")
-	if info, err := os.Lstat(target); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !trafficFileOwnedByUser(info) {
-			return "", fmt.Errorf("%w: existing quarantine evidence has unsafe type or owner", ErrTrafficSpoolUnsafe)
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: %s is not a regular file", ErrTrafficSpoolUnsafe, filepath.Base(path))
+	}
+	if linfo.Mode().Perm() != 0o600 || !trafficFileOwnedByUser(linfo) {
+		return "", fmt.Errorf("%w: %s is not a private owned file", ErrTrafficSpoolUnsafe, filepath.Base(path))
+	}
+	f, err := trafficOpenNoFollow(path, os.O_RDONLY, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !trafficFileOwnedByUser(info) || !os.SameFile(linfo, info) {
+		return "", fmt.Errorf("%w: %s changed or is not a private regular file", ErrTrafficSpoolUnsafe, filepath.Base(path))
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// quarantineTarget verifies the source is a real private regular file and
+// computes the deterministic evidence target from its full content digest. No
+// filesystem mutation happens here.
+func (s *trafficAccountingSpool) quarantineTarget(path, reason string) (string, string, error) {
+	if err := s.validate(); err != nil {
+		return "", "", err
+	}
+	hash, err := s.hashPrivateRegularFile(path)
+	if err != nil {
+		return "", "", fmt.Errorf("cannot verify quarantine source: %w", err)
+	}
+	target := filepath.Join(s.quarantineDir, filepath.Base(path)+"."+sanitizeTrafficReason(reason)+"."+hash+".quarantine")
+	return target, hash, nil
+}
+
+// completeQuarantine moves/removes source only after the caller has persisted
+// the durable block and both source and any existing target have been proven to
+// be private regular files with the exact expected full content digest.
+func (s *trafficAccountingSpool) completeQuarantine(path, target, expectedHash string) error {
+	if trafficAccountingBeforeQuarantineMoveHook != nil {
+		if err := trafficAccountingBeforeQuarantineMoveHook(); err != nil {
+			return err
+		}
+	}
+	sourceHash, sourceErr := s.hashPrivateRegularFile(path)
+	targetInfo, targetErr := os.Lstat(target)
+	if targetErr == nil {
+		if targetInfo.Mode()&os.ModeSymlink != 0 || !targetInfo.Mode().IsRegular() {
+			return fmt.Errorf("%w: existing quarantine target %s is not a regular file", ErrTrafficSpoolUnsafe, filepath.Base(target))
+		}
+		targetHash, err := s.hashPrivateRegularFile(target)
+		if err != nil {
+			return fmt.Errorf("existing quarantine target cannot be verified: %w", err)
+		}
+		if targetHash != expectedHash {
+			return fmt.Errorf("%w: existing quarantine target content does not match source digest", ErrTrafficSpoolUnsafe)
+		}
+		if sourceErr != nil {
+			if os.IsNotExist(sourceErr) {
+				return nil
+			}
+			return fmt.Errorf("source pending cannot be verified: %w", sourceErr)
+		}
+		if sourceHash != expectedHash {
+			return fmt.Errorf("%w: source pending content changed before removal", ErrTrafficSpoolUnsafe)
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return "", err
+			return err
 		}
 		if err := syncTrafficDir(filepath.Dir(path)); err != nil {
-			return "", err
+			return err
 		}
-		return target, nil
-	} else if !os.IsNotExist(err) {
-		return "", err
+		return syncTrafficDir(s.quarantineDir)
+	} else if !os.IsNotExist(targetErr) {
+		return targetErr
+	}
+	if sourceErr != nil {
+		if os.IsNotExist(sourceErr) {
+			return fmt.Errorf("%w: source pending and quarantine target are both missing", ErrTrafficSpoolUnsafe)
+		}
+		return fmt.Errorf("source pending cannot be verified: %w", sourceErr)
+	}
+	if sourceHash != expectedHash {
+		return fmt.Errorf("%w: source pending content changed before move", ErrTrafficSpoolUnsafe)
 	}
 	if err := os.Rename(path, target); err != nil {
-		return "", err
+		return err
 	}
 	if err := syncTrafficDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	return syncTrafficDir(s.quarantineDir)
+}
+
+// quarantineWithBlock enforces the crash-safe order: compute/verify evidence
+// target, persist the durable reconciliation block, then move/remove evidence.
+func (s *trafficAccountingSpool) quarantineWithBlock(ledger *trafficSpoolLedger, keep map[string]bool, path, reason, instance string, batchID uint64, digest string) (string, error) {
+	if ledger == nil {
+		return "", errors.New("nil traffic ledger for quarantine block")
+	}
+	target, hash, err := s.quarantineTarget(path, reason)
+	if err != nil {
 		return "", err
 	}
-	if err := syncTrafficDir(s.quarantineDir); err != nil {
-		return "", err
+	setTrafficLedgerBlock(ledger, reason, instance, batchID, digest, target)
+	if err := s.saveLedgerKeep(ledger, keep); err != nil {
+		return "", fmt.Errorf("persist reconciliation block before moving evidence: %w", err)
+	}
+	if err := s.completeQuarantine(path, target, hash); err != nil {
+		return "", fmt.Errorf("move evidence after persisted reconciliation block: %w", err)
 	}
 	return target, nil
 }
 
-func quarantineContentHash(path string) string {
-	h := sha256.New()
-	if f, err := trafficOpenNoFollow(path, os.O_RDONLY, 0); err == nil {
-		_, _ = io.Copy(h, f)
-		_ = f.Close()
-		return hex.EncodeToString(h.Sum(nil)[:8])
+func (s *trafficAccountingSpool) quarantineFile(path, reason string) (string, error) {
+	target, hash, err := s.quarantineTarget(path, reason)
+	if err != nil {
+		return "", err
 	}
-	info, _ := os.Lstat(path)
-	fmt.Fprintf(h, "%s:%v:%d", path, info != nil, func() int64 {
-		if info != nil {
-			return info.Size()
-		}
-		return -1
-	}())
-	return hex.EncodeToString(h.Sum(nil)[:8])
+	if err := s.completeQuarantine(path, target, hash); err != nil {
+		return "", err
+	}
+	return target, nil
 }
 
 func sanitizeTrafficReason(reason string) string {
