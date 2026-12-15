@@ -369,236 +369,11 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 		return nil, ce
 	}
 	_ = actorID
-	var client model.Client
-	client.Config = json.RawMessage(`{}`)
-	client.Links = json.RawMessage(`[]`)
-	client.Inbounds = json.RawMessage(`[]`)
-	var inbounds []uint
-	var outboundID *uint
-	provided := map[string]bool{}
-	for key, val := range fields {
-		if key == "id" {
-			if ce := rejectNullField("id", val); ce != nil {
-				return nil, ce
-			}
-			n, err := strconv.ParseInt(strings.TrimSpace(string(val)), 10, 64)
-			if err != nil || n != 0 {
-				return nil, clientFieldErr("INVALID_FIELD", "id", "new clients must not carry a nonzero id")
-			}
-			continue
-		}
-		if !clientMutableFields[key] {
-			return nil, clientFieldErr("INVALID_FIELD", key, "field is not writable")
-		}
-		provided[key] = true
-		switch key {
-		case "enable":
-			v, e := parseClientBoolField(key, val)
-			if e != nil {
-				return nil, e
-			}
-			client.Enable = v
-		case "name":
-			v, e := parseClientStringField(key, val)
-			if e != nil {
-				return nil, e
-			}
-			client.Name = v
-		case "desc":
-			v, e := parseClientStringField(key, val)
-			if e != nil {
-				return nil, e
-			}
-			client.Desc = v
-		case "remark":
-			v, e := parseClientStringField(key, val)
-			if e != nil {
-				return nil, e
-			}
-			client.Remark = v
-		case "group":
-			v, e := parseClientStringField(key, val)
-			if e != nil {
-				return nil, e
-			}
-			client.Group = v
-		case "volume":
-			v, e := parseClientIntField(key, val, 64)
-			if e != nil {
-				return nil, e
-			}
-			if v < 0 {
-				return nil, clientFieldErr("INVALID_FIELD", key, "volume must be zero or positive")
-			}
-			client.Volume = v
-		case "expiry":
-			v, e := parseClientIntField(key, val, 64)
-			if e != nil {
-				return nil, e
-			}
-			if v < 0 {
-				return nil, clientFieldErr("INVALID_FIELD", key, "expiry must be zero or positive")
-			}
-			client.Expiry = v
-		case "maxConns":
-			v, e := parseClientIntField(key, val, 32)
-			if e != nil {
-				return nil, e
-			}
-			if v < 0 {
-				return nil, clientFieldErr("INVALID_FIELD", key, "maxConns must be zero or positive")
-			}
-			client.MaxConns = int(v)
-		case "ipLimit":
-			v, e := parseClientIntField(key, val, 32)
-			if e != nil {
-				return nil, e
-			}
-			if v < 0 {
-				return nil, clientFieldErr("INVALID_FIELD", key, "ipLimit must be zero or positive")
-			}
-			client.IPLimit = int(v)
-		case "upMbps":
-			v, e := parseClientIntField(key, val, 32)
-			if e != nil {
-				return nil, e
-			}
-			if v < 0 || int64(v) > rateconv.MaxMbps {
-				return nil, clientFieldErr("INVALID_FIELD", key, "upMbps must be between 0 and the maximum")
-			}
-			client.UpMbps = int(v)
-		case "downMbps":
-			v, e := parseClientIntField(key, val, 32)
-			if e != nil {
-				return nil, e
-			}
-			if v < 0 || int64(v) > rateconv.MaxMbps {
-				return nil, clientFieldErr("INVALID_FIELD", key, "downMbps must be between 0 and the maximum")
-			}
-			client.DownMbps = int(v)
-		case "delayStart":
-			v, e := parseClientBoolField(key, val)
-			if e != nil {
-				return nil, e
-			}
-			client.DelayStart = v
-		case "autoReset":
-			v, e := parseClientBoolField(key, val)
-			if e != nil {
-				return nil, e
-			}
-			client.AutoReset = v
-		case "resetDays":
-			v, e := parseClientIntField(key, val, 32)
-			if e != nil {
-				return nil, e
-			}
-			if v < 0 {
-				return nil, clientFieldErr("INVALID_FIELD", key, "resetDays must be zero or positive")
-			}
-			client.ResetDays = int(v)
-		case "nextReset":
-			v, e := parseClientIntField(key, val, 64)
-			if e != nil {
-				return nil, e
-			}
-			if v < 0 {
-				return nil, clientFieldErr("INVALID_FIELD", key, "nextReset must be zero or positive")
-			}
-			client.NextReset = v
-		case "dynamicDownEnabled":
-			v, e := parseClientBoolField(key, val)
-			if e != nil {
-				return nil, e
-			}
-			client.DynamicDownEnabled = v
-		case "dynamicDownThresholdMbps", "dynamicDownTriggerSeconds", "dynamicDownLimitMbps", "dynamicDownLimitSeconds":
-			v, e := parseClientIntField(key, val, 32)
-			if e != nil {
-				return nil, e
-			}
-			if v < 0 {
-				return nil, clientFieldErr("INVALID_FIELD", key, key+" must be zero or positive")
-			}
-			if (key == "dynamicDownTriggerSeconds" || key == "dynamicDownLimitSeconds") && v > MaxDynamicDownSeconds {
-				return nil, clientFieldErr("INVALID_FIELD", key, key+" is out of range")
-			}
-			if (key == "dynamicDownThresholdMbps" || key == "dynamicDownLimitMbps") && int64(v) > rateconv.MaxMbps {
-				return nil, clientFieldErr("INVALID_FIELD", key, key+" is out of range")
-			}
-			switch key {
-			case "dynamicDownThresholdMbps":
-				client.DynamicDownThresholdMbps = int(v)
-			case "dynamicDownTriggerSeconds":
-				client.DynamicDownTriggerSeconds = int(v)
-			case "dynamicDownLimitMbps":
-				client.DynamicDownLimitMbps = int(v)
-			case "dynamicDownLimitSeconds":
-				client.DynamicDownLimitSeconds = int(v)
-			}
-		case "config":
-			v, e := parseClientConfigField(val)
-			if e != nil {
-				return nil, e
-			}
-			client.Config = v
-		case "links":
-			v, e := parseClientLinksField(val)
-			if e != nil {
-				return nil, e
-			}
-			client.Links = v
-		case "inbounds":
-			v, e := parseClientInboundsStrict(val)
-			if e != nil {
-				return nil, e
-			}
-			inbounds = v
-		case "uuid":
-			v, e := parseClientStringField(key, val)
-			if e != nil {
-				return nil, e
-			}
-			client.UUID = strings.TrimSpace(v)
-		case "outboundId":
-			v, e := parseClientUintField(key, val)
-			if e != nil {
-				return nil, e
-			}
-			outboundID = &v
-		}
-	}
-	_ = provided
-	name, ce := validateClientNameUnique(db, 0, client.Name)
+	clientPtr, inbounds, outboundID, provided, ce := parseCreateClientFields(fields)
 	if ce != nil {
 		return nil, ce
 	}
-	client.Name = name
-	if strings.TrimSpace(client.UUID) == "" {
-		client.UUID = util.NewUUID()
-	}
-	if err := normalizeUnifiedUUID(&client); err != nil {
-		return nil, clientFieldErr("INVALID_FIELD", "uuid", "invalid unified credential uuid")
-	}
-	if err := fillMissingUnifiedCredential(&client); err != nil {
-		return nil, clientFieldErr("INVALID_FIELD", "config", "config cannot be normalised")
-	}
-	if err := validateClientRates(&client); err != nil {
-		return nil, clientFieldErr("INVALID_FIELD", "upMbps", err.Error())
-	}
-	if err := validateDynamicRule(dynamicRuleOf(&client)); err != nil {
-		return nil, clientFieldErr("INVALID_FIELD", "dynamicDown", err.Error())
-	}
-	if err := setConfigIdentity(&client); err != nil {
-		return nil, clientFieldErr("INVALID_FIELD", "config", "config cannot be normalised")
-	}
-	links, err := stripLocalLinks(client.Links)
-	if err != nil {
-		return nil, clientFieldErr("INVALID_FIELD", "links", "links must be an array of link objects")
-	}
-	client.Links = links
-	client.CreatedAt = time.Now().Unix()
-
+	client := *clientPtr
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, clientDBError("begin create", tx.Error)
@@ -612,9 +387,11 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 	if ce := validateClientInboundAccess(tx, inbounds); ce != nil {
 		return nil, ce
 	}
-	if _, ce := validateClientNameUnique(tx, 0, client.Name); ce != nil {
+	name, ce := validateClientNameUnique(tx, 0, client.Name)
+	if ce != nil {
 		return nil, ce
 	}
+	client.Name = name
 	client.Inbounds = json.RawMessage(`[]`)
 	if err := tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Create(&client).Error; err != nil {
 		return nil, clientDBError("create client", err)
@@ -663,6 +440,234 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 	committed = true
 	LastUpdate = time.Now().Unix()
 	return &ClientWriteResult{ID: client.Id, Changes: changes, Apply: apply}, nil
+}
+
+func parseCreateClientFields(fields map[string]json.RawMessage) (*model.Client, []uint, *uint, map[string]bool, *ClientResourceError) {
+	var client model.Client
+	client.Config = json.RawMessage(`{}`)
+	client.Links = json.RawMessage(`[]`)
+	client.Inbounds = json.RawMessage(`[]`)
+	var inbounds []uint
+	var outboundID *uint
+	provided := map[string]bool{}
+	for key, val := range fields {
+		if key == "id" {
+			if ce := rejectNullField("id", val); ce != nil {
+				return nil, nil, nil, nil, ce
+			}
+			n, err := strconv.ParseInt(strings.TrimSpace(string(val)), 10, 64)
+			if err != nil || n != 0 {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", "id", "new clients must not carry a nonzero id")
+			}
+			continue
+		}
+		if !clientMutableFields[key] {
+			return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, "field is not writable")
+		}
+		provided[key] = true
+		switch key {
+		case "enable":
+			v, e := parseClientBoolField(key, val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			client.Enable = v
+		case "name":
+			v, e := parseClientStringField(key, val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			client.Name = v
+		case "desc":
+			v, e := parseClientStringField(key, val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			client.Desc = v
+		case "remark":
+			v, e := parseClientStringField(key, val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			client.Remark = v
+		case "group":
+			v, e := parseClientStringField(key, val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			client.Group = v
+		case "volume":
+			v, e := parseClientIntField(key, val, 64)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			if v < 0 {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, "volume must be zero or positive")
+			}
+			client.Volume = v
+		case "expiry":
+			v, e := parseClientIntField(key, val, 64)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			if v < 0 {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, "expiry must be zero or positive")
+			}
+			client.Expiry = v
+		case "maxConns":
+			v, e := parseClientIntField(key, val, 32)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			if v < 0 {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, "maxConns must be zero or positive")
+			}
+			client.MaxConns = int(v)
+		case "ipLimit":
+			v, e := parseClientIntField(key, val, 32)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			if v < 0 {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, "ipLimit must be zero or positive")
+			}
+			client.IPLimit = int(v)
+		case "upMbps":
+			v, e := parseClientIntField(key, val, 32)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			if v < 0 || int64(v) > rateconv.MaxMbps {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, "upMbps must be between 0 and the maximum")
+			}
+			client.UpMbps = int(v)
+		case "downMbps":
+			v, e := parseClientIntField(key, val, 32)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			if v < 0 || int64(v) > rateconv.MaxMbps {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, "downMbps must be between 0 and the maximum")
+			}
+			client.DownMbps = int(v)
+		case "delayStart":
+			v, e := parseClientBoolField(key, val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			client.DelayStart = v
+		case "autoReset":
+			v, e := parseClientBoolField(key, val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			client.AutoReset = v
+		case "resetDays":
+			v, e := parseClientIntField(key, val, 32)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			if v < 0 {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, "resetDays must be zero or positive")
+			}
+			client.ResetDays = int(v)
+		case "nextReset":
+			v, e := parseClientIntField(key, val, 64)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			if v < 0 {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, "nextReset must be zero or positive")
+			}
+			client.NextReset = v
+		case "dynamicDownEnabled":
+			v, e := parseClientBoolField(key, val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			client.DynamicDownEnabled = v
+		case "dynamicDownThresholdMbps", "dynamicDownTriggerSeconds", "dynamicDownLimitMbps", "dynamicDownLimitSeconds":
+			v, e := parseClientIntField(key, val, 32)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			if v < 0 {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, key+" must be zero or positive")
+			}
+			if (key == "dynamicDownTriggerSeconds" || key == "dynamicDownLimitSeconds") && v > MaxDynamicDownSeconds {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, key+" is out of range")
+			}
+			if (key == "dynamicDownThresholdMbps" || key == "dynamicDownLimitMbps") && int64(v) > rateconv.MaxMbps {
+				return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", key, key+" is out of range")
+			}
+			switch key {
+			case "dynamicDownThresholdMbps":
+				client.DynamicDownThresholdMbps = int(v)
+			case "dynamicDownTriggerSeconds":
+				client.DynamicDownTriggerSeconds = int(v)
+			case "dynamicDownLimitMbps":
+				client.DynamicDownLimitMbps = int(v)
+			case "dynamicDownLimitSeconds":
+				client.DynamicDownLimitSeconds = int(v)
+			}
+		case "config":
+			v, e := parseClientConfigField(val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			client.Config = v
+		case "links":
+			v, e := parseClientLinksField(val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			client.Links = v
+		case "inbounds":
+			v, e := parseClientInboundsStrict(val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			inbounds = v
+		case "uuid":
+			v, e := parseClientStringField(key, val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			client.UUID = strings.TrimSpace(v)
+		case "outboundId":
+			v, e := parseClientUintField(key, val)
+			if e != nil {
+				return nil, nil, nil, nil, e
+			}
+			outboundID = &v
+		}
+	}
+	_ = provided
+	if strings.TrimSpace(client.UUID) == "" {
+		client.UUID = util.NewUUID()
+	}
+	if err := normalizeUnifiedUUID(&client); err != nil {
+		return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", "uuid", "invalid unified credential uuid")
+	}
+	if err := fillMissingUnifiedCredential(&client); err != nil {
+		return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", "config", "config cannot be normalised")
+	}
+	if err := validateClientRates(&client); err != nil {
+		return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", "upMbps", err.Error())
+	}
+	if err := validateDynamicRule(dynamicRuleOf(&client)); err != nil {
+		return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", "dynamicDown", err.Error())
+	}
+	if err := setConfigIdentity(&client); err != nil {
+		return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", "config", "config cannot be normalised")
+	}
+	links, err := stripLocalLinks(client.Links)
+	if err != nil {
+		return nil, nil, nil, nil, clientFieldErr("INVALID_FIELD", "links", "links must be an array of link objects")
+	}
+	client.Links = links
+	client.CreatedAt = time.Now().Unix()
+	return &client, inbounds, outboundID, provided, nil
 }
 
 func clientFieldNamesFromFields(provided map[string]bool) []string {
@@ -1095,7 +1100,16 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
 	}
-	apply := clientApplyFor(clientFieldNames(changes))
+	applyFieldNames := clientFieldNames(changes)
+	for _, sensitive := range []string{"config", "uuid"} {
+		if _, ok := updates[sensitive]; ok {
+			applyFieldNames = append(applyFieldNames, sensitive)
+		}
+	}
+	if _, ok := updates["links"]; ok {
+		applyFieldNames = append(applyFieldNames, "links")
+	}
+	apply := clientApplyFor(applyFieldNames)
 	audit := map[string]any{"id": id, "name": candidate.Name, "fields": clientFieldNames(changes)}
 	if err := insertClientAudit(tx, canonicalActor, "patch", audit); err != nil {
 		return nil, clientDBError("patch audit", err)

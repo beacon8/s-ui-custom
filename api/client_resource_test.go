@@ -462,3 +462,99 @@ func TestClientResourceWriteRoutesPanelAndToken(t *testing.T) {
 		}
 	})
 }
+
+func TestClientResourceSelectionBatchExportRoutes(t *testing.T) {
+	clientResourceForEachBackend(t, func(t *testing.T) {
+		srv, token, _ := clientResourceServer(t)
+		_ = srv
+		db := database.GetDB()
+		if _, err := (&service.SettingService{}).GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Where("key = ?", "config").Delete(&model.Setting{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.Setting{Key: "config", Value: `{"route":{"final":"direct","rules":[{"action":"sniff"}]}}`}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Where("tag = ?", "direct").FirstOrCreate(&model.Outbound{Type: "direct", Tag: "direct", Options: json.RawMessage(`{}`)}).Error; err != nil {
+			t.Fatal(err)
+		}
+		// Seed two clients through the panel create route itself.
+		panel := loginClientResource(t, srv)
+		for _, name := range []string{"route-a", "route-b"} {
+			resp, msg := doClientResourceReq(t, panel, http.MethodPost, srv.URL+"/api/clients", "", fmt.Sprintf(`{"name":%q,"enable":true,"group":"route-g","config":{"mixed":{"username":%q,"password":"pw"}}}`, name, name), true)
+			if resp.StatusCode != http.StatusOK || !msg.Success {
+				t.Fatalf("seed create %s: %+v", name, msg)
+			}
+		}
+		anon := &http.Client{}
+		for _, path := range []string{"/api/clients/selection", "/api/clients/batch", "/api/clients/export", "/apiv2/clients/selection", "/apiv2/clients/batch", "/apiv2/clients/export"} {
+			resp, _ := doClientResourceReq(t, anon, http.MethodPost, srv.URL+path, "", `{}`, true)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("anonymous POST %s status=%d", path, resp.StatusCode)
+			}
+		}
+		_, msg := doClientResourceReq(t, panel, http.MethodPost, srv.URL+"/api/clients/selection", "", `{"filter":{"group":"route-g","limit":10}}`, true)
+		if msg.Success {
+			t.Fatalf("selection accepted pagination field: %+v", msg)
+		}
+		_, msg = doClientResourceReq(t, panel, http.MethodPost, srv.URL+"/api/clients/selection", "", `{"filter":{"group":"route-g"}}`, true)
+		if !msg.Success {
+			t.Fatalf("selection failed: %+v", msg)
+		}
+		selRaw, _ := json.Marshal(msg.Obj)
+		var sel struct {
+			SelectionID string `json:"selectionId"`
+			Count       int    `json:"count"`
+			ExpiresAt   int64  `json:"expiresAt"`
+		}
+		if err := json.Unmarshal(selRaw, &sel); err != nil || sel.SelectionID == "" || sel.Count != 2 || sel.ExpiresAt <= 0 {
+			t.Fatalf("selection obj = %s err=%v", selRaw, err)
+		}
+		batchBody := fmt.Sprintf(`{"target":{"selectionId":%q},"action":"patch","params":{"remark":"route-batch"}}`, sel.SelectionID)
+		_, msg = doClientResourceReq(t, srv.Client(), http.MethodPost, srv.URL+"/apiv2/clients/batch", token, batchBody, false)
+		if msg.Success {
+			t.Fatalf("batch without Idempotency-Key accepted: %+v", msg)
+		}
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/apiv2/clients/batch", strings.NewReader(batchBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Token", token)
+		req.Header.Set("Idempotency-Key", "api-batch-1")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var batchMsg Msg
+		_ = json.NewDecoder(resp.Body).Decode(&batchMsg)
+		resp.Body.Close()
+		if !batchMsg.Success {
+			t.Fatalf("token batch failed: %+v", batchMsg)
+		}
+		batchRaw, _ := json.Marshal(batchMsg.Obj)
+		if !strings.Contains(string(batchRaw), `"matched":2`) || !strings.Contains(string(batchRaw), `"changed":2`) || !strings.Contains(string(batchRaw), `"notRequired"`) {
+			t.Fatalf("batch obj = %s", batchRaw)
+		}
+		exportBody := fmt.Sprintf(`{"target":{"selectionId":%q},"limit":1}`, sel.SelectionID)
+		req, _ = http.NewRequest(http.MethodPost, srv.URL+"/apiv2/clients/export", strings.NewReader(exportBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Token", token)
+		expResp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if expResp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("export Cache-Control = %q", expResp.Header.Get("Cache-Control"))
+		}
+		var expMsg Msg
+		_ = json.NewDecoder(expResp.Body).Decode(&expMsg)
+		expResp.Body.Close()
+		if !expMsg.Success {
+			t.Fatalf("export failed: %+v", expMsg)
+		}
+		expRaw, _ := json.Marshal(expMsg.Obj)
+		if !strings.Contains(string(expRaw), `"items"`) || !strings.Contains(string(expRaw), `"links"`) || !strings.Contains(string(expRaw), `"outboundAddress"`) || strings.Contains(string(expRaw), `"config"`) {
+			t.Fatalf("export payload = %s", expRaw)
+		}
+	})
+}

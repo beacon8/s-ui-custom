@@ -26,6 +26,9 @@ func registerClientResourceRoutes(g *gin.RouterGroup, actor func(*gin.Context) s
 	g.GET("/clients/options", h.options)
 	g.GET("/clients/page", h.page)
 	g.POST("/clients/runtime", h.runtime)
+	g.POST("/clients/selection", h.selection)
+	g.POST("/clients/batch", h.batch)
+	g.POST("/clients/export", h.export)
 	g.POST("/clients", h.create)
 	g.GET("/clients/:id", h.detail)
 	g.PATCH("/clients/:id", h.patch)
@@ -248,6 +251,49 @@ func (h *clientResourceAPI) action(c *gin.Context) {
 		return
 	}
 	res, ce := (&service.ClientResourceService{}).ClientAction(id, raw, h.actor(c), c.GetHeader("Idempotency-Key"))
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	writeClientResourceObj(c, res)
+}
+
+func (h *clientResourceAPI) selection(c *gin.Context) {
+	raw, ce := readClientRawBody(c, 1<<20)
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	res, ce := (&service.ClientResourceService{}).CreateClientSelection(raw, h.actor(c))
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	writeClientResourceObj(c, res)
+}
+
+func (h *clientResourceAPI) batch(c *gin.Context) {
+	raw, ce := readClientRawBody(c, 8<<20)
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	res, ce := (&service.ClientResourceService{}).ClientBatch(raw, h.actor(c), c.GetHeader("Idempotency-Key"))
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	writeClientResourceObj(c, res)
+}
+
+func (h *clientResourceAPI) export(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	raw, ce := readClientRawBody(c, 2<<20)
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	res, ce := (&service.ClientResourceService{}).ClientExport(raw, h.actor(c), getHostname(c))
 	if ce != nil {
 		writeClientResourceError(c, ce)
 		return
