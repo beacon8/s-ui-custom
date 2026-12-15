@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 )
 
@@ -51,16 +52,23 @@ func TestResetAllClientsTrafficReturnsReenabledInbounds(t *testing.T) {
 		t.Errorf("expected inbounds [1 2] of the re-enabled client, got %v", ids)
 	}
 
-	var stored []model.Client
-	if err := db.Order("id").Find(&stored).Error; err != nil {
+	projected, err := (&ClientService{}).GetAll()
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range stored {
+	for _, c := range *projected {
 		if !c.Enable || c.Up+c.Down != 0 {
 			t.Errorf("%s: expected enabled with zero traffic, got enable=%v up=%d down=%d", c.Name, c.Enable, c.Up, c.Down)
 		}
 	}
-	if stored[0].TotalUp != 10 || stored[0].TotalDown != 10 {
-		t.Errorf("depleted: traffic must accumulate into the totals, got %d/%d", stored[0].TotalUp, stored[0].TotalDown)
+	usage, err := database.LoadClientUsage(db, []uint{1, 2, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage[1].TotalUp != 10 || usage[1].TotalDown != 10 || usage[1].BaseUp != 10 || usage[1].BaseDown != 10 || usage[1].Cycle != 1 {
+		t.Errorf("depleted usage = %+v, want lifetime/base 10/10 cycle 1", usage[1])
+	}
+	if usage[2].BaseUp != 5 || usage[3].BaseUp != 0 {
+		t.Errorf("other usage baselines = %+v %+v", usage[2], usage[3])
 	}
 }
