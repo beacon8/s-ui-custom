@@ -292,6 +292,16 @@ func writeMigrationPreviewMarker(dir string, expiry time.Time) error {
 // panel operation clean old snapshots/uploads without touching targets,
 // safety backups, active sessions or unrecognized/unsafe entries.
 func cleanupOrphanMigrationPreviewDirs(now time.Time) {
+	// Orphan scanning reuses the existing installation maintenance lock
+	// non-blockingly. While a migration/backup/restore owns that lock (the
+	// in-memory map entry is already consumed during RunMigration), scanning
+	// skips instead of deleting an in-flight preview workdir. Callers invoke
+	// this outside the maintenance lock, so there is no nested acquisition.
+	release, acquired, err := tryAcquireDatabaseOperation()
+	if err != nil || !acquired {
+		return
+	}
+	defer release()
 	root := migrationWorkRoot()
 	rootInfo, err := os.Lstat(root)
 	if err != nil || rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() || !fileOwnedByCurrentUser(rootInfo) || rootInfo.Mode().Perm() != 0o700 {
