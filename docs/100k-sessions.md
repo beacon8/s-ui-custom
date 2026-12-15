@@ -667,3 +667,76 @@ closedAll, _ := svc.CloseClientSessions(42)
 - 仅 VLESS 原地 `UpdateInboundUsers` 垂直链支持按入站认证代际撤旧；其余协议、QUIC、AnyTLS、外部仅名协议、VLESS 结构重建/重启/`ReloadConfig` 未接；05 生产接线、业务落库和放行未改，下一轮由 apply 按上述签名与调用时序接线并另验。
 - `RevokeInvalidInboundAuth` 的 `Supported:false` 明确暴露未接能力，禁止调用方回退为全局按名/ClientID 踢；旧 05 行为本轮原样保留。
 - 认证代际为进程内指针，不跨进程重启；入站实例移除/重建时的旧实例载体与路由清理沿用现有 `RemoveInbound`/`CloseByInbound*` 行为，不在本轮代际入口范围。
+
+---
+
+# 第九轮：认证表单快照构造顺序、精简待撤代际、错误脱敏与保留实证
+
+## 起点与提交
+
+- 起点：`596cc607e30b173bda3f37ba397f0ca30a449234`（干净；未合并任何其他 SHA、未切树、未动 main/推送/发布/版本）。
+- 独立分项提交：
+  - `a0131767b96945d86cffe9c875d845157f6c1d07` `feat(identity): add immutable snapshot principal lookup`
+  - `f868d07e685f5a6eeb7ed6ea77cb7f3e06b3e650` `fix(vless): serialize auth table capture and sanitize rejections`
+  - `af318230be9c864e5731e2cd2973dc3356b4897d` `test(vless): prove auth snapshot release and measure synthetic scale`
+  - 本文件所在文档提交。
+- 本轮写区仅 `core/identity/` 快照辅助、`core/protocol/vless/` 必要生产与本轮测试、`docs/100k-sessions.md`；`Core.RevokeInvalidInboundAuth(tag)` 签名、显式调用契约、05 与其他协议均未改。
+
+## 1. 单次 Acquire 构造与有序发布（`core/identity`、`vless/service.go`）
+
+- 新增 `func (s *Snapshot) Principal(name string) Principal`（`core/identity/identity.go`）：语义与 `Registry.Principal` 一致但只读不可变快照；nil/空名/未知名返回 `ClientID=0` 的同名 Principal；不触发新的 Registry 锁/版本。
+- `service.UpdateUsers` 完整在 `s.mu` 内执行：先 `identities := s.identities.Acquire()` 一次捕获整份不可变身份，再解析所有行；`Replace` 在构造中途发生也不会混用两版稳定 ID。并发 `UpdateUsers` 与 `retireInvalidGenerations` 从构造到发布共用同一更新顺序锁，先开始构造的旧表不可能在新表之后发布；锁内只有内存映射（`ReadRequest`、路由、handler、`Close` 都不持锁）。
+- 为可测屏障保留未导出 `updateHooks`（生产 `UpdateUsers` 传 nil；仅测试用 `updateUsers` 注入，不绕过状态机）：
+  - `TestUpdateUsersSingleAcquireBarrierAndOrderedPublishWithRevoke`：在第一条后暂停并 `Replace`，验证整表身份仍全部来自 Acquire 前那一代（不会首行旧 ID、次行新 ID）；随后一次更新捕获新快照并只替换变化的两个 token；另一子场景让 Update #1 暂停、Update #2 先进入调用等待，同时并发 revoke，验证最终发布的是较新的 Update #2、旧/中间 token 恰好各退役一次、当前 token 有效且重复 revoke 为空。全程通道屏障，无 sleep。
+- 保留既有稳定身份、改名（显示名非凭据，同 UUID/ClientID/flow 复用 token）、同名重建、重复 UUID last-wins、共享 Principal 的 flow last-wins、大小写 UUID 规范化与非法 UUID 的 V5 回退语义；上一轮 `auth_generation_test.go` 全部断言未改并继续通过。
+
+## 2. 精简映射与仅待撤代际（`vless/service.go`）
+
+- 不再持久保存 `active`/`known`/`effective`/`nextActive`/`nextKnown`/`nextRecords` 多份全表：认证快照只保留一份 `authSnapshot.byUUID map[[16]byte]authRecord`（auth 查找与测试的唯一表）；一次构表临时只用 `nextRecords`（直接成为新快照）和 `flowByPrincipal`（复刻上游 flow last-wins 语义），Token 复用直接比较旧快照同 UUID 记录的 `(ClientID, flow)`。
+- `pendingStale` 只收集本更新**确实替换/移除**的旧代际 token：
+  - 同 UUID 的 ClientID/flow 变更，在遍历新表时直接收集旧 token；
+  - 只有旧表 UUID 数多于新表匹配数（确有 UUID 被删除/换新 UUID）时，才遍历一次旧快照补收集被删 UUID 的 token；纯重发/重排/改名/无关客户更新不额外扫旧表、不产生 stale；
+  - `retireInvalidGenerations()` 只取并清空 `pendingStale`，对每个 token 首次 `Retire()`，不扫描当前 active 用户，不重复扫描旧表；重复调用 nil。
+- 保留本地 VLESS 线协议处理（`serverConn`/`serverPacketConn`、UDP、Vision、TCP、legacy mux），但明确复用上游导出片段与版本来源：`github.com/sagernet/sing-vmess v0.2.9-0.20261019223527-a0c58542bd9d/vless` 的 `ReadRequest`、`NewVisionConn`、`vmess.HandleMuxConnection`（不 fork、不改依赖缓存）。
+- **上游 Service 快照保留对照与选型（证据见 `tmp/06a-authgen2/upstream-retention-evidence.log`、`tmp/06a-authgen2/retention.log`）**：
+  - 新建且不再 `UpdateUsers` 的 `singvless.Service[identity.Principal]` 虽然在 mux 长载体阻塞时释放整表，但其 `NewConnection` 接收者在慢客户端阻塞于 `ReadRequest` 期间持有完整 `userMap`：连接未结束且被 `weak.Pointer` 观测时未匹配表项仍不可回收；因此不做直接上游对象替换，不用预读回放方案（避免 dual-table/每连接构造开销）。
+  - 本地实现把 `snapshot.Load()` 放在 `ReadRequest` 完成之后，`lookupAuthRecord` 只返回值拷贝 `authRecord`，`NewConnection` 后续处理只持有 principal/flow 值；`TestAuthSnapshotRetentionUpstreamComparisonAndLocalRelease` 用 `weak.Make` + 正常垃圾控制对象（反复 GC 直到控制对象先被回收，非依赖 finalizer 等待时间）证明：上游慢 `ReadRequest` 保留旧表、上游 `HandleMuxConnection` 阻塞释放旧表；本地慢握手与本地 mux 长载体阻塞时旧 `*authSnapshot` 均可回收，连接结束/后续操作继续正常。
+
+## 3. 旧凭据拒绝脱敏（`vless/service.go`）
+
+- 新增包级固定哨兵 `var errVLESSAuthRejected = E.New("vless authentication rejected")`：
+  - 未知 UUID、flow mismatch 不再构造包含请求 UUID、请求 flow 或预期 flow 的错误，统一返回该固定哨兵；
+  - 认证成功后遇到配置的未知 flow 返回固定 `unsupported vless flow`，不回显 flow 字符串；
+  - `ReadRequest` 的协议/读错误、Vision 初始化错误、未知 command 等非认证错误继续原样返回（不吞掉所有错误）。
+- `TestVLESSRejectedCredentialsSanitizeErrorsAndLogs` 用合成哨兵 UUID（`deadbeef-...`）与哨兵 flow（`SENTINEL_FLOW_AUTH_PAYLOAD...`）校验：未知 UUID/flow mismatch 返回固定哨兵且错误文本无哨兵值；未知 flow 不回显；畸形协议请求仍返回非哨兵错误；构造 `Inbound.NewConnection` 经记录型 `logger.ContextLogger` 验证实际错误日志包含脱敏类别但不含哨兵 UUID、UUID 十六进制、哨兵 flow 或已知 UUID。
+
+## 4. 慢握手/撤销受控屏障与门控合成规模
+
+- `TestSlowHandshakeAcrossSwitchAndRevokeRejectsOldCredential`（通道/字节屏障，无 sleep）：
+  - 请求在切换前已到达但只读了部分字节并阻塞时，执行 `UpdateUsers` 轮换 + `retireInvalidGenerations`；释放剩余字节后旧凭据按新快照被 `errVLESSAuthRejected` 拒绝，handler 不被调用，旧 token 已退役；新凭据随后正常认证并得到同一稳定 ID/当前有效新 token。
+  - 认证已完成并捕获旧代际、handler 阻塞时执行切换+撤权：捕获的旧 token 立即失效；释放 handler 后连接结束。
+- `TestAuthGenerationScaleMicro`（仅 `SUI_RUN_SCALE_MICRO=1` 运行，纯内存建表、无海量连接；日志 `tmp/06a-authgen2/scale.log`）：
+
+  | N | 操作 | 分配字节 | 耗时（本次单跑） | 未变 token | 实际撤旧 |
+  |---|---|---|---|---|---|
+  | 1,000 | initial | 319,144 B | 152.875 µs | 1,000/1,000 | 0 |
+  | 1,000 | reissue | 295,144 B | 142.250 µs | 1,000/1,000 | 0 |
+  | 1,000 | rotate-one | 295,184 B | 120.125 µs | 999/1,000 | 1 |
+  | 50,000 | initial | 10,642,376 B | 9.971 ms | 50,000/50,000 | 0 |
+  | 50,000 | reissue | 9,442,376 B | 11.518 ms | 50,000/50,000 | 0 |
+  | 50,000 | rotate-one | 9,442,416 B | 14.487 ms | 49,999/50,000 | 1 |
+  | 100,000 | initial | 21,284,936 B | 28.884 ms | 100,000/100,000 | 0 |
+  | 100,000 | reissue | 18,884,936 B | 36.696 ms | 100,000/100,000 | 0 |
+  | 100,000 | rotate-one | 18,884,976 B | 40.775 ms | 99,999/100,000 | 1 |
+
+  - reissue 后 `pendingStale=0`、retire 返回 0（0 B / 83–167 ns）；rotate-one 后 `pendingStale=1`、retire 仅返回被替换的 1 个旧 token（8 B / 416 ns–1.417 µs），当前新 token 未退役，其余 N-1 token 指针全部不变。表中为隔离本机单次合成微测，不代表落库/真实在线容量。
+
+## 5. 回归、静态检查与未测
+
+- 日志：
+  - `tmp/06a-authgen2/vless-identity-race.log`：`go test ./core/protocol/vless ./core/identity -count=1 -race -v` 全部通过（含必须保留的真实 VLESS TCP/smux 双路与守恒测试、重复 UUID/大小写/A→B→A/删后重加/同 ID 另一入口/重试/晚登记，及本轮 Acquire/屏障/慢握手/脱敏/保留测试；scale 未设环境变量时 skip）。
+  - `tmp/06a-authgen2/retention.log`：保留对照子项全部通过。
+  - `tmp/06a-authgen2/full-core.log`、`tmp/06a-authgen2/core-full-race.log`、`tmp/06a-authgen2/service-full.log`：core 全包/竞态与服务回归全部通过。
+  - `tmp/06a-authgen2/scale.log`：上表门控微测通过。
+  - `tmp/06a-authgen2/build-vet-diff.log`：`go build ./...`、`go vet ./core/... ./service`、`git diff --check` 通过。
+- 未测/边界：仍只有 VLESS 原地 `UpdateInboundUsers` 路径按入站认证代际精准撤旧；其他协议、QUIC、AnyTLS、外部仅名协议、VLESS 结构重建/重启/`ReloadConfig` 未接，`Supported:false`，05 业务接线未改；真实 UDP 回环握手与 50k/100k 真实并发/落库吞吐未测；规模数据均为内存合成微测。
