@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -39,22 +40,24 @@ var _ adapter.TCPInjectableInbound = (*Inbound)(nil)
 
 type Inbound struct {
 	inbound.Adapter
-	ctx       context.Context
-	router    adapter.ConnectionRouterEx
-	logger    logger.ContextLogger
-	listener  *listener.Listener
-	service   *vmess.Service[string]
-	sessions  *usersession.Registry
-	tlsConfig tls.ServerConfig
-	transport adapter.V2RayServerTransport
+	ctx        context.Context
+	router     adapter.ConnectionRouterEx
+	logger     logger.ContextLogger
+	listener   *listener.Listener
+	service    *vmess.Service[identity.Principal]
+	identities *identity.Registry
+	sessions   *usersession.Registry
+	tlsConfig  tls.ServerConfig
+	transport  adapter.V2RayServerTransport
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VMessInboundOptions) (adapter.Inbound, error) {
 	inbound := &Inbound{
-		Adapter: inbound.NewAdapter(C.TypeVMess, tag),
-		ctx:     ctx,
-		router:  uot.NewRouter(router, logger),
-		logger:  logger,
+		Adapter:    inbound.NewAdapter(C.TypeVMess, tag),
+		ctx:        ctx,
+		router:     uot.NewRouter(router, logger),
+		logger:     logger,
+		identities: identity.RegistryFromContext(ctx),
 	}
 	var err error
 	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
@@ -68,10 +71,10 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if options.Transport != nil && options.Transport.Type != "" {
 		serviceOptions = append(serviceOptions, vmess.ServiceWithDisableHeaderProtection())
 	}
-	service := vmess.NewService[string](adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx), serviceOptions...)
+	service := vmess.NewService[identity.Principal](adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx), serviceOptions...)
 	inbound.service = service
-	err = service.UpdateUsers(common.Map(options.Users, func(it option.VMessUser) string {
-		return it.Name
+	err = service.UpdateUsers(common.Map(options.Users, func(it option.VMessUser) identity.Principal {
+		return inbound.identities.Principal(it.Name)
 	}), common.Map(options.Users, func(it option.VMessUser) string {
 		return it.UUID
 	}), common.Map(options.Users, func(it option.VMessUser) int {
@@ -176,11 +179,13 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	user, loaded := auth.UserFromContext[string](ctx)
+	principal, loaded := auth.UserFromContext[identity.Principal](ctx)
 	if !loaded {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
+	ctx = identity.WithPrincipal(ctx, principal)
+	user := principal.Name
 	if user != "" {
 		metadata.User = user
 	}
@@ -202,11 +207,13 @@ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata a
 func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	user, loaded := auth.UserFromContext[string](ctx)
+	principal, loaded := auth.UserFromContext[identity.Principal](ctx)
 	if !loaded {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
+	ctx = identity.WithPrincipal(ctx, principal)
+	user := principal.Name
 	if user != "" {
 		metadata.User = user
 	}

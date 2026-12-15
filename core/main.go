@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/util/common"
 
 	sb "github.com/sagernet/sing-box"
@@ -39,6 +40,12 @@ type Core struct {
 	// pointer to it, not a snapshot.
 	proxyPolicies *proxyPolicyStore
 
+	// identities is the current authorization snapshot (client name -> stable
+	// client id). Protocols embed the Principal it resolves into their auth
+	// tables; sessions capture that key at authentication. It lives on Core so
+	// restarting the box keeps the current authorization map.
+	identities *identity.Registry
+
 	// Carries the protocol registries. Built once in NewCore and never
 	// reassigned, so it needs no lock.
 	ctx context.Context
@@ -46,10 +53,33 @@ type Core struct {
 
 func NewCore() *Core {
 	policies := newProxyPolicyStore()
+	identities := identity.NewRegistry()
 	ctx := sb.Context(context.Background(), InboundRegistry(), OutboundRegistry(),
 		EndpointRegistry(), DNSTransportRegistry(), ServiceRegistry(), CertificateProviderRegistry())
+	ctx = identity.ContextWithRegistry(ctx, identities)
 	ctx = sbListener.WithConnectionPreprocessor(ctx, newProxyPreprocessor(policies))
-	return &Core{ctx: ctx, proxyPolicies: policies, ipv4PrefixLen: 32, ipv6PrefixLen: 64}
+	return &Core{ctx: ctx, proxyPolicies: policies, identities: identities, ipv4PrefixLen: 32, ipv6PrefixLen: 64}
+}
+
+// SetClientIdentities replaces the current name -> stable client id
+// authorization snapshot. Complete replacement removes renamed/deleted names
+// and gives a recreated same-name client its new id. Existing authenticated
+// sessions keep the identity captured in their auth context; protocols whose
+// auth tables embed the principal pick up the new snapshot on the next
+// UpdateInboundUsers (wired with the authorization apply).
+func (c *Core) SetClientIdentities(byName map[string]uint64) {
+	if c == nil || c.identities == nil {
+		return
+	}
+	c.identities.Replace(byName)
+}
+
+// ClientIdentities returns a copy of the current authorization identity map.
+func (c *Core) ClientIdentities() map[string]uint64 {
+	if c == nil || c.identities == nil {
+		return map[string]uint64{}
+	}
+	return c.identities.Snapshot()
 }
 
 // SetProxyProtocolPolicies replaces the per-listen-port PROXY policy. It takes

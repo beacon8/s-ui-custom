@@ -1,16 +1,17 @@
 package hysteria
 
 import (
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/option"
 )
 
 func (h *Inbound) UpdateUsers(users []option.HysteriaUser) error {
-	userList := make([]string, 0, len(users))
+	userList := make([]identity.Principal, 0, len(users))
 	userPasswordList := make([]string, 0, len(users))
 	for _, user := range users {
-		userList = append(userList, user.Name)
+		userList = append(userList, h.identities.Principal(user.Name))
 		var password string
 		if user.AuthString != "" {
 			password = user.AuthString
