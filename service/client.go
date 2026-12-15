@@ -362,6 +362,12 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if err != nil {
 			return nil, err
 		}
+		if act == "new" && client.Id != 0 {
+			return nil, common.NewError("new client must not carry an id; use edit to change an existing client")
+		}
+		if act == "edit" && client.Id == 0 {
+			return nil, common.NewError("client id is required for edit")
+		}
 		if err = s.validateClientName(tx, &client); err != nil {
 			return nil, err
 		}
@@ -448,7 +454,10 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		// Every client is validated before any of them is written, so the
 		// batch has to be checked against itself as well as against the table.
 		seen := make(map[string]bool, len(clients))
-		for _, client := range clients {
+		for i, client := range clients {
+			if client.Id != 0 {
+				return nil, common.NewErrorf("addbulk client #%d must not carry an id; new clients cannot overwrite existing rows", i+1)
+			}
 			if err = s.validateClientName(tx, client); err != nil {
 				return nil, err
 			}

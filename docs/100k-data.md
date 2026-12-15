@@ -199,3 +199,8 @@
 
 - `service/config.go:ConfigService.Save` 在提交后的 defer 中原本无条件 `go restartCoreWithConfig / go RestartCore`；无运行核心（如测试/CLI/已停核心）时仍会异步读取全局 `corePtr` 和 `settings.maintenance`，与用例恢复 `corePtr`/清理临时库交错产生 DATA RACE，并让 50 人地址页多出无意义的 maintenance 查询。现仅当 `corePtr != nil && corePtr.IsRunning()` 时才调度重启协程，并以拷贝后的 config 数据传入；无运行核心时保存完成后直接返回，停止的核心仍由 watchdog 负责启动。保留真实配置保存、拒绝/回滚断言与运行核心路径。
 - 验证：`go test -race ./service -run '^(TestBindingRenameReplaceDeleteAndManualPreservation|TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound)$/^sqlite$' -count=3` 通过；相邻双库 postgres 定向 race 通过。
+
+### V2 双库复现实证返修 1：客户创建拒绝非零 ID/不 upsert 覆盖（独立提交）
+
+- `service/client.go:ClientService.Save`：`new` 拒绝携带非零 `id`（原经 GORM `Save` 会覆盖既有客户并沿用旧绑定/用量，或占用未建 ID）；`edit` 要求非零 id 且不存在的 ID 仍走读取旧行报错，不会转成创建；`addbulk` 在写入前校验批内所有项，任意非零 id 立即整批报错并回滚，混合批不落任何行。合法 `ClientService` 创建（id 缺省/0）、编辑、`ImportService.writeBatch` 的 addbulk/重放与受控迁移/恢复（直接 DB 保留 ID）不经过该创建限制。
+- 双库回归 `TestClientCreateRejectsNonZeroIDAndEditNeverCreates`：覆盖 new 带既有 ID/未使用 ID 拒绝、edit 缺失 ID 不创建、addbulk 混合异常整批回滚、原客户/关联/绑定/配置/用量不变、正常 addbulk 与 edit 仍成功；并复跑 `TestImportBindingsDryRunReplayAndApplyFailure`、`TestImportNodesCreatesNumberedBatch`、`TestImportDryRunWritesNothing` 双库通过。

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -515,4 +516,150 @@ func TestOnlineAggregationScale(t *testing.T) {
 		t.Fatalf("aggregated sizes = user %d outbound %d, want %d", len(online.User), len(online.Outbound), n)
 	}
 	t.Logf("ONLINE_AGG n=%d rows=%d duration=%s", n, len(batch), dur)
+}
+
+func TestClientCreateRejectsNonZeroIDAndEditNeverCreates(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		defer closeTestDB(t)
+		db := database.GetDB()
+		if _, err := (&SettingService{}).GetAllSetting(); err != nil {
+			t.Fatal(err)
+		}
+		existingID := createServiceClient(t, db, "existing")
+		// Seed usage and a binding so an overwrite would corrupt related state.
+		if err := db.Create(&model.ClientUsage{ClientId: existingID, TotalUp: 50, TotalDown: 60, BaseUp: 20, BaseDown: 10, OnlineAt: 123}).Error; err != nil {
+			// createServiceClient already created a zero usage row; update it.
+			if err := db.Model(&model.ClientUsage{}).Where("client_id = ?", existingID).Updates(map[string]any{
+				"total_up": 50, "total_down": 60, "base_up": 20, "base_down": 10, "online_at": 123,
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		out := &model.Outbound{Type: "socks", Tag: "out-existing", Options: json.RawMessage(`{"server":"203.0.113.5","server_port":1080}`)}
+		if err := db.Create(out).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.ClientEgressBinding{ClientId: existingID, OutboundId: out.Id}).Error; err != nil {
+			t.Fatal(err)
+		}
+		var before model.Client
+		if err := db.First(&before, existingID).Error; err != nil {
+			t.Fatal(err)
+		}
+		// single new with existing ID must not overwrite.
+		payload, _ := json.Marshal(map[string]any{
+			"id": existingID, "name": "hijacked", "enable": true, "remark": "overwrite",
+			"config":   map[string]any{"socks": map[string]any{"password": "evil"}},
+			"inbounds": []uint{}, "links": []map[string]string{},
+			"up": 1, "down": 2,
+		})
+		tx := db.Begin()
+		_, err := (&ClientService{}).Save(tx, "new", payload, "panel.example")
+		tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "must not carry an id") {
+			t.Fatalf("new with existing id err = %v", err)
+		}
+		// single new with unused non-zero ID must also be rejected.
+		unused, _ := json.Marshal(map[string]any{
+			"id": 999, "name": "unused-id", "enable": true, "config": map[string]any{},
+			"inbounds": []uint{}, "links": []map[string]string{},
+		})
+		tx = db.Begin()
+		_, err = (&ClientService{}).Save(tx, "new", unused, "panel.example")
+		tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "must not carry an id") {
+			t.Fatalf("new with unused id err = %v", err)
+		}
+		// edit a missing ID returns not-found/cannot read and never creates.
+		missingEdit, _ := json.Marshal(map[string]any{
+			"id": 777, "name": "edit-missing", "enable": true, "config": map[string]any{},
+			"inbounds": []uint{}, "links": []map[string]string{},
+		})
+		tx = db.Begin()
+		_, err = (&ClientService{}).Save(tx, "edit", missingEdit, "panel.example")
+		tx.Rollback()
+		if err == nil {
+			t.Fatal("edit missing id unexpectedly succeeded")
+		}
+		// addbulk with one bad nonzero id rolls back the whole batch.
+		batch, _ := json.Marshal([]map[string]any{
+			{"id": 0, "name": "bulk-good", "enable": true, "config": map[string]any{}, "inbounds": []uint{}, "links": []map[string]string{}},
+			{"id": existingID, "name": "bulk-bad", "enable": true, "config": map[string]any{}, "inbounds": []uint{}, "links": []map[string]string{}},
+		})
+		tx = db.Begin()
+		_, err = (&ClientService{}).Save(tx, "addbulk", batch, "panel.example")
+		if err == nil || !strings.Contains(err.Error(), "must not carry an id") {
+			tx.Rollback()
+			t.Fatalf("addbulk nonzero id err = %v", err)
+		}
+		if err := tx.Rollback().Error; err != nil {
+			t.Fatal(err)
+		}
+		// Existing client, usage, binding and subscription state unchanged.
+		var after model.Client
+		if err := db.First(&after, existingID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if after.Name != before.Name || after.Remark != before.Remark || string(after.Config) != string(before.Config) {
+			t.Fatalf("existing client overwritten: before=%+v after=%+v", before, after)
+		}
+		var usage model.ClientUsage
+		db.Where("client_id = ?", existingID).First(&usage)
+		if usage.TotalUp != 50 || usage.TotalDown != 60 || usage.BaseUp != 20 || usage.OnlineAt != 123 {
+			t.Fatalf("existing usage changed: %+v", usage)
+		}
+		var binding model.ClientEgressBinding
+		if err := db.Where("client_id = ?", existingID).First(&binding).Error; err != nil || binding.OutboundId != out.Id {
+			t.Fatalf("existing binding changed: %+v %v", binding, err)
+		}
+		for _, name := range []string{"hijacked", "unused-id", "edit-missing", "bulk-good", "bulk-bad"} {
+			var n int64
+			db.Model(&model.Client{}).Where("name = ?", name).Count(&n)
+			if n != 0 {
+				t.Fatalf("rejected operation created client %q", name)
+			}
+		}
+		var total int64
+		db.Model(&model.Client{}).Count(&total)
+		if total != 1 {
+			t.Fatalf("rejected operations changed client count: %d", total)
+		}
+		// Normal addbulk with ID=0 still works.
+		okBatch, _ := json.Marshal([]map[string]any{
+			{"name": "bulk-ok", "enable": true, "config": map[string]any{}, "inbounds": []uint{}, "links": []map[string]string{}},
+		})
+		tx = db.Begin()
+		if _, err := (&ClientService{}).Save(tx, "addbulk", okBatch, "panel.example"); err != nil {
+			tx.Rollback()
+			t.Fatalf("normal addbulk: %v", err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		var okCount int64
+		db.Model(&model.Client{}).Where("name = ?", "bulk-ok").Count(&okCount)
+		if okCount != 1 {
+			t.Fatalf("normal addbulk did not create client: %d", okCount)
+		}
+		// Edit existing ID still works.
+		editExisting, _ := json.Marshal(map[string]any{
+			"id": existingID, "name": "existing", "enable": true, "remark": "edited",
+			"config": map[string]any{}, "inbounds": []uint{}, "links": []map[string]string{},
+		})
+		tx = db.Begin()
+		if _, err := (&ClientService{}).Save(tx, "edit", editExisting, "panel.example"); err != nil {
+			tx.Rollback()
+			t.Fatalf("edit existing: %v", err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		db.First(&after, existingID)
+		if after.Remark != "edited" {
+			t.Fatalf("edit existing did not apply: %+v", after)
+		}
+	})
 }
