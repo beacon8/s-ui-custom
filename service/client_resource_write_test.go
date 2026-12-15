@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -507,6 +508,66 @@ func TestClientPatchSensitiveFieldsApplyAndAudit(t *testing.T) {
 		rawLinks, _ := json.Marshal(linksPatch.Changes)
 		if strings.Contains(string(rawLinks), "external.invalid") {
 			t.Fatalf("links patch echoed link: %s", rawLinks)
+		}
+	})
+}
+
+func TestClientResourceCommitFailureDoesNotPublishMarker(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := clientPageSetup(t)
+		seedClientWriteFixtures(t, db)
+		svc := &ClientResourceService{}
+		original := atomic.LoadInt64(&LastUpdate)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, original) })
+		atomic.StoreInt64(&LastUpdate, 123)
+		created, ce := svc.CreateClient(json.RawMessage(`{"name":"marker-user","enable":true,"config":{"mixed":{"username":"marker-user","password":"pw"}}}`), "admin")
+		if ce != nil {
+			t.Fatalf("create: %+v", ce)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got <= 123 {
+			t.Fatalf("successful create did not publish LastUpdate: %d", got)
+		}
+		prevCommit := clientResourceCommit
+		clientResourceCommit = func(tx *gorm.DB) error { return errors.New("injected commit failure") }
+		before := atomic.LoadInt64(&LastUpdate)
+		_, ce = svc.PatchClient(created.ID, json.RawMessage(`{"remark":"marker-fail"}`), "admin")
+		if ce == nil || ce.Code != "DB_ERROR" {
+			clientResourceCommit = prevCommit
+			t.Fatalf("patch commit fail = %+v", ce)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got != before {
+			clientResourceCommit = prevCommit
+			t.Fatalf("failed patch published LastUpdate: %d -> %d", before, got)
+		}
+		_, ce = svc.ClientBatch(json.RawMessage(fmt.Sprintf(`{"target":{"ids":[%d]},"action":"patch","params":{"remark":"marker-batch-fail"}}`, created.ID)), "admin", "marker-batch-fail-key")
+		if ce == nil || ce.Code != "DB_ERROR" {
+			clientResourceCommit = prevCommit
+			t.Fatalf("batch commit fail = %+v", ce)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got != before {
+			clientResourceCommit = prevCommit
+			t.Fatalf("failed batch published LastUpdate: %d -> %d", before, got)
+		}
+		_, ce = svc.DeleteClient(created.ID, "admin")
+		if ce == nil || ce.Code != "DB_ERROR" {
+			clientResourceCommit = prevCommit
+			t.Fatalf("delete commit fail = %+v", ce)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got != before {
+			clientResourceCommit = prevCommit
+			t.Fatalf("failed delete published LastUpdate: %d -> %d", before, got)
+		}
+		clientResourceCommit = prevCommit
+		// Failed writes left no partial business change/audit/idempotency.
+		var stored model.Client
+		db.First(&stored, created.ID)
+		if stored.Remark == "marker-fail" || stored.Remark == "marker-batch-fail" {
+			t.Fatalf("failed writes changed client: %+v", stored)
+		}
+		var idem int64
+		db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", "marker-batch-fail-key").Count(&idem)
+		if idem != 0 {
+			t.Fatalf("failed batch stored idempotency row: %d", idem)
 		}
 	})
 }

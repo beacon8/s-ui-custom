@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/database/model"
@@ -116,13 +116,11 @@ func insertClientIdempotency(tx *gorm.DB, actorID uint, key, hash, kind string, 
 	}).Error
 }
 
-var clientResourceLastUpdateMu sync.Mutex
-
-// touchClientResourceLastUpdate advances the panel change marker without
-// racing concurrent committed client writes. ConfigService remains the
-// long-term owner of this shared variable.
+// touchClientResourceLastUpdate advances the panel change marker with the
+// agreed 05 cross-line protocol: LastUpdate stays int64 and all production
+// readers/writers use sync/atomic.LoadInt64/StoreInt64. The legacy writes and
+// reads in ConfigService/import_nodes/client jobs are owned by 05 and are not
+// modified here; cross-line race is verified only after the joint integration.
 func touchClientResourceLastUpdate() {
-	clientResourceLastUpdateMu.Lock()
-	LastUpdate = time.Now().Unix()
-	clientResourceLastUpdateMu.Unlock()
+	atomic.StoreInt64(&LastUpdate, time.Now().Unix())
 }
