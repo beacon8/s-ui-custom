@@ -271,6 +271,17 @@ func (s *Snapshot) Lookup(name string) (uint64, bool) {
 	return id, ok && id != 0
 }
 
+// Principal builds the auth key for name from this immutable snapshot, using
+// the same semantics as Registry.Principal without consulting later Replace
+// calls. Protocols that resolve a whole user table must Acquire once and use
+// this method for every row so one table never mixes two identity versions.
+func (s *Snapshot) Principal(name string) Principal {
+	if s == nil || name == "" {
+		return Principal{Name: name}
+	}
+	return Principal{ClientID: s.byName[name], Name: name}
+}
+
 // ForEachName visits every authorized name in this snapshot without locking
 // the live registry.
 func (s *Snapshot) ForEachName(fn func(name string, id uint64)) {
