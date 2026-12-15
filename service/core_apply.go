@@ -71,6 +71,10 @@ type CoreApplyRequest struct {
 	// InboundRemovals are old tags to take out of the running core (delete,
 	// rename or disable before an optional upsert).
 	InboundRemovals []string `json:"inboundRemovals,omitempty"`
+	// InboundDeleteTags marks explicit delete intents. It is distinct from an
+	// edit's oldTag in InboundRemovals: a delete followed by creating a new
+	// entity under the same tag must not inherit the old entity's credentials.
+	InboundDeleteTags []string `json:"inboundDeleteTags,omitempty"`
 	// RestartInboundIDs are inbounds that must be rebuilt (TLS changes).
 	RestartInboundIDs []uint `json:"restartInboundIds,omitempty"`
 
@@ -157,6 +161,7 @@ func (p *coreApplyPlan) addInboundDelete(tag string) {
 		return
 	}
 	p.req.InboundRemovals = append(p.req.InboundRemovals, tag)
+	p.req.InboundDeleteTags = append(p.req.InboundDeleteTags, tag)
 	p.req.SyncProxyPolicies = true
 }
 
@@ -326,11 +331,14 @@ func normalizeStringList(in []string) []string {
 }
 
 func normalizeCoreApplyRequest(req CoreApplyRequest) CoreApplyRequest {
-	identityChanged := req.IdentityChanged || len(req.InboundIDs) > 0 || len(req.InboundUpsertIDs) > 0 || len(req.RestartInboundIDs) > 0 || req.ReloadConfig
+	identityChanged := req.IdentityChanged || len(req.InboundIDs) > 0 || len(req.InboundUpsertIDs) > 0 || len(req.RestartInboundIDs) > 0 || len(req.InboundDeleteTags) > 0 || req.ReloadConfig
+	deleteTags := normalizeStringList(req.InboundDeleteTags)
+	removals := normalizeStringList(append(append([]string{}, req.InboundRemovals...), deleteTags...))
 	return CoreApplyRequest{
 		InboundIDs:        normalizeUintList(req.InboundIDs),
 		InboundUpsertIDs:  normalizeUintList(req.InboundUpsertIDs),
-		InboundRemovals:   normalizeStringList(req.InboundRemovals),
+		InboundRemovals:   removals,
+		InboundDeleteTags: deleteTags,
 		RestartInboundIDs: normalizeUintList(req.RestartInboundIDs),
 		OutboundUpsertIDs: normalizeUintList(req.OutboundUpsertIDs),
 		OutboundRemovals:  normalizeStringList(req.OutboundRemovals),
@@ -351,7 +359,7 @@ func (req CoreApplyRequest) needsApply() bool {
 	return len(req.InboundIDs) > 0 || len(req.InboundUpsertIDs) > 0 || len(req.InboundRemovals) > 0 ||
 		len(req.RestartInboundIDs) > 0 || len(req.OutboundUpsertIDs) > 0 || len(req.OutboundRemovals) > 0 ||
 		len(req.EndpointUpsertIDs) > 0 || len(req.EndpointRemovals) > 0 || len(req.ServiceUpsertIDs) > 0 ||
-		len(req.ServiceRemovals) > 0 || len(req.RestartServiceIDs) > 0 || len(req.RevokeClientIDs) > 0 || req.SyncLimits ||
+		len(req.ServiceRemovals) > 0 || len(req.RestartServiceIDs) > 0 || len(req.RevokeClientIDs) > 0 || len(req.InboundDeleteTags) > 0 || req.SyncLimits ||
 		req.SyncProxyPolicies || req.ReloadConfig || req.IdentityChanged
 }
 
@@ -362,6 +370,7 @@ func unionCoreApplyRequest(into *CoreApplyRequest, add CoreApplyRequest) {
 	into.InboundIDs = append(into.InboundIDs, add.InboundIDs...)
 	into.InboundUpsertIDs = append(into.InboundUpsertIDs, add.InboundUpsertIDs...)
 	into.InboundRemovals = append(into.InboundRemovals, add.InboundRemovals...)
+	into.InboundDeleteTags = append(into.InboundDeleteTags, add.InboundDeleteTags...)
 	into.RestartInboundIDs = append(into.RestartInboundIDs, add.RestartInboundIDs...)
 	into.OutboundUpsertIDs = append(into.OutboundUpsertIDs, add.OutboundUpsertIDs...)
 	into.OutboundRemovals = append(into.OutboundRemovals, add.OutboundRemovals...)
@@ -913,21 +922,22 @@ type preparedResource struct {
 }
 
 type corePreparedApply struct {
-	State      coreApplyState
-	Request    CoreApplyRequest
-	Identities map[string]uint64
-	Inbounds   []preparedInbound
-	Outbounds  []preparedResource
-	Endpoints  []preparedResource
-	Services   []preparedResource
-	FullConfig []byte
-	Limits     map[string]int
-	Rates      map[string]core.UserRate
-	IPLimits   map[string]int
-	IPv4Prefix int
-	IPv6Prefix int
-	DryRun     bool
-	Policies   map[uint16]core.ProxyProtocolConfig
+	State             coreApplyState
+	Request           CoreApplyRequest
+	DeleteInboundTags map[string]bool
+	Identities        map[string]uint64
+	Inbounds          []preparedInbound
+	Outbounds         []preparedResource
+	Endpoints         []preparedResource
+	Services          []preparedResource
+	FullConfig        []byte
+	Limits            map[string]int
+	Rates             map[string]core.UserRate
+	IPLimits          map[string]int
+	IPv4Prefix        int
+	IPv6Prefix        int
+	DryRun            bool
+	Policies          map[uint16]core.ProxyProtocolConfig
 }
 
 func loadPreparedCoreApply() (*corePreparedApply, error) {
@@ -952,6 +962,23 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 		return prepared, nil
 	}
 	prepared.Request = unionPendingRequest(state.Pending)
+	deleteTags := make(map[string]bool)
+	for _, task := range state.Pending {
+		taskReq := normalizeCoreApplyRequest(task.Req)
+		for _, tag := range taskReq.InboundDeleteTags {
+			deleteTags[tag] = true
+		}
+		// Backward compatibility for pending tasks written before explicit
+		// delete-intent tagging: an old delete task had removals and no upsert
+		// or restart id in the same task. An edit's oldTag always accompanied
+		// its upsert/restart id and is not a delete intent.
+		if len(taskReq.InboundUpsertIDs) == 0 && len(taskReq.RestartInboundIDs) == 0 {
+			for _, tag := range taskReq.InboundRemovals {
+				deleteTags[tag] = true
+			}
+		}
+	}
+	prepared.DeleteInboundTags = deleteTags
 	req := prepared.Request
 	// Only identity-affecting work loads the complete name->id snapshot.
 	if req.IdentityChanged || req.ReloadConfig {
@@ -1451,23 +1478,34 @@ func closeRevokedClientSessions(version uint64, revokedIDs map[uint64]struct{}) 
 
 // applyInboundRevocationPhasesLocked applies structural inbound removals,
 // upserts/restarts and per-inbound user updates, then revokes the stable ids.
-// A failed upsert/restart still falls back to applying the user list update for
-// that inbound (so a merged client revocation is never skipped by a structural
-// failure), and all inbounds continue independently.
-func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uint64, revokedIDs map[uint64]struct{}) []error {
+// Compatible VLESS upserts and in-place fallback rebuilds use the core's
+// structural auth handover (PrepareInboundRebuild -> RemoveInbound ->
+// AddInbound); explicit restart/delete/disable/old-tag removal/protocol change
+// retire the old generations first. Explicit delete followed by creating a new
+// entity under the same tag is deferred to a fresh AddInbound after all other
+// operations succeed so a retry never mistakes the new entity for the old one.
+func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uint64, revokedIDs map[uint64]struct{}) ([]error, []preparedInbound) {
 	req := prepared.Request
+	deleteTags := prepared.DeleteInboundTags
 	var errs []error
 	enabledTags := make(map[string]bool)
 	for _, item := range prepared.Inbounds {
-		if item.Enabled && (item.Upsert || item.Restart) {
+		if item.Enabled && (item.Upsert || item.Restart) && !deleteTags[item.Tag] {
 			enabledTags[item.Tag] = true
 		}
 	}
+	removedDeleteTags := make(map[string]bool)
 	for _, tag := range req.InboundRemovals {
-		if enabledTags[tag] {
+		if enabledTags[tag] && !deleteTags[tag] {
 			continue
 		}
 		if err := coreApplyFault(version, "inbound_remove", tag); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		// Explicit removal/delete/old-tag removal/protocol change: retire the
+		// old generations and close their carriers/sessions before removing.
+		if _, err := corePtr.RetireInboundAuthGenerations(tag); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -1478,17 +1516,117 @@ func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uin
 		if box := corePtr.GetInstance(); box != nil && box.SessionTracker() != nil {
 			box.SessionTracker().CloseByInbound(tag)
 		}
+		if deleteTags[tag] {
+			removedDeleteTags[tag] = true
+		}
 	}
 	structuralDone := make(map[uint]bool)
+	var deferred []preparedInbound
 	for _, item := range prepared.Inbounds {
 		if !item.Upsert && !item.Restart {
 			continue
 		}
-		kind := "inbound_upsert"
 		if item.Restart {
-			kind = "inbound_restart"
+			if err := coreApplyFault(version, "inbound_restart", item.Tag); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if _, err := corePtr.RetireInboundAuthGenerations(item.Tag); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if err := corePtr.RemoveInbound(item.Tag); err != nil && !errors.Is(err, os.ErrInvalid) {
+				errs = append(errs, err)
+				continue
+			}
+			if box := corePtr.GetInstance(); box != nil && box.SessionTracker() != nil {
+				box.SessionTracker().CloseByInbound(item.Tag)
+			}
+			if !item.Enabled {
+				structuralDone[item.ID] = true
+				continue
+			}
+			if err := coreApplyFault(version, "inbound_add", item.Tag); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if err := corePtr.AddInbound(item.Config); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			structuralDone[item.ID] = true
+			continue
 		}
-		if err := coreApplyFault(version, kind, item.Tag); err != nil {
+		// Upsert.
+		if deleteTags[item.Tag] {
+			if err := coreApplyFault(version, "inbound_upsert", item.Tag); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if !removedDeleteTags[item.Tag] {
+				// The explicit removal failed earlier (already recorded); do
+				// not add the replacement over an old entity.
+				continue
+			}
+			if !item.Enabled {
+				structuralDone[item.ID] = true
+				continue
+			}
+			// Explicit delete + new entity under the same tag: add fresh after
+			// all other operations succeed so retry cannot mis-kill it.
+			deferred = append(deferred, item)
+			continue
+		}
+		if err := coreApplyFault(version, "inbound_upsert", item.Tag); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !item.Enabled {
+			if _, err := corePtr.RetireInboundAuthGenerations(item.Tag); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if err := corePtr.RemoveInbound(item.Tag); err != nil && !errors.Is(err, os.ErrInvalid) {
+				errs = append(errs, err)
+				continue
+			}
+			if box := corePtr.GetInstance(); box != nil && box.SessionTracker() != nil {
+				box.SessionTracker().CloseByInbound(item.Tag)
+			}
+			structuralDone[item.ID] = true
+			continue
+		}
+		// Compatible enabled upsert: plan the auth handover against the old
+		// VLESS instance before removing it; unchanged tokens/carriers (bob)
+		// survive, changed/removed ones are retired/closed immediately.
+		prep, prepErr := corePtr.PrepareInboundRebuild(item.Config)
+		if prepErr != nil {
+			errs = append(errs, prepErr)
+			continue
+		}
+		if prep.Supported {
+			if err := corePtr.RemoveInbound(item.Tag); err != nil && !errors.Is(err, os.ErrInvalid) {
+				errs = append(errs, err)
+				continue
+			}
+			if err := coreApplyFault(version, "inbound_add", item.Tag); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if err := corePtr.AddInbound(item.Config); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if item.Upsert {
+				closeStaleInboundUsers(item.Tag, item.KeepNames)
+			}
+			structuralDone[item.ID] = true
+			continue
+		}
+		// Unsupported/non-VLESS target, non-VLESS old instance, or missing old
+		// with no pending plan: retire any old VLESS generations (e.g. protocol
+		// change old VLESS -> other protocol), then use original fresh rebuild.
+		if _, err := corePtr.RetireInboundAuthGenerations(item.Tag); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -1496,15 +1634,8 @@ func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uin
 			errs = append(errs, err)
 			continue
 		}
-		box := corePtr.GetInstance()
-		if item.Restart && box != nil && box.SessionTracker() != nil {
-			box.SessionTracker().CloseByInbound(item.Tag)
-		}
-		if !item.Enabled {
-			if box != nil && box.SessionTracker() != nil {
-				box.SessionTracker().CloseByInbound(item.Tag)
-			}
-			structuralDone[item.ID] = true
+		if err := coreApplyFault(version, "inbound_add", item.Tag); err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		if err := corePtr.AddInbound(item.Config); err != nil {
@@ -1520,6 +1651,10 @@ func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uin
 		if !item.NeedsUsers || structuralDone[item.ID] {
 			continue
 		}
+		if deleteTags[item.Tag] && (item.Upsert || item.Restart) {
+			// Fresh replacement entity carries the committed snapshot already.
+			continue
+		}
 		if err := applyInboundUsersLocked(prepared, item, version); err != nil {
 			errs = append(errs, err)
 			continue
@@ -1527,6 +1662,26 @@ func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uin
 	}
 	if err := closeRevokedClientSessions(version, revokedIDs); err != nil {
 		errs = append(errs, err)
+	}
+	return errs, deferred
+}
+
+// applyDeferredFreshInboundAddsLocked installs replacement inbounds for
+// explicit delete+recreate same-tag intents after every other operation in the
+// round succeeded. A failure keeps the replacement pending; on retry the old
+// entity is already gone and no new entity exists, so retry cannot close a
+// newly-created instance.
+func applyDeferredFreshInboundAddsLocked(version uint64, deferred []preparedInbound) []error {
+	var errs []error
+	for _, item := range deferred {
+		if err := coreApplyFault(version, "inbound_add", item.Tag); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := corePtr.AddInbound(item.Config); err != nil {
+			errs = append(errs, err)
+			continue
+		}
 	}
 	return errs
 }
@@ -1569,12 +1724,14 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 		// stable-id closes. If Stop succeeded and Start failed, the core is
 		// down (no old credentials served) and fallback is unnecessary.
 		if corePtr != nil && corePtr.IsRunning() {
-			errs = append(errs, applyInboundRevocationPhasesLocked(prepared, version, revokedIDs)...)
+			phaseErrs, _ := applyInboundRevocationPhasesLocked(prepared, version, revokedIDs)
+			errs = append(errs, phaseErrs...)
 		}
 		return errors.Join(errs...)
 	}
 
-	errs = append(errs, applyInboundRevocationPhasesLocked(prepared, version, revokedIDs)...)
+	phaseErrs, deferredInbounds := applyInboundRevocationPhasesLocked(prepared, version, revokedIDs)
+	errs = append(errs, phaseErrs...)
 
 	// --- outbounds / endpoints / services: independent operations; one
 	// failure is recorded and the rest still reconcile.
@@ -1661,12 +1818,15 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 			corePtr.SetProxyProtocolPolicies(prepared.Policies)
 		}
 	}
+	if len(errs) == 0 && len(deferredInbounds) > 0 {
+		errs = append(errs, applyDeferredFreshInboundAddsLocked(version, deferredInbounds)...)
+	}
 	return errors.Join(errs...)
 }
 
 func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, version uint64) error {
 	if !item.Enabled {
-		if err := coreApplyFault(version, "inbound_users", item.Tag); err != nil && corePtr == nil {
+		if _, err := corePtr.RetireInboundAuthGenerations(item.Tag); err != nil {
 			return err
 		}
 		corePtr.CloseInboundUserSessions(item.Tag, nil)
@@ -1707,10 +1867,38 @@ func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, 
 		closeStaleInboundUsers(item.Tag, item.KeepNames)
 		return nil
 	}
-	// In-place update failed or the protocol has no in-place path. A failed
-	// in-place update must not leave old credentials authenticated: rebuild
-	// the inbound from the committed snapshot, and if that also fails take the
-	// listener down and cut its revoked sessions before reporting failure.
+	// In-place update failed or the protocol has no in-place path. For a
+	// compatible VLESS target use the structural auth handover first so old
+	// changed credentials/carriers are revoked and unchanged bob carriers
+	// survive; Prepare failure (busy/sealed/etc.) must not fall through to a
+	// bare RemoveInbound.
+	prep, prepErr := corePtr.PrepareInboundRebuild(item.Config)
+	if prepErr != nil {
+		return prepErr
+	}
+	if prep.Supported {
+		if removeErr := corePtr.RemoveInbound(item.Tag); removeErr != nil && !errors.Is(removeErr, os.ErrInvalid) {
+			return removeErr
+		}
+		if fallbackErr := coreApplyFault(version, "inbound_rebuild_add", item.Tag); fallbackErr != nil {
+			return fallbackErr
+		}
+		if addFault := coreApplyFault(version, "inbound_add", item.Tag); addFault != nil {
+			return addFault
+		}
+		if addErr := corePtr.AddInbound(item.Config); addErr != nil {
+			return fmt.Errorf("inbound %s rebuild failed: %w", item.Tag, addErr)
+		}
+		closeStaleInboundUsers(item.Tag, item.KeepNames)
+		return nil
+	}
+	// Unsupported/non-VLESS target or non-VLESS old instance/missing old with
+	// no pending plan: explicit retire of any old VLESS generations (protocol
+	// change/removal), then the original structural fallback. Never treat
+	// Supported=false as per-generation success or skip a retire error.
+	if _, retireErr := corePtr.RetireInboundAuthGenerations(item.Tag); retireErr != nil {
+		return retireErr
+	}
 	corePtr.CloseInboundUserSessions(item.Tag, item.KeepNames)
 	if removeErr := corePtr.RemoveInbound(item.Tag); removeErr != nil && !errors.Is(removeErr, os.ErrInvalid) {
 		return removeErr
@@ -1724,6 +1912,9 @@ func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, 
 	}
 	if fallbackErr := coreApplyFault(version, "inbound_rebuild_add", item.Tag); fallbackErr != nil {
 		return fallbackErr
+	}
+	if addFault := coreApplyFault(version, "inbound_add", item.Tag); addFault != nil {
+		return addFault
 	}
 	if addErr := corePtr.AddInbound(item.Config); addErr != nil {
 		// Keep the listener down: revoked/old credentials must not silently
