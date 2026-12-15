@@ -41,7 +41,8 @@
   - 8/40 成员组 plain `lines=0 want 24`（未投影关系生成本地链接）。
 - 数据层支撑用例 PASS（SQLite+PG）：`TestOldSampleUpgradeTwicePreservesMembershipAndOrder`、`TestBackupRestoreCompositeMembershipAcross500`、`TestClientInboundOccurrencesAreOrderedAndProjected`。
 
-## 下一步 / 未测
+## 本轮终点
 
-- 等待规划会话给出【V1 适配精确 SHA】；收到后按精确 SHA `merge --no-ff` 并在同一组用例复验双库，绿灯后才保存 V1 终点 bundle 与交付。
-- 未测：真实协议流量、5 万/10 万规模、Linux 安装/升级链路、真实公网出口（均超出本轮 V1 范围）。
+- 提交 `57e616f3afb263ef0ddf63d28938c37213deb6bb`：保存 V1 跨模块用例与基线记录（工作区干净，`git diff --check` 通过）。
+- Orca ask 已发出请求【V1 适配精确 SHA】；协调者在回答前停止且无在跑 worker。按 Orca 指示自行决定：不代改 subs/data 生产逻辑，不自行合入未经明确审核的 SHA，本轮交付**基线预期红灯 + 复现命令 + 双库证据**；V1 绿灯依赖下一轮明确适配 SHA 后在同一组用例复验。
+- 未测：V1 适配后绿灯（缺跳舞 SHA）、真实协议流量、5 万/10 万规模、Linux 安装/升级链路、真实公网出口。
