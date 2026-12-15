@@ -105,3 +105,10 @@
 - 两库结果：`./database` 整包 PASS（仅门控 `TestDataScaleSynthetic` SKIP；含旧样本升级、复合键恢复、预检正反例、02D 隔离迁移基础/回滚/序列）；`./service` V1–V3 联测 + 02B/02C 定向 + dd4844e 默认出口/空 route/dry-run 一致/异常批次全部 PASS；`./sub` 整包 PASS（V1 旧库回归、V3 契约、订阅 02C/有效期/续期/授权/缓存/视图，SQL 8/8/14、个人 7）；`go build ./...`、`go vet`、`git diff --check` PASS。日志 `tmp/v1-evidence/v2_final_*.log`。
 - 当前候选完整分支 bundle：`/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v2-final-<最终短SHA>/`（`s-ui-custom.bundle`、`VERIFY.txt`，分支引用/SHA256/verify/克隆核验）；工作区干净。
 - 未测/不放行：06A 未接入；02D 安全（35ecba9）与 dbadmin 不放行；02D 仅隔离临时库基础复验，未接管理入口/未迁移真实库；真实公网/协议外联、5 万/10 万规模、Linux 安装升级、前端构建、全仓测试未做；未合 main/未推送/未发布/未打标签。
+
+## V3 02C×06A×09 跨层联测（合入 6998f0a）
+
+- 父链/范围核验：起点 `4f0bd8d` 干净；目标 `6998f0a` 直父 `a7cff64`，链 `150d530 → a44dea2 → ab0ae69 → 8a07ce0 → a3c3612 → 74e1e43 → 4ecf240 → 0331ee1 → a7cff64 → 6998f0a`；相对 V1 仅 sessions 写区，无 V2 交集；`git merge --no-ff --no-edit 6998f0a` 得 `0ed3fd5`，无冲突/未合其他分支。
+- 新增 `service/integration_06a_identity_test.go`（提交 `1df4aa5`，唯一新增文件；未改生产/原测试/不加队列）：使用真实 DB 稳定 ID 与 `GetConfig` 有效配置，测试内显式 `Core.SetClientIdentities`（legacy 故意不映射）交给本机真实 VLESS TCP 回环核心，配合非对称行回显（3/4 字节）验证认证身份、旧会话、改名、删除同名重建、只读查询不消费、旧名/未标识流量不按名补账；批次在真实事务内调用 `ApplyClientUsageDelta`（`SampledAt` ms→秒接缝换算），回滚不增且不 ACK、同 Instance/ID/payload 重读一致、提交后 ACK、新字节下一批、重复 ACK 不吞量、已删无孤儿/无同名转移；另用独立核心/tracker 验证旧 `SaveStats/GetStats` 与新模式不共吃窗口。
+- 双库实测（临时 SQLite + 私有 Unix socket PG17 禁 TCP）：两个 V3 用例两库 PASS；定向 service（含 09/动态限速/02C/V2/V3 联测）、core（VLESS TCP/smux、06A 守恒/边界/恢复/面板隔离）与 `core/usersession`、`sub` 整包 PASS；三组定向 `-race` PASS 无 DATA RACE；`go build ./...`、`go vet`、`git diff --check` PASS。日志 `tmp/v1-evidence/v3_*.log`。
+- 明确未接线/未测：05 身份快照生产同步、06B `SaveStats` 批次消费与持久 ACK 账本、09 按 ID 连接/IP/限速与 API 前端按页接线、持久队列/核心重启未确认窗口、其他协议逐一真实握手、真实外联/大规模型/Linux 安装升级/前端构建/全仓测试均未做；不放行 06A 生产启用、02D 安全或 dbadmin。完整分支 bundle 见 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v3-06a-<最终短SHA>/`（`VERIFY.txt` 记录 verify/list-heads/SHA256）。
