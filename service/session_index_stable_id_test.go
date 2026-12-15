@@ -255,3 +255,64 @@ func TestSessionIndexServiceStoppedStableIDAvailability(t *testing.T) {
 		t.Fatal("validity check for id 0 missing")
 	}
 }
+
+func TestSessionIndexServiceRevokeClientSessionsBatch(t *testing.T) {
+	c, _ := startSessionIndexCore(t)
+	tracker := c.GetInstance().SessionTracker()
+	svc := &SessionIndexService{}
+
+	p42 := identity.Principal{ClientID: 42, Name: "alice"}
+	c42, t42 := routeServiceSyntheticSession(t, tracker, "alice", "192.0.2.10:50000", &p42)
+	defer c42.Close()
+	defer t42.Close()
+	p99 := identity.Principal{ClientID: 99, Name: "alice"}
+	c99, t99 := routeServiceSyntheticSession(t, tracker, "alice", "192.0.2.11:50000", &p99)
+	defer c99.Close()
+	defer t99.Close()
+	cUnmanaged, tUnmanaged := routeServiceSyntheticSession(t, tracker, "alice", "192.0.2.12:50000", nil)
+	defer cUnmanaged.Close()
+	defer tUnmanaged.Close()
+
+	if result, err := svc.RevokeClientSessions(nil); err != nil || result.RoutedSessions != 0 || result.CarrierSessions != 0 {
+		t.Fatalf("empty revoke = %+v, %v", result, err)
+	}
+	result, err := svc.RevokeClientSessions([]uint64{0, 42, 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RoutedSessions != 1 {
+		t.Fatalf("revoke id42 routed = %d, want 1", result.RoutedSessions)
+	}
+	if tracker.ClientSessions(42, 0, 10).Total != 0 {
+		t.Fatal("id42 routed session remained")
+	}
+	if page, _ := svc.ClientSessions(99, "", 10); page.Total != 1 {
+		t.Fatalf("new id99 affected by id42 revoke: %+v", page)
+	}
+	if tracker.ActiveConns("alice") != 2 { // id99 + unmanaged same-name
+		t.Fatalf("same-name active conns = %d, want 2", tracker.ActiveConns("alice"))
+	}
+	if again, err := svc.RevokeClientSessions([]uint64{42}); err != nil || again.RoutedSessions != 0 || again.CarrierSessions != 0 {
+		t.Fatalf("repeat revoke = %+v, %v", again, err)
+	}
+	result, err = svc.RevokeClientSessions([]uint64{99})
+	if err != nil || result.RoutedSessions != 1 {
+		t.Fatalf("revoke id99 = %+v, %v", result, err)
+	}
+	if tracker.ActiveConns("alice") != 1 { // only unmanaged remains
+		t.Fatalf("unmanaged same-name affected: conns=%d", tracker.ActiveConns("alice"))
+	}
+}
+
+func TestSessionIndexServiceStoppedRevokeClientSessions(t *testing.T) {
+	prev := corePtr
+	corePtr = core.NewCore()
+	t.Cleanup(func() { corePtr = prev })
+	svc := &SessionIndexService{}
+	if _, err := svc.RevokeClientSessions([]uint64{42}); err == nil {
+		t.Fatal("RevokeClientSessions succeeded while stopped")
+	}
+	if result, err := svc.RevokeClientSessions(nil); err != nil || result.RoutedSessions != 0 {
+		t.Fatalf("empty batch on stopped core = %+v, %v", result, err)
+	}
+}
