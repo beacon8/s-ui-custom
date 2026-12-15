@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/alireza0/s-ui/config"
+	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 
@@ -415,6 +417,192 @@ func TestClientPagePaginationFilterProjectionAndSQL(t *testing.T) {
 			if strings.Contains(string(rawBoot), forbidden) {
 				t.Fatalf("bootstrap leaked %q: %s", forbidden, rawBoot)
 			}
+		}
+	})
+}
+
+func TestClientPageOnlineAtUsesUsageAuthority(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := clientPageSetup(t)
+		seed := []struct {
+			name      string
+			legacy    int64
+			usageAt   *int64
+			wantValue int64
+		}{
+			{"online-a", 9999, ptrInt64(100), 100},
+			{"online-b", 1, ptrInt64(200), 200},
+			{"online-c", 150, nil, 150},
+			{"online-d", 50, ptrInt64(100), 100},
+		}
+		ids := map[string]uint{}
+		for _, s := range seed {
+			c := &model.Client{Name: s.name, Enable: true, OnlineAt: s.legacy, Config: json.RawMessage(`{}`)}
+			if err := db.Create(c).Error; err != nil {
+				t.Fatal(err)
+			}
+			ids[s.name] = c.Id
+			if s.usageAt != nil {
+				if err := db.Create(&model.ClientUsage{ClientId: c.Id, OnlineAt: *s.usageAt}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		svc := &ClientResourceService{}
+		// First page: A and D tie at 100, id ascending breaks the tie; legacy
+		// column values (9999/1/50) must not influence ordering.
+		p1, ce := svc.ClientPage(ClientPageRequest{Limit: 2, Sort: "onlineAt", Order: "asc"})
+		if ce != nil {
+			t.Fatalf("page1: %+v", ce)
+		}
+		if len(p1.Items) != 2 || p1.Items[0].Name != "online-a" || p1.Items[1].Name != "online-d" {
+			t.Fatalf("onlineAt page1 = %v", []string{p1.Items[0].Name, p1.Items[1].Name})
+		}
+		if p1.Items[0].OnlineAt != 100 || p1.Items[1].OnlineAt != 100 {
+			t.Fatalf("projected onlineAt = %d/%d", p1.Items[0].OnlineAt, p1.Items[1].OnlineAt)
+		}
+		if p1.NextCursor == "" {
+			t.Fatal("expected next cursor for tied values")
+		}
+		// Walk all pages with cursor; no duplicates/missing and C falls back to
+		// its legacy online_at when no client_usage row exists.
+		var order []string
+		var values []int64
+		cursor := ""
+		for i := 0; i < 6; i++ {
+			req := ClientPageRequest{Limit: 1, Sort: "onlineAt", Order: "asc"}
+			if cursor != "" {
+				req.Cursor = cursor
+			}
+			page, ce := svc.ClientPage(req)
+			if ce != nil {
+				t.Fatalf("cursor page: %+v", ce)
+			}
+			for _, item := range page.Items {
+				order = append(order, item.Name)
+				values = append(values, item.OnlineAt)
+			}
+			cursor = page.NextCursor
+			if cursor == "" {
+				break
+			}
+		}
+		wantOrder := []string{"online-a", "online-d", "online-c", "online-b"}
+		if strings.Join(order, ",") != strings.Join(wantOrder, ",") {
+			t.Fatalf("onlineAt asc cursor order = %v (%v), want %v", order, values, wantOrder)
+		}
+		if values[0] != 100 || values[1] != 100 || values[2] != 150 || values[3] != 200 {
+			t.Fatalf("onlineAt values = %v", values)
+		}
+		// Descending uses the same authoritative values; ties still id asc.
+		desc, ce := svc.ClientPage(ClientPageRequest{Limit: 50, Sort: "onlineAt", Order: "desc"})
+		if ce != nil || len(desc.Items) != 4 {
+			t.Fatalf("onlineAt desc = %+v %+v", desc, ce)
+		}
+		if desc.Items[0].Name != "online-b" || desc.Items[1].Name != "online-c" || desc.Items[2].Name != "online-a" || desc.Items[3].Name != "online-d" {
+			t.Fatalf("onlineAt desc order = %s,%s,%s,%s", desc.Items[0].Name, desc.Items[1].Name, desc.Items[2].Name, desc.Items[3].Name)
+		}
+		// Descending cursor traversal has no gaps/duplicates either.
+		seen := map[uint]bool{}
+		cursor = ""
+		for i := 0; i < 6; i++ {
+			req := ClientPageRequest{Limit: 1, Sort: "onlineAt", Order: "desc"}
+			if cursor != "" {
+				req.Cursor = cursor
+			}
+			page, ce := svc.ClientPage(req)
+			if ce != nil {
+				t.Fatalf("desc cursor page: %+v", ce)
+			}
+			for _, item := range page.Items {
+				if seen[item.ID] {
+					t.Fatalf("desc duplicate id %d", item.ID)
+				}
+				seen[item.ID] = true
+			}
+			cursor = page.NextCursor
+			if cursor == "" {
+				break
+			}
+		}
+		if len(seen) != 4 {
+			t.Fatalf("desc cursor saw %d ids, want 4", len(seen))
+		}
+
+		// Deep numeric pages: overflow rejected, large offset beyond total
+		// returns an empty page without issuing a giant OFFSET query.
+		if _, ce := svc.ClientPage(ClientPageRequest{Limit: 50, Page: math.MaxInt}); ce == nil || ce.Code != "INVALID_PAGINATION" {
+			t.Fatalf("overflow page = %+v", ce)
+		}
+		deep, ce := svc.ClientPage(ClientPageRequest{Limit: 10, Page: 1000000})
+		if ce != nil || deep.Total != 4 || deep.Items == nil || len(deep.Items) != 0 {
+			t.Fatalf("deep page = %+v %+v", deep, ce)
+		}
+		_ = ids
+	})
+}
+
+func ptrInt64(v int64) *int64 { return &v }
+
+func TestClientRuntimeNullOnRunningCoreAndOldOnlineName(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := clientPageSetup(t)
+		c := core.NewCore()
+		if err := c.Start([]byte(`{"log":{"level":"error"},"outbounds":[{"type":"direct","tag":"direct"}]}`)); err != nil {
+			t.Fatalf("start minimal core: %v", err)
+		}
+		previousCore := corePtr
+		corePtr = c
+		statsMu.Lock()
+		previousOnline := onlineResources
+		onlineResources = &onlines{User: []string{"alice"}}
+		statsMu.Unlock()
+		t.Cleanup(func() {
+			statsMu.Lock()
+			onlineResources = previousOnline
+			statsMu.Unlock()
+			corePtr = previousCore
+			_ = c.Stop()
+		})
+		if !c.IsRunning() {
+			t.Fatal("core did not report running")
+		}
+		client := &model.Client{Name: "alice", Enable: true, Config: json.RawMessage(`{}`)}
+		if err := db.Create(client).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.ClientUsage{ClientId: client.Id, TotalUp: 30, TotalDown: 50, BaseUp: 10, BaseDown: 20, OnlineAt: 55}).Error; err != nil {
+			t.Fatal(err)
+		}
+		svc := &ClientResourceService{}
+		page, ce := svc.ClientPage(ClientPageRequest{Limit: 10})
+		if ce != nil {
+			t.Fatalf("page with running core: %+v", ce)
+		}
+		if len(page.Items) != 1 {
+			t.Fatalf("page items = %d", len(page.Items))
+		}
+		row := page.Items[0]
+		if row.Runtime != nil {
+			t.Fatalf("runtime must be null without stable-ID indexing even when old name is online: %+v", row.Runtime)
+		}
+		if row.Up != 20 || row.Down != 30 || row.TotalUp != 10 || row.TotalDown != 20 || row.OnlineAt != 55 {
+			t.Fatalf("usage must still be real: %+v", row)
+		}
+		rawPage, _ := json.Marshal(page.Items[0])
+		if !strings.Contains(string(rawPage), `"runtime":null`) {
+			t.Fatalf("page JSON must carry explicit runtime:null: %s", rawPage)
+		}
+		rt, ce := svc.ClientRuntimePage([]uint{client.Id})
+		if ce != nil || len(rt.Items) != 1 || rt.Items[0].Runtime != nil {
+			t.Fatalf("runtime endpoint = %+v %+v", rt, ce)
+		}
+		if rt.SampledAt <= 0 || rt.Items[0].Up != 20 || rt.Items[0].OnlineAt != 55 {
+			t.Fatalf("runtime usage/meta = %+v", rt)
+		}
+		rawRT, _ := json.Marshal(rt)
+		if !strings.Contains(string(rawRT), `"runtime":null`) {
+			t.Fatalf("runtime JSON must carry explicit runtime:null: %s", rawRT)
 		}
 	})
 }

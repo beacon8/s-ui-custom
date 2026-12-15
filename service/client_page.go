@@ -7,10 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/database"
@@ -164,6 +164,10 @@ type clientSortSpec struct {
 
 const clientPageUsageExpr = "COALESCE((SELECT (cu.total_up - cu.base_up) + (cu.total_down - cu.base_down) FROM client_usage cu WHERE cu.client_id = clients.id), COALESCE(clients.up, 0) + COALESCE(clients.down, 0))"
 
+// onlineAt is authoritative in client_usage when a row exists; the legacy
+// clients.online_at column is only a fallback for pre-backfill fixtures.
+const clientPageOnlineAtExpr = "COALESCE((SELECT cu.online_at FROM client_usage cu WHERE cu.client_id = clients.id), COALESCE(clients.online_at, 0))"
+
 func normalizeClientPageFilter(f ClientPageFilter) (ClientPageFilter, *ClientResourceError) {
 	out := ClientPageFilter{
 		Q:     strings.TrimSpace(f.Q),
@@ -300,8 +304,8 @@ func clientPageSortSpec(db *gorm.DB, sort, order string) (clientSortSpec, *Clien
 		return clientSortSpec{name: sort, expr: "LOWER(COALESCE(clients.\"desc\", ''))", kind: "string"}, nil
 	case "expiry":
 		return clientSortSpec{name: sort, expr: "clients.expiry", kind: "int"}, nil
-	case "onlineAt":
-		return clientSortSpec{name: sort, expr: "clients.online_at", kind: "int"}, nil
+	case "onlineat":
+		return clientSortSpec{name: "onlineAt", expr: clientPageOnlineAtExpr, kind: "int"}, nil
 	case "volume":
 		return clientSortSpec{name: sort, expr: clientPageUsageExpr, kind: "int"}, nil
 	case "inbounds":
@@ -480,6 +484,7 @@ func (s *ClientResourceService) ClientPage(req ClientPageRequest) (*ClientPageRe
 	if ce != nil {
 		return nil, ce
 	}
+	sort = spec.name
 	if req.Cursor != "" && req.Page > 0 {
 		return nil, clientFieldErr("INVALID_PAGINATION", "cursor", "page and cursor are mutually exclusive")
 	}
@@ -545,15 +550,22 @@ func (s *ClientResourceService) clientPageQueryWithFilter(db *gorm.DB, req Clien
 	if order == "desc" {
 		direction = "DESC"
 	}
-	q = q.Select(clientPageSelectColumns + ", (" + spec.expr + ") AS sort_key").
-		Order(spec.expr + " " + direction + ", clients.id ASC")
 	if req.Page > 1 {
-		offset := (req.Page - 1) * limit
-		if offset < 0 {
+		if int64(req.Page-1) > math.MaxInt64/int64(limit) {
 			return nil, clientFieldErr("INVALID_PAGINATION", "page", "page is too large")
 		}
-		q = q.Offset(offset)
+		offset64 := int64(req.Page-1) * int64(limit)
+		if offset64 >= total {
+			counts, ce := clientPageOverviewCounts(db, nowMs)
+			if ce != nil {
+				return nil, ce
+			}
+			return &ClientPageResponse{Items: []ClientListRow{}, Total: total, NextCursor: "", SampledAt: nowMs, Counts: counts}, nil
+		}
+		q = q.Offset(int(offset64))
 	}
+	q = q.Select(clientPageSelectColumns + ", (" + spec.expr + ") AS sort_key").
+		Order(spec.expr + " " + direction + ", clients.id ASC")
 	var dbRows []clientPageDBRow
 	if err := q.Limit(limit + 1).Scan(&dbRows).Error; err != nil {
 		return nil, clientDBError("page query", err)
@@ -887,125 +899,13 @@ type clientRuntimeTarget struct {
 	Name string
 }
 
-type clientRuntimeSample struct {
-	name     string
-	instance string
-	atMs     int64
-	up       int64
-	down     int64
-}
-
-var clientRuntimeSampler = struct {
-	mu      sync.Mutex
-	samples map[uint]clientRuntimeSample
-}{samples: map[uint]clientRuntimeSample{}}
-
-var clientOnlineCache = struct {
-	mu  sync.Mutex
-	ptr *onlines
-	set map[string]struct{}
-}{}
-
-func runtimeOnlineContains(name string) bool {
-	if name == "" {
-		return false
-	}
-	statsMu.Lock()
-	ptr := onlineResources
-	statsMu.Unlock()
-	clientOnlineCache.mu.Lock()
-	defer clientOnlineCache.mu.Unlock()
-	if clientOnlineCache.ptr != ptr || clientOnlineCache.set == nil {
-		set := make(map[string]struct{}, len(ptr.User))
-		for _, user := range ptr.User {
-			set[user] = struct{}{}
-		}
-		clientOnlineCache.ptr = ptr
-		clientOnlineCache.set = set
-	}
-	_, ok := clientOnlineCache.set[name]
-	return ok
-}
-
-// sampleClientRuntime returns nil when there is no available core snapshot.
-// Unknown is never reported as offline/zero.
-func sampleClientRuntime(targets []clientRuntimeTarget, fallbackMs int64) (map[uint]*ClientRuntime, int64) {
-	if len(targets) == 0 {
-		return map[uint]*ClientRuntime{}, fallbackMs
-	}
-	if corePtr == nil || !corePtr.IsRunning() {
-		return nil, fallbackMs
-	}
-	box := corePtr.GetInstance()
-	if box == nil {
-		return nil, fallbackMs
-	}
-	tracker := box.SessionTracker()
-	if tracker == nil {
-		return nil, fallbackMs
-	}
-	names := make([]string, 0, len(targets))
-	for _, t := range targets {
-		names = append(names, t.Name)
-	}
-	speed := tracker.UserSpeedSnapshot(names)
-	sampledAt := speed.SampledAt
-	if sampledAt <= 0 {
-		sampledAt = fallbackMs
-	}
-	out := make(map[uint]*ClientRuntime, len(targets))
-	clientRuntimeSampler.mu.Lock()
-	defer clientRuntimeSampler.mu.Unlock()
-	if len(clientRuntimeSampler.samples) > 50000 {
-		cutoff := sampledAt - 600000
-		for id, sample := range clientRuntimeSampler.samples {
-			if sample.atMs < cutoff {
-				delete(clientRuntimeSampler.samples, id)
-			}
-		}
-		if len(clientRuntimeSampler.samples) > 50000 {
-			clientRuntimeSampler.samples = make(map[uint]clientRuntimeSample)
-		}
-	}
-	for _, target := range targets {
-		if target.ID == 0 || target.Name == "" {
-			continue
-		}
-		conns := tracker.ActiveConns(target.Name)
-		ips := tracker.UserIPs(target.Name).Count
-		var upBps, downBps *float64
-		traffic, ok := speed.Users[target.Name]
-		if ok && speed.Running {
-			prev, has := clientRuntimeSampler.samples[target.ID]
-			if has && prev.name == target.Name && prev.instance == speed.Instance && sampledAt > prev.atMs {
-				dt := float64(sampledAt-prev.atMs) / 1000.0
-				if dt > 0 {
-					upVal := float64(traffic.Up-prev.up) / dt
-					downVal := float64(traffic.Down-prev.down) / dt
-					if upVal < 0 {
-						upVal = 0
-					}
-					if downVal < 0 {
-						downVal = 0
-					}
-					upBps = &upVal
-					downBps = &downVal
-				}
-			}
-			clientRuntimeSampler.samples[target.ID] = clientRuntimeSample{
-				name: target.Name, instance: speed.Instance, atMs: sampledAt,
-				up: traffic.Up, down: traffic.Down,
-			}
-		}
-		out[target.ID] = &ClientRuntime{
-			Online:      conns > 0 || runtimeOnlineContains(target.Name),
-			Connections: conns,
-			IPs:         ips,
-			UpBps:       upBps,
-			DownBps:     downBps,
-		}
-	}
-	return out, sampledAt
+// sampleClientRuntime returns nil until stable-ID runtime/session indexing
+// (05/09) is connected. The current core trackers are keyed by client name, so
+// resolving a new stable id by name could attach a deleted client's old
+// connections or traffic to a same-name replacement. Unknown is reported as
+// runtime:null (explicit JSON null), never offline/zero.
+func sampleClientRuntime(_ []clientRuntimeTarget, fallbackMs int64) (map[uint]*ClientRuntime, int64) {
+	return nil, fallbackMs
 }
 
 // ClientRuntimePage samples runtime and usage for at most 100 stable ids in
