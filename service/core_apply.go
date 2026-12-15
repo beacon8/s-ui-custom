@@ -48,6 +48,7 @@ var (
 	coreApplyApplyHook        func(version uint64, kind string, target string) error
 	coreApplySkipPublishHook  func(handle CoreApplyHandle) bool
 	coreApplyFailureWriteHook func(tx *gorm.DB) error
+	coreApplyRevokeResultHook func(tag string, result core.InboundAuthRevokeResult)
 )
 
 func coreApplyPublishSkipped(handle CoreApplyHandle) bool {
@@ -1207,6 +1208,8 @@ func coreApplyErrorSummary(err error) string {
 	}
 	text := strings.ToLower(err.Error())
 	switch {
+	case strings.Contains(text, "revoke") || strings.Contains(text, "auth generation") || strings.Contains(text, "auth-gen"):
+		return "inbound auth revoke failed"
 	case strings.Contains(text, "inbound"):
 		return "inbound apply failed"
 	case strings.Contains(text, "outbound"):
@@ -1683,6 +1686,24 @@ func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, 
 		handled, err = corePtr.UpdateInboundUsers(item.Config)
 	}
 	if err == nil && handled {
+		// Auth-table switch succeeded; retire invalidation generations and
+		// close their carriers/routed sessions before any name-based cleanup.
+		// A failure is observable and leaves the pending task failed so a
+		// bounded retry calls this again; the protocol keeps its pending stale
+		// generations across repeated UpdateUsers so overwrite cannot forget
+		// them. Supported=false (protocols not generation-wired, unhit tag) is
+		// never treated as a per-generation success and never approximated by
+		// name/ClientID kicks.
+		if fault := coreApplyFault(version, "revoke_invalid_auth", item.Tag); fault != nil {
+			return fault
+		}
+		revokeResult, revokeErr := corePtr.RevokeInvalidInboundAuth(item.Tag)
+		if revokeErr != nil {
+			return fmt.Errorf("inbound %s auth generation revoke failed: %w", item.Tag, revokeErr)
+		}
+		if coreApplyRevokeResultHook != nil {
+			coreApplyRevokeResultHook(item.Tag, revokeResult)
+		}
 		closeStaleInboundUsers(item.Tag, item.KeepNames)
 		return nil
 	}

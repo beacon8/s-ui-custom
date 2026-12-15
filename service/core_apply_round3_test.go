@@ -275,16 +275,20 @@ func TestCoreApplySameNameInterleavedNewCarrierSurvivesRevoke(t *testing.T) {
 			t.Fatal("expected pending same-name recreate tasks")
 		}
 
-		// Pause apply inside the revocation step (after auth table update, before
-		// old-id sessions/carriers are closed).
+		// Pause apply inside the per-inbound auth-generation revocation step
+		// (after auth table update, before old-generation carriers/sessions and
+		// the whole-client stable-ID close run).
 		hookReached := make(chan struct{})
 		release := make(chan struct{})
-		var revokeCalls int32
+		var revokeCalls, authRevokeCalls int32
 		coreApplyApplyHook = func(version uint64, kind, target string) error {
-			if kind == "revoke_client_sessions" {
-				revokeCalls++
+			switch kind {
+			case "revoke_invalid_auth":
+				authRevokeCalls++
 				close(hookReached)
 				<-release
+			case "revoke_client_sessions":
+				revokeCalls++
 			}
 			return nil
 		}
@@ -353,8 +357,8 @@ func TestCoreApplySameNameInterleavedNewCarrierSurvivesRevoke(t *testing.T) {
 			t.Fatalf("RetryCoreApply after applied: %v", err)
 		}
 		_ = PublishCoreApply(CoreApplyHandle{Version: state.Version})
-		if revokeCalls != 1 {
-			t.Fatalf("revocation calls = %d, want 1", revokeCalls)
+		if revokeCalls != 1 || authRevokeCalls != 1 {
+			t.Fatalf("revocation calls: client=%d auth-generation=%d, want 1/1", revokeCalls, authRevokeCalls)
 		}
 		recordNew(newConn1, "new-after-retry")
 		recordNew(newConn2, "new-after-retry-2")
