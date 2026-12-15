@@ -25,8 +25,8 @@ func newTestPostgres(t *testing.T) string {
 		t.Skip("SUI_TEST_PG_DSN is not set; skipping PostgreSQL test")
 	}
 	u, err := url.Parse(base)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		t.Fatalf("SUI_TEST_PG_DSN must be a postgres:// URL, got %q", base)
+	if err != nil || u.Scheme == "" || (u.Host == "" && u.Query().Get("host") == "") {
+		t.Fatalf("SUI_TEST_PG_DSN must be a postgres:// URL (TCP host or ?host= socket), got %q", base)
 	}
 	var b [6]byte
 	if _, err := rand.Read(b[:]); err != nil {

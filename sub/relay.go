@@ -1,11 +1,8 @@
 package sub
 
 import (
-	"encoding/json"
-
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
-	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/service"
 	"github.com/alireza0/s-ui/util"
 )
@@ -19,33 +16,13 @@ type relayResolver struct {
 }
 
 func newRelayResolver(groupID uint) (*relayResolver, error) {
-	r := &relayResolver{groupID: groupID, byInbound: map[uint][]service.RelayEntry{}}
-	if groupID == 0 {
-		return r, nil
-	}
-	var bindings []model.SubscriptionRelayBinding
-	if err := database.GetDB().Where("group_id = ?", groupID).Find(&bindings).Error; err != nil {
+	entries, err := service.LoadRelayEntriesByGroup(database.GetDB(), groupID)
+	if err != nil {
 		return nil, err
 	}
-	for _, binding := range bindings {
-		var plan model.RelayPlan
-		if err := database.GetDB().First(&plan, binding.PlanId).Error; err != nil {
-			logger.Warning("relay plan ", binding.PlanId, " is missing: ", err)
-			continue
-		}
-		var entries []service.RelayEntry
-		if err := json.Unmarshal(plan.Entries, &entries); err != nil {
-			logger.Warning("relay plan ", plan.Id, " has invalid entries: ", err)
-			continue
-		}
-		normalized, err := service.NormalizeRelayEntries(entries)
-		if err != nil || len(normalized) == 0 {
-			logger.Warning("relay plan ", plan.Id, " has no usable entries: ", err)
-			continue
-		}
-		r.byInbound[binding.InboundId] = normalized
-	}
-	return r, nil
+	resolver := newRelayResolverFromEntries(entries)
+	resolver.groupID = groupID
+	return resolver, nil
 }
 
 func (r *relayResolver) hasAssignments() bool {
@@ -94,6 +71,15 @@ func (r *relayResolver) localReplacements(client *model.Client, clientInfo strin
 	inbounds, err := GetClientInbounds(client)
 	if err != nil {
 		return nil, err
+	}
+	return r.localReplacementsForInbounds(client, inbounds, clientInfo)
+}
+
+// localReplacementsForInbounds generates replacement links from an already
+// batch-loaded inbound slice instead of querying per member.
+func (r *relayResolver) localReplacementsForInbounds(client *model.Client, inbounds []*model.Inbound, clientInfo string) (map[string][]string, error) {
+	if r == nil || !r.hasAssignments() {
+		return nil, nil
 	}
 	replacements := make(map[string][]string)
 	for _, inbound := range inbounds {
