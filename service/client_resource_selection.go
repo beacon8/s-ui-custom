@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -14,13 +15,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
 )
 
 // clientResourceNow is a clock seam for selection/export TTL tests; production
@@ -71,81 +69,54 @@ func InvalidateClientSelections() {
 	clientSelections.mu.Lock()
 	clientSelections.byID = map[string]*clientSelectionSnapshot{}
 	clientSelections.totalIDs = 0
+	clientExportSessions.byID = map[string]*clientExportSession{}
+	clientExportSessions.secret = newClientExportCursorSecret()
 	clientSelections.mu.Unlock()
-	clientExportSessions.invalidateAll()
 }
 
-func (s *clientSelectionStore) purgeExpiredLocked(now int64) {
-	for id, snap := range s.byID {
-		if snap.expiresAt <= now && !clientExportSessions.hasSnapshot(id) {
-			s.totalIDs -= len(snap.ids)
-			delete(s.byID, id)
-		}
-	}
-	if s.totalIDs < 0 {
-		s.totalIDs = 0
-	}
-}
-
-func (s *clientSelectionStore) releaseIfExpired(snap *clientSelectionSnapshot, now int64) {
-	if snap == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	current, ok := s.byID[snap.id]
-	if !ok || current != snap {
-		return
-	}
-	if snap.expiresAt <= now && !clientExportSessions.hasSnapshot(snap.id) {
-		s.totalIDs -= len(snap.ids)
-		delete(s.byID, snap.id)
-		if s.totalIDs < 0 {
-			s.totalIDs = 0
-		}
-	}
-}
-
-// withClientSelectionSnapshotRead runs fn in one consistent read snapshot:
-// PostgreSQL uses REPEATABLE READ read-only so every group chunk sees the same
-// database state; SQLite opens an independent deferred read transaction under
-// WAL so chunked reads neither mix snapshots nor hold the panel write lock.
+// withClientSelectionSnapshotRead runs fn in one consistent read snapshot on
+// the production database handle: PostgreSQL uses REPEATABLE READ read-only;
+// SQLite borrows a production pooled connection, explicitly issues BEGIN
+// (deferred default, preserving one WAL snapshot without taking the panel
+// write lock) and rolls back once. No new file path or database is opened.
 func withClientSelectionSnapshotRead(db *gorm.DB, fn func(tx *gorm.DB) error) error {
 	if db.Dialector.Name() == "postgres" {
 		tx := db.Begin(&sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		if tx.Error != nil {
 			return tx.Error
 		}
-		defer tx.Rollback()
-		if err := fn(tx); err != nil {
-			return err
+		err := fn(tx)
+		rbErr := tx.Rollback().Error
+		if err == nil {
+			err = rbErr
 		}
-		return tx.Rollback().Error
+		return err
 	}
-	path := config.GetDBPath()
-	if dial, ok := db.Dialector.(*sqlite.Dialector); ok && dial.DSN != "" {
-		path = dial.DSN
-		if i := strings.Index(path, "?"); i >= 0 {
-			path = path[:i]
-		}
-	}
-	dsn := path + "?_busy_timeout=10000&_journal_mode=WAL&_cache_size=-200&_txlock=deferred"
-	snapshotDB, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: gormlogger.Discard})
+	ctx := context.Background()
+	sqlDB, err := db.DB()
 	if err != nil {
 		return err
 	}
-	if sqlDB, err := snapshotDB.DB(); err == nil {
-		defer sqlDB.Close()
-	}
-	tx := snapshotDB.Begin()
-	if tx.Error != nil {
-		return tx.Error
-	}
-	defer tx.Rollback()
-	if err := fn(tx); err != nil {
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
 		return err
 	}
-	return tx.Rollback().Error
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+		return err
+	}
+	snap := db.Session(&gorm.Session{NewDB: true, Context: ctx})
+	snap.Statement.ConnPool = conn
+	snap.Config.ConnPool = conn
+	err = fn(snap)
+	rbErr := error(nil)
+	if _, e := conn.ExecContext(ctx, "ROLLBACK"); e != nil {
+		rbErr = e
+	}
+	if err == nil {
+		err = rbErr
+	}
+	return err
 }
 
 // clientSelectionAfterGroupChunk is a test seam invoked after each group chunk
@@ -248,7 +219,7 @@ func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, act
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.purgeExpiredLocked(now)
+	s.pruneExpiredLocked(now)
 	perActor := 0
 	for _, existing := range s.byID {
 		if existing.actorID == actorID {
@@ -277,17 +248,18 @@ func (s *clientSelectionStore) lookup(actorID uint, selectionID string) (*client
 	defer s.mu.Unlock()
 	snap, ok := s.byID[selectionID]
 	if !ok {
-		s.purgeExpiredLocked(now)
+		s.pruneExpiredLocked(now)
 		return nil, &ClientResourceError{Code: "SELECTION_NOT_FOUND", Message: "selection snapshot was not found, expired or lost after restart; confirm the selection again", Field: "target.selectionId"}
 	}
 	if snap.expiresAt <= now {
-		if !clientExportSessions.hasSnapshot(selectionID) {
+		s.pruneExpiredLocked(now)
+		if current, still := s.byID[selectionID]; still && current == snap && !clientExportSessions.snapshotInUseLocked(selectionID) {
 			s.totalIDs -= len(snap.ids)
 			delete(s.byID, selectionID)
 		}
 		return nil, &ClientResourceError{Code: "SELECTION_EXPIRED", Message: "selection snapshot expired; confirm the selection again", Field: "target.selectionId"}
 	}
-	s.purgeExpiredLocked(now)
+	s.pruneExpiredLocked(now)
 	if snap.actorID != actorID {
 		return nil, &ClientResourceError{Code: "SELECTION_FORBIDDEN", Message: "selection snapshot belongs to another administrator", Field: "target.selectionId"}
 	}
@@ -695,6 +667,7 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 	if ce != nil {
 		return nil, ce
 	}
+	hash := clientRequestHash("target", actorID, "", spec.Canonical, nil)
 	cursorRaw := ""
 	if rawCursor, ok := fields["cursor"]; ok {
 		if ce := rejectNullField("cursor", rawCursor); ce != nil {
@@ -719,20 +692,17 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 		if cur.ActorID != actorID {
 			return nil, clientFieldErr("SELECTION_FORBIDDEN", "target", "cursor belongs to another administrator")
 		}
-		if spec.HasIDs {
-			reqHash := clientRequestHash("target", actorID, "", spec.Canonical, nil)
-			if cur.Target != reqHash {
-				return nil, clientFieldErr("CURSOR_MISMATCH", "target", "cursor belongs to another target; restart export from the first page")
-			}
+		if spec.HasIDs && cur.Target != hash {
+			return nil, clientFieldErr("CURSOR_MISMATCH", "target", "cursor belongs to another target; restart export from the first page")
 		}
-		session, ce = clientExportSessions.lookup(cur.SessionID, actorID, now)
+		session, ce = clientSelections.lookupExportSession(cur.SessionID, actorID, now)
 		if ce != nil {
 			return nil, ce
 		}
 		if cur.Target != session.TargetHash || cur.ExcludeHash != session.ExcludeHash {
 			return nil, clientFieldErr("CURSOR_MISMATCH", "target", "cursor belongs to another target or exclusion set; restart export from the first page")
 		}
-		resolved, ce = resolveClientTargetFromSession(db, actorID, spec, session)
+		resolved, ce = resolveClientTargetFromSession(actorID, hash, spec, session)
 		if ce != nil {
 			return nil, ce
 		}
@@ -761,25 +731,21 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 			return nil, clientErr("TARGET_MISSING", "a target client disappeared during export; confirm the selection again")
 		}
 	}
+	if clientExportBeforeSessionHook != nil {
+		clientExportBeforeSessionHook()
+	}
 	if hasMore {
 		newAnchor := pageIDs[len(pageIDs)-1]
 		if continuation {
 			if newAnchor <= cursorAnchor {
 				return nil, clientFieldErr("CURSOR_MISMATCH", "cursor", "cursor anchor did not advance")
 			}
-			if ce := clientExportSessions.advance(session.ID, newAnchor, now); ce != nil {
-				return nil, ce
-			}
-			signed, ce := clientExportSessions.signCursor(clientExportCursor{
-				SessionID: session.ID, ActorID: actorID, Target: session.TargetHash,
-				ExcludeHash: session.ExcludeHash, Anchor: newAnchor,
-			})
+			signed, ce := clientSelections.advanceAndSignExportSession(session, actorID, newAnchor, now)
 			if ce != nil {
 				return nil, ce
 			}
 			nextCursor = signed
 		} else {
-			hash := clientRequestHash("target", actorID, "", spec.Canonical, nil)
 			sessionID, ce := newClientExportSessionID()
 			if ce != nil {
 				return nil, ce
@@ -791,21 +757,20 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 			if resolved.Snapshot == nil {
 				sess.ExplicitIDs = append([]uint(nil), resolved.Explicit...)
 			}
-			if ce := clientExportSessions.create(sess, now); ce != nil {
-				return nil, ce
-			}
-			signed, ce := clientExportSessions.signCursor(clientExportCursor{
-				SessionID: sessionID, ActorID: actorID, Target: hash,
-				ExcludeHash: resolved.ExcludeHash, Anchor: newAnchor,
-			})
+			signed, ce := clientSelections.createAndSignFirstExportSession(sess, newAnchor, now)
 			if ce != nil {
-				clientExportSessions.remove(sessionID, now)
 				return nil, ce
 			}
 			nextCursor = signed
 		}
 	} else if continuation {
-		clientExportSessions.remove(session.ID, now)
+		if ce := clientSelections.completeExportSession(session, actorID, now); ce != nil {
+			return nil, ce
+		}
+	} else {
+		if ce := clientSelections.verifySnapshotCurrent(resolved.Snapshot, now); ce != nil {
+			return nil, ce
+		}
 	}
 	return &ClientExportResponse{Items: items, Total: resolved.Total, NextCursor: nextCursor}, nil
 }

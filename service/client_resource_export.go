@@ -8,8 +8,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"sort"
 	"strings"
-	"sync"
 
 	"gorm.io/gorm"
 )
@@ -22,6 +22,10 @@ const (
 	clientExportSessionMaxAll      = 128
 )
 
+// clientExportBeforeSessionHook is a test seam between page construction and
+// session/cursor finalization (used to interleave invalidation without sleeps).
+var clientExportBeforeSessionHook func()
+
 type clientExportSession struct {
 	ID             string
 	ActorID        uint
@@ -32,6 +36,8 @@ type clientExportSession struct {
 	StartedAt      int64
 	LastProgressAt int64
 	HighestAnchor  uint
+	Completed      bool
+	CompletedAt    int64
 }
 
 type clientExportCursor struct {
@@ -44,22 +50,24 @@ type clientExportCursor struct {
 	Sig         string `json:"sig"`
 }
 
+// clientExportSessions shares clientSelections.mu: selection snapshots and
+// their bounded read-only continuation sessions are one lifecycle generation,
+// so expiry, capacity reclamation and invalidation are atomic under one lock.
 type clientExportSessionStore struct {
-	mu     sync.Mutex
 	byID   map[string]*clientExportSession
 	secret []byte
 }
 
 func newClientExportSessionStore() *clientExportSessionStore {
-	st := &clientExportSessionStore{byID: map[string]*clientExportSession{}}
-	st.secret = newClientExportCursorSecret()
-	return st
+	return &clientExportSessionStore{
+		byID:   map[string]*clientExportSession{},
+		secret: newClientExportCursorSecret(),
+	}
 }
 
 func newClientExportCursorSecret() []byte {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
-		// A missing random source must not silently make cursors forgeable.
 		panic("client export cursor secret: " + err.Error())
 	}
 	return key
@@ -67,19 +75,7 @@ func newClientExportCursorSecret() []byte {
 
 var clientExportSessions = newClientExportSessionStore()
 
-func (st *clientExportSessionStore) invalidateAll() {
-	st.mu.Lock()
-	st.byID = map[string]*clientExportSession{}
-	st.secret = newClientExportCursorSecret()
-	st.mu.Unlock()
-}
-
-// hasSnapshot reports whether an active export continuation still references
-// this frozen snapshot; expired snapshots must stay alive only for that
-// bounded read-only purpose.
-func (st *clientExportSessionStore) hasSnapshot(selectionID string) bool {
-	st.mu.Lock()
-	defer st.mu.Unlock()
+func (st *clientExportSessionStore) snapshotInUseLocked(selectionID string) bool {
 	for _, sess := range st.byID {
 		if sess.Snapshot != nil && sess.Snapshot.id == selectionID {
 			return true
@@ -88,119 +84,103 @@ func (st *clientExportSessionStore) hasSnapshot(selectionID string) bool {
 	return false
 }
 
-func (st *clientExportSessionStore) pruneLocked(now int64) []*clientSelectionSnapshot {
-	var released []*clientSelectionSnapshot
-	for id, sess := range st.byID {
-		if now-sess.LastProgressAt >= clientExportContinuationIdle || now-sess.StartedAt >= clientExportMaxDuration {
-			if sess.Snapshot != nil {
-				released = append(released, sess.Snapshot)
+func exportSessionExpired(sess *clientExportSession, now int64) bool {
+	return now-sess.LastProgressAt >= clientExportContinuationIdle || now-sess.StartedAt >= clientExportMaxDuration
+}
+
+func (s *clientSelectionStore) pruneExpiredLocked(now int64) {
+	for id, sess := range clientExportSessions.byID {
+		if exportSessionExpired(sess, now) {
+			delete(clientExportSessions.byID, id)
+		}
+	}
+	for id, snap := range s.byID {
+		if snap.expiresAt <= now && !clientExportSessions.snapshotInUseLocked(id) {
+			s.totalIDs -= len(snap.ids)
+			delete(s.byID, id)
+		}
+	}
+	if s.totalIDs < 0 {
+		s.totalIDs = 0
+	}
+}
+
+func (s *clientSelectionStore) releaseSnapshotIfUnusedLocked(snap *clientSelectionSnapshot, now int64) {
+	if snap == nil {
+		return
+	}
+	current, ok := s.byID[snap.id]
+	if !ok || current != snap {
+		return
+	}
+	if snap.expiresAt <= now && !clientExportSessions.snapshotInUseLocked(snap.id) {
+		s.totalIDs -= len(snap.ids)
+		delete(s.byID, snap.id)
+		if s.totalIDs < 0 {
+			s.totalIDs = 0
+		}
+	}
+}
+
+func (s *clientSelectionStore) oldestCompletedSessionLocked(actorID uint, onlyActor bool) *clientExportSession {
+	var victim *clientExportSession
+	for _, sess := range clientExportSessions.byID {
+		if !sess.Completed {
+			continue
+		}
+		if onlyActor && sess.ActorID != actorID {
+			continue
+		}
+		if victim == nil || sess.CompletedAt < victim.CompletedAt || (sess.CompletedAt == victim.CompletedAt && sess.ID < victim.ID) {
+			victim = sess
+		}
+	}
+	return victim
+}
+
+func (s *clientSelectionStore) createExportSessionLocked(sess *clientExportSession, now int64) *ClientResourceError {
+	s.pruneExpiredLocked(now)
+	if sess.Snapshot != nil {
+		current, ok := s.byID[sess.Snapshot.id]
+		if !ok || current != sess.Snapshot || sess.Snapshot.expiresAt <= now {
+			return clientFieldErr("SELECTION_EXPIRED", "target.selectionId", "selection is no longer valid; restart export from the first page")
+		}
+	}
+	for {
+		perActor, total := 0, len(clientExportSessions.byID)
+		for _, existing := range clientExportSessions.byID {
+			if existing.ActorID == sess.ActorID {
+				perActor++
 			}
-			delete(st.byID, id)
 		}
-	}
-	return released
-}
-
-func (st *clientExportSessionStore) create(sess *clientExportSession, now int64) *ClientResourceError {
-	st.mu.Lock()
-	released := st.pruneLocked(now)
-	if len(st.byID) >= clientExportSessionMaxAll {
-		st.mu.Unlock()
-		releaseSelectionSnapshots(released, now)
-		return &ClientResourceError{Code: "EXPORT_SESSION_LIMIT", Message: "too many active export continuations; finish or wait for older ones to expire"}
-	}
-	perActor := 0
-	for _, existing := range st.byID {
-		if existing.ActorID == sess.ActorID {
-			perActor++
+		if total < clientExportSessionMaxAll && perActor < clientExportSessionMaxPerActor {
+			break
 		}
+		var victim *clientExportSession
+		if perActor >= clientExportSessionMaxPerActor {
+			victim = s.oldestCompletedSessionLocked(sess.ActorID, true)
+		}
+		if victim == nil && total >= clientExportSessionMaxAll {
+			victim = s.oldestCompletedSessionLocked(sess.ActorID, false)
+		}
+		if victim == nil {
+			return &ClientResourceError{Code: "EXPORT_SESSION_LIMIT", Message: "too many active export continuations; finish or wait for older ones to expire"}
+		}
+		delete(clientExportSessions.byID, victim.ID)
+		s.releaseSnapshotIfUnusedLocked(victim.Snapshot, now)
 	}
-	if perActor >= clientExportSessionMaxPerActor {
-		st.mu.Unlock()
-		releaseSelectionSnapshots(released, now)
-		return &ClientResourceError{Code: "EXPORT_SESSION_LIMIT", Message: "too many active export continuations for this administrator"}
-	}
-	st.byID[sess.ID] = sess
-	st.mu.Unlock()
-	releaseSelectionSnapshots(released, now)
+	clientExportSessions.byID[sess.ID] = sess
 	return nil
 }
 
-func (st *clientExportSessionStore) lookup(id string, actorID uint, now int64) (*clientExportSession, *ClientResourceError) {
-	st.mu.Lock()
-	sess, ok := st.byID[id]
-	if !ok {
-		released := st.pruneLocked(now)
-		st.mu.Unlock()
-		releaseSelectionSnapshots(released, now)
-		return nil, clientFieldErr("INVALID_CURSOR", "cursor", "cursor is not valid or was invalidated; restart export from the first page")
-	}
-	if now-sess.LastProgressAt >= clientExportContinuationIdle || now-sess.StartedAt >= clientExportMaxDuration {
-		delete(st.byID, id)
-		var snap *clientSelectionSnapshot
-		if sess.Snapshot != nil {
-			snap = sess.Snapshot
-		}
-		released := st.pruneLocked(now)
-		st.mu.Unlock()
-		if snap != nil {
-			released = append(released, snap)
-		}
-		releaseSelectionSnapshots(released, now)
-		return nil, clientFieldErr("SELECTION_EXPIRED", "cursor", "export continuation expired; restart export with a fresh selection")
-	}
-	if sess.ActorID != actorID {
-		st.mu.Unlock()
-		return nil, clientFieldErr("SELECTION_FORBIDDEN", "target.selectionId", "export continuation belongs to another administrator")
-	}
-	copied := *sess
-	st.mu.Unlock()
-	return &copied, nil
-}
-
-func (st *clientExportSessionStore) advance(id string, newAnchor uint, now int64) *ClientResourceError {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	sess, ok := st.byID[id]
-	if !ok {
-		return clientFieldErr("INVALID_CURSOR", "cursor", "cursor session is no longer active; restart export from the first page")
-	}
-	if newAnchor > sess.HighestAnchor {
-		sess.HighestAnchor = newAnchor
-		sess.LastProgressAt = now
-	}
-	return nil
-}
-
-func (st *clientExportSessionStore) remove(id string, now int64) {
-	st.mu.Lock()
-	sess, ok := st.byID[id]
-	var snap *clientSelectionSnapshot
-	if ok {
-		if sess.Snapshot != nil {
-			snap = sess.Snapshot
-		}
-		delete(st.byID, id)
-	}
-	released := st.pruneLocked(now)
-	st.mu.Unlock()
-	if snap != nil {
-		released = append(released, snap)
-	}
-	releaseSelectionSnapshots(released, now)
-}
-
-func (st *clientExportSessionStore) signCursor(c clientExportCursor) (string, *ClientResourceError) {
-	st.mu.Lock()
-	key := append([]byte(nil), st.secret...)
-	st.mu.Unlock()
+func (st *clientExportSessionStore) signCursorLocked(c clientExportCursor) (string, *ClientResourceError) {
 	c.Version = clientExportCursorVersion
 	c.Sig = ""
 	raw, err := json.Marshal(c)
 	if err != nil {
 		return "", clientErr("INTERNAL", "unable to encode export cursor")
 	}
-	mac := hmac.New(sha256.New, key)
+	mac := hmac.New(sha256.New, st.secret)
 	_, _ = mac.Write(raw)
 	c.Sig = hex.EncodeToString(mac.Sum(nil))
 	encoded, err := json.Marshal(c)
@@ -226,9 +206,9 @@ func (st *clientExportSessionStore) parseCursor(rawCursor string) (clientExportC
 	if err != nil {
 		return cur, clientFieldErr("INVALID_CURSOR", "cursor", "cursor is not valid; restart export from the first page")
 	}
-	st.mu.Lock()
-	key := append([]byte(nil), st.secret...)
-	st.mu.Unlock()
+	clientSelections.mu.Lock()
+	key := append([]byte(nil), clientExportSessions.secret...)
+	clientSelections.mu.Unlock()
 	verify := cur
 	verify.Sig = ""
 	payload, _ := json.Marshal(verify)
@@ -249,15 +229,105 @@ func newClientExportSessionID() (string, *ClientResourceError) {
 	return "exp_" + base64.RawURLEncoding.EncodeToString(raw[:]), nil
 }
 
-func releaseSelectionSnapshots(snaps []*clientSelectionSnapshot, now int64) {
-	seen := make(map[string]bool, len(snaps))
-	for _, snap := range snaps {
-		if snap == nil || seen[snap.id] {
-			continue
-		}
-		seen[snap.id] = true
-		clientSelections.releaseIfExpired(snap, now)
+func (s *clientSelectionStore) lookupExportSession(id string, actorID uint, now int64) (*clientExportSession, *ClientResourceError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := clientExportSessions.byID[id]
+	if !ok {
+		s.pruneExpiredLocked(now)
+		return nil, clientFieldErr("INVALID_CURSOR", "cursor", "cursor is not valid or was invalidated; restart export from the first page")
 	}
+	if exportSessionExpired(sess, now) {
+		delete(clientExportSessions.byID, id)
+		s.pruneExpiredLocked(now)
+		return nil, clientFieldErr("SELECTION_EXPIRED", "cursor", "export continuation expired; restart export with a fresh selection")
+	}
+	if sess.ActorID != actorID {
+		return nil, clientFieldErr("SELECTION_FORBIDDEN", "target.selectionId", "export continuation belongs to another administrator")
+	}
+	copied := *sess
+	return &copied, nil
+}
+
+func (s *clientSelectionStore) createAndSignFirstExportSession(sess *clientExportSession, newAnchor uint, now int64) (string, *ClientResourceError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ce := s.createExportSessionLocked(sess, now); ce != nil {
+		return "", ce
+	}
+	signed, ce := clientExportSessions.signCursorLocked(clientExportCursor{
+		SessionID: sess.ID, ActorID: sess.ActorID, Target: sess.TargetHash,
+		ExcludeHash: sess.ExcludeHash, Anchor: newAnchor,
+	})
+	if ce != nil {
+		delete(clientExportSessions.byID, sess.ID)
+		s.releaseSnapshotIfUnusedLocked(sess.Snapshot, now)
+		return "", ce
+	}
+	return signed, nil
+}
+
+func (s *clientSelectionStore) advanceAndSignExportSession(session *clientExportSession, actorID uint, newAnchor uint, now int64) (string, *ClientResourceError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := clientExportSessions.byID[session.ID]
+	if !ok {
+		s.pruneExpiredLocked(now)
+		return "", clientFieldErr("INVALID_CURSOR", "cursor", "cursor session is no longer active; restart export from the first page")
+	}
+	if current.ActorID != actorID {
+		return "", clientFieldErr("SELECTION_FORBIDDEN", "target", "cursor belongs to another administrator")
+	}
+	if exportSessionExpired(current, now) {
+		delete(clientExportSessions.byID, current.ID)
+		s.pruneExpiredLocked(now)
+		return "", clientFieldErr("SELECTION_EXPIRED", "cursor", "export continuation expired; restart export with a fresh selection")
+	}
+	if newAnchor > current.HighestAnchor {
+		current.HighestAnchor = newAnchor
+		current.LastProgressAt = now
+		current.Completed = false
+		current.CompletedAt = 0
+	}
+	return clientExportSessions.signCursorLocked(clientExportCursor{
+		SessionID: current.ID, ActorID: current.ActorID, Target: current.TargetHash,
+		ExcludeHash: current.ExcludeHash, Anchor: newAnchor,
+	})
+}
+
+func (s *clientSelectionStore) completeExportSession(session *clientExportSession, actorID uint, now int64) *ClientResourceError {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := clientExportSessions.byID[session.ID]
+	if !ok {
+		s.pruneExpiredLocked(now)
+		return clientFieldErr("INVALID_CURSOR", "cursor", "cursor session is no longer active; restart export from the first page")
+	}
+	if current.ActorID != actorID {
+		return clientFieldErr("SELECTION_FORBIDDEN", "target", "cursor belongs to another administrator")
+	}
+	if exportSessionExpired(current, now) {
+		delete(clientExportSessions.byID, current.ID)
+		s.pruneExpiredLocked(now)
+		return clientFieldErr("SELECTION_EXPIRED", "cursor", "export continuation expired; restart export with a fresh selection")
+	}
+	delete(clientExportSessions.byID, current.ID)
+	s.releaseSnapshotIfUnusedLocked(current.Snapshot, now)
+	s.pruneExpiredLocked(now)
+	return nil
+}
+
+func (s *clientSelectionStore) verifySnapshotCurrent(snap *clientSelectionSnapshot, now int64) *ClientResourceError {
+	if snap == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := s.byID[snap.id]
+	if !ok || current != snap || snap.expiresAt <= now {
+		return clientFieldErr("SELECTION_EXPIRED", "target.selectionId", "selection is no longer valid; restart export from the first page")
+	}
+	return nil
 }
 
 func collectClientExportPage(resolved *resolvedClientTarget, afterID uint, limit int) ([]uint, bool) {
@@ -265,7 +335,7 @@ func collectClientExportPage(resolved *resolvedClientTarget, afterID uint, limit
 	hasMore := false
 	if resolved.Snapshot == nil {
 		ids := resolved.Explicit
-		start := sortSearchAfter(ids, afterID)
+		start := sort.Search(len(ids), func(i int) bool { return ids[i] > afterID })
 		for i := start; i < len(ids); i++ {
 			if len(pageIDs) == limit {
 				hasMore = true
@@ -276,7 +346,7 @@ func collectClientExportPage(resolved *resolvedClientTarget, afterID uint, limit
 		return pageIDs, hasMore
 	}
 	ids := resolved.Snapshot.ids
-	start := sortSearchAfter(ids, afterID)
+	start := sort.Search(len(ids), func(i int) bool { return ids[i] > afterID })
 	for i := start; i < len(ids); i++ {
 		id := ids[i]
 		if _, skip := resolved.Exclude[id]; skip {
@@ -289,20 +359,6 @@ func collectClientExportPage(resolved *resolvedClientTarget, afterID uint, limit
 		pageIDs = append(pageIDs, id)
 	}
 	return pageIDs, hasMore
-}
-
-func sortSearchAfter(ids []uint, after uint) int {
-	// Binary search by uint IDs without allocating a copy.
-	lo, hi := 0, len(ids)
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if ids[mid] <= after {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return lo
 }
 
 func verifyClientExportTarget(db *gorm.DB, resolved *resolvedClientTarget) *ClientResourceError {
@@ -334,7 +390,7 @@ func verifyClientExportTarget(db *gorm.DB, resolved *resolvedClientTarget) *Clie
 	return nil
 }
 
-func resolveClientTargetFromSession(st *gorm.DB, actorID uint, spec *clientTargetSpec, sess *clientExportSession) (*resolvedClientTarget, *ClientResourceError) {
+func resolveClientTargetFromSession(actorID uint, targetHash string, spec *clientTargetSpec, sess *clientExportSession) (*resolvedClientTarget, *ClientResourceError) {
 	if sess.Snapshot != nil {
 		if !spec.HasSel || spec.Selection != sess.Snapshot.id {
 			return nil, clientFieldErr("CURSOR_MISMATCH", "target", "cursor belongs to another frozen selection; restart export from the first page")
@@ -347,8 +403,7 @@ func resolveClientTargetFromSession(st *gorm.DB, actorID uint, spec *clientTarge
 			}
 			exclude[id] = struct{}{}
 		}
-		hash := clientRequestHash("target", actorID, "", spec.Canonical, nil)
-		if hash != sess.TargetHash {
+		if targetHash != sess.TargetHash {
 			return nil, clientFieldErr("CURSOR_MISMATCH", "target", "cursor belongs to another target; restart export from the first page")
 		}
 		excludeHash := clientExclusionHash(exclude)
@@ -360,16 +415,15 @@ func resolveClientTargetFromSession(st *gorm.DB, actorID uint, spec *clientTarge
 			Total: len(snap.ids) - len(exclude), Spec: spec, actorID: actorID,
 		}, nil
 	}
-	hash := clientRequestHash("target", actorID, "", spec.Canonical, nil)
-	if hash != sess.TargetHash {
+	if targetHash != sess.TargetHash {
 		return nil, clientFieldErr("CURSOR_MISMATCH", "target", "cursor belongs to another target; restart export from the first page")
 	}
 	if !spec.HasIDs || len(spec.Excludes) > 0 {
 		return nil, clientFieldErr("CURSOR_MISMATCH", "target", "cursor belongs to another target; restart export from the first page")
 	}
 	ids := append([]uint(nil), spec.IDs...)
-	sortUintSlice(ids)
-	if clientRequestHash("target", actorID, "", spec.Canonical, nil) != sess.TargetHash || len(ids) != len(sess.ExplicitIDs) {
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if len(ids) != len(sess.ExplicitIDs) {
 		return nil, clientFieldErr("CURSOR_MISMATCH", "target", "cursor belongs to another target; restart export from the first page")
 	}
 	for i := range ids {
@@ -378,17 +432,4 @@ func resolveClientTargetFromSession(st *gorm.DB, actorID uint, spec *clientTarge
 		}
 	}
 	return &resolvedClientTarget{Explicit: ids, Total: len(ids), Spec: spec, actorID: actorID}, nil
-}
-
-func sortUintSlice(ids []uint) {
-	// simple insertion sort; explicit export targets are bounded to <=100 ids.
-	for i := 1; i < len(ids); i++ {
-		v := ids[i]
-		j := i - 1
-		for j >= 0 && ids[j] > v {
-			ids[j+1] = ids[j]
-			j--
-		}
-		ids[j+1] = v
-	}
 }
