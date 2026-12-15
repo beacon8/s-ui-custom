@@ -1,6 +1,9 @@
 package core
 
 import (
+	"fmt"
+
+	suiVless "github.com/alireza0/s-ui/core/protocol/vless"
 	"github.com/alireza0/s-ui/logger"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -21,14 +24,37 @@ func (c *Core) AddInbound(config []byte) error {
 	if err = inbound_config.UnmarshalJSONContext(box.scope.Context(), config); err != nil {
 		return err
 	}
-
-	return box.inbound.Create(
-		box.scope.Context(),
+	plan := c.pendingInboundHandover(inbound_config.Tag)
+	if plan != nil {
+		if !c.isCurrentBox(box) {
+			return coreNotRunningError()
+		}
+		if _, ok := inbound_config.Options.(*option.VLESSInboundOptions); !ok {
+			return fmt.Errorf("inbound %s has a pending VLESS auth handover but target config is not VLESS", inbound_config.Tag)
+		}
+	}
+	createCtx := box.scope.Context()
+	if plan != nil {
+		createCtx = suiVless.WithRebuildPlan(createCtx, plan)
+	}
+	if err = box.inbound.Create(
+		createCtx,
 		box.router,
 		box.logFactory.NewLogger("inbound/"+inbound_config.Type+"["+inbound_config.Tag+"]"),
 		inbound_config.Tag,
 		inbound_config.Type,
-		inbound_config.Options)
+		inbound_config.Options); err != nil {
+		// Keep a prepared handover retryable when the replacement cannot be
+		// created/started (port, TLS, etc.); no old listener was resumed.
+		return err
+	}
+	if plan != nil && !c.completeInboundHandover(inbound_config.Tag, plan) {
+		// A concurrent Stop/Retire cancelled the handover while creation ran;
+		// do not leave a listener using a retired plan.
+		_ = box.inbound.Remove(inbound_config.Tag)
+		return fmt.Errorf("inbound %s auth handover was cancelled during rebuild", inbound_config.Tag)
+	}
+	return nil
 }
 
 func (c *Core) RemoveInbound(tag string) error {

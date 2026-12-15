@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/alireza0/s-ui/core/identity"
+	suiVless "github.com/alireza0/s-ui/core/protocol/vless"
 	"github.com/alireza0/s-ui/util/common"
 
 	sb "github.com/sagernet/sing-box"
@@ -46,6 +47,13 @@ type Core struct {
 	// restarting the box keeps the current authorization map.
 	identities *identity.Registry
 
+	// authHandovers holds one pending VLESS structural-rebuild auth plan per
+	// tag between PrepareInboundRebuild/RemoveInbound and the next successful
+	// AddInbound. Guarded separately so no network close/listener bind runs
+	// under it.
+	authHandoverMu sync.Mutex
+	authHandovers  map[string]*suiVless.RebuildPlan
+
 	// Carries the protocol registries. Built once in NewCore and never
 	// reassigned, so it needs no lock.
 	ctx context.Context
@@ -58,7 +66,14 @@ func NewCore() *Core {
 		EndpointRegistry(), DNSTransportRegistry(), ServiceRegistry(), CertificateProviderRegistry())
 	ctx = identity.ContextWithRegistry(ctx, identities)
 	ctx = sbListener.WithConnectionPreprocessor(ctx, newProxyPreprocessor(policies))
-	return &Core{ctx: ctx, proxyPolicies: policies, identities: identities, ipv4PrefixLen: 32, ipv6PrefixLen: 64}
+	return &Core{
+		ctx:           ctx,
+		proxyPolicies: policies,
+		identities:    identities,
+		authHandovers: make(map[string]*suiVless.RebuildPlan),
+		ipv4PrefixLen: 32,
+		ipv6PrefixLen: 64,
+	}
 }
 
 // SetClientIdentities replaces the current name -> stable client id
@@ -292,8 +307,21 @@ func (c *Core) Stop() error {
 	c.isRunning = false
 	c.mu.Unlock()
 
+	c.authHandoverMu.Lock()
+	handovers := c.authHandovers
+	c.authHandovers = make(map[string]*suiVless.RebuildPlan)
+	c.authHandoverMu.Unlock()
+
 	if instance == nil {
+		if len(handovers) > 0 {
+			c.retireInboundAuthForBox(nil, handovers)
+		}
 		return nil
 	}
+	// Retire all VLESS instance generations and close their carriers/sessions
+	// before closing the box listener scopes; old late auth/registration can no
+	// longer traverse a stopped instance, while a future Core.Start gets fresh
+	// tokens and a fresh box.
+	c.retireInboundAuthForBox(instance, handovers)
 	return instance.Close()
 }
