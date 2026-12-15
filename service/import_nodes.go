@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/core"
@@ -453,7 +454,7 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		return nil, &ImportError{Code: "DB_ERROR", Message: err.Error()}
 	}
 	committed = true
-	LastUpdate = nowUnix()
+	atomic.StoreInt64(&LastUpdate, nowUnix())
 
 	// The data is durable from here on. A core failure is reported as a
 	// recoverable batch, never rolled back and never recreated. Store the

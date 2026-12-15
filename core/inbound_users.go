@@ -117,3 +117,24 @@ func (c *Core) KickUserSessions(user string) int {
 	}
 	return kicked
 }
+
+// ValidateInboundConfig decodes an inbound config with the same registries the
+// running core uses without mutating any listener. Service saves call it inside
+// the business transaction so a config the core would reject rolls back before
+// commit.
+func (c *Core) ValidateInboundConfig(config []byte) error {
+	var inbound option.Inbound
+	return inbound.UnmarshalJSONContext(c.ctx, config)
+}
+
+// ValidateEndpointConfig decodes one endpoint config without creating it.
+func (c *Core) ValidateEndpointConfig(config []byte) error {
+	var endpoint option.Endpoint
+	return endpoint.UnmarshalJSONContext(c.ctx, config)
+}
+
+// ValidateServiceConfig decodes one service config without starting it.
+func (c *Core) ValidateServiceConfig(config []byte) error {
+	var service option.Service
+	return service.UnmarshalJSONContext(c.ctx, config)
+}

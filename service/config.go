@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/core"
@@ -11,6 +12,8 @@ import (
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util/common"
+
+	"gorm.io/gorm"
 )
 
 var (
@@ -68,10 +71,26 @@ func NewConfigService(core *core.Core) *ConfigService {
 	return &ConfigService{}
 }
 
+// GetConfig renders the effective config from one committed read snapshot so
+// inbounds, users, outbounds, route rules and base settings cannot mix states
+// from two concurrent commits.
 func (s *ConfigService) GetConfig(data string) (*[]byte, error) {
+	db := database.GetDB()
+	tx, err := beginSnapshotRead(db)
+	if err != nil {
+		return nil, err
+	}
+	if tx.Error != nil {
+		return nil, tx.Error
+	}
+	defer finishSnapshotRead(tx)
+	return s.getConfigFromDB(tx, data)
+}
+
+func (s *ConfigService) getConfigFromDB(db *gorm.DB, data string) (*[]byte, error) {
 	var err error
 	if len(data) == 0 {
-		data, err = s.SettingService.GetConfig()
+		data, err = readBaseConfigFromDB(db)
 		if err != nil {
 			return nil, err
 		}
@@ -82,23 +101,23 @@ func (s *ConfigService) GetConfig(data string) (*[]byte, error) {
 		return nil, err
 	}
 
-	singboxConfig.Inbounds, err = s.InboundService.GetAllConfig(database.GetDB())
+	singboxConfig.Inbounds, err = s.InboundService.GetAllConfig(db)
 	if err != nil {
 		return nil, err
 	}
-	singboxConfig.Outbounds, err = s.OutboundService.GetAllConfig(database.GetDB())
+	singboxConfig.Outbounds, err = s.OutboundService.GetAllConfig(db)
 	if err != nil {
 		return nil, err
 	}
-	singboxConfig.Services, err = s.ServicesService.GetAllConfig(database.GetDB())
+	singboxConfig.Services, err = s.ServicesService.GetAllConfig(db)
 	if err != nil {
 		return nil, err
 	}
-	singboxConfig.Endpoints, err = s.EndpointService.GetAllConfig(database.GetDB())
+	singboxConfig.Endpoints, err = s.EndpointService.GetAllConfig(db)
 	if err != nil {
 		return nil, err
 	}
-	singboxConfig.Route, err = injectManagedRouteRules(database.GetDB(), singboxConfig.Route)
+	singboxConfig.Route, err = injectManagedRouteRules(db, singboxConfig.Route)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +265,9 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 		return nil
 	}
 	if corePtr.IsRunning() {
-		return nil
+		// The watchdog also drains committed tasks that arrived while a long
+		// lifecycle sequence held the lock.
+		return applyPendingCoreLocked()
 	}
 	if !bypassCooldown && coolingDown() {
 		logger.Info("start core cooldown ", startCooldown/time.Second, " seconds")
@@ -254,18 +275,29 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	}
 
 	logger.Info("starting core")
-	s.syncUserLimits()
-	s.syncProxyProtocolPolicies()
-	rawConfig, err := s.GetConfig("")
+	// One committed snapshot supplies the base config, identities, limits and
+	// proxy policies so the started core cannot mix versions.
+	snapshot, err := loadStartSnapshot("")
 	if err != nil {
 		return err
 	}
-	if err = corePtr.Start(*rawConfig); err != nil {
+	publishStartSnapshot(snapshot)
+	if err = corePtr.Start(snapshot.RawConfig); err != nil {
 		failMu.Lock()
 		lastStartFailTime = time.Now()
 		failMu.Unlock()
 		logger.Error("start sing-box err:", err.Error())
 		return err
+	}
+	// A successful start from the committed snapshot satisfies every pending
+	// apply task at or below that snapshot version.
+	if err = markCoreApplyApplied(snapshot.Version); err != nil {
+		logger.Warning("unable to record core apply after start: ", err)
+	}
+	// A save may have committed while this start was in progress; apply its
+	// task under the lifecycle lock before returning.
+	if err = applyPendingCoreLocked(); err != nil {
+		logger.Warning("unable to apply pending core tasks after start: ", err)
 	}
 	// Cleared on success, or one failure arms the cooldown forever.
 	failMu.Lock()
@@ -311,22 +343,24 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 		return nil
 	}
 
+	snapshot, err := loadStartSnapshot(string(config))
+	if err != nil {
+		logger.Error("restart sing-box err (get config):", err.Error())
+		return err
+	}
 	if corePtr.IsRunning() {
 		if err := corePtr.Stop(); err != nil {
 			logger.Error("restart sing-box err (stop):", err.Error())
 			return err
 		}
 	}
-	rawConfig, err := s.GetConfig(string(config))
-	if err != nil {
-		logger.Error("restart sing-box err (get config):", err.Error())
-		return err
-	}
-	s.syncUserLimits()
-	s.syncProxyProtocolPolicies()
-	if err := corePtr.Start(*rawConfig); err != nil {
+	publishStartSnapshot(snapshot)
+	if err := corePtr.Start(snapshot.RawConfig); err != nil {
 		logger.Error("restart sing-box err (start):", err.Error())
 		return err
+	}
+	if err := markCoreApplyApplied(snapshot.Version); err != nil {
+		logger.Warning("unable to record core apply after restart: ", err)
 	}
 	logger.Info("sing-box restarted with new config")
 	return nil
@@ -428,80 +462,50 @@ func (s *ConfigService) CheckOutbound(tag string, link string) core.CheckOutboun
 func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string) ([]string, error) {
 	var err error
 	var objs []string = []string{obj}
-	// Set when the config object changed. The restart waits for the commit, or
-	// a later rollback leaves the core running a config that was never saved.
-	var restartWith json.RawMessage
 	var restartForClients bool
 
+	plan := newCoreApplyPlan()
 	db := database.GetDB()
-	tx := db.Begin()
+	if db == nil {
+		return nil, common.NewError("database is not initialized")
+	}
+	// Hold the commit-order lock across the transaction and its commit while
+	// still releasing it before any post-commit core work.
+	coreCommitMu.Lock()
+	unlocked := false
 	defer func() {
-		// A panic leaves err nil, which would otherwise commit a half-applied
-		// transaction while gin tells the operator the save failed.
+		if !unlocked {
+			coreCommitMu.Unlock()
+		}
+	}()
+	tx := db.Begin()
+	if tx.Error != nil {
+		return nil, tx.Error
+	}
+	tx = plan.attach(tx)
+	committed := false
+	defer func() {
 		if r := recover(); r != nil {
 			tx.Rollback()
 			panic(r)
 		}
-		if err != nil {
+		if !committed {
 			tx.Rollback()
-			return
-		}
-		if cErr := tx.Commit().Error; cErr != nil {
-			logger.Error("failed to commit config save: ", cErr)
-			return
-		}
-		// Runnable-core check: when no core is running there is nothing to
-		// restart, and scheduling a detached goroutine would read corePtr after
-		// the request/test lifecycle has moved on (and could start a core the
-		// operator did not ask for). The watchdog owns starting a stopped core.
-		coreRunning := corePtr != nil && corePtr.IsRunning()
-		if restartWith != nil {
-			if coreRunning {
-				// Detached: a restart takes seconds and this is an HTTP handler.
-				// The recover is required -- a panic here is outside gin's reach.
-				configCopy := append(json.RawMessage(nil), restartWith...)
-				go func() {
-					defer func() {
-						if r := recover(); r != nil {
-							logger.Error("panic while restarting core with new config: ", r)
-						}
-					}()
-					_ = s.restartCoreWithConfig(configCopy)
-				}()
-			}
-			return
-		}
-		if restartForClients {
-			if coreRunning {
-				// Routes/outbounds were removed; a running core holds the old set.
-				go func() {
-					defer func() {
-						if r := recover(); r != nil {
-							logger.Error("panic while restarting core after client delete: ", r)
-						}
-					}()
-					if err := s.RestartCore(); err != nil {
-						logger.Error("failed to restart core after client delete: ", err)
-					}
-				}()
-			}
-			return
-		}
-		// Try to start core if it is not running
-		if corePtr != nil && !corePtr.IsRunning() {
-			s.StartCore()
-		} else {
-			if obj == "clients" {
-				s.syncUserLimits()
-			}
-			if obj == "inbounds" {
-				s.syncProxyProtocolPolicies()
-			}
-			if obj == "settings" {
-				s.syncUserLimits()
-			}
 		}
 	}()
+
+	clientsSave := obj == "clients"
+	var clientTargetIDs []uint
+	var oldClientFP map[uint]clientCoreFingerprint
+	if clientsSave {
+		clientTargetIDs = clientSaveTargetIDs(act, data)
+		if len(clientTargetIDs) > 0 {
+			oldClientFP, err = loadClientFingerprints(tx, clientTargetIDs)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	switch obj {
 	case "clients":
@@ -553,9 +557,7 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		if err != nil {
 			return nil, err
 		}
-		configData := make(json.RawMessage, len(stripped))
-		copy(configData, stripped)
-		restartWith = configData
+		plan.req.ReloadConfig = true
 	case "settings":
 		remarkPrefix := s.SettingService.SubRemarkPrefix(tx)
 		err = s.SettingService.Save(tx, data)
@@ -569,10 +571,73 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 				objs = append(objs, "clients")
 			}
 		}
+		if err == nil {
+			plan.req.SyncLimits = true
+		}
 	default:
 		return nil, common.NewError("unknown object: ", obj)
 	}
 	if err != nil {
+		return nil, err
+	}
+
+	if clientsSave {
+		var newClientFP map[uint]clientCoreFingerprint
+		if len(clientTargetIDs) > 0 {
+			newClientFP, err = loadClientFingerprints(tx, clientTargetIDs)
+			if err != nil {
+				return nil, err
+			}
+		}
+		switch act {
+		case "new", "addbulk":
+			plan.req.IdentityChanged = true
+			plan.req.SyncLimits = true
+		case "del", "delbulk":
+			plan.req.IdentityChanged = true
+			plan.req.SyncLimits = true
+		default:
+			if len(oldClientFP) > 0 || len(newClientFP) > 0 {
+				if identityChangedBetween(oldClientFP, newClientFP) {
+					plan.req.IdentityChanged = true
+				}
+				if limitsChangedBetween(oldClientFP, newClientFP) {
+					plan.req.SyncLimits = true
+				}
+			}
+			if act == "editbulk" {
+				// The field-level bulk edit can flip enable without returning
+				// inbound ids; find those clients' inbounds so the core
+				// revokes/re-admits them.
+				var reenabled []uint
+				for id, oldRow := range oldClientFP {
+					if newRow, ok := newClientFP[id]; !ok || oldRow.Enable != newRow.Enable {
+						reenabled = append(reenabled, id)
+					}
+				}
+				if len(reenabled) > 0 {
+					inboundByClient, loadErr := loadClientInboundIDs(tx, reenabled)
+					if loadErr != nil {
+						return nil, loadErr
+					}
+					var extra []uint
+					for _, ids := range inboundByClient {
+						extra = append(extra, ids...)
+					}
+					if len(extra) > 0 {
+						if err = s.InboundService.UpdateInboundsUsers(tx, extra); err != nil {
+							return nil, common.NewErrorf("failed to update users for inbounds: %v", err)
+						}
+					}
+				}
+			}
+		}
+		if restartForClients {
+			plan.req.ReloadConfig = true
+		}
+	}
+
+	if err = preValidateCoreApplyTx(tx, plan.req); err != nil {
 		return nil, err
 	}
 
@@ -582,14 +647,40 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		Actor:    loginUser,
 		Key:      obj,
 		Action:   act,
-		Obj:      data,
+		Obj:      sanitizeAuditData(data),
 	}).Error
 	if err != nil {
 		return nil, err
 	}
 
-	LastUpdate = time.Now().Unix()
+	handle, err := RegisterCoreApplyTx(tx, plan.req)
+	if err != nil {
+		return nil, err
+	}
+	if coreApplyCommitHook != nil {
+		if hookErr := coreApplyCommitHook(tx); hookErr != nil {
+			return nil, hookErr
+		}
+	}
+	if cErr := tx.Commit().Error; cErr != nil {
+		return nil, common.NewErrorf("failed to commit config save: %v", cErr)
+	}
+	committed = true
+	atomic.StoreInt64(&LastUpdate, time.Now().Unix())
+	coreCommitMu.Unlock()
+	unlocked = true
 
+	result := PublishCoreApply(handle)
+	if result.State == "failed" {
+		logger.Warning("core apply failed for version ", handle.Version, ": ", result.Error)
+	}
+	// Preserve existing behaviour: saving while the core is stopped asks the
+	// start path to bring it up (maintenance and cooldown still apply).
+	if corePtr != nil && !corePtr.IsRunning() {
+		if startErr := s.StartCore(); startErr != nil {
+			logger.Warning("unable to start core after save: ", startErr)
+		}
+	}
 	return objs, nil
 }
 
@@ -601,16 +692,16 @@ func (s *ConfigService) CheckChanges(lu string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if LastUpdate == 0 {
+	if atomic.LoadInt64(&LastUpdate) == 0 {
 		db := database.GetDB()
 		var count int64
 		err := db.Model(model.Changes{}).Where("date_time > ?", intLu).Count(&count).Error
 		if err == nil {
-			LastUpdate = time.Now().Unix()
+			atomic.StoreInt64(&LastUpdate, time.Now().Unix())
 		}
 		return count > 0, err
 	}
-	return LastUpdate > intLu, nil
+	return atomic.LoadInt64(&LastUpdate) > intLu, nil
 }
 
 func (s *ConfigService) GetChanges(actor string, chngKey string, count string) []model.Changes {

@@ -63,6 +63,7 @@ func (o *OutboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 
 func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 	var err error
+	plan := coreApplyPlanFrom(tx)
 
 	switch act {
 	case "new", "edit":
@@ -114,7 +115,7 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
-		if corePtr != nil && corePtr.IsRunning() {
+		if plan == nil && corePtr != nil && corePtr.IsRunning() {
 			configData, err := outbound.MarshalJSON()
 			if err != nil {
 				return err
@@ -134,6 +135,9 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		err = tx.Save(&outbound).Error
 		if err != nil {
 			return err
+		}
+		if plan != nil {
+			plan.addOutboundUpsert(outbound.Id, oldTag)
 		}
 	case "del":
 		var tag string
@@ -164,7 +168,9 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 				return err
 			}
 		}
-		if corePtr != nil && corePtr.IsRunning() {
+		if plan != nil {
+			plan.addOutboundDelete(tag)
+		} else if corePtr != nil && corePtr.IsRunning() {
 			err = corePtr.RemoveOutbound(tag)
 			if err != nil && err != os.ErrInvalid {
 				return err
