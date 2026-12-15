@@ -983,6 +983,30 @@ func TestSchemaCompatPGOlderTargetSchemaRestoreRefused(t *testing.T) {
 	}
 }
 
+func backupBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func splitBackupPayload(t *testing.T, data []byte) (header []byte, payload []byte) {
+	t.Helper()
+	first := bytes.IndexByte(data, '\n')
+	if first < 0 {
+		t.Fatal("invalid backup header")
+	}
+	rest := data[first+1:]
+	second := bytes.IndexByte(rest, '\n')
+	if second < 0 {
+		t.Fatal("invalid backup manifest")
+	}
+	cut := first + 1 + second + 1
+	return data[:cut], data[cut:]
+}
+
 func TestSchemaCompatExclusionPolicyAndWriteSide(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		if err := database.InitDB(config.GetDBPath()); err != nil {
@@ -1140,5 +1164,122 @@ func TestSchemaCompatExclusionPolicyAndWriteSide(t *testing.T) {
 				t.Fatalf("excluded legacy changes target row lost: %d", targetKeep)
 			}
 		})
+	})
+}
+
+func TestSchemaCompatRestoreTOCTOUAfterValidation(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		defer closeDB(t)
+		db := database.GetDB()
+		seedLegacySourceData(t, db, false)
+		if err := db.Model(&model.Client{}).Where("id = ?", 42).Update("remark", "state-A").Error; err != nil {
+			t.Fatal(err)
+		}
+		backupA, _ := writeSuibakToFile(t, "")
+		if err := db.Model(&model.Client{}).Where("id = ?", 42).Update("remark", "state-B").Error; err != nil {
+			t.Fatal(err)
+		}
+		backupB, _ := writeSuibakToFile(t, "")
+		legacyA := filterBackup(t, backupA, layout16Tables, nil, "")
+		legacyB := filterBackup(t, backupB, layout16Tables, nil, "")
+
+		// Put target into a recognizable state with idempotency + auto sequence.
+		if err := db.Where("1 = 1").Delete(&model.Client{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		marker := &model.Client{Name: "target-before-restore", Enable: true, Remark: "target", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+		if err := db.Create(marker).Error; err != nil {
+			t.Fatal(err)
+		}
+		markerID := marker.Id
+		if err := db.Create(&model.ClientIdempotency{ActorId: 1, IdemKey: "target-stale", RequestHash: "h", Kind: "batch", Result: "{}"}).Error; err != nil {
+			t.Fatal(err)
+		}
+		assertTargetUnchanged := func(t *testing.T) {
+			t.Helper()
+			var got model.Client
+			if err := db.Where("id = ?", markerID).First(&got).Error; err != nil || got.Name != "target-before-restore" || got.Remark != "target" {
+				t.Fatalf("target changed after rejected TOCTOU restore: %+v %v", got, err)
+			}
+			var idem int64
+			db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", "target-stale").Count(&idem)
+			if idem != 1 {
+				t.Fatalf("target idempotency changed after rejected restore: %d", idem)
+			}
+			next := &model.Client{Name: "after-toctou-failure", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+			if err := db.Create(next).Error; err != nil {
+				t.Fatal(err)
+			}
+			if next.Id <= markerID {
+				t.Fatalf("target sequence changed after rejected restore: %d <= %d", next.Id, markerID)
+			}
+			if err := db.Delete(next).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for _, tc := range []struct {
+			name     string
+			original string
+			swapWith string
+			old      bool
+			want     string
+		}{
+			{"current-swap-valid-b", backupA, backupB, false, "changed after confirmation"},
+			{"current-payload-rewrite-same-manifest", backupA, "", false, "backup payload"},
+			{"legacy-swap-valid-b", legacyA, legacyB, true, "changed after confirmation"},
+			{"legacy-payload-rewrite-same-manifest", legacyA, "", true, "backup payload"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "restore-target.suibak")
+				dataA := backupBytes(t, tc.original)
+				if tc.swapWith != "" {
+					if err := os.WriteFile(path, dataA, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					swapBytes := backupBytes(t, tc.swapWith)
+					database.RestoreBeforeOpenHook = func(p string) {
+						if filepath.Clean(p) == filepath.Clean(path) {
+							_ = os.WriteFile(path, swapBytes, 0o600)
+						}
+					}
+				} else {
+					// Keep A's manifest header but replace payload with B's
+					// same-layout payload (or a flipped byte if lengths differ).
+					var refB string
+					if tc.old {
+						refB = legacyB
+					} else {
+						refB = backupB
+					}
+					headerA, payloadA := splitBackupPayload(t, dataA)
+					_, payloadB := splitBackupPayload(t, backupBytes(t, refB))
+					tamperedPayload := append([]byte(nil), payloadB...)
+					if len(tamperedPayload) != len(payloadA) {
+						tamperedPayload = append([]byte(nil), payloadA...)
+						tamperedPayload[len(tamperedPayload)-1] ^= 0x55
+					}
+					tampered := append(append([]byte(nil), headerA...), tamperedPayload...)
+					if err := os.WriteFile(path, tampered, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					database.RestoreBeforeOpenHook = func(p string) {
+						if filepath.Clean(p) == filepath.Clean(path) {
+							_ = os.WriteFile(path, tampered, 0o600)
+						}
+					}
+				}
+				defer func() { database.RestoreBeforeOpenHook = nil }()
+				_, err := database.RestoreBackup(path)
+				database.RestoreBeforeOpenHook = nil
+				if err == nil || !strings.Contains(err.Error(), tc.want) && !strings.Contains(err.Error(), "corrupt") && !strings.Contains(err.Error(), "checksum") && !strings.Contains(err.Error(), "size") {
+					t.Fatalf("TOCTOU %s restore err = %v, want %q", tc.name, err, tc.want)
+				}
+				assertTargetUnchanged(t)
+			})
+		}
 	})
 }

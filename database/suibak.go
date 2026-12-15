@@ -833,6 +833,11 @@ func quoteIdentifier(name string) string {
 // are blocked between the safety backup and the switch. Nil in production.
 var afterSafetyBackupHook func()
 
+// RestoreBeforeOpenHook is a test seam invoked immediately before a restore
+// reopens the backup file (after validation/confirmation), to inject a
+// post-validation file swap or payload rewrite in tests. Nil in production.
+var RestoreBeforeOpenHook func(path string)
+
 // MigrationCommitHook is a test seam for controlled cross-database migration:
 // it runs after all target validations but before the target transaction
 // commits, so an injected error proves rollback leaves source/target intact.
@@ -862,8 +867,6 @@ func RestoreBackup(path string) (RestoreResult, error) {
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	restorePath := path
-	restoreManifest := manifest
 	normPath, normManifest, cleanup, err := normalizeLegacyBackup(path, manifest, specs)
 	if err != nil {
 		return RestoreResult{Manifest: *manifest}, err
@@ -871,13 +874,11 @@ func RestoreBackup(path string) (RestoreResult, error) {
 	if cleanup != nil {
 		defer cleanup()
 	}
-	restorePath = normPath
-	restoreManifest = normManifest
-	safety, err := restoreBackupInTransaction(restorePath, restoreManifest)
+	safety, err := restoreBackupInTransaction(normPath, normManifest)
 	if err != nil {
-		return RestoreResult{Manifest: *restoreManifest, SafetyBackup: safety}, err
+		return RestoreResult{Manifest: *normManifest, SafetyBackup: safety}, err
 	}
-	return RestoreResult{Manifest: *restoreManifest, SafetyBackup: safety}, nil
+	return RestoreResult{Manifest: *normManifest, SafetyBackup: safety}, nil
 }
 
 func writeSafetyBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec) (string, error) {
@@ -945,11 +946,17 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		expected[t.Name] = t.Rows
 	}
 
-	f, _, payloadReader, err := openBackupPayload(path)
+	if RestoreBeforeOpenHook != nil {
+		RestoreBeforeOpenHook(path)
+	}
+	f, openedManifest, payloadReader, err := openBackupPayload(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	if manifest == nil || !reflect.DeepEqual(*openedManifest, *manifest) {
+		return "", errors.New("backup file changed after confirmation; refusing to restore")
+	}
 
 	tx := db.Begin()
 	if tx.Error != nil {
@@ -1040,7 +1047,10 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		}
 	}
 
-	gz, err := gzip.NewReader(payloadReader)
+	counting := &countingReader{r: payloadReader}
+	hasher := sha256.New()
+	tee := io.TeeReader(counting, hasher)
+	gz, err := gzip.NewReader(tee)
 	if err != nil {
 		return safetyPath, fmt.Errorf("backup payload is corrupt: %w", err)
 	}
@@ -1080,6 +1090,15 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 	}
 	if err := gz.Close(); err != nil {
 		return safetyPath, fmt.Errorf("backup payload is corrupt: %w", err)
+	}
+	if _, err := io.Copy(io.Discard, tee); err != nil {
+		return safetyPath, fmt.Errorf("backup payload is corrupt: %w", err)
+	}
+	if counting.n != manifest.PayloadBytes {
+		return safetyPath, fmt.Errorf("backup payload size %d does not match confirmed manifest %d; backup file changed after confirmation", counting.n, manifest.PayloadBytes)
+	}
+	if hex.EncodeToString(hasher.Sum(nil)) != manifest.PayloadSHA256 {
+		return safetyPath, errors.New("backup payload checksum does not match confirmed manifest; backup file changed after confirmation")
 	}
 	for name, want := range expected {
 		if imported[name] != want {
