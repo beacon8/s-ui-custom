@@ -23,6 +23,7 @@ import (
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/bufio/deadline"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/time/rate"
@@ -1134,12 +1135,269 @@ func (t *SessionTracker) leave(session *Session) {
 	t.removeSessionLocked(session)
 }
 
+// cachedStreamConn owns the initial sniff buffers detached from one or more
+// upstream bufio.CachedConn wrappers before any copy goroutine starts. The
+// upstream CachedConn mutates a plain buffer field in both Read and Close,
+// which races session close (reboot/kick/apply) against connectionCopy reads.
+// The mutex here protects only bounded memory copies (never blocking network
+// I/O or the underlying Close), so Close can still interrupt a blocked Read.
+type cachedStreamConn struct {
+	net.Conn
+	mu          sync.Mutex
+	buffers     []*buf.Buffer
+	hasBuffered atomic.Bool
+}
+
+var _ N.ExtendedConn = (*cachedStreamConn)(nil)
+
+// absorbCachedStreamBuffers walks the conn/upstream wrapper chain without
+// touching any in-flight I/O (called before copy goroutines start) and claims
+// every CachedConn's initial buffer in stream order.
+func absorbCachedStreamBuffers(conn net.Conn) []*buf.Buffer {
+	var buffers []*buf.Buffer
+	current := any(conn)
+	for depth := 0; depth < 64 && current != nil; depth++ {
+		// deadline.Conn may still have a sniff timeout pipeRead goroutine
+		// reading below it; never detach buffers under that boundary.
+		switch current.(type) {
+		case *deadline.Conn, *deadline.SerialConn:
+			return buffers
+		}
+		if cached, ok := current.(*bufio.CachedConn); ok {
+			if buffer := cached.ReadCached(); buffer != nil {
+				if buffer.Len() > 0 {
+					buffers = append(buffers, buffer)
+				} else {
+					buffer.Release()
+				}
+			}
+		}
+		var next any
+		if upstream, ok := current.(interface{ Upstream() any }); ok {
+			next = upstream.Upstream()
+		} else if upstream, ok := current.(N.WithUpstreamReader); ok {
+			next = upstream.UpstreamReader()
+		}
+		if next == nil {
+			break
+		}
+		current = next
+	}
+	return buffers
+}
+
+func wrapCachedStreamConn(conn net.Conn, buffers []*buf.Buffer) net.Conn {
+	if len(buffers) == 0 {
+		return conn
+	}
+	c := &cachedStreamConn{Conn: conn, buffers: buffers}
+	c.hasBuffered.Store(true)
+	return c
+}
+
+func (c *cachedStreamConn) popBufferLocked() *buf.Buffer {
+	for len(c.buffers) > 0 {
+		buffer := c.buffers[0]
+		c.buffers = c.buffers[1:]
+		c.hasBuffered.Store(len(c.buffers) > 0)
+		if buffer.Len() > 0 {
+			return buffer
+		}
+		buffer.Release()
+	}
+	return nil
+}
+
+func (c *cachedStreamConn) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		c.mu.Lock()
+		if len(c.buffers) == 0 {
+			c.mu.Unlock()
+			return c.Conn.Read(p)
+		}
+		buffer := c.buffers[0]
+		if buffer.Len() == 0 {
+			c.buffers = c.buffers[1:]
+			c.hasBuffered.Store(len(c.buffers) > 0)
+			c.mu.Unlock()
+			buffer.Release()
+			continue
+		}
+		n, err := buffer.Read(p)
+		exhausted := buffer.Len() == 0
+		if exhausted {
+			c.buffers = c.buffers[1:]
+			c.hasBuffered.Store(len(c.buffers) > 0)
+		}
+		c.mu.Unlock()
+		if exhausted {
+			buffer.Release()
+		}
+		if n > 0 {
+			return n, nil
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return n, err
+		}
+	}
+}
+
+func (c *cachedStreamConn) ReadBuffer(buffer *buf.Buffer) error {
+	for {
+		c.mu.Lock()
+		if len(c.buffers) == 0 {
+			c.mu.Unlock()
+			if reader, ok := c.Conn.(N.ExtendedReader); ok {
+				return reader.ReadBuffer(buffer)
+			}
+			p := buffer.FreeBytes()
+			if len(p) == 0 {
+				return nil
+			}
+			n, err := c.Conn.Read(p)
+			if n > 0 {
+				oldLen := buffer.Len()
+				buffer.Truncate(oldLen + n)
+			}
+			if n > 0 && errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		bufferHead := c.buffers[0]
+		if bufferHead.Len() == 0 {
+			c.buffers = c.buffers[1:]
+			c.hasBuffered.Store(len(c.buffers) > 0)
+			c.mu.Unlock()
+			bufferHead.Release()
+			continue
+		}
+		p := buffer.FreeBytes()
+		if len(p) == 0 {
+			c.mu.Unlock()
+			return nil
+		}
+		n, err := bufferHead.Read(p)
+		exhausted := bufferHead.Len() == 0
+		if exhausted {
+			c.buffers = c.buffers[1:]
+			c.hasBuffered.Store(len(c.buffers) > 0)
+		}
+		c.mu.Unlock()
+		if exhausted {
+			bufferHead.Release()
+		}
+		if n > 0 {
+			oldLen := buffer.Len()
+			buffer.Truncate(oldLen + n)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return err
+			}
+			return nil
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+	}
+}
+
+func (c *cachedStreamConn) WriteBuffer(buffer *buf.Buffer) error {
+	if writer, ok := c.Conn.(N.ExtendedWriter); ok {
+		return writer.WriteBuffer(buffer)
+	}
+	data := buffer.Bytes()
+	buffer.Release()
+	_, err := c.Conn.Write(data)
+	return err
+}
+
+func (c *cachedStreamConn) ReadCached() *buf.Buffer {
+	c.mu.Lock()
+	buffer := c.popBufferLocked()
+	c.mu.Unlock()
+	return buffer
+}
+
+func (c *cachedStreamConn) WriteTo(w io.Writer) (int64, error) {
+	c.mu.Lock()
+	buffers := c.buffers
+	c.buffers = nil
+	c.hasBuffered.Store(false)
+	c.mu.Unlock()
+	var written int64
+	for i, buffer := range buffers {
+		if buffer.Len() > 0 {
+			n, err := w.Write(buffer.Bytes())
+			written += int64(n)
+			if err != nil {
+				for _, rest := range buffers[i:] {
+					rest.Release()
+				}
+				return written, err
+			}
+			if n != buffer.Len() {
+				for _, rest := range buffers[i:] {
+					rest.Release()
+				}
+				return written, io.ErrShortWrite
+			}
+		}
+		buffer.Release()
+	}
+	if wt, ok := c.Conn.(io.WriterTo); ok {
+		n, err := wt.WriteTo(w)
+		return written + n, err
+	}
+	n, err := bufio.Copy(w, c.Conn)
+	return written + n, err
+}
+
+func (c *cachedStreamConn) ReadFrom(r io.Reader) (int64, error) {
+	return bufio.Copy(c.Conn, r)
+}
+
+func (c *cachedStreamConn) Close() error {
+	c.mu.Lock()
+	buffers := c.buffers
+	c.buffers = nil
+	c.hasBuffered.Store(false)
+	c.mu.Unlock()
+	for _, buffer := range buffers {
+		buffer.Release()
+	}
+	return c.Conn.Close()
+}
+
+func (c *cachedStreamConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *cachedStreamConn) ReaderReplaceable() bool {
+	return !c.hasBuffered.Load()
+}
+
+func (c *cachedStreamConn) WriterReplaceable() bool {
+	return true
+}
+
+func (c *cachedStreamConn) UpstreamReader() any {
+	return c.Conn
+}
+
+func (c *cachedStreamConn) UpstreamWriter() any {
+	return c.Conn
+}
+
 func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
 	session, readCounter, writeCounter := t.newSessionWithContext(ctx, metadata, matchedRule, matchOutbound, N.NetworkTCP)
 	if session == nil {
 		_ = conn.Close()
 		return conn
 	}
+	conn = wrapCachedStreamConn(conn, absorbCachedStreamBuffers(conn))
 	var cancel context.CancelFunc
 	extended := bufio.NewExtendedConn(conn)
 	if session.rate != nil {
