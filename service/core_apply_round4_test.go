@@ -776,12 +776,13 @@ func TestCoreApplyAuthGenerationUpdateFailureFallbackAndRetry(t *testing.T) {
 		_, inbound, port := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
 		echoPort := iv306aStartEcho(t)
 		const (
-			uuid1 = "1f1f1f1f-1f1f-41f1-81f1-1f1f1f1f1f11"
-			uuid2 = "1f1f1f1f-1f1f-41f1-81f1-1f1f1f1f1f12"
-			uuidB = "1f1f1f1f-1f1f-41f1-81f1-1f1f1f1f1f13"
+			uuid1  = "1f1f1f1f-1f1f-41f1-81f1-1f1f1f1f1f11"
+			uuid2  = "1f1f1f1f-1f1f-41f1-81f1-1f1f1f1f1f12"
+			uuidB  = "1f1f1f1f-1f1f-41f1-81f1-1f1f1f1f1f13"
+			uuidB2 = "1f1f1f1f-1f1f-41f1-81f1-1f1f1f1f1f14"
 		)
 		alice := saveVLESSClientMany(t, "alice-updfail", uuid1, []uint{inbound.Id})
-		saveVLESSClientMany(t, "bob-updfail", uuidB, []uint{inbound.Id})
+		bob := saveVLESSClientMany(t, "bob-updfail", uuidB, []uint{inbound.Id})
 		oldPort := startApplySmuxClient(t, port, uuid1)
 		bobPort := startApplySmuxClient(t, port, uuidB)
 		oldConn := iv306aOpenSocks(t, oldPort, echoPort)
@@ -822,12 +823,24 @@ func TestCoreApplyAuthGenerationUpdateFailureFallbackAndRetry(t *testing.T) {
 			_ = conn.Close()
 			t.Fatal("failed update/rebuild left inbound listener up")
 		}
-		oldAliveDuringFailure := probeConnExchange(oldConn, "old-during-failure")
-		bobAliveDuringFailure := probeConnExchange(bobConn, "bob-during-failure")
-		t.Logf("structural fallback failure: oldAlive=%v bobAlive=%v", oldAliveDuringFailure, bobAliveDuringFailure)
-		if !bobAliveDuringFailure {
+		// Hard assertions for structural fallback failure: old alice stream and
+		// old mux carrier must be unusable, and a fresh old-credential client
+		// must fail, while bob's existing carrier and long connection continue.
+		if probeConnExchange(oldConn, "old-during-failure") {
+			t.Fatal("old alice stream still answered during failed structural fallback")
+		}
+		if ok, _ := tryOpenSocks(t, oldPort, echoPort); ok {
+			t.Fatal("old alice mux opened a new stream during failed structural fallback")
+		}
+		freshOldDuringFailure := startApplySmuxClient(t, port, uuid1)
+		if ok, _ := tryOpenSocks(t, freshOldDuringFailure, echoPort); ok {
+			t.Fatal("old alice credential authenticated during failed structural fallback")
+		}
+		if !probeConnExchange(bobConn, "bob-during-failure") {
 			t.Fatal("unrelated bob long connection dropped during failed update fallback")
 		}
+		bobExtraDuringFailure := iv306aOpenSocks(t, bobPort, echoPort)
+		bobExtraDuringFailure.exchange(t, "bob-extra-during-failure")
 
 		coreApplyApplyHook = nil
 		retried, err := RetryCoreApply()
@@ -840,14 +853,61 @@ func TestCoreApplyAuthGenerationUpdateFailureFallbackAndRetry(t *testing.T) {
 		newPort := startApplySmuxClient(t, port, uuid2)
 		newConn := iv306aOpenSocks(t, newPort, echoPort)
 		newConn.exchange(t, "new-after-retry")
+		newConn2 := iv306aOpenSocks(t, newPort, echoPort)
+		newConn2.exchange(t, "new-after-retry-2")
 		freshOld := startApplySmuxClient(t, port, uuid1)
 		if ok, _ := tryOpenSocks(t, freshOld, echoPort); ok {
 			t.Fatal("old credential authenticated after structural fallback retry")
 		}
+		// Hard assertions after retry: the old stream/carrier stays dead even
+		// after the replacement inbound starts; bob's old carrier/connection
+		// survives and can still open new streams.
+		if probeConnExchange(oldConn, "old-after-retry") {
+			t.Fatal("old alice stream still answered after structural fallback retry")
+		}
+		if ok, _ := tryOpenSocks(t, oldPort, echoPort); ok {
+			t.Fatal("old alice mux opened a new stream after structural fallback retry")
+		}
+		if !probeConnExchange(bobConn, "bob-after-retry") {
+			t.Fatal("unrelated bob long connection dropped after structural fallback retry")
+		}
+		if probeConnExchange(bobExtraDuringFailure, "bob-extra-after-retry") == false {
+			// The extra stream was opened on bob's old carrier; it must remain.
+			t.Fatal("bob old-carrier stream dropped after structural fallback retry")
+		}
 		bobNew := iv306aOpenSocks(t, bobPort, echoPort)
 		bobNew.exchange(t, "bob-after-retry")
-		oldAliveAfterRetry := probeConnExchange(oldConn, "old-after-retry")
-		t.Logf("structural fallback retry: oldCarrierStillAlive=%v (see documented structural-rebuild boundary)", oldAliveAfterRetry)
+
+		// Next bob rotation on the rebuilt inbound must close bob's legacy old
+		// carrier/session through the shared registry and in-place revoke.
+		var bobRow model.Client
+		if err := database.GetDB().First(&bobRow, bob.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := saveClientEdit(t, bobRow, func(p map[string]any) {
+			p["uuid"] = uuidB2
+			p["config"] = map[string]any{"vless": map[string]any{"name": "bob-updfail", "uuid": uuidB2, "flow": ""}}
+		}); err != nil {
+			t.Fatalf("bob rotation after rebuild: %v", err)
+		}
+		state, result = latestCoreApplyState(t)
+		if result.State != "applied" || len(state.Pending) != 0 {
+			t.Fatalf("bob rotation state = %+v pending=%d", result, len(state.Pending))
+		}
+		if atomic.LoadInt32(&revokeResults) != 1 {
+			t.Fatalf("bob rotation in-place revoke results = %d, want 1", revokeResults)
+		}
+		exchangeOrClosed(t, bobConn, true, "bob-old-after-rotation")
+		exchangeOrClosed(t, bobNew, true, "bob-new-old-carrier-after-rotation")
+		exchangeOrClosed(t, bobExtraDuringFailure, true, "bob-extra-after-rotation")
+		if ok, _ := tryOpenSocks(t, bobPort, echoPort); ok {
+			t.Fatal("old bob mux opened a new stream after bob rotation")
+		}
+		bobNewPort := startApplySmuxClient(t, port, uuidB2)
+		bobNewConn := iv306aOpenSocks(t, bobNewPort, echoPort)
+		bobNewConn.exchange(t, "bob-new-cred")
+		newConn.exchange(t, "alice-after-bob-rotation")
+		newConn2.exchange(t, "alice-after-bob-rotation-2")
 	})
 }
 
@@ -932,11 +992,18 @@ func TestCoreApplyAuthGenerationStructuralRebuildDoesNotFakePerGeneration(t *tes
 	forEachBackend(t, func(t *testing.T) {
 		_, inbound, port := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
 		echoPort := iv306aStartEcho(t)
-		const uuid1 = "2b2b2b2b-2b2b-42b2-82b2-2b2b2b2b2b11"
+		const (
+			uuid1 = "2b2b2b2b-2b2b-42b2-82b2-2b2b2b2b2b11"
+			uuidB = "2b2b2b2b-2b2b-42b2-82b2-2b2b2b2b2b12"
+		)
 		alice := saveVLESSClientMany(t, "alice-struct", uuid1, []uint{inbound.Id})
+		saveVLESSClientMany(t, "bob-struct", uuidB, []uint{inbound.Id})
 		oldPort := startApplySmuxClient(t, port, uuid1)
+		bobPort := startApplySmuxClient(t, port, uuidB)
 		oldConn := iv306aOpenSocks(t, oldPort, echoPort)
+		bobConn := iv306aOpenSocks(t, bobPort, echoPort)
 		oldConn.exchange(t, "struct-init")
+		bobConn.exchange(t, "bob-struct-init")
 		iv306aWaitSession(t, corePtr, "alice-struct", uint64(alice.Id))
 		var revokeResultCalls int32
 		coreApplyRevokeResultHook = func(tag string, res core.InboundAuthRevokeResult) {
@@ -944,8 +1011,9 @@ func TestCoreApplyAuthGenerationStructuralRebuildDoesNotFakePerGeneration(t *tes
 				atomic.AddInt32(&revokeResultCalls, 1)
 			}
 		}
-		// Structural inbound edit uses RemoveInbound/AddInbound, not the
-		// in-place auth-generation path.
+		// Structural inbound edit uses the structural handover path, not the
+		// in-place RevokeInvalidInboundAuth receipt. Unchanged alice/bob tokens,
+		// existing carriers and new streams must survive the rebuild.
 		if _, err := (&ConfigService{}).Save("inbounds", "edit", inboundEditPayloadFor(t, inbound.Id), "", "admin", "panel.example"); err != nil {
 			t.Fatalf("structural inbound edit: %v", err)
 		}
@@ -954,9 +1022,16 @@ func TestCoreApplyAuthGenerationStructuralRebuildDoesNotFakePerGeneration(t *tes
 			t.Fatalf("structural edit state = %+v pending=%d", result, len(state.Pending))
 		}
 		if atomic.LoadInt32(&revokeResultCalls) != 0 {
-			t.Fatalf("structural rebuild faked per-generation revoke: %d", revokeResultCalls)
+			t.Fatalf("structural rebuild faked per-generation in-place revoke: %d", revokeResultCalls)
 		}
-		// Full config reload/restart also does not claim per-generation revoke.
+		oldConn.exchange(t, "alice-after-structural-edit")
+		bobConn.exchange(t, "bob-after-structural-edit")
+		aliceExtra := iv306aOpenSocks(t, oldPort, echoPort)
+		aliceExtra.exchange(t, "alice-new-stream-after-structural-edit")
+		bobExtra := iv306aOpenSocks(t, bobPort, echoPort)
+		bobExtra.exchange(t, "bob-new-stream-after-structural-edit")
+		// Full config reload/restart also does not claim per-generation in-place
+		// revoke; it stops the whole old box (all old connections end).
 		baseCfg, err := (&SettingService{}).GetConfig()
 		if err != nil {
 			t.Fatal(err)
@@ -971,5 +1046,13 @@ func TestCoreApplyAuthGenerationStructuralRebuildDoesNotFakePerGeneration(t *tes
 		if atomic.LoadInt32(&revokeResultCalls) != 0 {
 			t.Fatalf("full reload/restart faked per-generation revoke: %d", revokeResultCalls)
 		}
+		exchangeOrClosed(t, oldConn, true, "alice-after-full-reload")
+		exchangeOrClosed(t, bobConn, true, "bob-after-full-reload")
+		aliceNewPort := startApplySmuxClient(t, port, uuid1)
+		aliceNewConn := iv306aOpenSocks(t, aliceNewPort, echoPort)
+		aliceNewConn.exchange(t, "alice-after-full-reload-new")
+		bobNewPort := startApplySmuxClient(t, port, uuidB)
+		bobNewConn := iv306aOpenSocks(t, bobNewPort, echoPort)
+		bobNewConn.exchange(t, "bob-after-full-reload-new")
 	})
 }
