@@ -65,6 +65,10 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.RestorePreview(c)
 	case "restoreConfirm":
 		a.ApiService.RestoreConfirm(c)
+	case "databaseBackupNow":
+		a.ApiService.BackupNow(c)
+	case "databaseScheduleSave":
+		a.ApiService.SaveBackupSchedule(c)
 	case "addToken":
 		a.ApiService.AddToken(c, loginUser)
 		a.apiv2.ReloadTokens()
@@ -148,6 +152,10 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.ApiService.CheckUpdate(c)
 	case "getdb":
 		a.ApiService.GetDb(c)
+	case "databaseAdmin":
+		a.ApiService.GetDatabaseAdmin(c)
+	case "databaseBackupDownload":
+		a.ApiService.DownloadManagedBackup(c)
 	case "tokens":
 		a.ApiService.GetTokens(c, GetLoginUser(c))
 	case "singbox-config":

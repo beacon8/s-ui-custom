@@ -10,6 +10,7 @@ import (
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
+	"github.com/alireza0/s-ui/service"
 	"github.com/alireza0/s-ui/util/common"
 
 	"github.com/gin-gonic/gin"
@@ -79,6 +80,9 @@ type restorePreviewResponse struct {
 // returns its manifest/scope without touching the live database. The caller
 // confirms with RestoreConfirm using the returned upload id.
 func (a *ApiService) RestorePreview(c *gin.Context) {
+	if _, ok := requireDatabaseAdmin(c); !ok {
+		return
+	}
 	file, _, err := c.Request.FormFile("backup")
 	if err != nil {
 		jsonMsg(c, "", common.NewError("missing backup file"))
@@ -155,6 +159,9 @@ func (a *ApiService) RestorePreview(c *gin.Context) {
 // RestoreConfirm restores the previously previewed upload after writing a
 // safety backup, inside one transaction with staging tables.
 func (a *ApiService) RestoreConfirm(c *gin.Context) {
+	if _, ok := requireDatabaseAdmin(c); !ok {
+		return
+	}
 	uploadID := c.PostForm("uploadId")
 	if uploadID == "" {
 		var body struct {
@@ -167,25 +174,29 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		jsonMsg(c, "", common.NewError("missing uploadId"))
 		return
 	}
-	cleanupPendingRestores()
-	pendingRestoreMu.Lock()
-	pending, ok := pendingRestores[uploadID]
-	if ok {
-		if pending.timer != nil {
-			pending.timer.Stop()
+	var result database.RestoreResult
+	err := service.WithDatabaseOperation(func() error {
+		cleanupPendingRestores()
+		pendingRestoreMu.Lock()
+		pending, ok := pendingRestores[uploadID]
+		if ok {
+			if pending.timer != nil {
+				pending.timer.Stop()
+			}
+			delete(pendingRestores, uploadID)
 		}
-		delete(pendingRestores, uploadID)
-	}
-	pendingRestoreMu.Unlock()
-	if !ok {
-		jsonMsg(c, "", common.NewError("unknown or expired restore upload"))
-		return
-	}
-	defer os.Remove(pending.path)
+		pendingRestoreMu.Unlock()
+		if !ok {
+			return common.NewError("unknown or expired restore upload")
+		}
+		defer os.Remove(pending.path)
 
-	result, err := database.RestoreBackup(pending.path)
+		restored, restoreErr := database.RestoreBackup(pending.path)
+		result = restored
+		return restoreErr
+	})
 	if err != nil {
-		jsonMsg(c, "", err)
+		databaseAdminError(c, err)
 		return
 	}
 	_ = triggerRestart()
