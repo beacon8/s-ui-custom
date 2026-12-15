@@ -701,11 +701,18 @@ func TestSubscription02CGroupColdHotSQLAndUsageOnBothBackends(t *testing.T) {
 				t.Fatalf("size %d SQL not bounded: group cold=%d hot=%d personal cold=%d hot=%d", size, sqlCold, sqlHot, sqlPersonalCold, sqlPersonalHot)
 			}
 		}
-		if groupColdSQL[1000] > groupColdSQL[10]+12 {
-			t.Fatalf("group SQL grows per member: size10=%d size1000=%d", groupColdSQL[10], groupColdSQL[1000])
+		// clients / client_inbounds / client_usage are the three ID-chunked reads
+		// (400 ids per chunk): 10 and 100 use one chunk, 1000 uses three -> +6 max.
+		chunks := func(n int) int64 { return int64((n + 399) / 400) }
+		allowedDelta := 3 * (chunks(1000) - chunks(10))
+		if delta := groupColdSQL[1000] - groupColdSQL[10]; delta > allowedDelta {
+			t.Fatalf("group SQL delta=%d exceeds chunked reads delta=%d: size10=%d size1000=%d", delta, allowedDelta, groupColdSQL[10], groupColdSQL[1000])
 		}
-		if personalColdSQL[1000] > personalColdSQL[10]+2 {
-			t.Fatalf("personal SQL grows with group size: size10=%d size1000=%d", personalColdSQL[10], personalColdSQL[1000])
+		if groupColdSQL[100] != groupColdSQL[10] {
+			t.Fatalf("10/100 groups should share one-chunk SQL: size10=%d size100=%d", groupColdSQL[10], groupColdSQL[100])
+		}
+		if personalColdSQL[1000] != personalColdSQL[10] || personalColdSQL[100] != personalColdSQL[10] {
+			t.Fatalf("personal SQL changed with group size: 10=%d 100=%d 1000=%d", personalColdSQL[10], personalColdSQL[100], personalColdSQL[1000])
 		}
 	})
 }

@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -123,6 +124,22 @@ type SubscriptionLink struct {
 	Uri    string `json:"uri"`
 }
 
+// SubscriptionClientExpired applies the same expiry rule as the deplete job
+// (expiry > 0 AND expiry < now). Zero/permanent accounts, delay-start accounts
+// whose countdown has not begun, and expiry == now remain valid.
+func SubscriptionClientExpired(client *model.Client, now int64) bool {
+	if client == nil || client.DelayStart {
+		return false
+	}
+	return client.Expiry > 0 && client.Expiry < now
+}
+
+// SubscriptionClientAvailable reports whether a client may receive a
+// subscription response at now (enabled filtering happens in the projection).
+func SubscriptionClientAvailable(client *model.Client, now int64) bool {
+	return client != nil && !SubscriptionClientExpired(client, now)
+}
+
 // SubscriptionBatchData is the immutable per-request snapshot consumed by the
 // subscription renderers. Clients and enabled inbounds come from data's single
 // LoadSubscriptionClientProjection batch per member order; legacy clients.links
@@ -135,6 +152,7 @@ type SubscriptionBatchData struct {
 	InboundsByClient map[uint][]*model.Inbound
 	RelayByInbound   map[uint][]RelayEntry
 	Settings         *SubscriptionSettingsSnapshot
+	ExpiredClients   int
 }
 
 func newSubscriptionBatchData() *SubscriptionBatchData {
@@ -149,6 +167,12 @@ func newSubscriptionBatchData() *SubscriptionBatchData {
 // clients + ordered enabled inbounds with TLS), relay bindings/plans and the
 // settings snapshot. No legacy clients.inbounds JSON is parsed.
 func LoadSubscriptionGroupBatch(db *gorm.DB, group *model.SubscriptionGroup) (*SubscriptionBatchData, error) {
+	return LoadSubscriptionGroupBatchAt(db, group, time.Now().Unix())
+}
+
+// LoadSubscriptionGroupBatchAt assembles the group at a caller-supplied clock,
+// dropping expired clients in memory before rendering/cache-key creation.
+func LoadSubscriptionGroupBatchAt(db *gorm.DB, group *model.SubscriptionGroup, now int64) (*SubscriptionBatchData, error) {
 	if db == nil {
 		db = database.GetDB()
 	}
@@ -170,7 +194,15 @@ func LoadSubscriptionGroupBatch(db *gorm.DB, group *model.SubscriptionGroup) (*S
 	if err != nil {
 		return nil, err
 	}
-	if err := data.fill(db, projections, group.Id); err != nil {
+	available := make([]SubscriptionClientProjection, 0, len(projections))
+	for _, projection := range projections {
+		if projection.Client != nil && SubscriptionClientExpired(projection.Client, now) {
+			data.ExpiredClients++
+			continue
+		}
+		available = append(available, projection)
+	}
+	if err := data.fill(db, available, group.Id); err != nil {
 		return nil, err
 	}
 	return data, nil
@@ -180,6 +212,12 @@ func LoadSubscriptionGroupBatch(db *gorm.DB, group *model.SubscriptionGroup) (*S
 // must already have authenticated member access; LoadSubscriptionClientProjection
 // additionally filters disabled/missing clients.
 func LoadSubscriptionMemberBatch(db *gorm.DB, member *model.SubscriptionMember) (*SubscriptionBatchData, error) {
+	return LoadSubscriptionMemberBatchAt(db, member, time.Now().Unix())
+}
+
+// LoadSubscriptionMemberBatchAt enforces the same expiry rule as the group
+// projection before any render cache lookup.
+func LoadSubscriptionMemberBatchAt(db *gorm.DB, member *model.SubscriptionMember, now int64) (*SubscriptionBatchData, error) {
 	if db == nil {
 		db = database.GetDB()
 	}
@@ -191,6 +229,9 @@ func LoadSubscriptionMemberBatch(db *gorm.DB, member *model.SubscriptionMember) 
 		return nil, err
 	}
 	if len(projections) != 1 || projections[0].Client == nil || projections[0].Client.Id != member.ClientId {
+		return nil, common.NewError("subscription not found")
+	}
+	if SubscriptionClientExpired(projections[0].Client, now) {
 		return nil, common.NewError("subscription not found")
 	}
 	data := newSubscriptionBatchData()

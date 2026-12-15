@@ -284,8 +284,16 @@ func TestSubscriptionBatchMatrixOnBothBackends(t *testing.T) {
 				t.Fatalf("size %d cache did not record miss/hit: %+v", size, after)
 			}
 		}
-		if groupSQLBySize[1000] > groupSQLBySize[10]+10 || groupSQLBySize[1000] > 30 {
-			t.Fatalf("group SQL grows per member instead of per batch: 10=%d 1000=%d", groupSQLBySize[10], groupSQLBySize[1000])
+		// Exactly three ID-batched reads are chunked at 400 ids:
+		// clients, client_inbounds and client_usage. 10/100 use one chunk each,
+		// 1000 uses ceil(1000/400)=3 chunks, so the allowed delta is 3*(3-1)=6.
+		chunks := func(n int64) int64 { return (n + 399) / 400 }
+		allowedDelta := int64(3) * (chunks(1000) - chunks(10))
+		if delta := groupSQLBySize[1000] - groupSQLBySize[10]; delta > allowedDelta {
+			t.Fatalf("group SQL delta=%d exceeds 3 chunked ID reads delta=%d: 10=%d 1000=%d", delta, allowedDelta, groupSQLBySize[10], groupSQLBySize[1000])
+		}
+		if groupSQLBySize[100] != groupSQLBySize[10] {
+			t.Fatalf("100/10 member groups should use the same one-chunk reads: 10=%d 100=%d", groupSQLBySize[10], groupSQLBySize[100])
 		}
 		clearSubscriptionCacheForTest()
 	})

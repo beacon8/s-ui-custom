@@ -17,6 +17,44 @@ import (
 	"github.com/alireza0/s-ui/util"
 )
 
+// subscriptionClock drives request-time expiry checks, expiry labels and the
+// cache key's day bucket. Tests swap it to cross an expiry boundary without
+// waiting, editing the DB row, or clearing the render cache. Cache TTL still
+// uses wall-clock time.
+type subscriptionClockState struct {
+	mu sync.RWMutex
+	fn func() time.Time
+}
+
+var subscriptionClock = subscriptionClockState{fn: time.Now}
+
+func subscriptionNow() time.Time {
+	subscriptionClock.mu.RLock()
+	fn := subscriptionClock.fn
+	subscriptionClock.mu.RUnlock()
+	return fn()
+}
+
+func subscriptionNowUnix() int64 {
+	return subscriptionNow().Unix()
+}
+
+func swapSubscriptionClock(fn func() time.Time) func() {
+	subscriptionClock.mu.Lock()
+	previous := subscriptionClock.fn
+	if fn == nil {
+		subscriptionClock.fn = time.Now
+	} else {
+		subscriptionClock.fn = fn
+	}
+	subscriptionClock.mu.Unlock()
+	return func() {
+		subscriptionClock.mu.Lock()
+		subscriptionClock.fn = previous
+		subscriptionClock.mu.Unlock()
+	}
+}
+
 // subscriptionRenderEnv carries per-request state shared by one render:
 // settings read once, external subscription fetches coalesced per URL, and the
 // batch dependency snapshot. Exported service signatures stay unchanged by
@@ -246,7 +284,7 @@ type subscriptionCacheClient struct {
 // generated local links, preserved external links, configured domain and
 // settings. The day bucket guards the expiry-days suffix when subShowInfo is
 // enabled.
-func subscriptionRenderKey(scope, format string, snapshot *subscriptionRenderSnapshot) string {
+func subscriptionRenderKey(scope, format string, snapshot *subscriptionRenderSnapshot, now int64) string {
 	hash := sha256.New()
 	writePart := func(label string, data []byte) {
 		var header [8]byte
@@ -260,7 +298,7 @@ func subscriptionRenderKey(scope, format string, snapshot *subscriptionRenderSna
 	writeString("cache-version", "subs-render-v3")
 	writeString("scope", scope)
 	writeString("format", format)
-	writeString("day", strconv.FormatInt(time.Now().Unix()/86400, 10))
+	writeString("day", strconv.FormatInt(now/86400, 10))
 	if snapshot == nil {
 		return hex.EncodeToString(hash.Sum(nil))
 	}
@@ -332,7 +370,14 @@ func (s *GroupSubService) loadGroupViewBatch(subID, token string) (*service.Subs
 	if err != nil || group.Revoked {
 		return nil, fmt.Errorf("subscription not found")
 	}
-	return service.LoadSubscriptionGroupBatch(database.GetDB(), group)
+	batch, err := service.LoadSubscriptionGroupBatchAt(database.GetDB(), group, subscriptionNowUnix())
+	if err != nil {
+		return nil, err
+	}
+	if len(batch.Clients) == 0 && batch.ExpiredClients > 0 {
+		return nil, fmt.Errorf("subscription not found")
+	}
+	return batch, nil
 }
 
 func loadMemberViewBatch(subID, token string) (*service.SubscriptionBatchData, error) {
@@ -340,5 +385,5 @@ func loadMemberViewBatch(subID, token string) (*service.SubscriptionBatchData, e
 	if err != nil || member.Revoked {
 		return nil, fmt.Errorf("subscription not found")
 	}
-	return service.LoadSubscriptionMemberBatch(database.GetDB(), member)
+	return service.LoadSubscriptionMemberBatchAt(database.GetDB(), member, subscriptionNowUnix())
 }

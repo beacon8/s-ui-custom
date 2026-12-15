@@ -176,6 +176,9 @@ func (j *JsonService) getData(subId string) (*model.Client, []*model.Inbound, er
 	if legacySubscriptionBlocked(client) {
 		return nil, nil, common.NewError("this client uses a protected subscription link")
 	}
+	if service.SubscriptionClientExpired(client, subscriptionNowUnix()) {
+		return nil, nil, common.NewError("this client subscription has expired")
+	}
 	// JSON/Clash only consume external/sub links from client.Links; strip any
 	// residual legacy local entries and rely on the ordered relation projection
 	// for outbounds.
