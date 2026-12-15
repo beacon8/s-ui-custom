@@ -135,6 +135,7 @@ type targetState struct {
 	Fingerprint        string
 	ContentFingerprint string
 	FileIdentity       string
+	PGIdentity         string
 	SafeDir            string
 	PresentTables      []string
 }
@@ -215,6 +216,17 @@ type migrationConfirmState struct {
 	ConsumedAt  int64  `json:"consumedAt,omitempty"`
 }
 
+const migrationStateRetention = 24 * time.Hour
+const migrationStateExpiredGrace = time.Hour
+
+func stateDirOwnerOK(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	return int(st.Uid) == os.Getuid()
+}
+
 func resolveMigrationStateDir(dir string) (string, error) {
 	if strings.TrimSpace(dir) == "" {
 		dir = os.Getenv("SUI_MIGRATE_STATE_DIR")
@@ -227,13 +239,100 @@ func resolveMigrationStateDir(dir string) (string, error) {
 		return "", err
 	}
 	abs = filepath.Clean(abs)
-	if err := os.MkdirAll(abs, 0o700); err != nil {
-		return "", fmt.Errorf("preparing migration confirmation state directory: %w", err)
+	info, err := os.Lstat(abs)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", fmt.Errorf("migration state directory %q must be a real directory, not a symlink or file", abs)
+		}
+		if !stateDirOwnerOK(info) {
+			return "", fmt.Errorf("migration state directory %q is not owned by the current user", abs)
+		}
+		if info.Mode().Perm() != 0o700 {
+			return "", fmt.Errorf("migration state directory %q has mode %o; it must already be private 0700 (refusing to chmod operator directories)", abs, info.Mode().Perm())
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.MkdirAll(abs, 0o700); err != nil {
+			return "", fmt.Errorf("creating migration confirmation state directory: %w", err)
+		}
+		info, err = os.Lstat(abs)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !stateDirOwnerOK(info) || info.Mode().Perm() != 0o700 {
+			return "", fmt.Errorf("created migration state directory %q is not a private 0700 directory owned by the current user", abs)
+		}
+	} else {
+		return "", fmt.Errorf("cannot inspect migration state directory %q: %w", abs, err)
 	}
-	if err := os.Chmod(abs, 0o700); err != nil {
-		return "", fmt.Errorf("restricting migration confirmation state directory: %w", err)
+	if err := pruneMigrationStateDir(abs, time.Now().Unix()); err != nil {
+		return "", err
 	}
 	return abs, nil
+}
+
+func validStateFileName(name string) bool {
+	if !strings.HasSuffix(name, ".json") {
+		return false
+	}
+	id := strings.TrimSuffix(name, ".json")
+	if len(id) < 16 || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// pruneMigrationStateDir removes only our own state files that are expired
+// (pending) or consumed long enough ago; active/pending/unrelated files and
+// locks are never touched.
+func pruneMigrationStateDir(stateDir string, now int64) error {
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		return fmt.Errorf("reading migration state directory: %w", err)
+	}
+	retention := int64(migrationStateRetention / time.Second)
+	grace := int64(migrationStateExpiredGrace / time.Second)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !validStateFileName(name) {
+			continue
+		}
+		path := filepath.Join(stateDir, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !stateDirOwnerOK(info) {
+			// Do not touch unsafe entries; reading a token using one will reject.
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil || len(raw) == 0 || len(raw) > 64*1024 {
+			continue
+		}
+		var st migrationConfirmState
+		if json.Unmarshal(raw, &st) != nil {
+			continue
+		}
+		switch st.Status {
+		case "pending":
+			if st.ExpiresAt > 0 && st.ExpiresAt < now-grace && info.ModTime().Unix() < now-grace {
+				_ = os.Remove(path)
+			}
+		case "consumed":
+			if (st.ConsumedAt > 0 && st.ConsumedAt < now-retention) || info.ModTime().Unix() < now-retention {
+				_ = os.Remove(path)
+			}
+		}
+	}
+	return nil
 }
 
 func randomTokenPart(n int) (string, error) {
@@ -282,6 +381,10 @@ func createMigrationConfirmState(stateDir, optionsHash, sourceHash, targetHash s
 		os.Remove(path)
 		return "", err
 	}
+	if err := syncDirectory(stateDir); err != nil {
+		os.Remove(path)
+		return "", err
+	}
 	return id + "." + secret, nil
 }
 
@@ -299,16 +402,48 @@ func stateFilePath(stateDir, token string) (string, string, error) {
 }
 
 func readMigrationConfirmState(path string) (*migrationConfirmState, error) {
-	raw, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, errors.New("migration confirmation token not found; run preflight again")
 		}
 		return nil, err
 	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, errors.New("migration confirmation state file is not a regular file")
+	}
+	if info.Mode().Perm() != 0o600 || !stateDirOwnerOK(info) {
+		return nil, errors.New("migration confirmation state file has unsafe permissions or owner")
+	}
+	if info.Size() <= 0 || info.Size() > 64*1024 {
+		return nil, errors.New("migration confirmation state file has invalid size")
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, errors.New("migration confirmation state file is unsafe or unreadable")
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 64*1024+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > 64*1024 {
+		return nil, errors.New("migration confirmation state file is too large")
+	}
 	var state migrationConfirmState
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return nil, errors.New("migration confirmation state is corrupt")
+	}
+	if len(state.TokenHash) != 64 || len(state.OptionsHash) != 64 || state.SourceHash == "" || state.TargetHash == "" || state.IssuedAt <= 0 || state.ExpiresAt < state.IssuedAt {
+		return nil, errors.New("migration confirmation state is malformed")
+	}
+	if _, err := hex.DecodeString(state.TokenHash); err != nil {
+		return nil, errors.New("migration confirmation state is malformed")
+	}
+	switch state.Status {
+	case "pending", "in_progress", "consumed":
+	default:
+		return nil, errors.New("migration confirmation state has invalid status")
 	}
 	return &state, nil
 }
@@ -318,7 +453,15 @@ func writeMigrationConfirmState(path string, state *migrationConfirmState) error
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".confirm-*.tmp")
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !stateDirOwnerOK(info) {
+			return errors.New("existing migration confirmation state file has unsafe type, permissions or owner")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".confirm-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -339,7 +482,10 @@ func writeMigrationConfirmState(path string, state *migrationConfirmState) error
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
 }
 
 func redactDSN(dsn string) string {
@@ -419,6 +565,25 @@ func canonicalSQLitePath(path string) (string, error) {
 	return abs, nil
 }
 
+func withPublicSearchPath(dsn string) string {
+	if u, err := url.Parse(dsn); err == nil && u.Scheme != "" {
+		q := u.Query()
+		q.Set("search_path", "public")
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	fields := strings.Fields(dsn)
+	kept := make([]string, 0, len(fields)+1)
+	for _, field := range fields {
+		if strings.HasPrefix(strings.ToLower(field), "search_path=") {
+			continue
+		}
+		kept = append(kept, field)
+	}
+	kept = append(kept, "search_path=public")
+	return strings.Join(kept, " ")
+}
+
 func pgCurrentSchema(db *gorm.DB) (string, error) {
 	var schema string
 	if err := db.Raw("SELECT current_schema()").Scan(&schema).Error; err != nil {
@@ -427,8 +592,26 @@ func pgCurrentSchema(db *gorm.DB) (string, error) {
 	return schema, nil
 }
 
+func pgDatabaseIdentityOnDB(db *gorm.DB) (string, error) {
+	var row struct {
+		SystemID string `gorm:"column:system_id"`
+		DBOID    string `gorm:"column:db_oid"`
+		DBName   string `gorm:"column:db_name"`
+	}
+	if err := db.Raw(`SELECT system_identifier::text AS system_id,
+		(SELECT oid::text FROM pg_database WHERE datname = current_database()) AS db_oid,
+		current_database() AS db_name
+		FROM pg_control_system()`).Scan(&row).Error; err != nil {
+		return "", fmt.Errorf("cannot determine PostgreSQL database identity: %w", err)
+	}
+	if row.SystemID == "" || row.DBOID == "" {
+		return "", errors.New("cannot safely determine PostgreSQL database identity")
+	}
+	return row.SystemID + "/" + row.DBOID, nil
+}
+
 func pgDatabaseIdentity(dsn string) (string, error) {
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
+	db, err := gorm.Open(postgres.Open(withPublicSearchPath(dsn)), &gorm.Config{
 		Logger: gormlogger.Discard, DisableForeignKeyConstraintWhenMigrating: true,
 	})
 	if err != nil {
@@ -442,21 +625,11 @@ func pgDatabaseIdentity(dsn string) (string, error) {
 	if err := sqlDB.Ping(); err != nil {
 		return "", redactMigrationError(err, dsn)
 	}
-	var row struct {
-		SystemID string `gorm:"column:system_id"`
-		DBOID    string `gorm:"column:db_oid"`
-		DBName   string `gorm:"column:db_name"`
+	identity, err := pgDatabaseIdentityOnDB(db)
+	if err != nil {
+		return "", redactMigrationError(err, dsn)
 	}
-	if err := db.Raw(`SELECT system_identifier::text AS system_id,
-		(SELECT oid::text FROM pg_database WHERE datname = current_database()) AS db_oid,
-		current_database() AS db_name
-		FROM pg_control_system()`).Scan(&row).Error; err != nil {
-		return "", redactMigrationError(fmt.Errorf("cannot determine PostgreSQL target identity: %w", err), dsn)
-	}
-	if row.SystemID == "" || row.DBOID == "" {
-		return "", errors.New("cannot safely determine PostgreSQL database identity")
-	}
-	return row.SystemID + "/" + row.DBOID, nil
+	return identity, nil
 }
 
 func sqliteQuickCheck(path string) error {
@@ -1017,7 +1190,7 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 	if active {
 		return nil, errors.New("target is the currently configured PostgreSQL database; choose a separate target")
 	}
-	tgtDB, err := gorm.Open(postgres.Open(opts.Target.DSN), &gorm.Config{
+	tgtDB, err := gorm.Open(postgres.Open(withPublicSearchPath(opts.Target.DSN)), &gorm.Config{
 		Logger: gormlogger.Discard, DisableForeignKeyConstraintWhenMigrating: true,
 	})
 	if err != nil {
@@ -1038,12 +1211,13 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 	if schemaName != "public" {
 		return nil, fmt.Errorf("target PostgreSQL connection uses schema %q; controlled migration only supports the public schema", schemaName)
 	}
+	targetID, err := pgDatabaseIdentityOnDB(tgtDB)
+	if err != nil {
+		return nil, redactMigrationError(err, opts.Target.DSN)
+	}
+	state.PGIdentity = targetID
 	srcKind, _ := sourceTypeName(opts)
 	if srcKind == "postgres" && opts.Source.DSN != "" {
-		targetID, err := pgDatabaseIdentity(opts.Target.DSN)
-		if err != nil {
-			return nil, err
-		}
 		sourceID, err := pgDatabaseIdentity(opts.Source.DSN)
 		if err != nil {
 			return nil, err
@@ -1061,27 +1235,29 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 		known[spec.name] = true
 	}
 	var present []string
-	hasBase := false
+	hasSettings, hasClients, hasInbounds := false, false, false
 	for _, table := range tables {
 		if !known[table] {
-			if !strings.HasPrefix(table, "sui_restore_") {
-				return nil, fmt.Errorf("target PostgreSQL database contains non-s-ui table %q", table)
-			}
-			continue
+			return nil, fmt.Errorf("target PostgreSQL database contains unknown persistent table %q; refusing to treat it as a controlled target", table)
 		}
 		present = append(present, table)
-		if table == "settings" || table == "clients" || table == "inbounds" {
-			hasBase = true
+		switch table {
+		case "settings":
+			hasSettings = true
+		case "clients":
+			hasClients = true
+		case "inbounds":
+			hasInbounds = true
 		}
 	}
 	if len(present) == 0 {
 		state.Exists = false
 		state.Overwrite = false
-		state.Fingerprint = "pg:empty"
+		state.Fingerprint = "pg:" + targetID + ":empty"
 		return state, nil
 	}
-	if !hasBase {
-		return nil, errors.New("existing PostgreSQL target is missing base s-ui tables (settings/clients/inbounds)")
+	if !(hasSettings && hasClients && hasInbounds) {
+		return nil, errors.New("existing PostgreSQL target is not a complete s-ui database (settings/clients/inbounds required)")
 	}
 	specs, err := backupTableSpecs(tgtDB)
 	if err != nil {
@@ -1105,7 +1281,7 @@ func validateTarget(opts MigrationOptions, srcPath string) (*targetState, error)
 	state.Exists = true
 	state.Overwrite = true
 	state.PresentTables = append([]string(nil), present...)
-	state.Fingerprint = "pg:" + digestTablesFingerprint(digests)
+	state.Fingerprint = "pg:" + targetID + ":" + digestTablesFingerprint(digests)
 	return state, nil
 }
 
@@ -1311,7 +1487,7 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if err != nil {
 			return fail(err)
 		}
-		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, opts.Source.Path, manifest, specs, workDir, false, false, nil, nil, nil); err != nil {
+		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, opts.Source.Path, manifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
 			return fail(fmt.Errorf("staging source backup: %w", err))
 		}
 		if err := runDataMigration(workDB, config.DBSQLite); err != nil {
@@ -1324,7 +1500,7 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		}
 		src.DBType = config.DBPostgres
 		src.Kind = "postgres"
-		srcDB, err := gorm.Open(postgres.Open(opts.Source.DSN), &gorm.Config{
+		srcDB, err := gorm.Open(postgres.Open(withPublicSearchPath(opts.Source.DSN)), &gorm.Config{
 			Logger: gormlogger.Discard, DisableForeignKeyConstraintWhenMigrating: true,
 		})
 		if err != nil {
@@ -1383,7 +1559,7 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if err != nil {
 			return fail(err)
 		}
-		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, backupPath, &manifest, specs, workDir, false, false, nil, nil, nil); err != nil {
+		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, backupPath, &manifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
 			return fail(fmt.Errorf("staging PostgreSQL source: %w", err))
 		}
 		if err := runDataMigration(workDB, config.DBSQLite); err != nil {
@@ -1500,6 +1676,21 @@ func PreflightMigration(opts MigrationOptions) (*MigrationPreflight, error) {
 	report.ExpiresAt = expires
 	report.ConfirmToken = token
 	return report, nil
+}
+
+func wrapApplyFailure(err error, safetyPath string, stopDuration time.Duration, tempBytes int64) (string, time.Duration, int64, error) {
+	var existing *migrationApplyError
+	if errors.As(err, &existing) {
+		if existing.SafetyBackup == "" && safetyPath != "" {
+			existing.SafetyBackup = safetyPath
+		}
+		return safetyPath, stopDuration, tempBytes, existing
+	}
+	var commitErr *migrationCommitUncertainError
+	if errors.As(err, &commitErr) {
+		return safetyPath, stopDuration, tempBytes, &migrationApplyError{Err: err, SafetyBackup: safetyPath, Retryable: false, Uncertain: true}
+	}
+	return safetyPath, stopDuration, tempBytes, &migrationApplyError{Err: err, SafetyBackup: safetyPath, Retryable: true}
 }
 
 func safetySuffix(path string) string {
@@ -1675,17 +1866,17 @@ func RunMigration(opts MigrationOptions, confirmToken string) (*MigrationResult,
 	switchGuard := func() error {
 		freshState, err := readMigrationConfirmState(statePath)
 		if err != nil {
-			return err
+			return &migrationApplyError{Err: err, Retryable: false}
 		}
 		if freshState.TokenHash != state.TokenHash || freshState.OptionsHash != state.OptionsHash ||
 			freshState.SourceHash != state.SourceHash || freshState.TargetHash != state.TargetHash {
-			return errors.New("migration confirmation state changed during run; refusing to switch")
+			return &migrationApplyError{Err: errors.New("migration confirmation state changed during run; refusing to switch"), Retryable: false}
 		}
 		if freshState.Status != "in_progress" {
-			return fmt.Errorf("migration confirmation token status is %s before target switch; refusing to switch", freshState.Status)
+			return &migrationApplyError{Err: fmt.Errorf("migration confirmation token status is %s before target switch; refusing to switch", freshState.Status), Retryable: false}
 		}
 		if time.Now().Unix() > freshState.ExpiresAt {
-			return errors.New("migration confirmation token expired before target switch; run preflight again")
+			return &migrationApplyError{Err: errors.New("migration confirmation token expired before target switch; run preflight again"), Retryable: false}
 		}
 		return nil
 	}
@@ -1894,6 +2085,17 @@ func applySQLiteExistingMigration(opts MigrationOptions, target *targetState, ba
 		if err := checkIdentity(); err != nil {
 			return err
 		}
+		if switchGuard != nil {
+			if err := switchGuard(); err != nil {
+				return err
+			}
+		}
+		return sqliteTargetVerifyInTx(tx, target, false)
+	}
+	afterSafety := func(tx *gorm.DB) error {
+		if err := checkIdentity(); err != nil {
+			return err
+		}
 		if err := sqliteTargetVerifyInTx(tx, target, false); err != nil {
 			return err
 		}
@@ -1910,14 +2112,10 @@ func applySQLiteExistingMigration(opts MigrationOptions, target *targetState, ba
 		return nil
 	}
 	restoreStart := time.Now()
-	safetyPath, err := restoreBackupInTransactionOnDB(targetDB, config.DBSQLite, backupPath, manifest, specs, target.SafeDir, true, true, verify, preVerify, afterLock)
+	safetyPath, err := restoreBackupInTransactionOnDB(targetDB, config.DBSQLite, backupPath, manifest, specs, target.SafeDir, true, true, verify, preVerify, afterLock, afterSafety)
 	stopDuration := time.Since(restoreStart)
 	if err != nil {
-		var commitErr *migrationCommitUncertainError
-		if errors.As(err, &commitErr) {
-			return safetyPath, stopDuration, 0, &migrationApplyError{Err: err, SafetyBackup: safetyPath, Retryable: false, Uncertain: true}
-		}
-		return safetyPath, stopDuration, 0, &migrationApplyError{Err: err, SafetyBackup: safetyPath, Retryable: true}
+		return wrapApplyFailure(err, safetyPath, stopDuration, 0)
 	}
 	// Checkpoint/close so no uncheckpointed WAL remains in the switched target.
 	_ = targetDB.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error
@@ -1968,15 +2166,11 @@ func applySQLiteNewMigration(opts MigrationOptions, target *targetState, src *pr
 		return "", 0, 0, &migrationApplyError{Err: err, Retryable: true}
 	}
 	restoreStart := time.Now()
-	_, err = restoreBackupInTransactionOnDB(tempDB, config.DBSQLite, backupPath, manifest, specs, src.workDir, false, false, verify, nil, nil)
+	_, err = restoreBackupInTransactionOnDB(tempDB, config.DBSQLite, backupPath, manifest, specs, src.workDir, false, false, verify, nil, nil, nil)
 	stopDuration := time.Since(restoreStart)
 	if err != nil {
 		closeGorm(tempDB)
-		var commitErr *migrationCommitUncertainError
-		if errors.As(err, &commitErr) {
-			return "", stopDuration, 0, &migrationApplyError{Err: err, Retryable: false, Uncertain: true}
-		}
-		return "", stopDuration, 0, &migrationApplyError{Err: err, Retryable: true}
+		return wrapApplyFailure(err, "", stopDuration, 0)
 	}
 	_ = tempDB.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error
 	closeGorm(tempDB)
@@ -2014,7 +2208,11 @@ func applySQLiteNewMigration(opts MigrationOptions, target *targetState, src *pr
 	}
 	if switchGuard != nil {
 		if err := switchGuard(); err != nil {
-			return "", stopDuration, 0, &migrationApplyError{Err: err, Retryable: true}
+			var existing *migrationApplyError
+			if errors.As(err, &existing) {
+				return "", stopDuration, tempTargetBytes, existing
+			}
+			return "", stopDuration, tempTargetBytes, &migrationApplyError{Err: err, Retryable: true}
 		}
 	}
 	// Hard link atomically creates the target name only if it does not exist.
@@ -2036,82 +2234,92 @@ func applySQLiteNewMigration(opts MigrationOptions, target *targetState, src *pr
 }
 
 func applyPostgresMigration(opts MigrationOptions, target *targetState, src *preparedSource, backupPath string, manifest *BackupManifest, specs []backupTableSpec, verify func(tx *gorm.DB) error, switchGuard func() error) (string, time.Duration, int64, error) {
-	tgtDB, err := gorm.Open(postgres.Open(opts.Target.DSN), &gorm.Config{
+	tgtDB, err := gorm.Open(postgres.Open(withPublicSearchPath(opts.Target.DSN)), &gorm.Config{
 		Logger: gormlogger.Discard, DisableForeignKeyConstraintWhenMigrating: true,
 	})
 	if err != nil {
-		return "", 0, 0, redactMigrationError(err, opts.Target.DSN)
+		return "", 0, 0, &migrationApplyError{Err: redactMigrationError(err, opts.Target.DSN), Retryable: true}
 	}
 	defer closeGorm(tgtDB)
-
-	// Persistent safety backup of an existing target, reusing the 01F .suibak
-	// format and validation. It lives outside the temporary work directory.
-	var safetyPath string
+	sqlDB, err := tgtDB.DB()
+	if err != nil {
+		return "", 0, 0, &migrationApplyError{Err: redactMigrationError(err, opts.Target.DSN), Retryable: true}
+	}
+	if err := sqlDB.Ping(); err != nil {
+		return "", 0, 0, &migrationApplyError{Err: redactMigrationError(err, opts.Target.DSN), Retryable: true}
+	}
+	safetyDir := opts.SafetyDir
+	if strings.TrimSpace(safetyDir) == "" {
+		safetyDir = config.GetDBFolderPath()
+	}
 	if target.Exists {
-		safetyDir := opts.SafetyDir
-		if safetyDir == "" {
-			safetyDir = config.GetDBFolderPath()
-		}
 		if err := os.MkdirAll(safetyDir, 0o700); err != nil {
-			return "", 0, 0, fmt.Errorf("preparing PostgreSQL safety backup directory: %w", err)
-		}
-		safetyPath = filepath.Join(safetyDir, "pre-migrate-pg-"+time.Now().UTC().Format("20060102-150405.000000000")+".suibak")
-		bf, err := os.OpenFile(safetyPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-		if err != nil {
-			return "", 0, 0, fmt.Errorf("creating PostgreSQL safety backup: %w", err)
-		}
-		_, buildErr := BuildBackupFromDB(tgtDB, config.DBPostgres, "", bf)
-		closeErr := bf.Close()
-		if buildErr != nil || closeErr != nil {
-			os.Remove(safetyPath)
-			if buildErr != nil {
-				return "", 0, 0, redactMigrationError(fmt.Errorf("writing PostgreSQL safety backup: %w", buildErr), opts.Target.DSN)
-			}
-			return "", 0, 0, closeErr
-		}
-		if _, err := InspectBackupFile(safetyPath); err != nil {
-			os.Remove(safetyPath)
-			return "", 0, 0, fmt.Errorf("validating PostgreSQL safety backup: %w", err)
-		}
-		// The target must still match the confirmed preflight state after the
-		// backup was written.
-		fresh, err := validateTarget(opts, opts.Source.Path)
-		if err != nil {
-			os.Remove(safetyPath)
-			return "", 0, 0, fmt.Errorf("revalidating target after safety backup: %w", err)
-		}
-		if fresh.Fingerprint != target.Fingerprint {
-			os.Remove(safetyPath)
-			return "", 0, 0, errors.New("target PostgreSQL database changed during safety backup; refusing to overwrite")
+			return "", 0, 0, &migrationApplyError{Err: fmt.Errorf("preparing PostgreSQL safety backup directory: %w", err), Retryable: true}
 		}
 	}
 
-	// Pre-switch verification runs inside the target transaction: first before
-	// any DDL, then again after the access-exclusive locks. Any same-count
-	// UPDATE or concurrent write is detected before the target data is switched.
+	// Same locked transaction performs: pre-switch target check, schema prepare,
+	// ACCESS EXCLUSIVE locks, locked re-check, persistent safety backup from the
+	// same tx snapshot + validation, switch, sequences, post-switch verify and
+	// commit. Any writer is blocked by the locks before the backup is taken.
 	verifyPresent := func(tx *gorm.DB) error {
 		return verifyTargetDigestsInTx(tx, target, true)
 	}
 	verifyLocked := func(tx *gorm.DB) error {
+		if switchGuard != nil {
+			if err := switchGuard(); err != nil {
+				return err
+			}
+		}
 		return verifyTargetDigestsInTx(tx, target, false)
 	}
+	afterSafety := func(tx *gorm.DB) error {
+		if err := verifyTargetDigestsInTx(tx, target, false); err != nil {
+			return err
+		}
+		if MigrationBeforeTargetSwitchHook != nil {
+			if err := MigrationBeforeTargetSwitchHook(); err != nil {
+				return err
+			}
+		}
+		if switchGuard != nil {
+			if err := switchGuard(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	restoreStart := time.Now()
-	_, err = restoreBackupInTransactionOnDB(tgtDB, config.DBPostgres, backupPath, manifest, specs, src.workDir, false, true, verify, verifyPresent, verifyLocked)
+	safetyPath, err := restoreBackupInTransactionOnDB(tgtDB, config.DBPostgres, backupPath, manifest, specs, safetyDir, target.Exists, true, verify, verifyPresent, verifyLocked, afterSafety)
 	stopDuration := time.Since(restoreStart)
 	if err != nil {
-		if safetyPath != "" {
-			os.Remove(safetyPath)
+		redacted := redactMigrationError(err, opts.Target.DSN)
+		var existing *migrationApplyError
+		if errors.As(err, &existing) {
+			existing.Err = redacted
+			return wrapApplyFailure(existing, safetyPath, stopDuration, 0)
 		}
-		return "", 0, 0, redactMigrationError(err, opts.Target.DSN)
+		var commitErr *migrationCommitUncertainError
+		if errors.As(err, &commitErr) {
+			return safetyPath, stopDuration, 0, &migrationApplyError{Err: redacted, SafetyBackup: safetyPath, Retryable: false, Uncertain: true}
+		}
+		return safetyPath, stopDuration, 0, &migrationApplyError{Err: redacted, SafetyBackup: safetyPath, Retryable: true}
 	}
 	return safetyPath, stopDuration, 0, nil
 }
 
 // verifyTargetDigestsInTx revalidates the actual target state inside the
-// migration transaction. strictPresence also rejects tables added/dropped after
-// preflight; the locked pass only rechecks the pre-existing tables (new schema
-// tables may have been created by prepareSchema just before locking).
+// migration transaction, including the PostgreSQL database identity (cluster
+// system_identifier + database OID) so recreating the same DSN with identical
+// or empty content still invalidates the preflight binding.
 func verifyTargetDigestsInTx(tx *gorm.DB, target *targetState, strictPresence bool) error {
+	identity, err := pgDatabaseIdentityOnDB(tx)
+	if err != nil {
+		return err
+	}
+	if identity != target.PGIdentity {
+		return errors.New("target PostgreSQL database was recreated/changed after preflight; refusing to switch")
+	}
 	var tables []string
 	if err := tx.Raw(`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`).Scan(&tables).Error; err != nil {
 		return err
@@ -2120,31 +2328,46 @@ func verifyTargetDigestsInTx(tx *gorm.DB, target *targetState, strictPresence bo
 	for _, spec := range schema() {
 		known[spec.name] = true
 	}
-	currentKnown := make([]string, 0, len(tables))
+	var present []string
 	for _, table := range tables {
-		if known[table] {
-			currentKnown = append(currentKnown, table)
-		} else if !strings.HasPrefix(table, "sui_restore_") {
-			return fmt.Errorf("target PostgreSQL database gained non-s-ui table %q after preflight", table)
+		if !known[table] {
+			return fmt.Errorf("target PostgreSQL database contains unknown persistent table %q; refusing to switch", table)
 		}
+		present = append(present, table)
 	}
-	if target.PresentTables == nil {
-		target.PresentTables = []string{}
-	}
+	sort.Strings(present)
+	expected := append([]string(nil), target.PresentTables...)
+	sort.Strings(expected)
 	if strictPresence {
-		if strings.Join(currentKnown, ",") != strings.Join(target.PresentTables, ",") {
+		if strings.Join(present, ",") != strings.Join(expected, ",") {
 			return errors.New("target PostgreSQL tables changed after preflight; refusing to overwrite")
 		}
+	} else {
+		presentSet := make(map[string]bool, len(present))
+		for _, table := range present {
+			presentSet[table] = true
+		}
+		for _, table := range expected {
+			if !presentSet[table] {
+				return fmt.Errorf("target PostgreSQL table %s disappeared after preflight", table)
+			}
+		}
 	}
-	presentSet := make(map[string]bool, len(target.PresentTables))
-	for _, table := range target.PresentTables {
-		presentSet[table] = true
+	if len(expected) == 0 {
+		if target.Fingerprint != "pg:"+identity+":empty" {
+			return errors.New("target PostgreSQL identity/content changed after preflight; refusing to switch")
+		}
+		return nil
 	}
 	specs, err := backupTableSpecs(tx)
 	if err != nil {
 		return err
 	}
-	digests := make(map[string]tableDigest, len(target.PresentTables))
+	presentSet := make(map[string]bool, len(expected))
+	for _, table := range expected {
+		presentSet[table] = true
+	}
+	digests := make(map[string]tableDigest, len(expected))
 	for _, spec := range specs {
 		if !presentSet[spec.name] {
 			continue
@@ -2158,10 +2381,7 @@ func verifyTargetDigestsInTx(tx *gorm.DB, target *targetState, strictPresence bo
 		}
 		digests[spec.name] = d
 	}
-	actualFingerprint := "pg:empty"
-	if len(target.PresentTables) > 0 {
-		actualFingerprint = "pg:" + digestTablesFingerprint(digests)
-	}
+	actualFingerprint := "pg:" + identity + ":" + digestTablesFingerprint(digests)
 	if actualFingerprint != target.Fingerprint {
 		return errors.New("target PostgreSQL content changed after preflight; refusing to overwrite")
 	}

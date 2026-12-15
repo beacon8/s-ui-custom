@@ -253,3 +253,16 @@
 - 预检时不存在的新 SQLite 目标：临时库先以 0600 创建再打开（消除明文权限窗口），最终用 `os.Link(temp, target)` 原子创建目标名，目标已出现（并发或 hook 新建）返回 EEXIST 拒绝覆盖，不 rename 覆盖；成功后清理临时文件并 fsync 目录；目标权限 0600。
 - `MigrationBeforeTargetSwitchHook` 移到锁内实际切换前；新增测试在 hook 用独立连接提交目标 UPDATE（被写锁 BUSY 阻止）以及 hook 新建同路径目标（链接失败拒绝且新目标保留）。源库：显式检查/拒绝热 `-journal`、孤立 `-wal/-shm`、非普通文件/不可读旁文件、非空 WAL 缺 SHM；复制前记录主库与 sidecar 哈希/摘要并连同 sidecar 复制，验证工作副本哈希与确认快照一致；复制后再次检查主库与 sidecar（覆盖初始无 WAL、复制期间首次生成非空 WAL 的情形），变更即拒绝且不产生目标/不修改源。
 - 测试新增/更新：`TestSQLiteLateTargetWriteAtSwitchHookAndNewTargetRace`、`TestSQLiteSourceSidecarsAndFirstWALDuringCopy`、`TestMigrationNewSQLiteTargetPermissions`、`TestMigrationTargetChangeDuringApplyAndSafetyBackups`（安全备份改为可校验 `.suibak` 并经 `RestoreBackup` 恢复旧标记行）；既有迁移/恢复/中断用例双库通过。
+
+### 02D 切换复审返修 2：PostgreSQL 锁内同源备份/身份绑定与失败结果分类（独立提交）
+
+- `applyPostgresMigration` 不再在业务事务外 `BuildBackupFromDB`；已有目标的安全备份在目标事务取得 `ACCESS EXCLUSIVE` 锁后、切换前由 `suibak.go` 既有的 `writeSafetyBackupWithTxDir` 从同一 tx 快照生成到持久安全目录（默认配置数据目录或 `SafetyDir`），落盘 `fsync` 并立即 `inspectBackupWithSpecs` 校验后再读取/暂存/切换，安全备份路径仅在成功结果或失败错误中给出；新目标失败依赖单事务回滚（DDL+数据）不残留表。
+- 同一锁定边界顺序：事务内 `SET LOCAL search_path TO public` → 锁前核对身份/表集/内容摘要 → `AutoMigrate` + 显式约束 → 对包含表 `LOCK ACCESS EXCLUSIVE` → 锁后复核摘要 → 锁内备份+校验 → 可选 `MigrationBeforeTargetSwitchHook` 再核对状态/摘要（另一连接在锁内被阻塞）→ 切换/序列/校验/提交。`verifyTargetDigestsInTx` 同时校验 PostgreSQL `system_identifier + pg_database.oid`，同 DSN 删除重建后的空库/同内容库会使旧确认失效；目标 schema 严格 public，查询/校验/事务写入一致；PG 目标表校验要求 settings/clients/inbounds 全在、拒绝任何未知持久表（包括遗留 `sui_restore_*` 前缀）。
+- 失败语义：`restoreBackupInTransactionOnDB` 提交错误包裹为 `migrationCommitUncertainError`；`migrationApplyError` 区分 `Retryable`（事务/校验/备份前失败且重新校验目标指纹仍等于预检状态才恢复 `pending`）与 `Uncertain`（提交结果未知/已切换后失败：保留唯一持久安全备份、状态留在 `in_progress`、不回退 token、错误与日志给出安全备份路径与不确定说明）。状态写失败不再被吞：in_progress 写失败在触碰目标前返回；consumed 写失败返回“已应用但状态未持久化”并附安全备份路径，磁盘保持 in_progress 拒绝重投。
+- 双库/定向测试：`TestMigrationPGLockedSafetyAndUncertainOutcome`（锁内安全备份后并发 UPDATE 被 `ACCESS EXCLUSIVE` 阻塞；安全备份经迁移恢复到新 SQLite 找回旧标记；新 PG 目标注入失败回滚无表并可同 token 重试；模拟提交响应丢失后安全备份保留、目标已应用、token 不可重放）、`TestMigrationPGSchemaAndIdentityBinding`（部分同名表/未知表/`sui_restore_` 表拒绝；`search_path` 指向其他 schema 仍只读写 public；同 DSN 删除重建空库旧 token 拒绝）、既有 PG 中断用例检查失败后安全备份有效；`TestMigrationStateDirSecurityAndCleanup` 与 `TestMigrationStateWriteErrorsPropagate`（见下）；双库迁移/恢复/排除/序列回滚测试全通过。
+
+### 02D 切换复审返修 3：确认状态目录私有化、异常文件拒绝、清理与切换前复查（独立提交）
+
+- `resolveMigrationStateDir` 不再对已有目录 `os.Chmod`：显式/默认目录必须已是当前用户所有、真实目录（拒绝 symlink/文件）、权限恰为 0700；不存在时以 0700 创建并复核。已有 0755 运维目录只报错不修改权限。状态文件读取校验 `Lstat`（拒 symlink/非普通文件/非当前用户/权限非 0600/大小异常/JSON 异常/字段畸形/状态非法），用 `O_NOFOLLOW` 打开；写入用同目录 0600 临时文件 `fsync` + rename + 目录 `fsync`，并校验旧文件类型/权限/属主。
+- `pruneMigrationStateDir` 仅清理命名匹配的过期 pending（过期且重写/修改时间超过 1 小时宽限）和已消费超过 24 小时的文件；不删除 in_progress、未过期 pending、锁文件、无关文件/目录；不修改异常条目（读取时拒绝）。`RunMigration` 在进入 apply 前写入 `in_progress` 后，通过 `switchGuard` 在每个实际目标写入/切换点（DDL 前、加锁后、备份后 hook 后、新 SQLite 链接前）重读状态并核对哈希/状态/**临近过期**；临近过期/状态被改动返回不可重试错误，不重开 token。
+- 测试：状态目录 0755 不改权限、symlink/文件拒绝、状态文件权限/symlink/损坏拒绝且目标不被触碰、hook 在切换前把状态改成过期后拒绝且 source/target 不变、旧过期/旧 consumed 清理且 active/in_progress/无关文件保留、CLI 跨进程（子进程 `TestDBMigrateCLIHelperProcess`）preflight→run 成功且重复 token 被拒、in_progress/consumed 状态写失败错误传播；原 CLI 同进程过期/并发/重复/参数变更/同内容重放测试继续通过。
