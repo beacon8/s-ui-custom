@@ -285,3 +285,63 @@ func RetryCoreApply() (CoreApplyResult, error)
 - **已接范围**：仅 VLESS **原地** `UpdateInboundUsers`（`handled=true, err=nil`）路径按入站退役失效认证代际并关闭旧载体/旧路由会话；其余协议/入口返回 `Supported:false`，保持原行为不冒充。
 - **未接**：VMess/Trojan/Shadowsocks multi/TUIC/Hysteria/Hysteria2/AnyTLS/Snell 的协议级认证代际（上游仍按名或未接）；AnyTLS/外部仅名协议/QUIC 清理；VLESS 结构重建（upsert/restart）、`ReloadConfig` 全量替换/重启、及 `UpdateInboundUsers` 失败后的结构回退重建。结构路径中旧入站对象上的旧载体不会由代际入口关闭（实测 `oldCarrierStillAlive=true`），后续需要 core 在结构重建/回退时退役旧入站全部代际或提供结构代际交接，不能以全局重启/按名/ClientID 全踢兜底；本轮未改 core，不伪造成功。
 - 06B 停核/批次结清、09 定向连接/IP/限速更新、API 最终接线与规模真实容量验收仍按总单另派；本轮只做回环小样与定向回归，无 5 万/10 万真实并发或落库吞吐结论。
+
+---
+
+# 第五轮：VLESS 结构交接/显式退役的 05 生产接线
+
+## 起点、授权合并与提交链
+
+- 起点：`7d16822e24becb8c9fa4fd99e7d9eb001a8321a4`（干净）。
+- 按授权仅合并 `ec66f824220714e0c8a75623fa3d9c7745e5ff7a`：无冲突 `--no-ff` 合并提交 `182c73cd0b5df1588a9a9fd135b3425ffb1327e4`，双亲为 `7d16822e24becb8c9fa4fd99e7d9eb001a8321a4`（本线）与 `ec66f824220714e0c8a75623fa3d9c7745e5ff7a`（sessions）。核对 `git merge-base --all` 唯一为 `7d16822...`；`3fdea413819c5c295cf09f2b69633b3b676e0a80` 双亲 `e9e4b81+7d16822` 且树与 `7d16822` 一致；后继 `3f8ca27→1f2f1ec→4659bf8→7df6fd1→3ffe339→efb7505→ec66f82`；相对共同祖先 12 文件仅在 `core/{box,endpoint,inbound_users,main}.go`、`core/protocol/vless/`、新增 handover/rebuild 测试与 `docs/100k-sessions.md`。合后 HEAD tree 与 `ec66f82` 一致（`55a141a3a4a8d4761922057e12d69072dd2d1507`）；未合其他 SHA。
+- 独立提交：
+  - `a766ff484bda854d1f08224b4032bfc67a21d4b3` `test(core-apply): harden structural fallback assertions for old carrier revocation`（特批把原探针旧流/旧载体不可用改为硬断言，并增强结构测试实际流断言；未接线时双库红灯见 `tmp/05-apply/round5_new_assert_unwired_red.log`）
+  - `498a610f8a02d9a93b0922520527363ea15aa853` `feat(core-apply): wire VLESS structural auth handover and explicit retire paths`（生产接线与本轮新增测试 `service/core_apply_round5_test.go`）
+  - 本文件所在文档提交。
+- 未接线基线（合并后、任何生产改动前）双库 `-race` 重跑 `TestCoreApplyAuthGenerationUpdateFailureFallbackAndRetry`：`tmp/05-apply/round5_baseline_unwired.log`，SQLite/PG 均复现 `oldAlive=true bobAlive=true`、重试后 `oldCarrierStillAlive=true`；接线后旧连接/旧载体/旧 mux 新流均为不可用硬断言，bob 原载体与长连接保留。
+
+## 1. 05 生产接线与核心接口调用顺序
+
+- **原地更新成功路径不变**：`UpdateInboundUsers(handled=true, err=nil)` → `Core.RevokeInvalidInboundAuth(tag)` → `closeStaleInboundUsers`；错误与重试上限/脱敏延续第四轮。
+- **仍启用同 VLESS 入站兼容 upsert / 原地更新失败回退**：
+  1. `prep, err := corePtr.PrepareInboundRebuild(item.Config)`（已提交目标配置+统一身份快照）。
+  2. `err != nil`（busy/sealed/取消/准备失败等，不按英文错误字符串猜类型）→ 记录错误，不调用 `RemoveInbound`/`AddInbound`，任务保持 failed，待办由既有有界重试。
+  3. `prep.Supported == true` → `RemoveInbound(tag)`（仅忽略既有 `os.ErrInvalid` 哨兵）→ `AddInbound(item.Config)`（自动采用 pending plan/共享注册表）；Add 失败错误返回、plan 保留，重试按最新已提交目标再 `PrepareInboundRebuild` 触发 Replan，旧对象可能已不在 manager 仍可恢复。成功后 `closeStaleInboundUsers` 保留真实改名语义。Prepare 时旧变更/删除凭据立即退役/断载体，未改凭据 bob 的旧载体/长连接保留；新目标变化时 Replan 精确撤中途又变化的用户（含旧 bob 登录）。
+  4. `prep.Supported == false`（非 VLESS 目标/旧非 VLESS/未命中且无 pending plan）→ 先 `RetireInboundAuthGenerations(tag)`（对旧 VLESS→其他协议更换等退休旧代；错误不继续裸移除）→ 原语义 `CloseInboundUserSessions`/`RemoveInbound`/`CloseByInboundUsers`/`AddInbound` 回退，不冒充代际成功。
+- **显式 restart（`RestartInboundIDs`）、删除、禁用、旧 tag 移除/改名、协议更换、取消 pending plan**：统一先 `RetireInboundAuthGenerations(tag)`（保证错误时不裸 Remove）→ `RemoveInbound(tag)` → 按原语义（必要时）`AddInbound(config)`。`AddInbound` 新实例使用全新代际；旧入站全部载体/路由会话（包括 bob）先退役关闭；其他入站/同 ID 另一入口不受影响。
+- **删除后同 tag 新建显式意图**：`CoreApplyRequest` 增加最窄 `InboundDeleteTags []string`，`plan.addInboundDelete` 同时写入 `InboundRemovals` 与 `InboundDeleteTags`；`normalizeCoreApplyRequest` 保证 removals 包含 delete tags。`loadPreparedCoreApply` 还兼容旧 pending 任务：同一任务有 removals 且无 upsert/restart id 视为旧版删除意图；不按 tag 名称猜实体。显式删除走 removal 阶段 `RetireInboundAuthGenerations`→`RemoveInbound`→`CloseByInbound`；同 tag 的 replacement `AddInbound` 延迟到本轮回其他操作全部成功之后执行（fresh 无 plan、全新代际，不继承旧实体 carrier/token）。若本轮其他操作失败或 replacement Add 失败，旧实体已删且新实体尚未创建，重试不会误关新实例；成功后再重复 Retry/Publish 不重复关闭新实体。兼容旧 pending 的无标记形态有专门测试。
+- **`ReloadConfig`/整核重启**：仍使用现有 `Core.Stop`→`Core.Start`（Stop 内退役旧 box 的 VLESS 代际/pending plan 与 carrier）；失败时旧核仍运行则沿用同轮撤权/结构阶段回退，不因单入口失败改为全核重启。
+- **直接调用路径核对**：`InboundService.UpdateInboundsUsers(db, ids)`（cron/reset/API 重置流量）仍经 `RunCoreApplyTx`+`PublishCoreApply` 走原地 `UpdateInboundUsers`→`RevokeInvalidInboundAuth`，有新增双库真实回环测试；旧 `plan=nil` 直接 `InboundService.Save(tx,...)` 仍是 legacy 核心调用路径，不在 `ConfigService.Save` 生产事务路径上，未扩展结构交接（保持既有兼容，记录为未接路径）。
+- 保持现有提交后执行、`lifecycleMu`、版本/有界失败回执、跨入口独立（错误继续其他入口）、同名不同 ID 隔离、整户停用/删除 `RevokeClientSessions`；未以按名/ClientID 全踢兜底，未修改 core/协议/DB/API/06B/原集成测试。
+
+## 2. 本轮测试与双库证据（SQLite + 私有 PG17 Unix socket 禁 TCP、真实本机回环 VLESS TCP/smux、无 sleep）
+
+- 特批硬断言 `TestCoreApplyAuthGenerationUpdateFailureFallbackAndRetry`：失败期间监听已停、旧 alice 流不可交换、旧 mux 不能开新流、旧凭据不能新建，bob 原长连接/载体/新流继续；重试成功后新 alice 可用、旧流/旧 mux/旧凭据仍全部拒绝、bob 原载体继续；随后再轮换 bob，旧 bob 所有遗留载体/连接被关闭、旧 bob mux 不能开新流，新 bob 凭据可用，alice 新载体不受影响；结构回退未伪造原地撤旧回执（`revokeResults` 0→bob 轮换后 1）。
+- 增强 `TestCoreApplyAuthGenerationStructuralRebuildDoesNotFakePerGeneration`：同配置 VLESS 结构 upsert 二维码真实 TCP/smux 流、既有载体与新流在 alice/bob 上均存活且不产生原地 `RevokeInvalidInboundAuth` 回执；随后 `ReloadConfig` Stop→Start 关闭旧连接，新凭据/连接正常且仍不回执原地撤旧。
+- `TestCoreApplyStructuralExplicitRestartDisableDeleteAndRename`：双入口同 ID 下显式 restart、禁用、重新启用、改名旧 tag 移除、删除；每步旧入口连接全断、禁用/删除监听关闭、新实例/新 tag 可用、另一入口 alice 原载体/新流存活、未伪造原地回执。
+- `TestCoreApplyDeleteAndRecreateSameTagFreshEntity`：真实 `ConfigService.Save` 提交删旧入站+同 tag 新建（同名同凭据、新入站实体 ID）受控暂缓 publish；应用后旧实体连接先断、同 tag 新实体 alice/bob 工作、另一入口同 ID 保留、重复 Retry/Publish 不误关新实体。
+- `TestCoreApplyDeleteAndRecreateSameTagRetryAfterAddFailure`：replacement Add 注入失败：旧连接已断、新监听未起/未标 applied；清故障重试后新实体 fresh 建立，重复 Retry 不误关。
+- `TestCoreApplyDeleteRecreateSameTagLegacyPendingWithoutMarker`：剥离新 `InboundDeleteTags` 模拟旧 pending（removals-only 删除任务+新建任务），仍正确退役旧实体并建立新实体，重试安全。
+- `TestCoreApplyStructuralHandoverTargetChangesDuringRetry`：第一次原地/回退重建失败留下 pending plan（alice 已切新代、bob 旧代保留）；期间 bob 再轮换提交新版本，重试对已有 plan Replan 撤掉中途变化 bob 旧载体/旧流、保留 alice 当前代、新目标 alice/bob 可用，旧 alice/bob 凭据均拒。
+- `TestCoreApplyCancelPendingRebuildPlanOnDisable`：失败 pending plan 通过禁用入站取消，`RetireInboundAuthGenerations` 关闭计划中保留的旧 bob 载体、监听关闭；后续 Retry 不复活旧 plan。
+- `TestCoreApplyProtocolChangeRetiresOldVlessGenerations`：VLESS→VMess 同 tag 编辑，旧 VLESS 载体/连接退役、旧 mux 不能开流，新协议监听正常启动。
+- `TestCoreApplyDirectUpdateInboundsUsersStillRevokesVless`：直接 cron/reset 入口 `InboundService.UpdateInboundsUsers(db, ids)` 在低层 client 提交后仍通过版本化 apply 完成原地切换与代际撤旧，bob 保留、新 alice 可用。
+- 原有真实三例、同名交错、稳定 ID、轮换失败/覆盖/跨入口、维护/恢复/导入/限额/设置等全部 05 回归与合并后 sessions/core 测试继续通过；未移除其他断言。
+
+## 验证命令、日志与结果
+
+- 日志（`tmp/05-apply/`，不提交）：
+  - `round5_baseline_unwired.log`（合并后未接线旧行为双库：oldAlive/oldCarrierStillAlive=true）
+  - `round5_new_assert_unwired_red.log`（硬断言未接线双库 FAIL 红）
+  - `round5_sqlite_full.log`、`round5_pg_full.log`（全 `./service` + core/identity/usersession 双库）
+  - `round5_race_dual.log`（22 项定向双库 `-race` 全 PASS、0 DATA RACE）
+  - `round5_core_all.log`、`round5_core_race.log`（`./core/...` 与 core handover/rebuild/authgen 定向 `-race`）
+  - `round5_build.log`、`round5_vet.log`、`round5_gofmt.txt`、`round5_diff_check.txt`
+- 结果：`go test ./service ./core ./core/identity ./core/usersession -count=1`（SQLite）PASS；`SUI_TEST_PG_DSN=<私有 socket> go test ./service -count=1` PASS；双库定向 `-race` PASS；`go test ./core/... -count=1` 与 core 定向 `-race` PASS；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。
+
+## 本轮支持范围、未接与风险
+
+- **支持**：VLESS 原地更新/撤销与 VLESS 结构重建（兼容 upsert、原地失败回退、失败重试/目标变化 Replan、显式 restart/disable/delete/oldTag 移除/协议更换/取消 pending、删除后同 tag 新建 fresh 实体、整核 ReloadConfig/Stop）；同协议一致身份/配置下仅撤变化代际，保留未改凭证 bob；旧 pending 无显式删除字段兼容。
+- **未支持/保持原边界**：非 VLESS 协议（VMess/Trojan/Shadowsocks multi/TUIC/Hysteria/Hysteria2/AnyTLS/Snell/外部）代际撤旧仍 `Supported=false`，走原行为/不冒充；旧 `plan=nil` 直接 `InboundService.Save` 路径不接结构交接；06B 停核/批次结清、09 定向连接/IP/限速、API 最终接线与大规模真实容量未做。
+- **残余风险（不虚报）**：显式删除+同 tag 新建的 fresh Add 已延后至本轮其他操作全部成功后，避免其他失败重试误关；若 Add 成功后紧随 `markCoreApplyApplied` 状态持久化失败（DB 写失败窗口），pending 仍保留删除意图，下一次重试可能对刚建立的新同 tag 实体执行 `RetireInboundAuthGenerations`。彻底消除该窗口需持久化子步骤完成标记或 core 暴露实体代际标识，本轮未修改 core/数据库，未在测试中模拟该状态写失败组合；其余异常（准备/移除/添加/禁用/重启/ReloadConfig）均已有失败回执与重试覆盖。
+- 未测真实 UDP 回环、50k/100k 真实并发与落库吞吐；所有规模外的真实协议验证均为本机回环小样。
