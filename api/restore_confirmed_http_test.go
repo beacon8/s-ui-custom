@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"os"
@@ -345,5 +346,90 @@ func TestCookieHTTPRestoreConfirmedCurrentSuccessAndSafetyBackup(t *testing.T) {
 		if _, err := os.Stat(confirmed.SafetyBackup); err != nil {
 			t.Fatalf("safety backup path %s: %v", confirmed.SafetyBackup, err)
 		}
+	}
+}
+
+func rewriteExplicitEmptyExcludedHTTP(t *testing.T, data []byte) []byte {
+	t.Helper()
+	first := bytes.IndexByte(data, '\n')
+	if first < 0 {
+		t.Fatal("backup missing magic line")
+	}
+	rest := data[first+1:]
+	second := bytes.IndexByte(rest, '\n')
+	if second < 0 {
+		t.Fatal("backup missing manifest line")
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal(rest[:second], &manifest); err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	manifest["excluded"] = []any{}
+	line, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(line, []byte(`"excluded":[]`)) {
+		t.Fatalf("rewritten manifest missing explicit empty excluded: %s", line)
+	}
+	out := append([]byte(nil), data[:first+1]...)
+	out = append(out, line...)
+	out = append(out, '\n')
+	out = append(out, rest[second+1:]...)
+	if !bytes.Equal(out[first+1+len(line)+1:], data[first+1+second+1:]) {
+		t.Fatal("payload bytes changed while rewriting manifest")
+	}
+	return out
+}
+
+func TestCookieHTTPRestoreConfirmedExcludedManifestRepresentations(t *testing.T) {
+	defaultData := iv5Fixture(t, "01f-16.suibak", iv5Fixture16SHA)
+	excludedData := iv5Fixture(t, "01f-16-no-stats.suibak", iv5Fixture16NoStatsSHA)
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "default-nil-excluded", data: defaultData},
+		{name: "explicit-empty-excluded", data: rewriteExplicitEmptyExcludedHTTP(t, defaultData)},
+		{name: "nonempty-excluded", data: excludedData},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, client := iv5StartAPIServer(t)
+			db := database.GetDB()
+			iv5LoginReal(t, srv, client, "admin", "admin")
+			status, previewMsg, previewRaw := iv5MultipartUpload(t, client, srv.URL, "backup", "fixture.suibak", tc.data, "/api/restorePreview")
+			if status != http.StatusOK || !previewMsg.Success {
+				t.Fatalf("preview %s status=%d body=%s", tc.name, status, previewRaw)
+			}
+			var preview struct {
+				UploadID   string                  `json:"uploadId"`
+				Compatible bool                    `json:"compatible"`
+				Manifest   database.BackupManifest `json:"manifest"`
+			}
+			iv5DecodeObj(t, previewMsg, &preview)
+			if preview.UploadID == "" || !preview.Compatible || preview.Manifest.SchemaLayout != "" || len(preview.Manifest.Tables) == 0 {
+				t.Fatalf("preview %s = %+v", tc.name, preview)
+			}
+			status, confirmMsg, confirmRaw := iv5PostAction(t, client, srv.URL, "restoreConfirm", url.Values{"uploadId": {preview.UploadID}})
+			if status != http.StatusOK || !confirmMsg.Success {
+				t.Fatalf("confirm %s status=%d body=%s", tc.name, status, confirmRaw)
+			}
+			var confirmed struct {
+				SafetyBackup string                  `json:"safetyBackup"`
+				Manifest     database.BackupManifest `json:"manifest"`
+			}
+			iv5DecodeObj(t, confirmMsg, &confirmed)
+			if confirmed.SafetyBackup == "" || confirmed.Manifest.SchemaLayout != "s-ui-20" {
+				t.Fatalf("confirm %s = %+v", tc.name, confirmed)
+			}
+			if _, err := os.Stat(confirmed.SafetyBackup); err != nil {
+				t.Fatalf("safety backup missing: %v", err)
+			}
+			var restored model.Client
+			if err := db.Where("id = ?", 42).First(&restored).Error; err != nil || restored.Name != "fixture" {
+				t.Fatalf("restored fixture client missing: %+v err=%v", restored, err)
+			}
+		})
 	}
 }

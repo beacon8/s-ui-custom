@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -877,14 +878,21 @@ func RestoreBackupConfirmed(path string, confirmed *BackupManifest) (RestoreResu
 	return restoreBackup(path, confirmed)
 }
 
-func restoreBackup(path string, confirmed *BackupManifest) (RestoreResult, error) {
-	var expected *BackupManifest
-	if confirmed != nil {
-		copied := *confirmed
-		copied.Excluded = append([]string(nil), confirmed.Excluded...)
-		copied.Tables = append([]BackupTableInfo(nil), confirmed.Tables...)
-		expected = &copied
+func cloneBackupManifestForRestore(confirmed *BackupManifest) *BackupManifest {
+	if confirmed == nil {
+		return nil
 	}
+	copied := *confirmed
+	// slices.Clone preserves nil vs non-nil zero-length slices exactly; an
+	// explicit "excluded":[] in a valid backup must not become nil and fail
+	// DeepEqual against the freshly parsed manifest.
+	copied.Excluded = slices.Clone(confirmed.Excluded)
+	copied.Tables = slices.Clone(confirmed.Tables)
+	return &copied
+}
+
+func restoreBackup(path string, confirmed *BackupManifest) (RestoreResult, error) {
+	expected := cloneBackupManifestForRestore(confirmed)
 	manifest, err := InspectBackup(path)
 	if err != nil {
 		return RestoreResult{}, err

@@ -1,6 +1,7 @@
 package database_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -27,6 +28,9 @@ func seedConfirmedRestoreTarget(t *testing.T, db *gorm.DB) (markerID uint, stale
 		t.Fatal(err)
 	}
 	staleKey = "confirmed-stale-idem"
+	if err := db.Where("idem_key = ?", staleKey).Delete(&model.ClientIdempotency{}).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Create(&model.ClientIdempotency{
 		ActorId: 1, IdemKey: staleKey, RequestHash: "hash", Kind: "batch", Result: `{"clientId":99}`,
 	}).Error; err != nil {
@@ -189,6 +193,104 @@ func TestRestoreBackupConfirmedRequiresManifest(t *testing.T) {
 		defer closeDB(t)
 		if _, err := database.RestoreBackupConfirmed("does-not-matter.suibak", nil); err == nil {
 			t.Fatal("RestoreBackupConfirmed accepted nil confirmed manifest")
+		}
+	})
+}
+
+func rewriteManifestExplicitEmptyExcluded(t *testing.T, data []byte) []byte {
+	t.Helper()
+	first := bytes.IndexByte(data, '\n')
+	if first < 0 {
+		t.Fatal("backup missing magic line")
+	}
+	rest := data[first+1:]
+	second := bytes.IndexByte(rest, '\n')
+	if second < 0 {
+		t.Fatal("backup missing manifest line")
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal(rest[:second], &manifest); err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	manifest["excluded"] = []any{}
+	line, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(line, []byte(`"excluded":[]`)) {
+		t.Fatalf("rewritten manifest missing explicit empty excluded: %s", line)
+	}
+	out := append([]byte(nil), data[:first+1]...)
+	out = append(out, line...)
+	out = append(out, '\n')
+	out = append(out, rest[second+1:]...)
+	if !bytes.Equal(out[first+1+len(line)+1:], data[first+1+second+1:]) {
+		t.Fatal("payload bytes changed while rewriting manifest")
+	}
+	return out
+}
+
+func TestRestoreBackupConfirmedExcludedManifestRepresentations(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		defer closeDB(t)
+		db := database.GetDB()
+		seedLegacySourceData(t, db, false)
+		currentPath, _ := writeSuibakToFile(t, "")
+		currentData := backupBytes(t, currentPath)
+		excludedPath, _ := writeSuibakToFile(t, "stats")
+		excludedData := backupBytes(t, excludedPath)
+		legacyExplicitDefault := filterBackup(t, currentPath, layout16Tables, nil, "")
+		legacyData := backupBytes(t, legacyExplicitDefault)
+
+		cases := []struct {
+			name            string
+			data            []byte
+			wantNilExcluded bool
+			wantExcludedLen int
+		}{
+			{name: "current-default-nil", data: currentData, wantNilExcluded: true, wantExcludedLen: 0},
+			{name: "current-explicit-empty", data: rewriteManifestExplicitEmptyExcluded(t, currentData), wantNilExcluded: false, wantExcludedLen: 0},
+			{name: "current-nonempty-excluded", data: excludedData, wantNilExcluded: false, wantExcludedLen: 1},
+			{name: "legacy-explicit-empty", data: rewriteManifestExplicitEmptyExcluded(t, legacyData), wantNilExcluded: false, wantExcludedLen: 0},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "backup.suibak")
+				if err := os.WriteFile(path, tc.data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				manifest, err := database.InspectBackup(path)
+				if err != nil {
+					t.Fatalf("inspect %s: %v", tc.name, err)
+				}
+				if tc.wantNilExcluded && manifest.Excluded != nil {
+					t.Fatalf("default manifest Excluded = %#v, want nil", manifest.Excluded)
+				}
+				if !tc.wantNilExcluded && manifest.Excluded == nil {
+					t.Fatalf("explicit/excluded manifest Excluded = nil, want non-nil len %d", tc.wantExcludedLen)
+				}
+				if len(manifest.Excluded) != tc.wantExcludedLen {
+					t.Fatalf("manifest Excluded = %#v, want len %d", manifest.Excluded, tc.wantExcludedLen)
+				}
+				seedConfirmedRestoreTarget(t, db)
+				result, err := database.RestoreBackupConfirmed(path, manifest)
+				if err != nil {
+					t.Fatalf("RestoreBackupConfirmed(%s) failed without a swap: %v", tc.name, err)
+				}
+				if result.Manifest.SchemaLayout != "s-ui-20" || result.SafetyBackup == "" {
+					t.Fatalf("restore result %s = %+v", tc.name, result)
+				}
+				var fixture model.Client
+				if err := db.Where("id = ?", 42).First(&fixture).Error; err != nil || fixture.Name != "fixture" {
+					t.Fatalf("restored fixture client missing: %+v err=%v", fixture, err)
+				}
+			})
 		}
 	})
 }

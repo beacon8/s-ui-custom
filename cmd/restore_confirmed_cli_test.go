@@ -311,3 +311,85 @@ func TestCLIRestoreConfirmedLegacySuccessAndSafetyBackup(t *testing.T) {
 		t.Fatalf("stale idempotency survived legacy restore: %d", stale)
 	}
 }
+
+func rewriteExplicitEmptyExcludedCLI(t *testing.T, data []byte) []byte {
+	t.Helper()
+	first := bytes.IndexByte(data, '\n')
+	if first < 0 {
+		t.Fatal("backup missing magic line")
+	}
+	rest := data[first+1:]
+	second := bytes.IndexByte(rest, '\n')
+	if second < 0 {
+		t.Fatal("backup missing manifest line")
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal(rest[:second], &manifest); err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	manifest["excluded"] = []any{}
+	line, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(line, []byte(`"excluded":[]`)) {
+		t.Fatalf("rewritten manifest missing explicit empty excluded: %s", line)
+	}
+	out := append([]byte(nil), data[:first+1]...)
+	out = append(out, line...)
+	out = append(out, '\n')
+	out = append(out, rest[second+1:]...)
+	if !bytes.Equal(out[first+1+len(line)+1:], data[first+1+second+1:]) {
+		t.Fatal("payload bytes changed while rewriting manifest")
+	}
+	return out
+}
+
+func TestCLIRestoreConfirmedExcludedManifestRepresentations(t *testing.T) {
+	defaultData := confirmedFixtureBytes(t, "01f-16.suibak", "f4f5fca00c6e77f0848562d8d83c479e10cc1b3fd58ebe900c09d6437fae81a6")
+	excludedData := confirmedFixtureBytes(t, "01f-16-no-stats.suibak", "c2fbb3172a80e40ef9f4c29754e27006cab78832aa5b341a73d25b2cab9d9c20")
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "default-nil-excluded", data: defaultData},
+		{name: "explicit-empty-excluded", data: rewriteExplicitEmptyExcludedCLI(t, defaultData)},
+		{name: "nonempty-excluded", data: excludedData},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, markerID, _ := seedRestoreConfirmedTarget(t)
+			input := filepath.Join(t.TempDir(), "input.suibak")
+			writeMode0600(t, input, tc.data)
+			cmd := confirmedCLICommand("restore-yes", input, "")
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("CLI restore without swap failed for %s: %v output=%s", tc.name, err, out)
+			}
+			if !strings.Contains(string(out), "restore completed") || !strings.Contains(string(out), "safety backup:") {
+				t.Fatalf("CLI success output missing completion/safety: %s", out)
+			}
+			preRestore, _ := filepath.Glob(filepath.Join(dir, "pre-restore-*.suibak"))
+			if len(preRestore) != 1 {
+				t.Fatalf("CLI safety backups = %v, want 1", preRestore)
+			}
+			if err := database.InitDB(config.GetDBPath()); err != nil {
+				t.Fatal(err)
+			}
+			db := database.GetDB()
+			var fixture model.Client
+			if err := db.Where("id = ?", 42).First(&fixture).Error; err != nil || fixture.Name != "fixture" {
+				_ = db
+				t.Fatalf("restored fixture client missing: %+v err=%v", fixture, err)
+			}
+			var marker int64
+			db.Model(&model.Client{}).Where("id = ?", markerID).Count(&marker)
+			if marker != 0 {
+				t.Fatalf("target marker survived successful restore: %d", marker)
+			}
+			if sqlDB, err := db.DB(); err == nil {
+				_ = sqlDB.Close()
+			}
+		})
+	}
+}
