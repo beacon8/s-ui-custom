@@ -155,6 +155,45 @@ func (c *Core) SetUserRates(rates map[string]UserRate) {
 	}
 }
 
+// SetUserRateChanges applies caps only for the listed users in both Core state
+// and the live SessionTracker. It is the narrow path for dynamic policy
+// transitions so unrelated users' limiters and tokens are not rebuilt.
+func (c *Core) SetUserRateChanges(changes map[string]UserRate) {
+	if len(changes) == 0 {
+		return
+	}
+	copied := make(map[string]UserRate, len(changes))
+	for user, caps := range changes {
+		if user == "" {
+			continue
+		}
+		if caps.UpMbps > 0 || caps.DownMbps > 0 {
+			copied[user] = caps
+		} else {
+			copied[user] = UserRate{}
+		}
+	}
+	c.mu.Lock()
+	if c.userRates == nil {
+		c.userRates = make(map[string]UserRate)
+	}
+	for user, caps := range copied {
+		if caps.UpMbps > 0 || caps.DownMbps > 0 {
+			c.userRates[user] = caps
+		} else {
+			delete(c.userRates, user)
+		}
+	}
+	instance := c.instance
+	running := c.isRunning
+	c.mu.Unlock()
+	if running && instance != nil {
+		if tracker := instance.SessionTracker(); tracker != nil {
+			tracker.SetUserRateChanges(copied)
+		}
+	}
+}
+
 // SetUserLimits updates per-user concurrent connection limits both in Core
 // state (so restarts keep them) and on the live SessionTracker immediately.
 func (c *Core) SetUserLimits(limits map[string]int) {
