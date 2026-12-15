@@ -11,15 +11,14 @@ import (
 // in PostgreSQL (GORM maps json.RawMessage to bytea). These helpers keep the
 // membership lookups out of the hot path's callers.
 
-// clientIDsByInbound returns the ids of clients whose inbounds array contains inboundID.
+// clientIDsByInbound returns the ids of clients bound to inboundID through
+// the ordered client_inbounds table (no clients.inbounds JSON scanning).
 func clientIDsByInbound(db *gorm.DB, inboundID uint) ([]uint, error) {
 	var ids []uint
-	var err error
-	if db.Dialector.Name() == "postgres" {
-		err = db.Raw("SELECT clients.id FROM clients, jsonb_array_elements(convert_from(clients.inbounds, 'UTF8')::jsonb) AS je WHERE je.value = to_jsonb(?::bigint)", inboundID).Scan(&ids).Error
-	} else {
-		err = db.Raw("SELECT clients.id FROM clients, json_each(CAST(clients.inbounds AS TEXT)) AS je WHERE je.value = ?", inboundID).Scan(&ids).Error
-	}
+	err := db.Model(&model.ClientInbound{}).
+		Where("inbound_id = ?", inboundID).
+		Order("client_id ASC").
+		Pluck("client_id", &ids).Error
 	return ids, err
 }
 
@@ -27,16 +26,13 @@ func clientIDsByInbound(db *gorm.DB, inboundID uint) ([]uint, error) {
 // enabledOnly restricts the result to clients with enable = true.
 func clientNamesByInbound(db *gorm.DB, inboundID uint, enabledOnly bool) ([]string, error) {
 	var names []string
-	enableClause := ""
+	q := db.Model(&model.Client{}).
+		Joins("JOIN client_inbounds ON client_inbounds.client_id = clients.id").
+		Where("client_inbounds.inbound_id = ?", inboundID)
 	if enabledOnly {
-		enableClause = " AND clients.enable = true"
+		q = q.Where("clients.enable = true")
 	}
-	var err error
-	if db.Dialector.Name() == "postgres" {
-		err = db.Raw("SELECT clients.name FROM clients, jsonb_array_elements(convert_from(clients.inbounds, 'UTF8')::jsonb) AS je WHERE je.value = to_jsonb(?::bigint)"+enableClause, inboundID).Scan(&names).Error
-	} else {
-		err = db.Raw("SELECT clients.name FROM clients, json_each(CAST(clients.inbounds AS TEXT)) AS je WHERE je.value = ?"+enableClause, inboundID).Scan(&names).Error
-	}
+	err := q.Order("clients.id ASC").Pluck("clients.name", &names).Error
 	return names, err
 }
 
