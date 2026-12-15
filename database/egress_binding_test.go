@@ -121,7 +121,11 @@ func TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes(t *testing.T
 			// Rewrite the config with: renamed alice exclusive route, a manual
 			// route for a non-import client, a conditional route for bob's
 			// import, and a shared outbound used by carol + dave.
-			cfg := `{"route":{"rules":[
+			// Keep the baseline sample's explicit final=direct: without it the
+			// first outbound (out-alice, id=20) would become the implicit default
+			// for unbound users, contradicting this positive case's expectation
+			// that alice remains exclusively bound.
+			cfg := `{"route":{"final":"direct","rules":[
 				{"action":"sniff"},
 				{"protocol":["dns"],"action":"hijack-dns"},
 				{"auth_user":["alice-renamed"],"action":"route","outbound":"out-alice"},
