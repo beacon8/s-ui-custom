@@ -31,12 +31,13 @@ const (
 
 // ClientPageFilter is the frozen filter contract shared by page and selection.
 type ClientPageFilter struct {
-	Q     string  `json:"q,omitempty"`
-	Match string  `json:"match,omitempty"`
-	Text  string  `json:"text,omitempty"`
-	Group *string `json:"group,omitempty"`
-	State string  `json:"state,omitempty"`
-	Usage string  `json:"usage,omitempty"`
+	Q      string   `json:"q,omitempty"`
+	Match  string   `json:"match,omitempty"`
+	Text   string   `json:"text,omitempty"`
+	Group  *string  `json:"group,omitempty"`
+	Groups []string `json:"groups,omitempty"`
+	State  string   `json:"state,omitempty"`
+	Usage  string   `json:"usage,omitempty"`
 }
 
 type ClientPageRequest struct {
@@ -201,6 +202,24 @@ func normalizeClientPageFilter(f ClientPageFilter) (ClientPageFilter, *ClientRes
 	if f.Group != nil {
 		g := *f.Group
 		out.Group = &g
+	}
+	if f.Groups != nil {
+		if len(f.Groups) == 0 {
+			return out, clientFieldErr("INVALID_FILTER", "groups", "groups must be a non-empty array of unique strings")
+		}
+		seen := make(map[string]bool, len(f.Groups))
+		groups := make([]string, 0, len(f.Groups))
+		for _, g := range f.Groups {
+			if seen[g] {
+				return out, clientFieldErr("INVALID_FILTER", "groups", "groups must not contain duplicates")
+			}
+			seen[g] = true
+			groups = append(groups, g)
+		}
+		if out.Group != nil {
+			return out, clientFieldErr("INVALID_FILTER", "groups", "group and groups are mutually exclusive")
+		}
+		out.Groups = groups
 	}
 	return out, nil
 }

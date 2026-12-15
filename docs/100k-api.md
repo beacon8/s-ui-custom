@@ -17,7 +17,8 @@
 | `04231466d6c2df819e44b803af7281c1a229c9be` | `clients/page` 用量改为有界 LEFT JOIN（消除每行相关子查询），补敏感字段 PATCH 审计/apply 测试 |
 | `68d165f7ff3bd7a393a57f75d552f94a982611f6` | 串行化 `LastUpdate` 更新，修复定向 race 下的并发写竞态 |
 | `d73523021ae98f44c22d981d9e199daa69126439` | 修复 `ClientService.GetAll` 反引号与 `UserService.LoadTokens` 的 `expiry == 0`，双库真实 Token/旧新路由与专用回归；删除测试注入绕过；修订文档 |
-| 本次续作第二提交（完整 SHA 见 worker_done） | 旧 `bulkEditPartial` 改为复用集合 UPDATE（不再逐人 First/整批 Save）；批量目标 PG 锁行校验+并发删除全有或整批失败；显式目标去重查询；renew 溢出拒绝；双库/同步点测试 |
+| `c95a0882cb78d819b424675655698dc0882ccc63` | 旧 `bulkEditPartial` 改为复用集合 UPDATE（不再逐人 First/整批 Save）；批量目标 PG 锁行校验+并发删除全有或整批失败；显式目标去重查询；renew 溢出拒绝；双库/同步点测试 |
+| 本次续作第三提交（完整 SHA 见 worker_done） | `selection.filter.groups`（精确空串/字面 `-`/逗号、互斥与非法拒绝、分块防参数上限）；export 显式 ids ≤100、按有效目标（扣排除项）校验；options group 双库游标/空组测试 |
 
 ## 路由与兼容
 
@@ -70,7 +71,7 @@
 
 ### 3. 冻结筛选、批量与导出（03B / 04）
 
-- `POST clients/selection`：`{filter:{q?,match?,text?,group?,state?,usage?}}`，只接受页面筛选（拒绝排序/分页/未知键）；按当前筛选一次性冻结匹配的稳定 ID 升序集合。返回 `{selectionId,count,expiresAt}`（秒）。进程内不可变快照，随机 24 字节不可预测 ID，绑定认证管理员稳定 user ID；TTL 300 秒，单主体 8 个、全局 64 个、单快照 100000 ID、总量 500000 ID 上限；过期/重启/失效后返回 `SELECTION_EXPIRED`/`SELECTION_NOT_FOUND`，要求重新确认，绝不按最新筛选重算。`state=online` 返回 `DEPENDENCY_UNAVAILABLE`。
+- `POST clients/selection`：`{filter:{q?,match?,text?,group?,groups?,state?,usage?}}`，只接受页面筛选（拒绝排序/分页/未知键）；`groups` 为非空不重复字符串数组，组间 OR、与其余条件 AND，与 `group` 互斥，按原值精确匹配（空串、字面 `-`、逗号均为普通组名）；按当前筛选一次性冻结匹配的稳定 ID 升序集合。返回 `{selectionId,count,expiresAt}`（秒）。进程内不可变快照，随机 24 字节不可预测 ID，绑定认证管理员稳定 user ID；TTL 300 秒，单主体 8 个、全局 64 个、单快照 100000 ID、总量 500000 ID 上限；过期/重启/失效后返回 `SELECTION_EXPIRED`/`SELECTION_NOT_FOUND`，要求重新确认，绝不按最新筛选重算。`state=online` 返回 `DEPENDENCY_UNAVAILABLE`。
 - `POST clients/batch`：`{target,action,params}` + 必填 `Idempotency-Key`（同主体同请求重放已提交结果，不同载荷 `IDEMPOTENCY_CONFLICT`；跨管理员同键互不影响；重放判断先于 selection 过期/目标删除校验）。`target:{ids:[...]}` 与 `target:{selectionId,excludeIds?}` 互斥；空列表不当全选；排除越界 `EXCLUDE_OUT_OF_RANGE`；缺失/删除 `TARGET_MISSING`（明细有界）；成功返回 `obj={matched,changed,apply}`（`matched` 为有效目标数/创建项数，`changed` 为实际改变客户数）；失败整批回滚、失败明细有界、审计同事务、提交错误不生效。
   - `create`：唯一不带 `target` 的动作，`params.items` 非空，每项按单条创建白名单逐项校验；凭据随机生成且互异；重名/入站/出站冲突批量预检（一次集合查询，不逐项 SELECT）；同一事务批量插入 clients、关系、usage、绑定、审计、幂等；重放复用原结果、不重复生成凭据。
   - `patch`：允许批量安全字段 `enable,desc,remark,group,volume,expiry,maxConns,ipLimit,upMbps,downMbps,delayStart,autoReset,resetDays,nextReset,dynamicDown*（扁平五字段；单发 enabled=false 允许释放临时限速）` 与 `inbounds` / `addInbounds` / `removeInbounds` 三选一；拒绝 `name/config/uuid/links/outboundId`（批量换绑需逐对映射契约，本方显式报错，见待接线）。集合 `UPDATE ... RETURNING id` 按参数上限分块，`add/removeInbounds` 按每客户原有序关系集合执行（添加追加未关联项、移除保余序、已存在/已移除无变化），变更数按去重客户计。元数据补丁 `notRequired`，其余 `pending`。
@@ -120,6 +121,7 @@
   - `go test ./api -count=1`：PASS（含现有登录/同源/Token/路由覆盖断言）。
   - `go test ./service -run 'TestLegacyGetAllAndLoadTokensPortableDialect|TestLegacyBulkEditPartialUsesSetSQLAndPreservesSemantics|TestImport|TestBulkEdit|TestDeleteClients|TestResetUsage|TestOutboundAddress|TestClientPage|TestClientSelection|TestClientBatch|TestClientSingle|TestClientRuntime' -count=1`：PASS（双库）。
   - 旧 `bulkEditPartial` 集合写：`go test ./service -run TestLegacyBulkEditPartialUsesSetSQLAndPreservesSemantics -count=1 -v` 双库 PASS；SQL 计数 1/100/1000 目标均为 `2/2/10`（旧实现逐人 `tx.First` 红日志 `tmp/api-evidence/subtask2_bulk_red.log`，绿日志 `subtask2_bulk_green.log`）；保留重复 ID 去重、缺失整批失败、动态规则/续期/零值/负值夹取、并发异字段不覆盖。
+  - 组范围/导出/选项：`go test ./service -run 'TestClientSelectionGroupsAndOptionsGroupCursor|TestClientExportExplicitLimitAndExcludedDeletion|TestClientBatchCreateAndExport' -count=1 -v` 双库 PASS；`selection.filter.groups` 1200 组跨参数分块、组间 OR/与其他条件 AND、group/groups 互斥与 `[]`/null/混合/重复拒绝；`group:""`、`group:"-"`、`group:"a,b"` 精确；export 显式 ids >100 报 `EXPORT_LIMIT`（批量目标不受此限），排除项删除不阻塞有效目标、有效成员删除报 `TARGET_MISSING`；options group 游标逐页无漏重并区分空组/字面 `-`/逗号；红/绿日志 `tmp/api-evidence/subtask3_red.log`、`subtask3_green.log`。
   - 批量并发删除/溢出：`go test ./service -run 'TestClientBatchConcurrentDeleteAllOrFailAndSingleVerify|TestClientBatchRenewOverflowRejected' -count=1 -v` 双库 PASS；显式目标仅 1 次目标校验查询，PG 双事务同步点验证删除先提交→`TARGET_MISSING` 整批回滚无审计/幂等，批量先锁→删除等待至批量提交；renew 溢出红日志 `tmp/api-evidence/subtask2_renew_red.log`（SQLite 静默回绕、PG DB_ERROR），修复后越界返回 `INVALID_PARAMS` 且合法边界值仍可续期。
   - `go test -race` 定向、`go build ./...`、`go vet ./api ./service`、`git diff --check`：见最终提交前复跑记录（本节下方）。
 - 未运行（本线范围外/另行授权）：全仓 `go test ./...`（含真实协议/集成全套）、前端测试/构建、Linux 安装/升级、5 万/10 万门控矩阵、真实公网出口/压测。

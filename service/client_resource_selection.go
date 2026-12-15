@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -22,6 +24,7 @@ const (
 	clientExportDefaultLimit   = 100
 	clientExportMaxLimit       = 100
 	clientExportVerifySmall    = 2000
+	clientExportMaxExplicitIDs = 100
 )
 
 type ClientSelectionResult struct {
@@ -31,17 +34,18 @@ type ClientSelectionResult struct {
 }
 
 type clientSelectionSnapshot struct {
-	id             string
-	actorID        uint
-	ids            []uint
-	idSet          map[uint]struct{}
-	filterHash     string
-	createdAt      int64
-	expiresAt      int64
-	createdChange  int64
-	verifiedChange int64
-	verifiedOK     bool
-	mu             sync.Mutex
+	id                  string
+	actorID             uint
+	ids                 []uint
+	idSet               map[uint]struct{}
+	filterHash          string
+	createdAt           int64
+	expiresAt           int64
+	createdChange       int64
+	verifiedChange      int64
+	verifiedExcludeHash string
+	verifiedOK          bool
+	mu                  sync.Mutex
 }
 
 type clientSelectionStore struct {
@@ -74,6 +78,49 @@ func (s *clientSelectionStore) purgeExpiredLocked(now int64) {
 	}
 }
 
+func freezeClientSelectionIDs(db *gorm.DB, filter ClientPageFilter, nowMs int64) ([]uint, *ClientResourceError) {
+	if len(filter.Groups) == 0 {
+		var ids []uint
+		q := clientPageBaseQuery(db, filter, nowMs)
+		if err := q.Order("clients.id ASC").Limit(clientSelectionMaxIDs+1).Pluck("clients.id", &ids).Error; err != nil {
+			return nil, clientDBError("selection freeze", err)
+		}
+		if len(ids) > clientSelectionMaxIDs {
+			return nil, &ClientResourceError{Code: "SELECTION_TOO_LARGE", Message: fmt.Sprintf("selection matches more than %d clients; narrow the filter", clientSelectionMaxIDs), Field: "filter"}
+		}
+		return ids, nil
+	}
+	baseFilter := filter
+	baseFilter.Groups = nil
+	seen := make(map[uint]struct{})
+	for start := 0; start < len(filter.Groups); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(filter.Groups) {
+			end = len(filter.Groups)
+		}
+		chunk := filter.Groups[start:end]
+		var chunkIDs []uint
+		q := clientPageBaseQuery(db, baseFilter, nowMs).Where("COALESCE(clients.\"group\", '') IN ?", chunk)
+		if err := q.Order("clients.id ASC").Limit(clientSelectionMaxIDs+1).Pluck("clients.id", &chunkIDs).Error; err != nil {
+			return nil, clientDBError("selection freeze groups", err)
+		}
+		for _, id := range chunkIDs {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				if len(seen) > clientSelectionMaxIDs {
+					return nil, &ClientResourceError{Code: "SELECTION_TOO_LARGE", Message: fmt.Sprintf("selection matches more than %d clients; narrow the filter", clientSelectionMaxIDs), Field: "filter"}
+				}
+			}
+		}
+	}
+	ids := make([]uint, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids, nil
+}
+
 func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, actor string) (*ClientSelectionResult, *ClientResourceError) {
 	db := database.GetDB()
 	norm, ce := normalizeClientPageFilter(filter)
@@ -84,13 +131,9 @@ func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, act
 		return nil, clientFieldErr("DEPENDENCY_UNAVAILABLE", "filter.state", "online filtering requires the session index (09), which is not connected on this branch")
 	}
 	nowMs := time.Now().UnixMilli()
-	var ids []uint
-	q := clientPageBaseQuery(db, norm, nowMs)
-	if err := q.Order("clients.id ASC").Limit(clientSelectionMaxIDs+1).Pluck("clients.id", &ids).Error; err != nil {
-		return nil, clientDBError("selection freeze", err)
-	}
-	if len(ids) > clientSelectionMaxIDs {
-		return nil, &ClientResourceError{Code: "SELECTION_TOO_LARGE", Message: fmt.Sprintf("selection matches more than %d clients; narrow the filter", clientSelectionMaxIDs), Field: "filter"}
+	ids, ce := freezeClientSelectionIDs(db, norm, nowMs)
+	if ce != nil {
+		return nil, ce
 	}
 	var changeID int64
 	if err := db.Model(&model.Changes{}).Select("COALESCE(MAX(id), 0)").Scan(&changeID).Error; err != nil {
@@ -183,8 +226,40 @@ func (s *ClientResourceService) CreateClientSelection(raw json.RawMessage, actor
 		return nil, clientFieldErr("BAD_REQUEST", "filter", "filter must be an object")
 	}
 	var filter ClientPageFilter
+	hasGroup := false
+	hasGroups := false
 	for key, val := range fmap {
 		switch key {
+		case "groups":
+			if ce := rejectNullField("filter.groups", val); ce != nil {
+				return nil, ce
+			}
+			trimmed := bytes.TrimSpace(val)
+			if len(trimmed) == 0 || trimmed[0] != '[' {
+				return nil, clientFieldErr("INVALID_FILTER", "filter.groups", "filter.groups must be a non-empty array of unique strings")
+			}
+			var rawItems []json.RawMessage
+			if err := json.Unmarshal(trimmed, &rawItems); err != nil || len(rawItems) == 0 {
+				return nil, clientFieldErr("INVALID_FILTER", "filter.groups", "filter.groups must be a non-empty array of unique strings")
+			}
+			seen := make(map[string]bool, len(rawItems))
+			groups := make([]string, 0, len(rawItems))
+			for _, item := range rawItems {
+				if ce := rejectNullField("filter.groups", item); ce != nil {
+					return nil, ce
+				}
+				var g string
+				if err := json.Unmarshal(item, &g); err != nil {
+					return nil, clientFieldErr("INVALID_FILTER", "filter.groups", "filter.groups elements must be strings")
+				}
+				if seen[g] {
+					return nil, clientFieldErr("INVALID_FILTER", "filter.groups", "filter.groups must not contain duplicates")
+				}
+				seen[g] = true
+				groups = append(groups, g)
+			}
+			filter.Groups = groups
+			hasGroups = true
 		case "q", "match", "text", "state", "usage":
 			if ce := rejectNullField("filter."+key, val); ce != nil {
 				return nil, ce
@@ -214,9 +289,13 @@ func (s *ClientResourceService) CreateClientSelection(raw json.RawMessage, actor
 				return nil, clientFieldErr("INVALID_FILTER", "filter.group", "filter.group must be a string")
 			}
 			filter.Group = &s
+			hasGroup = true
 		default:
 			return nil, clientFieldErr("INVALID_FILTER", "filter."+key, "only page filter conditions are accepted in selection")
 		}
+	}
+	if hasGroup && hasGroups {
+		return nil, clientFieldErr("INVALID_FILTER", "filter.groups", "filter.group and filter.groups are mutually exclusive")
 	}
 	db := database.GetDB()
 	actorID, canonicalActor, ce := clientResourceActor(db, actor)
@@ -332,12 +411,13 @@ func parseClientIDArray(field string, raw json.RawMessage) ([]uint, *ClientResou
 }
 
 type resolvedClientTarget struct {
-	Explicit []uint
-	Snapshot *clientSelectionSnapshot
-	Exclude  map[uint]struct{}
-	Total    int
-	Spec     *clientTargetSpec
-	actorID  uint
+	Explicit    []uint
+	Snapshot    *clientSelectionSnapshot
+	Exclude     map[uint]struct{}
+	ExcludeHash string
+	Total       int
+	Spec        *clientTargetSpec
+	actorID     uint
 }
 
 func resolveClientTarget(db *gorm.DB, actorID uint, spec *clientTargetSpec, requireNonEmpty bool) (*resolvedClientTarget, *ClientResourceError) {
@@ -366,6 +446,7 @@ func resolveClientTarget(db *gorm.DB, actorID uint, spec *clientTargetSpec, requ
 	total := len(snap.ids) - len(exclude)
 	res.Snapshot = snap
 	res.Exclude = exclude
+	res.ExcludeHash = clientExclusionHash(exclude)
 	res.Total = total
 	if requireNonEmpty && total == 0 {
 		return nil, clientErr("EMPTY_TARGET", "target matched no clients after exclusions")
@@ -421,6 +502,31 @@ func verifyClientIDListExistence(db *gorm.DB, ids []uint, field string) *ClientR
 		}
 	}
 	return nil
+}
+
+func clientExclusionHash(exclude map[uint]struct{}) string {
+	if len(exclude) == 0 {
+		return ""
+	}
+	ids := make([]uint, 0, len(exclude))
+	for id := range exclude {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	raw, _ := json.Marshal(ids)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
+}
+
+func effectiveSelectionIDs(snap *clientSelectionSnapshot, exclude map[uint]struct{}) []uint {
+	out := make([]uint, 0, len(snap.ids)-len(exclude))
+	for _, id := range snap.ids {
+		if _, skip := exclude[id]; skip {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
 }
 
 // allIDs returns the sorted effective ids for a batch execution (one copy, not
@@ -494,6 +600,9 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 	if ce != nil {
 		return nil, ce
 	}
+	if spec.HasIDs && len(spec.IDs) > clientExportMaxExplicitIDs {
+		return nil, clientFieldErr("EXPORT_LIMIT", "target.ids", "explicit export target ids may contain at most 100 ids per request")
+	}
 	db := database.GetDB()
 	actorID, _, ce := clientResourceActor(db, actor)
 	if ce != nil {
@@ -546,17 +655,19 @@ func (s *ClientResourceService) ClientExport(raw json.RawMessage, actor, hostnam
 		}
 		needVerify := resolved.Total <= clientExportVerifySmall
 		snap.mu.Lock()
-		if !snap.verifiedOK || snap.verifiedChange != currentChange {
+		if !snap.verifiedOK || snap.verifiedChange != currentChange || snap.verifiedExcludeHash != resolved.ExcludeHash {
 			needVerify = true
 		}
 		snap.mu.Unlock()
 		if needVerify {
-			if ce := verifyClientIDListExistence(db, snap.ids, "target.selectionId"); ce != nil {
+			effective := effectiveSelectionIDs(snap, resolved.Exclude)
+			if ce := verifyClientIDListExistence(db, effective, "target.selectionId"); ce != nil {
 				return nil, ce
 			}
 			snap.mu.Lock()
 			snap.verifiedOK = true
 			snap.verifiedChange = currentChange
+			snap.verifiedExcludeHash = resolved.ExcludeHash
 			snap.mu.Unlock()
 		}
 	}
