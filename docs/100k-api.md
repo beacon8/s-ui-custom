@@ -27,6 +27,8 @@
 | `fa33c28bef8cb03c127cdf40be289da8ebad7812` | 选择/导出生命周期合并到单锁；按真实空闲/绝对过期回收选择名额与 500k ID 配额；首导出/过期/新选集/Invalidate 交错的屏障与代际失效测试；只读一致快照改用生产连接（SQLite 手工 BEGIN deferred、单次 ROLLBACK） |
 | `6af25259ee1deb729d9b2cbf6b62451783827372` | 导出终页保留有限已完成会话支持历史游标前后翻/末页重读/容量淘汰；新增真实 DB 行门控导出遍历测试（50k/100k，双库，无 verifiedOK 注入） |
 | `f00c31b241e289b1cda36cf5d7a70d5b7e0ceca2` | 新 API 单创/改名/批创统一 PG 单一专用名称事务锁（不逐名字锁）、幂等同键重放先于锁且不阻塞；清理固定 sleep、未用 hook/占位引用与自写排序/重复哈希；并发删除/名称/回滚/重放双库测试 |
+| `2e4802cffaf599d688b71327ad4f863f1629f470` | 选集创建/导出（含显式 IDs 单页、多页、首次与 continuation）在主体解析和读数据前捕获失效代际，发布/返回前同锁校验；过期交错使用锁定时的当前时钟；SQLite/PG 只读快照回滚去重并覆盖 fn 错误/panic，返回连接可用 |
+| `9c8758f31af97db31825d0062d63d8bcbb203929` | 同主体/同目标/同排除项/同 limit 的重复首屏在未完成为主的容量耗尽时复用既有活跃会话签名，不修改其进度/起始时间或续期；不同目标仍显式 EXPORT_SESSION_LIMIT，完成会话可回收；新增 1↔2 20 轮与完整下载/旧游标/原 TTL 回归 |
 
 ## 路由与兼容
 
@@ -112,6 +114,8 @@
 ### 其他明确待接线
 
 - 选择快照恢复失效钩子：导出 `service.InvalidateClientSelections()`；需由恢复数据库/导入 db/数据库管理/跨库迁移完成路径调用，以在进程内恢复后作废旧快照。本分支未改 `apiService.go`/restore/dbadmin（写区外），列为待集成。
+- 失效代际与恢复协调（本次补充）：`clientSelectionStore.generation` 在 `InvalidateClientSelections` 内同锁递增；`CreateClientSelection` 在主体解析和读数据前捕获代际，组冻结/读完成后在发布前同锁比对，失效时拒绝发布；`ClientExport` 同样在读库前捕获代际，首次导出（选集或显式 IDs，多页建会话或单页直接返回）、会话容量复用、continuation 推进/终页确认都在同锁下校验代际与当前时钟过期。旧快照/显式分页在 Invalidate 或过期交错时不会用新 secret 签发游标、不会返回失效前数据，旧游标失效。后续组合树阻止已拿到快照但尚未提交的写跨恢复：恢复/切库前须在停写边界调用 Invalidate 并排空在途写事务（或写路径在查选集前捕获 generation 并在审计/提交前同锁复核 generation，不一致则回滚），不能仅依赖 selectionId 清除；本线未改 batch/写/恢复入口，列为组合集成接线。
+- 重复首屏有界复用（本次补充）：首次导出仍必须通过原 selection 写 TTL（显式 IDs 除外）并在正常容量下保留独立会话/不同 cursor；仅当同名同主体同目标哈希同排除项同 limit 的活跃未完成会话已占满容量且无可淘汰完成会话时，返回同一会话签名的首屏后续 cursor，复用不更新 `StartedAt/LastProgressAt/HighestAnchor`，不延长 idle/2h 期限，也不重建过期选集。不同目标在容量全为未完成会话时明确 `EXPORT_SESSION_LIMIT`；完成会话仍可被后续新目标按容量淘汰；原 TTL 与 idle/2h 继续生效。
 - `address` 排序在混合/手工路由结果集上明确返回 `DEPENDENCY_UNAVAILABLE`（04 未完）；纯独占绑定过滤集已可正确全局排序。
 - 批量换绑出口：`clients/batch` 的 `patch.params.outboundId` 明确拒绝并说明需要逐对映射与冲突预检；单条 PATCH/create 与批量 create 的 per-item `outboundId` 已支持独占保护。逐对批量映射契约待补充。
 - 旧导入 dry-run 语义未改，继续由既有 `importClientNodes` 路径覆盖（已跑旧导入测试）。
@@ -179,6 +183,7 @@ SUI_CLIENT_BATCH_SCALE=1000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/po
 ### 定向竞态/构建/校验
 
 - 已执行并通过：`go build ./...`、`go vet ./...`、`git diff --check`。
+- 本次生命周期/代际复作：`go test ./service -run 'TestSelectionCreateGenerationRejectsInvalidationDuringFreeze|TestExportGenerationChecksExplicitAndSelectionPages|TestWithClientSelectionSnapshotReadRollbackErrorAndPanic|TestClientExportRepeatedFirstPagePreviewBounded' -count=1 -v` 双库 PASS；红日志 `tmp/api-evidence/subtask1_generation_red.log`（创建选集跨 Invalidate 仍发布、显式多页跨 Invalidate 仍返回新签名 cursor）、`subtask1_panic_red.log`（SQLite 连接留在事务/PG 阻塞）、`subtask2_preview_red.log`（第 17 次 1↔2 预览 `EXPORT_SESSION_LIMIT`），绿日志 `subtask1_generation_green.log`、`subtask2_preview_green.log`；关键 race 双库 PASS（含暂停 hook 同步修复）。
 - 本次复作最终复跑：双库定向 service/api/database 回归 PASS；`go build ./...`、`go vet ./...`、`git diff --check` PASS；关键 race（SQLite 与 PG）PASS（含单锁选择/导出生命周期、名额回收与并发失效交错、导出终页前后翻、批创/单创/改名名称锁、旧 bulk 并发删除/溢出）；真实行门控导出 1k/50k/100k 双库 PASS（日志见上）。
 - 定向 race（SQLite 与 PG，实测 PASS，含本线原子 `LastUpdate`、并发批量/删除同步点、组范围/导出、旧 bulk set 与新增提交失败测试）：`go test -race ./service -run 'TestClientPageOnlineAtUsesUsageAuthority|TestClientRuntimeNullOnRunningCoreAndOldOnlineName|TestClientSelectionLimitsExpiryAndConcurrentBatchKey|TestClientSingleCreatePatchDeleteAndActions|TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency|TestLegacyBulkEditPartialUsesSetSQLAndPreservesSemantics|TestClientBatchConcurrentDeleteAllOrFailAndSingleVerify|TestClientBatchRenewOverflowRejected|TestClientSelectionGroupsAndOptionsGroupCursor|TestClientExportExplicitLimitAndExcludedDeletion|TestClientResourceCommitFailureDoesNotPublishMarker' -count=1` 与 `go test -race ./api -run 'TestClientResourceReadRoutesPanelAndToken|TestClientLegacyRoutesAndRealTokenLifecycle|TestClientResourceWriteRoutesPanelAndToken|TestClientResourceSelectionBatchExportRoutes' -count=1`。
 - 未测项：真实 50k/100k 矩阵、真实协议/公网出口、Linux 安装/升级、前端构建、全仓 `go test ./...`；旧 PostgreSQL 基线问题见下。
