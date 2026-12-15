@@ -1,7 +1,8 @@
 package service
 
 import (
-	"github.com/alireza0/s-ui/database/model"
+	"sort"
+
 	"github.com/alireza0/s-ui/util/common"
 	"github.com/alireza0/s-ui/util/rateconv"
 
@@ -12,6 +13,10 @@ import (
 // payload through the same chunked set UPDATE helper as the new batch patch.
 // It uses only the caller's transaction: validation and existence checks finish
 // before the first write; any missing id fails the whole batch.
+// clientLegacyBulkAfterVerifyHook is a test seam between target verification
+// and the legacy bulk UPDATE.
+var clientLegacyBulkAfterVerifyHook func()
+
 func applyLegacyBulkEditPartial(tx *gorm.DB, req bulkClientEdit) error {
 	if len(req.Ids) == 0 {
 		return common.NewErrorf("no clients selected for bulk edit")
@@ -59,28 +64,22 @@ func applyLegacyBulkEditPartial(tx *gorm.DB, req bulkClientEdit) error {
 		seen[id] = true
 		ids = append(ids, id)
 	}
-	// One batched existence query per parameter chunk, before any write.
-	for start := 0; start < len(ids); start += dataQueryChunk {
-		end := start + dataQueryChunk
-		if end > len(ids) {
-			end = len(ids)
+	// Global stable ID order for deterministic chunking/locking, then reuse
+	// the same lock-and-verify helper as the new batch path (PG FOR UPDATE,
+	// SQLite immediate transaction) so concurrent deletes cannot slip between
+	// verification and the UPDATE.
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if ce := lockAndVerifyClientTargets(tx, ids); ce != nil {
+		if ce.Code == "TARGET_MISSING" && len(ce.IDs) > 0 {
+			return common.NewErrorf("client #%d no longer exists", ce.IDs[0])
 		}
-		chunk := ids[start:end]
-		var found []uint
-		if err := tx.Model(&model.Client{}).Where("id IN ?", chunk).Pluck("id", &found).Error; err != nil {
-			return err
-		}
-		if len(found) != len(chunk) {
-			foundSet := make(map[uint]bool, len(found))
-			for _, id := range found {
-				foundSet[id] = true
-			}
-			for _, id := range chunk {
-				if !foundSet[id] {
-					return common.NewErrorf("client #%d no longer exists", id)
-				}
-			}
-		}
+		return common.NewError(ce.Message)
+	}
+	if ce := checkBatchRenewOverflow(tx, ids, req.AddDays, req.AddVolume); ce != nil {
+		return common.NewError(ce.Message)
+	}
+	if clientLegacyBulkAfterVerifyHook != nil {
+		clientLegacyBulkAfterVerifyHook()
 	}
 	var sets []clientBatchSet
 	if maxConns != nil {

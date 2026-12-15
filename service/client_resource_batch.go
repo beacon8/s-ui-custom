@@ -1042,24 +1042,14 @@ func checkBatchRenewOverflow(tx *gorm.DB, ids []uint, addDays, addVolume int64) 
 	expiryDelta := addDays * 86400
 	volumeDelta := addVolume * (1024 * 1024 * 1024)
 	check := func(column string, delta int64, field string) *ClientResourceError {
-		if delta == 0 {
+		// Old/new semantics only add to values > 0, and both increments are
+		// bounded by the request validation above. Negative decrements cannot
+		// underflow int64, so only positive addition can overflow.
+		if delta <= 0 {
 			return nil
 		}
-		var cond string
-		var threshold int64
-		if delta > 0 {
-			if delta > math.MaxInt64 {
-				return clientFieldErr("INVALID_PARAMS", field, field+" calculation overflows")
-			}
-			cond = column + " > 0 AND " + column + " > ?"
-			threshold = math.MaxInt64 - delta
-		} else {
-			if delta < math.MinInt64 {
-				return clientFieldErr("INVALID_PARAMS", field, field+" calculation overflows")
-			}
-			cond = column + " > 0 AND " + column + " < ?"
-			threshold = math.MinInt64 - delta
-		}
+		cond := column + " > 0 AND " + column + " > ?"
+		threshold := int64(math.MaxInt64) - delta
 		for start := 0; start < len(ids); start += dataQueryChunk {
 			end := start + dataQueryChunk
 			if end > len(ids) {
