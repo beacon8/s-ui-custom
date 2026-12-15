@@ -191,29 +191,104 @@ func (s *DatabaseAdminService) now() time.Time {
 // the non-blocking flock shared by the panel and CLI processes of the same
 // installation.
 func WithDatabaseOperation(fn func() error) error {
-	if !databaseOperationMu.TryLock() {
-		return ErrDatabaseOperationInProgress
-	}
-	defer databaseOperationMu.Unlock()
-	release, err := acquireDatabaseOperationFileLock()
+	release, acquired, err := tryAcquireDatabaseOperation()
 	if err != nil {
 		return err
 	}
+	if !acquired {
+		return ErrDatabaseOperationInProgress
+	}
 	defer release()
 	return fn()
+}
+
+// tryAcquireDatabaseOperation takes the in-process and inter-process
+// maintenance lock without blocking. It is shared by normal operations and
+// best-effort background cleanup so orphan scanning never runs while another
+// operation (for example RunMigration) owns the installation lock.
+func tryAcquireDatabaseOperation() (func(), bool, error) {
+	if !databaseOperationMu.TryLock() {
+		return nil, false, nil
+	}
+	releaseFile, err := acquireDatabaseOperationFileLock()
+	if err != nil {
+		databaseOperationMu.Unlock()
+		if errors.Is(err, ErrDatabaseOperationInProgress) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return func() {
+		releaseFile()
+		databaseOperationMu.Unlock()
+	}, true, nil
 }
 
 func managedBackupDir() string {
 	return filepath.Join(config.GetDBFolderPath(), managedBackupDirName)
 }
 
-func ensureManagedBackupDir() (string, error) {
+// managedBackupRootPath validates the panel-owned managed backup directory.
+// The parent data folder may be an existing operator directory with its own
+// permissions (for example 0750/0755) and is never chmodded. The backup root
+// itself must be a real directory owned by this user with mode 0700; symlinks,
+// files, foreign owners and unsafe modes are rejected without chmodding them.
+// Read operations pass create=false and never create the root.
+func managedBackupRootPath(create bool) (string, bool, error) {
 	dir := managedBackupDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	parent := filepath.Dir(dir)
+	parentInfo, err := os.Lstat(parent)
+	if os.IsNotExist(err) {
+		if !create {
+			return "", false, nil
+		}
+		if mkErr := os.MkdirAll(parent, 0o700); mkErr != nil {
+			logger.Warning("unable to prepare managed backup parent: ", mkErr)
+			return "", false, errors.New("unable to prepare managed backup directory")
+		}
+		parentInfo, err = os.Lstat(parent)
+	}
+	if err != nil {
+		logger.Warning("unable to inspect managed backup parent: ", err)
+		return "", false, errors.New("unable to inspect managed backup directory")
+	}
+	if parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
+		return "", false, errors.New("managed backup parent is not a real directory")
+	}
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		if !create {
+			return "", false, nil
+		}
+		if mkErr := os.Mkdir(dir, 0o700); mkErr != nil && !os.IsExist(mkErr) {
+			logger.Warning("unable to create managed backup directory: ", mkErr)
+			return "", false, errors.New("unable to create managed backup directory")
+		}
+		info, err = os.Lstat(dir)
+	}
+	if err != nil {
+		logger.Warning("unable to inspect managed backup directory: ", err)
+		return "", false, errors.New("unable to inspect managed backup directory")
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", false, errors.New("managed backup directory is not a real directory")
+	}
+	if !fileOwnedByCurrentUser(info) {
+		return "", false, errors.New("managed backup directory is not owned by current user")
+	}
+	if info.Mode().Perm() != 0o700 {
+		return "", false, errors.New("managed backup directory has unsafe permissions")
+	}
+	return dir, true, nil
+}
+
+func ensureManagedBackupDir() (string, error) {
+	dir, exists, err := managedBackupRootPath(true)
+	if err != nil {
 		return "", err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return "", err
+	if !exists {
+		return "", errors.New("unable to prepare managed backup directory")
 	}
 	return dir, nil
 }
@@ -470,13 +545,19 @@ type managedBackupFile struct {
 }
 
 func listManagedBackupFiles() ([]managedBackupFile, error) {
-	dir := managedBackupDir()
+	dir, exists, err := managedBackupRootPath(false)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, nil
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, errors.New("unable to list managed backups")
 	}
 	files := make([]managedBackupFile, 0, len(entries))
 	for _, entry := range entries {
@@ -484,14 +565,15 @@ func listManagedBackupFiles() ([]managedBackupFile, error) {
 		if m == nil {
 			continue
 		}
-		info, err := entry.Info()
+		info, err := os.Lstat(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return nil, err
+			return nil, errors.New("unable to inspect managed backup file")
 		}
-		if !info.Mode().IsRegular() {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() ||
+			!fileOwnedByCurrentUser(info) || info.Mode().Perm() != 0o600 {
 			continue
 		}
 		nano, err := strconv.ParseInt(m[2], 10, 64)
@@ -585,6 +667,13 @@ func createManagedBackup(kind string, includeHistory bool, now time.Time) (*Mana
 // candidates. Returns a warning when a deletion fails, without undoing the new
 // backup.
 func rotateScheduledBackups(retention int) string {
+	dir, exists, err := managedBackupRootPath(false)
+	if err != nil {
+		return "listing managed backups for rotation failed: " + SanitizeDatabaseError(err)
+	}
+	if !exists {
+		return ""
+	}
 	files, err := listManagedBackupFiles()
 	if err != nil {
 		return "listing managed backups for rotation failed: " + SanitizeDatabaseError(err)
@@ -600,7 +689,22 @@ func rotateScheduledBackups(retention int) string {
 	}
 	var failed []string
 	for _, f := range scheduled[retention:] {
-		path := filepath.Join(managedBackupDir(), f.Info.ID)
+		// Revalidate the root and leaf immediately before deleting; never
+		// follow a swapped root or symlink into an external file.
+		currentDir, currentExists, rootErr := managedBackupRootPath(false)
+		if rootErr != nil || !currentExists || currentDir != dir {
+			return "unable to rotate old scheduled backups: managed backup directory changed"
+		}
+		path := filepath.Join(dir, f.Info.ID)
+		info, statErr := os.Lstat(path)
+		if os.IsNotExist(statErr) {
+			continue
+		}
+		if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() ||
+			!fileOwnedByCurrentUser(info) || info.Mode().Perm() != 0o600 {
+			failed = append(failed, f.Info.ID)
+			continue
+		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			failed = append(failed, f.Info.ID)
 		}
@@ -775,19 +879,27 @@ func (s *DatabaseAdminService) ManagedBackupPath(id string) (string, error) {
 	if id == "" || filepath.Base(id) != id || !managedBackupNameRe.MatchString(id) {
 		return "", errors.New("invalid backup identifier")
 	}
-	dir, err := filepath.Abs(managedBackupDir())
+	dir, exists, err := managedBackupRootPath(false)
+	if err != nil {
+		return "", errors.New(SanitizeDatabaseError(err))
+	}
+	if !exists {
+		return "", errors.New("backup not found")
+	}
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return "", errors.New("invalid backup location")
 	}
-	path := filepath.Join(dir, id)
+	path := filepath.Join(absDir, id)
 	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", errors.New("backup not found")
 		}
-		return "", errors.New(SanitizeDatabaseError(err))
+		return "", errors.New("invalid backup file")
 	}
-	if !info.Mode().IsRegular() {
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() ||
+		!fileOwnedByCurrentUser(info) || info.Mode().Perm() != 0o600 {
 		return "", errors.New("invalid backup file")
 	}
 	return path, nil
