@@ -184,12 +184,19 @@ func (s *DatabaseAdminService) now() time.Time {
 
 // WithDatabaseOperation runs fn while holding the database maintenance lock,
 // or fails immediately with ErrDatabaseOperationInProgress when another
-// backup/restore is running.
+// backup/restore/migration is running. It combines an in-process TryLock with
+// the non-blocking flock shared by the panel and CLI processes of the same
+// installation.
 func WithDatabaseOperation(fn func() error) error {
 	if !databaseOperationMu.TryLock() {
 		return ErrDatabaseOperationInProgress
 	}
 	defer databaseOperationMu.Unlock()
+	release, err := acquireDatabaseOperationFileLock()
+	if err != nil {
+		return err
+	}
+	defer release()
 	return fn()
 }
 

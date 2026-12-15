@@ -7,6 +7,7 @@ import (
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
+	"github.com/alireza0/s-ui/service"
 )
 
 func restoreDb(input string, assumeYes bool) {
@@ -34,7 +35,15 @@ func restoreDb(input string, assumeYes bool) {
 			return
 		}
 	}
-	result, err := database.RestoreBackup(input)
+	// The maintenance lock is taken only for the actual restore, after the
+	// interactive confirmation, so a CLI waiting for a human does not block
+	// panel backups or scheduled tasks.
+	var result database.RestoreResult
+	err = service.WithDatabaseOperation(func() error {
+		var restoreErr error
+		result, restoreErr = database.RestoreBackup(input)
+		return restoreErr
+	})
 	if err != nil {
 		fmt.Println("restore failed:", err)
 		os.Exit(1)
