@@ -11,7 +11,7 @@
 
 授权先行、渲染随后，所有订阅入口共用同一份按成员顺序装配的快照：
 
-1. **授权与可用性新鲜校验**：短码 / 旧 `subid+token` 查库校验（`LoadSubscriptionGroupForAccess` / `LoadSubscriptionMemberForAccess`，常量时间 token 比较）；组吊销与成员吊销分别检查，保持“组吊销不影响个人链接”的既有语义；客户启用/停用由投影过滤；**V3 增加请求时有效期校验**：与 `DepleteClients` 同口径 `expiry > 0 AND expiry < now`，排除 `expiry=0` 永久账号、`delayStart=true` 延迟起算账号和 `expiry == now` 边界；组批读在内存过滤过期成员（不增 SQL），个人过期返回不存在，混合组保留有效成员原序，全部过期/过期个人 fail-closed。授权与有效期检查发生在任何缓存查找/旧头部返回之前。
+1. **授权与可用性新鲜校验**：短码 / 旧 `subid+token` 查库校验（`LoadSubscriptionGroupForAccess` / `LoadSubscriptionMemberForAccess`，常量时间 token 比较）；组吊销与成员吊销分别检查，保持“组吊销不影响个人链接”的既有语义；客户启用/停用由投影过滤；**V3 增加请求时有效期校验**：与 `DepleteClients` 同口径 `expiry > 0 AND expiry < now`，仅排除 `expiry=0`（永久账号或 `delayStart && !autoReset` 保存为 0 的正常延迟起算）与 `expiry == now` 边界；`delayStart=true && autoReset=true` 仍可独立配置正有效期且 `ResetClients` 只改 `next_reset` 不延长 `expiry`，因此 `expiry<now` 时同样过期。组批读在内存过滤过期成员（不增 SQL），个人过期返回不存在，混合组保留有效成员原序，全部过期/过期个人 fail-closed。授权与有效期检查发生在任何缓存查找/旧头部返回之前。
 2. **单次批量客户投影**：`LoadSubscriptionGroupBatch` / `LoadSubscriptionMemberBatch` 调用 data 的 `service.LoadSubscriptionClientProjection`（按成员顺序传入客户 ID），一次得到启用客户、按 `client_inbounds.position` 排序的启用入站（含 TLS）以及 02C `client_usage` 投影（当期 `up/down=Total-Base`、历史 `total_up/down=Base`、`online_at`，64 位累计）；不再解析 `clients.inbounds` JSON，也不再逐成员查库。中转绑定/方案、订阅设置各自一次/分块批量读取。
 3. **本地链接按 02A 语义现场生成**：`service.SubscriptionLinksForClient` 在同一 service 包复用 `localLinksForClient`、`stripLocalLinks`、`localLinksForClient` 的地址覆盖（`out_json.server` / inbound Addrs）、配置域名回退（`webDomain` 优先，其次 `subDomain`，**不使用也不持久化请求 Host**）与 `subRemarkPrefix` 备注语义。顺序固定为：先按关联顺序生成启用的本地链接，再保留 `clients.links` 中 `external`/`sub` 链接的原始顺序；残留旧 `local` 链接一律剥离，不作为权威来源。`clients.links` 在内存投影中只保留外链，供 JSON/Clash 外链解析，不写回数据库。
 4. **中转/视图/格式共用**：中转方案通过 `relayResolver` 在投影入站上覆盖地址；普通、Happ、JSON、Clash、组入口、个人入口、短码、旧 `subid?token=` 和旧 `/sub/<name>` 名称路径、`/sub/view/...` 页面与客户页面线路数都走同一份投影。`sub.GetClientInbounds` 改为调用 data 的 `LoadClientInboundProjection`（启用、position 顺序、含 TLS），不再读旧 JSON。
@@ -91,7 +91,7 @@ SQLite 与 PG 各自初始化独立库，测 10/100/1000 成员组与个人（�
 
 修复范围（仅订阅写区）：
 
-- `service/subscription_batch.go`：新增 `SubscriptionClientExpired`/`SubscriptionClientAvailable`（`expiry > 0 && expiry < now`，`delayStart`/零值/永久不计过期）；新增 `LoadSubscriptionGroupBatchAt`/`LoadSubscriptionMemberBatchAt` 接收调用方时钟，在 `LoadSubscriptionClientProjection` 之后内存过滤过期成员并记录 `ExpiredClients`，无额外 SQL；旧导出函数保留并以当前时间包装。
+- `service/subscription_batch.go`：新增 `SubscriptionClientExpired`（精确谓词 `expiry > 0 && expiry < now`，零值/永久与 `expiry==now` 有效，不对 `DelayStart` 设例外）；新增 `LoadSubscriptionGroupBatchAt`/`LoadSubscriptionMemberBatchAt` 接收调用方时钟，在 `LoadSubscriptionClientProjection` 之后内存过滤过期成员并记录 `ExpiredClients`，无额外 SQL；旧导出函数保留并以当前时间包装。
 - `sub/groupService.go`、`sub/subscription_batch.go`、`sub/view.go`：统一请求时钟（`subscriptionNowUnix`，测试可替换；缓存 TTL 仍用真实墙钟）；组/个人/视图/成员详情先校验有效期再生成快照与缓存键；混合组仅保留有效成员并保序；组无有效成员且存在过期客户返回 404，个人过期返回 404；视图不再返回过期凭据。
 - `sub/subService.go`、`sub/jsonService.go`：旧名称、旧 token、legacy JSON/Clash/Happ、HEAD/GET 全部在加载客户后校验有效期，保持既有 400 `Error!` / 404 `Not Found` 错误格式；不改变独立组/个人吊销语义、管理端可见性、数据库契约或定时任务。
 

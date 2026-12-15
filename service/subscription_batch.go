@@ -125,19 +125,15 @@ type SubscriptionLink struct {
 }
 
 // SubscriptionClientExpired applies the same expiry rule as the deplete job
-// (expiry > 0 AND expiry < now). Zero/permanent accounts, delay-start accounts
-// whose countdown has not begun, and expiry == now remain valid.
+// (expiry > 0 AND expiry < now). Zero/permanent accounts and expiry == now
+// remain valid. DelayStart is deliberately not an exception: only
+// delayStart && !autoReset saves expiry=0, while delayStart && autoReset may
+// carry an independent positive expiry and ResetClients never extends it.
 func SubscriptionClientExpired(client *model.Client, now int64) bool {
-	if client == nil || client.DelayStart {
+	if client == nil {
 		return false
 	}
 	return client.Expiry > 0 && client.Expiry < now
-}
-
-// SubscriptionClientAvailable reports whether a client may receive a
-// subscription response at now (enabled filtering happens in the projection).
-func SubscriptionClientAvailable(client *model.Client, now int64) bool {
-	return client != nil && !SubscriptionClientExpired(client, now)
 }
 
 // SubscriptionBatchData is the immutable per-request snapshot consumed by the

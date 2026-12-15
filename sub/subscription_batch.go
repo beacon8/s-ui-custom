@@ -39,22 +39,6 @@ func subscriptionNowUnix() int64 {
 	return subscriptionNow().Unix()
 }
 
-func swapSubscriptionClock(fn func() time.Time) func() {
-	subscriptionClock.mu.Lock()
-	previous := subscriptionClock.fn
-	if fn == nil {
-		subscriptionClock.fn = time.Now
-	} else {
-		subscriptionClock.fn = fn
-	}
-	subscriptionClock.mu.Unlock()
-	return func() {
-		subscriptionClock.mu.Lock()
-		subscriptionClock.fn = previous
-		subscriptionClock.mu.Unlock()
-	}
-}
-
 // subscriptionRenderEnv carries per-request state shared by one render:
 // settings read once, external subscription fetches coalesced per URL, and the
 // batch dependency snapshot. Exported service signatures stay unchanged by

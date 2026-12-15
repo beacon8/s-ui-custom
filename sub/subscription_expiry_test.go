@@ -26,10 +26,17 @@ func newFakeSubscriptionClock(t *testing.T, start int64) *fakeSubscriptionClock 
 	t.Helper()
 	clock := &fakeSubscriptionClock{}
 	clock.unix.Store(start)
-	restore := swapSubscriptionClock(func() time.Time {
+	subscriptionClock.mu.Lock()
+	previous := subscriptionClock.fn
+	subscriptionClock.fn = func() time.Time {
 		return time.Unix(clock.unix.Load(), 0)
+	}
+	subscriptionClock.mu.Unlock()
+	t.Cleanup(func() {
+		subscriptionClock.mu.Lock()
+		subscriptionClock.fn = previous
+		subscriptionClock.mu.Unlock()
 	})
-	t.Cleanup(restore)
 	return clock
 }
 
@@ -67,11 +74,11 @@ func assertNoSubscriptionSecrets(t *testing.T, label string, rec *httptest.Respo
 	}
 }
 
-func createExpiryClient(t *testing.T, name string, expiry int64, delayStart bool, inbound *model.Inbound) *model.Client {
+func createExpiryClient(t *testing.T, name string, expiry int64, delayStart, autoReset bool, inbound *model.Inbound) *model.Client {
 	t.Helper()
 	db := database.GetDB()
 	client := &model.Client{
-		Name: name, Enable: true, Remark: name + "-remark", Expiry: expiry, DelayStart: delayStart,
+		Name: name, Enable: true, Remark: name + "-remark", Expiry: expiry, DelayStart: delayStart, AutoReset: autoReset,
 		Config:   json.RawMessage(`{"vless":{"uuid":"55555555-5555-4555-8555-555555555555","name":"c"}}`),
 		Inbounds: json.RawMessage(`[999]`),
 		Links:    json.RawMessage(fmt.Sprintf(`[{"type":"external","remark":"ext","uri":"socks://203.0.113.50:1080#%s"}]`, name)),
@@ -153,9 +160,16 @@ func TestSubscriptionExpiryAvailabilityOnBothBackends(t *testing.T) {
 		base := (int64(1_800_000_000)/86400)*86400 + 43200
 		clock := newFakeSubscriptionClock(t, base)
 
-		fixture := newBatchFixture(t, 3)
-		active1, expired1, active2 := fixture.clients[0], fixture.clients[1], fixture.clients[2]
+		fixture := newBatchFixture(t, 4)
+		active1, delayedExpired, expired1, active2 := fixture.clients[0], fixture.clients[1], fixture.clients[2], fixture.clients[3]
 		if err := db.Model(&model.Client{}).Where("id = ?", active1.Id).Update("expiry", base+3600).Error; err != nil {
+			t.Fatal(err)
+		}
+		// delayStart && autoReset keeps an independent positive expiry; with no
+		// usage yet and enable=true it must still expire once expiry < now.
+		if err := db.Model(&model.Client{}).Where("id = ?", delayedExpired.Id).Updates(map[string]any{
+			"delay_start": true, "auto_reset": true, "expiry": base - 10,
+		}).Error; err != nil {
 			t.Fatal(err)
 		}
 		if err := db.Model(&model.Client{}).Where("id = ?", expired1.Id).Update("expiry", base-10).Error; err != nil {
@@ -164,84 +178,110 @@ func TestSubscriptionExpiryAvailabilityOnBothBackends(t *testing.T) {
 		if err := db.Model(&model.Client{}).Where("id = ?", active2.Id).Update("expiry", base+7200).Error; err != nil {
 			t.Fatal(err)
 		}
-		active1.Expiry, expired1.Expiry, active2.Expiry = base+3600, base-10, base+7200
+		active1.Expiry = base + 3600
+		delayedExpired.Expiry, delayedExpired.DelayStart, delayedExpired.AutoReset = base-10, true, true
+		expired1.Expiry = base - 10
+		active2.Expiry = base + 7200
 		var members []model.SubscriptionMember
 		if err := db.Where("group_id = ?", fixture.group.Id).Order("id").Find(&members).Error; err != nil {
 			t.Fatal(err)
 		}
-		if len(members) != 3 {
+		if len(members) != 4 {
 			t.Fatalf("members=%d", len(members))
 		}
 		memberByClient := map[uint]*model.SubscriptionMember{}
 		memberToken := map[uint]string{}
 		for i := range members {
-			memberByClient[members[i].ClientId] = &members[i]
-			if i == 1 {
-				token, err := service.RotateMemberSubscriptionToken(members[i].Id)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := db.First(&members[i], members[i].Id).Error; err != nil {
-					t.Fatal(err)
-				}
-				memberToken[expired1.Id] = token
-				memberByClient[expired1.Id] = &members[i]
+			token, err := service.RotateMemberSubscriptionToken(members[i].Id)
+			if err != nil {
+				t.Fatal(err)
 			}
+			if err := db.First(&members[i], members[i].Id).Error; err != nil {
+				t.Fatal(err)
+			}
+			memberByClient[members[i].ClientId] = &members[i]
+			memberToken[members[i].ClientId] = token
 		}
 		expiredMember := memberByClient[expired1.Id]
+		delayedMember := memberByClient[delayedExpired.Id]
 
-		// Standalone legacy /<name> clients for expired, permanent, delay-start and boundary.
-		legacyExpired := createExpiryClient(t, "legacy-expired", base-10, false, fixture.inbound)
-		legacyPermanent := createExpiryClient(t, "legacy-permanent", 0, false, fixture.inbound)
-		legacyDelay := createExpiryClient(t, "legacy-delay", base-10, true, fixture.inbound)
-		legacyBoundary := createExpiryClient(t, "legacy-boundary", base, false, fixture.inbound)
+		// Standalone legacy /<name> clients for expired, delayed-start,
+		// permanent, delay-start expiry=0 and exact boundary (expiry==now).
+		legacyExpired := createExpiryClient(t, "legacy-expired", base-10, false, false, fixture.inbound)
+		legacyDelayedExpired := createExpiryClient(t, "legacy-delayed-expired", base-10, true, true, fixture.inbound)
+		legacyPermanent := createExpiryClient(t, "legacy-permanent", 0, false, false, fixture.inbound)
+		legacyDelayZero := createExpiryClient(t, "legacy-delay-zero", 0, true, false, fixture.inbound)
+		legacyDelayAutoZero := createExpiryClient(t, "legacy-delay-auto-zero", 0, true, true, fixture.inbound)
+		legacyBoundary := createExpiryClient(t, "legacy-boundary", base, false, false, fixture.inbound)
+		legacyDelayedBoundary := createExpiryClient(t, "legacy-delayed-boundary", base, true, true, fixture.inbound)
+		usedRows, err := database.LoadClientUsage(db, []uint{delayedExpired.Id, legacyDelayedExpired.Id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(usedRows) != 0 {
+			t.Fatalf("delayed expired fixtures unexpectedly have usage rows: %+v", usedRows)
+		}
 
 		// Group whose members are all expired.
-		allExpiredA := createExpiryClient(t, "all-expired-a", base-10, false, fixture.inbound)
-		allExpiredB := createExpiryClient(t, "all-expired-b", base-20, false, fixture.inbound)
+		allExpiredA := createExpiryClient(t, "all-expired-a", base-10, false, false, fixture.inbound)
+		allExpiredB := createExpiryClient(t, "all-expired-b", base-20, false, false, fixture.inbound)
 		expiredGroup := createExpiryGroup(t, "grp-all-expired-"+fixture.group.SubID, allExpiredA, allExpiredB)
 
 		gin.SetMode(gin.TestMode)
 		engine := gin.New()
 		NewSubHandler(engine.Group("/sub"))
 
-		// Expired legacy name: GET/HEAD and every format fail closed with 400.
-		for _, method := range []string{http.MethodGet, http.MethodHead} {
-			for _, path := range []string{
-				"/sub/" + legacyExpired.Name,
-				"/sub/" + legacyExpired.Name + "?format=json",
-				"/sub/" + legacyExpired.Name + "?format=clash",
-				"/sub/" + legacyExpired.Name + "?format=happ",
-			} {
-				rec := expiryRequest(t, engine, method, path, "sing-box/1.8")
-				if rec.Code != 400 {
-					t.Fatalf("expired legacy %s %s status=%d want 400 body=%q", method, path, rec.Code, rec.Body.String())
+		// Expired legacy names (normal and delayStart+autoReset with positive
+		// expired expiry): GET/HEAD and every format fail closed with 400.
+		for _, legacyClient := range []*model.Client{legacyExpired, legacyDelayedExpired} {
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				for _, path := range []string{
+					"/sub/" + legacyClient.Name,
+					"/sub/" + legacyClient.Name + "?format=json",
+					"/sub/" + legacyClient.Name + "?format=clash",
+					"/sub/" + legacyClient.Name + "?format=happ",
+				} {
+					rec := expiryRequest(t, engine, method, path, "sing-box/1.8")
+					if rec.Code != 400 {
+						t.Fatalf("expired legacy %s %s status=%d want 400 body=%q", method, path, rec.Code, rec.Body.String())
+					}
+					assertNoSubscriptionSecrets(t, "expired legacy "+path, rec, "vless://", legacyClient.Name, "203.0.113.50")
 				}
-				assertNoSubscriptionSecrets(t, "expired legacy "+path, rec, "vless://", legacyExpired.Name, "203.0.113.50")
 			}
 		}
 
-		// Expired personal short code and old subid+token across GET/HEAD/formats/UA.
-		for _, format := range []string{"", "?format=json", "?format=clash", "?format=happ"} {
-			for _, path := range []string{
-				"/sub/c/" + expiredMember.ShortCode + format,
-				"/sub/c/" + expiredMember.SubID + "?token=" + memberToken[expired1.Id] + strings.Replace(format, "?", "&", 1),
-			} {
-				for _, method := range []string{http.MethodGet, http.MethodHead} {
-					rec := expiryRequest(t, engine, method, path, "ClashMetaForAndroid/2.10")
-					if rec.Code != 404 {
-						t.Fatalf("expired personal %s %s status=%d want 404 body=%q", method, path, rec.Code, rec.Body.String())
+		// Expired personal short code and old subid+token across GET/HEAD/formats/UA,
+		// including a delayStart+autoReset client with a positive expired expiry
+		// and no usage row.
+		for _, tc := range []struct {
+			client *model.Client
+			member *model.SubscriptionMember
+			token  string
+		}{
+			{expired1, expiredMember, memberToken[expired1.Id]},
+			{delayedExpired, delayedMember, memberToken[delayedExpired.Id]},
+		} {
+			for _, format := range []string{"", "?format=json", "?format=clash", "?format=happ"} {
+				for _, path := range []string{
+					"/sub/c/" + tc.member.ShortCode + format,
+					"/sub/c/" + tc.member.SubID + "?token=" + tc.token + strings.Replace(format, "?", "&", 1),
+				} {
+					for _, method := range []string{http.MethodGet, http.MethodHead} {
+						rec := expiryRequest(t, engine, method, path, "ClashMetaForAndroid/2.10")
+						if rec.Code != 404 {
+							t.Fatalf("expired personal %s %s status=%d want 404 body=%q", method, path, rec.Code, rec.Body.String())
+						}
+						assertNoSubscriptionSecrets(t, "expired personal "+path, rec, "vless://", "ext1", tc.member.ShortCode, tc.token)
 					}
-					assertNoSubscriptionSecrets(t, "expired personal "+path, rec, "vless://", "ext1", expiredMember.ShortCode, memberToken[expired1.Id])
 				}
 			}
+			// Expired personal views reject and expose no credentials.
+			viewRec := expiryRequest(t, engine, http.MethodGet, "/sub/view/c/"+tc.member.ShortCode, "")
+			if viewRec.Code != 404 {
+				t.Fatalf("expired client view status=%d want 404", viewRec.Code)
+			}
+			assertNoSubscriptionSecrets(t, "expired client view", viewRec, "vless://", "data:image/png;base64", "/sub/c/"+tc.member.ShortCode, tc.token)
 		}
-		// Expired personal views reject and expose no credentials.
-		viewRec := expiryRequest(t, engine, http.MethodGet, "/sub/view/c/"+expiredMember.ShortCode, "")
-		if viewRec.Code != 404 {
-			t.Fatalf("expired client view status=%d want 404", viewRec.Code)
-		}
-		assertNoSubscriptionSecrets(t, "expired client view", viewRec, "vless://", "data:image/png;base64", "/sub/c/"+expiredMember.ShortCode, memberToken[expired1.Id])
 
 		// Mixed group keeps active1 then active2 in order, drops expired1, and never leaks it.
 		mixedPlain := expiryRequest(t, engine, http.MethodGet, "/sub/g/"+fixture.groupCode, "")
@@ -249,7 +289,7 @@ func TestSubscriptionExpiryAvailabilityOnBothBackends(t *testing.T) {
 			t.Fatalf("mixed group plain status=%d body=%q", mixedPlain.Code, mixedPlain.Body.String())
 		}
 		decodedMixed := decodeSubBody(t, mixedPlain.Body.String())
-		if strings.Contains(decodedMixed, expired1.Remark) || strings.Contains(decodedMixed, "stale-local") {
+		if strings.Contains(decodedMixed, expired1.Remark) || strings.Contains(decodedMixed, delayedExpired.Remark) || strings.Contains(decodedMixed, "stale-local") {
 			t.Fatalf("mixed group served expired member: %q", decodedMixed)
 		}
 		pos1 := strings.Index(decodedMixed, active1.Remark)
@@ -275,7 +315,7 @@ func TestSubscriptionExpiryAvailabilityOnBothBackends(t *testing.T) {
 				t.Fatalf("mixed group %s status=%d", format, rec.Code)
 			}
 			body := rec.Body.String()
-			if strings.Contains(body, expired1.Remark) || strings.Contains(body, "stale-local") {
+			if strings.Contains(body, expired1.Remark) || strings.Contains(body, delayedExpired.Remark) || strings.Contains(body, "stale-local") {
 				t.Fatalf("mixed group %s leaked expired member", format)
 			}
 			if !strings.Contains(body, active1.Remark) || !strings.Contains(body, active2.Remark) ||
@@ -289,8 +329,10 @@ func TestSubscriptionExpiryAvailabilityOnBothBackends(t *testing.T) {
 			t.Fatalf("mixed group view status=%d", mixedView.Code)
 		}
 		viewBody := mixedView.Body.String()
-		if strings.Contains(viewBody, expired1.Name) || strings.Contains(viewBody, expiredMember.ShortCode) {
-			t.Fatalf("mixed group view leaked expired member: %s", viewBody)
+		for _, banned := range []string{expired1.Name, expiredMember.ShortCode, delayedExpired.Name, delayedMember.ShortCode} {
+			if strings.Contains(viewBody, banned) {
+				t.Fatalf("mixed group view leaked expired member %q: %s", banned, viewBody)
+			}
 		}
 		if !strings.Contains(viewBody, active1.Name) || !strings.Contains(viewBody, active2.Name) ||
 			strings.Index(viewBody, active1.Name) >= strings.Index(viewBody, active2.Name) {
@@ -301,15 +343,23 @@ func TestSubscriptionExpiryAvailabilityOnBothBackends(t *testing.T) {
 		if detailActive.Code != 200 || !strings.Contains(detailActive.Body.String(), "vless://") {
 			t.Fatalf("active member detail failed: status=%d body=%q", detailActive.Code, detailActive.Body.String())
 		}
-		for _, path := range []string{
-			fmt.Sprintf("/sub/view/g/%s/member/%d", fixture.groupCode, expiredMember.Id),
-			"/sub/g/" + expiredMember.ShortCode,
+		for _, tc := range []struct {
+			client *model.Client
+			member *model.SubscriptionMember
+		}{
+			{expired1, expiredMember},
+			{delayedExpired, delayedMember},
 		} {
-			rec := expiryRequest(t, engine, http.MethodGet, path, "")
-			if rec.Code != 404 {
-				t.Fatalf("expired member %s status=%d want 404", path, rec.Code)
+			for _, path := range []string{
+				fmt.Sprintf("/sub/view/g/%s/member/%d", fixture.groupCode, tc.member.Id),
+				"/sub/g/" + tc.member.ShortCode,
+			} {
+				rec := expiryRequest(t, engine, http.MethodGet, path, "")
+				if rec.Code != 404 {
+					t.Fatalf("expired member %s status=%d want 404", path, rec.Code)
+				}
+				assertNoSubscriptionSecrets(t, "expired member "+path, rec, "vless://", "data:image/png;base64", tc.member.ShortCode)
 			}
-			assertNoSubscriptionSecrets(t, "expired member "+path, rec, "vless://", "data:image/png;base64", expiredMember.ShortCode)
 		}
 
 		// All-expired group: GET/HEAD/old token/view/member detail all fail closed without old headers.
@@ -335,12 +385,13 @@ func TestSubscriptionExpiryAvailabilityOnBothBackends(t *testing.T) {
 			t.Fatalf("all-expired member detail status=%d want 404", expiredDetail.Code)
 		}
 
-		// 0 expiry, delay-start and exact-boundary (expiry==now) are NOT expired.
-		for _, client := range []*model.Client{legacyPermanent, legacyDelay, legacyBoundary} {
+		// 0 expiry (permanent and legitimate delayed-start with expiry=0) and
+		// exact boundary expiry==now are NOT expired.
+		for _, client := range []*model.Client{legacyPermanent, legacyDelayZero, legacyDelayAutoZero, legacyBoundary, legacyDelayedBoundary} {
 			for _, method := range []string{http.MethodGet, http.MethodHead} {
 				rec := expiryRequest(t, engine, method, "/sub/"+client.Name, "UnknownClient/1.0")
 				if rec.Code != 200 {
-					t.Fatalf("%s (expiry=%d delay=%v) status=%d want 200 body=%q", client.Name, client.Expiry, client.DelayStart, rec.Code, rec.Body.String())
+					t.Fatalf("%s (expiry=%d delay=%v autoReset=%v) status=%d want 200 body=%q", client.Name, client.Expiry, client.DelayStart, client.AutoReset, rec.Code, rec.Body.String())
 				}
 				if method == http.MethodGet {
 					decoded := decodeSubBody(t, rec.Body.String())
@@ -350,14 +401,18 @@ func TestSubscriptionExpiryAvailabilityOnBothBackends(t *testing.T) {
 				}
 			}
 		}
-		// Advance 1 second: exact-boundary expiry becomes expired (< now).
+		// Advance 1 second: exact-boundary expiry becomes expired (< now) for
+		// both normal and delayStart+autoReset clients.
 		clock.set(base + 1)
-		boundaryRec := expiryRequest(t, engine, http.MethodGet, "/sub/"+legacyBoundary.Name, "UnknownClient/1.0")
-		if boundaryRec.Code != 400 {
-			t.Fatalf("boundary client after +1s status=%d want 400", boundaryRec.Code)
+		for _, client := range []*model.Client{legacyBoundary, legacyDelayedBoundary} {
+			rec := expiryRequest(t, engine, http.MethodGet, "/sub/"+client.Name, "UnknownClient/1.0")
+			if rec.Code != 400 {
+				t.Fatalf("boundary client %s after +1s status=%d want 400", client.Name, rec.Code)
+			}
+			assertNoSubscriptionSecrets(t, "boundary +1s "+client.Name, rec, "vless://", client.Remark)
 		}
-		// Permanent and delay-start clients remain available after time passes.
-		for _, client := range []*model.Client{legacyPermanent, legacyDelay} {
+		// Zero-expiry clients (including delayed-start) remain available after time passes.
+		for _, client := range []*model.Client{legacyPermanent, legacyDelayZero, legacyDelayAutoZero} {
 			rec := expiryRequest(t, engine, http.MethodGet, "/sub/"+client.Name, "UnknownClient/1.0")
 			if rec.Code != 200 {
 				t.Fatalf("%s should remain available: status=%d", client.Name, rec.Code)
@@ -415,8 +470,8 @@ func TestSubscriptionHotCacheCrossesExpiryAndRenewalOnBothBackends(t *testing.T)
 		if err := db.First(&longMember, longMember.Id).Error; err != nil {
 			t.Fatal(err)
 		}
-		legacy := createExpiryClient(t, "hot-legacy", base+10, false, fixture.inbound)
-		shortGroupClient := createExpiryClient(t, "hot-solo-expired", base+10, false, fixture.inbound)
+		legacy := createExpiryClient(t, "hot-legacy", base+10, false, false, fixture.inbound)
+		shortGroupClient := createExpiryClient(t, "hot-solo-expired", base+10, false, false, fixture.inbound)
 		shortGroup := createExpiryGroup(t, "grp-hot-solo-"+fixture.group.SubID, shortGroupClient)
 
 		gin.SetMode(gin.TestMode)
