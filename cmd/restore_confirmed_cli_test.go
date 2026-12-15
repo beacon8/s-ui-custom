@@ -289,8 +289,17 @@ func TestCLIRestoreConfirmedLegacySuccessAndSafetyBackup(t *testing.T) {
 		t.Fatalf("CLI success safety backups = %v, want 1", preRestore)
 	}
 	manifest, err := database.InspectBackup(preRestore[0])
-	if err != nil || manifest.SchemaLayout != "s-ui-20" {
+	if err != nil || manifest.SchemaLayout != "s-ui-21" || len(manifest.Tables) != 21 {
 		t.Fatalf("CLI safety backup manifest = %+v err=%v", manifest, err)
+	}
+	hasCheckpoint := false
+	for _, table := range manifest.Tables {
+		if table.Name == "traffic_checkpoints" {
+			hasCheckpoint = true
+		}
+	}
+	if !hasCheckpoint {
+		t.Fatalf("CLI safety backup manifest missing checkpoint table: %+v", manifest)
 	}
 	if err := database.InitDB(config.GetDBPath()); err != nil {
 		t.Fatal(err)
