@@ -216,7 +216,8 @@ func RetryCoreApply() (CoreApplyResult, error)
   - `go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check`：通过。
 - 新增测试覆盖：稳定 ID 批量撤权替换全量/按名；可控交错同名新 ID 载体存活、重复撤权不重发、计费精确归 ID；非撤权变更不调用撤权、手工踢不触发永久撤权；凭据轮换旧 mux 边界显式探针；合并 ReloadConfig/upsert/restart 失败仍撤权；prepare 失败状态级/内存级重试上限与维护/新版本/手动重试恢复。
 
-## 第三轮未决问题（已 ask）
+## 第三轮未决问题（协调者裁决：选 B，阻塞保留）
 
-- 凭据轮换（同 ID/同名/不同凭据）旧 mux 载体继续开流：需协调者裁决是否接受「对该 ID 调 `RevokeClientSessions` 做 ID 范围保守撤权（会顺带断同 ID 新凭据已建载体、新凭据可重连）」或等待 sessions 提供凭据代际/指纹级载体关闭；本分支未擅自以名字或全量踢替代，也未声称已精确解决。
+- 凭据轮换（同 ID/同名/不同凭据）旧 mux 载体继续开流：协调者选择 **B**——不采用对该 ID 调 `RevokeClientSessions` 的 ID 范围全踢（会误伤同 ID 新凭据已建载体或仍授权入口）；按同一客户、对应入站、认证代际精确撤旧。
+- **明确列为未解决阻塞，不计轮换生效**：保留本轮边界探针 `TestCoreApplyCredentialRotationOldMuxBoundary`、原始边界日志与原 `VlessSmuxProductionLifecycle` 既有断言；旧凭据无法新建载体，但撤权前已认证的旧 mux 载体仍能开新流属于未解决缺陷。待 sessions 先补认证代际/指纹及迟到登记判据后，再由协调者单独授权本线接线并修改旧契约为「拒绝旧载体、保留同时存活的新载体」。
 - 06B 停核/批次结清、09 定向连接/IP/限速更新、QUIC 清理与 API 最终接线仍按总单另派。
