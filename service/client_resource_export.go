@@ -311,9 +311,10 @@ func (s *clientSelectionStore) completeExportSession(session *clientExportSessio
 		s.pruneExpiredLocked(now)
 		return clientFieldErr("SELECTION_EXPIRED", "cursor", "export continuation expired; restart export with a fresh selection")
 	}
-	delete(clientExportSessions.byID, current.ID)
-	s.releaseSnapshotIfUnusedLocked(current.Snapshot, now)
-	s.pruneExpiredLocked(now)
+	if !current.Completed {
+		current.Completed = true
+		current.CompletedAt = now
+	}
 	return nil
 }
 

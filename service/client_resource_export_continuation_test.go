@@ -290,17 +290,12 @@ func TestClientExport100kSyntheticContinuationCrossesWriteTTL(t *testing.T) {
 		// 2-hour absolute cap from first export, advancing every 250s so idle
 		// never trips before the max deadline.
 		*now = time.Unix(1_800_020_000, 0)
-		selLong, ce := svc.CreateClientSelection(json.RawMessage(`{"filter":{"group":"long"}}`), "admin")
-		if ce != nil {
-			t.Fatalf("long selection: %+v", ce)
-		}
-		_ = selLong
 		InvalidateClientSelections()
-		// Recreate 30 real clients for the long-running session.
+		// Seed 30 real clients for the long-running session.
 		for i := 0; i < 30; i++ {
 			seedBatchClient(t, db, fmt.Sprintf("long-client-%02d", i), "long", 0, 0, nil)
 		}
-		selLong, ce = svc.CreateClientSelection(json.RawMessage(`{"filter":{"group":"long"}}`), "admin")
+		selLong, ce := svc.CreateClientSelection(json.RawMessage(`{"filter":{"group":"long"}}`), "admin")
 		if ce != nil || selLong.Count != 30 {
 			t.Fatalf("long selection real = %+v %+v", selLong, ce)
 		}
@@ -348,6 +343,94 @@ func TestClientExportExplicitIDsContinuation(t *testing.T) {
 		other := map[string]any{"ids": []uint{c2.Id}}
 		if _, ce := exportReqWithCursor(t, svc, other, p1.NextCursor, 1, "admin"); ce == nil || ce.Code != "CURSOR_MISMATCH" {
 			t.Fatalf("explicit target switch = %+v", ce)
+		}
+	})
+}
+
+func TestClientExportNavigationForwardBackwardAndCompletedSession(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := clientPageSetup(t)
+		seedBatchFixtures(t, db)
+		now := setClientResourceTestClock(t, time.Unix(1_800_040_000, 0))
+		svc := &ClientResourceService{}
+		for i := 0; i < 3; i++ {
+			seedBatchClient(t, db, fmt.Sprintf("nav-client-%d", i+1), "nav", 0, 0, nil)
+		}
+		sel, ce := svc.CreateClientSelection(json.RawMessage(`{"filter":{"group":"nav"}}`), "admin")
+		if ce != nil || sel.Count != 3 {
+			t.Fatalf("nav selection = %+v %+v", sel, ce)
+		}
+		target := map[string]any{"selectionId": sel.SelectionID}
+		p1, ce := exportReqWithCursor(t, svc, target, "", 1, "admin")
+		if ce != nil || len(p1.Items) != 1 || p1.NextCursor == "" {
+			t.Fatalf("p1 = %+v %+v", p1, ce)
+		}
+		p2, ce := exportReqWithCursor(t, svc, target, p1.NextCursor, 1, "admin")
+		if ce != nil || len(p2.Items) != 1 || p2.NextCursor == "" || p2.Items[0].ID == p1.Items[0].ID {
+			t.Fatalf("p2 = %+v %+v", p2, ce)
+		}
+		p3, ce := exportReqWithCursor(t, svc, target, p2.NextCursor, 1, "admin")
+		if ce != nil || len(p3.Items) != 1 || p3.NextCursor != "" || p3.Items[0].ID == p2.Items[0].ID || !(p1.Items[0].ID < p2.Items[0].ID && p2.Items[0].ID < p3.Items[0].ID) {
+			t.Fatalf("p3 terminal = %+v %+v", p3, ce)
+		}
+		// Lost terminal response: re-requesting the final page cursor must
+		// return the same final page, not INVALID_CURSOR.
+		p3Retry, ce := exportReqWithCursor(t, svc, target, p2.NextCursor, 1, "admin")
+		if ce != nil || len(p3Retry.Items) != 1 || p3Retry.Items[0].ID != p3.Items[0].ID || p3Retry.NextCursor != "" || p3Retry.Total != 3 {
+			t.Fatalf("p3 retry = %+v %+v", p3Retry, ce)
+		}
+		// UI prev: historical cursor for page 2 must still serve page 2 and
+		// then page 3 again without creating a new session.
+		*now = now.Add(200 * time.Second) // crosses original write TTL, under continuation idle
+		p2Again, ce := exportReqWithCursor(t, svc, target, p1.NextCursor, 1, "admin")
+		if ce != nil || len(p2Again.Items) != 1 || p2Again.Items[0].ID != p2.Items[0].ID || p2Again.NextCursor == "" {
+			t.Fatalf("p2 prev replay after terminal = %+v %+v", p2Again, ce)
+		}
+		p3Again, ce := exportReqWithCursor(t, svc, target, p2Again.NextCursor, 1, "admin")
+		if ce != nil || len(p3Again.Items) != 1 || p3Again.Items[0].ID != p3.Items[0].ID || p3Again.NextCursor != "" {
+			t.Fatalf("p3 after prev = %+v %+v", p3Again, ce)
+		}
+		// Repeated prev/next cycles (20 rounds) stay on the same session and do
+		// not exhaust the export-session capacity.
+		for round := 0; round < 20; round++ {
+			back, ce := exportReqWithCursor(t, svc, target, p1.NextCursor, 1, "admin")
+			if ce != nil || back.Items[0].ID != p2.Items[0].ID {
+				t.Fatalf("round %d prev = %+v %+v", round, back, ce)
+			}
+			fwd, ce := exportReqWithCursor(t, svc, target, back.NextCursor, 1, "admin")
+			if ce != nil || fwd.Items[0].ID != p3.Items[0].ID || fwd.NextCursor != "" {
+				t.Fatalf("round %d next = %+v %+v", round, fwd, ce)
+			}
+		}
+		// Normal completed sessions must not block capacity: complete 17 short
+		// exports while keeping the previous completed cursors alive.
+		sel2, ce := svc.CreateClientSelection(json.RawMessage(`{"filter":{"group":"nav"}}`), "admin")
+		if ce != nil {
+			t.Fatalf("capacity selection: %+v", ce)
+		}
+		target2 := map[string]any{"selectionId": sel2.SelectionID}
+		var firstCursor string
+		for i := 0; i < clientExportSessionMaxPerActor+1; i++ {
+			c1, ce := exportReqWithCursor(t, svc, target2, "", 1, "admin")
+			if ce != nil || c1.NextCursor == "" {
+				t.Fatalf("capacity export %d page1 = %+v %+v", i, c1, ce)
+			}
+			if i == 0 {
+				firstCursor = c1.NextCursor
+			}
+			c2, ce := exportReqWithCursor(t, svc, target2, c1.NextCursor, 1, "admin")
+			if ce != nil || len(c2.Items) != 1 || c2.NextCursor == "" {
+				t.Fatalf("capacity export %d page2 = %+v %+v", i, c2, ce)
+			}
+			c3, ce := exportReqWithCursor(t, svc, target2, c2.NextCursor, 1, "admin")
+			if ce != nil || c3.NextCursor != "" {
+				t.Fatalf("capacity export %d terminal = %+v %+v", i, c3, ce)
+			}
+		}
+		// Old completed sessions may be evicted under capacity pressure, but
+		// capacity itself must never deadlock new previews.
+		if _, ce := exportReqWithCursor(t, svc, target2, firstCursor, 1, "admin"); ce != nil && ce.Code != "INVALID_CURSOR" {
+			t.Fatalf("evicted completed cursor returned unexpected error: %+v", ce)
 		}
 	})
 }
