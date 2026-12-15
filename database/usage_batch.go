@@ -169,13 +169,24 @@ func ApplyUsageBatch(tx *gorm.DB, deltas []UsageBatchDelta, opts UsageBatchOptio
 			ids[i] = uint(chunk[i].id)
 		}
 
-		var existingIDs []uint
-		if err := tx.Model(&model.Client{}).Where("id IN ?", ids).Pluck("id", &existingIDs).Error; err != nil {
+		var clientRows []struct {
+			Id uint `gorm:"column:id"`
+		}
+		clientQuery := tx.Model(&model.Client{}).Select("id").Where("id IN ?", ids).Order("id ASC")
+		if isPG {
+			// Lock existing client rows in stable id order before touching
+			// client_usage so a concurrent client delete either commits first
+			// (we classify its ids as unassigned) or waits until our commit and
+			// then cascades; no missing-usage insert can race a delete into an
+			// orphan or lose attribution.
+			clientQuery = clientQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := clientQuery.Find(&clientRows).Error; err != nil {
 			return result, err
 		}
-		existing := make(map[uint32]bool, len(existingIDs))
-		for _, id := range existingIDs {
-			existing[uint32(id)] = true
+		existing := make(map[uint32]bool, len(clientRows))
+		for _, row := range clientRows {
+			existing[uint32(row.Id)] = true
 		}
 
 		assigned := make([]usageBatchMerged, 0, len(chunk))
@@ -330,7 +341,7 @@ func loadUsageRowsForBatch(tx *gorm.DB, ids []uint, isPG bool) (map[uint32]model
 		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
 	}
 	var rows []model.ClientUsage
-	if err := q.Where("client_id IN ?", ids).Find(&rows).Error; err != nil {
+	if err := q.Where("client_id IN ?", ids).Order("client_id ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	for _, row := range rows {

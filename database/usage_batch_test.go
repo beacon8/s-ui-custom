@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
@@ -438,5 +439,131 @@ func TestUsageBatchTargetIdentitySQLiteFileIdentityStableAcrossReopenAndReplacem
 	_, id3 := open(path)
 	if id3 != id1 {
 		t.Fatalf("reopening same sqlite file changed identity: %q != %q", id3, id1)
+	}
+}
+
+func TestUsageBatchPGConcurrentDeleteMissingUsageInterleaving(t *testing.T) {
+	dsn := newTestPostgres(t)
+	t.Setenv("SUI_DB_ENV_FILE", filepath.Join(t.TempDir(), "absent.env"))
+	t.Setenv("SUI_DB_TYPE", config.DBPostgres)
+	t.Setenv("SUI_DB_DSN", dsn)
+	if err := database.InitDB(config.GetDBPath()); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	db := database.GetDB()
+	t.Cleanup(func() {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	for _, seedUsage := range []bool{false, true} {
+		name := "pg-race-missing-usage"
+		if seedUsage {
+			name = "pg-race-existing-usage"
+		}
+		t.Run(name, func(t *testing.T) {
+			// Client exists; usage row is either absent (legacy/uninitialized)
+			// or already present.
+			c := model.Client{Name: name, Enable: true}
+			if err := db.Create(&c).Error; err != nil {
+				t.Fatal(err)
+			}
+			if seedUsage {
+				if err := db.Create(&model.ClientUsage{ClientId: c.Id, TotalUp: 1, TotalDown: 2}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Hold the client row lock in tx1 so ApplyUsageBatch's ordered
+			// client existence/lock query must wait; then delete the client and
+			// commit.
+			tx1 := db.Begin()
+			if tx1.Error != nil {
+				t.Fatal(tx1.Error)
+			}
+			var lockedID uint
+			if err := tx1.Raw("SELECT id FROM clients WHERE id = ? FOR UPDATE", c.Id).Scan(&lockedID).Error; err != nil {
+				tx1.Rollback()
+				t.Fatal(err)
+			}
+			if lockedID != c.Id {
+				tx1.Rollback()
+				t.Fatalf("locked id = %d, want %d", lockedID, c.Id)
+			}
+			type applyOutcome struct {
+				res database.UsageBatchResult
+				err error
+			}
+			done := make(chan applyOutcome, 1)
+			go func() {
+				tx := db.Begin()
+				if tx.Error != nil {
+					done <- applyOutcome{err: tx.Error}
+					return
+				}
+				res, err := database.ApplyUsageBatch(tx, []database.UsageBatchDelta{
+					{ClientID: uint64(c.Id), Name: c.Name, Up: 5, Down: 6},
+				}, database.UsageBatchOptions{
+					SampledAtMillis: 1700000000123, CyclesKnown: true,
+					SampleCycles: map[uint64]int64{uint64(c.Id): 0},
+				})
+				if err == nil {
+					err = tx.Commit().Error
+				} else {
+					_ = tx.Rollback().Error
+				}
+				done <- applyOutcome{res: res, err: err}
+			}()
+			// Wait (bounded) until ApplyUsageBatch is actually waiting on the client row lock.
+			deadline := time.Now().Add(5 * time.Second)
+			waiting := false
+			for time.Now().Before(deadline) {
+				var count int64
+				if err := db.Raw(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'`).Scan(&count).Error; err != nil {
+					t.Fatal(err)
+				}
+				if count > 0 {
+					waiting = true
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if !waiting {
+				tx1.Rollback()
+				t.Fatalf("ApplyUsageBatch did not wait on client row lock; outcome=%+v", <-done)
+			}
+			if err := tx1.Exec("DELETE FROM clients WHERE id = ?", c.Id).Error; err != nil {
+				tx1.Rollback()
+				t.Fatal(err)
+			}
+			if err := tx1.Commit().Error; err != nil {
+				t.Fatal(err)
+			}
+			var outcome applyOutcome
+			select {
+			case outcome = <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("ApplyUsageBatch did not finish after client delete")
+			}
+			if outcome.err != nil {
+				t.Fatalf("ApplyUsageBatch after concurrent delete err = %v", outcome.err)
+			}
+			if outcome.res.UnassignedClients != 1 || outcome.res.UnassignedUp != 5 || outcome.res.UnassignedDown != 6 || outcome.res.ChangedClients != 0 {
+				t.Fatalf("concurrent delete classification = %+v, want unassigned 1 client 5/6", outcome.res)
+			}
+			var usageRows int64
+			if err := db.Model(&model.ClientUsage{}).Where("client_id = ?", c.Id).Count(&usageRows).Error; err != nil {
+				t.Fatal(err)
+			}
+			if usageRows != 0 {
+				t.Fatalf("concurrent delete left %d usage rows", usageRows)
+			}
+			var orphan int64
+			if err := db.Table("client_usage AS cu").Joins("LEFT JOIN clients AS c ON c.id = cu.client_id").Where("c.id IS NULL").Count(&orphan).Error; err != nil {
+				t.Fatal(err)
+			}
+			if orphan != 0 {
+				t.Fatalf("orphan usage rows = %d", orphan)
+			}
+		})
 	}
 }

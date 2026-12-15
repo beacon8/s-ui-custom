@@ -34,6 +34,7 @@ var (
 	ErrTrafficSpoolReplayRequired = errors.New("traffic accounting has unconfirmed pending entries that must be replayed first")
 	ErrTrafficCheckpointConflict  = errors.New("traffic accounting checkpoint changed concurrently")
 	ErrTrafficNeedsReconciliation = errors.New("traffic accounting requires manual reconciliation before continuing")
+	ErrTrafficLedgerFull          = errors.New("traffic accounting ledger exceeds its bounded size limit")
 )
 
 // TrafficQuarantineError reports an entry that was isolated instead of being
@@ -303,6 +304,17 @@ func validateTrafficBatchPayload(batch core.TrafficBatch) error {
 	return nil
 }
 
+func keepTrafficEntryInstances(entries []trafficSpoolEntry) map[string]bool {
+	if len(entries) == 0 {
+		return nil
+	}
+	keep := make(map[string]bool, len(entries))
+	for i := range entries {
+		keep[entries[i].Instance] = true
+	}
+	return keep
+}
+
 func wrapTrafficDBError(err error) error {
 	if err == nil {
 		return nil
@@ -401,11 +413,9 @@ func confirmTrafficLedgerInstance(ledger *trafficSpoolLedger, instance string, c
 		}
 		return
 	}
-	if !hasExisting || existing.LastBatchID < cp.LastBatchID {
-		ledger.LastInstance = instance
-		ledger.LastBatchID = cp.LastBatchID
-		ledger.LastDigest = cp.LastDigest
-	}
+	// Non-forced confirmation for a different (possibly pruned old) instance
+	// must never move the global anchor backwards; new commits advance it with
+	// forceAnchor=true. Existing per-instance state is still updated above.
 }
 
 func (a *TrafficAccounting) verifyPendingCommittedLocked(ledger *trafficSpoolLedger, pending core.TrafficBatch, digest string, db *gorm.DB, ledgerClaims bool) (bool, database.TrafficCheckpointState, error) {
@@ -630,6 +640,7 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 	if err != nil {
 		return result, a.recordQuarantineBlock(ledger, err)
 	}
+	keepInstances := keepTrafficEntryInstances(entries)
 
 	pending, hasPending := tracker.PendingTrafficBatch()
 	if !hasPending && len(entries) > 0 {
@@ -712,7 +723,7 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 			return result, fmt.Errorf("%w: ledger claim for pending batch %d could not be proven", ErrTrafficRestoredSnapshot, pending.ID)
 		}
 		confirmTrafficLedgerInstance(ledger, pending.Instance, cp, false)
-		if err := a.spool.saveLedger(ledger); err != nil {
+		if err := a.spool.saveLedgerKeep(ledger, keepInstances); err != nil {
 			return result, err
 		}
 		result.AlreadyCommitted = true
@@ -732,7 +743,7 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 			}
 		} else if committed {
 			confirmTrafficLedgerInstance(ledger, pending.Instance, cp, false)
-			if err := a.spool.saveLedger(ledger); err != nil {
+			if err := a.spool.saveLedgerKeep(ledger, keepInstances); err != nil {
 				return result, err
 			}
 			result.AlreadyCommitted = true
@@ -761,7 +772,7 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 		} else {
 			if ledger.Target == "" {
 				ledger.Target = currentTarget
-				if err := a.spool.saveLedger(ledger); err != nil {
+				if err := a.spool.saveLedgerKeep(ledger, keepInstances); err != nil {
 					return result, err
 				}
 			} else if ledger.Target != currentTarget {
@@ -997,8 +1008,9 @@ func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker
 
 func (a *TrafficAccounting) settleEntriesLocked(ledger *trafficSpoolLedger, entries []trafficSpoolEntry, tracker *core.SessionTracker, db *gorm.DB) ([]TrafficAccountingSettlementResult, error) {
 	results := make([]TrafficAccountingSettlementResult, 0, len(entries))
+	keepInstances := keepTrafficEntryInstances(entries)
 	for i := range entries {
-		res, err := a.settleOneLocked(ledger, &entries[i], tracker, db)
+		res, err := a.settleOneLocked(ledger, &entries[i], tracker, db, keepInstances)
 		if err != nil {
 			return results, err
 		}
@@ -1016,7 +1028,7 @@ func (a *TrafficAccounting) settleEntriesLocked(ledger *trafficSpoolLedger, entr
 	return results, nil
 }
 
-func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *trafficSpoolEntry, tracker *core.SessionTracker, db *gorm.DB) (TrafficAccountingSettlementResult, error) {
+func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *trafficSpoolEntry, tracker *core.SessionTracker, db *gorm.DB, keepInstances map[string]bool) (TrafficAccountingSettlementResult, error) {
 	result := TrafficAccountingSettlementResult{
 		Instance:      entry.Instance,
 		BatchID:       entry.BatchID,
@@ -1030,7 +1042,7 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 			return fmt.Errorf("quarantine entry %s (%s): %v; original error: %v", trafficEntryFilename(entry.Instance, entry.BatchID), reason, qerr, cause)
 		}
 		setTrafficLedgerBlock(ledger, reason, entry.Instance, entry.BatchID, entry.BatchDigest, qpath)
-		if saveErr := a.spool.saveLedger(ledger); saveErr != nil {
+		if saveErr := a.spool.saveLedgerKeep(ledger, keepInstances); saveErr != nil {
 			return fmt.Errorf("quarantined entry at %s but failed to record reconciliation block: %w (original: %v)", qpath, saveErr, cause)
 		}
 		return &TrafficQuarantineError{
@@ -1090,7 +1102,7 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 		_ = tx.Rollback().Error
 		result.AlreadyCommitted = true
 		confirmTrafficLedgerInstance(ledger, entry.Instance, cp, false)
-		if err := a.spool.saveLedger(ledger); err != nil {
+		if err := a.spool.saveLedgerKeep(ledger, keepInstances); err != nil {
 			return result, err
 		}
 		online := aggregateOnlineFromStats(historyRows)
@@ -1278,7 +1290,7 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 		Status:      model.TrafficCheckpointActive,
 		UpdatedAt:   now,
 	}, true)
-	if err := a.spool.saveLedger(ledger); err != nil {
+	if err := a.spool.saveLedgerKeep(ledger, keepInstances); err != nil {
 		return result, err
 	}
 	online := aggregateOnlineFromStats(historyRows)

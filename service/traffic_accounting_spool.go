@@ -8,12 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/alireza0/s-ui/core"
 )
@@ -32,6 +32,8 @@ const (
 	TrafficAccountingMaxPendingEntries = 8
 	TrafficAccountingMaxEntryBytes     = 32 << 20
 	TrafficAccountingMaxPendingBytes   = 64 << 20
+	TrafficAccountingMaxLedgerBytes    = 1 << 20
+	TrafficAccountingLedgerRecentLimit = 16
 
 	trafficSpoolInstallationFile = "installation"
 	trafficSpoolLedgerFile       = "ledger.json"
@@ -336,7 +338,7 @@ func (s *trafficAccountingSpool) loadLedger() (*trafficSpoolLedger, error) {
 	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !trafficFileOwnedByUser(info) {
 		return nil, fmt.Errorf("%w: ledger file has unsafe type, permissions or owner", ErrTrafficSpoolUnsafe)
 	}
-	if info.Size() <= 0 || info.Size() > 1<<20 {
+	if info.Size() <= 0 || info.Size() > TrafficAccountingMaxLedgerBytes {
 		return nil, fmt.Errorf("%w: ledger file has invalid size", ErrTrafficSpoolUnsafe)
 	}
 	raw := make([]byte, info.Size())
@@ -392,18 +394,76 @@ func (s *trafficAccountingSpool) loadLedger() (*trafficSpoolLedger, error) {
 }
 
 func (s *trafficAccountingSpool) saveLedger(ledger *trafficSpoolLedger) error {
+	return s.saveLedgerKeep(ledger, nil)
+}
+
+type trafficLedgerCandidate struct {
+	name string
+	item trafficLedgerInstance
+}
+
+// saveLedgerKeep prunes the instance map to the anchor, caller-kept instances
+// (pending entries) and a bounded recent set, then enforces the same 1 MiB
+// limit loadLedger accepts. Old retired/confirmed instances dropped from the
+// local ledger remain authoritative in the database traffic_checkpoints rows,
+// preserving retired and old-replay boundaries.
+func (s *trafficAccountingSpool) saveLedgerKeep(ledger *trafficSpoolLedger, keep map[string]bool) error {
 	if ledger == nil {
 		return errors.New("nil traffic ledger")
 	}
-	ledger.Version = trafficSpoolVersion
-	ledger.InstallationID = s.installationID
-	if ledger.Instances == nil {
-		ledger.Instances = map[string]trafficLedgerInstance{}
+	mandatory := make(map[string]bool, len(keep)+1)
+	if ledger.LastInstance != "" {
+		mandatory[ledger.LastInstance] = true
 	}
-	ledger.Checksum = ledger.computeChecksum()
-	data, err := json.MarshalIndent(ledger, "", "  ")
-	if err != nil {
-		return err
+	for instance := range keep {
+		if strings.TrimSpace(instance) != "" {
+			mandatory[instance] = true
+		}
+	}
+	retained := make(map[string]trafficLedgerInstance)
+	var candidates []trafficLedgerCandidate
+	for name, item := range ledger.Instances {
+		if mandatory[name] {
+			retained[name] = item
+			continue
+		}
+		candidates = append(candidates, trafficLedgerCandidate{name: name, item: item})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].item.UpdatedAt != candidates[j].item.UpdatedAt {
+			return candidates[i].item.UpdatedAt > candidates[j].item.UpdatedAt
+		}
+		return candidates[i].name < candidates[j].name
+	})
+	recent := candidates
+	if len(recent) > TrafficAccountingLedgerRecentLimit {
+		recent = recent[:TrafficAccountingLedgerRecentLimit]
+	}
+	for _, candidate := range recent {
+		retained[candidate.name] = candidate.item
+	}
+	var data []byte
+	var err error
+	for {
+		candidateLedger := *ledger
+		candidateLedger.Version = trafficSpoolVersion
+		candidateLedger.InstallationID = s.installationID
+		candidateLedger.Instances = retained
+		candidateLedger.Checksum = candidateLedger.computeChecksum()
+		data, err = json.MarshalIndent(&candidateLedger, "", "  ")
+		if err != nil {
+			return err
+		}
+		if len(data) <= TrafficAccountingMaxLedgerBytes {
+			*ledger = candidateLedger
+			break
+		}
+		if len(recent) == 0 {
+			return fmt.Errorf("%w: %d mandatory instances still need %d bytes (limit %d)", ErrTrafficLedgerFull, len(retained), len(data), TrafficAccountingMaxLedgerBytes)
+		}
+		last := recent[len(recent)-1]
+		delete(retained, last.name)
+		recent = recent[:len(recent)-1]
 	}
 	path := filepath.Join(s.dir, trafficSpoolLedgerFile)
 	if info, err := os.Lstat(path); err == nil {
@@ -717,10 +777,23 @@ func (s *trafficAccountingSpool) quarantineFile(path, reason string) (string, er
 	if err := s.validate(); err != nil {
 		return "", err
 	}
-	var suffix [4]byte
-	_, _ = rand.Read(suffix[:])
 	cleanReason := sanitizeTrafficReason(reason)
-	target := filepath.Join(s.quarantineDir, filepath.Base(path)+"."+strconv.FormatInt(time.Now().UnixNano(), 10)+"."+cleanReason+"."+hex.EncodeToString(suffix[:])+".quarantine")
+	hash := quarantineContentHash(path)
+	target := filepath.Join(s.quarantineDir, filepath.Base(path)+"."+cleanReason+"."+hash+".quarantine")
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !trafficFileOwnedByUser(info) {
+			return "", fmt.Errorf("%w: existing quarantine evidence has unsafe type or owner", ErrTrafficSpoolUnsafe)
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		if err := syncTrafficDir(filepath.Dir(path)); err != nil {
+			return "", err
+		}
+		return target, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
 	if err := os.Rename(path, target); err != nil {
 		return "", err
 	}
@@ -731,6 +804,23 @@ func (s *trafficAccountingSpool) quarantineFile(path, reason string) (string, er
 		return "", err
 	}
 	return target, nil
+}
+
+func quarantineContentHash(path string) string {
+	h := sha256.New()
+	if f, err := trafficOpenNoFollow(path, os.O_RDONLY, 0); err == nil {
+		_, _ = io.Copy(h, f)
+		_ = f.Close()
+		return hex.EncodeToString(h.Sum(nil)[:8])
+	}
+	info, _ := os.Lstat(path)
+	fmt.Fprintf(h, "%s:%v:%d", path, info != nil, func() int64 {
+		if info != nil {
+			return info.Size()
+		}
+		return -1
+	}())
+	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
 func sanitizeTrafficReason(reason string) string {
