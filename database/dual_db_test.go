@@ -539,3 +539,37 @@ func TestPostgresNativeBackupRestore(t *testing.T) {
 		t.Fatalf("restored outbounds = %d, want 1", outbounds)
 	}
 }
+
+func TestDBConfigReadErrorNeverFallsBackToSQLite(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SUI_DB_FOLDER", dir)
+	t.Setenv("SUI_DB_TYPE", "")
+	t.Setenv("SUI_DB_DSN", "")
+	dbPath := config.GetDBPath()
+	if err := os.WriteFile(dbPath, []byte("placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A directory as the env file yields EISDIR on every platform, even root.
+	t.Setenv("SUI_DB_ENV_FILE", t.TempDir())
+	if err := database.InitDB(dbPath); err == nil {
+		t.Fatal("InitDB fell back to SQLite when the config file was unreadable")
+	}
+	if fresh, err := database.IsFresh(); err == nil || fresh {
+		t.Fatalf("IsFresh = %v, %v; want error", fresh, err)
+	}
+
+	// Readable file with postgres but no DSN must fail too, not open SQLite.
+	pgEnv := filepath.Join(dir, "pg.env")
+	if err := os.WriteFile(pgEnv, []byte("SUI_DB_TYPE=postgres\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SUI_DB_ENV_FILE", pgEnv)
+	err := database.InitDB(dbPath)
+	if err == nil || !strings.Contains(err.Error(), "SUI_DB_DSN") {
+		t.Fatalf("missing DSN from file: %v", err)
+	}
+	if fresh, err := database.IsFresh(); err == nil || fresh {
+		t.Fatalf("IsFresh with missing DSN = %v, %v; want error", fresh, err)
+	}
+}

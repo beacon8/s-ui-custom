@@ -31,19 +31,29 @@ func confirm(prompt string) bool {
 // live panel into one with the best-known default credentials in the world,
 // reachable from the internet, with nothing printed that looked like a
 // warning.
+func freshStatus() (int, error) {
+	fresh, err := database.IsFresh()
+	if err != nil {
+		return 2, err
+	}
+	if !fresh {
+		return 1, nil
+	}
+	return 0, nil
+}
+
 // checkFresh answers whether the configured database still has no admin user:
 // exit 0 fresh, exit 1 already initialised, exit 2 connection or configuration
 // error. The installer must tell "already installed" apart from "cannot tell",
 // because treating an unreachable PostgreSQL as non-fresh would skip the
 // credential setup and start against the wrong assumption.
 func checkFresh() {
-	fresh, err := database.IsFresh()
+	code, err := freshStatus()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "admin -fresh:", err)
-		os.Exit(2)
 	}
-	if !fresh {
-		os.Exit(1)
+	if code != 0 {
+		os.Exit(code)
 	}
 }
 

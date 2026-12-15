@@ -456,26 +456,24 @@ print_install_credentials() {
     fi
 }
 
-DB_ENV_FILE="/etc/s-ui/database.env"
+DB_ENV_FILE="${SUI_DB_ENV_FILE:-/etc/s-ui/database.env}"
 
-# A PostgreSQL install has no local .db file, so "is this a fresh install?"
-# has to come from the database itself. `sui admin -fresh` exits 0 (no admin
-# yet), 1 (already initialised) and 2 (connection or configuration error);
-# "cannot tell" must abort instead of being mistaken for an existing install.
+# "Is this a fresh install?" comes from the binary for every backend, so the
+# installer uses the same environment/file precedence as the service and CLI:
+# `sui admin -fresh` exits 0 (no admin yet), 1 (already initialised) and 2
+# (connection or configuration error); "cannot tell" aborts instead of being
+# mistaken for an existing install.
 db_is_fresh() {
     local rc=0
-    if [[ -s "$DB_ENV_FILE" ]] || [[ "${SUI_DB_TYPE:-}" == "postgres" ]]; then
-        /usr/local/s-ui/sui admin -fresh || rc=$?
-        case "$rc" in
-        0) return 0 ;;
-        1) return 1 ;;
-        *)
-            echo -e "${red}$(t db_probe_fail)${plain}" >&2
-            exit 1
-            ;;
-        esac
-    fi
-    [[ ! -f "${SUI_DB_FOLDER:-/usr/local/s-ui/db}/s-ui.db" ]]
+    /usr/local/s-ui/sui admin -fresh || rc=$?
+    case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *)
+        echo -e "${red}$(t db_probe_fail)${plain}" >&2
+        exit 1
+        ;;
+    esac
 }
 
 # urlencode prints $1 escaped for use inside a postgres:// URL userinfo.
@@ -494,8 +492,14 @@ urlencode() {
 # write_db_env stores the selected backend for the service and every CLI.
 # Mode 0600 in a 0700 directory; the file is never printed.
 write_db_env() {
-    local dsn="$1"
-    install -d -m 0700 /etc/s-ui || return 1
+    local dsn="$1" dir
+    dir=$(dirname "$DB_ENV_FILE")
+    if [[ ! -d "$dir" ]]; then
+        install -d -m 0700 "$dir" || return 1
+    fi
+    if [[ "$dir" == "/etc/s-ui" ]]; then
+        chmod 0700 "$dir" || return 1
+    fi
     if ! (umask 077; printf 'SUI_DB_TYPE=postgres\nSUI_DB_DSN=%s\n' "$dsn" >"$DB_ENV_FILE"); then
         return 1
     fi
@@ -692,6 +696,9 @@ setup_postgres_external() {
 # non-interactive fresh run keeps the old SQLite default unless
 # SUI_INSTALL_DB_CHOICE names one of auto-pg, sqlite or external-pg.
 select_database() {
+    if [[ -n "${SUI_DB_TYPE:-}" ]]; then
+        return 0
+    fi
     if [[ -s "$DB_ENV_FILE" ]]; then
         echo -e "${yellow}$(t pg_reuse)${plain}"
         return 0

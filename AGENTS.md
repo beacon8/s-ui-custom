@@ -17,6 +17,7 @@
 
 - 隔离 Linux 测试 install.sh 时，本地发布夹具必须严格匹配脚本期望的包名与校验项：`s-ui-linux-<arch>.tar.gz`（注意是 `s-ui-` 不是 `sui-`），`SHA256SUMS` 条目同名。先在容器/虚拟机里确认 `curl -sI http://127.0.0.1:<port>/s-ui-linux-<arch>.tar.gz` 为 200，再跑安装；404 先核对请求路径与本地服务实际文件名，不要反复盲试。
 - 在远程主机上用 `pkill -f <模式>` 时，模式不要出现在当前 SSH 命令行本身（会杀掉自己的会话）；用 `pkill -x python3` 或脚本文件封装。
+- PTY 安装测试：复装会跳过选库提示，必须独立匹配“是否继续修改设置”提示，不得依赖 `sent_choice` 状态；等待循环要有截止时间并在超时后退出，只清理本次自己启动的子进程/服务（记录 PID，不按宽泛名称误杀）。
 - 修改 `service/upgrade.go`、`install.sh`、`entrypoint.sh`、`s-ui.sh` 或 `s-ui.service` 后，除 `go test ./...` 外还要在隔离 Linux（systemd 或 OpenRC）实跑对应安装/重启路径，并在交付中区分实测与未测。
 
 ## 提交和推送

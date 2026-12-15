@@ -77,19 +77,31 @@ const (
 // variable always wins over the file.
 const DatabaseEnvFile = "/etc/s-ui/database.env"
 
-// dbSetting reads key from the environment first, then from the database env
-// file. The file is optional: a plain SQLite install has none.
-func dbSetting(key string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
+type dbFileConfig struct {
+	dbType string
+	dsn    string
+}
+
+func databaseEnvPath() string {
+	if path := os.Getenv("SUI_DB_ENV_FILE"); path != "" {
+		return path
 	}
-	path := os.Getenv("SUI_DB_ENV_FILE")
-	if path == "" {
-		path = DatabaseEnvFile
-	}
+	return DatabaseEnvFile
+}
+
+// readDatabaseEnvFile loads the shared database configuration. A missing file
+// is normal (plain SQLite install); any other read error (permissions, a
+// directory, I/O) is returned so a configured PostgreSQL install cannot
+// silently fall back to SQLite.
+func readDatabaseEnvFile() (dbFileConfig, error) {
+	var cfg dbFileConfig
+	path := databaseEnvPath()
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return ""
+		if os.IsNotExist(err) {
+			return cfg, nil
+		}
+		return cfg, fmt.Errorf("unable to read database configuration %s: %w", path, err)
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
@@ -97,30 +109,56 @@ func dbSetting(key string) string {
 			continue
 		}
 		name, value, ok := strings.Cut(line, "=")
-		if !ok || strings.TrimSpace(name) != key {
+		if !ok {
 			continue
 		}
 		value = strings.TrimSpace(value)
 		if len(value) >= 2 && (value[0] == '"' && value[len(value)-1] == '"' || value[0] == '\'' && value[len(value)-1] == '\'') {
 			value = value[1 : len(value)-1]
 		}
-		return value
+		switch strings.TrimSpace(name) {
+		case "SUI_DB_TYPE":
+			cfg.dbType = value
+		case "SUI_DB_DSN":
+			cfg.dsn = value
+		}
 	}
-	return ""
+	return cfg, nil
 }
 
-// GetDBType returns the configured database backend. Unset means SQLite.
-func GetDBType() (string, error) {
-	dbType := strings.ToLower(strings.TrimSpace(dbSetting("SUI_DB_TYPE")))
+func normalizeDBType(value string) (string, error) {
+	dbType := strings.ToLower(strings.TrimSpace(value))
 	switch dbType {
 	case "", DBSQLite:
 		return DBSQLite, nil
 	case DBPostgres:
 		return DBPostgres, nil
 	}
-	return "", fmt.Errorf("unsupported SUI_DB_TYPE %q: want sqlite or postgres", dbType)
+	return "", fmt.Errorf("unsupported SUI_DB_TYPE %q: want sqlite or postgres", value)
 }
 
-func GetDBDSN() string {
-	return dbSetting("SUI_DB_DSN")
+// GetDBType returns the configured database backend. Unset means SQLite. An
+// explicit environment variable takes priority over the database env file;
+// unreadable configuration is an error, never a silent SQLite fallback.
+func GetDBType() (string, error) {
+	if value := os.Getenv("SUI_DB_TYPE"); value != "" {
+		return normalizeDBType(value)
+	}
+	cfg, err := readDatabaseEnvFile()
+	if err != nil {
+		return "", err
+	}
+	return normalizeDBType(cfg.dbType)
+}
+
+// GetDBDSN returns the PostgreSQL connection string, or "" for SQLite.
+func GetDBDSN() (string, error) {
+	if value := os.Getenv("SUI_DB_DSN"); value != "" {
+		return value, nil
+	}
+	cfg, err := readDatabaseEnvFile()
+	if err != nil {
+		return "", err
+	}
+	return cfg.dsn, nil
 }

@@ -117,7 +117,10 @@ func openSQLite(dbPath string, c *gorm.Config) error {
 }
 
 func openPostgres(c *gorm.Config) error {
-	dsn := config.GetDBDSN()
+	dsn, err := config.GetDBDSN()
+	if err != nil {
+		return err
+	}
 	if dsn == "" {
 		return errors.New("SUI_DB_DSN is required when SUI_DB_TYPE=postgres")
 	}
@@ -126,7 +129,6 @@ func openPostgres(c *gorm.Config) error {
 	// them, so the schema keeps the same no-FK behaviour as SQLite.
 	pgCfg := *c
 	pgCfg.DisableForeignKeyConstraintWhenMigrating = true
-	var err error
 	db, err = gorm.Open(postgres.Open(dsn), &pgCfg)
 	if err != nil {
 		return fmt.Errorf("unable to open PostgreSQL: %w", err)

@@ -4,13 +4,16 @@ set -e
 DB_FOLDER="${SUI_DB_FOLDER:-/app/db}"
 DB_PATH="${DB_FOLDER}/s-ui.db"
 
-# PostgreSQL is selected through the environment or the shared config file
-# written by the host installer; containers normally pass the variables.
-db_is_postgres() {
-	[ "${SUI_DB_TYPE:-sqlite}" = "postgres" ] || grep -qs '^SUI_DB_TYPE=postgres' /etc/s-ui/database.env
-}
+# The binary resolves the backend (explicit environment > database env file >
+# SQLite), so the container uses exactly the same selection as the service and
+# the CLI, including SUI_DB_ENV_FILE overrides and case-insensitive values.
+db_kind=""
+if ! db_kind=$(./sui dbtype); then
+	echo "entrypoint: cannot resolve the database configuration; refusing to start" >&2
+	exit 1
+fi
 
-if db_is_postgres; then
+if [ "$db_kind" = "postgres" ]; then
 	# Ask the binary before touching anything: 0 = fresh, 1 = already
 	# initialised, anything else must stop the container rather than let the
 	# application create the default admin account on an unknown database.

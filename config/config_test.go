@@ -52,8 +52,8 @@ func TestDBSettingFromEnvFile(t *testing.T) {
 	if err != nil || dbType != DBPostgres {
 		t.Fatalf("GetDBType from file = %q, %v", dbType, err)
 	}
-	if got := GetDBDSN(); got != "postgres://u:p@127.0.0.1:5432/db?sslmode=require" {
-		t.Fatalf("GetDBDSN from file = %q", got)
+	if got, err := GetDBDSN(); err != nil || got != "postgres://u:p@127.0.0.1:5432/db?sslmode=require" {
+		t.Fatalf("GetDBDSN from file = %q, %v", got, err)
 	}
 
 	// An explicit environment variable overrides the file.
@@ -67,5 +67,63 @@ func TestDBSettingFromEnvFile(t *testing.T) {
 	t.Setenv("SUI_DB_TYPE", "")
 	if dbType, err := GetDBType(); err != nil || dbType != DBSQLite {
 		t.Fatalf("GetDBType missing file = %q, %v", dbType, err)
+	}
+}
+
+func TestDBConfigReadErrorsArePropagated(t *testing.T) {
+	dir := t.TempDir()
+	// A directory is unreadable as a file even when tests run as root.
+	t.Setenv("SUI_DB_ENV_FILE", dir)
+	t.Setenv("SUI_DB_TYPE", "")
+	t.Setenv("SUI_DB_DSN", "")
+	if _, err := GetDBType(); err == nil {
+		t.Fatal("GetDBType swallowed a configuration read error")
+	}
+	if _, err := GetDBDSN(); err == nil {
+		t.Fatal("GetDBDSN swallowed a configuration read error")
+	}
+
+	// Explicit environment wins even when the file is unreadable.
+	t.Setenv("SUI_DB_TYPE", DBPostgres)
+	t.Setenv("SUI_DB_DSN", "postgres://u:p@127.0.0.1:5432/db?sslmode=disable")
+	if dbType, err := GetDBType(); err != nil || dbType != DBPostgres {
+		t.Fatalf("explicit env type = %q, %v", dbType, err)
+	}
+	if dsn, err := GetDBDSN(); err != nil || dsn == "" {
+		t.Fatalf("explicit env dsn = %q, %v", dsn, err)
+	}
+
+	if os.Geteuid() != 0 {
+		path := filepath.Join(dir, "unreadable.env")
+		if err := os.WriteFile(path, []byte("SUI_DB_TYPE=postgres\n"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SUI_DB_ENV_FILE", path)
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		if _, err := GetDBType(); err == nil {
+			t.Fatal("GetDBType ignored an unreadable file (chmod 000)")
+		}
+	}
+}
+
+func TestDBConfigFileCaseQuotesAndExplicitOverride(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "database.env")
+	if err := os.WriteFile(path, []byte("SUI_DB_TYPE = \"Postgres\"\nSUI_DB_DSN='postgres://u:p@h:5432/db'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SUI_DB_ENV_FILE", path)
+	t.Setenv("SUI_DB_TYPE", "")
+	t.Setenv("SUI_DB_DSN", "")
+	if dbType, err := GetDBType(); err != nil || dbType != DBPostgres {
+		t.Fatalf("file type = %q, %v", dbType, err)
+	}
+	if dsn, err := GetDBDSN(); err != nil || dsn != "postgres://u:p@h:5432/db" {
+		t.Fatalf("file dsn = %q, %v", dsn, err)
+	}
+	t.Setenv("SUI_DB_TYPE", DBSQLite)
+	if dbType, err := GetDBType(); err != nil || dbType != DBSQLite {
+		t.Fatalf("explicit override = %q, %v", dbType, err)
 	}
 }

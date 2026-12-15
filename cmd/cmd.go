@@ -63,6 +63,7 @@ func ParseCmd() {
 		fmt.Println("    setting        set/reset/show settings")
 		fmt.Println("    healthcheck    exit 0 if the panel is listening on its configured port")
 		fmt.Println("    backup         create a database backup (.suibak)")
+		fmt.Println("    dbtype         print the configured database backend (sqlite or postgres)")
 		fmt.Println("    restore        restore a database backup (.suibak)")
 		fmt.Println()
 		adminCmd.Usage()
@@ -110,6 +111,14 @@ func ParseCmd() {
 
 	case "uri":
 		getPanelURI()
+
+	case "dbtype":
+		dbType, err := config.GetDBType()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		fmt.Println(dbType)
 
 	case "healthcheck":
 		healthCheck()
