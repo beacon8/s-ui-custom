@@ -39,6 +39,7 @@ type ClientBatchResult struct {
 	Matched int         `json:"matched"`
 	Changed int         `json:"changed"`
 	Apply   ClientApply `json:"apply"`
+	DryRun  bool        `json:"dryRun,omitempty"`
 }
 
 var clientBatchPatchFields = map[string]bool{
@@ -761,7 +762,7 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 	}
 	action = strings.TrimSpace(action)
 	switch action {
-	case "create", "patch", "renew", "resetUsage", "delete":
+	case "create", "patch", "renew", "resetUsage", "delete", "rebindOutbounds":
 	default:
 		return nil, clientFieldErr("INVALID_ACTION", "action", "unsupported batch action")
 	}
@@ -1171,6 +1172,25 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			hasCore = coreReq.needsApply()
 			result = ClientBatchResult{Matched: matched, Changed: len(changedSet)}
 			extraAudit = map[string]any{"fields": clientFieldNamesFromBoolMap(patchFields), "addDays": addDays, "addVolumeGB": addVolume}
+		case "rebindOutbounds":
+			rebindResult, rebindReq, rebindRouteChanged, rebindAudit, rebindDryRun, ce := s.batchRebindOutbounds(tx, targetIDs, params)
+			if ce != nil {
+				return nil, ce
+			}
+			result = *rebindResult
+			coreReq = rebindReq
+			routeChanged = rebindRouteChanged
+			hasCore = rebindReq.needsApply()
+			extraAudit = rebindAudit
+			if rebindDryRun {
+				if rbErr := clientRollbackTxOnce(tx, &settled); rbErr != nil {
+					return nil, clientDBError("rebind dry run rollback", rbErr)
+				}
+				return &result, nil
+			}
+			if ce := acquireGuard(); ce != nil {
+				return nil, ce
+			}
 		case "resetUsage":
 			if len(params) != 0 {
 				return nil, clientFieldErr("INVALID_PARAMS", "params", "resetUsage params must be {}")
