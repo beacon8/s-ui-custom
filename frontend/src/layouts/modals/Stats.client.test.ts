@@ -74,7 +74,7 @@ describe('Stats client history scope', () => {
     expect(text).toContain('Client ID: 42')
     expect(text).toContain('By client ID')
     expect(text).toContain('Legacy by name')
-    expect(text).toContain('History saved for this client ID')
+    expect(text).toContain('Only history written by client ID')
     expect(text).toContain('111 B')
     expect(text).toContain('222 B')
     expect(text).toContain('333 B')
