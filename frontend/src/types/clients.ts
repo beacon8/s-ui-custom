@@ -123,6 +123,38 @@ export interface ClientRuntimeResponse {
   items: ClientRuntimeItem[]
 }
 
+export interface ClientSessionInfo {
+  // Decimal string; never parse into a JS number (IDs may exceed 2^53).
+  id: string
+  clientId?: number
+  inbound?: string
+  user?: string
+  outbound?: string
+  network?: string
+  source?: string
+  client?: string
+  destination: string
+  domain?: string
+  // Optional display field; raw rule/config is never returned.
+  rule?: string
+  createdAt: number
+  up: number
+  down: number
+}
+
+export interface ClientSessionsPage {
+  clientId: number
+  items: ClientSessionInfo[]
+  total: number
+  nextCursor: string
+  sampledAt: number
+}
+
+export interface ClientSessionsQuery {
+  limit?: number
+  cursor?: string
+}
+
 export interface ClientOption {
   value: number | string
   label: string
