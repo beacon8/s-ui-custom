@@ -86,11 +86,13 @@ const router = createRouter({
 })
 
 let intervalId: ReturnType<typeof setInterval> | undefined
-let pollMode: 'none' | 'clients' | 'full' = 'none'
+let pollMode: 'none' | 'clients' | 'outbounds' | 'full' = 'none'
 
-// The clients route has its own lightweight bootstrap poll. Other (not yet
-// migrated) routes keep the full api/load poll for compatibility; switching
-// routes replaces the one interval rather than stacking a second timer.
+// Migrated routes use bounded polls: clients has its own bootstrap revision;
+// outbounds owns its bounded page and page-id online polls inside the view, so
+// the router starts no full poll there. Other (not yet migrated) routes keep
+// the full api/load poll for compatibility; switching routes replaces the one
+// interval rather than stacking a second timer.
 const pollOnce = () => {
   if (pollMode === 'clients') {
     void Data().loadClientsBootstrap()
@@ -104,17 +106,21 @@ const stopDataInterval = () => {
     clearInterval(intervalId)
     intervalId = undefined
   }
+  if (pollMode !== 'none') Data().invalidatePendingLoads()
   pollMode = 'none'
 }
 
-const startDataInterval = (mode: 'clients' | 'full') => {
-  if (intervalId && pollMode === mode) return
+const startDataInterval = (mode: 'clients' | 'outbounds' | 'full') => {
+  if (pollMode === mode && (mode === 'outbounds' || intervalId)) return
   const previous = pollMode
   stopDataInterval()
-  // Leaving the clients route must leave unmigrated pages with a complete
+  // Leaving a partial route must leave unmigrated pages with a complete
   // global store; they must never see a stale partial snapshot.
-  if (mode === 'full' && previous === 'clients') Data().lastLoad = 0
+  if (mode === 'full' && previous !== 'none') Data().lastLoad = 0
   pollMode = mode
+  // The outbounds view polls its own bounded server page and page-id online
+  // query; the router adds no full api/load or api/onlines poll.
+  if (mode === 'outbounds') return
   pollOnce()
   intervalId = setInterval(pollOnce, 10000)
 }
@@ -126,6 +132,7 @@ router.beforeEach((to) => {
 
   // If the route requires authentication and the user is not authenticated, redirect to /login
   if (to.meta.requiresAuth && !authenticated) {
+    stopDataInterval()
     return '/login'
   }
   if (to.path === '/login' && authenticated) {
@@ -134,10 +141,13 @@ router.beforeEach((to) => {
   }
 
   // Load default data
-  if (to.path === '/login') {
+  const path = to.path.length > 1 ? to.path.replace(/\/+$/, '') : to.path
+  if (path === '/login') {
     stopDataInterval()
-  } else if (to.path === '/clients') {
+  } else if (path === '/clients') {
     startDataInterval('clients')
+  } else if (path === '/outbounds') {
+    startDataInterval('outbounds')
   } else {
     startDataInterval('full')
   }

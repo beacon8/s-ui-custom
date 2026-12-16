@@ -61,6 +61,7 @@ export interface UpdateInfo {
 type Tagged = Inbound | Outbound | Srv | Endpoint
 
 let clientBootstrapSeq = 0
+let loadDataSeq = 0
 
 const Data = defineStore('Data', {
   state: () => ({ 
@@ -92,6 +93,12 @@ const Data = defineStore('Data', {
     tlsConfigs: <tls[]>[],
   }),
   actions: {
+    // Invalidate in-flight route polls so a late response from the previous
+    // route cannot overwrite the store after navigating or logging out.
+    invalidatePendingLoads() {
+      clientBootstrapSeq++
+      loadDataSeq++
+    },
     // Lightweight client-route poll: only revision/maintenance/small globals.
     // Never fetches clients, inbounds, outbounds, config, online or IP maps.
     async loadClientsBootstrap() {
@@ -115,7 +122,9 @@ const Data = defineStore('Data', {
       if (Object.hasOwn(obj, 'enableTraffic')) this.enableTraffic = obj.enableTraffic ?? false
     },
     async loadData() {
+      const seq = ++loadDataSeq
       const msg = await HttpUtils.get<LoadedData>('api/load', this.lastLoad >0 ? {lu: this.lastLoad} : {} )
+      if (seq !== loadDataSeq) return
       if(msg.success) {
         if (msg.obj.onlines) this.onlines = msg.obj.onlines
         if (msg.obj.connections) this.connections = msg.obj.connections

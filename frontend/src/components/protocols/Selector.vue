@@ -16,6 +16,7 @@
           style="margin-bottom: 0;"
         >
           <a-select
+            v-if="!remote"
             v-model:value="data.outbounds"
             mode="tags"
             style="width: 100%"
@@ -29,6 +30,20 @@
               {{ tag }}
             </a-select-option>
           </a-select>
+          <a-select
+            v-else
+            v-model:value="data.outbounds"
+            mode="tags"
+            show-search
+            :filter-option="false"
+            :options="remoteOptions"
+            :loading="optionsLoading"
+            style="width: 100%"
+            @change="updateDefault"
+            @search="searchOptions"
+            @dropdown-visible-change="onDropdown"
+            @popup-scroll="onPopupScroll"
+          />
         </a-form-item>
       </a-col>
       <a-col
@@ -62,8 +77,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, watch } from 'vue'
 import { Outbound } from '@/types/outbounds'
+import { useOutboundOptions } from '@/outbounds/useOutboundOptions'
 
 // Selector is outbound only: it groups other outbounds and names one of them
 // as the default.
@@ -82,9 +98,44 @@ const model = defineModel<Outbound>('data', { required: true })
 // returns the same object, so edits still reach the parent.
 const data = computed(() => model.value as unknown as SelectorData)
 
-defineProps<{
-  tags: string[]
-}>()
+const props = withDefaults(defineProps<{
+  tags?: string[]
+  remote?: boolean
+}>(), { tags: () => [], remote: false })
+
+const {
+  options: remoteOptions,
+  loading: optionsLoading,
+  hasMore: hasMoreOptions,
+  search: searchOptions,
+  ensureLoaded: ensureOptions,
+  loadMore: loadMoreOptions,
+  backfill: backfillOptions,
+  cancel: cancelOptions,
+} = useOutboundOptions('all')
+
+watch(() => [...(data.value.outbounds ?? [])], async (selected) => {
+  if (!props.remote) return
+  const missing = await backfillOptions(selected)
+  if (!missing || missing.length === 0) return
+  const missingSet = new Set(missing)
+  data.value.outbounds = (data.value.outbounds ?? []).filter(tag => !missingSet.has(tag))
+  if (data.value.default && missingSet.has(data.value.default)) delete data.value.default
+}, { immediate: true })
+
+function onDropdown(open: boolean) {
+  if (open) ensureOptions()
+}
+
+function onPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+  const el = event?.target ?? event?.currentTarget
+  if (!el || !hasMoreOptions.value) return
+  if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+    void loadMoreOptions()
+  }
+}
+
+onBeforeUnmount(() => { cancelOptions() })
 
 function updateDefault() {
   const def = data.value.default

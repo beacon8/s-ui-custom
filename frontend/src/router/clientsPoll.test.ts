@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises } from '@vue/test-utils'
-import { installTransport, ok, type TestTransport } from '@/clients/testTransport'
+import { installTransport, ok, type TestTransport, type TransportReply } from '@/clients/testTransport'
 import { setAuthenticated, clearAuthenticated } from '@/plugins/auth'
 import Data from '@/store/modules/data'
 import router from '@/router'
@@ -19,6 +19,9 @@ beforeEach(async () => {
   transport = installTransport((req) => {
     if (req.url === 'api/clients/bootstrap') {
       return ok({ revision: 'r1', maintenance: false, subURI: 'https://sub/', enableTraffic: true, os: 'linux' })
+    }
+    if (req.url === 'api/onlines') {
+      return ok({ outbound: ['out-1'], inbound: [], user: [] })
     }
     if (req.url === 'api/load') {
       return ok({ maintenance: false, onlines: { user: [] }, connections: {}, ipCounts: {} })
@@ -68,7 +71,7 @@ describe('router polling for the clients route', () => {
     expect(transport.find('GET', 'api/load')).toHaveLength(0)
 
     transport.reset()
-    await router.push('/outbounds')
+    await router.push('/inbounds')
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
@@ -93,5 +96,142 @@ describe('router polling for the clients route', () => {
     expect(Data().enableTraffic).toBe(false)
     expect(Data().clients).toEqual([])
     expect(Data().onlines.user).toEqual([])
+  })
+})
+
+describe('router polling for the outbounds route', () => {
+  it('direct /outbounds entry starts no full or global-online poll', async () => {
+    await router.push('/outbounds')
+    await flushPromises()
+    expect(transport.find('GET', 'api/onlines')).toHaveLength(0)
+    expect(transport.find('GET', 'api/load')).toHaveLength(0)
+    expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(0)
+    expect(transport.requests).toHaveLength(0)
+
+    await vi.advanceTimersByTimeAsync(30000)
+    await flushPromises()
+    expect(transport.requests).toHaveLength(0)
+  })
+
+  it('switches between outbounds, migrated and legacy routes with one interval and fresh full loads', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/load') {
+        return ok({ config: {}, maintenance: false, outbounds: [{ id: 1, tag: 'old' }], onlines: { user: [] } })
+      }
+      if (req.url === 'api/onlines') return ok({ outbound: ['out-1'] })
+      if (req.url === 'api/clients/bootstrap') return ok({ revision: 'r1', maintenance: false })
+      return ok({})
+    })
+    await router.push('/inbounds')
+    await flushPromises()
+    expect(transport.find('GET', 'api/load')).toHaveLength(1)
+    expect(Data().lastLoad).toBeGreaterThan(0)
+
+    transport.reset()
+    await router.push('/outbounds')
+    await flushPromises()
+    expect(transport.requests).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(20000)
+    await flushPromises()
+    expect(transport.requests).toHaveLength(0)
+
+    transport.reset()
+    await router.push('/clients')
+    await flushPromises()
+    expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(1)
+    expect(transport.find('GET', 'api/onlines')).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(10000)
+    await flushPromises()
+    expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(2)
+    expect(transport.find('GET', 'api/onlines')).toHaveLength(0)
+    expect(transport.find('GET', 'api/load')).toHaveLength(0)
+
+    transport.reset()
+    await router.push('/inbounds')
+    await flushPromises()
+    expect(transport.find('GET', 'api/load')).toHaveLength(1)
+    expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(10000)
+    await flushPromises()
+    expect(transport.find('GET', 'api/load')).toHaveLength(2)
+    expect(transport.find('GET', 'api/onlines')).toHaveLength(0)
+    expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(0)
+  })
+
+  it('stops polling on logout/login and does not stack timers after re-entry', async () => {
+    await router.push('/clients')
+    await flushPromises()
+    expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(1)
+
+    clearAuthenticated()
+    await router.push('/login')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(30000)
+    await flushPromises()
+    expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(1)
+    expect(transport.find('GET', 'api/load')).toHaveLength(0)
+
+    setAuthenticated()
+    await router.push('/outbounds')
+    await flushPromises()
+    expect(transport.requests).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(10000)
+    await flushPromises()
+    expect(transport.requests).toHaveLength(1)
+
+    await router.push('/clients')
+    await flushPromises()
+    expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(10000)
+    await flushPromises()
+    expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(3)
+
+    clearAuthenticated()
+    await router.push('/inbounds')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/login')
+    await vi.advanceTimersByTimeAsync(20000)
+    await flushPromises()
+    expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(3)
+    expect(transport.find('GET', 'api/load')).toHaveLength(0)
+  })
+
+  it('ignores late responses from the previous route', async () => {
+    let resolveLoad: ((value: TransportReply) => void) | undefined
+    transport.setHandler((req) => {
+      if (req.url === 'api/load') {
+        return new Promise<TransportReply>((resolve) => { resolveLoad = resolve })
+      }
+      if (req.url === 'api/onlines') return ok({ outbound: ['out-1'] })
+      return ok({})
+    })
+    await router.push('/inbounds')
+    expect(transport.find('GET', 'api/load')).toHaveLength(1)
+    await router.push('/outbounds')
+    await flushPromises()
+    expect(transport.find('GET', 'api/onlines')).toHaveLength(0)
+    resolveLoad!(ok({ config: {}, maintenance: true, outbounds: [{ id: 1, tag: 'late' }] }))
+    await flushPromises()
+    expect(Data().outbounds).toEqual([])
+    expect(Data().maintenance).toBe(false)
+    expect(Data().lastLoad).toBe(0)
+
+    let resolveBootstrap: ((value: TransportReply) => void) | undefined
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/bootstrap') {
+        return new Promise<TransportReply>((resolve) => { resolveBootstrap = resolve })
+      }
+      if (req.url === 'api/load') return ok({ config: {}, maintenance: false, onlines: { user: [] } })
+      return ok({})
+    })
+    await router.push('/clients')
+    await flushPromises()
+    expect(resolveBootstrap).toBeTruthy()
+    await router.push('/outbounds')
+    await flushPromises()
+    resolveBootstrap!(ok({ revision: 'late-r', maintenance: true }))
+    await flushPromises()
+    expect(Data().clientRevision).toBe('')
+    expect(Data().maintenance).toBe(false)
   })
 })

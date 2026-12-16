@@ -4,7 +4,6 @@
     v-model="modal.visible"
     :visible="modal.visible"
     :data="modal.data"
-    :tags="outboundTags"
     @close="closeModal"
   />
   <OutboundReplaceIp
@@ -16,7 +15,6 @@
   <OutboundBulk
     v-model="bulkModal.visible"
     :visible="bulkModal.visible"
-    :outbound-tags="outboundTags"
     @close="closeBulkModal"
   />
   <Stats
@@ -69,7 +67,7 @@
         <a-button
           type="default"
           :loading="testRunning"
-          :disabled="testRunning || testableAll.length === 0"
+          :disabled="testRunning || testableAllCount === 0"
         >
           <template #icon>
             <AppIcon name="speedometer" />
@@ -80,24 +78,24 @@
           <a-menu>
             <a-menu-item
               key="selected"
-              :disabled="testableSelected.length === 0"
+              :disabled="testableSelectedCount === 0"
               @click="startTest('selected')"
             >
-              {{ $t('out.testSelected', { n: testableSelected.length }) }}
+              {{ $t('out.testSelected', { n: testableSelectedCount }) }}
             </a-menu-item>
             <a-menu-item
               key="filtered"
-              :disabled="testableFiltered.length === 0"
+              :disabled="testableFilteredCount === 0"
               @click="startTest('filtered')"
             >
-              {{ $t('out.testFiltered', { n: testableFiltered.length }) }}
+              {{ $t('out.testFiltered', { n: testableFilteredCount }) }}
             </a-menu-item>
             <a-menu-item
               key="all"
-              :disabled="testableAll.length === 0"
+              :disabled="testableAllCount === 0"
               @click="startTest('all')"
             >
-              {{ $t('out.testAll', { n: testableAll.length }) }}
+              {{ $t('out.testAll', { n: testableAllCount }) }}
             </a-menu-item>
           </a-menu>
         </template>
@@ -197,10 +195,11 @@
       :lg="7"
     >
       <div class="outbound-count-row">
-        <span class="search-count">{{ filteredOutbounds.length }} / {{ outbounds.length }}</span>
+        <span class="search-count">{{ total }} / {{ counts.total }}</span>
         <a-button
           size="small"
-          :disabled="!canSelectAllMatching"
+          :loading="selectAllLoading"
+          :disabled="!canSelectAllMatching || selectAllLoading"
           @click="selectAllMatching"
         >
           {{ $t('out.selectAllMatching', { n: selectableMatchCount }) }}
@@ -212,7 +211,7 @@
     <a-col :span="24">
       <a-table
         :columns="headers"
-        :data-source="filteredOutbounds"
+        :data-source="items"
         :pagination="paginationConfig"
         :row-selection="rowSelection"
         :scroll="{ x: 'max-content' }"
@@ -241,7 +240,7 @@
           </template>
           <template v-else-if="column.key === 'online'">
             <a-tooltip
-              v-if="onlines.includes(record.tag)"
+              v-if="isOnline(record)"
               :title="$t('sessions.title')"
             >
               <a-tag
@@ -377,14 +376,14 @@ import OutboundBulk from '@/layouts/modals/OutboundBulk.vue'
 import OutboundReplaceIp from '@/layouts/modals/OutboundReplaceIp.vue'
 import Stats from '@/layouts/modals/Stats.vue'
 import Sessions from '@/layouts/modals/Sessions.vue'
-import { Outbound } from '@/types/outbounds'
-import { computed, ref, watch } from 'vue'
+import type { Outbound } from '@/types/outbounds'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { i18n } from '@/locales'
 import UrlTestTarget from '@/components/UrlTestTarget.vue'
 import { useUrlTestTarget } from '@/composables/useUrlTestTarget'
-import { clampPage as clampPageValue } from '@/utils/pagination'
-import { useListLoading } from '@/composables/useListLoading'
-import { matchesOutboundBatchSearch, matchesOutboundSearch, parseBatchOutboundSearch } from '@/utils/outboundSearch'
+import { parseBatchOutboundSearch } from '@/utils/outboundSearch'
+import outboundApi, { type OutboundListRow } from '@/outbounds/api'
+import { useOutboundPage } from '@/outbounds/useOutboundPage'
 
 // What api/checkOutbound answers with.
 interface CheckReply {
@@ -417,7 +416,207 @@ const checkOutbound = async (tag: string, link: string = testLink.value ?? ''): 
 
 // Testing dials the outbound itself, so it is independent from the socks/http
 // restriction the replace-IP action needs.
-const testable = (o: Outbound) => o.type !== 'block'
+const testable = (o: Pick<OutboundListRow, 'type'>) => o.type !== 'block'
+
+const {
+  query,
+  page,
+  limit,
+  items,
+  total,
+  counts,
+  loading,
+  onlineIds,
+  setFilter,
+  setPageSize,
+  goToPage,
+  refreshPage,
+  selection,
+  start,
+  stop,
+} = useOutboundPage()
+
+const searchQuery = ref('')
+const batchOpen = ref(false)
+const batchDraft = ref('')
+// Parsed once when 应用 is clicked; while editing the draft these stay put.
+const batchTerms = ref<string[][]>([])
+const batchActive = computed(() => batchTerms.value.length > 0)
+
+const activeBatchText = (): string => batchTerms.value.map(row => row.join(' ')).join('\n')
+
+const applyBatch = () => {
+  batchTerms.value = parseBatchOutboundSearch(batchDraft.value)
+  searchQuery.value = ''
+  batchOpen.value = false
+  void setFilter({ q: '', batch: activeBatchText() })
+}
+
+const clearBatch = () => {
+  batchDraft.value = ''
+  batchTerms.value = []
+  batchOpen.value = false
+  void setFilter({ q: searchQuery.value, batch: '' })
+}
+
+watch(searchQuery, (q) => {
+  if (batchActive.value) return
+  void setFilter({ q, batch: '' })
+})
+
+const selectedTags = ref<string[]>([])
+const selectedRows = ref<Record<string, OutboundListRow>>({})
+const replaceModal = ref(false)
+const replaceDone = ref(false)
+const selectable = (item: Pick<OutboundListRow, 'type'>): boolean => ['socks', 'http'].includes(item.type)
+
+const selectedRow = (tag: string): OutboundListRow | undefined => selectedRows.value[tag]
+
+const dropSelected = (tag: string): void => {
+  if (!Object.hasOwn(selectedRows.value, tag)) return
+  const next = { ...selectedRows.value }
+  delete next[tag]
+  selectedRows.value = next
+  selectedTags.value = selectedTags.value.filter(item => item !== tag)
+}
+
+// Keep only the current page and selected rows. A selected tag returning with
+// a different id was deleted and rebuilt; drop the old selection so a later
+// action cannot silently hit the new same-name outbound.
+watch(items, (list) => {
+  const next = { ...selectedRows.value }
+  const stale: string[] = []
+  for (const item of list) {
+    const prev = next[item.tag]
+    if (!prev) continue
+    if (prev.id !== item.id || !selectable(item)) {
+      delete next[item.tag]
+      stale.push(item.tag)
+    } else {
+      next[item.tag] = item
+    }
+  }
+  if (stale.length > 0) {
+    selectedRows.value = next
+    selectedTags.value = selectedTags.value.filter(tag => !stale.includes(tag))
+  }
+}, { immediate: true })
+
+// Zero outside batch mode so a disabled button does not advertise a count for
+// the full list ("select everything" by accident was the caveat).
+const selectableMatchCount = computed(() => {
+  if (!batchActive.value) return 0
+  return counts.filteredSelectable
+})
+
+// Selections from another filter must not disable selecting the new match set:
+// only an empty filtered match set blocks this action. Re-selecting already
+// selected tags is a harmless snapshot merge.
+const canSelectAllMatching = computed(() => {
+  return batchActive.value && counts.filteredSelectable > 0
+})
+
+const selectAllLoading = ref(false)
+const selectAllMatching = async () => {
+  if (selectAllLoading.value || !canSelectAllMatching.value) return
+  selectAllLoading.value = true
+  try {
+    const result = await selection('selectable')
+    if (!result.ok || !result.items) return
+    // Freeze the server's snapshot rows into the local selection; later new
+    // matches on the server must not silently join an existing selection.
+    const nextRows = { ...selectedRows.value }
+    const nextTags = [...selectedTags.value]
+    for (const item of result.items) {
+      if (!item?.tag || !selectable(item)) continue
+      if (!Object.hasOwn(nextRows, item.tag)) nextTags.push(item.tag)
+      nextRows[item.tag] = item
+    }
+    selectedRows.value = nextRows
+    selectedTags.value = nextTags
+  } finally {
+    selectAllLoading.value = false
+  }
+}
+
+const closeReplace = () => {
+  replaceModal.value = false
+  if (replaceDone.value) {
+    selectedTags.value = []
+    selectedRows.value = {}
+    replaceDone.value = false
+    clearConfigCache()
+    void refreshPage()
+  }
+}
+
+const replaceTargets = computed((): Outbound[] => {
+  return selectedTags.value
+    .map(tag => selectedRows.value[tag])
+    .filter((item): item is OutboundListRow => item !== undefined && selectable(item))
+    .map(item => item as unknown as Outbound)
+})
+
+// Ant reports the selected keys in table order. Keep the existing order and
+// append only newly selected keys, so C -> B -> A is preserved.
+const onSelectionChange = (keys: (string | number)[]) => {
+  const next = keys.map(String)
+  const nextSet = new Set(next)
+  const pageByTag = new Map(items.value.map(item => [item.tag, item]))
+  const rows = { ...selectedRows.value }
+  for (const tag of Object.keys(rows)) {
+    if (!nextSet.has(tag)) delete rows[tag]
+  }
+  for (const tag of next) {
+    const pageRow = pageByTag.get(tag)
+    if (!pageRow) continue
+    const prev = rows[tag]
+    if (prev && prev.id !== pageRow.id) {
+      // Same-name rebuild: never redirect the old selection onto the new row.
+      delete rows[tag]
+      continue
+    }
+    rows[tag] = pageRow
+  }
+  const finalTags = next.filter(tag => Object.hasOwn(rows, tag))
+  selectedRows.value = rows
+  const kept = selectedTags.value.filter(tag => finalTags.includes(tag))
+  const added = finalTags.filter(tag => !selectedTags.value.includes(tag))
+  selectedTags.value = [...kept, ...added]
+}
+
+const rowSelection = computed(() => ({
+  selectedRowKeys: selectedTags.value,
+  preserveSelectedRowKeys: true,
+  getCheckboxProps: (item: OutboundListRow) => ({ disabled: !selectable(item) }),
+  onChange: onSelectionChange,
+}))
+
+const onlineSet = computed(() => new Set(onlineIds.value))
+const isOnline = (item: Pick<OutboundListRow, 'id'>): boolean => onlineSet.value.has(item.id)
+
+const display = (value: unknown): string => {
+  if (value === undefined || value === null || value === '') return '—'
+  return String(value)
+}
+
+const tlsText = (item: OutboundListRow): string => {
+  if (!Object.hasOwn(item, 'tls')) return '—'
+  return i18n.global.t(item.tls ? 'enable' : 'disable')
+}
+
+const paginationConfig = computed(() => {
+  if (total.value <= 10) return false
+  return {
+    current: page.value,
+    pageSize: limit.value,
+    total: total.value,
+    showSizeChanger: true,
+    pageSizeOptions: ['10', '25', '50', '100'],
+    onChange: (nextPage: number) => { void goToPage(nextPage) },
+    onShowSizeChange: (_current: number, size: number) => { void setPageSize(size) },
+  }
+})
 
 interface TestRun {
   done: number
@@ -431,13 +630,19 @@ const testRun = ref<TestRun | null>(null)
 const lastFailed = ref<string[]>([])
 const TEST_CONCURRENCY = 3
 
-const testableAll = computed(() => outbounds.value.filter(testable))
-const testableSelected = computed(() => outbounds.value.filter(o => testable(o) && selectedTags.value.includes(o.tag)))
-const testableFiltered = computed(() => filteredOutbounds.value.filter(testable))
+const testableAllCount = computed(() => counts.testable)
+const testableFilteredCount = computed(() => counts.filteredTestable)
+const testableSelectedTags = computed(() => {
+  return selectedTags.value.filter((tag) => {
+    const row = selectedRow(tag)
+    return row !== undefined && testable(row)
+  })
+})
+const testableSelectedCount = computed(() => testableSelectedTags.value.length)
 
 const runTest = async (tags: string[], link?: string) => {
   if (testRunning.value) return
-  const unique = [...new Set(tags)].filter(tag => outbounds.value.some(o => o.tag === tag && testable(o)))
+  const unique = [...new Set(tags)].filter(Boolean)
   if (unique.length === 0) return
   const target = link ?? testLink.value ?? ''
   testRunning.value = true
@@ -463,11 +668,18 @@ const runTest = async (tags: string[], link?: string) => {
   }
 }
 
-const startTest = (scope: 'selected' | 'filtered' | 'all') => {
-  const list = scope === 'selected' ? testableSelected.value
-    : scope === 'filtered' ? testableFiltered.value
-      : testableAll.value
-  void runTest(list.map(o => o.tag))
+const startTest = async (scope: 'selected' | 'filtered' | 'all') => {
+  if (testRunning.value) return
+  if (scope === 'selected') {
+    await runTest(testableSelectedTags.value)
+    return
+  }
+  // all/filtered scopes are resolved by the same bounded selection endpoint
+  // instead of reading or filtering a full outbound collection client-side.
+  const filter = scope === 'filtered' ? { q: query.q, batch: query.batch } : { q: '', batch: '' }
+  const result = await selection('testable', filter)
+  if (!result.ok || !result.items) return
+  await runTest(result.items.map(item => item.tag))
 }
 
 // Retrying failures keeps the address used by the previous round, so a changed
@@ -476,165 +688,6 @@ const retestFailed = () => {
   if (!testRun.value) return
   void runTest([...lastFailed.value], testRun.value.link)
 }
-
-const outbounds = computed((): Outbound[] => {
-  return <Outbound[]> Data().outbounds
-})
-
-// Defined after `outbounds`: useListLoading reads the source once at setup.
-const loading = useListLoading(() => outbounds.value)
-
-const searchQuery = ref('')
-const batchOpen = ref(false)
-const batchDraft = ref('')
-// Parsed once when 应用 is clicked; while editing the draft these stay put.
-const batchTerms = ref<string[][]>([])
-const batchActive = computed(() => batchTerms.value.length > 0)
-
-const applyBatch = () => {
-  batchTerms.value = parseBatchOutboundSearch(batchDraft.value)
-  searchQuery.value = ''
-  currentPage.value = 1
-  batchOpen.value = false
-}
-
-const clearBatch = () => {
-  batchDraft.value = ''
-  batchTerms.value = []
-  currentPage.value = 1
-  batchOpen.value = false
-}
-
-const filteredOutbounds = computed((): Outbound[] => {
-  if (batchActive.value) {
-    return outbounds.value.filter((item) => matchesOutboundBatchSearch(item, batchTerms.value))
-  }
-  return outbounds.value.filter((item) => matchesOutboundSearch(item, searchQuery.value))
-})
-
-const selectedTags = ref<string[]>([])
-const replaceModal = ref(false)
-const replaceDone = ref(false)
-const selectable = (item: Outbound): boolean => ['socks', 'http'].includes(item.type)
-
-// Zero outside batch mode so a disabled button does not advertise a count for
-// the full list ("select everything" by accident was the caveat).
-const selectableMatchCount = computed(() => {
-  if (!batchActive.value) return 0
-  return filteredOutbounds.value.filter(selectable).length
-})
-
-// Only an applied batch query may select across pages. Clearing the search
-// restores the full list, and this must not become "select every outbound".
-const canSelectAllMatching = computed(() => {
-  if (!batchActive.value) return false
-  return filteredOutbounds.value.some((item) => selectable(item) && !selectedTags.value.includes(item.tag))
-})
-
-const selectAllMatching = () => {
-  const existing = new Set(selectedTags.value)
-  const additions = filteredOutbounds.value
-    .filter((item) => selectable(item) && !existing.has(item.tag))
-    .map((item) => item.tag)
-  selectedTags.value = [...selectedTags.value, ...additions]
-}
-const closeReplace = () => {
-  replaceModal.value = false
-  if (replaceDone.value) {
-    selectedTags.value = []
-    replaceDone.value = false
-  }
-}
-
-const replaceTargets = computed((): Outbound[] => {
-  return selectedTags.value
-    .map(tag => outbounds.value.find(item => item.tag === tag))
-    .filter((item): item is Outbound => item !== undefined && selectable(item))
-})
-
-// Ant reports the selected keys in table order. Keep the existing order and
-// append only newly selected keys, so C -> B -> A is preserved.
-const onSelectionChange = (keys: (string | number)[]) => {
-  const next = keys.map(String)
-  const nextSet = new Set(next)
-  const kept = selectedTags.value.filter(tag => nextSet.has(tag))
-  const added = next.filter(tag => !selectedTags.value.includes(tag))
-  selectedTags.value = [...kept, ...added]
-}
-
-const rowSelection = computed(() => ({
-  selectedRowKeys: selectedTags.value,
-  preserveSelectedRowKeys: true,
-  getCheckboxProps: (item: Outbound) => ({ disabled: !selectable(item) }),
-  onChange: onSelectionChange,
-}))
-
-watch(outbounds, (list) => {
-  selectedTags.value = selectedTags.value.filter(tag => {
-    const item = list.find(outbound => outbound.tag === tag)
-    return item !== undefined && selectable(item)
-  })
-})
-
-const outboundTags = computed((): string[] => {
-  return [...(Data().outbounds?.map((o:Outbound) => o.tag) ?? []), ...(Data().endpoints?.map(e => e.tag) ?? [])]
-})
-
-const onlines = computed(() => {
-  return Data().onlines.outbound?? []
-})
-
-const display = (value: unknown): string => {
-  if (value === undefined || value === null || value === '') return '—'
-  return String(value)
-}
-
-const tlsText = (item: Outbound): string => {
-  if (!Object.hasOwn(item, 'tls')) return '—'
-  return i18n.global.t(item.tls?.enabled ? 'enable' : 'disable')
-}
-
-// The same localStorage setting as Clients.vue: changing the page size on
-// either page is intentionally shared.
-const itemPerPage = ref(localStorage.getItem('items-per-page') || '10')
-const pageSize = computed(() => {
-  const n = Number(itemPerPage.value)
-  return n > 0 ? n : 10
-})
-const currentPage = ref(1)
-
-const setItemPerPage = (items: number) => {
-  itemPerPage.value = items.toString()
-  localStorage.setItem('items-per-page', items.toString())
-}
-
-const clampPage = () => {
-  currentPage.value = clampPageValue(currentPage.value, filteredOutbounds.value.length, pageSize.value)
-}
-
-watch([() => filteredOutbounds.value.length, pageSize], clampPage, { immediate: true })
-watch(searchQuery, () => {
-  currentPage.value = 1
-})
-
-const paginationConfig = computed(() => {
-  if (filteredOutbounds.value.length <= 10) return false
-  return {
-    current: currentPage.value,
-    pageSize: pageSize.value,
-    total: filteredOutbounds.value.length,
-    showSizeChanger: true,
-    pageSizeOptions: ['10', '25', '50', '100'],
-    onChange: (page: number) => {
-      currentPage.value = page
-    },
-    onShowSizeChange: (current: number, size: number) => {
-      setItemPerPage(size)
-      currentPage.value = current
-      clampPage()
-    }
-  }
-})
 
 const headers = [
   { title: i18n.global.t('out.name'), dataIndex: 'tag', key: 'tag' },
@@ -647,41 +700,74 @@ const headers = [
   { title: i18n.global.t('actions.action'), key: 'actions' },
 ]
 
+// The list projection only carries display fields. Editors fetch their own
+// bounded options/search pages; duplicate and stale-target checks stay on the
+// server instead of trusting a partial global store.
+const clearConfigCache = (): void => {
+  Data().outbounds = []
+  Data().endpoints = []
+}
+
 const modal = ref({
   visible: false,
   id: 0,
-  data: "",
+  data: '',
 })
+let editSeq = 0
 
-const showModal = (id: number) => {
-  modal.value.id = id
-  modal.value.data = id == 0 ? '' : JSON.stringify(outbounds.value.findLast(o => o.id == id))
-  modal.value.visible = true
+const showModal = async (id: number) => {
+  const seq = ++editSeq
+  if (id === 0) {
+    modal.value = { visible: true, id: 0, data: '' }
+    return
+  }
+  // The list projection has no credentials; load full options once on demand.
+  const msg = await outboundApi.detail(id)
+  if (seq !== editSeq) return
+  if (!msg.success || !msg.obj) {
+    clearConfigCache()
+    return
+  }
+  modal.value = { visible: true, id, data: JSON.stringify(msg.obj) }
 }
 
 const closeModal = () => {
+  editSeq++
+  const wasVisible = modal.value.visible
   modal.value.visible = false
+  clearConfigCache()
+  if (wasVisible) void refreshPage()
 }
 
 const bulkModal = ref({ visible: false })
 
 const showBulkModal = () => {
+  editSeq++
   bulkModal.value.visible = true
 }
 
 const closeBulkModal = () => {
+  editSeq++
+  const wasVisible = bulkModal.value.visible
   bulkModal.value.visible = false
+  clearConfigCache()
+  if (wasVisible) void refreshPage()
 }
 
 const stats = ref({
   visible: false,
-  resource: "outbound",
-  tag: "",
+  resource: 'outbound',
+  tag: '',
 })
 
 const delOutbound = async (tag: string) => {
-  const ok = await Data().save("outbounds", "del", tag)
-  if (ok) clampPage()
+  const ok = await Data().save('outbounds', 'del', tag)
+  if (ok) {
+    // Save answers with the legacy full collection; keep only bounded page rows.
+    clearConfigCache()
+    dropSelected(tag)
+    await refreshPage()
+  }
 }
 
 const showStats = (tag: string) => {
@@ -694,7 +780,7 @@ const closeStats = () => {
 
 const sessions = ref({
   visible: false,
-  tag: "",
+  tag: '',
 })
 
 const showSessions = (tag: string) => {
@@ -704,7 +790,18 @@ const showSessions = (tag: string) => {
 const closeSessions = () => {
   sessions.value.visible = false
 }
+
+onMounted(() => {
+  clearConfigCache()
+  void start()
+})
+onBeforeUnmount(() => {
+  editSeq++
+  stop()
+  clearConfigCache()
+})
 </script>
+
 
 <style scoped>
 .outbound-test-status {

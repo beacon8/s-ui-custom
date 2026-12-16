@@ -117,12 +117,11 @@ import HttpUtils from '@/plugins/httputil'
 import RandomUtil from '@/plugins/randomUtil';
 import Data from '@/store/modules/data'
 import { createOutbound, Outbound } from '@/types/outbounds'
-import type { PropType } from 'vue'
+import outboundApi from '@/outbounds/api'
 
 export default {
   props: {
     visible: { type: Boolean, required: true },
-    outboundTags: { type: Array as PropType<string[]>, required: true },
   },
   emits: ['close'],
   data() {
@@ -132,11 +131,6 @@ export default {
       outbounds: <Outbound[]>[],
       outChecks: <number[]>[],
       addUrlTest: false,
-    }
-  },
-  computed: {
-    newOutboundTags(): string[] {
-      return this.outbounds.map((o:Outbound) => o.tag)
     }
   },
   watch: {
@@ -161,45 +155,56 @@ export default {
     async linkCheck() {
       this.loading = true
       this.outbounds = []
-      const msg = await HttpUtils.post<Outbound[]>('api/subConvert', { link: this.link })
-      if (msg.success) {
-        if (msg.obj?.length>0) {
-          msg.obj.forEach((o:Outbound, index:number) => {
-            if (this.newOutboundTags.includes(o.tag)) o.tag = o.tag + "-" + (index+1)
-            this.outbounds.push(createOutbound(o.type, o))
+      try {
+        const msg = await HttpUtils.post<Outbound[]>('api/subConvert', { link: this.link })
+        if (msg.success && msg.obj?.length > 0) {
+          const incoming = msg.obj.map((o: Outbound) => createOutbound(o.type, o))
+          // Ask the server which candidate tags already exist (outbound or
+          // endpoint) instead of trusting a partial global store.
+          const existing = new Set<string>()
+          const candidateTags = Array.from(new Set(incoming.map(o => o.tag).filter(Boolean))).slice(0, 100)
+          if (candidateTags.length > 0) {
+            const checked = await outboundApi.options({ kind: 'all', tags: candidateTags, limit: candidateTags.length })
+            if (checked.success && checked.obj) {
+              for (const row of checked.obj.items ?? []) if (row?.tag) existing.add(row.tag)
+            }
+          }
+          const added = new Set<string>()
+          incoming.forEach((o: Outbound, index: number) => {
+            if (existing.has(o.tag) || added.has(o.tag)) o.tag = o.tag + "-" + (index + 1)
+            added.add(o.tag)
+            this.outbounds.push(o)
             this.outChecks.push(0)
           })
           if (this.addUrlTest) {
             const urlTestTsg = "urltest-" + RandomUtil.randomSeq(3)
             this.outbounds.push(createOutbound("urltest", {
               tag: urlTestTsg,
-              outbounds: this.outbounds.map((o:Outbound) => o.tag),
+              outbounds: this.outbounds.map((o: Outbound) => o.tag),
               interrupt_exist_connections: false,
               interval: "30s"
             }))
           }
         }
+      } finally {
+        this.loading = false
       }
-      this.loading = false
     },
     async saveChanges() {
       if (!this.$props.visible) return
-      // check duplicate tag
-      this.outbounds.forEach((o:Outbound, index:number) => {
-        const isDuplicatedTag = Data().checkTag("outbound",0, o.tag)
-        this.outChecks[index] = isDuplicatedTag ? 2 : 0
-      })
-
-      // save data
+      // Duplicate tags and stale references are rejected by the server Save;
+      // do not pre-approve rows from the incomplete global store.
       this.loading = true
-      this.outbounds.forEach(async (o:Outbound, index:number) => {
-        if (this.outChecks[index] == 2) return
-        this.outChecks[index] = 3
-        const success = await Data().save("outbounds",  "new", o)
-        if (success) this.outChecks[index] = 1
-        else this.outChecks[index] = 2
-      })
-      this.loading = false
+      try {
+        for (let index = 0; index < this.outbounds.length; index++) {
+          const o = this.outbounds[index]
+          this.outChecks[index] = 3
+          const success = await Data().save("outbounds", "new", o)
+          this.outChecks[index] = success ? 1 : 2
+        }
+      } finally {
+        this.loading = false
+      }
     }
   },
 }

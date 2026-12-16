@@ -169,11 +169,13 @@
               v-if="outbound.type == outTypes.Selector"
               :data="outbound"
               :tags="tags"
+              remote
             />
             <UrlTest
               v-if="outbound.type == outTypes.URLTest"
               :data="outbound"
               :tags="tags"
+              remote
             />
 
             <Transport
@@ -192,6 +194,7 @@
             <Dial
               v-if="!NoDial.includes(outbound.type)"
               :dial="outbound"
+              mode="outbound"
             />
           </a-tab-pane>
           <a-tab-pane
@@ -335,15 +338,15 @@ export default {
     },
     async saveChanges() {
       if (!this.$props.visible) return
-      // check duplicate tag
-      const isDuplicatedTag = Data().checkTag("outbound",this.$props.id, this.outbound.tag)
-      if (isDuplicatedTag) return
-
-      // save data
+      // Duplicate tag / missing target checks are server-side; a partial
+      // client store cannot be trusted to approve the save.
       this.loading = true
-      const success = await Data().save("outbounds", this.$props.id == 0 ? "new" : "edit", this.outbound)
-      if (success) this.closeModal()
-      this.loading = false
+      try {
+        const success = await Data().save("outbounds", this.$props.id == 0 ? "new" : "edit", this.outbound)
+        if (success) this.closeModal()
+      } finally {
+        this.loading = false
+      }
     },
     async linkConvert() {
       if (this.link.length>0){
