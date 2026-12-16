@@ -49,21 +49,47 @@ func checkSQLiteImportInboundIdentities(candidate *gorm.DB) error {
 	for _, name := range columns {
 		found[strings.ToLower(name)] = true
 	}
-	// Keep preflight compatible for historical uploads that gain a column
-	// during migration. No schema lookup error is treated as a missing column.
-	if !found["type"] || !found["tag"] || !found["options"] {
-		return nil
+	versioned, err := sqliteImportHasStoredVersion(candidate)
+	if err != nil {
+		return err
+	}
+	for _, column := range []string{"type", "tag", "options"} {
+		if !found[column] {
+			// Only the no-version path can rebuild the early inbound layout.
+			if !versioned {
+				return nil
+			}
+			return errors.New("versioned SQLite import is missing required inbound column " + column)
+		}
 	}
 	readError := errors.New("unable to read inbound identities from SQLite import")
-	rows, err := candidate.Raw(`SELECT type, tag, options FROM inbounds`).Rows()
+	rows, err := candidate.Raw(`SELECT type, tag, typeof(options), options FROM inbounds`).Rows()
 	if err != nil {
 		return readError
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var inboundType, tag, options any
-		if err := rows.Scan(&inboundType, &tag, &options); err != nil {
+		var inboundType, tag any
+		var storage string
+		// GORM scans the RawMessage model field through the same pointer
+		// type. Read the storage class first so a TEXT scan can be diagnosed.
+		var raw *json.RawMessage
+		scanErr := rows.Scan(&inboundType, &tag, &storage, &raw)
+		switch storage {
+		case "text":
+			return errors.New("inbound options in SQLite TEXT require offline conversion to a valid JSON BLOB")
+		case "blob", "null":
+			if scanErr != nil {
+				return readError
+			}
+		case "integer", "real":
+			return errors.New("inbound options column must contain JSON or NULL")
+		default:
 			return readError
+		}
+		var options []byte
+		if raw != nil {
+			options = *raw
 		}
 		if err := validateStoredInboundOptions(inboundType, tag, options); err != nil {
 			return err
@@ -73,6 +99,32 @@ func checkSQLiteImportInboundIdentities(candidate *gorm.DB) error {
 		return readError
 	}
 	return nil
+}
+
+// With no version row or an empty version the existing migration attempts
+// the early inbound rebuild. Every nonempty recorded version skips it.
+func sqliteImportHasStoredVersion(candidate *gorm.DB) (bool, error) {
+	invalid := errors.New("unable to read version metadata in SQLite import")
+	rows, err := candidate.Raw(`SELECT settings.value FROM settings WHERE settings.key = ? LIMIT 2`, "version").Rows()
+	if err != nil {
+		return false, invalid
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if rows.Err() != nil {
+			return false, invalid
+		}
+		return false, nil
+	}
+	var value any
+	if err := rows.Scan(&value); err != nil {
+		return false, invalid
+	}
+	version, ok := value.(string)
+	if !ok || rows.Next() || rows.Err() != nil {
+		return false, invalid
+	}
+	return version != "", nil
 }
 
 // Walk the row envelope so repeated columns cannot hide a conflicting value
