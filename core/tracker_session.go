@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"sort"
@@ -106,6 +107,14 @@ type ClientRuntime struct {
 	// recent unmanaged traffic exists for this target name. The display name
 	// only vetoes attribution; it never affirms this stable id is online.
 	Ambiguous bool `json:"ambiguous,omitempty"`
+	// PeriodUp/PeriodDown are exact bytes drained in the most recent normal
+	// GetStats period; PeriodKnown proves this stable id belonged to that
+	// period (active delta or same-id membership at the previous boundary);
+	// PeriodOverflow marks an unchecked sum across rename buckets.
+	PeriodUp       int64 `json:"-"`
+	PeriodDown     int64 `json:"-"`
+	PeriodKnown    bool  `json:"-"`
+	PeriodOverflow bool  `json:"-"`
 }
 
 // ClientRuntimeSnapshot is the batch response for stable client ids. Running
@@ -122,8 +131,15 @@ type ClientRuntimeSnapshot struct {
 	// ActivityKnown reports whether the recent-traffic online projection is
 	// available (legacy GetStats mode). In batch mode it is false and a row
 	// with zero connections cannot prove offline.
-	ActivityKnown bool            `json:"activityKnown"`
-	Clients       []ClientRuntime `json:"clients"`
+	ActivityKnown bool `json:"activityKnown"`
+	// PeriodAvailable is true only after two consecutive normal GetStats
+	// boundaries; PeriodDuration uses monotonic time.Sub and PeriodAge is the
+	// same-lock snapshot now.Sub(lastBoundary). Internal rate fields never
+	// appear in the existing JSON shape.
+	PeriodAvailable bool            `json:"-"`
+	PeriodDuration  time.Duration   `json:"-"`
+	PeriodAge       time.Duration   `json:"-"`
+	Clients         []ClientRuntime `json:"clients"`
 }
 
 // ClientSessionPage is one bounded page of a stable client id's live routed
@@ -355,9 +371,18 @@ type identityBucket struct {
 }
 
 type identityBuckets struct {
-	first    identityBucket
-	hasFirst bool
-	extra    []identityBucket
+	first            identityBucket
+	hasFirst         bool
+	extra            []identityBucket
+	firstBoundarySeq uint64
+}
+
+// periodTraffic is the exact per-stable-id delta for one normal GetStats
+// period. overflow keeps the id active/online while making its rate unknown.
+type periodTraffic struct {
+	up       int64
+	down     int64
+	overflow bool
 }
 
 var _ adapter.ConnectionTracker = (*SessionTracker)(nil)
@@ -396,12 +421,14 @@ type SessionTracker struct {
 	userAcked      map[string]userTrafficTotal
 	identityAcked  map[identityKey]userTrafficTotal
 	unmanagedAcked map[string]userTrafficTotal
-	// recentTrafficIDs is the read-only stable-id projection maintained under
-	// access in the existing GetStats identities loop: ids with positive du/dd
-	// in the most recent normal period, cleared by the next empty period.
-	recentTrafficIDs     map[uint64]struct{}
+	// recentTraffic is the read-only stable-id projection maintained under
+	// access in the existing GetStats identities loop: exact per-id du/dd for
+	// the most recent normal period, cleared by the next normal period.
+	recentTraffic        map[uint64]periodTraffic
 	recentUnmanagedNames map[string]struct{}
-	trafficCycleObserved bool
+	statsBoundarySeq     uint64
+	statsPrevBoundary    time.Time
+	statsLastBoundary    time.Time
 	nextBatchID          uint64
 	pendingBatch         *TrafficBatch
 	pendingSnapshot      *trafficBatchSnapshot
@@ -446,7 +473,7 @@ func NewSessionTracker() *SessionTracker {
 		userAcked:            make(map[string]userTrafficTotal),
 		identityAcked:        make(map[identityKey]userTrafficTotal),
 		unmanagedAcked:       make(map[string]userTrafficTotal),
-		recentTrafficIDs:     make(map[uint64]struct{}),
+		recentTraffic:        make(map[uint64]periodTraffic),
 		recentUnmanagedNames: make(map[string]struct{}),
 		nextBatchID:          uint64(time.Now().UnixNano()),
 		activeIdentity:       make(map[string]uint64),
@@ -1830,6 +1857,16 @@ func (t *SessionTracker) RoutedFlow(ctx context.Context, metadata adapter.Inboun
 	return nil
 }
 
+func addPeriodBytes(cur, delta int64) (int64, bool) {
+	if delta <= 0 {
+		return cur, true
+	}
+	if cur > math.MaxInt64-delta {
+		return cur, false
+	}
+	return cur + delta, true
+}
+
 // GetStats returns the legacy projection of all traffic accumulated since the
 // previous GetStats call (or previous batch acknowledgment). It keeps the
 // original model.Stats shape and display-name/tag projection. Routed traffic is
@@ -1840,12 +1877,30 @@ func (t *SessionTracker) RoutedFlow(ctx context.Context, metadata adapter.Inboun
 func (t *SessionTracker) GetStats() *[]model.Stats {
 	t.access.Lock()
 	defer t.access.Unlock()
-
-	s := []model.Stats{}
 	if t.batchMode {
+		s := []model.Stats{}
 		return &s
 	}
-	dt := time.Now().Unix()
+	// The lock is held before taking now, so clock reading happens after
+	// queueing and one time.Time provides both the legacy Unix seconds and the
+	// monotonic boundary used for duration/age.
+	return t.getStatsAtLocked(time.Now())
+}
+
+// getStatsAtLocked runs with t.access already held; callers verify non-batch
+// mode under the same lock. It accepts a monotonic time.Time (test helpers use
+// time.Now().Add with exact offsets).
+func (t *SessionTracker) getStatsAtLocked(now time.Time) *[]model.Stats {
+	s := []model.Stats{}
+	if t.statsBoundarySeq == 0 {
+		t.statsLastBoundary = now
+	} else {
+		t.statsPrevBoundary = t.statsLastBoundary
+		t.statsLastBoundary = now
+	}
+	t.statsBoundarySeq++
+	seq := t.statsBoundarySeq
+	dt := now.Unix()
 	appendStat := func(resource, tag string, down, up int64) {
 		if down > 0 {
 			s = append(s, model.Stats{DateTime: dt, Resource: resource, Tag: tag, Direction: false, Traffic: down})
@@ -1885,18 +1940,34 @@ func (t *SessionTracker) GetStats() *[]model.Stats {
 	// same du/dd under the same lock maintains the stable-id recent-activity
 	// projection used by read-only runtime summaries (cleared next normal empty
 	// period; unmanaged traffic is never added).
-	recentTraffic := make(map[uint64]struct{})
+	recentTraffic := make(map[uint64]periodTraffic)
 	for key, counter := range t.identities {
 		up, down := counter.read.Load(), counter.write.Load()
 		du, dd := trafficDelta(t.identityAcked[key], up, down)
 		advanceIdentityAck(t.identityAcked, key, userTrafficTotal{up: up, down: down})
-		if key.ClientID != 0 && (du > 0 || dd > 0) {
-			recentTraffic[key.ClientID] = struct{}{}
+		if key.ClientID != 0 {
+			buckets := t.identityByID[key.ClientID]
+			if buckets.firstBoundarySeq == 0 {
+				buckets.firstBoundarySeq = seq
+				t.identityByID[key.ClientID] = buckets
+			}
+			if du > 0 || dd > 0 {
+				pt := recentTraffic[key.ClientID]
+				if !pt.overflow {
+					nextUp, okUp := addPeriodBytes(pt.up, du)
+					nextDown, okDown := addPeriodBytes(pt.down, dd)
+					if okUp && okDown {
+						pt.up, pt.down = nextUp, nextDown
+					} else {
+						pt.overflow = true
+					}
+				}
+				recentTraffic[key.ClientID] = pt
+			}
 		}
 		addUserDelta(key.Name, du, dd)
 	}
-	t.recentTrafficIDs = recentTraffic
-	t.trafficCycleObserved = true
+	t.recentTraffic = recentTraffic
 	recentUnmanagedNames := make(map[string]struct{})
 	for name, counter := range t.unmanaged {
 		up, down := counter.read.Load(), counter.write.Load()
@@ -2269,7 +2340,7 @@ func (t *SessionTracker) ClientSessions(clientID uint64, beforeID uint64, limit 
 // omitted. List/page polling should prefer ClientRuntimeSummarySnapshot when
 // only IPCount is needed.
 func (t *SessionTracker) ClientRuntimeSnapshot(clientIDs []uint64, targetNames ...string) ClientRuntimeSnapshot {
-	return t.clientRuntimeSnapshot(clientIDs, targetNames, true)
+	return t.clientRuntimeSnapshot(clientIDs, targetNames, true, nil)
 }
 
 // ClientRuntimeSummarySnapshot returns the same stable-id runtime sample as
@@ -2279,7 +2350,14 @@ func (t *SessionTracker) ClientRuntimeSnapshot(clientIDs []uint64, targetNames .
 // the client's IP details are actually displayed. Optional targetNames is
 // aligned with clientIDs and only used as a same-name ambiguity veto.
 func (t *SessionTracker) ClientRuntimeSummarySnapshot(clientIDs []uint64, targetNames ...string) ClientRuntimeSnapshot {
-	return t.clientRuntimeSnapshot(clientIDs, targetNames, false)
+	return t.clientRuntimeSnapshot(clientIDs, targetNames, false, nil)
+}
+
+// clientRuntimeSnapshotAt is the private deterministic-time read helper used by
+// tests with time.Now().Add offsets; production calls pass nil so time.Now() is
+// sampled after acquiring t.access in the same lock as the tracker state.
+func (t *SessionTracker) clientRuntimeSnapshotAt(clientIDs []uint64, targetNames []string, includeIPs bool, now time.Time) ClientRuntimeSnapshot {
+	return t.clientRuntimeSnapshot(clientIDs, targetNames, includeIPs, &now)
 }
 
 func unmanagedCounterPending(counter Counter, acked userTrafficTotal, useAck bool) bool {
@@ -2317,14 +2395,14 @@ func (t *SessionTracker) hasUnmanagedSameNameActivityLocked(name string) bool {
 		// this name without reading or consuming a batch.
 		return t.unmanagedSourcePendingLocked(name, true)
 	}
-	if t.trafficCycleObserved {
+	if t.statsBoundarySeq > 0 {
 		_, ok := t.recentUnmanagedNames[name]
 		return ok
 	}
 	return t.unmanagedSourcePendingLocked(name, false)
 }
 
-func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, targetNames []string, includeIPs bool) ClientRuntimeSnapshot {
+func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, targetNames []string, includeIPs bool, fixedNow *time.Time) ClientRuntimeSnapshot {
 	unique := make([]uint64, 0, len(clientIDs))
 	uniqueNames := make([]string, 0, len(clientIDs))
 	seen := make(map[uint64]struct{}, len(clientIDs))
@@ -2344,13 +2422,17 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, targetNames [
 		uniqueNames = append(uniqueNames, name)
 	}
 	type rawEntry struct {
-		id          uint64
-		connections int
-		ipCount     int
-		rawIPs      []rawUserIP
-		traffic     UserTraffic
-		online      bool
-		ambiguous   bool
+		id             uint64
+		connections    int
+		ipCount        int
+		rawIPs         []rawUserIP
+		traffic        UserTraffic
+		online         bool
+		ambiguous      bool
+		periodUp       int64
+		periodDown     int64
+		periodKnown    bool
+		periodOverflow bool
 	}
 	entries := make([]rawEntry, 0, len(unique))
 	snapshot := ClientRuntimeSnapshot{
@@ -2358,9 +2440,24 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, targetNames [
 		Clients: make([]ClientRuntime, 0, len(unique)),
 	}
 	t.access.Lock()
+	var now time.Time
+	if fixedNow != nil {
+		now = *fixedNow
+	} else {
+		now = time.Now()
+	}
 	snapshot.Instance = t.instanceID
-	snapshot.SampledAt = time.Now().UnixMilli()
+	snapshot.SampledAt = now.UnixMilli()
 	snapshot.ActivityKnown = !t.batchMode
+	if !t.batchMode {
+		if t.statsBoundarySeq >= 2 {
+			snapshot.PeriodAvailable = true
+			snapshot.PeriodDuration = t.statsLastBoundary.Sub(t.statsPrevBoundary)
+		}
+		if t.statsBoundarySeq > 0 {
+			snapshot.PeriodAge = now.Sub(t.statsLastBoundary)
+		}
+	}
 	for idx, id := range unique {
 		entry := rawEntry{id: id}
 		if index := t.clientSessions[id]; index != nil {
@@ -2369,9 +2466,17 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, targetNames [
 		entry.traffic = t.identityTrafficByIDLocked(id)
 		entry.online = entry.connections > 0
 		if !t.batchMode {
-			if t.trafficCycleObserved {
-				if _, ok := t.recentTrafficIDs[id]; ok {
+			if t.statsBoundarySeq > 0 {
+				if pt, ok := t.recentTraffic[id]; ok {
 					entry.online = true
+					entry.periodKnown = true
+					entry.periodUp, entry.periodDown = pt.up, pt.down
+					entry.periodOverflow = pt.overflow
+				} else {
+					buckets := t.identityByID[id]
+					if buckets.firstBoundarySeq != 0 && buckets.firstBoundarySeq <= t.statsBoundarySeq-1 {
+						entry.periodKnown = true
+					}
 				}
 			} else if entry.traffic.Up > 0 || entry.traffic.Down > 0 {
 				// Before the first normal cycle the counters hold the pending
@@ -2404,14 +2509,18 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, targetNames [
 			ips = summary.IPs
 		}
 		snapshot.Clients = append(snapshot.Clients, ClientRuntime{
-			ClientID:    entry.id,
-			Connections: entry.connections,
-			IPCount:     ipCount,
-			IPs:         ips,
-			Up:          entry.traffic.Up,
-			Down:        entry.traffic.Down,
-			Online:      entry.online,
-			Ambiguous:   entry.ambiguous,
+			ClientID:       entry.id,
+			Connections:    entry.connections,
+			IPCount:        ipCount,
+			IPs:            ips,
+			Up:             entry.traffic.Up,
+			Down:           entry.traffic.Down,
+			Online:         entry.online,
+			Ambiguous:      entry.ambiguous,
+			PeriodUp:       entry.periodUp,
+			PeriodDown:     entry.periodDown,
+			PeriodKnown:    entry.periodKnown,
+			PeriodOverflow: entry.periodOverflow,
 		})
 	}
 	return snapshot

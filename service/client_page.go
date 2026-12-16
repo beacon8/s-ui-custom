@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -919,6 +920,30 @@ type clientRuntimeTarget struct {
 	Name string
 }
 
+// clientRuntimeRates converts exact per-period byte deltas to bytes/sec using
+// the same consecutive normal GetStats boundaries and the existing 60-second
+// maximum sample gap. Any incomplete, expired, abnormal, overflow or batch
+// sample returns both fields nil (never zero or cumulative bytes).
+func clientRuntimeRates(summary core.ClientRuntimeSnapshot, entry core.ClientRuntime) (*float64, *float64) {
+	if !summary.ActivityKnown || !summary.PeriodAvailable {
+		return nil, nil
+	}
+	maxGap := time.Duration(dynamicSampleMaxGapMs) * time.Millisecond
+	if summary.PeriodDuration <= 0 || summary.PeriodDuration > maxGap {
+		return nil, nil
+	}
+	if summary.PeriodAge < 0 || summary.PeriodAge > maxGap {
+		return nil, nil
+	}
+	if !entry.PeriodKnown || entry.PeriodOverflow || entry.PeriodUp < 0 || entry.PeriodDown < 0 {
+		return nil, nil
+	}
+	seconds := summary.PeriodDuration.Seconds()
+	up := float64(entry.PeriodUp) / seconds
+	down := float64(entry.PeriodDown) / seconds
+	return &up, &down
+}
+
 // sampleClientRuntime returns a bounded stable-ID runtime view for the current
 // page. One immutable authorization snapshot plus the same live Core/Box
 // tracker is verified before and after one ClientRuntimeSummarySnapshot read
@@ -999,12 +1024,13 @@ func sampleClientRuntime(targets []clientRuntimeTarget, fallbackMs int64) (map[u
 			// connection can prove online; otherwise report null, not offline.
 			continue
 		}
+		upBps, downBps := clientRuntimeRates(summary, entry)
 		result[uint(entry.ClientID)] = &ClientRuntime{
 			Online:      entry.Online,
 			Connections: entry.Connections,
 			IPs:         entry.IPCount,
-			UpBps:       nil,
-			DownBps:     nil,
+			UpBps:       upBps,
+			DownBps:     downBps,
 		}
 	}
 	if len(result) == 0 {
