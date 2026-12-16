@@ -8,11 +8,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/netip"
+	"os"
 	"runtime"
 	"testing"
 	"time"
@@ -48,9 +50,13 @@ func (d *tuicFixedUDPDialer) ListenPacket(ctx context.Context, destination M.Soc
 }
 
 type tuicRoute struct {
-	conn    net.Conn
-	user    string
-	carrier *quicgrace.Carrier
+	conn         net.Conn
+	user         string
+	principal    identity.Principal
+	principalOK  bool
+	source       M.Socksaddr
+	carrier      *quicgrace.Carrier
+	exactTracked bool
 }
 
 type tuicTestRouter struct {
@@ -60,7 +66,17 @@ type tuicTestRouter struct {
 }
 
 func (r *tuicTestRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	r.routed <- tuicRoute{conn: conn, user: metadata.User, carrier: quicgrace.CarrierFromConn(conn)}
+	carrier := quicgrace.CarrierFromConn(conn)
+	principal, principalOK := identity.PrincipalFromContext(ctx)
+	r.routed <- tuicRoute{
+		conn:         conn,
+		user:         metadata.User,
+		principal:    principal,
+		principalOK:  principalOK,
+		source:       metadata.Source,
+		carrier:      carrier,
+		exactTracked: carrier != nil && carrier.ExactTracked(),
+	}
 	go func() {
 		_, _ = io.Copy(conn, conn)
 		_ = conn.Close()
@@ -106,13 +122,23 @@ func tuicTestCertificate(t *testing.T) (string, string) {
 
 func tuicFreeUDPPort(t *testing.T) int {
 	t.Helper()
-	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	first, _ := tuicFreeUDPPorts(t)
+	return first
+}
+
+func tuicFreeUDPPorts(t *testing.T) (int, int) {
+	t.Helper()
+	first, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := conn.LocalAddr().(*net.UDPAddr).Port
-	_ = conn.Close()
-	return port
+	defer first.Close()
+	second, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	return first.LocalAddr().(*net.UDPAddr).Port, second.LocalAddr().(*net.UDPAddr).Port
 }
 
 func waitTUICCondition(t *testing.T, what string, cond func() bool) {
@@ -156,16 +182,65 @@ func echoTUIC(t *testing.T, conn net.Conn, payload string) {
 	}
 }
 
+func tuiDeadlineError(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func assertTUICActorRoute(t *testing.T, route tuicRoute, wantID uint64, wantName string) {
+	t.Helper()
+	if !route.principalOK {
+		t.Fatalf("routed %s stream missing identity.Principal in context", wantName)
+	}
+	if route.principal.ClientID != wantID || route.principal.Name != wantName || route.user != wantName {
+		t.Fatalf("routed principal id=%d name=%q metadata.user=%q, want id=%d name=%q",
+			route.principal.ClientID, route.principal.Name, route.user, wantID, wantName)
+	}
+	if route.carrier == nil {
+		t.Fatalf("routed %s stream did not resolve exact carrier", wantName)
+	}
+	if !route.exactTracked || !route.carrier.ExactTracked() {
+		t.Fatalf("routed %s carrier not exact-tracked by production before test assertion", wantName)
+	}
+	if route.source.Port == 0 || route.source.String() == "" {
+		t.Fatalf("routed %s stream missing real source address: %v", wantName, route.source)
+	}
+}
+
 func expectTUICClosed(t *testing.T, conn net.Conn) {
 	t.Helper()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	defer conn.SetDeadline(time.Time{})
-	if _, err := conn.Write([]byte("x")); err != nil {
-		return
+	var buf [1]byte
+	n, err := conn.Read(buf[:])
+	if err == nil {
+		t.Fatalf("old tuic stream remained readable after carrier close (read %d bytes)", n)
 	}
-	buf := make([]byte, 1)
-	if _, err := conn.Read(buf); err == nil {
-		t.Fatal("tuic stream remained usable after carrier close")
+	if tuiDeadlineError(err) {
+		t.Fatalf("old tuic stream only hit local read deadline, not close/EOF: %v", err)
+	}
+}
+
+func waitTUICClosedRoutes(t *testing.T, ch <-chan net.Conn, want ...net.Conn) {
+	t.Helper()
+	pending := make(map[net.Conn]struct{}, len(want))
+	for _, conn := range want {
+		pending[conn] = struct{}{}
+	}
+	deadline := time.After(4 * time.Second)
+	for len(pending) > 0 {
+		select {
+		case conn := <-ch:
+			if _, ok := pending[conn]; !ok {
+				t.Fatalf("unexpected tuic routed stream close: %p", conn)
+			}
+			delete(pending, conn)
+		case <-deadline:
+			t.Fatalf("timeout waiting for old tuic routed streams to close: %d remaining", len(pending))
+		}
 	}
 }
 
@@ -219,8 +294,7 @@ func TestTUICCarrierRealHandshakeLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client tls: %v", err)
 	}
-	alicePort := tuicFreeUDPPort(t)
-	bobPort := tuicFreeUDPPort(t)
+	alicePort, bobPort := tuicFreeUDPPorts(t)
 	newClient := func(userID uuid.UUID, password string, localPort int) *tuic.Client {
 		client, err := tuic.NewClient(tuic.ClientOptions{
 			Context:           context.Background(),
@@ -265,12 +339,18 @@ func TestTUICCarrierRealHandshakeLifecycle(t *testing.T) {
 	}
 
 	aliceConn1, route1 := openStream(aliceClient, "alice", "alice-1")
-	if route1.carrier == nil || route1.carrier != quicgrace.CarrierFromConn(route1.conn) {
+	assertTUICActorRoute(t, route1, 42, "alice")
+	if route1.carrier != quicgrace.CarrierFromConn(route1.conn) {
 		t.Fatal("routed tuic conn did not resolve its exact carrier")
 	}
+	if int(route1.source.Port) != alicePort {
+		t.Fatalf("first alice real source port = %d, want fixed local port %d", route1.source.Port, alicePort)
+	}
 	aliceCarrier := route1.carrier
-	principalAlice := identity.Principal{ClientID: 42, Name: "alice"}
-	aliceToken, ok := aliceCarrier.EnsureTracked(inbound.sessions, principalAlice)
+	alicePrincipal := route1.principal
+	// ExactTracked was already asserted at the production callback before this
+	// lookup; using the verified routed principal only reads its existing token.
+	aliceToken, ok := aliceCarrier.EnsureTracked(inbound.sessions, alicePrincipal)
 	if !ok || aliceToken == 0 {
 		t.Fatal("alice carrier not registered by real auth")
 	}
@@ -280,10 +360,14 @@ func TestTUICCarrierRealHandshakeLifecycle(t *testing.T) {
 
 	// Same client reuses the original QUIC connection/carrier for another stream.
 	aliceConn2, route2 := openStream(aliceClient, "alice", "alice-2")
+	assertTUICActorRoute(t, route2, 42, "alice")
+	if route2.source.String() != route1.source.String() {
+		t.Fatalf("second stream source = %s, want same as first %s", route2.source, route1.source)
+	}
 	if route2.carrier != aliceCarrier {
 		t.Fatalf("second TUIC stream resolved different carrier: %p vs %p", route2.carrier, aliceCarrier)
 	}
-	if again, ok := route2.carrier.EnsureTracked(inbound.sessions, principalAlice); !ok || again != aliceToken {
+	if again, ok := route2.carrier.EnsureTracked(inbound.sessions, route2.principal); !ok || again != aliceToken {
 		t.Fatalf("same tuic carrier token = %d/%v, want %d", again, ok, aliceToken)
 	}
 	if cut := inbound.CloseClientSessions([]uint64{999}); cut != 0 {
@@ -292,12 +376,15 @@ func TestTUICCarrierRealHandshakeLifecycle(t *testing.T) {
 
 	// Unrelated bob has a separate carrier and a long-lived stream.
 	bobClientConn, bobRoute := openStream(bobClient, "bob", "bob-1")
-	if bobRoute.carrier == nil || bobRoute.carrier == aliceCarrier {
+	assertTUICActorRoute(t, bobRoute, 99, "bob")
+	if int(bobRoute.source.Port) != bobPort || bobPort == alicePort {
+		t.Fatalf("bob real source port = %d, want distinct fixed port %d (alice=%d)", bobRoute.source.Port, bobPort, alicePort)
+	}
+	if bobRoute.carrier == aliceCarrier {
 		t.Fatalf("bob carrier = %p, want distinct from alice %p", bobRoute.carrier, aliceCarrier)
 	}
 	bobCarrier := bobRoute.carrier
-	principalBob := identity.Principal{ClientID: 99, Name: "bob"}
-	bobToken, ok := bobCarrier.EnsureTracked(inbound.sessions, principalBob)
+	bobToken, ok := bobCarrier.EnsureTracked(inbound.sessions, bobRoute.principal)
 	if !ok || bobToken == 0 || bobToken == aliceToken {
 		t.Fatalf("bob carrier registration = %d/%v, alice=%d", bobToken, ok, aliceToken)
 	}
@@ -317,8 +404,15 @@ func TestTUICCarrierRealHandshakeLifecycle(t *testing.T) {
 	}
 	echoTUIC(t, aliceConn2, "alice-2-after-child-close")
 	aliceConn3, route3 := openStream(aliceClient, "alice", "alice-3")
+	assertTUICActorRoute(t, route3, 42, "alice")
+	if route3.source.String() != route1.source.String() {
+		t.Fatalf("third stream source = %s, want same as first %s", route3.source, route1.source)
+	}
 	if route3.carrier != aliceCarrier {
 		t.Fatal("third TUIC stream did not resolve same carrier")
+	}
+	if again, ok := route3.carrier.EnsureTracked(inbound.sessions, route3.principal); !ok || again != aliceToken {
+		t.Fatalf("third tuic carrier token = %d/%v, want %d", again, ok, aliceToken)
 	}
 	waitTUICCondition(t, "child close keeps carrier", func() bool {
 		return inbound.quic.LiveConnections() == 2 && inbound.quic.LiveCarriers() == 2
@@ -330,23 +424,31 @@ func TestTUICCarrierRealHandshakeLifecycle(t *testing.T) {
 	}
 	expectTUICClosed(t, aliceConn2)
 	expectTUICClosed(t, aliceConn3)
+	waitTUICClosedRoutes(t, router.done, route2.conn, route3.conn)
 	waitTUICCondition(t, "old alice carrier cleanup", func() bool {
 		return inbound.quic.LiveConnections() == 1 && inbound.quic.LiveCarriers() == 1
 	})
-	if _, ok := aliceCarrier.EnsureTracked(inbound.sessions, principalAlice); ok {
+	if _, ok := aliceCarrier.EnsureTracked(inbound.sessions, alicePrincipal); ok {
 		t.Fatal("closed old tuic carrier re-registered")
 	}
+	if residual := inbound.KickClientSessions(42); residual != 0 {
+		t.Fatalf("closed old tuic carrier left registry entry before reconnect: %d", residual)
+	}
 	// The old carrier cannot be used to reopen a stream; a fresh client dial
-	// creates a new connection/carrier even when reusing the same local source.
+	// creates a new connection/carrier even when reusing the same real source port.
 	_ = aliceClient.CloseWithError(context.Canceled)
 	echoTUIC(t, bobClientConn, "bob-after-alice-kick")
 
 	aliceClient2 := newClient(aliceUUID, "alice-password", alicePort)
 	newAliceConn, newAliceRoute := openStream(aliceClient2, "alice", "alice-new")
-	if newAliceRoute.carrier == nil || newAliceRoute.carrier == aliceCarrier {
+	assertTUICActorRoute(t, newAliceRoute, 42, "alice")
+	if newAliceRoute.source.String() != route1.source.String() || newAliceRoute.source.Port != route1.source.Port {
+		t.Fatalf("fresh alice source = %s, want reused old real source %s", newAliceRoute.source, route1.source)
+	}
+	if newAliceRoute.carrier == aliceCarrier {
 		t.Fatalf("fresh alice carrier = %p, want new distinct from old %p", newAliceRoute.carrier, aliceCarrier)
 	}
-	newAliceToken, ok := newAliceRoute.carrier.EnsureTracked(inbound.sessions, principalAlice)
+	newAliceToken, ok := newAliceRoute.carrier.EnsureTracked(inbound.sessions, newAliceRoute.principal)
 	if !ok || newAliceToken == 0 || newAliceToken == aliceToken {
 		t.Fatalf("fresh alice carrier token = %d/%v, old=%d", newAliceToken, ok, aliceToken)
 	}
