@@ -15,6 +15,9 @@ import type {
   ClientPageResponse,
   ClientRuntimeResponse,
   ClientSelection,
+  ClientSessionCloseCode,
+  ClientSessionCloseOutcome,
+  ClientSessionCloseResult,
   ClientSessionsPage,
   ClientSessionsQuery,
   ClientSortKey,
@@ -26,6 +29,15 @@ import type {
 export const CLIENT_PAGE_LIMITS = [10, 25, 50, 100] as const
 export const DEFAULT_CLIENT_PAGE_LIMIT = 50
 const JSON_HEADERS = { 'Content-Type': 'application/json' }
+const CLIENT_SESSION_REF_PATTERN = /^[A-Za-z0-9_-]{1,512}$/
+
+export function isClientSessionRef(value: unknown): value is string {
+  return typeof value === 'string' && CLIENT_SESSION_REF_PATTERN.test(value)
+}
+
+export function isCanonicalSessionId(value: unknown): value is string {
+  return typeof value === 'string' && /^[1-9][0-9]*$/.test(value)
+}
 
 export function normalizePageLimit(value: unknown): number {
   const n = Number(value)
@@ -264,6 +276,56 @@ const clientApi = {
         return handleExpired(status)
       }
       return failure(status)
+    }
+  },
+  // Single-session close for the stable-ID session panel. Uses a direct
+  // silent POST so raw server messages/codes never escape; auth expiry keeps
+  // the existing logout path. The decimal session id stays a string in the
+  // path (never Number() converted). No automatic retry.
+  async closeClientSession(clientId: number, sessionId: string, sessionRef: string): Promise<ClientSessionCloseOutcome> {
+    const failure = (code: ClientSessionCloseCode): ClientSessionCloseOutcome => ({ ok: false, code })
+    if (!Number.isSafeInteger(clientId) || clientId <= 0 || !isCanonicalSessionId(sessionId) || !isClientSessionRef(sessionRef)) {
+      return failure('UNAVAILABLE')
+    }
+    const errorCode = (data: unknown): string => {
+      if (!data || typeof data !== 'object') return ''
+      const obj = (data as { obj?: unknown }).obj
+      if (!obj || typeof obj !== 'object') return ''
+      const code = (obj as { code?: unknown }).code
+      return typeof code === 'string' ? code : ''
+    }
+    const rawMsg = (data: unknown): string => {
+      if (!data || typeof data !== 'object') return ''
+      const msg = (data as { msg?: unknown }).msg
+      return typeof msg === 'string' ? msg : ''
+    }
+    const handleExpired = (): ClientSessionCloseOutcome => {
+      push.error({ title: i18n.global.t('invalidLogin') })
+      void logout()
+      return failure('AUTH')
+    }
+    const mapFailure = (status: number | undefined, data: unknown): ClientSessionCloseOutcome => {
+      if (status === 401 || status === 403 || rawMsg(data) === 'Invalid login') return handleExpired()
+      return failure(errorCode(data) === 'SESSION_STALE' ? 'SESSION_STALE' : 'UNAVAILABLE')
+    }
+    try {
+      const resp = await api.post<unknown>(
+        `api/clients/${clientId}/sessions/${sessionId}/close`,
+        { sessionRef },
+        { headers: JSON_HEADERS },
+      )
+      const data = resp.data
+      if (data && typeof data === 'object' && (data as { success?: unknown }).success === true) {
+        return {
+          ok: true,
+          result: (data as { obj?: unknown }).obj as ClientSessionCloseResult,
+        }
+      }
+      return mapFailure(resp.status, data)
+    } catch (e: unknown) {
+      if (axios.isCancel(e)) return failure('UNAVAILABLE')
+      const err = e as { response?: { status?: number; data?: unknown } }
+      return mapFailure(err.response?.status, err.response?.data)
     }
   },
   options(kind: 'inbound' | 'outbound' | 'group', q = '', ids: (number | string)[] = [], cursor = '', limit = 50): Promise<Msg<ClientOptionsResponse>> {

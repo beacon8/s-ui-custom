@@ -1344,6 +1344,8 @@ export default {
     destination: "目标",
     duration: "时长",
     closeAll: "断开连接",
+    closeStale: "此会话已失效，请刷新列表；系统未重试关闭。",
+    closeFailed: "无法关闭此会话，请刷新并确认后再试。",
     empty: "没有实时连接",
   },
   stats: {
