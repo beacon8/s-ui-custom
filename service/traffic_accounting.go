@@ -1360,7 +1360,7 @@ func (a *TrafficAccounting) ackLiveTracker(entry *trafficSpoolEntry, tracker *co
 
 const (
 	trafficStatsPGChunkRows  = 500000
-	trafficStatsPGChunkBytes = 32 << 20
+	trafficStatsPGChunkBytes = 64 << 20
 )
 
 // upsertTrafficHistory writes 06B history rows in the settlement transaction.
