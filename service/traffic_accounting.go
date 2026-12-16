@@ -103,28 +103,20 @@ func (m *trafficMutex) TryLock() bool {
 // can touch spool or database state.
 func (m *trafficMutex) LockContext(ctx context.Context) error {
 	if ctx == nil {
-		m.ch <- struct{}{}
+		m.Lock()
 		return nil
 	}
 	select {
 	case m.ch <- struct{}{}:
 		select {
 		case <-ctx.Done():
-			<-m.ch
-			err := ctx.Err()
-			if err == nil {
-				err = context.Canceled
-			}
-			return err
+			m.Unlock()
+			return ctx.Err()
 		default:
 			return nil
 		}
 	case <-ctx.Done():
-		err := ctx.Err()
-		if err == nil {
-			err = context.Canceled
-		}
-		return err
+		return ctx.Err()
 	}
 }
 

@@ -38,70 +38,125 @@ func trafficLockBackendName(t *testing.T) string {
 	return backend
 }
 
+type trafficLockBackendCounts struct {
+	SQLite     int
+	Postgres   int
+	Unexpected int
+}
+
+func trafficLockParseBackendCounts(output []byte, markers []string) map[string]trafficLockBackendCounts {
+	counts := make(map[string]trafficLockBackendCounts, len(markers))
+	for _, marker := range markers {
+		counts[marker] = trafficLockBackendCounts{}
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		for _, marker := range markers {
+			needle := marker + " backend="
+			idx := strings.Index(line, needle)
+			if idx < 0 {
+				continue
+			}
+			rest := line[idx+len(needle):]
+			backend := rest
+			if cut := strings.IndexAny(rest, " \t\r\n"); cut >= 0 {
+				backend = rest[:cut]
+			}
+			c := counts[marker]
+			switch backend {
+			case config.DBSQLite:
+				c.SQLite++
+			case config.DBPostgres:
+				c.Postgres++
+			default:
+				c.Unexpected++
+			}
+			counts[marker] = c
+			break
+		}
+	}
+	return counts
+}
+
+func trafficLockMarkerCountsSummary(counts map[string]trafficLockBackendCounts, markers []string) string {
+	parts := make([]string, 0, len(markers))
+	for _, marker := range markers {
+		c := counts[marker]
+		parts = append(parts, fmt.Sprintf("%s{sqlite=%d,postgres=%d,unexpected=%d}", marker, c.SQLite, c.Postgres, c.Unexpected))
+	}
+	return strings.Join(parts, ",")
+}
+
+func trafficLockVerifyChildOutput(output []byte, markers []string, requirePostgres bool) error {
+	counts := trafficLockParseBackendCounts(output, markers)
+	for _, marker := range markers {
+		c := counts[marker]
+		wantPostgres := 0
+		if requirePostgres {
+			wantPostgres = 1
+		}
+		if c.SQLite != 1 || c.Postgres != wantPostgres || c.Unexpected != 0 {
+			return fmt.Errorf("marker %s backend counts sqlite=%d postgres=%d unexpected=%d, want sqlite=1 postgres=%d unexpected=0",
+				marker, c.SQLite, c.Postgres, c.Unexpected, wantPostgres)
+		}
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		if !strings.Contains(line, " backend=") || !strings.Contains(line, "TRAFFIC_LOCK_") {
+			continue
+		}
+		known := false
+		for _, marker := range markers {
+			if strings.Contains(line, marker+" backend=") {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return errors.New("unexpected traffic lock marker line present")
+		}
+	}
+	return nil
+}
+
+func trafficLockProcessExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
+func trafficLockSafeSummary(testName string, timedOut bool, exitCode, outputBytes int, markers []string, output []byte) string {
+	counts := trafficLockParseBackendCounts(output, markers)
+	return fmt.Sprintf("test=%s timeout=%t exit_code=%d output_bytes=%d marker_counts=[%s]",
+		testName, timedOut, exitCode, outputBytes, trafficLockMarkerCountsSummary(counts, markers))
+}
+
 func trafficLockRunIsolated(t *testing.T, envFlag, testName string, markers []string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), trafficLockChildTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+testName+"$", "-test.v", "-test.count=1")
 	cmd.Env = append(os.Environ(), envFlag+"=1")
-	out, err := cmd.CombinedOutput()
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		t.Fatalf("isolated traffic-lock child %s exceeded hard timeout %s and was killed: %v\n%s", testName, trafficLockChildTimeout, err, out)
+	out, waitErr := cmd.CombinedOutput()
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	if timedOut || waitErr != nil {
+		t.Fatalf("isolated traffic-lock child failed: %s",
+			trafficLockSafeSummary(testName, timedOut, trafficLockProcessExitCode(waitErr), len(out), markers, out))
 	}
-	if err != nil {
-		t.Fatalf("isolated traffic-lock child %s failed: %v\n%s", testName, err, out)
+	requirePostgres := os.Getenv("SUI_TEST_PG_DSN") != ""
+	if err := trafficLockVerifyChildOutput(out, markers, requirePostgres); err != nil {
+		t.Fatalf("isolated traffic-lock child verification failed: %s reason=%s",
+			trafficLockSafeSummary(testName, false, 0, len(out), markers, out), err.Error())
 	}
-	expected := 1
-	if os.Getenv("SUI_TEST_PG_DSN") != "" {
-		expected = 2
-	}
-	for _, marker := range markers {
-		if got := strings.Count(string(out), marker+" backend="); got != expected {
-			t.Fatalf("isolated traffic-lock child %s marker %q count=%d, want %d\n%s", testName, marker, got, expected, out)
-		}
-	}
-	t.Logf("TRAFFIC_LOCK_SUBPROCESS test=%s hard_timeout=%s markers=%v backend_markers=%d exit_success=true output_bytes=%d",
-		testName, trafficLockChildTimeout, markers, expected, len(out))
+	counts := trafficLockParseBackendCounts(out, markers)
+	t.Logf("TRAFFIC_LOCK_SUBPROCESS test=%s timeout=false exit_code=0 output_bytes=%d marker_counts=[%s] exit_success=true",
+		testName, len(out), trafficLockMarkerCountsSummary(counts, markers))
 }
 
 type trafficLockControlledContext struct {
-	mu       sync.Mutex
-	done     chan struct{}
-	err      error
-	canceled bool
-}
-
-func newTrafficLockControlledContext() *trafficLockControlledContext {
-	return &trafficLockControlledContext{done: make(chan struct{})}
-}
-
-func (c *trafficLockControlledContext) cancel(err error) {
-	if err == nil {
-		err = context.Canceled
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.canceled {
-		return
-	}
-	c.canceled = true
-	c.err = err
-	close(c.done)
-}
-
-func (c *trafficLockControlledContext) Deadline() (time.Time, bool) { return time.Time{}, false }
-func (c *trafficLockControlledContext) Done() <-chan struct{}       { return c.done }
-func (c *trafficLockControlledContext) Err() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.err
-}
-func (c *trafficLockControlledContext) Value(any) any { return nil }
-
-// trafficLockDoneBarrierContext blocks the selected Done() call until the test
-// releases it after cancellation, giving a deterministic boundary at a lock
-// wait select without polling or sleeping.
-type trafficLockDoneBarrierContext struct {
 	mu          sync.Mutex
 	done        chan struct{}
 	err         error
@@ -114,19 +169,16 @@ type trafficLockDoneBarrierContext struct {
 	releaseOnce sync.Once
 }
 
-func newTrafficLockDoneBarrierContext(barrierAt int) *trafficLockDoneBarrierContext {
-	return &trafficLockDoneBarrierContext{
-		done:      make(chan struct{}),
-		barrierAt: barrierAt,
-		observed:  make(chan struct{}),
-		releaseCh: make(chan struct{}),
+func newTrafficLockControlledContext(barrierAt int) *trafficLockControlledContext {
+	c := &trafficLockControlledContext{done: make(chan struct{}), barrierAt: barrierAt}
+	if barrierAt > 0 {
+		c.observed = make(chan struct{})
+		c.releaseCh = make(chan struct{})
 	}
+	return c
 }
 
-func (c *trafficLockDoneBarrierContext) cancel(err error) {
-	if err == nil {
-		err = context.Canceled
-	}
+func (c *trafficLockControlledContext) cancel(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.canceled {
@@ -137,29 +189,34 @@ func (c *trafficLockDoneBarrierContext) cancel(err error) {
 	close(c.done)
 }
 
-func (c *trafficLockDoneBarrierContext) release() {
+func (c *trafficLockControlledContext) release() {
+	if c.barrierAt <= 0 {
+		return
+	}
 	c.releaseOnce.Do(func() { close(c.releaseCh) })
 }
 
-func (c *trafficLockDoneBarrierContext) Done() <-chan struct{} {
-	c.mu.Lock()
-	c.doneCalls++
-	call := c.doneCalls
-	c.mu.Unlock()
-	if call == c.barrierAt {
-		c.observeOnce.Do(func() { close(c.observed) })
-		<-c.releaseCh
+func (c *trafficLockControlledContext) Done() <-chan struct{} {
+	if c.barrierAt > 0 {
+		c.mu.Lock()
+		c.doneCalls++
+		call := c.doneCalls
+		c.mu.Unlock()
+		if call == c.barrierAt {
+			c.observeOnce.Do(func() { close(c.observed) })
+			<-c.releaseCh
+		}
 	}
 	return c.done
 }
 
-func (c *trafficLockDoneBarrierContext) Deadline() (time.Time, bool) { return time.Time{}, false }
-func (c *trafficLockDoneBarrierContext) Err() error {
+func (c *trafficLockControlledContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *trafficLockControlledContext) Err() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.err
 }
-func (c *trafficLockDoneBarrierContext) Value(any) any { return nil }
+func (c *trafficLockControlledContext) Value(any) any { return nil }
 
 type trafficLockWaiter[T any] struct {
 	started bool
@@ -311,7 +368,7 @@ func trafficLockRunFinalCancelWhileHeld(t *testing.T, lockName string, wantErr e
 	finalWaitSessions(t, tracker, 0)
 	finalSetOnlineSentinel()
 
-	base := newTrafficLockControlledContext()
+	base := newTrafficLockControlledContext(0)
 	barrierAt := 1
 	if lockName == "op" {
 		barrierAt = 2
@@ -323,6 +380,7 @@ func trafficLockRunFinalCancelWhileHeld(t *testing.T, lockName string, wantErr e
 	defer func() {
 		base.cancel(wantErr)
 		gate.releaseBarrier()
+		base.release()
 		holder.release()
 		if err := waiter.join(3 * time.Second); err != nil {
 			trafficLockSubprocessFail("%s cleanup did not collect entry: %v", label, err)
@@ -380,8 +438,60 @@ func trafficLockRunFinalCancelWhileHeld(t *testing.T, lockName string, wantErr e
 		marker, trafficLockBackendName(t), retried.Sample.BatchID)
 }
 
+func trafficLockVerifyOutputSamples(t *testing.T) {
+	t.Helper()
+	markers := []string{"TRAFFIC_LOCK_SAMPLE_A", "TRAFFIC_LOCK_SAMPLE_B"}
+	goodBoth := []byte("log TRAFFIC_LOCK_SAMPLE_A backend=sqlite rest\n" +
+		"log TRAFFIC_LOCK_SAMPLE_A backend=postgres rest\n" +
+		"log TRAFFIC_LOCK_SAMPLE_B backend=sqlite rest\n" +
+		"log TRAFFIC_LOCK_SAMPLE_B backend=postgres rest\n")
+	if err := trafficLockVerifyChildOutput(goodBoth, markers, true); err != nil {
+		t.Fatalf("good both-backend sample rejected: %v", err)
+	}
+	goodSQLite := []byte("TRAFFIC_LOCK_SAMPLE_A backend=sqlite\nTRAFFIC_LOCK_SAMPLE_B backend=sqlite\n")
+	if err := trafficLockVerifyChildOutput(goodSQLite, markers, false); err != nil {
+		t.Fatalf("good sqlite-only sample rejected: %v", err)
+	}
+	if err := trafficLockVerifyChildOutput(goodSQLite, markers, true); err == nil {
+		t.Fatal("missing postgres markers unexpectedly passed")
+	}
+	duplicateSQLite := []byte("TRAFFIC_LOCK_SAMPLE_A backend=sqlite\nTRAFFIC_LOCK_SAMPLE_A backend=sqlite\n" +
+		"TRAFFIC_LOCK_SAMPLE_B backend=sqlite\nTRAFFIC_LOCK_SAMPLE_B backend=postgres\n")
+	if err := trafficLockVerifyChildOutput(duplicateSQLite, markers, true); err == nil {
+		t.Fatal("duplicate sqlite backend masquerading as both backends unexpectedly passed")
+	}
+	missingMarker := []byte("TRAFFIC_LOCK_SAMPLE_A backend=sqlite\nTRAFFIC_LOCK_SAMPLE_A backend=postgres\n")
+	if err := trafficLockVerifyChildOutput(missingMarker, markers, true); err == nil {
+		t.Fatal("missing marker unexpectedly passed")
+	}
+	const sentinel = "SENSITIVE_SENTINEL_SQL_DSN_TOKEN"
+	unexpectedBackend := []byte("TRAFFIC_LOCK_SAMPLE_A backend=sqlite\nTRAFFIC_LOCK_SAMPLE_A backend=postgres\n" +
+		"TRAFFIC_LOCK_SAMPLE_B backend=" + sentinel + "\nTRAFFIC_LOCK_SAMPLE_B backend=sqlite\n")
+	err := trafficLockVerifyChildOutput(unexpectedBackend, markers, true)
+	if err == nil {
+		t.Fatal("unexpected backend unexpectedly passed")
+	}
+	if strings.Contains(err.Error(), sentinel) {
+		t.Fatalf("unexpected-backend error echoed raw backend/sentinel: %v", err)
+	}
+	errOutput := append(append([]byte{}, duplicateSQLite...), []byte("\nerror includes "+sentinel+" SELECT secret\n")...)
+	summary := trafficLockSafeSummary("TestSampleChild", false, 1, len(errOutput), markers, errOutput)
+	if strings.Contains(summary, sentinel) || strings.Contains(summary, "SELECT") || strings.Contains(summary, "TRAFFIC_LOCK_SAMPLE_A backend=") {
+		t.Fatalf("safe failure summary leaked raw output/error: %s", summary)
+	}
+	timeoutSummary := trafficLockSafeSummary("TestSampleChild", true, trafficLockProcessExitCode(errors.New(sentinel)), 0, markers, nil)
+	if !strings.Contains(timeoutSummary, "timeout=true") || !strings.Contains(timeoutSummary, "exit_code=-1") || strings.Contains(timeoutSummary, sentinel) {
+		t.Fatalf("timeout failure summary unsafe: %s", timeoutSummary)
+	}
+	if got := trafficLockProcessExitCode(nil); got != 0 {
+		t.Fatalf("nil exit code=%d, want 0", got)
+	}
+	t.Logf("TRAFFIC_LOCK_OUTPUT_CHECKS good_both_pass=true sqlite_only_pass=true missing_postgres_rejected=true duplicate_sqlite_rejected=true missing_marker_rejected=true unexpected_backend_rejected=true sentinel_not_echoed=true timeout_summary_safe=true")
+}
+
 func TestTrafficAccountingLockWaitCancelFinalDualBackend(t *testing.T) {
 	if os.Getenv(trafficLockFinalChildEnv) == "" {
+		t.Run("controlled_output_checks", trafficLockVerifyOutputSamples)
 		trafficLockRunIsolated(t, trafficLockFinalChildEnv, "TestTrafficAccountingLockWaitCancelFinalDualBackend",
 			[]string{"TRAFFIC_LOCK_FINAL_RESET", "TRAFFIC_LOCK_FINAL_OP"})
 		return
@@ -424,7 +534,7 @@ func trafficLockRunCycleCancelWhileHeld(t *testing.T, lockName string, wantErr e
 	if lockName == "op" {
 		barrierAt = 3
 	}
-	ctx := newTrafficLockDoneBarrierContext(barrierAt)
+	ctx := newTrafficLockControlledContext(barrierAt)
 	holder := &trafficLockHolder{acc: acc}
 	waiter := newTrafficLockWaiter[trafficLockCycleOutcome]()
 	label := "cycle-" + lockName + "-lock"
@@ -516,7 +626,7 @@ func trafficLockRunResetBoundaryCancelWhileHeld(t *testing.T, lockName string, w
 	if lockName == "op" {
 		barrierAt = 3
 	}
-	ctx := newTrafficLockDoneBarrierContext(barrierAt)
+	ctx := newTrafficLockControlledContext(barrierAt)
 	holder := &trafficLockHolder{acc: acc}
 	waiter := newTrafficLockWaiter[error]()
 	var resetCalls atomic.Int64
