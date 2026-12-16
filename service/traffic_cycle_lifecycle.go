@@ -25,6 +25,12 @@ type ConfigTrafficCycleLifecycle struct {
 	configService *ConfigService
 	boundDB       *gorm.DB
 	boundIdentity string
+
+	// pendingStop is guarded by lifecycleMu. It retains the sealed old
+	// generation after a successful core stop whose final settlement failed,
+	// or after a stop result could not be confirmed, so retries can only use
+	// the same tracker/ledger/target.
+	pendingStop *trafficCycleStopPending
 }
 
 var _ TrafficCycleJobLifecycle = (*ConfigTrafficCycleLifecycle)(nil)
@@ -69,6 +75,9 @@ func (l *ConfigTrafficCycleLifecycle) AcquireTrafficCycleTarget() (TrafficCycleJ
 	fail := func(reason string) (TrafficCycleJobTarget, error) {
 		lifecycleMu.Unlock()
 		return TrafficCycleJobTarget{}, l.refuse(reason)
+	}
+	if l.pendingStop != nil {
+		return fail("previous stop settlement is still pending or unconfirmed")
 	}
 	coreInstance := corePtr
 	if coreInstance == nil || !coreInstance.IsRunning() {
