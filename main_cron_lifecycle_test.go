@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -385,7 +386,7 @@ func mainCronUpdateSetting(t *testing.T, key, value string) {
 	}
 }
 
-func mainCronSeedRealPanel(t *testing.T) (string, int, int) {
+func mainCronSeedRealPanelWith(t *testing.T, maintenanceWanted bool, mutate func()) (string, int, int) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("SUI_DB_FOLDER", dir)
@@ -405,7 +406,7 @@ func mainCronSeedRealPanel(t *testing.T) (string, int, int) {
 		subPort = mainCronFreePort(t)
 	}
 	for key, value := range map[string]string{
-		"maintenance":  "true",
+		"maintenance":  strconv.FormatBool(maintenanceWanted),
 		"webListen":    "127.0.0.1",
 		"webPort":      strconv.Itoa(webPort),
 		"subListen":    "127.0.0.1",
@@ -414,9 +415,12 @@ func mainCronSeedRealPanel(t *testing.T) (string, int, int) {
 	} {
 		mainCronUpdateSetting(t, key, value)
 	}
+	if mutate != nil {
+		mutate()
+	}
 	maintenance, err := settings.GetMaintenance()
-	if err != nil || !maintenance {
-		t.Fatalf("real panel maintenance = %v err=%v, want true", maintenance, err)
+	if err != nil || maintenance != maintenanceWanted {
+		t.Fatalf("real panel maintenance = %v err=%v, want %v", maintenance, err, maintenanceWanted)
 	}
 	if listen, err := settings.GetListen(); err != nil || listen != "127.0.0.1" {
 		t.Fatalf("real panel webListen = %q err=%v, want 127.0.0.1", listen, err)
@@ -436,14 +440,44 @@ func mainCronSeedRealPanel(t *testing.T) (string, int, int) {
 	if sqlDB, err := database.GetDB().DB(); err == nil {
 		_ = sqlDB.Close()
 	}
-	t.Logf("REAL_PANEL_PRECHECK maintenance=true webListen=127.0.0.1 webPort=%d subListen=127.0.0.1 subPort=%d distinct_ports=true", webPort, subPort)
+	t.Logf("REAL_PANEL_PRECHECK maintenance=%v webListen=127.0.0.1 webPort=%d subListen=127.0.0.1 subPort=%d distinct_ports=true",
+		maintenanceWanted, webPort, subPort)
 	return dir, webPort, subPort
+}
+
+func mainCronSeedRealPanel(t *testing.T) (string, int, int) {
+	t.Helper()
+	return mainCronSeedRealPanelWith(t, true, nil)
+}
+
+func mainCronSeedRealPanelCoreError(t *testing.T) (string, int, int) {
+	t.Helper()
+	return mainCronSeedRealPanelWith(t, false, func() {
+		mainCronUpdateSetting(t, "config", `{"log":`)
+	})
+}
+
+type mainCronSyncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *mainCronSyncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *mainCronSyncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
 }
 
 type mainCronRealChild struct {
 	cmd         *exec.Cmd
-	out         bytes.Buffer
-	err         bytes.Buffer
+	out         mainCronSyncBuffer
+	err         mainCronSyncBuffer
 	waitCh      chan error
 	waitStarted bool
 	waited      bool
@@ -496,6 +530,27 @@ func (c *mainCronRealChild) awaitExit(timeout time.Duration) error {
 	}
 }
 
+func mainCronAwaitRealLogContains(t *testing.T, child *mainCronRealChild, substr string, timeout time.Duration) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		text := child.err.String()
+		if idx := strings.Index(text, substr); idx >= 0 {
+			start := strings.LastIndex(text[:idx], "\n") + 1
+			end := strings.Index(text[idx:], "\n")
+			if end < 0 {
+				return text[start:]
+			}
+			return text[start : idx+end]
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for real panel stderr %q; stdout=%q stderr=%q", substr, child.out.String(), text)
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		<-timer.C
+	}
+}
+
 func mainCronPanelHTTPStatus(port int, path string) (int, error) {
 	client := &http.Client{
 		Timeout: 800 * time.Millisecond,
@@ -525,6 +580,55 @@ func mainCronWaitPanelHTTP(t *testing.T, port int, path, label string, timeout t
 		timer := time.NewTimer(10 * time.Millisecond)
 		<-timer.C
 	}
+}
+
+func TestMainCronRealPanelCoreStartErrorRetainsPanelAndLock(t *testing.T) {
+	// Force the logger backend to stderr in this isolated child so the initial
+	// core error visibility can be asserted without host syslog.
+	t.Setenv("container", "1")
+	dir, webPort, subPort := mainCronSeedRealPanelCoreError(t)
+	child := mainCronStartRealPanelChild(t, dir)
+
+	// Initial core start error must not exit runApp; panel/sub stay reachable
+	// for operator repair and the runtime lock remains held.
+	mainCronWaitPanelHTTP(t, webPort, "/app/", "core-error initial panel", 8*time.Second)
+	mainCronWaitPanelHTTP(t, subPort, "/sub/", "core-error initial sub", 8*time.Second)
+	initialFailureLine := mainCronAwaitRealLogContains(t, child, "unexpected end of JSON input", 5*time.Second)
+	mainCronRequireRuntimeLockBusy(t, "core-error initial panel")
+	t.Logf("REAL_PANEL_CORE_ERROR_INITIAL log=%q", strings.TrimSpace(initialFailureLine))
+
+	// SIGHUP restart reports the core failure to the main loop/log instead of
+	// exiting or leaving no repairable panel; lock stays held for next signal.
+	if err := child.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatalf("send core-error SIGHUP: %v", err)
+	}
+	failureLine := mainCronAwaitRealLogContains(t, child, "restart failed", 8*time.Second)
+	if !strings.Contains(failureLine, "core") && !strings.Contains(failureLine, "unexpected end") {
+		t.Fatalf("core-error restart log lacks core failure detail: %q", failureLine)
+	}
+	mainCronWaitPanelHTTP(t, webPort, "/app/", "core-error post-SIGHUP panel", 5*time.Second)
+	mainCronWaitPanelHTTP(t, subPort, "/sub/", "core-error post-SIGHUP sub", 5*time.Second)
+	mainCronRequireRuntimeLockBusy(t, "core-error after SIGHUP")
+	if err := child.cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("real panel process exited after core SIGHUP failure: %v", err)
+	}
+	t.Logf("REAL_PANEL_CORE_ERROR initial_panel_up=true sighup_error_logged=%q panel_retained=true runtime_lock_held=true process_alive=true",
+		strings.TrimSpace(failureLine))
+
+	if err := child.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send core-error SIGTERM: %v", err)
+	}
+	if err := child.awaitExit(8 * time.Second); err != nil {
+		t.Fatalf("core-error real panel did not exit after SIGTERM: %v stdout=%s stderr=%s", err, child.out.String(), child.err.String())
+	}
+	mainCronRequireRuntimeLockFree(t, "core-error real panel after SIGTERM")
+	for _, port := range []int{webPort, subPort} {
+		if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 250*time.Millisecond); err == nil {
+			_ = conn.Close()
+			t.Fatalf("core-error real panel port %d still open after SIGTERM", port)
+		}
+	}
+	t.Logf("REAL_PANEL_CORE_ERROR_SIGTERM clean_exit=true lock_released=true ports_closed=true")
 }
 
 func TestMainCronRealPanelSIGHUPPortsAndLock(t *testing.T) {
