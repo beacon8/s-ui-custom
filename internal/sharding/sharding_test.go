@@ -78,10 +78,11 @@ func (e *testEgress) Addr() string {
 func (e *testEgress) Hits() int64 { return e.hits.Load() }
 
 type faultTransport struct {
-	mu         sync.Mutex
-	inner      NodeTransport
-	down       bool
-	afterApply func(ctx context.Context, node NodeID, cmd Command, ack Ack, err error) (Ack, error)
+	mu          sync.Mutex
+	inner       NodeTransport
+	down        bool
+	beforeApply func(ctx context.Context, node NodeID, cmd Command) error
+	afterApply  func(ctx context.Context, node NodeID, cmd Command, ack Ack, err error) (Ack, error)
 
 	commands    []Command
 	acks        []Ack
@@ -97,10 +98,16 @@ func (f *faultTransport) setDown(down bool) {
 func (f *faultTransport) Apply(ctx context.Context, node NodeID, cmd Command) (Ack, error) {
 	f.mu.Lock()
 	down := f.down
+	before := f.beforeApply
 	after := f.afterApply
 	f.mu.Unlock()
 	if down {
 		return Ack{}, errors.New("simulated control plane disconnect")
+	}
+	if before != nil {
+		if err := before(ctx, node, cmd); err != nil {
+			return Ack{}, err
+		}
 	}
 	f.mu.Lock()
 	f.commands = append(f.commands, cmd)

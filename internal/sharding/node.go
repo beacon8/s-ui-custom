@@ -45,11 +45,22 @@ type Node struct {
 }
 
 type nodeClient struct {
-	grant     Grant
-	isolated  bool
-	usage     Usage
-	lastSeq   uint64
-	lastCmdID string
+	grant      Grant
+	isolated   bool
+	settled    bool
+	ambiguous  string
+	inflight   int
+	usage      Usage
+	finalUsage Usage
+	lastSeq    uint64
+	lastCmdID  string
+}
+
+func (st *nodeClient) finalizeIfDrainedLocked() {
+	if st.isolated && !st.settled && st.inflight == 0 && st.ambiguous == "" {
+		st.settled = true
+		st.finalUsage = st.usage
+	}
 }
 
 // NewNode creates a stopped node. Start listens on random 127.0.0.1 ports.
@@ -78,7 +89,15 @@ func newHTTPClient(timeout time.Duration) *http.Client {
 		MaxIdleConns:    16,
 		IdleConnTimeout: 30 * time.Second,
 	}
-	return &http.Client{Transport: tr, Timeout: timeout}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			// Loopback proxy/egress/control calls must never follow a 3xx to
+			// another target automatically.
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // Start binds the entry and control listeners on random loopback ports.
@@ -176,6 +195,11 @@ func (n *Node) ApplyCommand(cmd Command) (Ack, error) {
 		if known != nil && cmd.Generation <= known.grant.Generation {
 			return Ack{}, errCmd(CodeStaleGeneration, "generation %d is not newer than %d", cmd.Generation, known.grant.Generation)
 		}
+		if known != nil && cmd.Generation > known.grant.Generation {
+			if !known.isolated || !known.settled || known.inflight > 0 || known.ambiguous != "" {
+				return Ack{}, errCmd(CodeOldUsageUnsettled, "previous generation on this node is not isolated and settled")
+			}
+		}
 		egress, err := ValidateEgress(cmd.Egress)
 		if err != nil {
 			return Ack{}, err
@@ -192,12 +216,20 @@ func (n *Node) ApplyCommand(cmd Command) (Ack, error) {
 		if other, ok := n.tokens[cmd.TokenHash]; ok && other != cmd.ClientID {
 			return Ack{}, errCmd(CodeCredentialCollision, "credential hash already belongs to another client")
 		}
+		for otherID, other := range n.clients {
+			if otherID == cmd.ClientID || other.isolated {
+				continue
+			}
+			if other.grant.Egress == egress {
+				return Ack{}, errCmd(CodeEgressInUse, "egress %s is already active for another client", egress)
+			}
+		}
 		if known != nil && known.grant.TokenHash != cmd.TokenHash {
 			if owner, ok := n.tokens[known.grant.TokenHash]; ok && owner == cmd.ClientID {
 				delete(n.tokens, known.grant.TokenHash)
 			}
 		}
-		n.clients[cmd.ClientID] = &nodeClient{
+		next := &nodeClient{
 			grant: Grant{
 				ClientID:       cmd.ClientID,
 				Generation:     cmd.Generation,
@@ -209,8 +241,9 @@ func (n *Node) ApplyCommand(cmd Command) (Ack, error) {
 			lastSeq:   cmd.Seq,
 			lastCmdID: cmd.ID,
 		}
+		n.clients[cmd.ClientID] = next
 		n.tokens[cmd.TokenHash] = cmd.ClientID
-		return ackFor(cmd, false, Usage{}, cmd.LeaseUntil, cmd.RemainingQuota), nil
+		return ackForState(cmd, next), nil
 
 	case OpIsolate:
 		if known == nil {
@@ -225,7 +258,8 @@ func (n *Node) ApplyCommand(cmd Command) (Ack, error) {
 		known.isolated = true
 		known.lastSeq = cmd.Seq
 		known.lastCmdID = cmd.ID
-		return ackFor(cmd, true, known.usage, known.grant.LeaseUntil, known.grant.RemainingQuota), nil
+		known.finalizeIfDrainedLocked()
+		return ackForState(cmd, known), nil
 
 	case OpRenew:
 		if known == nil {
@@ -246,14 +280,18 @@ func (n *Node) ApplyCommand(cmd Command) (Ack, error) {
 		known.grant.LeaseUntil = cmd.LeaseUntil
 		known.lastSeq = cmd.Seq
 		known.lastCmdID = cmd.ID
-		return ackFor(cmd, false, known.usage, known.grant.LeaseUntil, known.grant.RemainingQuota), nil
+		return ackForState(cmd, known), nil
 
 	default:
 		return Ack{}, errCmd(CodeInvalidOp, "unknown command operation")
 	}
 }
 
-func ackFor(cmd Command, isolated bool, usage Usage, leaseUntil, remainingQuota int64) Ack {
+func ackForState(cmd Command, st *nodeClient) Ack {
+	usage := st.usage
+	if st.settled {
+		usage = st.finalUsage
+	}
 	return Ack{
 		CommandID:      cmd.ID,
 		NodeID:         cmd.NodeID,
@@ -261,9 +299,13 @@ func ackFor(cmd Command, isolated bool, usage Usage, leaseUntil, remainingQuota 
 		Generation:     cmd.Generation,
 		Seq:            cmd.Seq,
 		Op:             cmd.Op,
-		Isolated:       isolated,
-		LeaseUntil:     leaseUntil,
-		RemainingQuota: remainingQuota,
+		Isolated:       st.isolated,
+		Draining:       st.isolated && !st.settled && st.ambiguous == "",
+		Settled:        st.settled,
+		Inflight:       st.inflight,
+		Ambiguous:      st.ambiguous,
+		LeaseUntil:     st.grant.LeaseUntil,
+		RemainingQuota: st.grant.RemainingQuota,
 		Usage:          usage,
 	}
 }
@@ -280,16 +322,24 @@ func (n *Node) statusLocked(clientID ClientID) NodeStatus {
 	if st == nil {
 		return NodeStatus{NodeID: n.id, ClientID: clientID}
 	}
+	usage := st.usage
+	if st.settled {
+		usage = st.finalUsage
+	}
 	return NodeStatus{
 		NodeID:         n.id,
 		ClientID:       clientID,
 		Present:        true,
 		Generation:     st.grant.Generation,
 		Isolated:       st.isolated,
+		Draining:       st.isolated && !st.settled && st.ambiguous == "",
+		Settled:        st.settled,
+		Inflight:       st.inflight,
+		Ambiguous:      st.ambiguous,
 		Egress:         st.grant.Egress,
 		LeaseUntil:     st.grant.LeaseUntil,
 		RemainingQuota: st.grant.RemainingQuota,
-		Usage:          st.usage,
+		Usage:          usage,
 	}
 }
 
@@ -557,19 +607,15 @@ func denyEntry(w http.ResponseWriter, status int, code string) {
 	writeControlJSON(w, status, entryError{Error: code})
 }
 
-type countingReader struct {
-	r io.Reader
-	n int64
-}
-
-func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
-	return n, err
-}
+const maxSampleBody = 1 << 20
 
 // serveEntry authenticates a client credential and forwards only through that
 // client's bound egress. There is no default or shared fallback egress.
+//
+// An in-flight request is counted for its exact (client, generation) before
+// any body read or egress dial. OpIsolate stops new requests immediately but
+// does not publish a final usage snapshot until every in-flight request has
+// completed and no request accounting is ambiguous.
 func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 	token, ok := bearerToken(r)
 	if !ok {
@@ -618,17 +664,43 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	gen := st.grant.Generation
+	st.inflight++
 	n.mu.Unlock()
 
-	var bodyReader io.Reader
-	up := &countingReader{r: http.NoBody}
-	if r.Body != nil {
-		up.r = r.Body
+	var (
+		outcomeOK bool
+		ambiguity string
+		upBytes   int64
+		downBytes int64
+	)
+	defer func() {
+		n.finishEntry(clientID, gen, outcomeOK, upBytes, downBytes, ambiguity)
+	}()
+
+	// Read the inbound request body once before dialing the egress. This
+	// avoids an async copy of the client body into the transport: a read
+	// failure/cancel is explicitly ambiguous (fail closed) and no partial
+	// body is ever sent to an egress after the handler returns.
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxSampleBody+1))
+	if err != nil {
+		ambiguity = "request_body_read_failed"
+		denyEntry(w, http.StatusBadGateway, "request_body_failed")
+		return
 	}
-	bodyReader = up
+	if len(body) > maxSampleBody {
+		ambiguity = "request_body_too_large"
+		denyEntry(w, http.StatusRequestEntityTooLarge, "request_body_too_large")
+		return
+	}
+	upBytes = int64(len(body))
+	var bodyReader io.Reader
+	if len(body) > 0 {
+		bodyReader = bytes.NewReader(body)
+	}
 	target := "http://" + egress + r.URL.RequestURI()
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target, bodyReader)
 	if err != nil {
+		ambiguity = "invalid_request"
 		denyEntry(w, http.StatusBadGateway, "egress_unavailable")
 		return
 	}
@@ -639,6 +711,7 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 	// egress: each tenant only reaches its own bound loopback endpoint.
 	resp, err := n.proxy.Do(outReq)
 	if err != nil {
+		ambiguity = "egress_forward_failed"
 		denyEntry(w, http.StatusBadGateway, "egress_unavailable")
 		return
 	}
@@ -652,22 +725,69 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	down, _ := io.Copy(w, resp.Body)
+	down, copyErr := io.Copy(flushWriter{w: w, flusher: flusherOf(w)}, resp.Body)
+	if copyErr != nil {
+		ambiguity = "response_copy_failed"
+		return
+	}
+	if r.Context().Err() != nil {
+		ambiguity = "request_canceled"
+		return
+	}
+	downBytes = down
+	outcomeOK = true
+}
 
-	// ponytail: usage and quota are local post-forward counters; concurrent
-	// in-flight bytes can briefly overshoot quota. Production needs durable
-	// reservation/settlement through UsageConfirmer and the accounting path.
+type flushWriter struct {
+	w       http.ResponseWriter
+	flusher http.Flusher
+}
+
+func flusherOf(w http.ResponseWriter) http.Flusher {
+	if f, ok := w.(http.Flusher); ok {
+		return f
+	}
+	return nil
+}
+
+func (fw flushWriter) Write(p []byte) (int, error) {
+	n, err := fw.w.Write(p)
+	if fw.flusher != nil {
+		fw.flusher.Flush()
+	}
+	return n, err
+}
+
+// finishEntry records the outcome of one in-flight request and, once the
+// generation is isolated with no remaining in-flight request and no ambiguous
+// accounting, freezes the final snapshot used for settlement.
+func (n *Node) finishEntry(clientID ClientID, generation uint64, ok bool, upBytes, downBytes int64, ambiguity string) {
 	n.mu.Lock()
-	if cur := n.clients[clientID]; cur != nil && cur.grant.Generation == gen {
-		cur.usage.Requests++
-		cur.usage.BytesUp += up.n
-		cur.usage.BytesDown += down
-		if cur.grant.RemainingQuota > 0 {
-			cur.grant.RemainingQuota -= up.n + down
-			if cur.grant.RemainingQuota < 0 {
-				cur.grant.RemainingQuota = 0
+	defer n.mu.Unlock()
+	st := n.clients[clientID]
+	if st == nil || st.grant.Generation != generation {
+		return
+	}
+	if st.inflight > 0 {
+		st.inflight--
+	}
+	if ok && ambiguity == "" {
+		st.usage.Requests++
+		st.usage.BytesUp += upBytes
+		st.usage.BytesDown += downBytes
+		if st.grant.RemainingQuota > 0 {
+			st.grant.RemainingQuota -= upBytes + downBytes
+			if st.grant.RemainingQuota < 0 {
+				st.grant.RemainingQuota = 0
 			}
 		}
+	} else {
+		if ambiguity == "" {
+			ambiguity = "request_failed"
+		}
+		if st.ambiguous == "" {
+			st.ambiguous = ambiguity
+		}
 	}
-	n.mu.Unlock()
+	st.finalizeIfDrainedLocked()
 }

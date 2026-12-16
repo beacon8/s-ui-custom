@@ -19,10 +19,11 @@ type Coordinator struct {
 	confirmer UsageConfirmer
 	now       func() time.Time
 
-	mu         sync.Mutex
-	instanceID string
-	clients    map[ClientID]*clientState
-	entryAddrs map[NodeID]string
+	mu           sync.Mutex
+	instanceID   string
+	clients      map[ClientID]*clientState
+	entryAddrs   map[NodeID]string
+	egressOwners map[string]ClientID
 }
 
 type clientState struct {
@@ -47,8 +48,9 @@ type migrationState struct {
 	ttl          time.Duration
 	quota        int64
 	oldGen       uint64
+	oldEgress    string
 	tokenHash    string
-	isolated     *Usage // observed old-node usage once isolation is confirmed
+	isolated     *Usage // final old-node usage once isolation and drain are completed
 	settlementID string
 }
 
@@ -76,12 +78,13 @@ func NewCoordinator(transport NodeTransport, confirmer UsageConfirmer, now func(
 		nonce = []byte(fmt.Sprintf("%d", time.Now().UnixNano()))
 	}
 	return &Coordinator{
-		transport:  transport,
-		confirmer:  confirmer,
-		now:        now,
-		instanceID: hex.EncodeToString(nonce),
-		clients:    make(map[ClientID]*clientState),
-		entryAddrs: make(map[NodeID]string),
+		transport:    transport,
+		confirmer:    confirmer,
+		now:          now,
+		instanceID:   hex.EncodeToString(nonce),
+		clients:      make(map[ClientID]*clientState),
+		entryAddrs:   make(map[NodeID]string),
+		egressOwners: make(map[string]ClientID),
 	}
 }
 
@@ -152,10 +155,6 @@ func (c *Coordinator) Assign(ctx context.Context, client ClientID, node NodeID, 
 	if err != nil {
 		return Ack{}, err
 	}
-	if c.confirmer == nil {
-		// Assignment does not settle usage, but a nil confirmer will later
-		// block migration; leave that failure for migration time.
-	}
 	st := &clientState{clientID: client, opMu: sync.Mutex{}}
 	st.opMu.Lock()
 	c.mu.Lock()
@@ -164,7 +163,13 @@ func (c *Coordinator) Assign(ctx context.Context, client ClientID, node NodeID, 
 		st.opMu.Unlock()
 		return Ack{}, ErrAlreadyAssigned
 	}
+	if _, exists := c.egressOwners[egress]; exists {
+		c.mu.Unlock()
+		st.opMu.Unlock()
+		return Ack{}, ErrEgressInUse
+	}
 	c.clients[client] = st
+	c.egressOwners[egress] = client
 	cmd := c.newCommandLocked(st, node, OpActivate, 1)
 	leaseUntil := c.now().Add(ttl).UnixNano()
 	cmd.TokenHash = tokenHash
@@ -178,9 +183,7 @@ func (c *Coordinator) Assign(ctx context.Context, client ClientID, node NodeID, 
 		var cmdErr *CommandError
 		if errors.As(err, &cmdErr) {
 			c.mu.Lock()
-			if c.clients[client] == st {
-				delete(c.clients, client)
-			}
+			c.dropAssignLocked(st, egress)
 			c.mu.Unlock()
 			st.opMu.Unlock()
 			return Ack{}, err
@@ -210,9 +213,7 @@ func (c *Coordinator) Assign(ctx context.Context, client ClientID, node NodeID, 
 		}
 		if statusErr == nil && !status.Present {
 			c.mu.Lock()
-			if c.clients[client] == st {
-				delete(c.clients, client)
-			}
+			c.dropAssignLocked(st, egress)
 			c.mu.Unlock()
 			st.opMu.Unlock()
 			return Ack{}, err
@@ -223,11 +224,8 @@ func (c *Coordinator) Assign(ctx context.Context, client ClientID, node NodeID, 
 		return Ack{}, errCmd(CodeAssignUncertain, "assignment outcome unknown: %v", err)
 	}
 	if ack.Generation != 1 || ack.Seq != cmd.Seq || ack.NodeID != node || ack.ClientID != client {
-		c.mu.Lock()
-		if c.clients[client] == st {
-			delete(c.clients, client)
-		}
-		c.mu.Unlock()
+		// The node outcome is not proven by a mismatched ack: keep the
+		// client and egress reserved rather than releasing blindly.
 		st.opMu.Unlock()
 		return Ack{}, ErrUnexpectedAck
 	}
@@ -242,6 +240,25 @@ func (c *Coordinator) Assign(ctx context.Context, client ClientID, node NodeID, 
 	c.mu.Unlock()
 	st.opMu.Unlock()
 	return ack, nil
+}
+
+func (c *Coordinator) dropAssignLocked(st *clientState, egress string) {
+	if c.clients[st.clientID] == st {
+		delete(c.clients, st.clientID)
+	}
+	if owner, ok := c.egressOwners[egress]; ok && owner == st.clientID {
+		delete(c.egressOwners, egress)
+	}
+}
+
+// EgressOwner reports the current exclusive reservation of a loopback egress
+// address. A client owns its active egress and, while a migration is pending,
+// both the old and target egress reservations.
+func (c *Coordinator) EgressOwner(addr string) (ClientID, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	owner, ok := c.egressOwners[strings.TrimSpace(addr)]
+	return owner, ok
 }
 
 // Renew extends the lease on the current owner with a fresh sequence number.
@@ -326,6 +343,18 @@ func (c *Coordinator) Migrate(ctx context.Context, client ClientID, to NodeID, e
 		c.mu.Unlock()
 		return ErrAlreadyOwner
 	}
+	if owner, ok := c.egressOwners[trimmed]; ok && owner != client {
+		_ = owner
+		c.mu.Unlock()
+		return ErrEgressInUse
+	}
+	// Reserve the target atomically with starting the migration. The old
+	// egress reservation stays in place until the switch completes, so a
+	// failed or unresolved migration keeps both reservations with the same
+	// owner and cannot free either for another client.
+	if _, ok := c.egressOwners[trimmed]; !ok {
+		c.egressOwners[trimmed] = client
+	}
 	st.migration = &migrationState{
 		from:      st.owner,
 		to:        to,
@@ -333,6 +362,7 @@ func (c *Coordinator) Migrate(ctx context.Context, client ClientID, to NodeID, e
 		ttl:       ttl,
 		quota:     quota,
 		oldGen:    st.generation,
+		oldEgress: st.egress,
 		tokenHash: st.tokenHash,
 	}
 	c.mu.Unlock()
@@ -389,6 +419,12 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 		}
 		var usage Usage
 		if status.Isolated {
+			if status.Ambiguous != "" {
+				return ErrOldUsageAmbiguous
+			}
+			if !status.Settled {
+				return ErrOldDraining
+			}
 			usage = status.Usage
 		} else {
 			c.mu.Lock()
@@ -400,6 +436,12 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 			}
 			if ack.Generation != snap.oldGen || ack.Seq != cmd.Seq || !ack.Isolated || ack.NodeID != snap.from {
 				return ErrUnexpectedAck
+			}
+			if ack.Ambiguous != "" {
+				return ErrOldUsageAmbiguous
+			}
+			if !ack.Settled {
+				return ErrOldDraining
 			}
 			usage = ack.Usage
 		}
@@ -482,6 +524,17 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 
 	c.mu.Lock()
 	if st.migration != nil && st.migration.oldGen == snap.oldGen {
+		owner, ok := c.egressOwners[snap.toEgress]
+		if !ok || owner != clientID {
+			c.mu.Unlock()
+			return ErrEgressInUse
+		}
+		oldEgress := st.migration.oldEgress
+		if oldEgress != snap.toEgress {
+			if owner, ok := c.egressOwners[oldEgress]; ok && owner == clientID {
+				delete(c.egressOwners, oldEgress)
+			}
+		}
 		st.owner = snap.to
 		st.generation = newGen
 		st.egress = snap.toEgress

@@ -74,6 +74,10 @@ type Ack struct {
 	Seq            uint64   `json:"seq"`
 	Op             Op       `json:"op"`
 	Isolated       bool     `json:"isolated"`
+	Draining       bool     `json:"draining"`
+	Settled        bool     `json:"settled"`
+	Inflight       int      `json:"inflight"`
+	Ambiguous      string   `json:"ambiguous,omitempty"`
 	LeaseUntil     int64    `json:"leaseUntil"`
 	RemainingQuota int64    `json:"remainingQuota"`
 	Usage          Usage    `json:"usage"`
@@ -87,6 +91,10 @@ type NodeStatus struct {
 	Present        bool     `json:"present"`
 	Generation     uint64   `json:"generation"`
 	Isolated       bool     `json:"isolated"`
+	Draining       bool     `json:"draining"`
+	Settled        bool     `json:"settled"`
+	Inflight       int      `json:"inflight"`
+	Ambiguous      string   `json:"ambiguous,omitempty"`
 	Egress         string   `json:"egress"`
 	LeaseUntil     int64    `json:"leaseUntil"`
 	RemainingQuota int64    `json:"remainingQuota"`
@@ -130,6 +138,10 @@ const (
 	CodeNoUsageConfirmer      = "no_usage_confirmer"
 	CodeSettlementUnconfirmed = "settlement_unconfirmed"
 	CodeOldNodeUnconfirmed    = "old_node_unconfirmed"
+	CodeOldDraining           = "old_node_draining"
+	CodeOldUsageAmbiguous     = "old_usage_ambiguous"
+	CodeOldUsageUnsettled     = "old_usage_unsettled"
+	CodeEgressInUse           = "egress_in_use"
 	CodeOwnershipConflict     = "ownership_conflict"
 	CodeUnexpectedAck         = "unexpected_ack"
 	CodeNoEntry               = "no_entry"
@@ -162,6 +174,9 @@ var (
 	ErrNoUsageConfirmer      = &CommandError{Code: CodeNoUsageConfirmer, Message: "usage confirmer is not configured"}
 	ErrSettlementUnconfirmed = &CommandError{Code: CodeSettlementUnconfirmed, Message: "old usage was not confirmed"}
 	ErrOldNodeUnconfirmed    = &CommandError{Code: CodeOldNodeUnconfirmed, Message: "old node cannot confirm isolation and usage"}
+	ErrOldDraining           = &CommandError{Code: CodeOldDraining, Message: "old node is still draining in-flight requests"}
+	ErrOldUsageAmbiguous     = &CommandError{Code: CodeOldUsageAmbiguous, Message: "old generation accounting is ambiguous; switch blocked"}
+	ErrEgressInUse           = &CommandError{Code: CodeEgressInUse, Message: "egress is already reserved by another client"}
 	ErrOwnershipConflict     = &CommandError{Code: CodeOwnershipConflict, Message: "node ownership state conflicts with coordinator"}
 	ErrUnexpectedAck         = &CommandError{Code: CodeUnexpectedAck, Message: "node acknowledgement does not match command"}
 	ErrNoEntry               = &CommandError{Code: CodeNoEntry, Message: "no entry address registered for owner node"}
