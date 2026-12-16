@@ -17,6 +17,30 @@ type clientResourceAPI struct {
 	actor func(*gin.Context) string
 }
 
+// singleIdempotencyKeyHeader returns the only Idempotency-Key header value.
+// A missing header is still "no key" (the service decides whether the write
+// requires one); repeated header lines are ambiguous and rejected before any
+// request body or service write is processed. Single values are passed through
+// unchanged so existing key validation and replay semantics stay intact.
+func singleIdempotencyKeyHeader(c *gin.Context) (string, bool) {
+	values := c.Request.Header.Values("Idempotency-Key")
+	if len(values) > 1 {
+		return "", false
+	}
+	if len(values) == 0 {
+		return "", true
+	}
+	return values[0], true
+}
+
+func idempotencyKeyHeaderError() *service.ClientResourceError {
+	return &service.ClientResourceError{
+		Code:    "INVALID_IDEMPOTENCY_KEY",
+		Field:   "Idempotency-Key",
+		Message: "Idempotency-Key header must have a single value",
+	}
+}
+
 // registerClientResourceRoutes registers the same customer-resource handlers
 // on the panel session router and the API token router. Authentication itself
 // stays on the group middleware; actor comes from the authenticated identity.
@@ -245,6 +269,11 @@ func (h *clientResourceAPI) delete(c *gin.Context) {
 }
 
 func (h *clientResourceAPI) action(c *gin.Context) {
+	idemRaw, ok := singleIdempotencyKeyHeader(c)
+	if !ok {
+		writeClientResourceError(c, idempotencyKeyHeaderError())
+		return
+	}
 	id, ce := parseClientPathID(c)
 	if ce != nil {
 		writeClientResourceError(c, ce)
@@ -255,7 +284,7 @@ func (h *clientResourceAPI) action(c *gin.Context) {
 		writeClientResourceError(c, ce)
 		return
 	}
-	res, ce := (&service.ClientResourceService{}).ClientAction(id, raw, h.actor(c), c.GetHeader("Idempotency-Key"))
+	res, ce := (&service.ClientResourceService{}).ClientAction(id, raw, h.actor(c), idemRaw)
 	if ce != nil {
 		writeClientResourceError(c, ce)
 		return
@@ -278,12 +307,17 @@ func (h *clientResourceAPI) selection(c *gin.Context) {
 }
 
 func (h *clientResourceAPI) batch(c *gin.Context) {
+	idemRaw, ok := singleIdempotencyKeyHeader(c)
+	if !ok {
+		writeClientResourceError(c, idempotencyKeyHeaderError())
+		return
+	}
 	raw, ce := readClientRawBody(c, 8<<20)
 	if ce != nil {
 		writeClientResourceError(c, ce)
 		return
 	}
-	res, ce := (&service.ClientResourceService{}).ClientBatch(raw, h.actor(c), c.GetHeader("Idempotency-Key"))
+	res, ce := (&service.ClientResourceService{}).ClientBatch(raw, h.actor(c), idemRaw)
 	if ce != nil {
 		writeClientResourceError(c, ce)
 		return
