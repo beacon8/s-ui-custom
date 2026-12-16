@@ -451,19 +451,13 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 	if tx.Error != nil {
 		return nil, clientDBError("begin create", tx.Error)
 	}
-	committed := false
-	rolledBack := false
-	rollback := func() {
-		if !committed && !rolledBack {
-			_ = tx.Rollback().Error
-			rolledBack = true
-		}
-	}
-	defer rollback()
+	settled := false
 	var routeGuard *clientRouteWriteGuard
 	defer func() {
+		if !settled {
+			_ = tx.Rollback().Error
+		}
 		if routeGuard != nil {
-			rollback()
 			routeGuard.Release()
 		}
 	}()
@@ -543,11 +537,11 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 	if ce != nil {
 		return nil, ce
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		rollback()
-		return nil, clientDBError("create commit", err)
+	commitCe := clientCommitResourceTx(tx, "create")
+	settled = true
+	if commitCe != nil {
+		return nil, commitCe
 	}
-	committed = true
 	if routeGuard != nil {
 		routeGuard.Release()
 		routeGuard = nil
@@ -867,19 +861,13 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 	if tx.Error != nil {
 		return nil, clientDBError("begin patch", tx.Error)
 	}
-	committed := false
-	rolledBack := false
-	rollback := func() {
-		if !committed && !rolledBack {
-			_ = tx.Rollback().Error
-			rolledBack = true
-		}
-	}
-	defer rollback()
+	settled := false
 	var routeGuard *clientRouteWriteGuard
 	defer func() {
+		if !settled {
+			_ = tx.Rollback().Error
+		}
 		if routeGuard != nil {
-			rollback()
 			routeGuard.Release()
 		}
 	}()
@@ -1277,11 +1265,11 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 	if ce != nil {
 		return nil, ce
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		rollback()
-		return nil, clientDBError("patch commit", err)
+	commitCe := clientCommitResourceTx(tx, "patch")
+	settled = true
+	if commitCe != nil {
+		return nil, commitCe
 	}
-	committed = true
 	if routeGuard != nil {
 		routeGuard.Release()
 		routeGuard = nil
@@ -1319,19 +1307,13 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 	if tx.Error != nil {
 		return nil, clientDBError("begin delete", tx.Error)
 	}
-	committed := false
-	rolledBack := false
-	rollback := func() {
-		if !committed && !rolledBack {
-			_ = tx.Rollback().Error
-			rolledBack = true
-		}
-	}
-	defer rollback()
+	settled := false
 	var routeGuard *clientRouteWriteGuard
 	defer func() {
+		if !settled {
+			_ = tx.Rollback().Error
+		}
 		if routeGuard != nil {
-			rollback()
 			routeGuard.Release()
 		}
 	}()
@@ -1378,11 +1360,11 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 	if ce != nil {
 		return nil, ce
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		rollback()
-		return nil, clientDBError("delete commit", err)
+	commitCe := clientCommitResourceTx(tx, "delete")
+	settled = true
+	if commitCe != nil {
+		return nil, commitCe
 	}
-	committed = true
 	if routeGuard != nil {
 		routeGuard.Release()
 		routeGuard = nil

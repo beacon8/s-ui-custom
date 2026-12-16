@@ -236,6 +236,22 @@ func clientRegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHand
 	return handle, nil
 }
 
+// clientCommitResourceTx classifies a commit error without guessing from the
+// error string. A successful Rollback proves the transaction did not commit;
+// any rollback error (including sql.ErrTxDone after a commit that actually
+// succeeded) leaves the outcome uncertain, so callers must return
+// COMMIT_UNCERTAIN instead of claiming that no changes were committed.
+func clientCommitResourceTx(tx *gorm.DB, op string) *ClientResourceError {
+	if err := clientResourceCommit(tx); err != nil {
+		if rollbackErr := tx.Rollback().Error; rollbackErr == nil {
+			return clientDBError(op+" commit", err)
+		}
+		logger.Error("client resource ", op, " commit outcome could not be confirmed")
+		return clientErr("COMMIT_UNCERTAIN", "the commit result could not be confirmed; inspect the stored data before retrying and do not repeat this write blindly")
+	}
+	return nil
+}
+
 func clientApplyStateFromResult(result CoreApplyResult, version uint64) string {
 	switch result.State {
 	case "applied":
