@@ -319,61 +319,6 @@ func parseOutboundBatchEntry(raw json.RawMessage, index int, issues *outboundBat
 	return item
 }
 
-// outboundBatchCycleTags reports every batch tag that lies on a reference
-// cycle inside the batch (selector/urltest members or detour chains). Only
-// batch-internal edges are followed, so references into existing rows and
-// legal forward references stay untouched and no table scan is added.
-func outboundBatchCycleTags(items []*outboundBatchPreparedItem, batchTagSet map[string]bool) map[string]bool {
-	var order []string
-	adj := make(map[string][]string, len(items))
-	for _, item := range items {
-		if item == nil || item.tag == "" {
-			continue
-		}
-		if _, exists := adj[item.tag]; exists {
-			continue
-		}
-		order = append(order, item.tag)
-		edges := make([]string, 0, len(item.refs))
-		for _, ref := range item.refs {
-			if ref == item.tag || !batchTagSet[ref] {
-				continue
-			}
-			edges = append(edges, ref)
-		}
-		adj[item.tag] = edges
-	}
-	state := make(map[string]int, len(order))
-	inCycle := make(map[string]bool)
-	var stack []string
-	var visit func(string)
-	visit = func(tag string) {
-		state[tag] = 1
-		stack = append(stack, tag)
-		for _, next := range adj[tag] {
-			switch state[next] {
-			case 0:
-				visit(next)
-			case 1:
-				for i := len(stack) - 1; i >= 0; i-- {
-					inCycle[stack[i]] = true
-					if stack[i] == next {
-						break
-					}
-				}
-			}
-		}
-		stack = stack[:len(stack)-1]
-		state[tag] = 2
-	}
-	for _, tag := range order {
-		if state[tag] == 0 {
-			visit(tag)
-		}
-	}
-	return inCycle
-}
-
 func outboundBatchTags(items []*outboundBatchPreparedItem) []string {
 	seen := make(map[string]bool, len(items))
 	tags := make([]string, 0, len(items))
@@ -475,39 +420,19 @@ func prepareOutboundBatch(db *gorm.DB, req *OutboundBatchRequest, issues *outbou
 			}
 		}
 	}
-	inCycle := outboundBatchCycleTags(prepared.items, batchTagSet)
-	if len(inCycle) > 0 {
-		for _, item := range prepared.items {
-			if item == nil || item.tag == "" || !inCycle[item.tag] {
-				continue
-			}
-			issues.index(item.index, "OUTBOUND_REFERENCE_CYCLE", "outbound references form a cycle")
-			item.valid = false
-		}
+	frontier := make([]string, 0, len(missingRefSet))
+	for tag := range missingRefSet {
+		frontier = append(frontier, tag)
 	}
-	if len(missingRefSet) > 0 {
-		refs := make([]string, 0, len(missingRefSet))
-		for ref := range missingRefSet {
-			refs = append(refs, ref)
-		}
-		existingRefOutbounds, err := existingValues(db, "outbounds", "tag", refs)
-		if err != nil {
-			issues.add(nil, "DB_ERROR", "unable to validate outbound references")
-		}
-		existingRefEndpoints, err := existingValues(db, "endpoints", "tag", refs)
-		if err != nil {
-			issues.add(nil, "DB_ERROR", "unable to validate endpoint references")
-		}
+	if graph := loadOutboundBatchGraph(db, prepared.items, frontier, issues); graph != nil {
+		flagOutboundBatchCycles(graph, prepared.items, issues)
 		for _, item := range prepared.items {
-			if item == nil {
+			if item.tag == "" {
 				continue
 			}
 			reported := make(map[string]bool)
 			for _, ref := range item.refs {
-				if ref == item.tag || batchTagSet[ref] || existingRefOutbounds[ref] || existingRefEndpoints[ref] {
-					continue
-				}
-				if reported[ref] {
+				if _, exists := graph[ref]; exists || reported[ref] {
 					continue
 				}
 				reported[ref] = true
