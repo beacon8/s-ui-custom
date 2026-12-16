@@ -37,19 +37,19 @@ func outboundLockNOWAIT(db *gorm.DB, id uint) (bool, error) {
 	return false, err
 }
 
-type outboundLockHolder struct {
+type clientAPIOutboundLockHolder struct {
 	tx  *gorm.DB
 	pid int
 	xid string
 }
 
-func outboundLockStartHolder(t *testing.T, db *gorm.DB, targetID uint, mutate func(*gorm.DB) error) *outboundLockHolder {
+func outboundLockStartHolder(t *testing.T, db *gorm.DB, targetID uint, mutate func(*gorm.DB) error) *clientAPIOutboundLockHolder {
 	t.Helper()
 	tx := db.Begin()
 	if tx.Error != nil {
 		t.Fatalf("begin outbound lock holder: %v", tx.Error)
 	}
-	h := &outboundLockHolder{tx: tx}
+	h := &clientAPIOutboundLockHolder{tx: tx}
 	if err := tx.Raw("SELECT pg_backend_pid()").Scan(&h.pid).Error; err != nil {
 		_ = tx.Rollback().Error
 		t.Fatalf("read outbound holder pid: %v", err)
@@ -77,7 +77,7 @@ func outboundLockStartHolder(t *testing.T, db *gorm.DB, targetID uint, mutate fu
 	return h
 }
 
-func (h *outboundLockHolder) finish(t *testing.T, commit bool) {
+func (h *clientAPIOutboundLockHolder) finish(t *testing.T, commit bool) {
 	t.Helper()
 	if h == nil || h.tx == nil {
 		return
@@ -97,12 +97,12 @@ func (h *outboundLockHolder) finish(t *testing.T, commit bool) {
 // outboundLockWaitPG observes the real API waiter blocked on holder's
 // transaction row lock, checks pg_blocking_pids + both PIDs + holder XID, and
 // verifies the waiting SQL is the ordered outbound lock query itself.
-func outboundLockWaitPG(t *testing.T, db *gorm.DB, holder *outboundLockHolder, waiterDone <-chan outboundAPIOutcome, label string) (int, string) {
+func outboundLockWaitPG(t *testing.T, db *gorm.DB, holder *clientAPIOutboundLockHolder, waiter *outboundAPICall, label string) (int, string) {
 	t.Helper()
 	deadline := time.Now().Add(coordWaitLimit)
 	for {
 		select {
-		case <-waiterDone:
+		case <-waiter.done:
 			t.Fatalf("%s finished before PG outbound-lock wait was observed (holder pid=%d xid=%s)", label, holder.pid, holder.xid)
 		default:
 		}
@@ -162,15 +162,51 @@ type outboundAPIOutcome struct {
 	ce    *ClientResourceError
 }
 
-func waitOutboundAPIOutcome(t *testing.T, ch <-chan outboundAPIOutcome, label string) outboundAPIOutcome {
+type outboundAPICall struct {
+	label   string
+	done    chan struct{}
+	outcome outboundAPIOutcome
+}
+
+func launchOutboundAPICall(tasks *[]*outboundAPICall, label string, fn func() (*ClientWriteResult, *ClientBatchResult, *ClientResourceError)) *outboundAPICall {
+	call := &outboundAPICall{label: label, done: make(chan struct{})}
+	*tasks = append(*tasks, call)
+	go func() {
+		defer close(call.done)
+		call.outcome.res, call.outcome.batch, call.outcome.ce = fn()
+	}()
+	return call
+}
+
+func (c *outboundAPICall) wait(t *testing.T, label string) outboundAPIOutcome {
 	t.Helper()
 	select {
-	case out := <-ch:
-		return out
+	case <-c.done:
+		return c.outcome
 	case <-time.After(coordWaitLimit):
 		t.Fatalf("timed out waiting for %s", label)
 		return outboundAPIOutcome{}
 	}
+}
+
+// registerOutboundLockCleanup rolls back any still-open holder transaction,
+// then collects every launched API/control executor before the fixture and
+// global cleanups run. On a collector timeout it panic-fails hard instead of
+// restoring shared globals under a still-running executor.
+func registerOutboundLockCleanup(t *testing.T, holder **clientAPIOutboundLockHolder, tasks *[]*outboundAPICall) {
+	t.Helper()
+	t.Cleanup(func() {
+		if holder != nil && *holder != nil && (*holder).tx != nil {
+			_ = (*holder).tx.Rollback().Error
+			(*holder).tx = nil
+		}
+		deadline := time.Now().Add(coordCleanupLimit)
+		for _, task := range *tasks {
+			if err := coordWaitDone(task.done, task.label, deadline); err != nil {
+				panic("outbound lock test cleanup could not collect " + task.label + ": " + err.Error())
+			}
+		}
+	})
 }
 
 func outboundLockNewOutbound(t *testing.T, db *gorm.DB, tag string) model.Outbound {
@@ -195,6 +231,8 @@ func TestClientOutboundRowLockingPG(t *testing.T) {
 	}
 	coordClearHooks()
 	t.Cleanup(coordClearHooks)
+	originalLU := atomic.LoadInt64(&LastUpdate)
+	t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, originalLU) })
 	in1, _, out1, out2 := seedBatchFixtures(t, db)
 
 	t.Run("create_waits_for_type_change_and_rejects_without_residue", func(t *testing.T) {
@@ -211,7 +249,10 @@ func TestClientOutboundRowLockingPG(t *testing.T) {
 		auditBefore = clientApplyAuditCount(t, db, "create", "")
 		stateBefore := batchApplyState(t, db)
 		atomicStoreLastUpdateForTest(100)
-		holder := outboundLockStartHolder(t, db, out1.Id, func(tx *gorm.DB) error {
+		var holder *clientAPIOutboundLockHolder
+		var tasks []*outboundAPICall
+		registerOutboundLockCleanup(t, &holder, &tasks)
+		holder = outboundLockStartHolder(t, db, out1.Id, func(tx *gorm.DB) error {
 			return tx.Model(&model.Outbound{}).Where("id = ?", out1.Id).Update("type", "direct").Error
 		})
 		unrelatedLocked, err := outboundLockNOWAIT(db, out2.Id)
@@ -219,30 +260,14 @@ func TestClientOutboundRowLockingPG(t *testing.T) {
 			holder.finish(t, false)
 			t.Fatalf("unrelated outbound %d NOWAIT locked=%v err=%v, want unlocked", out2.Id, unrelatedLocked, err)
 		}
-		done := make(chan outboundAPIOutcome, 1)
 		svc := &ClientResourceService{}
-		go func() {
+		call := launchOutboundAPICall(&tasks, "create out-lock-create", func() (*ClientWriteResult, *ClientBatchResult, *ClientResourceError) {
 			res, ce := svc.CreateClient(json.RawMessage(fmt.Sprintf(`{"name":"out-lock-create","enable":true,"outboundId":%d}`, out1.Id)), "admin")
-			done <- outboundAPIOutcome{res: res, ce: ce}
-		}()
-		finished := false
-		defer func() {
-			if holder.tx != nil {
-				_ = holder.tx.Rollback().Error
-				holder.tx = nil
-			}
-			if !finished {
-				select {
-				case <-done:
-				case <-time.After(coordWaitLimit):
-					t.Errorf("create waiter did not finish after holder rollback")
-				}
-			}
-		}()
-		outboundLockWaitPG(t, db, holder, done, "create outbound lock")
+			return res, nil, ce
+		})
+		outboundLockWaitPG(t, db, holder, call, "create outbound lock")
 		holder.finish(t, true)
-		out := waitOutboundAPIOutcome(t, done, "create result after holder commit")
-		finished = true
+		out := call.wait(t, "create result after holder commit")
 		if out.res != nil || out.ce == nil || out.ce.Code != "OUTBOUND_NOT_EXCLUSIVE" ||
 			!strings.Contains(out.ce.Message, "direct/block") {
 			t.Fatalf("create after outbound type change = res:%v ce:%+v, want OUTBOUND_NOT_EXCLUSIVE", out.res == nil, out.ce)
@@ -280,7 +305,10 @@ func TestClientOutboundRowLockingPG(t *testing.T) {
 			t.Fatalf("create control client nil=%v err=%+v", controlRes == nil, ce)
 		}
 		stateBefore := batchApplyState(t, db)
-		holder := outboundLockStartHolder(t, db, outOld.Id, func(tx *gorm.DB) error {
+		var holder *clientAPIOutboundLockHolder
+		var tasks []*outboundAPICall
+		registerOutboundLockCleanup(t, &holder, &tasks)
+		holder = outboundLockStartHolder(t, db, outOld.Id, func(tx *gorm.DB) error {
 			return tx.Model(&model.Outbound{}).Where("id = ?", outOld.Id).Update("tag", "out-lock-old-renamed").Error
 		})
 		unrelatedLocked, err := outboundLockNOWAIT(db, outNew.Id)
@@ -288,35 +316,19 @@ func TestClientOutboundRowLockingPG(t *testing.T) {
 			holder.finish(t, false)
 			t.Fatalf("new outbound %d NOWAIT locked=%v err=%v, want unlocked", outNew.Id, unrelatedLocked, err)
 		}
-		done := make(chan outboundAPIOutcome, 1)
-		go func() {
+		call := launchOutboundAPICall(&tasks, "patch rebind out-lock-rebind", func() (*ClientWriteResult, *ClientBatchResult, *ClientResourceError) {
 			res, ce := svc.PatchClient(clientRes.ID, json.RawMessage(fmt.Sprintf(`{"outboundId":%d,"remark":"rebind-after-lock"}`, outNew.Id)), "admin")
-			done <- outboundAPIOutcome{res: res, ce: ce}
-		}()
-		finished := false
-		defer func() {
-			if holder.tx != nil {
-				_ = holder.tx.Rollback().Error
-				holder.tx = nil
-			}
-			if !finished {
-				select {
-				case <-done:
-				case <-time.After(coordWaitLimit):
-					t.Errorf("patch waiter did not finish after holder rollback")
-				}
-			}
-		}()
-		_, waitQuery := outboundLockWaitPG(t, db, holder, done, "patch old outbound lock")
+			return res, nil, ce
+		})
+		_, waitQuery := outboundLockWaitPG(t, db, holder, call, "patch old outbound lock")
 		if !strings.Contains(strings.ToLower(waitQuery), `from "outbounds"`) {
 			t.Fatalf("patch waiter query = %q", waitQuery)
 		}
-		controlOut := make(chan outboundAPIOutcome, 1)
-		go func() {
+		controlCall := launchOutboundAPICall(&tasks, "unrelated outbound control patch", func() (*ClientWriteResult, *ClientBatchResult, *ClientResourceError) {
 			res, ce := svc.PatchClient(controlRes.ID, json.RawMessage(fmt.Sprintf(`{"outboundId":%d}`, outOther.Id)), "admin")
-			controlOut <- outboundAPIOutcome{res: res, ce: ce}
-		}()
-		control := waitOutboundAPIOutcome(t, controlOut, "unrelated outbound control patch while rebind waits")
+			return res, nil, ce
+		})
+		control := controlCall.wait(t, "unrelated outbound control patch while rebind waits")
 		if control.ce != nil || control.res == nil {
 			holder.finish(t, false)
 			t.Fatalf("unrelated outbound control patch failed while rebind waited: res:%v ce:%+v", control.res == nil, control.ce)
@@ -327,8 +339,7 @@ func TestClientOutboundRowLockingPG(t *testing.T) {
 			t.Fatalf("unrelated control binding = %+v err=%v, want outbound %d", controlBinding, err, outOther.Id)
 		}
 		holder.finish(t, true)
-		out := waitOutboundAPIOutcome(t, done, "rebind result after holder commit")
-		finished = true
+		out := call.wait(t, "rebind result after holder commit")
 		if out.ce != nil || out.res == nil {
 			t.Fatalf("rebind after old outbound lock = res:%v ce:%+v", out.res == nil, out.ce)
 		}
@@ -374,32 +385,19 @@ func TestClientOutboundRowLockingPG(t *testing.T) {
 		stateBefore := batchApplyState(t, db)
 		auditBefore := clientApplyAuditCount(t, db, "patch", "")
 		atomicStoreLastUpdateForTest(100)
-		holder := outboundLockStartHolder(t, db, outNew.Id, func(tx *gorm.DB) error {
+		var holder *clientAPIOutboundLockHolder
+		var tasks []*outboundAPICall
+		registerOutboundLockCleanup(t, &holder, &tasks)
+		holder = outboundLockStartHolder(t, db, outNew.Id, func(tx *gorm.DB) error {
 			return tx.Where("id = ?", outNew.Id).Delete(&model.Outbound{}).Error
 		})
-		done := make(chan outboundAPIOutcome, 1)
-		go func() {
+		call := launchOutboundAPICall(&tasks, "patch deleted new outbound", func() (*ClientWriteResult, *ClientBatchResult, *ClientResourceError) {
 			res, ce := svc.PatchClient(clientRes.ID, json.RawMessage(fmt.Sprintf(`{"outboundId":%d,"remark":"must-not-commit"}`, outNew.Id)), "admin")
-			done <- outboundAPIOutcome{res: res, ce: ce}
-		}()
-		finished := false
-		defer func() {
-			if holder.tx != nil {
-				_ = holder.tx.Rollback().Error
-				holder.tx = nil
-			}
-			if !finished {
-				select {
-				case <-done:
-				case <-time.After(coordWaitLimit):
-					t.Errorf("deleted-target patch waiter did not finish after holder rollback")
-				}
-			}
-		}()
-		outboundLockWaitPG(t, db, holder, done, "patch deleted new outbound lock")
+			return res, nil, ce
+		})
+		outboundLockWaitPG(t, db, holder, call, "patch deleted new outbound lock")
 		holder.finish(t, true)
-		out := waitOutboundAPIOutcome(t, done, "deleted-target patch result")
-		finished = true
+		out := call.wait(t, "deleted-target patch result")
 		if out.res != nil || out.ce == nil || out.ce.Code != "OUTBOUND_NOT_FOUND" {
 			t.Fatalf("patch to deleted outbound = res:%v ce:%+v, want OUTBOUND_NOT_FOUND", out.res == nil, out.ce)
 		}
@@ -432,7 +430,10 @@ func TestClientOutboundRowLockingPG(t *testing.T) {
 		auditBefore := clientApplyAuditCount(t, db, "create", "")
 		stateBefore := batchApplyState(t, db)
 		atomicStoreLastUpdateForTest(100)
-		holder := outboundLockStartHolder(t, db, outFirst.Id, func(tx *gorm.DB) error {
+		var holder *clientAPIOutboundLockHolder
+		var tasks []*outboundAPICall
+		registerOutboundLockCleanup(t, &holder, &tasks)
+		holder = outboundLockStartHolder(t, db, outFirst.Id, func(tx *gorm.DB) error {
 			return tx.Where("id = ?", outFirst.Id).Delete(&model.Outbound{}).Error
 		})
 		body := batchApplyJSON(t, map[string]any{
@@ -442,30 +443,14 @@ func TestClientOutboundRowLockingPG(t *testing.T) {
 				{"name": "batch-lock-item-1", "enable": true, "outboundId": outFirst.Id},
 			}},
 		})
-		done := make(chan outboundAPIOutcome, 1)
 		svc := &ClientResourceService{}
-		go func() {
+		call := launchOutboundAPICall(&tasks, "batch create outbound lock", func() (*ClientWriteResult, *ClientBatchResult, *ClientResourceError) {
 			res, ce := svc.ClientBatch(body, "admin", "batch-outbound-lock")
-			done <- outboundAPIOutcome{batch: res, ce: ce}
-		}()
-		finished := false
-		defer func() {
-			if holder.tx != nil {
-				_ = holder.tx.Rollback().Error
-				holder.tx = nil
-			}
-			if !finished {
-				select {
-				case <-done:
-				case <-time.After(coordWaitLimit):
-					t.Errorf("batch waiter did not finish after holder rollback")
-				}
-			}
-		}()
-		outboundLockWaitPG(t, db, holder, done, "batch create outbound lock")
+			return nil, res, ce
+		})
+		outboundLockWaitPG(t, db, holder, call, "batch create outbound lock")
 		holder.finish(t, true)
-		out := waitOutboundAPIOutcome(t, done, "batch create result after holder commit")
-		finished = true
+		out := call.wait(t, "batch create result after holder commit")
 		if out.batch != nil || out.ce == nil || out.ce.Code != "OUTBOUND_NOT_FOUND" || out.ce.Field != "items[1].outboundId" {
 			t.Fatalf("batch create after target delete = batch:%v ce:%+v, want OUTBOUND_NOT_FOUND items[1].outboundId", out.batch == nil, out.ce)
 		}

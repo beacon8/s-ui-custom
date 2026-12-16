@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -16,7 +17,9 @@ import (
 
 	"github.com/alireza0/s-ui/database/model"
 
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 func batchApplyJSON(t *testing.T, value any) json.RawMessage {
@@ -26,18 +29,6 @@ func batchApplyJSON(t *testing.T, value any) json.RawMessage {
 		t.Fatal(err)
 	}
 	return raw
-}
-
-func batchApplyItems(names []string, inbounds []uint) []map[string]any {
-	items := make([]map[string]any, 0, len(names))
-	for _, name := range names {
-		items = append(items, map[string]any{
-			"name": name, "enable": true,
-			"config":   map[string]any{"vless": map[string]any{"name": name, "uuid": "", "flow": ""}},
-			"inbounds": inbounds,
-		})
-	}
-	return items
 }
 
 func batchApplyState(t *testing.T, db *gorm.DB) coreApplyState {
@@ -452,164 +443,446 @@ func TestClientBatchRouteGuardRunningAndStopped(t *testing.T) {
 	})
 }
 
-// TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead uses a two-connection
-// pool and a committed-result replay after waiting on the target row lock. A
-// third connection is held by a blocker transaction, so decoding the versioned
-// result inside the replay transaction would deadlock; the tx must roll back
-// before CoreApplyResultOf reads the pool.
+// TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead uses one bounded
+// two-connection pool for two concurrent same-key requests (Batch patch and
+// Action rotateCredential). The first request pauses at the shared commit seam
+// (after business/idempotency/core registration, before Commit), keeps the
+// client row lock and transaction connection, and the second request starts
+// while the first is uncommitted.
+//
+// PostgreSQL: the second request's in-transaction initial idempotency lookup
+// misses, it blocks on the first transaction's client row lock (observed from
+// a separate connection outside the small pool via pg_locks/pg_stat_activity/
+// pg_blocking_pids PID+XID+target SQL), then after the first commits it must
+// roll back before decoding the persisted versioned result.
+//
+// SQLite: because the test DSN uses _txlock=immediate, the second request
+// blocks in BEGIN after its fast precheck misses; once the first commits it
+// enters the transaction and its FIRST in-transaction idempotency lookup hits
+// the committed row (this is explicitly the BEGIN-wait + initial-hit path, not
+// the PostgreSQL target-row-lock recheck path). It must still roll back and
+// release its connection before decoding the versioned result.
+//
+// A test-only GORM query callback holds the replay lookup at the exact
+// expected occurrence until the post-commit blocker connection is acquired,
+// and records the pool in-use count at the moment the lookup is allowed to run,
+// so the blocker cannot be acquired after the replay query (no false green).
 func TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		db := clientPageSetup(t)
 		seedBatchFixtures(t, db)
 		svc := &ClientResourceService{}
-		client := seedBatchClient(t, db, "batch-pool-replay", "g", 0, 0, []uint{1})
-		sqlDB, err := db.DB()
-		if err != nil {
-			t.Fatal(err)
-		}
-		prevMaxOpen := sqlDB.Stats().MaxOpenConnections
-		sqlDB.SetMaxOpenConns(2)
-		t.Cleanup(func() { sqlDB.SetMaxOpenConns(prevMaxOpen) })
-		var sqliteObs *coordSQLiteBeginObserver
-		if db.Dialector.Name() == "sqlite" {
-			obs, restore, obsErr := coordInstallSQLiteObserver(db)
-			if obsErr != nil {
-				t.Fatal(obsErr)
-			}
-			sqliteObs = obs
-			t.Cleanup(func() {
-				if err := restore(); err != nil {
-					t.Errorf("restore SQLite BEGIN observer: %v", err)
-				}
+		originalLU := atomic.LoadInt64(&LastUpdate)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, originalLU) })
+		for _, op := range []string{"batch_patch", "action_rotate"} {
+			op := op
+			t.Run(op, func(t *testing.T) {
+				runClientSmallPoolReplayScenario(t, db, svc, op)
 			})
 		}
-		previousCommit := clientResourceCommit
-		previousSkipPublish := coreApplySkipPublishHook
-		coreApplySkipPublishHook = func(handle CoreApplyHandle) bool { return true }
-		t.Cleanup(func() {
-			clientResourceCommit = previousCommit
-			coreApplySkipPublishHook = previousSkipPublish
-			coordClearHooks()
-		})
+	})
+}
+
+type clientPoolReplayOutcome struct {
+	done  chan struct{}
+	batch *ClientBatchResult
+	write *ClientWriteResult
+	err   *ClientResourceError
+}
+
+func launchClientPoolReplay(call func() (*ClientBatchResult, *ClientWriteResult, *ClientResourceError)) *clientPoolReplayOutcome {
+	out := &clientPoolReplayOutcome{done: make(chan struct{})}
+	go func() {
+		defer close(out.done)
+		out.batch, out.write, out.err = call()
+	}()
+	return out
+}
+
+func (o *clientPoolReplayOutcome) apply(t *testing.T) ClientApply {
+	t.Helper()
+	if o.batch != nil {
+		return o.batch.Apply
+	}
+	if o.write != nil {
+		return o.write.Apply
+	}
+	t.Fatalf("small-pool outcome has neither batch nor action result: err=%+v", o.err)
+	return ClientApply{}
+}
+
+func waitClientPoolDone(t *testing.T, out *clientPoolReplayOutcome, label string) {
+	t.Helper()
+	select {
+	case <-out.done:
+	case <-time.After(coordWaitLimit):
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+type clientPoolReplayGate struct {
+	Occurrence  int
+	InUse       int
+	MaxOpen     int
+	BlockerHeld bool
+}
+
+type clientPoolPGWaitEvidence struct {
+	WaiterPID   int    `gorm:"column:waiter_pid"`
+	HolderPID   int    `gorm:"column:holder_pid"`
+	HolderXID   string `gorm:"column:holder_xid"`
+	HolderState string `gorm:"column:holder_state"`
+	WaitType    string `gorm:"column:wait_event_type"`
+	WaitEvent   string `gorm:"column:wait_event"`
+	Query       string `gorm:"column:query"`
+}
+
+func clientPoolWaitPGRowLock(t *testing.T, watcher *gorm.DB, op string, second *clientPoolReplayOutcome) clientPoolPGWaitEvidence {
+	t.Helper()
+	deadline := time.Now().Add(coordWaitLimit)
+	for {
+		select {
+		case <-second.done:
+			t.Fatalf("%s finished before PostgreSQL client row-lock wait was observed", op)
+		default:
+		}
+		var rows []clientPoolPGWaitEvidence
+		err := watcher.Raw(`
+SELECT w.pid AS waiter_pid, h.pid AS holder_pid, w.transactionid::text AS holder_xid,
+       ha.state AS holder_state, a.wait_event_type AS wait_event_type,
+       a.wait_event AS wait_event, a.query AS query
+FROM pg_locks w
+JOIN pg_stat_activity a ON a.pid = w.pid
+JOIN pg_locks h ON h.pid = ANY(pg_blocking_pids(w.pid))
+  AND h.locktype = 'transactionid' AND h.granted AND h.mode = 'ExclusiveLock'
+  AND h.transactionid = w.transactionid
+LEFT JOIN pg_stat_activity ha ON ha.pid = h.pid
+WHERE a.datname = current_database()
+  AND a.wait_event_type = 'Lock' AND a.wait_event = 'transactionid'
+  AND w.locktype = 'transactionid' AND NOT w.granted AND w.mode = 'ShareLock'
+  AND w.pid <> h.pid
+  AND a.query ILIKE '%FROM "clients"%' AND a.query ILIKE '%FOR UPDATE%'`).Scan(&rows).Error
+		if err != nil {
+			t.Fatalf("%s: observe PostgreSQL row-lock wait on independent connection: %v", op, err)
+		}
+		if len(rows) > 1 {
+			t.Fatalf("%s: PostgreSQL row-lock waiters = %d, want 1: %+v", op, len(rows), rows)
+		}
+		if len(rows) == 1 {
+			ev := rows[0]
+			lower := strings.ToLower(ev.Query)
+			if ev.WaiterPID <= 0 || ev.WaiterPID == ev.HolderPID || ev.HolderPID <= 0 ||
+				ev.HolderXID == "" || ev.WaitType != "Lock" || ev.WaitEvent != "transactionid" ||
+				!strings.Contains(lower, `from "clients"`) || !strings.Contains(lower, "for update") {
+				t.Fatalf("%s: unexpected PostgreSQL wait evidence: %+v", op, ev)
+			}
+			if op == "batch_patch" && !strings.Contains(lower, "order by") {
+				t.Fatalf("%s: batch target wait query is not ordered client lock: %q", op, ev.Query)
+			}
+			if op == "action_rotate" && !strings.Contains(lower, "where id =") && !strings.Contains(lower, `"id" =`) && !strings.Contains(lower, "id = $") {
+				t.Fatalf("%s: action target wait query is not client row lock: %q", op, ev.Query)
+			}
+			if !strings.Contains(ev.HolderState, "idle in transaction") {
+				t.Fatalf("%s: PostgreSQL lock holder state = %q, want idle in transaction", op, ev.HolderState)
+			}
+			ev.Query = strings.TrimSpace(ev.Query)
+			return ev
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: timed out waiting for PostgreSQL client row-lock wait on independent connection", op)
+		}
+		runtime.Gosched()
+	}
+}
+
+func runClientSmallPoolReplayScenario(t *testing.T, db *gorm.DB, svc *ClientResourceService, op string) {
+	t.Helper()
+	clientName := "small-pool-" + op
+	client := seedBatchClient(t, db, clientName, "g", 0, 0, []uint{1})
+	var key, auditAction, auditSubstr string
+	var call func() (*ClientBatchResult, *ClientWriteResult, *ClientResourceError)
+	switch op {
+	case "batch_patch":
+		key = "batch-pool-key"
+		auditAction, auditSubstr = "patch", ""
 		body := batchApplyJSON(t, map[string]any{
 			"target": map[string]any{"ids": []uint{client.Id}}, "action": "patch",
 			"params": map[string]any{"maxConns": 4},
 		})
-		firstLocked := make(chan struct{})
-		releaseFirst := make(chan struct{})
-		var hookCount int32
-		clientBatchAfterVerifyHook = func() {
-			if atomic.AddInt32(&hookCount, 1) == 1 {
-				close(firstLocked)
-				<-releaseFirst
-			}
+		call = func() (*ClientBatchResult, *ClientWriteResult, *ClientResourceError) {
+			res, ce := svc.ClientBatch(body, "admin", key)
+			return res, nil, ce
 		}
-		var blockerMu sync.Mutex
-		var blockerConn *sql.Conn
-		var commitCount int32
-		clientResourceCommit = func(tx *gorm.DB) error {
-			if err := tx.Commit().Error; err != nil {
-				return err
+	case "action_rotate":
+		key = "action-pool-key"
+		auditAction, auditSubstr = "rotateCredential", clientName
+		call = func() (*ClientBatchResult, *ClientWriteResult, *ClientResourceError) {
+			res, ce := svc.ClientAction(client.Id, actionRotateBody(), "admin", key)
+			return nil, res, ce
+		}
+	default:
+		t.Fatalf("unknown small-pool replay op %q", op)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevMaxOpen := sqlDB.Stats().MaxOpenConnections
+	sqlDB.SetMaxOpenConns(2)
+	var sqliteObs *coordSQLiteBeginObserver
+	var sqliteRestore func() error
+	if db.Dialector.Name() == "sqlite" {
+		obs, restore, obsErr := coordInstallSQLiteObserver(db)
+		if obsErr != nil {
+			sqlDB.SetMaxOpenConns(prevMaxOpen)
+			t.Fatal(obsErr)
+		}
+		sqliteObs, sqliteRestore = obs, restore
+	}
+	var watcherDB *gorm.DB
+	var watcherSQLDB *sql.DB
+	if db.Dialector.Name() == "postgres" {
+		dsn := os.Getenv("SUI_DB_DSN")
+		w, openErr := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: gormlogger.Discard})
+		if openErr != nil {
+			if sqliteRestore != nil {
+				_ = sqliteRestore()
 			}
-			if atomic.AddInt32(&commitCount, 1) == 1 {
-				// Occupy the other pool connection without starting a transaction
-				// (SQLite deferred/immediate begin would itself serialize on writes).
-				c, err := sqlDB.Conn(context.Background())
-				if err != nil {
-					return err
-				}
-				blockerMu.Lock()
-				blockerConn = c
-				blockerMu.Unlock()
+			sqlDB.SetMaxOpenConns(prevMaxOpen)
+			t.Fatalf("open independent PostgreSQL observer connection: %v", openErr)
+		}
+		wsql, wsErr := w.DB()
+		if wsErr != nil {
+			if sqliteRestore != nil {
+				_ = sqliteRestore()
 			}
+			sqlDB.SetMaxOpenConns(prevMaxOpen)
+			t.Fatalf("get independent PostgreSQL observer pool: %v", wsErr)
+		}
+		watcherDB, watcherSQLDB = w, wsql
+	}
+	previousCommit := clientResourceCommit
+	previousSkipPublish := coreApplySkipPublishHook
+	coreApplySkipPublishHook = func(handle CoreApplyHandle) bool { return true }
+	gateName := "test:client-pool-replay-gate:" + op
+
+	var (
+		allowFirstCommit  = make(chan struct{})
+		allowFirstOnce    sync.Once
+		blockerAcquired   = make(chan struct{})
+		blockerOnce       sync.Once
+		firstReady        = make(chan struct{})
+		firstReadyOnce    sync.Once
+		blockerMu         sync.Mutex
+		blockerConn       *sql.Conn
+		blockerHeld       int32
+		commitCalls       int32
+		callbackCount     int32
+		callbackInstalled bool
+		firstOut          *clientPoolReplayOutcome
+		secondOut         *clientPoolReplayOutcome
+		replayGateCh      = make(chan clientPoolReplayGate, 1)
+	)
+	closeBlockerConn := func() error {
+		blockerMu.Lock()
+		c := blockerConn
+		blockerConn = nil
+		blockerMu.Unlock()
+		if c == nil {
 			return nil
 		}
-		closeBlocker := func() error {
+		return c.Close()
+	}
+	signalBlocker := func() {
+		blockerOnce.Do(func() { close(blockerAcquired) })
+	}
+	clientResourceCommit = func(tx *gorm.DB) error {
+		if atomic.AddInt32(&commitCalls, 1) != 1 {
+			return tx.Commit().Error
+		}
+		firstReadyOnce.Do(func() { close(firstReady) })
+		<-allowFirstCommit
+		commitErr := tx.Commit().Error
+		if commitErr == nil {
+			c, connErr := sqlDB.Conn(context.Background())
+			if connErr != nil {
+				signalBlocker()
+				return connErr
+			}
 			blockerMu.Lock()
-			c := blockerConn
-			blockerConn = nil
+			blockerConn = c
 			blockerMu.Unlock()
-			if c == nil {
-				return nil
-			}
-			return c.Close()
+			atomic.StoreInt32(&blockerHeld, 1)
 		}
-		t.Cleanup(func() { _ = closeBlocker() })
-		firstDone := make(chan batchPoolOutcome, 1)
-		go func() {
-			res, ce := svc.ClientBatch(body, "admin", "batch-pool-key")
-			firstDone <- batchPoolOutcome{res, ce}
-		}()
-		waitTestSignal(t, firstLocked, "first batch target lock")
-		secondSecond := make(chan struct{})
-		var secondHookOnce sync.Once
-		clientTargetVerifyBeforeQueryHook = func() {
-			secondHookOnce.Do(func() { close(secondSecond) })
-		}
-		attemptsBeforeSecond := 0
-		if sqliteObs != nil {
-			attemptsBeforeSecond = sqliteObs.Attempts()
-		}
-		secondDone := make(chan batchPoolOutcome, 1)
-		go func() {
-			res, ce := svc.ClientBatch(body, "admin", "batch-pool-key")
-			secondDone <- batchPoolOutcome{res, ce}
-		}()
-		if db.Dialector.Name() == "postgres" {
-			// First call is first request; second call is second request at target lock.
-			waitTestSignal(t, secondSecond, "second batch at target lock")
-		} else {
-			deadline := time.Now().Add(3 * time.Second)
-			for {
-				select {
-				case v := <-secondDone:
-					secondDone <- v
-					close(releaseFirst)
-					t.Fatalf("second batch completed before first commit: %+v", v.err)
-				default:
-				}
-				if sqliteObs.Attempts() > attemptsBeforeSecond && sqlDB.Stats().InUse >= 2 {
-					break
-				}
-				if time.Now().After(deadline) {
-					close(releaseFirst)
-					t.Fatal("second batch did not enter SQLite BEGIN wait")
-				}
-				runtime.Gosched()
+		signalBlocker()
+		return commitErr
+	}
+	// One cleanup releases every blocker, collects all launched executors, and
+	// only then removes the GORM/SQLite observer and restores globals/fixtures.
+	t.Cleanup(func() {
+		allowFirstOnce.Do(func() { close(allowFirstCommit) })
+		if firstOut != nil {
+			deadline := time.Now().Add(coordCleanupLimit)
+			if waitErr := coordWaitDone(firstOut.done, "first small-pool request", deadline); waitErr != nil {
+				signalBlocker()
+				_ = closeBlockerConn()
+				panic("small-pool cleanup could not collect first request: " + waitErr.Error())
 			}
 		}
-		close(releaseFirst)
-		first := waitBatchPoolOutcome(t, firstDone, "first batch result")
-		if first.err != nil || first.res == nil {
-			t.Fatalf("first batch failed: res:%v err=%+v", first.res == nil, first.err)
+		signalBlocker()
+		if err := closeBlockerConn(); err != nil {
+			t.Errorf("close small-pool blocker connection during cleanup: %v", err)
 		}
-		firstVer := clientApplyVersionString(t, first.res.Apply, "pending")
+		if secondOut != nil {
+			deadline := time.Now().Add(coordCleanupLimit)
+			if waitErr := coordWaitDone(secondOut.done, "second small-pool request", deadline); waitErr != nil {
+				panic("small-pool cleanup could not collect second request: " + waitErr.Error())
+			}
+		}
+		if callbackInstalled {
+			if err := db.Callback().Query().Remove(gateName); err != nil {
+				t.Errorf("remove small-pool query callback: %v", err)
+			}
+		}
+		if sqliteRestore != nil {
+			if err := sqliteRestore(); err != nil {
+				t.Errorf("restore SQLite BEGIN observer: %v", err)
+			}
+		}
+		if watcherSQLDB != nil {
+			if err := watcherSQLDB.Close(); err != nil {
+				t.Errorf("close independent PostgreSQL observer pool: %v", err)
+			}
+		}
+		sqlDB.SetMaxOpenConns(prevMaxOpen)
+		clientResourceCommit = previousCommit
+		coreApplySkipPublishHook = previousSkipPublish
+	})
+
+	stateBefore := batchApplyState(t, db)
+	auditBefore := clientApplyAuditCount(t, db, auditAction, auditSubstr)
+	firstOut = launchClientPoolReplay(call)
+	select {
+	case <-firstReady:
+	case <-time.After(coordWaitLimit):
+		t.Fatalf("%s: first request did not reach the commit seam", op)
+	}
+
+	blockAt := 2
+	if db.Dialector.Name() == "postgres" {
+		blockAt = 3
+	}
+	err = db.Callback().Query().Before("gorm:query").Register(gateName, func(tx *gorm.DB) {
+		if tx.Statement == nil {
+			return
+		}
+		table := tx.Statement.Table
+		if table == "" && tx.Statement.Schema != nil {
+			table = tx.Statement.Schema.Table
+		}
+		if table != "client_idempotencies" {
+			return
+		}
+		occurrence := int(atomic.AddInt32(&callbackCount, 1))
+		if occurrence != blockAt {
+			return
+		}
+		<-blockerAcquired
+		stats := sqlDB.Stats()
+		gate := clientPoolReplayGate{
+			Occurrence:  occurrence,
+			InUse:       stats.InUse,
+			MaxOpen:     stats.MaxOpenConnections,
+			BlockerHeld: atomic.LoadInt32(&blockerHeld) == 1,
+		}
 		select {
-		case second := <-secondDone:
-			if second.err != nil || second.res == nil {
-				t.Fatalf("second batch replay failed: res:%v err=%+v", second.res == nil, second.err)
-			}
-			if v := clientApplyVersionString(t, second.res.Apply, "pending"); v != firstVer {
-				t.Fatalf("second batch replay version = %d, want %d", v, firstVer)
-			}
-		case <-time.After(5 * time.Second):
-			_ = closeBlocker()
-			select {
-			case <-secondDone:
-			case <-time.After(time.Second):
-			}
-			t.Fatal("second batch replay blocked in state read while transaction held its pool connection")
-		}
-		if err := closeBlocker(); err != nil {
-			t.Fatalf("close blocker connection: %v", err)
-		}
-		if n := clientApplyAuditCount(t, db, "patch", ""); n != 1 {
-			t.Fatalf("same-key concurrent batch audit = %d, want 1", n)
-		}
-		if n := clientApplyTableCount(t, db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", "batch-pool-key"), "batch-pool idempotency"); n != 1 {
-			t.Fatalf("same-key concurrent batch idempotency = %d, want 1", n)
+		case replayGateCh <- gate:
+		default:
 		}
 	})
+	if err != nil {
+		t.Fatalf("%s: install replay query gate callback: %v", op, err)
+	}
+	callbackInstalled = true
+
+	attemptsBeforeSecond := 0
+	if sqliteObs != nil {
+		attemptsBeforeSecond = sqliteObs.Attempts()
+	}
+	secondOut = launchClientPoolReplay(call)
+	pgWaitEvidence := clientPoolPGWaitEvidence{}
+	if db.Dialector.Name() == "postgres" {
+		pgWaitEvidence = clientPoolWaitPGRowLock(t, watcherDB, op, secondOut)
+		t.Logf("%s: PostgreSQL small-pool wait evidence (independent observer connection): holder pid=%d xid=%s state=%q waiter pid=%d wait=%s/%s query=%q", op, pgWaitEvidence.HolderPID, pgWaitEvidence.HolderXID, pgWaitEvidence.HolderState, pgWaitEvidence.WaiterPID, pgWaitEvidence.WaitType, pgWaitEvidence.WaitEvent, pgWaitEvidence.Query)
+		if got := atomic.LoadInt32(&callbackCount); got != 2 {
+			t.Fatalf("%s: PostgreSQL before row-lock wait callback count=%d, want 2 (fast precheck + initial in-tx miss)", op, got)
+		}
+	} else {
+		deadline := time.Now().Add(coordWaitLimit)
+		for {
+			select {
+			case <-secondOut.done:
+				t.Fatalf("%s: second SQLite request finished before BEGIN wait was observed: err=%+v", op, secondOut.err)
+			default:
+			}
+			stats := sqlDB.Stats()
+			if sqliteObs.Attempts() > attemptsBeforeSecond && stats.InUse >= 2 {
+				t.Logf("%s: SQLite BEGIN-wait evidence: begin attempts %d->%d inUse=%d; second request will take the in-transaction initial idempotency-hit path after BEGIN wait (not the PostgreSQL post-lock recheck path)", op, attemptsBeforeSecond, sqliteObs.Attempts(), stats.InUse)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: timed out waiting for SQLite second request BEGIN wait", op)
+			}
+			runtime.Gosched()
+		}
+	}
+
+	// Allow the first request to commit and acquire the blocker connection in
+	// the commit seam. The replay query callback holds the second request's
+	// matching idempotency lookup until blockerAcquired closes.
+	allowFirstOnce.Do(func() { close(allowFirstCommit) })
+	waitClientPoolDone(t, firstOut, op+" first request")
+	if firstOut.err != nil || (firstOut.batch == nil && firstOut.write == nil) {
+		t.Fatalf("%s: first request failed: batch=%v write=%v err=%+v", op, firstOut.batch != nil, firstOut.write != nil, firstOut.err)
+	}
+	if atomic.LoadInt32(&blockerHeld) != 1 {
+		t.Fatalf("%s: blocker connection was not acquired in commit seam after first commit", op)
+	}
+	waitClientPoolDone(t, secondOut, op+" second request")
+	if secondOut.err != nil || (secondOut.batch == nil && secondOut.write == nil) {
+		t.Fatalf("%s: second replay failed: batch=%v write=%v err=%+v", op, secondOut.batch != nil, secondOut.write != nil, secondOut.err)
+	}
+	var gate clientPoolReplayGate
+	select {
+	case gate = <-replayGateCh:
+	default:
+		t.Fatalf("%s: replay query gate did not observe the expected occurrence %d (callback count=%d)", op, blockAt, atomic.LoadInt32(&callbackCount))
+	}
+	if gate.Occurrence != blockAt || gate.InUse != 2 || gate.MaxOpen != 2 || !gate.BlockerHeld {
+		t.Fatalf("%s: replay query gate = %+v, want occurrence=%d inUse=2 maxOpen=2 blockerHeld=true", op, gate, blockAt)
+	}
+	if db.Dialector.Name() == "postgres" {
+		t.Logf("%s: PostgreSQL post-lock replay recheck occurrence=%d executed only after blocker connection acquired; small pool inUse=%d maxOpen=%d holder pid=%d xid=%s waiter pid=%d", op, gate.Occurrence, gate.InUse, gate.MaxOpen, pgWaitEvidence.HolderPID, pgWaitEvidence.HolderXID, pgWaitEvidence.WaiterPID)
+	} else {
+		t.Logf("%s: SQLite in-transaction initial-hit replay occurrence=%d after BEGIN wait executed only after blocker connection acquired; small pool inUse=%d maxOpen=%d", op, gate.Occurrence, gate.InUse, gate.MaxOpen)
+	}
+	if err := closeBlockerConn(); err != nil {
+		t.Fatalf("%s: close blocker connection: %v", op, err)
+	}
+	firstVer := clientApplyVersionString(t, firstOut.apply(t), "pending")
+	if secondVer := clientApplyVersionString(t, secondOut.apply(t), "pending"); secondVer != firstVer {
+		t.Fatalf("%s: replay version=%d, want %d", op, secondVer, firstVer)
+	}
+	stateAfter := batchApplyState(t, db)
+	if stateAfter.Version != stateBefore.Version+1 || len(stateAfter.Pending) != len(stateBefore.Pending)+1 || stateAfter.Pending[len(stateAfter.Pending)-1].Version != firstVer {
+		t.Fatalf("%s: small-pool version/state = version:%d pending:%d last:%+v, before version:%d pending:%d firstVer:%d", op, stateAfter.Version, len(stateAfter.Pending), stateAfter.Pending[len(stateAfter.Pending)-1].Version, stateBefore.Version, len(stateBefore.Pending), firstVer)
+	}
+	if clientApplyAuditCount(t, db, auditAction, auditSubstr) != auditBefore+1 {
+		t.Fatalf("%s: same-key small-pool replay duplicated audit", op)
+	}
+	if n := clientApplyTableCount(t, db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", key), "small-pool idempotency row"); n != 1 {
+		t.Fatalf("%s: same-key small-pool idempotency rows = %d, want 1", op, n)
+	}
 }
 
 type batchPoolOutcome struct {
@@ -629,19 +902,48 @@ func batchApplyVersionState(t *testing.T, apply ClientApply) (uint64, string) {
 	return v, apply.State
 }
 
-func waitBatchPoolOutcome(t *testing.T, ch <-chan batchPoolOutcome, label string) batchPoolOutcome {
-	t.Helper()
-	select {
-	case v := <-ch:
-		return v
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for %s", label)
-		return batchPoolOutcome{}
-	}
+type batchPoolCall struct {
+	done chan struct{}
+	res  *ClientBatchResult
+	err  *ClientResourceError
 }
 
-var _ = errors.Is
-var _ = strings.Contains
+// runBatchPoolPair launches two same-key concurrent calls and guarantees that
+// any failure path first releases the launch gate and collects both executors
+// before the test's cleanup restores hooks or closes the database.
+func runBatchPoolPair(t *testing.T, svc *ClientResourceService, body json.RawMessage, actor, key, label string) (batchPoolOutcome, batchPoolOutcome) {
+	t.Helper()
+	start := make(chan struct{})
+	var startOnce sync.Once
+	release := func() { startOnce.Do(func() { close(start) }) }
+	calls := []*batchPoolCall{{done: make(chan struct{})}, {done: make(chan struct{})}}
+	t.Cleanup(func() {
+		release()
+		deadline := time.Now().Add(coordCleanupLimit)
+		for i, call := range calls {
+			if err := coordWaitDone(call.done, fmt.Sprintf("%s goroutine %d", label, i+1), deadline); err != nil {
+				panic("concurrent batch test cleanup could not collect goroutines: " + err.Error())
+			}
+		}
+	})
+	for _, call := range calls {
+		call := call
+		go func() {
+			defer close(call.done)
+			<-start
+			call.res, call.err = svc.ClientBatch(body, actor, key)
+		}()
+	}
+	release()
+	for i, call := range calls {
+		select {
+		case <-call.done:
+		case <-time.After(coordWaitLimit):
+			t.Fatalf("timed out waiting for %s goroutine %d", label, i+1)
+		}
+	}
+	return batchPoolOutcome{calls[0].res, calls[0].err}, batchPoolOutcome{calls[1].res, calls[1].err}
+}
 
 func TestClientBatchApplyIdempotencyConcurrencyFailuresAndReplay(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
@@ -665,18 +967,7 @@ func TestClientBatchApplyIdempotencyConcurrencyFailuresAndReplay(t *testing.T) {
 				{"name": "batch-conc-b", "enable": true, "group": "conc", "inbounds": []uint{inbound.Id}, "config": map[string]any{"vless": map[string]any{"name": "batch-conc-b", "uuid": "f8100001-0001-4001-8001-000000000002", "flow": ""}}},
 			}},
 		})
-		start := make(chan struct{})
-		createOut := make(chan batchPoolOutcome, 2)
-		for i := 0; i < 2; i++ {
-			go func() {
-				<-start
-				res, ce := svc.ClientBatch(createBody, "admin", "batch-conc-create")
-				createOut <- batchPoolOutcome{res, ce}
-			}()
-		}
-		close(start)
-		firstCreate := waitBatchPoolOutcome(t, createOut, "concurrent create 1")
-		secondCreate := waitBatchPoolOutcome(t, createOut, "concurrent create 2")
+		firstCreate, secondCreate := runBatchPoolPair(t, svc, createBody, "admin", "batch-conc-create", "concurrent create")
 		if firstCreate.err != nil || secondCreate.err != nil || firstCreate.res == nil || secondCreate.res == nil {
 			t.Fatalf("concurrent batch create errors: %+v / %+v", firstCreate.err, secondCreate.err)
 		}
@@ -742,18 +1033,7 @@ func TestClientBatchApplyIdempotencyConcurrencyFailuresAndReplay(t *testing.T) {
 		renewBody := batchApplyJSON(t, map[string]any{
 			"target": map[string]any{"ids": []uint{concA.Id}}, "action": "renew", "params": map[string]any{"addDays": 1},
 		})
-		start = make(chan struct{})
-		renewOut := make(chan batchPoolOutcome, 2)
-		for i := 0; i < 2; i++ {
-			go func() {
-				<-start
-				res, ce := svc.ClientBatch(renewBody, "admin", "batch-conc-renew")
-				renewOut <- batchPoolOutcome{res, ce}
-			}()
-		}
-		close(start)
-		r1 := waitBatchPoolOutcome(t, renewOut, "concurrent renew 1")
-		r2 := waitBatchPoolOutcome(t, renewOut, "concurrent renew 2")
+		r1, r2 := runBatchPoolPair(t, svc, renewBody, "admin", "batch-conc-renew", "concurrent renew")
 		if r1.err != nil || r2.err != nil || r1.res == nil || r2.res == nil {
 			t.Fatalf("concurrent batch renew errors: %+v / %+v", r1.err, r2.err)
 		}
