@@ -44,12 +44,13 @@ var coreCommitMu sync.Mutex
 
 // Test seams. Production leaves these nil.
 var (
-	coreApplyCommitHook       func(tx *gorm.DB) error
-	coreApplyApplyHook        func(version uint64, kind string, target string) error
-	coreApplySkipPublishHook  func(handle CoreApplyHandle) bool
-	coreApplyFailureWriteHook func(tx *gorm.DB) error
-	coreApplyRevokeResultHook func(tag string, result core.InboundAuthRevokeResult)
-	coreApplyMarkAppliedHook  func(tx *gorm.DB) error
+	coreApplyCommitHook          func(tx *gorm.DB) error
+	coreApplyApplyHook           func(version uint64, kind string, target string) error
+	coreApplySkipPublishHook     func(handle CoreApplyHandle) bool
+	coreApplyFailureWriteHook    func(tx *gorm.DB) error
+	coreApplyRevokeResultHook    func(tag string, result core.InboundAuthRevokeResult)
+	coreApplyMarkAppliedHook     func(tx *gorm.DB) error
+	coreApplyAfterMarkCommitHook func(version uint64) error
 )
 
 func coreApplyPublishSkipped(handle CoreApplyHandle) bool {
@@ -1499,6 +1500,10 @@ func ensureCoreApplyReceiptBoxLocked(box *core.Box) {
 // explicit delete intent. It is reset when the running Box changes and cleared
 // when a full snapshot receipt is recorded, so it cannot accumulate across
 // restarts or global apply rounds.
+func clearCoreApplyReceipts() {}
+
+func pruneCoreApplyReplacementReceipts(needed map[string]bool) {}
+
 func recordCoreApplyReplacementReceipt(tag string, entityID uint, version uint64) {
 	box := currentCoreApplyReceiptBox()
 	if box == nil || tag == "" || entityID == 0 || version == 0 {
@@ -2298,6 +2303,11 @@ func markCoreApplyApplied(version uint64) error {
 	}
 	if err := tx.Commit().Error; err != nil {
 		return err
+	}
+	if coreApplyAfterMarkCommitHook != nil {
+		if hookErr := coreApplyAfterMarkCommitHook(version); hookErr != nil {
+			return hookErr
+		}
 	}
 	clearCoreApplyMemFailures(version)
 	return nil
