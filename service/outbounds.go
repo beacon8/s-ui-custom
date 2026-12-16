@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -63,6 +64,7 @@ func (o *OutboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 
 func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 	var err error
+	plan := coreApplyPlanFrom(tx)
 
 	switch act {
 	case "new", "edit":
@@ -114,7 +116,7 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
-		if corePtr != nil && corePtr.IsRunning() {
+		if plan == nil && corePtr != nil && corePtr.IsRunning() {
 			configData, err := outbound.MarshalJSON()
 			if err != nil {
 				return err
@@ -134,6 +136,9 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		err = tx.Save(&outbound).Error
 		if err != nil {
 			return err
+		}
+		if plan != nil {
+			plan.addOutboundUpsert(outbound.Id, oldTag)
 		}
 	case "del":
 		var tag string
@@ -164,7 +169,9 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 				return err
 			}
 		}
-		if corePtr != nil && corePtr.IsRunning() {
+		if plan != nil {
+			plan.addOutboundDelete(tag)
+		} else if corePtr != nil && corePtr.IsRunning() {
 			err = corePtr.RemoveOutbound(tag)
 			if err != nil && err != os.ErrInvalid {
 				return err
@@ -210,83 +217,106 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 	if len(items) == 0 {
 		return nil, common.NewError("no outbound targets")
 	}
-	db := database.GetDB()
-	tx := db.Begin()
-	if tx.Error != nil {
-		return nil, tx.Error
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			tx.Rollback()
-		}
-	}()
-
-	seen := make(map[string]bool, len(items))
-	for _, item := range items {
-		tag := strings.TrimSpace(item.Tag)
-		if tag == "" {
-			return nil, common.NewError("outbound target tag is empty")
-		}
-		if seen[tag] {
-			return nil, common.NewErrorf("outbound %q appears more than once", tag)
-		}
-		seen[tag] = true
-		if item.ServerPort == 0 {
-			return nil, common.NewErrorf("outbound %q: port must be 1-65535", tag)
-		}
-		server := strings.TrimSpace(item.Server)
-		if server == "" {
-			return nil, common.NewErrorf("outbound %q: server is empty", tag)
-		}
-
-		var outbound model.Outbound
-		if err := tx.Where("tag = ?", tag).First(&outbound).Error; err != nil {
-			return nil, common.NewErrorf("outbound %q: %v", tag, err)
-		}
-		kind := strings.ToLower(outbound.Type)
-		if kind != "socks" && kind != "http" {
-			return nil, common.NewErrorf("outbound %q: type %q is not supported", tag, outbound.Type)
-		}
-
-		options := make(map[string]json.RawMessage)
-		if len(outbound.Options) > 0 {
-			if err := json.Unmarshal(outbound.Options, &options); err != nil {
-				return nil, common.NewErrorf("outbound %q: invalid options: %v", tag, err)
+	var updatedIDs []uint
+	handle, err := RunCoreApplyTxWithRequest(func(tx *gorm.DB) (CoreApplyRequest, error) {
+		seen := make(map[string]bool, len(items))
+		tags := make([]string, 0, len(items))
+		ids := make([]uint, 0, len(items))
+		for _, item := range items {
+			tag := strings.TrimSpace(item.Tag)
+			if tag == "" {
+				return CoreApplyRequest{}, common.NewError("outbound target tag is empty")
 			}
-		}
-		options["server"] = mustJSON(server)
-		options["server_port"] = mustJSON(item.ServerPort)
-		// Empty credentials mean "no auth" in the existing SOCKS/HTTP forms.
-		setOrDeleteOption(options, "username", item.Username)
-		setOrDeleteOption(options, "password", item.Password)
-		encoded, err := json.MarshalIndent(options, "", "  ")
-		if err != nil {
-			return nil, err
-		}
-		if err = tx.Model(model.Outbound{}).Where("id = ?", outbound.Id).
-			Update("options", encoded).Error; err != nil {
-			return nil, err
-		}
-	}
+			if seen[tag] {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q appears more than once", tag)
+			}
+			seen[tag] = true
+			tags = append(tags, tag)
+			if item.ServerPort == 0 {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q: port must be 1-65535", tag)
+			}
+			server := strings.TrimSpace(item.Server)
+			if server == "" {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q: server is empty", tag)
+			}
 
-	if err := tx.Commit().Error; err != nil {
+			var outbound model.Outbound
+			if err := tx.Where("tag = ?", tag).First(&outbound).Error; err != nil {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q: %v", tag, err)
+			}
+			kind := strings.ToLower(outbound.Type)
+			if kind != "socks" && kind != "http" {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q: type %q is not supported", tag, outbound.Type)
+			}
+
+			options := make(map[string]json.RawMessage)
+			if len(outbound.Options) > 0 {
+				if err := json.Unmarshal(outbound.Options, &options); err != nil {
+					return CoreApplyRequest{}, common.NewErrorf("outbound %q: invalid options", tag)
+				}
+			}
+			options["server"] = mustJSON(server)
+			options["server_port"] = mustJSON(item.ServerPort)
+			// Empty credentials mean "no auth" in the existing SOCKS/HTTP forms.
+			setOrDeleteOption(options, "username", item.Username)
+			setOrDeleteOption(options, "password", item.Password)
+			encoded, err := json.MarshalIndent(options, "", "  ")
+			if err != nil {
+				return CoreApplyRequest{}, err
+			}
+			if err = tx.Model(model.Outbound{}).Where("id = ?", outbound.Id).
+				Update("options", encoded).Error; err != nil {
+				return CoreApplyRequest{}, err
+			}
+			ids = append(ids, outbound.Id)
+		}
+		// Sanitized audit summary in the same transaction (never store raw
+		// options/credentials).
+		summary, _ := json.Marshal(map[string]interface{}{"count": len(items), "tags": tags})
+		if err := tx.Create(&model.Changes{
+			DateTime: time.Now().Unix(),
+			Actor:    "",
+			Key:      "outbounds",
+			Action:   "replace",
+			Obj:      sanitizeAuditData(summary),
+		}).Error; err != nil {
+			return CoreApplyRequest{}, err
+		}
+		updatedIDs = ids
+		return CoreApplyRequest{OutboundUpsertIDs: ids}, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	committed = true
 
 	result := &ReplaceOutboundsResult{Saved: len(items)}
 	if corePtr == nil {
 		result.Warning = "configuration saved, but the core is not available"
-	} else if err := (&ConfigService{}).RestartCore(); err != nil {
-		result.Warning = fmt.Sprintf("configuration saved, but applying it failed: %v", err)
 	} else {
-		result.Applied = true
+		status := CoreApplyResult{Version: handle.Version, State: "pending"}
+		if !coreApplyPublishSkipped(handle) {
+			status = PublishCoreApply(handle)
+		}
+		switch status.State {
+		case "applied", "noop":
+			result.Applied = true
+		case "failed":
+			msg := status.Error
+			if msg == "" {
+				msg = "core apply failed"
+			}
+			result.Warning = fmt.Sprintf("configuration saved, but applying it failed: %s", msg)
+		case "pending":
+			result.Warning = "configuration saved, but applying it is pending"
+		default:
+			result.Warning = "configuration saved, but applying it failed: core apply result unavailable"
+		}
 	}
+	_ = updatedIDs
 	if list, err := o.GetAll(); err == nil {
 		result.Outbounds = *list
 	} else if result.Warning == "" {
-		result.Warning = fmt.Sprintf("configuration saved, but reloading the outbound list failed: %v", err)
+		result.Warning = fmt.Sprintf("configuration saved, but reloading the outbound list failed: %s", coreApplyErrorSummary(err))
 	}
 	return result, nil
 }

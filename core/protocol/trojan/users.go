@@ -1,6 +1,7 @@
 package trojan
 
 import (
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/option"
@@ -8,8 +9,8 @@ import (
 )
 
 func (h *Inbound) UpdateUsers(users []option.TrojanUser) error {
-	return h.service.UpdateUsers(common.Map(users, func(it option.TrojanUser) string {
-		return it.Name
+	return h.service.UpdateUsers(common.Map(users, func(it option.TrojanUser) identity.Principal {
+		return h.identities.Principal(it.Name)
 	}), common.Map(users, func(it option.TrojanUser) string {
 		return it.Password
 	}))
@@ -28,4 +29,17 @@ func (h *Inbound) KickUserSessions(user string) int {
 	return h.sessions.KickUserSessions(user)
 }
 
+// CloseClientSessions permanently revokes protocol carriers by captured stable
+// ClientID (permanent blockTimeout fallback when a carrier cannot be located).
+func (h *Inbound) CloseClientSessions(clientIDs []uint64) int {
+	return h.sessions.CloseClients(clientIDs)
+}
+
+// KickClientSessions actively disconnects one still-authorized stable ClientID
+// (temporary kickMuteWindow fallback), preserving active-kick semantics.
+func (h *Inbound) KickClientSessions(clientID uint64) int {
+	return h.sessions.KickClient(clientID)
+}
+
+var _ usersession.ClientCloser = (*Inbound)(nil)
 var _ usersession.Closer = (*Inbound)(nil)

@@ -1,7 +1,7 @@
 <template>
   <a-modal
     :open="visible"
-    :width="500"
+    :width="820"
     :title="$t('main.backup.title')"
     :footer="null"
     @cancel="model.visible = false"
@@ -45,12 +45,15 @@
     >
       {{ $t('main.backup.sbConfig') }}
     </a-button>
+    <a-divider />
+    <DatabaseAdminPanel />
   </a-modal>
 </template>
 
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { pickBackupFile } from '@/utils/restoreBackup'
+import DatabaseAdminPanel from '@/components/DatabaseAdminPanel.vue'
 
 // The dialog handle the parent owns and this modal closes.
 interface ModalControl {

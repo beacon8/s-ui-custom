@@ -1,0 +1,144 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import antd from '@/plugins/antd'
+import { i18n } from '@/locales'
+import HttpUtils from '@/plugins/httputil'
+import DatabaseAdminPanel from './DatabaseAdminPanel.vue'
+import type { DatabaseAdminStatus } from '@/utils/databaseAdmin'
+
+vi.mock('@/plugins/httputil', () => ({
+  default: {
+    get: vi.fn(),
+    post: vi.fn(),
+  },
+}))
+
+const status: DatabaseAdminStatus = {
+  at: 1768500000,
+  engine: {
+    type: 'sqlite',
+    connected: true,
+    serverVersion: '3.50.0',
+    schemaVersion: '1.9.0',
+    storedSchemaVersion: '1.9.0',
+    databaseName: 's-ui.db',
+  },
+  capacity: {
+    databaseBytes: 4096,
+    diskBytes: 8192,
+    managedBackupBytes: 1024,
+    managedBackupCount: 1,
+    clients: 42,
+    panelUsers: 1,
+    statsRows: 7,
+  },
+  caliber: {
+    databaseBytes: 'sqlite page_count*page_size',
+    diskBytes: 'db + wal + shm',
+    counts: 'exact COUNT(*)',
+    managedBackups: 'own files only',
+  },
+  lastBackup: {
+    at: 1768500000,
+    status: 'success',
+    fileId: 'manual-1768500000000000000-0123456789abcdef.suibak',
+    sizeBytes: 1024,
+    trigger: 'manual',
+    includesHistory: false,
+  },
+  scheduled: {
+    enabled: true,
+    time: '03:00',
+    timezone: 'Asia/Shanghai',
+    retention: 2,
+    includeHistory: false,
+    nextRunAt: 1768503600,
+    lastRunAt: 1768500000,
+    lastStatus: 'success',
+    lastSuccessAt: 1768500000,
+    lastSuccessFileId: 'manual-1768500000000000000-0123456789abcdef.suibak',
+  },
+  backups: [
+    {
+      id: 'manual-1768500000000000000-0123456789abcdef.suibak',
+      kind: 'manual',
+      createdAt: 1768500000,
+      sizeBytes: 1024,
+    },
+  ],
+  restore: {
+    sameBackendRestore: true,
+    requiresPreview: true,
+    crossDatabaseMigration: true,
+    crossDatabaseNote: 'Controlled snapshot migration is available.',
+    migrationTargets: [
+      { type: 'sqlite', available: true, hint: 'managed sqlite' },
+      { type: 'postgres', available: false, hint: 'Set SUI_MIGRATE_TARGET_DSN on the server.' },
+    ],
+  },
+}
+
+const getMock = vi.mocked(HttpUtils.get)
+const postMock = vi.mocked(HttpUtils.post)
+
+async function mountPanel() {
+  const wrapper = mount(DatabaseAdminPanel, {
+    global: { plugins: [antd, i18n] },
+  })
+  await flushPromises()
+  return wrapper
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  getMock.mockResolvedValue({ success: true, msg: '', obj: status })
+  postMock.mockResolvedValue({ success: true, msg: '', obj: {} })
+})
+
+describe('DatabaseAdminPanel', () => {
+  it('renders status, schedule and backup metadata without dead cross-migration action', async () => {
+    const wrapper = await mountPanel()
+    const text = wrapper.text()
+    expect(text).toContain('sqlite')
+    expect(text).toContain('s-ui.db')
+    expect(text).toContain('42')
+    expect((wrapper.find('.db-admin-timezone').element as HTMLInputElement).value).toBe('Asia/Shanghai')
+    expect((wrapper.find('.db-admin-retention input').element as HTMLInputElement).value).toBe('2')
+    expect(text).toContain('Controlled snapshot migration')
+    expect(wrapper.find('.db-admin-cross-migrate').exists()).toBe(false)
+    expect(getMock).toHaveBeenCalledWith('api/databaseAdmin')
+  })
+
+  it('runs immediate backup with the selected history option and reloads status', async () => {
+    const wrapper = await mountPanel()
+    postMock.mockResolvedValue({
+      success: true,
+      msg: '',
+      obj: { id: 'manual-1768500001000000000-0123456789abcdef.suibak', kind: 'manual', createdAt: 1768500001, sizeBytes: 100 },
+    })
+    await wrapper.find('.db-admin-backup-now').trigger('click')
+    await flushPromises()
+    expect(postMock).toHaveBeenCalledWith('api/databaseBackupNow', { includeHistory: 'false' })
+    expect(getMock).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('Backup created and verified')
+  })
+
+  it('saves schedule parameters and shows server failures inline', async () => {
+    const wrapper = await mountPanel()
+    await wrapper.find('.db-admin-save-schedule').trigger('click')
+    await flushPromises()
+    expect(postMock).toHaveBeenCalledWith('api/databaseScheduleSave', {
+      enabled: 'true',
+      time: '03:00',
+      timezone: 'Asia/Shanghai',
+      retention: '2',
+      includeHistory: 'false',
+    })
+    expect(wrapper.text()).toContain('Schedule saved')
+
+    postMock.mockResolvedValueOnce({ success: false, msg: 'time must be HH:MM', obj: null })
+    await wrapper.find('.db-admin-backup-now').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('time must be HH:MM')
+  })
+})

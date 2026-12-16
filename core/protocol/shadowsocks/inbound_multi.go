@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -40,11 +41,12 @@ var (
 
 type MultiInbound struct {
 	inbound.Adapter
-	ctx      context.Context
-	router   adapter.ConnectionRouterEx
-	logger   logger.ContextLogger
-	listener *listener.Listener
-	service  shadowsocks.MultiService[int]
+	ctx        context.Context
+	router     adapter.ConnectionRouterEx
+	logger     logger.ContextLogger
+	listener   *listener.Listener
+	service    shadowsocks.MultiService[identity.Principal]
+	identities *identity.Registry
 	// users is replaced wholesale by UpdateUsers while connections read it.
 	users    atomic.Pointer[[]option.ShadowsocksUser]
 	tracker  adapter.SSMTracker
@@ -53,10 +55,11 @@ type MultiInbound struct {
 
 func newMultiInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.ShadowsocksInboundOptions) (*MultiInbound, error) {
 	inbound := &MultiInbound{
-		Adapter: inbound.NewAdapter(C.TypeShadowsocks, tag),
-		ctx:     ctx,
-		router:  uot.NewRouter(router, logger),
-		logger:  logger,
+		Adapter:    inbound.NewAdapter(C.TypeShadowsocks, tag),
+		ctx:        ctx,
+		router:     uot.NewRouter(router, logger),
+		logger:     logger,
+		identities: identity.RegistryFromContext(ctx),
 	}
 	var err error
 	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
@@ -69,9 +72,9 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
 	} else {
 		udpTimeout = C.UDPTimeout
 	}
-	var service shadowsocks.MultiService[int]
+	var service shadowsocks.MultiService[identity.Principal]
 	if common.Contains(shadowaead_2022.List, options.Method) {
-		service, err = shadowaead_2022.NewMultiServiceWithPassword[int](
+		service, err = shadowaead_2022.NewMultiServiceWithPassword[identity.Principal](
 			options.Method,
 			options.Password,
 			int64(udpTimeout.Seconds()),
@@ -79,7 +82,7 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
 			ntp.TimeFuncFromContext(ctx),
 		)
 	} else if common.Contains(shadowaead.List, options.Method) {
-		service, err = shadowaead.NewMultiService[int](
+		service, err = shadowaead.NewMultiService[identity.Principal](
 			options.Method,
 			int64(udpTimeout.Seconds()),
 			adapter.NewLegacyUpstreamHandler(adapter.InboundContext{}, inbound.newConnection, inbound.newPacketConnection, inbound),
@@ -91,8 +94,8 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
 		return nil, err
 	}
 	if len(options.Users) > 0 {
-		err = service.UpdateUsersWithPasswords(common.MapIndexed(options.Users, func(index int, user option.ShadowsocksUser) int {
-			return index
+		err = service.UpdateUsersWithPasswords(common.MapIndexed(options.Users, func(index int, user option.ShadowsocksUser) identity.Principal {
+			return inbound.principalAt(index, user.Name)
 		}), common.Map(options.Users, func(user option.ShadowsocksUser) string {
 			return user.Password
 		}))
@@ -131,6 +134,12 @@ func (h *MultiInbound) SetTracker(tracker adapter.SSMTracker) {
 	h.tracker = tracker
 }
 
+func (h *MultiInbound) principalAt(index int, name string) identity.Principal {
+	principal := h.identities.Principal(name)
+	principal.Index = index
+	return principal
+}
+
 func (h *MultiInbound) UpdateUsers(users []string, uPSKs []string) error {
 	// Store first: the service is what hands out the indexes read from this
 	// list, so it must never point past the list a connection can see.
@@ -140,8 +149,8 @@ func (h *MultiInbound) UpdateUsers(users []string, uPSKs []string) error {
 		}
 	})
 	h.users.Store(&userList)
-	return h.service.UpdateUsersWithPasswords(common.MapIndexed(users, func(index int, user string) int {
-		return index
+	return h.service.UpdateUsersWithPasswords(common.MapIndexed(users, func(index int, user string) identity.Principal {
+		return h.principalAt(index, user)
 	}), uPSKs)
 }
 
@@ -167,16 +176,14 @@ func (h *MultiInbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 }
 
 func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
-	userIndex, loaded := auth.UserFromContext[int](ctx)
+	principal, loaded := auth.UserFromContext[identity.Principal](ctx)
 	if !loaded {
 		return os.ErrInvalid
 	}
-	var user string
-	if users := *h.users.Load(); userIndex < len(users) {
-		user = users[userIndex].Name
-	}
+	ctx = identity.WithPrincipal(ctx, principal)
+	user := principal.Name
 	if user == "" {
-		user = F.ToString(userIndex)
+		user = F.ToString(principal.Index)
 	} else {
 		metadata.User = user
 	}
@@ -193,9 +200,12 @@ func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadat
 		// closing this connection. RouteConnection below blocks for as long as
 		// the multiplex session lives, so the deferred untrack is not early.
 		source := metadata.Source.String()
-		h.sessions.Track(source, conn)
-		h.sessions.Bind(user, source)
-		defer h.sessions.Untrack(source)
+		effective := principal
+		if effective.Name == "" {
+			effective.Name = user
+		}
+		token := h.sessions.TrackIdentity(effective, source, conn)
+		defer h.sessions.Unregister(source, token)
 	}
 	if h.tracker != nil {
 		conn = h.tracker.TrackConnection(conn, metadata)
@@ -204,16 +214,14 @@ func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadat
 }
 
 func (h *MultiInbound) newPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
-	userIndex, loaded := auth.UserFromContext[int](ctx)
+	principal, loaded := auth.UserFromContext[identity.Principal](ctx)
 	if !loaded {
 		return os.ErrInvalid
 	}
-	var user string
-	if users := *h.users.Load(); userIndex < len(users) {
-		user = users[userIndex].Name
-	}
+	ctx = identity.WithPrincipal(ctx, principal)
+	user := principal.Name
 	if user == "" {
-		user = F.ToString(userIndex)
+		user = F.ToString(principal.Index)
 	} else {
 		metadata.User = user
 	}
@@ -243,6 +251,20 @@ func (h *MultiInbound) CloseUserSessions(keep map[string]struct{}) int {
 func (h *MultiInbound) KickUserSessions(user string) int {
 	return h.sessions.KickUserSessions(user)
 }
+
+// CloseClientSessions permanently revokes protocol carriers by captured stable
+// ClientID (permanent blockTimeout fallback when a carrier cannot be located).
+func (h *MultiInbound) CloseClientSessions(clientIDs []uint64) int {
+	return h.sessions.CloseClients(clientIDs)
+}
+
+// KickClientSessions actively disconnects one still-authorized stable ClientID
+// (temporary kickMuteWindow fallback), preserving active-kick semantics.
+func (h *MultiInbound) KickClientSessions(clientID uint64) int {
+	return h.sessions.KickClient(clientID)
+}
+
+var _ usersession.ClientCloser = (*MultiInbound)(nil)
 
 //nolint:staticcheck
 func (h *MultiInbound) NewError(ctx context.Context, err error) {

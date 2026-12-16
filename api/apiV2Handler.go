@@ -37,6 +37,7 @@ func NewAPIv2Handler(g *gin.RouterGroup) *APIv2Handler {
 }
 
 func (a *APIv2Handler) initRouter(g *gin.RouterGroup) {
+	g.Use(databaseSwitchFenceMiddleware(g.BasePath()))
 	g.Use(func(c *gin.Context) {
 		a.checkToken(c)
 	})
@@ -75,6 +76,16 @@ func (a *APIv2Handler) postHandler(c *gin.Context) {
 		a.ApiService.RestorePreview(c)
 	case "restoreConfirm":
 		a.ApiService.RestoreConfirm(c)
+	case "databaseBackupNow":
+		a.ApiService.BackupNow(c)
+	case "databaseScheduleSave":
+		a.ApiService.SaveBackupSchedule(c)
+	case "databaseMigrationPreflight":
+		a.ApiService.DatabaseMigrationPreflight(c)
+	case "databaseMigrationConfirm":
+		a.ApiService.DatabaseMigrationConfirm(c)
+	case "databaseMigrationCancel":
+		a.ApiService.DatabaseMigrationCancel(c)
 	case "addToken":
 		a.ApiService.AddToken(c, username)
 		a.ReloadTokens()
@@ -156,6 +167,10 @@ func (a *APIv2Handler) getHandler(c *gin.Context) {
 		a.ApiService.CheckUpdate(c)
 	case "getdb":
 		a.ApiService.GetDb(c)
+	case "databaseAdmin":
+		a.ApiService.GetDatabaseAdmin(c)
+	case "databaseBackupDownload":
+		a.ApiService.DownloadManagedBackup(c)
 	case "tokens":
 		a.ApiService.GetTokens(c, a.tokenUsername(c))
 	case "singbox-config":

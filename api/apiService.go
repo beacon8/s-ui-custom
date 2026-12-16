@@ -350,6 +350,9 @@ func (a *ApiService) Upgrade(c *gin.Context) {
 }
 
 func (a *ApiService) GetDb(c *gin.Context) {
+	if _, ok := requireDatabaseAdmin(c); !ok {
+		return
+	}
 	exclude := c.Query("exclude")
 	tmp, err := os.CreateTemp("", "s-ui-backup-*.suibak")
 	if err != nil {
@@ -358,7 +361,10 @@ func (a *ApiService) GetDb(c *gin.Context) {
 	}
 	path := tmp.Name()
 	defer os.Remove(path)
-	if _, err := database.BuildBackup(tmp, exclude); err != nil {
+	if err := service.WithDatabaseOperation(func() error {
+		_, buildErr := database.BuildBackup(tmp, exclude)
+		return buildErr
+	}); err != nil {
 		tmp.Close()
 		jsonMsg(c, "", err)
 		return
@@ -511,15 +517,47 @@ func (a *ApiService) SubConvert(c *gin.Context) {
 }
 
 func (a *ApiService) ImportDb(c *gin.Context) {
+	if _, ok := requireDatabaseAdmin(c); !ok {
+		return
+	}
 	file, _, err := c.Request.FormFile("db")
 	if err != nil {
 		jsonMsg(c, "", err)
 		return
 	}
 	defer file.Close()
-	err = database.ImportDB(file)
-	if err == nil {
-		err = service.EnsureSubscriptionShortCodes()
+	if err := precheckImportDBFile(file); err != nil {
+		jsonMsg(c, "", err)
+		return
+	}
+	outcomeUncertain := false
+	committedPostFailure := false
+	err = service.WithDatabaseOperation(func() error {
+		if importErr := database.ImportDB(file); importErr != nil {
+			// database.ImportDB has no stage signal: even a failure after the
+			// file replacement/rollback is indistinguishable from a certified
+			// pre-write failure here, so isolate the panel conservatively.
+			outcomeUncertain = true
+			quarantineDatabaseSwitch(importOutcomeUncertainMessage)
+			return common.NewError(importOutcomeUncertainMessage)
+		}
+		// ImportDB returned nil, so the SQLite file was definitely replaced.
+		// Invalidate old selections/previews even if the post-import step fails.
+		invalidateAfterDatabaseSwitch()
+		if ensureErr := ensureSubscriptionShortCodesAfterImport(); ensureErr != nil {
+			committedPostFailure = true
+			quarantineDatabaseSwitch(importPostFailureMessage)
+			return common.NewError(importPostFailureMessage)
+		}
+		return nil
+	})
+	if outcomeUncertain {
+		writeDatabaseSwitchFailure(c, importOutcomeUncertainMessage)
+		return
+	}
+	if committedPostFailure {
+		writeDatabaseSwitchFailure(c, importPostFailureMessage)
+		return
 	}
 	jsonMsg(c, "", err)
 }

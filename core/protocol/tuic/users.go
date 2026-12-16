@@ -1,6 +1,7 @@
 package tuic
 
 import (
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/option"
@@ -10,7 +11,7 @@ import (
 )
 
 func (h *Inbound) UpdateUsers(users []option.TUICUser) error {
-	userList := make([]string, 0, len(users))
+	userList := make([]identity.Principal, 0, len(users))
 	userUUIDList := make([][16]byte, 0, len(users))
 	userPasswordList := make([]string, 0, len(users))
 	for index, user := range users {
@@ -21,7 +22,7 @@ func (h *Inbound) UpdateUsers(users []option.TUICUser) error {
 		if err != nil {
 			return E.Cause(err, "invalid uuid for user ", index)
 		}
-		userList = append(userList, user.Name)
+		userList = append(userList, h.identities.Principal(user.Name))
 		userUUIDList = append(userUUIDList, userUUID)
 		userPasswordList = append(userPasswordList, user.Password)
 	}
@@ -42,4 +43,17 @@ func (h *Inbound) KickUserSessions(user string) int {
 	return h.sessions.KickUserSessions(user)
 }
 
+// CloseClientSessions permanently revokes protocol carriers by captured stable
+// ClientID (permanent blockTimeout fallback when a carrier cannot be located).
+func (h *Inbound) CloseClientSessions(clientIDs []uint64) int {
+	return h.sessions.CloseClients(clientIDs)
+}
+
+// KickClientSessions actively disconnects one still-authorized stable ClientID
+// (temporary kickMuteWindow fallback), preserving active-kick semantics.
+func (h *Inbound) KickClientSessions(clientID uint64) int {
+	return h.sessions.KickClient(clientID)
+}
+
+var _ usersession.ClientCloser = (*Inbound)(nil)
 var _ usersession.Closer = (*Inbound)(nil)
