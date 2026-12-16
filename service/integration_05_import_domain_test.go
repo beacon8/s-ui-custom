@@ -43,14 +43,13 @@ func (o importDomainOutcome) success() bool {
 func (o importDomainOutcome) detail() string {
 	parts := []string{"side=" + o.side, fmt.Sprintf("success=%v", o.success())}
 	if o.err != nil {
-		parts = append(parts, fmt.Sprintf("old_err=%q", o.err.Error()))
+		parts = append(parts, fmt.Sprintf("old_err_present=true old_err_len=%d", len(o.err.Error())))
 	}
 	if o.ierr != nil {
-		parts = append(parts, fmt.Sprintf("import_code=%s import_msg=%q", o.ierr.Code, o.ierr.Message))
+		parts = append(parts, fmt.Sprintf("import_code=%s import_msg_len=%d", o.ierr.Code, len(o.ierr.Message)))
 	}
 	if o.res != nil {
-		parts = append(parts, fmt.Sprintf("valid=%v count=%d replayed=%v batchPresent=%v coreStatus=%s applyVersion=%d",
-			o.res.Valid, o.res.Count, o.res.Replayed, o.res.BatchID != "", o.res.Core.Status, o.res.Core.ApplyVersion))
+		parts = append(parts, "result={"+importSafetySafeResultSummary(o.res)+"}")
 	}
 	return strings.Join(parts, " ")
 }
@@ -321,11 +320,108 @@ func importDomainVLESSProbeUUID(t *testing.T, row model.Client) string {
 	return uuid
 }
 
-func importDomainProbeCore(t *testing.T, env *routeOutboundEnv, imported model.Client, checkBaseline bool) {
+func importDomainAssertStartedApplied(t *testing.T, env *routeOutboundEnv, targetVersion uint64, label string) {
+	t.Helper()
+	if corePtr == nil || !corePtr.IsRunning() {
+		t.Fatalf("%s: real core not running after StartCore", label)
+	}
+	state, err := loadCoreApplyStateTx(env.db, false)
+	if err != nil {
+		t.Fatalf("%s: read core apply state after StartCore failed", label)
+	}
+	if state.Version != targetVersion || len(state.Pending) != 0 || state.Applied != targetVersion {
+		t.Errorf("%s: StartCore settled version=%d pending=%d applied=%d want version=%d pending=0 applied=%d",
+			label, state.Version, len(state.Pending), state.Applied, targetVersion, targetVersion)
+	}
+	result := CoreApplyResultOf(targetVersion)
+	if result.State != "applied" {
+		t.Errorf("%s: CoreApplyResultOf(%d) state=%q want applied", label, targetVersion, result.State)
+	}
+	t.Logf("IMPORT_DOMAIN_START_APPLIED label=%s core_running=true version=%d pending=%d applied=%d target_version=%d result_state=%q",
+		label, state.Version, len(state.Pending), state.Applied, targetVersion, result.State)
+}
+
+func importDomainVerifyReplay(t *testing.T, label string, env *routeOutboundEnv, req *ImportRequest, first *ImportResult) {
+	t.Helper()
+	if first == nil || !first.Valid || len(first.Items) != 1 || first.BatchID == "" {
+		t.Fatalf("%s replay setup first result invalid: %s", label, importSafetySafeResultSummary(first))
+	}
+	beforeSnap := importSafetySnapshotNow(t, env.db)
+	verBefore, pendBefore, appliedBefore := importDomainState(t, env)
+	var batchBefore model.ImportBatch
+	if err := env.db.Where("batch_id = ?", first.BatchID).First(&batchBefore).Error; err != nil {
+		t.Fatalf("%s replay batch lookup failed", label)
+	}
+	clientBefore, clientOK := routeDomainLoadClientByName(t, env.db, importDomainClientName)
+	outboundBefore, outboundOK := importDomainLoadOutbound(t, env, importDomainOutboundTag)
+	bindingBefore, bindingOK := importDomainBindingForClient(t, env, first.Items[0].ClientID)
+	var groupBefore model.SubscriptionGroup
+	if err := env.db.Where("sub_id = ?", first.GroupSubscription.SubscriptionID).Limit(1).Find(&groupBefore).Error; err != nil {
+		t.Fatalf("%s replay group lookup failed", label)
+	}
+	var memberBefore model.SubscriptionMember
+	if err := env.db.Where("sub_id = ?", first.Items[0].SubscriptionID).Limit(1).Find(&memberBefore).Error; err != nil {
+		t.Fatalf("%s replay member lookup failed", label)
+	}
+	if !clientOK || !outboundOK || !bindingOK || clientBefore.Id != first.Items[0].ClientID ||
+		bindingBefore.OutboundId != outboundBefore.Id || groupBefore.Id == 0 || memberBefore.Id == 0 {
+		t.Fatalf("%s replay fixture identities invalid before replay", label)
+	}
+
+	replayRes, replayErr := (&ImportService{}).Import(req, "admin", importDomainIdemKey, "panel.example")
+	if replayErr != nil || replayRes == nil || !replayRes.Replayed || replayRes.BatchID != first.BatchID {
+		t.Fatalf("%s replay failed: result={%s} err={%s}", label, importSafetySafeResultSummary(replayRes), importSafetySafeErrorSummary(replayErr))
+	}
+	clientStable := len(replayRes.Items) == 1 && replayRes.Items[0].ClientID == first.Items[0].ClientID &&
+		replayRes.Items[0].ClientName == first.Items[0].ClientName && replayRes.Items[0].OutboundTag == first.Items[0].OutboundTag
+	groupIdentityStable := replayRes.GroupSubscription.SubscriptionID == first.GroupSubscription.SubscriptionID && groupBefore.Id != 0
+	memberIdentityStable := len(replayRes.Items) == 1 && replayRes.Items[0].SubscriptionID == first.Items[0].SubscriptionID &&
+		memberBefore.Id != 0
+	if !clientStable || !groupIdentityStable || !memberIdentityStable {
+		t.Fatalf("%s replay stable identity mismatch clientStable=%v outboundIdentityStable=%v groupIdentityStable=%v memberIdentityStable=%v",
+			label, clientStable, len(replayRes.Items) == 1 && replayRes.Items[0].OutboundTag == importDomainOutboundTag, groupIdentityStable, memberIdentityStable)
+	}
+	afterSnap := importSafetySnapshotNow(t, env.db)
+	stateStable := beforeSnap == afterSnap
+	verAfter, pendAfter, appliedAfter := importDomainState(t, env)
+	versionStable := verAfter == verBefore && pendAfter == pendBefore && appliedAfter == appliedBefore
+	var batchAfter model.ImportBatch
+	if err := env.db.Where("batch_id = ?", first.BatchID).First(&batchAfter).Error; err != nil {
+		t.Fatalf("%s replay batch re-lookup failed", label)
+	}
+	batchStatusStable := batchAfter.Status == batchBefore.Status && batchAfter.Count == batchBefore.Count
+	var groupAfter model.SubscriptionGroup
+	if err := env.db.Where("sub_id = ?", first.GroupSubscription.SubscriptionID).Limit(1).Find(&groupAfter).Error; err != nil {
+		t.Fatalf("%s replay group re-lookup failed", label)
+	}
+	var memberAfter model.SubscriptionMember
+	if err := env.db.Where("sub_id = ?", first.Items[0].SubscriptionID).Limit(1).Find(&memberAfter).Error; err != nil {
+		t.Fatalf("%s replay member re-lookup failed", label)
+	}
+	clientAfter, clientAfterOK := routeDomainLoadClientByName(t, env.db, importDomainClientName)
+	outboundAfter, outboundAfterOK := importDomainLoadOutbound(t, env, importDomainOutboundTag)
+	bindingAfter, bindingAfterOK := importDomainBindingForClient(t, env, first.Items[0].ClientID)
+	bindingStable := clientAfterOK && outboundAfterOK && bindingAfterOK && clientAfter.Id == clientBefore.Id &&
+		outboundAfter.Id == outboundBefore.Id && bindingAfter.OutboundId == bindingBefore.OutboundId && bindingAfter.OutboundId == outboundAfter.Id
+	groupStable := groupAfter.Id == groupBefore.Id && groupAfter.SubID == groupBefore.SubID && groupAfter.Name == groupBefore.Name
+	memberStable := memberAfter.Id == memberBefore.Id && memberAfter.SubID == memberBefore.SubID && memberAfter.ClientId == memberBefore.ClientId
+	auditStable := beforeSnap.Changes == afterSnap.Changes && beforeSnap.Batches == afterSnap.Batches
+	if !stateStable || !versionStable || !batchStatusStable || !bindingStable || !groupStable || !memberStable || !auditStable {
+		t.Fatalf("%s replay stability failed state=%v version=%v pending=%v batch_status=%v binding=%v group=%v member=%v audit=%v",
+			label, stateStable, versionStable, pendAfter == pendBefore, batchStatusStable, bindingStable, groupStable, memberStable, auditStable)
+	}
+	importSafetyAssertUnchanged(t, label+" replay snapshot", beforeSnap, afterSnap)
+	importSafetyAssertGuardFree(t, label+" replay")
+	t.Logf("IMPORT_DOMAIN_REPLAY_STABLE label=%s replayed=true client_id=%d outbound_id=%d group_row_id=%d member_row_id=%d batch_status=%q state_stable=true audit_stable=true version_stable=true pending_stable=true binding_stable=true group_stable=true member_stable=true",
+		label, clientAfter.Id, outboundAfter.Id, groupAfter.Id, memberAfter.Id, batchAfter.Status)
+}
+
+func importDomainProbeCore(t *testing.T, env *routeOutboundEnv, imported model.Client, checkBaseline bool, targetVersion uint64) {
 	t.Helper()
 	if err := routeDomainStartCore(t, env); err != nil {
 		t.Fatalf("real StartCore: %v", err)
 	}
+	importDomainAssertStartedApplied(t, env, targetVersion, "import-success")
 	identities := corePtr.ClientIdentities()
 	if got := identities[imported.Name]; got != uint64(imported.Id) {
 		t.Errorf("imported identity %s=%d want %d (all=%v)", imported.Name, got, imported.Id, identities)
@@ -355,11 +451,12 @@ func importDomainProbeCore(t *testing.T, env *routeOutboundEnv, imported model.C
 		imported.Name, imported.Id, importDomainMarkerC, checkBaseline, identities)
 }
 
-func importDomainProbeOldConfigCore(t *testing.T, env *routeOutboundEnv) {
+func importDomainProbeOldConfigCore(t *testing.T, env *routeOutboundEnv, targetVersion uint64) {
 	t.Helper()
 	if err := routeDomainStartCore(t, env); err != nil {
 		t.Fatalf("real StartCore after old-config winner: %v", err)
 	}
+	importDomainAssertStartedApplied(t, env, targetVersion, "old-config-winner")
 	identities := corePtr.ClientIdentities()
 	if _, exists := identities[importDomainClientName]; exists {
 		t.Errorf("rejected import identity unexpectedly present: %v", identities)
@@ -385,11 +482,11 @@ func importDomainProbeOldConfigCore(t *testing.T, env *routeOutboundEnv) {
 func importDomainAssertImportSuccessState(t *testing.T, label string, env *routeOutboundEnv, res *ImportResult, before, after importSafetySnapshot) model.Client {
 	t.Helper()
 	if res == nil || !res.Valid || res.Replayed || res.Count != 1 || len(res.Items) != 1 {
-		t.Fatalf("%s invalid import result: %+v", label, res)
+		t.Fatalf("%s invalid import result: %s", label, importSafetySafeResultSummary(res))
 	}
 	item := res.Items[0]
 	if item.ClientName != importDomainClientName || item.OutboundTag != importDomainOutboundTag || item.ClientID == 0 {
-		t.Fatalf("%s import item = %+v, want name/tag %s/%s", label, item, importDomainClientName, importDomainOutboundTag)
+		t.Fatalf("%s import item name=%q tag=%q clientID=%d subscriptionIDPresent=%v linkPresent=%v; want name/tag %s/%s", label, item.ClientName, item.OutboundTag, item.ClientID, item.SubscriptionID != "", item.SubscriptionLink != "", importDomainClientName, importDomainOutboundTag)
 	}
 	if after.Clients != before.Clients+1 || after.Outbounds != before.Outbounds+1 || after.Bindings != before.Bindings+1 ||
 		after.Batches != before.Batches+1 || after.Changes != before.Changes+1 || after.Groups != before.Groups+1 ||
@@ -406,11 +503,11 @@ func importDomainAssertImportSuccessState(t *testing.T, label string, env *route
 	}
 	binding, exists := importDomainBindingForClient(t, env, client.Id)
 	if !exists || binding.OutboundId != outbound.Id {
-		t.Fatalf("%s imported binding = %+v exists=%v want outbound %d", label, binding, exists, outbound.Id)
+		t.Fatalf("%s imported binding client_id=%d outbound_id=%d exists=%v want outbound %d", label, binding.ClientId, binding.OutboundId, exists, outbound.Id)
 	}
 	var batch model.ImportBatch
 	if err := env.db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
-		t.Fatalf("%s imported batch missing: %v", label, err)
+		t.Fatalf("%s imported batch missing", label)
 	}
 	if batch.Count != 1 || batch.Actor != "admin" {
 		t.Fatalf("%s imported batch = count:%d actor:%q", label, batch.Count, batch.Actor)
@@ -440,7 +537,7 @@ func TestIntegrationV05ImportDomainOldConfigWinsBeforeBinding(t *testing.T) {
 			t.Errorf("mid snapshot not captured for old-config-first")
 		}
 		if waitEv != nil {
-			t.Errorf("old-config peer unexpectedly blocked on route lock: %+v", waitEv)
+			t.Errorf("old-config peer unexpectedly blocked on route lock: waiter_pid=%d holder_pid=%d", waitEv.WaiterPID, waitEv.HolderPID)
 		}
 		for _, e := range raceErrs {
 			t.Errorf("race observation: %s", e)
@@ -452,13 +549,13 @@ func TestIntegrationV05ImportDomainOldConfigWinsBeforeBinding(t *testing.T) {
 			t.Errorf("import should reject after old config win, got %s", holder.detail())
 		}
 		if holder.ierr == nil || holder.ierr.Code != "DB_ERROR" {
-			t.Errorf("import failure = %+v want DB_ERROR after route recheck", holder.ierr)
+			t.Errorf("import failure = %s want DB_ERROR after route recheck", importSafetySafeErrorSummary(holder.ierr))
 		}
 		if !peer.success() {
 			t.Errorf("old config should commit first, got %s", peer.detail())
 		}
 		if holder.res != nil {
-			t.Errorf("failed import returned result: %+v", holder.res)
+			t.Errorf("failed import returned result: %s", importSafetySafeResultSummary(holder.res))
 		}
 		after := importSafetySnapshotNow(t, env.db)
 		verAfter, pendAfter, _ := importDomainState(t, env)
@@ -490,7 +587,7 @@ func TestIntegrationV05ImportDomainOldConfigWinsBeforeBinding(t *testing.T) {
 		client, exists := routeDomainLoadClientByName(t, env.db, importDomainClientName)
 		if exists {
 			if b, bound := importDomainBindingForClient(t, env, client.Id); bound {
-				t.Errorf("failed import left binding %+v", b)
+				t.Errorf("failed import left binding client_id=%d outbound_id=%d", b.ClientId, b.OutboundId)
 			}
 		}
 		_, rules := routeDomainStoredRoute(t, env.db)
@@ -505,7 +602,7 @@ func TestIntegrationV05ImportDomainOldConfigWinsBeforeBinding(t *testing.T) {
 			t.Errorf("failed import left %d batch rows want %d", batchCount, before.Batches)
 		}
 		importSafetyAssertGuardFree(t, "old-config-wins")
-		importDomainProbeOldConfigCore(t, env)
+		importDomainProbeOldConfigCore(t, env, verAfter)
 	})
 }
 
@@ -555,7 +652,12 @@ func TestIntegrationV05ImportDomainSharedLockBlocksOldConfig(t *testing.T) {
 			t.Errorf("old config should reject after import bound target; got success")
 		}
 		if !routeDomainContainsAll(peer.err, []string{"manual rule", "targets client", importDomainClientName, importDomainOutboundTag}) {
-			t.Errorf("old config rejection = %v; want manual-rule bound-client error", peer.err)
+			t.Errorf("old config rejection present=%v len=%d; want manual-rule bound-client error", peer.err != nil, func() int {
+				if peer.err == nil {
+					return 0
+				}
+				return len(peer.err.Error())
+			}())
 		}
 		after := importSafetySnapshotNow(t, env.db)
 		verAfter, pendAfter, _ := importDomainState(t, env)
@@ -581,28 +683,12 @@ func TestIntegrationV05ImportDomainSharedLockBlocksOldConfig(t *testing.T) {
 		}
 		importSafetyAssertGuardFree(t, "import-shared-first")
 
-		// Same-key replay must return the same identities without adding writes.
-		beforeReplay := importSafetySnapshotNow(t, env.db)
-		verReplay, pendReplay, _ := importDomainState(t, env)
-		replayRes, replayErr := (&ImportService{}).Import(req, "admin", importDomainIdemKey, "panel.example")
-		if replayErr != nil || replayRes == nil || !replayRes.Replayed || replayRes.BatchID != holder.res.BatchID {
-			t.Fatalf("same-key replay failed: res=%+v err=%+v", replayRes, replayErr)
+		// Same-key replay must return stable identities without adding writes.
+		importDomainVerifyReplay(t, "import-shared-first", env, req, holder.res)
+		if holder.res.Core.ApplyVersion != verAfter {
+			t.Errorf("import apply version=%d want race watermark=%d", holder.res.Core.ApplyVersion, verAfter)
 		}
-		if len(replayRes.Items) != 1 || replayRes.Items[0].ClientID != holder.res.Items[0].ClientID ||
-			replayRes.GroupSubscription.SubscriptionID != holder.res.GroupSubscription.SubscriptionID {
-			t.Fatalf("replay identities changed: before=%+v replay=%+v", holder.res, replayRes)
-		}
-		importSafetyAssertUnchanged(t, "import same-key replay", beforeReplay, importSafetySnapshotNow(t, env.db))
-		verReplayAfter, pendReplayAfter, _ := importDomainState(t, env)
-		if verReplayAfter != verReplay || pendReplayAfter != pendReplay {
-			t.Errorf("replay changed watermark version=%d->%d pending=%d->%d", verReplay, verReplayAfter, pendReplay, pendReplayAfter)
-		}
-		importSafetyAssertGuardFree(t, "import replay")
-
-		importDomainProbeCore(t, env, imported, true)
-		if got := CoreApplyResultOf(holder.res.Core.ApplyVersion); got.State != "applied" {
-			t.Errorf("core apply result after StartCore = %+v want applied", got)
-		}
+		importDomainProbeCore(t, env, imported, true, verAfter)
 	})
 }
 
@@ -652,10 +738,10 @@ func TestIntegrationV05ImportDomainOldExclusiveBlocksImport(t *testing.T) {
 			t.Errorf("import should reject after old exclusive config commit")
 		}
 		if peer.ierr == nil || peer.ierr.Code != "DB_ERROR" {
-			t.Errorf("import rejection = %+v want DB_ERROR", peer.ierr)
+			t.Errorf("import rejection = %s want DB_ERROR", importSafetySafeErrorSummary(peer.ierr))
 		}
 		if peer.res != nil {
-			t.Errorf("rejected import returned result: %+v", peer.res)
+			t.Errorf("rejected import returned result: %s", importSafetySafeResultSummary(peer.res))
 		}
 		after := importSafetySnapshotNow(t, env.db)
 		verAfter, pendAfter, _ := importDomainState(t, env)
@@ -690,7 +776,7 @@ func TestIntegrationV05ImportDomainOldExclusiveBlocksImport(t *testing.T) {
 			t.Errorf("failed import left %d batch rows want %d", batchCount, before.Batches)
 		}
 		importSafetyAssertGuardFree(t, "old-config-exclusive")
-		importDomainProbeOldConfigCore(t, env)
+		importDomainProbeOldConfigCore(t, env, verAfter)
 	})
 }
 
@@ -739,7 +825,12 @@ func TestIntegrationV05ImportDomainDeleteFirstDefaultInterleave(t *testing.T) {
 			t.Errorf("old delete of first unbound default should reject once imported outbound is bound")
 		}
 		if !routeDomainContainsAll(peer.err, []string{"implicitly shared default", importDomainOutboundTag, importDomainClientName}) {
-			t.Errorf("old delete rejection = %v; want implicit-default bound-client error", peer.err)
+			t.Errorf("old delete rejection present=%v len=%d; want implicit-default bound-client error", peer.err != nil, func() int {
+				if peer.err == nil {
+					return 0
+				}
+				return len(peer.err.Error())
+			}())
 		}
 		after := importSafetySnapshotNow(t, env.db)
 		verAfter, pendAfter, _ := importDomainState(t, env)
@@ -759,8 +850,9 @@ func TestIntegrationV05ImportDomainDeleteFirstDefaultInterleave(t *testing.T) {
 		if routeDomainRuleExists(rules, "route", importDomainOldExitTag, importDomainClientName) {
 			t.Errorf("unexpected old manual rule present")
 		}
+		importDomainVerifyReplay(t, "import-vs-delete-default", env, req, holder.res)
 		importSafetyAssertGuardFree(t, "import-vs-delete-default")
-		importDomainProbeCore(t, env, imported, true)
+		importDomainProbeCore(t, env, imported, true, verAfter)
 	})
 }
 
@@ -819,7 +911,12 @@ func TestIntegrationV05ImportDomainMissingConfigExclusiveLock(t *testing.T) {
 			t.Errorf("old config should reject after import bound client and created config")
 		}
 		if !routeDomainContainsAll(peer.err, []string{"manual rule", "targets client", importDomainClientName, importDomainOutboundTag}) {
-			t.Errorf("old config rejection = %v; want manual-rule bound-client error", peer.err)
+			t.Errorf("old config rejection present=%v len=%d; want manual-rule bound-client error", peer.err != nil, func() int {
+				if peer.err == nil {
+					return 0
+				}
+				return len(peer.err.Error())
+			}())
 		}
 		after := importSafetySnapshotNow(t, env.db)
 		verAfter, pendAfter, _ := importDomainState(t, env)
@@ -836,8 +933,9 @@ func TestIntegrationV05ImportDomainMissingConfigExclusiveLock(t *testing.T) {
 		if routeDomainRuleExists(rules, "route", importDomainOldExitTag, importDomainClientName) {
 			t.Errorf("rejected old manual rule overwrote initialized config")
 		}
+		importDomainVerifyReplay(t, "import-missing-config-exclusive", env, req, holder.res)
 		importSafetyAssertGuardFree(t, "import-missing-config-exclusive")
-		importDomainProbeCore(t, env, imported, true)
+		importDomainProbeCore(t, env, imported, true, verAfter)
 	})
 }
 
