@@ -1,5 +1,21 @@
 <template>
+  <a-alert
+    v-if="!sectionReady && errorMessage"
+    type="error"
+    show-icon
+    :message="errorMessage"
+    style="margin-bottom: 12px;"
+  />
+  <a-button
+    v-if="!sectionReady"
+    type="primary"
+    :loading="loading"
+    @click="loadRouteSection"
+  >
+    {{ $t('ui.dbAdmin.refresh') }}
+  </a-button>
   <RuleVue
+    v-if="sectionReady"
     v-model="ruleModal.visible"
     :visible="ruleModal.visible"
     :index="ruleModal.index"
@@ -12,6 +28,7 @@
     @save="saveRuleModal"
   />
   <RulesetVue
+    v-if="sectionReady"
     v-model="rulesetModal.visible"
     :visible="rulesetModal.visible"
     :index="rulesetModal.index"
@@ -21,6 +38,7 @@
     @save="saveRulesetModal"
   />
   <RuleImport
+    v-if="sectionReady"
     v-model="importRulesModal.visible"
     :visible="importRulesModal.visible"
     :existing-rules-count="rules.length"
@@ -30,6 +48,7 @@
     @close="closeImportRule"
   />
   <RulesetImport
+    v-if="sectionReady"
     v-model="importRulesetsModal.visible"
     :visible="importRulesetsModal.visible"
     :out-tags="outboundTags"
@@ -38,6 +57,7 @@
     @close="closeImportRulesets"
   />
   <RulesetPreset
+    v-if="sectionReady"
     v-model="presetRulesetsModal.visible"
     :visible="presetRulesetsModal.visible"
     :out-tags="outboundTags"
@@ -45,7 +65,10 @@
     @save="savePresetRulesets"
     @close="presetRulesetsModal.visible = false"
   />
-  <div class="rules-toolbar">
+  <div
+    v-if="sectionReady"
+    class="rules-toolbar"
+  >
     <div
       class="rules-tabs"
       role="tablist"
@@ -138,8 +161,8 @@
       </a-button>
       <a-button
         type="primary"
-        :loading="tableLoading"
-        :disabled="stateChange"
+        :loading="loading"
+        :disabled="stateChange || loading"
         @click="saveConfig"
       >
         {{ $t('actions.save') }}
@@ -147,14 +170,14 @@
     </div>
   </div>
   <a-alert
-    v-if="errorMessage"
+    v-if="sectionReady && errorMessage"
     type="error"
     show-icon
     :message="errorMessage"
     style="margin-bottom: 12px;"
   />
   <a-alert
-    v-if="saveNotice"
+    v-if="sectionReady && saveNotice"
     :type="applyAlertType"
     show-icon
     :message="saveNotice"
@@ -162,7 +185,7 @@
   />
 
   <div
-    v-if="settingsOpen"
+    v-if="sectionReady && settingsOpen"
     class="route-settings"
   >
     <a-form layout="vertical">
@@ -302,7 +325,10 @@
     </a-form>
   </div>
 
-  <div class="rules-search">
+  <div
+    v-if="sectionReady"
+    class="rules-search"
+  >
     <a-input
       v-model:value="search"
       allow-clear
@@ -318,7 +344,10 @@
     </span>
   </div>
 
-  <div class="rules-content">
+  <div
+    v-if="sectionReady"
+    class="rules-content"
+  >
     <template v-if="activeTab === 'rules'">
       <a-table
         :columns="ruleHeaders"
@@ -560,6 +589,7 @@ const normalizeRoute = (value: unknown): RouteBlock => {
 const routeDraft = ref<RouteBlock>(emptyRoute())
 const savedRoute = ref<RouteBlock>(emptyRoute())
 const routeVersion = ref('')
+const sectionReady = computed(() => routeVersion.value !== '')
 const loading = ref(false)
 const errorMessage = ref('')
 const saveNotice = ref('')
@@ -568,12 +598,16 @@ const applyAlertType = computed(() => configSectionApplyAlertType(applyResult.va
 const actionMenu = ref(false)
 const activeTab = ref<'rules' | 'rulesets'>('rules')
 const settingsOpen = ref(false)
+let loadSeq = 0
 
 const loadRouteSection = async () => {
+  if (loading.value) return
+  const seq = ++loadSeq
   loading.value = true
   errorMessage.value = ''
   try {
     const msg = await getConfigSection<unknown>('route')
+    if (seq !== loadSeq) return
     if (!msg.success || !msg.obj) {
       errorMessage.value = msg.msg || i18n.global.t('failed')
       push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
@@ -583,8 +617,10 @@ const loadRouteSection = async () => {
     routeDraft.value = cloneConfigSectionValue(loaded, emptyRoute())
     savedRoute.value = cloneConfigSectionValue(loaded, emptyRoute())
     routeVersion.value = msg.obj.version
+    saveNotice.value = ''
+    applyResult.value = undefined
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -597,6 +633,7 @@ const route = computed((): RouteBlock => routeDraft.value)
 const routeMark = computed({
   get() { return route.value.default_mark ?? 0 },
   set(v: number | null) {
+    if (!sectionReady.value) return
     if (v && v > 0) route.value.default_mark = v
     else delete route.value.default_mark
   }
@@ -605,21 +642,25 @@ const routeMark = computed({
 const stateChange = computed(() => FindDiff.deepCompare(routeDraft.value, savedRoute.value))
 
 const saveConfig = async () => {
-  if (loading.value) return
+  if (loading.value || !sectionReady.value) return
   loading.value = true
   errorMessage.value = ''
   saveNotice.value = ''
   applyResult.value = undefined
+  const requestedDraft = cloneConfigSectionValue(routeDraft.value, emptyRoute())
   try {
-    const msg = await saveConfigSection('route', cloneConfigSectionValue(routeDraft.value, emptyRoute()), routeVersion.value)
+    const msg = await saveConfigSection('route', requestedDraft, routeVersion.value)
     if (!msg.success || !msg.obj) {
       errorMessage.value = msg.msg || i18n.global.t('failed')
       push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
       return
     }
     const saved = normalizeRoute(msg.obj.value)
-    routeDraft.value = cloneConfigSectionValue(saved, emptyRoute())
+    const editedDuringSave = !FindDiff.deepCompare(routeDraft.value, requestedDraft)
     savedRoute.value = cloneConfigSectionValue(saved, emptyRoute())
+    if (!editedDuringSave) {
+      routeDraft.value = cloneConfigSectionValue(saved, emptyRoute())
+    }
     routeVersion.value = msg.obj.version
     applyResult.value = msg.obj.apply
     saveNotice.value = configSectionApplyNotice(msg.obj.apply, (key: string) => i18n.global.t(key))
@@ -765,35 +806,46 @@ const inboundTags = computed((): string[] => [
 
 const ruleModal = ref({ visible: false, index: -1, data: "" })
 const showRuleModal = (index: number) => {
+  if (!sectionReady.value) return
   ruleModal.value.index = index
   ruleModal.value.data = index == -1 ? '' : JSON.stringify(rules.value[index])
   ruleModal.value.visible = true
 }
 const closeRuleModal = () => { ruleModal.value.visible = false }
 const saveRuleModal = (data:RuleEntry) => {
+  if (!sectionReady.value) return
   if (ruleModal.value.index == -1) rules.value.push(data)
   else rules.value[ruleModal.value.index] = data
   ruleModal.value.visible = false
 }
-const delRule = (index: number) => { rules.value.splice(index, 1) }
+const delRule = (index: number) => {
+  if (!sectionReady.value) return
+  rules.value.splice(index, 1)
+}
 
 const rulesetModal = ref({ visible: false, index: -1, data: "" })
 const showRulesetModal = (index: number) => {
+  if (!sectionReady.value) return
   rulesetModal.value.index = index
   rulesetModal.value.data = index == -1 ? '' : JSON.stringify(rulesets.value[index])
   rulesetModal.value.visible = true
 }
 const closeRulesetModal = () => { rulesetModal.value.visible = false }
 const saveRulesetModal = (data:ruleset) => {
+  if (!sectionReady.value) return
   if (rulesetModal.value.index == -1) rulesets.value.push(data)
   else rulesets.value[rulesetModal.value.index] = data
   rulesetModal.value.visible = false
 }
-const delRuleset = (index: number) => { rulesets.value.splice(index, 1) }
+const delRuleset = (index: number) => {
+  if (!sectionReady.value) return
+  rulesets.value.splice(index, 1)
+}
 
 // Dragging is mouse-only: HTML5 drag and drop never starts from a touch in
 // most mobile browsers, so the buttons are the way to reorder there (#1283).
 const moveRule = (index: number, delta: number) => {
+  if (!sectionReady.value) return
   const target = index + delta
   if (target < 0 || target >= rules.value.length) return
   const [item] = rules.value.splice(index, 1)
@@ -803,6 +855,7 @@ const moveRule = (index: number, delta: number) => {
 const draggedItemIndex = ref<number | null>(null)
 const onDragStart = (index: number) => { draggedItemIndex.value = index }
 const onDrop = (index: number) => {
+  if (!sectionReady.value) return
   if (draggedItemIndex.value !== null) {
     const draggedItem = rules.value[draggedItemIndex.value]
     rules.value.splice(draggedItemIndex.value, 1)
@@ -825,6 +878,7 @@ function ruleRowProps(record: RuleRow) {
 const importRulesModal = ref({ visible: false })
 
 function showImportRule() {
+  if (!sectionReady.value) return
   importRulesModal.value.visible = true
 }
 
@@ -833,6 +887,7 @@ function closeImportRule() {
 }
 
 function saveImportRule(block: ImportedRouteBlock, mode: 'merge' | 'replace', applyFinal: boolean) {
+  if (!sectionReady.value) return
   if (mode === 'replace') {
     route.value.rules = block.rules ?? []
     route.value.rule_set = block.rule_set ?? []
@@ -852,6 +907,7 @@ function saveImportRule(block: ImportedRouteBlock, mode: 'merge' | 'replace', ap
 const importRulesetsModal = ref({ visible: false })
 
 function showImportRulesets() {
+  if (!sectionReady.value) return
   importRulesetsModal.value.visible = true
 }
 
@@ -860,6 +916,7 @@ function closeImportRulesets() {
 }
 
 function saveImportRulesets(items: ruleset[]) {
+  if (!sectionReady.value) return
   rulesets.value.push(...items)
   importRulesetsModal.value.visible = false
 }
@@ -867,6 +924,7 @@ function saveImportRulesets(items: ruleset[]) {
 const presetRulesetsModal = ref({ visible: false })
 
 function savePresetRulesets(items: ruleset[], rule: RuleEntry | null) {
+  if (!sectionReady.value) return
   rulesets.value.push(...items)
   if (rule) rules.value.push(rule)
   presetRulesetsModal.value.visible = false
