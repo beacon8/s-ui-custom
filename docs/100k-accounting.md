@@ -774,3 +774,59 @@ SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./se
 - 未逐一故障注入真实握手成功回调/TLS spoof/kickWriteHandshake 早失败分支（只读核对并实跑拨号早错）；若 base 未来早返回而不调用 onClose，租约保留并超时失败，不假释放。
 - UDP 私有实证仅本机回环 UDP echo 单流 + 测试包装屏障；未覆盖 QUIC/Hysteria/TUIC/AnyTLS/UDP 大规模并发/真实丢包/多租户限速；批路径覆盖匿名无 rate 包装的 `TransferBatch`，不等同于命名用户经 ratePacketConn 可达；需上游双向完成契约后方可考虑正式 packet 排空。
 - 后续生产接线需另行授权：旧 tracker seal→原 `Core.Stop`→有界可重试 drain（超时保留旧 tracker/pending，不启动新消费者）→旧 tracker 最后单次 durable 结算/ACK→再启用新实例；`CronJob.Stop` 等待运行 job context、单消费者切换、恢复/导入/维护阻断与在线清尾需统一门禁；本单完成且未启用。
+
+
+## 18. 06C2 旧 tracker 持久尾量结算入口（不接生产消费者/停核调度）
+
+### 18.1 起点与写区
+
+- 起点：`bc7e9cb08ecd4e81421749d7959dc53ef425301b`（干净工作树，分支 `beacon8/sui100k-accounting`）；本单无新合并、未合任何其他 SHA、未切分支/改历史。
+- 仅改允许文件：`service/traffic_accounting_cycle.go`（新增显式末尾结算入口与结果类型）、新增 `service/traffic_accounting_final_test.go`、本文件。`service/traffic_accounting.go` 的既有 `runTrafficBoundaryLocked` 等边界无需改动，直接复用；未改 `core/`、`Stop`、`app`、`cron`、生产消费者、reset 调用方、schema、spool 32 MiB 上限、依赖或上游。`tmp/06c2-stop`、`tmp/06c2-drain`、`tmp/06c2-packet` 原诊断保留未动。
+
+### 18.2 显式入口语义
+
+```go
+type TrafficAccountingFinalSettlementResult struct {
+    Succeeded   bool
+    Sampled     bool
+    Sample      TrafficAccountingSampleResult
+    Settlements []TrafficAccountingSettlementResult
+    Drain       core.TrafficDrainStatus
+}
+func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions) (TrafficAccountingFinalSettlementResult, error)
+```
+
+- **调用方前置条件**：生命周期持有者保留同一旧 tracker，调用前已 `SealTrafficDrain`、真实 `Core.Stop()` 成功且旧实例已脱离。入口不接收/不启动/不停止 Core，不能自行验证或冒称核已停；测试在 `Core.Stop()` 后单独断言 `GetInstance()==nil`/`IsRunning()==false`，入口调用后再次断言仍保持停止，未重启/重连。
+- **拒绝条件（无采样、无 ACK、无 retire、无在线投影）**：`a==nil`、`tracker==nil`、`ctx==nil`、`db==nil`、未 seal（`core.ErrTrafficDrainNotSealed`）、等待取消/超时（`context.Canceled`/`DeadlineExceeded`）、未交接（`Unhanded` 未清空而超时）、不可证明（`core.ErrTrafficDrainUnprovable`）、packet（`core.ErrTrafficDrainPacketUnsupported`）均在取得任何 spool/DB 锁或写入前返回；`result.Succeeded/Sampled/Settlements` 保持空/失败态，checkpoint、usage、history、ledger、quarantine/block 与在线哨兵均不变。`db==nil` 在 Wait 前以 `ErrTrafficDatabaseUnavailable` 拒绝。
+- **先等待、不持锁**：入口先调用 `tracker.WaitTrafficDrain(ctx)`；等待期间不持有 `trafficAccountingResetMu`、`opMu`、spool flock 或 DB 连接。测试用可控 manual context 在进入 Wait 后探测 `trafficAccountingResetMu.TryLock`、`acc.opMu.TryLock` 与 `acc.lockOp()` 均可立即取得并释放；释放屏障后才 retry 成功。调用方必须提供有界可取消 ctx；`trafficAccountingResetMu`/`opMu`/spool flock 的互斥等待本身不能被 ctx 打断，不能宣称为其提供硬 deadline；DB 操作全部通过 `db.WithContext(ctx)`，DB 取消测试在提交前注入 `context.Canceled` 得 `ErrTrafficCommitUncertain + context.Canceled`。
+- **边界与结算复用**：drain 干净后按既有锁序取得 `trafficAccountingResetMu`，仅调用 `a.runTrafficBoundaryLocked(tracker, db.WithContext(ctx), opts, nil)`（内部 `opMu → flock → DB`，`observe=nil`）；不调用 `RunTrafficCycle`、不发布旧在线标签、不构造假 reset、不使用第二结算管线。该 pipeline 先结清已有落盘条目与已验证 ACK-lost pending，再落盘/结清旧 tracker 的内存 pending，最后对旧 tracker 只取一次新采样切点并结清；最终校验 ledger 目标与锚点、要求 pending 清空。入口另核对 `tailSample.Instance` 等于调用前旧 tracker 的不可变 instance id，并再次确认无 pending。
+- **失败/退役/重复调用**：任何阶段失败都返回已提交的 `Settlements`/`Sample` 进度（若已产生）并保留可重试的磁盘/pending/ledger 状态；本入口从不调用 retire（checkpoint 保持 `active`，旧实例不退役），未知提交时由重试的 checkpoint 证明后再 ACK/移除，绝不盲退役。重复成功调用会推进到一个新的**空批 ID/摘要**的 checkpoint（每次 `ReadTrafficBatch` 使用新 batch id），但 `usage/history` 不增加字节，不把空批新 ID 误判为业务重复；旧批 ACK 仍被拒绝。
+
+### 18.3 双库真实验证（SQLite + PG17，`-race -v -count=1`）
+
+- 环境：`umask 077`；SQLite 临时目录 + 私有 PG17 17.10 集群 `tmp/06c2-final-pg17`（`initdb -E UTF8 --locale=C`，端口 55471，`listen_addresses=''`，仅 Unix socket `tmp/06c2-final-pg17/sock`，测试结束已停止）；`LC_ALL=C LANG=C`；`SUI_TEST_PG_DSN=postgres://yuzai@localhost:55471/postgres?host=$PWD/tmp/06c2-final-pg17/sock&sslmode=disable`；随机本机回环，无现场/2095/真实凭据/其他工作树。
+- 唯一正式定向命令与日志（`tmp/06c2-final/logs/final-targeted-race.log`）：
+  `go test -race -v -count=1 ./service -run '^TestTrafficAccountingFinalSettlement'`
+  → **11 个顶层测试双后端全 PASS**（每个顶层均含 `sqlite` 与 `postgres` 子项，共 22 项业务后端通过及 7 项拒绝子项×2），无 DATA RACE；`ok github.com/alireza0/s-ui/service 12.304s`。`go build ./...` rc=0、`git diff --check` rc=0（`tmp/06c2-final/logs/final-build.log`、`final-diff-check.log`）。未跑整包/容量/前端/Linux/发行构建。
+- 各项真实行为（全部使用真实 Core、真实 `ConfigService.Save` 身份/21 表、真实 VLESS TCP/smux client/server、echo 回环、真实 tracker 计数/usage/history/ledger/checkpoint；无手工构造 batch）：
+  1. `RealVlesTcpBothBackends` / `RealVlesSmuxBothBackends`：先以真实流量产生并提交已有批 A（3/4），再产生未采样尾量 B（累计 6/8）；`SealTrafficDrain → 真实 Core.Stop（含脱离断言）→ RunTrafficFinalSettlement`。结果 `Succeeded=true/Sampled=true`，`Sample.Instance==旧实例`、`BatchID>A`，单条尾批 settlement ACKed；usage/history 均 6/8；DB checkpoint 从 A 推进到 B 且 `active`（无 retire）；ledger target/anchor/instance 指向 B 且 `Retired=false`；spool/pending 清空；重复 ACK 拒绝；旧在线哨兵保持 `final-sentinel-*` 未被旧标签覆盖；入口与重试后 Core 仍 stopped。再次调用生成新空尾批 ID（`final_batch > existing_batch`、`repeated_empty_batch > final_batch`，摘要不同）、0 历史行、usage/history 仍 6/8，ledger/checkpoint 推进到新空批、无业务重复、重复 ACK 拒绝。日志 `FINAL_REAL_VLESS ... usage=6/8 history=6/8 online_sentinel_preserved=true no_retire=true`（SQLite/PG 各一）。
+  2. `WaitCancelRetryBothBackends`：真实生产 Core 下用测试内屏障连接经真实 Router/tracker/ConnectionManager/direct 路径延迟下载计数，真实 Stop 返回且 sessions=0 后仍 `InFlightTCP=1`、用户 1/0；取消 ctx 与 40ms 超时 ctx 均在 Wait 处拒绝且无采样/ACK/DB/ledger/online 变化；manual context 证明 Wait 期间未持 resetMu/opMu/spool flock；释放屏障后 retry 成功，`CompletedTCP=1`，单尾批 3/4、usage/history 3/4、ACK/no tail、在线哨兵不变、原 onClose 一次。日志 `FINAL_WAIT_RETRY canceled_no_work=true timed_out_no_work=true locks_free_during_wait=true ... completed_tcp=1`。
+  3. `RejectionsBothBackends`：`nil_tracker`、`nil_context`、`nil_db`、`unsealed`、`unhanded_timeout`、`unprovable_closed`、`packet_unsupported` 全部拒绝，断言无 spool/quarantine/ledger/DB usage/stats/checkpoint、无 pending、无 ACK、无在线变化；unhanded 超时保留 `Unhanded=1`，unprovable 关闭得 `UnprovableClosed=1`，packet 得 `PacketUnsupported=1`。
+  4. `MemoryPendingBothBackends`：真实流量 3/4、seal/Stop 后注入首写盘失败 `trafficAccountingSpoolWriteHook`：入口返回 sentinel，无 settled/sampled、spool0、DB0、checkpoint 仅可为零水位且未推进/未退役、tracker 内存 pending A 保留、在线哨兵不变；解除 hook 后 retry 结清 A 并生成空尾批（两 settlements，usage/history 3/4），无重复计数、ledger/checkpoint 推进、ACK/no tail、在线哨兵不变。
+  5. `PostCommitACKLossBothBackends`：先真实 `Sample` 落盘批 A，再产生尾量 B；seal/Stop 后注入 `trafficAccountingAfterCommitHook` 失败：提交已发生但入口报错、`Sampled=false/Settlements` 空、spool 仍 1、pending A 保留、DB usage/history 已 3/4/checkpoint A；解除 hook retry 以 `AlreadyCommitted=true` 证明确已提交并 ACK/移除 A（不重计历史/用量），再取尾 B 结清，最终 usage/history 6/8、checkpoint/ledger 到 B、spool/pending 清空、ACK/no tail、在线哨兵不变。
+  6. `PartialProgressBothBackends`：已有落盘批 A，尾量 B；seal/Stop 后注入仅对 B 生效的 `trafficAccountingAfterApplyHook` 失败：首段 A 已 ACK/提交并出现在返回 `Settlements`（usage/history 3/4、checkpoint A），B 回滚且盘/pending 保留（`Sampled=true`、返回 B sample，无 B settlement）；retry 结清 pending B + 空尾批，usage/history 6/8、checkpoint 推进、spool/pending 清空、无重复 A/在线哨兵不变。
+  7. `TargetMismatchBothBackends`：真实 A 已结算后，seal/Stop，改用另一正式 21 表数据库调用入口：因 ledger 目标不符返回 `ErrTrafficTargetMismatch`，无 sample/ack/retire/online 变化；原 DB 3/4、checkpoint A、ledger anchor A 不变，另一 DB 三表全 0；改回原属 DB 重试成功结清保留的尾批与空尾，usage/history 6/8、checkpoint/ledger 推进、无重复。
+  8. `HistoryDisabledBothBackends`：真实流量 3/4，`EnableTraffic=false` 尾结算成功：usage 3/4、history/stats 0 行、`EnableTraffic=false/HistoryRows=0`、checkpoint/ledger 推进、ACK/no tail、在线哨兵不变、无 retire。
+  9. `RestoredSnapshotBothBackends`：真实 A 提交后 `database.BuildBackup/InspectBackup` 生成 `s-ui-21` 包，B 提交，C 真实采样落盘后 seal/Stop，真实 `RestoreBackupConfirmed` 回退到 A 水位；入口拒绝并隔离 C（`TrafficQuarantineError.reason=restored_snapshot`、`ErrTrafficRestoredSnapshot`、spool 0/quarantine 1、ledger `BlockedReason=restored_snapshot`、pending C 保留、DB 保持 A 的 3/4/checkpoint A、在线哨兵不变、无退役）；重试立即被 `ErrTrafficNeedsReconciliation` 拒绝且不再改 DB/在线。
+  10. `DBCancelRetryBothBackends`：seal/Stop 后真实流量 3/4，在 `BeforeCommitHook` 取消传入 ctx：入口返回 `ErrTrafficCommitUncertain + context.Canceled`，尾 sample 已生成但 DB 0/0/无推进、spool1/pending 保留、在线哨兵不变；fresh ctx retry 结清 pending + 空尾批，usage/history 3/4、checkpoint/ledger 推进、spool/pending 清空、ACK/no tail、无退役。
+
+### 18.4 生产锁序、可挂接位置与边界
+
+- 本入口仅完成“旧 tracker 已 seal 且真实 Core.Stop 成功/脱离之后”的服务层持久尾结算；**未接** `Core.Stop`/`core/main.go`、`ConfigService.SetMaintenance`/`StartCore`、`CronJob.Stop`、`StatsJob` 单消费者、reset 调用方或恢复/导入编排，不改变任何生产默认生命周期。生产锁序仍应是：外层生命周期/恢复总门（关闭新周期与 reset 准入并等待当前执行者退出）→ 保留同一旧 tracker、先 seal → 真实停核并确认成功/脱离 → 有界 `RunTrafficFinalSettlement`（内部 `trafficAccountingResetMu → opMu → flock → DB`）→ 成功后才由外层决定退役/启动新实例；失败/取消必须保留旧 sealed tracker 与 pending，重试或进入明确 reconciliation，不得在未知提交上盲退役。调用入口时外层不得持有 `trafficAccountingResetMu`/`opMu`/spool flock/未提交 DB 事务，否则 Wait 或边界锁序冲突。
+- 可挂接位置（后续授权再做）：生命周期持有旧 `Box`/`SessionTracker` 的停核/替换/维护关闭/恢复前阻断编排点，在关闭调度准入并 join 完在途周期/重置任务后、`Core.Stop()` 成功之后调用本入口；随后才启动新核/消费者。`CronJob.Stop` 需等待 cron 返回的 job context、`StatsJob` 需真正切单消费者后再接，当前保持未接。
+- UDP/特殊 handler 边界未变：§17.4 已证明 packet 首方向 `onClose` 可在末计数前触发，本入口对 packet/unprovable/unhanded 明确拒绝，绝不把 TCP 等待通过当作完整生产验收；`ConnectionHandler`/不透明包装绕过 manager 仍靠 core 原语保守失败。未新增 packet 方案、依赖或上游修改。
+
+### 18.5 未测/边界
+
+- 仅运行受影响定向双库 `-race`（本文件 11 组）及必要 `go build ./...`/`git diff --check`；未重跑 `./service` 整包、`./core`、`./database`、容量、前端、Linux 发行构建。未做真实生产锁/调度接线，不宣称 Stop 尾量已在生产自动结清。
+- ctx 可取消等待与 DB 操作；`trafficAccountingResetMu.Lock`、`opMu.Lock`、spool `flock` 及本地文件 IO 仍不可被 ctx 中断；未测试驱动忽略 ctx/进程强杀或跨主机恢复；手工屏障测试为测试内连接包装经真实 Router/tracker/manager 路径，不等同 VLESS 真实线上延迟；VLESS TCP/smux 主测试为真实 Core/client/echo 无屏障。PG17 为本机隔离 Unix socket 单机验证，非高可用/故障切换。
