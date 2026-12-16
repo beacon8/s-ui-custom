@@ -259,6 +259,13 @@ func (s *ConfigService) StartCore() error {
 // bypassCooldown is set for operator actions, so a recent failure cannot make
 // a button press silently do nothing.
 func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
+	// An explicit stop/settlement marker from the current core lifecycle blocks
+	// every new generation until the original holder settles the same target
+	// and ledger. With no marker this check is a no-op and the default path is
+	// unchanged.
+	if err := trafficCycleStartBlockedError(); err != nil {
+		return err
+	}
 	// Re-checked under the lock: maintenance can be switched on while this
 	// goroutine was waiting.
 	if s.inMaintenance() {
@@ -340,6 +347,9 @@ func (s *ConfigService) RestartCore() error {
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 
+	if err := trafficCycleStartBlockedError(); err != nil {
+		return err
+	}
 	if s.inMaintenance() {
 		return common.NewError("core is stopped for maintenance")
 	}
@@ -355,6 +365,9 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 	}
 	defer lifecycleMu.Unlock()
 
+	if err := trafficCycleStartBlockedError(); err != nil {
+		return err
+	}
 	if s.inMaintenance() {
 		// The config is saved either way; it takes effect when the core is
 		// started again.
@@ -444,6 +457,13 @@ func (s *ConfigService) SetMaintenance(enabled bool) error {
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 
+	if !enabled {
+		// Reject before writing maintenance=false so a blocked start does not
+		// mutate the persisted setting or claim the core came back.
+		if err := trafficCycleStartBlockedError(); err != nil {
+			return err
+		}
+	}
 	if err := s.SettingService.SetMaintenance(enabled); err != nil {
 		return err
 	}

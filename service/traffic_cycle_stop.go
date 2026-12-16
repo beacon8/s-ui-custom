@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
@@ -27,8 +28,13 @@ type TrafficCycleStopResult struct {
 	Final     TrafficAccountingFinalSettlementResult
 }
 
-type trafficCycleStopPending struct {
-	box            *core.Box
+// trafficCycleStopBlockState is an immutable snapshot published through
+// trafficCycleStopBlock. Writes happen only while holding lifecycleMu; readers
+// may atomically load it for lock-free start/apply rejection. Only an explicit
+// StopCoreAndSettle on the same holder, target and ledger can clear it.
+type trafficCycleStopBlockState struct {
+	core           *core.Core
+	owner          *ConfigTrafficCycleLifecycle
 	tracker        *core.SessionTracker
 	db             *gorm.DB
 	targetIdentity string
@@ -36,6 +42,34 @@ type trafficCycleStopPending struct {
 	accounting     *TrafficAccounting
 	stopConfirmed  bool
 	stopErr        error
+}
+
+// trafficCycleStopBlock is scoped to the core.Core instance that owned the
+// old generation (the same lifecycle corePtr in production). The default
+// zero/nil value leaves all existing start/restart behavior unchanged.
+var trafficCycleStopBlock atomic.Pointer[trafficCycleStopBlockState]
+
+func trafficCycleStopBlockedForCurrentCore() *trafficCycleStopBlockState {
+	block := trafficCycleStopBlock.Load()
+	if block == nil || corePtr == nil || block.core != corePtr {
+		return nil
+	}
+	return block
+}
+
+// trafficCycleStartBlockedError rejects a new core generation, takeover or
+// core-apply restart while the current core lifecycle has an unresolved old
+// stop settlement. It performs only an atomic load and never acquires a lock.
+func trafficCycleStartBlockedError() error {
+	block := trafficCycleStopBlockedForCurrentCore()
+	if block == nil {
+		return nil
+	}
+	state := "final settlement pending"
+	if !block.stopConfirmed {
+		state = "stop result unconfirmed"
+	}
+	return fmt.Errorf("%w: old traffic stop settlement (%s, instance %s) is unresolved; only the original holder may complete it against the same target and ledger", ErrTrafficCycleLifecycleUnproven, state, block.instance)
 }
 
 func (l *ConfigTrafficCycleLifecycle) validateStopTargetLocked(db *gorm.DB, expectedIdentity, label string) error {
@@ -60,6 +94,14 @@ func (l *ConfigTrafficCycleLifecycle) stopCoreLockedForTrafficCycle() error {
 	return l.configService.stopCoreLocked()
 }
 
+func (l *ConfigTrafficCycleLifecycle) publishStopBlock(block *trafficCycleStopBlockState, stopConfirmed bool, stopErr error) *trafficCycleStopBlockState {
+	next := *block
+	next.stopConfirmed = stopConfirmed
+	next.stopErr = stopErr
+	trafficCycleStopBlock.Store(&next)
+	return &next
+}
+
 // StopCoreAndSettle seals the current active tracker, performs the real
 // ConfigService.stopCoreLocked stop while holding the existing lifecycleMu
 // (the caller must already have blocked new starts, stopped the scheduler and
@@ -67,14 +109,15 @@ func (l *ConfigTrafficCycleLifecycle) stopCoreLockedForTrafficCycle() error {
 // the existing bounded RunTrafficFinalSettlement on the same released old
 // tracker, database handle, target identity and accounting ledger.
 //
-// It never calls a public locking ConfigService method recursively, manually
-// clears counters, fakes drain completion or falls back to SaveStats. On
-// settlement failure (or cancellation after a confirmed stop), the sealed old
-// tracker/ledger/target credentials are retained for a retry through this same
-// method; any changed database/target, different accounting ledger, or active
-// new core generation is refused before settlement so an old callback cannot
-// charge or acknowledge a new generation. An unconfirmed stop result never
-// proceeds to settlement and is retained as blocked state.
+// Before setting SealTrafficDrain it publishes a core-lifecycle-scoped
+// unresolved marker. The marker stays active after stop failure, unconfirmed
+// detach, tail timeout/failure or unknown residual state, blocking all core
+// start/restart/apply entry points and bypass takeover even from another
+// ConfigService or lifecycle adapter. Only a successful settlement through this
+// same holder/lifecycle with the same accounting ledger and target clears it;
+// there is no timed expiry or force-clear path. It never calls a public locking
+// ConfigService method recursively, manually clears counters, fakes drain
+// completion or falls back to SaveStats.
 func (l *ConfigTrafficCycleLifecycle) StopCoreAndSettle(ctx context.Context, accounting *TrafficAccounting, opts TrafficAccountingSampleOptions) (TrafficCycleStopResult, error) {
 	var result TrafficCycleStopResult
 	if l == nil || l.configService == nil || l.boundDB == nil {
@@ -97,20 +140,23 @@ func (l *ConfigTrafficCycleLifecycle) StopCoreAndSettle(ctx context.Context, acc
 	}
 	defer lifecycleMu.Unlock()
 
-	if pending := l.pendingStop; pending != nil {
-		result.Instance = pending.instance
-		result.Stopped = pending.stopConfirmed
-		if !pending.stopConfirmed {
-			stopErr := pending.stopErr
+	if block := trafficCycleStopBlock.Load(); block != nil && block.core == corePtr {
+		if block.owner != l {
+			return result, fmt.Errorf("%w: old stop settlement for instance %s belongs to another lifecycle holder; refusing bypass or takeover", ErrTrafficCycleLifecycleUnproven, block.instance)
+		}
+		result.Instance = block.instance
+		result.Stopped = block.stopConfirmed
+		if !block.stopConfirmed {
+			stopErr := block.stopErr
 			if stopErr == nil {
 				stopErr = errors.New("core stop result unconfirmed")
 			}
 			return result, fmt.Errorf("%w: core stop result unconfirmed; refusing final settlement: %w", ErrTrafficCycleLifecycleUnproven, stopErr)
 		}
-		if pending.accounting != accounting {
+		if block.accounting != accounting {
 			return result, fmt.Errorf("%w: pending stop must reuse the same traffic accounting ledger", ErrTrafficCycleLifecycleUnproven)
 		}
-		if err := l.validateStopTargetLocked(pending.db, pending.targetIdentity, "pending stop"); err != nil {
+		if err := l.validateStopTargetLocked(block.db, block.targetIdentity, "pending stop"); err != nil {
 			return result, err
 		}
 		if corePtr == nil || corePtr.IsRunning() || corePtr.GetInstance() != nil {
@@ -119,13 +165,13 @@ func (l *ConfigTrafficCycleLifecycle) StopCoreAndSettle(ctx context.Context, acc
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		final, err := accounting.RunTrafficFinalSettlement(ctx, pending.tracker, pending.db, opts)
+		final, err := accounting.RunTrafficFinalSettlement(ctx, block.tracker, block.db, opts)
 		result.Final = final
 		if err != nil {
 			return result, err
 		}
 		result.Succeeded = true
-		l.pendingStop = nil
+		trafficCycleStopBlock.CompareAndSwap(block, nil)
 		return result, nil
 	}
 
@@ -149,32 +195,31 @@ func (l *ConfigTrafficCycleLifecycle) StopCoreAndSettle(ctx context.Context, acc
 		return result, err
 	}
 
-	// Seal before the real stop; the post-stop final settlement waits for the
-	// real drain result and refuses unhanded/in-flight/unprovable/UDP paths.
-	tracker.SealTrafficDrain()
-	pending := &trafficCycleStopPending{
-		box:            box,
+	block := l.publishStopBlock(&trafficCycleStopBlockState{
+		core:           coreInstance,
+		owner:          l,
 		tracker:        tracker,
 		db:             l.boundDB,
 		targetIdentity: l.boundIdentity,
 		instance:       instance,
 		accounting:     accounting,
-	}
-	l.pendingStop = pending
+	}, false, nil)
+	// Seal before the real stop; the post-stop final settlement waits for the
+	// real drain result and refuses unhanded/in-flight/unprovable/UDP paths.
+	tracker.SealTrafficDrain()
 	if err := l.stopCoreLockedForTrafficCycle(); err != nil {
-		pending.stopErr = err
-		pending.stopConfirmed = false
+		l.publishStopBlock(block, false, err)
 		result.Instance = instance
 		result.Stopped = false
 		return result, fmt.Errorf("%w: core stop failed or result uncertain; final settlement not attempted: %w", ErrTrafficCycleLifecycleUnproven, err)
 	}
 	if corePtr == nil || corePtr.IsRunning() || corePtr.GetInstance() != nil {
-		pending.stopErr = errors.New("old core instance not detached after stop")
-		pending.stopConfirmed = false
+		detachErr := errors.New("old core instance not detached after stop")
+		l.publishStopBlock(block, false, detachErr)
 		result.Instance = instance
 		return result, fmt.Errorf("%w: core stop did not detach old instance; final settlement not attempted", ErrTrafficCycleLifecycleUnproven)
 	}
-	pending.stopConfirmed = true
+	block = l.publishStopBlock(block, true, nil)
 	result.Stopped = true
 	result.Instance = instance
 	if err := ctx.Err(); err != nil {
@@ -186,6 +231,6 @@ func (l *ConfigTrafficCycleLifecycle) StopCoreAndSettle(ctx context.Context, acc
 		return result, err
 	}
 	result.Succeeded = true
-	l.pendingStop = nil
+	trafficCycleStopBlock.CompareAndSwap(block, nil)
 	return result, nil
 }

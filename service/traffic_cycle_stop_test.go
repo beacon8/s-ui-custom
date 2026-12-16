@@ -96,35 +96,36 @@ func TestTrafficCycleStopSettlesResidualOnceAndRetriesAfterFailureBothBackends(t
 		cycleRequireUsage(t, db, row.Id, 3, 4, "wrong ledger refusal")
 		lifecycleRequireLockFree(t, "after wrong ledger refusal")
 
-		// Starting a new generation while the old stop settlement is pending
-		// must be refused without stopping the new core or charging either.
-		if err := (&ConfigService{}).StartCore(); err != nil {
-			t.Fatalf("StartCore new generation: %v", err)
+		// Actual cross-instance start and another lifecycle adapter cannot
+		// start a new generation or bypass the original holder while pending.
+		if err := (&ConfigService{}).StartCore(); !errors.Is(err, ErrTrafficCycleLifecycleUnproven) {
+			t.Fatalf("StartCore new generation err=%v, want blocked", err)
 		}
-		newTracker := corePtr.GetInstance().SessionTracker()
-		if newTracker == nil || newTracker == tracker {
-			t.Fatal("restart did not create a distinct new tracker generation")
+		if corePtr.IsRunning() || corePtr.GetInstance() != nil {
+			t.Fatal("blocked StartCore created a new core generation")
 		}
 		if _, err := lifecycle.AcquireTrafficCycleTarget(); !errors.Is(err, ErrTrafficCycleLifecycleUnproven) {
 			t.Fatalf("new cycle acquisition while stop pending err=%v", err)
 		}
 		lifecycleRequireLockFree(t, "after pending stop cycle refusal")
-		newCtx, newCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		newGenResult, newGenErr := lifecycle.StopCoreAndSettle(newCtx, acc, opts)
-		newCancel()
-		if !errors.Is(newGenErr, ErrTrafficCycleLifecycleUnproven) || !newGenResult.Stopped || newGenResult.Succeeded {
-			t.Fatalf("new generation stop result=%+v err=%v", newGenResult, newGenErr)
+		otherLifecycle, err := NewConfigTrafficCycleLifecycle(&ConfigService{})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !corePtr.IsRunning() || corePtr.GetInstance() == nil || newTracker.TrafficDrainStatus().Sealed {
-			t.Fatalf("old stop callback touched new generation: running=%v instance=%v sealed=%v", corePtr.IsRunning(), corePtr.GetInstance() != nil, newTracker.TrafficDrainStatus().Sealed)
+		otherCtx, otherCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		otherResult, otherErr := otherLifecycle.StopCoreAndSettle(otherCtx, acc, opts)
+		otherCancel()
+		if !errors.Is(otherErr, ErrTrafficCycleLifecycleUnproven) || otherResult.Succeeded {
+			t.Fatalf("other holder bypass result=%+v err=%v", otherResult, otherErr)
+		}
+		if _, err := otherLifecycle.AcquireTrafficCycleTarget(); !errors.Is(err, ErrTrafficCycleLifecycleUnproven) {
+			t.Fatalf("other adapter Acquire while pending err=%v", err)
 		}
 		if pending, ok := tracker.PendingTrafficBatch(); !ok || pending.ID != pendingBefore.ID {
-			t.Fatalf("old pending changed after new generation refusal: %+v ok=%v", pending, ok)
+			t.Fatalf("other holder changed old pending: %+v ok=%v", pending, ok)
 		}
-		cycleRequireUsage(t, db, row.Id, 3, 4, "new generation refusal")
-		if err := (&ConfigService{}).StopCore(); err != nil {
-			t.Fatalf("StopCore new generation cleanup: %v", err)
-		}
+		cycleRequireUsage(t, db, row.Id, 3, 4, "cross-instance refusal")
+		lifecycleRequireLockFree(t, "after cross-instance refusal")
 
 		// Same old tracker/ledger/target retry after real stop succeeds once.
 		retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -142,6 +143,18 @@ func TestTrafficCycleStopSettlesResidualOnceAndRetriesAfterFailureBothBackends(t
 		cycleRequireNoPending(t, acc, tracker, "retried residual B")
 		finalRequireOnlineSentinel(t, "retried final settlement keeps online sentinel")
 		lifecycleRequireLockFree(t, "after retried final settlement")
+
+		// Successful settlement clears the shared marker, so the normal start
+		// path works again and starts a fresh generation from the same DB.
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("StartCore after successful settlement: %v", err)
+		}
+		if !corePtr.IsRunning() || corePtr.GetInstance() == nil || corePtr.GetInstance().SessionTracker() == tracker {
+			t.Fatal("StartCore after settlement did not create a fresh running generation")
+		}
+		if err := (&ConfigService{}).StopCore(); err != nil {
+			t.Fatalf("StopCore after settlement restart: %v", err)
+		}
 
 		// A repeated call after success must not write or count again.
 		repeatCtx, repeatCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -432,5 +445,305 @@ func TestTrafficCycleStopRejectsUnboundedContextBothBackends(t *testing.T) {
 			lifecycleRequireLockFree(t, tc.name)
 		}
 		t.Logf("STOP_SETTLE_UNBOUNDED_REJECTED nil=true background=true core_kept=true unsealed=true")
+	})
+}
+
+func TestTrafficCycleStopOldCallbackRefusesSimulatedNewGenerationBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		restoreOnline := cyclePreserveOnlineProjection(t)
+		defer restoreOnline()
+		publishOnlineResources(&onlines{})
+
+		const uuid = "f6c2f6c2-06c2-406c-806c-06060606c304"
+		const name = "stop-sim-newgen"
+		db, _, _, tracker, conn, row := finalFixture(t, false, name, uuid)
+		acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lifecycle, err := NewConfigTrafficCycleLifecycle(&ConfigService{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}
+		conn.exchange(t, "a1")
+		cycleWaitTrackerUserBytes(t, tracker, name, 3, 4)
+		finalSetOnlineSentinel()
+
+		sentinel := errors.New("injected old stop final failure")
+		prevApply := trafficAccountingAfterApplyHook
+		t.Cleanup(func() { trafficAccountingAfterApplyHook = prevApply })
+		trafficAccountingAfterApplyHook = func(*trafficSpoolEntry) error { return sentinel }
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		failed, failErr := lifecycle.StopCoreAndSettle(ctx, acc, opts)
+		cancel()
+		trafficAccountingAfterApplyHook = prevApply
+		if !errors.Is(failErr, sentinel) || !failed.Stopped || failed.Succeeded {
+			t.Fatalf("failed old stop result=%+v err=%v", failed, failErr)
+		}
+		pendingBefore, ok := tracker.PendingTrafficBatch()
+		if !ok {
+			t.Fatal("failed old stop lost old pending")
+		}
+		cycleRequireUsage(t, db, row.Id, 0, 0, "failed old stop")
+		cycleRequireHistory(t, db, name, 0, 0, "failed old stop")
+
+		// Isolated simulation of a new generation that already appeared by
+		// bypassing ConfigService.StartCore. The old callback must refuse
+		// without stopping/touching/charging the new tracker.
+		if err := corePtr.Start([]byte(`{"log":{"level":"error"},"inbounds":[],"outbounds":[]}`)); err != nil {
+			t.Fatalf("simulate direct new generation: %v", err)
+		}
+		newTracker := corePtr.GetInstance().SessionTracker()
+		if newTracker == nil || newTracker == tracker {
+			t.Fatal("direct simulated start did not produce a distinct new tracker")
+		}
+		retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		refused, refusedErr := lifecycle.StopCoreAndSettle(retryCtx, acc, opts)
+		retryCancel()
+		if !errors.Is(refusedErr, ErrTrafficCycleLifecycleUnproven) || !refused.Stopped || refused.Succeeded {
+			t.Fatalf("old callback with new gen result=%+v err=%v", refused, refusedErr)
+		}
+		if !corePtr.IsRunning() || corePtr.GetInstance() == nil || corePtr.GetInstance().SessionTracker() != newTracker {
+			t.Fatal("old callback stopped or replaced simulated new generation")
+		}
+		if newTracker.TrafficDrainStatus().Sealed || newTracker.TrafficBatchMode() {
+			t.Fatalf("old callback sealed/consumed new tracker: drain=%+v batchMode=%v", newTracker.TrafficDrainStatus(), newTracker.TrafficBatchMode())
+		}
+		if pending, ok := tracker.PendingTrafficBatch(); !ok || pending.ID != pendingBefore.ID {
+			t.Fatalf("old callback changed old pending: %+v ok=%v", pending, ok)
+		}
+		cycleRequireUsage(t, db, row.Id, 0, 0, "simulated new gen refusal")
+		finalRequireOnlineSentinel(t, "simulated new gen refusal")
+		lifecycleRequireLockFree(t, "after simulated new gen refusal")
+
+		// Remove the simulated generation, then the original holder can retry
+		// same target/ledger and clear the marker via real settlement.
+		if err := corePtr.Stop(); err != nil {
+			t.Fatalf("stop simulated new generation: %v", err)
+		}
+		okCtx, okCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		settled, settledErr := lifecycle.StopCoreAndSettle(okCtx, acc, opts)
+		okCancel()
+		if settledErr != nil || !settled.Stopped || !settled.Succeeded {
+			t.Fatalf("old holder retry result=%+v err=%v", settled, settledErr)
+		}
+		cycleRequireUsage(t, db, row.Id, 3, 4, "old holder retry")
+		cycleRequireHistory(t, db, name, 3, 4, "old holder retry")
+		cycleRequireNoPending(t, acc, tracker, "old holder retry")
+		finalRequireOnlineSentinel(t, "old holder retry")
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("StartCore after old holder cleared marker: %v", err)
+		}
+		if !corePtr.IsRunning() || corePtr.GetInstance() == nil {
+			t.Fatal("StartCore after cleared marker did not run")
+		}
+		if err := (&ConfigService{}).StopCore(); err != nil {
+			t.Fatalf("StopCore cleanup: %v", err)
+		}
+		lifecycleRequireLockFree(t, "after simulated new gen recovery")
+		t.Logf("STOP_SETTLE_OLD_CALLBACK_NEWGEN new_running_preserved=true old_pending_retained=true retry_usage=3/4 marker_cleared=true")
+	})
+}
+
+func TestTrafficCycleStopBlocksStartRestartAndApplyEntriesBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		restoreOnline := cyclePreserveOnlineProjection(t)
+		defer restoreOnline()
+		publishOnlineResources(&onlines{})
+
+		const uuid = "f6c2f6c2-06c2-406c-806c-06060606c305"
+		const name = "stop-block-entries"
+		db, _, _, tracker, conn, row := finalFixture(t, false, name, uuid)
+		acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lifecycle, err := NewConfigTrafficCycleLifecycle(&ConfigService{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}
+		conn.exchange(t, "a1")
+		cycleWaitTrackerUserBytes(t, tracker, name, 3, 4)
+		finalSetOnlineSentinel()
+
+		// Seed a real pending core-apply task to prove blocked publication/retry
+		// neither marks it applied nor mutates its persisted state.
+		baseState, err := loadCoreApplyStateTx(db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyVersion := baseState.Version + 1
+		seeded := baseState
+		seeded.Version = applyVersion
+		seeded.Pending = append(append([]coreApplyTask(nil), baseState.Pending...), coreApplyTask{
+			Version: applyVersion,
+			Req:     CoreApplyRequest{SyncLimits: true},
+		})
+		tx := db.Begin()
+		if tx.Error != nil {
+			t.Fatal(tx.Error)
+		}
+		if err := saveCoreApplyStateTx(tx, seeded); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		handle := CoreApplyHandle{Version: applyVersion}
+
+		sentinel := errors.New("injected blocked-entry final failure")
+		prevApply := trafficAccountingAfterApplyHook
+		t.Cleanup(func() { trafficAccountingAfterApplyHook = prevApply })
+		trafficAccountingAfterApplyHook = func(*trafficSpoolEntry) error { return sentinel }
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		failed, failErr := lifecycle.StopCoreAndSettle(stopCtx, acc, opts)
+		stopCancel()
+		trafficAccountingAfterApplyHook = prevApply
+		if !errors.Is(failErr, sentinel) || !failed.Stopped || failed.Succeeded {
+			t.Fatalf("block setup result=%+v err=%v", failed, failErr)
+		}
+
+		// All existing start/restart paths must refuse, without starting core.
+		if err := (&ConfigService{}).StartCore(); !errors.Is(err, ErrTrafficCycleLifecycleUnproven) {
+			t.Fatalf("StartCore/watchdog path err=%v", err)
+		}
+		lifecycleMu.Lock()
+		directStartErr := (&ConfigService{}).startCoreLocked(false)
+		lifecycleMu.Unlock()
+		if !errors.Is(directStartErr, ErrTrafficCycleLifecycleUnproven) {
+			t.Fatalf("startCoreLocked direct/watchdog/import path err=%v", directStartErr)
+		}
+		if err := (&ConfigService{}).RestartCore(); !errors.Is(err, ErrTrafficCycleLifecycleUnproven) {
+			t.Fatalf("RestartCore err=%v", err)
+		}
+		if err := (&ConfigService{}).restartCoreWithConfig(nil); !errors.Is(err, ErrTrafficCycleLifecycleUnproven) {
+			t.Fatalf("restartCoreWithConfig err=%v", err)
+		}
+		if err := restartCoreFromPrepared(nil); !errors.Is(err, ErrTrafficCycleLifecycleUnproven) {
+			t.Fatalf("restartCoreFromPrepared err=%v", err)
+		}
+		if err := applyPendingCore(); !errors.Is(err, ErrTrafficCycleLifecycleUnproven) {
+			t.Fatalf("applyPendingCore err=%v", err)
+		}
+		if corePtr.IsRunning() || corePtr.GetInstance() != nil {
+			t.Fatal("blocked start/restart entries started core")
+		}
+
+		// PublishCoreApply must return non-applied state and write nothing.
+		published := PublishCoreApply(handle)
+		if published.State == "applied" {
+			t.Fatalf("blocked PublishCoreApply reported applied: %+v", published)
+		}
+		resultOf := CoreApplyResultOf(applyVersion)
+		if resultOf.State == "applied" {
+			t.Fatalf("blocked core apply state marked applied: %+v", resultOf)
+		}
+		retriedResult, retryErr := RetryCoreApply()
+		if !errors.Is(retryErr, ErrTrafficCycleLifecycleUnproven) || retriedResult.State == "applied" {
+			t.Fatalf("blocked RetryCoreApply result=%+v err=%v", retriedResult, retryErr)
+		}
+		afterBlockedState, err := loadCoreApplyStateTx(db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterBlockedState.Applied != baseState.Applied || afterBlockedState.Version != applyVersion {
+			t.Fatalf("blocked apply changed applied/version: got %+v base %+v", afterBlockedState, baseState)
+		}
+		foundPending := false
+		for _, task := range afterBlockedState.Pending {
+			if task.Version == applyVersion {
+				foundPending = true
+				if task.Attempts != 0 || task.LastError != "" {
+					t.Fatalf("blocked apply mutated pending task: %+v", task)
+				}
+			}
+		}
+		if !foundPending {
+			t.Fatalf("blocked apply lost seeded pending task: %+v", afterBlockedState.Pending)
+		}
+		for _, outcome := range afterBlockedState.Outcomes {
+			if outcome.Version == applyVersion && outcome.State == "applied" {
+				t.Fatalf("blocked apply recorded applied outcome: %+v", outcome)
+			}
+		}
+		if corePtr.IsRunning() || corePtr.GetInstance() != nil {
+			t.Fatal("blocked core apply restarted core")
+		}
+
+		// SetMaintenance(false) rejects before writing maintenance=false.
+		if err := (&ConfigService{}).SetMaintenance(true); err != nil {
+			t.Fatalf("SetMaintenance(true) while blocked: %v", err)
+		}
+		if err := (&ConfigService{}).SetMaintenance(false); !errors.Is(err, ErrTrafficCycleLifecycleUnproven) {
+			t.Fatalf("SetMaintenance(false) while blocked err=%v", err)
+		}
+		maintenance, err := (&SettingService{}).GetMaintenance()
+		if err != nil || !maintenance {
+			t.Fatalf("blocked SetMaintenance(false) wrote setting: maintenance=%v err=%v", maintenance, err)
+		}
+		if corePtr.IsRunning() || corePtr.GetInstance() != nil {
+			t.Fatal("blocked SetMaintenance(false) started core")
+		}
+
+		// Same holder/target/ledger settlement clears the marker and normal
+		// start path resumes; no state was poisoned while blocked.
+		settleCtx, settleCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		settled, settleErr := lifecycle.StopCoreAndSettle(settleCtx, acc, opts)
+		settleCancel()
+		if settleErr != nil || !settled.Stopped || !settled.Succeeded {
+			t.Fatalf("same holder settle result=%+v err=%v", settled, settleErr)
+		}
+		cycleRequireUsage(t, db, row.Id, 3, 4, "blocked entries settle")
+		cycleRequireHistory(t, db, name, 3, 4, "blocked entries settle")
+		cycleRequireNoPending(t, acc, tracker, "blocked entries settle")
+		if err := (&ConfigService{}).SetMaintenance(false); err != nil {
+			t.Fatalf("SetMaintenance(false) after settlement: %v", err)
+		}
+		if !corePtr.IsRunning() || corePtr.GetInstance() == nil {
+			t.Fatal("SetMaintenance(false) after settlement did not start core")
+		}
+		if err := (&ConfigService{}).StopCore(); err != nil {
+			t.Fatalf("StopCore cleanup: %v", err)
+		}
+		lifecycleRequireLockFree(t, "after blocked entries recovery")
+		t.Logf("STOP_SETTLE_BLOCK_ENTRIES start_blocked=true watchdog_import_path_blocked=true restart_blocked=true setmaintenance_no_write=true publish_pending_not_applied=true retry_blocked_no_write=true normal_start_after_clear=true")
+	})
+}
+
+func TestTrafficCycleStopDefaultStartPathsCompatibleBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		_, _, _ = setupProductionApplyCore(t, nil)
+		cfg := &ConfigService{}
+		if err := cfg.StopCore(); err != nil {
+			t.Fatalf("default StopCore: %v", err)
+		}
+		if err := cfg.StartCore(); err != nil {
+			t.Fatalf("default StartCore: %v", err)
+		}
+		if !corePtr.IsRunning() || corePtr.GetInstance() == nil {
+			t.Fatal("default StartCore did not run without stop marker")
+		}
+		if err := cfg.RestartCore(); err != nil {
+			t.Fatalf("default RestartCore: %v", err)
+		}
+		if !corePtr.IsRunning() || corePtr.GetInstance() == nil {
+			t.Fatal("default RestartCore did not run without stop marker")
+		}
+		if err := cfg.SetMaintenance(true); err != nil {
+			t.Fatalf("default SetMaintenance(true): %v", err)
+		}
+		if err := cfg.SetMaintenance(false); err != nil {
+			t.Fatalf("default SetMaintenance(false): %v", err)
+		}
+		if !corePtr.IsRunning() || corePtr.GetInstance() == nil {
+			t.Fatal("default SetMaintenance(false) did not run without stop marker")
+		}
+		if err := cfg.StopCore(); err != nil {
+			t.Fatalf("default StopCore cleanup: %v", err)
+		}
+		lifecycleRequireLockFree(t, "after default compatibility")
 	})
 }
