@@ -23,8 +23,21 @@ func setupTrafficAccountingDB(t *testing.T) *gorm.DB {
 		t.Fatalf("InitDB: %v", err)
 	}
 	db := database.GetDB()
-	if err := db.AutoMigrate(&model.TrafficCheckpoint{}); err != nil {
-		t.Fatalf("AutoMigrate traffic_checkpoints: %v", err)
+	if !db.Migrator().HasTable(&model.TrafficCheckpoint{}) {
+		t.Fatal("production InitDB schema is missing traffic_checkpoints")
+	}
+	var tableCount int64
+	if db.Dialector.Name() == "postgres" {
+		if err := db.Raw(`SELECT count(*) FROM pg_tables WHERE schemaname = 'public'`).Scan(&tableCount).Error; err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := db.Raw(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).Scan(&tableCount).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tableCount != 21 {
+		t.Fatalf("production InitDB schema tables = %d, want 21", tableCount)
 	}
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {
