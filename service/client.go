@@ -1514,11 +1514,13 @@ const (
 
 // ScheduledGlobalResetResult reports the outcome of one global reset tick.
 type ScheduledGlobalResetResult struct {
-	State      string
-	Spec       string
-	InvalidErr error
-	NextReset  int64
-	InboundIDs []uint
+	State           string
+	Spec            string
+	InvalidErr      error
+	NextReset       int64
+	InboundIDs      []uint
+	CoreApply       CoreApplyHandle
+	CoreApplyResult CoreApplyResult
 }
 
 // RunScheduledGlobalReset verifies the armed schedule boundary and, when due,
@@ -1586,13 +1588,27 @@ func (s *ClientService) RunScheduledGlobalReset(now time.Time) (ScheduledGlobalR
 	if err := setGlobalResetSettingTx(tx, "globalResetLast", strconv.FormatInt(after, 10), true); err != nil {
 		return fail(clientDBError("scheduled global reset advance boundary", err))
 	}
+	var coreHandle CoreApplyHandle
+	if len(inboundIDs) > 0 {
+		coreHandle, err = RegisterCoreApplyTx(tx, CoreApplyRequest{InboundIDs: inboundIDs})
+		if err != nil {
+			return fail(clientDBError("scheduled global reset register core apply", err))
+		}
+	}
 	if commitCe, _ := clientCommitResourceTxOutcome(tx, "scheduled global reset"); commitCe != nil {
 		return ScheduledGlobalResetResult{}, commitCe
 	}
 	if auditNeeded {
 		atomic.StoreInt64(&LastUpdate, dt)
 	}
-	return ScheduledGlobalResetResult{State: ScheduledGlobalResetReset, Spec: spec, NextReset: after, InboundIDs: inboundIDs}, nil
+	result := ScheduledGlobalResetResult{
+		State: ScheduledGlobalResetReset, Spec: spec, NextReset: after,
+		InboundIDs: inboundIDs, CoreApply: coreHandle,
+	}
+	if coreHandle.Version > 0 {
+		result.CoreApplyResult = PublishCoreApply(coreHandle)
+	}
+	return result, nil
 }
 
 func setConfigIdentity(client *model.Client) error {

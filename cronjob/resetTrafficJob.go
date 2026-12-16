@@ -4,7 +4,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/service"
 )
@@ -48,15 +47,15 @@ func (s *ResetTrafficJob) run() error {
 		logger.Info("ResetTrafficJob: next reset at ", time.Unix(result.NextReset, 0).In(loc).Format(time.RFC3339))
 		return nil
 	case service.ScheduledGlobalResetReset:
-		// Before the bookkeeping write: clients are re-enabled in the database
-		// but the core still holds the old user list. Updated in place, as the
-		// deplete job does, rather than by restarting the core: a restart left
-		// every QUIC client timing out on its dead session for ~30s (#1278).
-		if len(result.InboundIDs) > 0 {
-			if err = s.InboundService.UpdateInboundsUsers(database.GetDB(), result.InboundIDs); err != nil {
-				logger.Error("ResetTrafficJob: reset committed; unable to update inbound users; core reconciliation required: ", err)
-				return err
-			}
+		// The reset transaction registered the core apply version atomically.
+		// Publish happened after that commit; a failed attempt remains pending
+		// for RetryCoreApply instead of running UpdateInboundsUsers again.
+		if result.CoreApplyResult.State == "failed" {
+			logger.Error("ResetTrafficJob: reset committed; core apply failed; RetryCoreApply reconciliation required: ", result.CoreApplyResult.Error)
+			return errors.New("core apply failed after committed reset")
+		}
+		if result.CoreApply.Version > 0 && result.CoreApplyResult.State == "pending" {
+			logger.Warning("ResetTrafficJob: reset committed; core apply pending version ", result.CoreApply.Version, "; RetryCoreApply required")
 		}
 		logger.Info("ResetTrafficJob: traffic reset for all clients; next reset at ", time.Unix(result.NextReset, 0).In(loc).Format(time.RFC3339))
 		return nil

@@ -32,14 +32,14 @@ func resetScheduleSeedClient(t *testing.T, db *gorm.DB, name string, disabled bo
 	t.Helper()
 	inbound := &model.Inbound{
 		Type: "trojan", Tag: "sched-" + name, Enable: true,
-		Addrs: json.RawMessage(`["127.0.0.1"]`), OutJson: json.RawMessage(`{}`),
-		Options: json.RawMessage(`{"listen_port":443}`),
+		Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"server":"panel.example"}`),
+		Options: json.RawMessage(`{"listen":"127.0.0.1","listen_port":443}`),
 	}
 	if err := db.Create(inbound).Error; err != nil {
 		t.Fatalf("seed scheduled reset inbound failed")
 	}
 	client := &model.Client{
-		Name: name, Enable: true, Config: json.RawMessage(`{}`), Links: json.RawMessage(`[]`),
+		Name: name, Enable: true, Config: json.RawMessage(`{"trojan":{"password":"pw"}}`), Links: json.RawMessage(`[]`),
 		Inbounds: json.RawMessage(fmt.Sprintf(`[%d]`, inbound.Id)),
 	}
 	if err := db.Create(client).Error; err != nil {
@@ -150,7 +150,7 @@ func TestScheduledGlobalResetSemanticsDualBackend(t *testing.T) {
 		"missed_periods_disabled_change_manual",
 		"settings_write_failure_rollback",
 		"commit_error_and_lost_ack",
-		"core_update_failure_no_duplicate",
+		"core_apply_registration_failure_rolls_back",
 		"settings_change_clear_failure_rolls_back",
 		"concurrent_ticks_serialized",
 	}
@@ -404,42 +404,49 @@ func TestScheduledGlobalResetSemanticsDualBackend(t *testing.T) {
 					}
 				})
 			})
-			t.Run("core_update_failure_no_duplicate", func(t *testing.T) {
-				withClientTxnDualDB(t, "core_update_failure_no_duplicate", func(t *testing.T, db *gorm.DB) {
+			t.Run("core_apply_registration_failure_rolls_back", func(t *testing.T) {
+				withClientTxnDualDB(t, "core_apply_registration_failure_rolls_back", func(t *testing.T, db *gorm.DB) {
 					prevLast := LastUpdate
 					t.Cleanup(func() { LastUpdate = prevLast })
-					client, _ := resetScheduleSeedClient(t, db, "core-fail", true)
+					client, inbound := resetScheduleSeedClient(t, db, "core-fail", true)
 					now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 					resetScheduleConfigure(t, db, "* * * * *", now.Unix()-60)
 					cleanup := resetScheduleInstallCoreApplyFailureTrigger(t, db)
-					defer cleanup()
 					svc := &ClientService{}
+					LastUpdate = 0
 					res, err := svc.RunScheduledGlobalReset(now)
-					if err != nil || res.State != ScheduledGlobalResetReset || len(res.InboundIDs) != 1 {
-						t.Fatalf("scheduled reset before core failure failed state=%s err=%v", res.State, err)
+					cleanup()
+					if err == nil || len(res.InboundIDs) != 0 || res.State == ScheduledGlobalResetReset {
+						t.Errorf("core apply registration failure was accepted state=%s err=%v", res.State, err)
 					}
-					if err := (&InboundService{}).UpdateInboundsUsers(db, res.InboundIDs); err == nil {
-						t.Errorf("core update failure was not observable")
+					if got := clientTxnReload(t, db, client.Id); got.Enable {
+						t.Errorf("core apply registration failure left client enabled")
 					}
-					if got := clientTxnReload(t, db, client.Id); !got.Enable {
-						t.Errorf("committed reset lost after core update failure")
+					if u := clientTxnUsage(t, db, client.Id); u.Cycle != 0 || u.BaseUp != 0 {
+						t.Errorf("core apply registration failure left usage changed cycle=%d", u.Cycle)
+					}
+					if LastUpdate != 0 || len(clientTxnAudits(t, db, "reset")) != 0 {
+						t.Errorf("core apply registration failure published LastUpdate/audit")
+					}
+					if last, _ := (&SettingService{}).GetGlobalResetLast(); last != now.Unix()-60 {
+						t.Errorf("core apply registration failure advanced boundary=%d", last)
+					}
+					res, err = svc.RunScheduledGlobalReset(now)
+					if err != nil || res.State != ScheduledGlobalResetReset || res.CoreApply.Version == 0 || len(res.InboundIDs) != 1 {
+						t.Errorf("retry after core registration failure failed state=%s version=%d err=%v", res.State, res.CoreApply.Version, err)
+					}
+					state, stateErr := loadCoreApplyStateTx(db, false)
+					if stateErr != nil || len(state.Pending) != 1 || state.Pending[0].Version != res.CoreApply.Version {
+						t.Errorf("committed reset core apply pending version missing/mismatched")
+					} else if inboundIDs := normalizeUintList(state.Pending[0].Req.InboundIDs); len(inboundIDs) != 1 || inboundIDs[0] != inbound.Id {
+						t.Errorf("committed reset core apply pending inbound target mismatch")
 					}
 					if u := clientTxnUsage(t, db, client.Id); u.Cycle != 1 || u.BaseUp != 100 {
-						t.Errorf("committed usage lost after core update failure cycle=%d", u.Cycle)
-					}
-					if audits := clientTxnAudits(t, db, "reset"); len(audits) != 1 || string(audits[0].Obj) != `"all"` {
-						t.Errorf("committed audit mismatch after core failure count=%d", len(audits))
-					}
-					next, _ := (&SettingService{}).GetGlobalResetLast()
-					if next <= now.Unix() {
-						t.Errorf("committed next boundary missing after core failure")
+						t.Errorf("retry reset usage mismatch cycle=%d", u.Cycle)
 					}
 					wait, err := svc.RunScheduledGlobalReset(now.Add(time.Second))
 					if err != nil || wait.State != ScheduledGlobalResetWaiting {
-						t.Errorf("tick after core failure did not wait state=%s err=%v", wait.State, err)
-					}
-					if u := clientTxnUsage(t, db, client.Id); u.Cycle != 1 {
-						t.Errorf("core failure caused duplicate reset cycle=%d", u.Cycle)
+						t.Errorf("tick after committed core apply registration did not wait state=%s err=%v", wait.State, err)
 					}
 				})
 			})
@@ -551,7 +558,7 @@ func TestScheduledGlobalResetSemanticsDualBackend(t *testing.T) {
 }
 
 func TestScheduledGlobalResetConcurrentPostgres(t *testing.T) {
-	scenarios := []string{"advisory_waiter_ticks_single_reset", "schedule_change_waits_for_tick"}
+	scenarios := []string{"advisory_waiter_ticks_single_reset", "schedule_change_waits_for_tick", "reset_settings_waits_for_tick"}
 	runClientTxnIsolated(t, "TestScheduledGlobalResetConcurrentPostgres", true,
 		clientTxnPGExpectations(scenarios...), nil, func(t *testing.T) {
 			t.Run("advisory_waiter_ticks_single_reset", func(t *testing.T) {
@@ -653,6 +660,9 @@ func TestScheduledGlobalResetConcurrentPostgres(t *testing.T) {
 					tickCh := make(chan tickRes, 1)
 					saveCh := make(chan error, 1)
 					withClientTxnBarrier(t, db, func(t *testing.T, b *clientTxnBarrier) {
+						var releaseOnce sync.Once
+						releaseRow := func() { releaseOnce.Do(func() { _ = rowHolder.Rollback().Error }) }
+						defer releaseRow()
 						b.wg.Add(1)
 						go func() {
 							defer b.wg.Done()
@@ -674,9 +684,7 @@ func TestScheduledGlobalResetConcurrentPostgres(t *testing.T) {
 							t.Fatalf("schedule save did not start")
 						}
 						resetScheduleWaitAdvisory(t, db, holder.PID, 1)
-						if err := rowHolder.Rollback().Error; err != nil {
-							t.Fatalf("release client row holder failed")
-						}
+						releaseRow()
 						select {
 						case r := <-tickCh:
 							if r.err != nil || r.res.State != ScheduledGlobalResetReset {
@@ -711,5 +719,236 @@ func TestScheduledGlobalResetConcurrentPostgres(t *testing.T) {
 					}
 				})
 			})
+			t.Run("reset_settings_waits_for_tick", func(t *testing.T) {
+				withClientTxnPostgres(t, "reset_settings_waits_for_tick", func(t *testing.T, db *gorm.DB) {
+					prevLast := LastUpdate
+					t.Cleanup(func() { LastUpdate = prevLast })
+					client, _ := resetScheduleSeedClient(t, db, "reset-settings-wait", true)
+					now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+					resetScheduleConfigure(t, db, "* * * * *", now.Unix()-60)
+					rowHolder := db.Begin()
+					if rowHolder.Error != nil {
+						t.Fatalf("begin reset settings row holder failed")
+					}
+					var heldID uint
+					if err := rowHolder.Raw("SELECT id FROM clients WHERE id = ? FOR UPDATE", client.Id).Scan(&heldID).Error; err != nil || heldID != client.Id {
+						_ = rowHolder.Rollback().Error
+						t.Fatalf("lock reset settings client row failed")
+					}
+					type tickRes struct {
+						res ScheduledGlobalResetResult
+						err error
+					}
+					tickCh := make(chan tickRes, 1)
+					resetCh := make(chan error, 1)
+					withClientTxnBarrier(t, db, func(t *testing.T, b *clientTxnBarrier) {
+						var releaseOnce sync.Once
+						releaseRow := func() { releaseOnce.Do(func() { _ = rowHolder.Rollback().Error }) }
+						defer releaseRow()
+						b.wg.Add(1)
+						go func() {
+							defer b.wg.Done()
+							res, err := (&ClientService{}).RunScheduledGlobalReset(now)
+							tickCh <- tickRes{res, err}
+						}()
+						holder := b.waitLockIdentity(t, false)
+						b.wg.Add(1)
+						go func() {
+							defer b.wg.Done()
+							resetCh <- (&SettingService{}).ResetSettings()
+						}()
+						resetScheduleWaitAdvisory(t, db, holder.PID, 1)
+						releaseRow()
+						select {
+						case r := <-tickCh:
+							if r.err != nil || r.res.State != ScheduledGlobalResetReset {
+								t.Errorf("tick during ResetSettings failed state=%s err=%v", r.res.State, r.err)
+							}
+						case <-time.After(8 * time.Second):
+							t.Fatalf("tick during ResetSettings timeout")
+						}
+						select {
+						case err := <-resetCh:
+							if err != nil {
+								t.Errorf("ResetSettings failed")
+							}
+						case <-time.After(8 * time.Second):
+							t.Fatalf("ResetSettings timeout")
+						}
+					})
+					var scheduleRows int64
+					if err := db.Model(&model.Setting{}).Where("key IN ?", []string{"globalReset", "globalResetLast"}).Count(&scheduleRows).Error; err != nil || scheduleRows != 0 {
+						t.Errorf("ResetSettings did not clear schedule rows after tick: rows=%d", scheduleRows)
+					}
+					state, _ := loadCoreApplyStateTx(db, false)
+					if len(state.Pending) != 1 {
+						t.Errorf("ResetSettings concurrent tick did not retain pending core apply")
+					}
+					if u := clientTxnUsage(t, db, client.Id); u.Cycle != 1 {
+						t.Errorf("ResetSettings concurrent tick reset cycle=%d", u.Cycle)
+					}
+				})
+			})
 		})
+}
+
+func TestScheduledGlobalResetCoreApplyRecoveryBothBackends(t *testing.T) {
+	t.Run("apply_failure_then_retry", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			db, inbound, _ := setupProductionApplyCore(t, nil)
+			prevLast := LastUpdate
+			t.Cleanup(func() { LastUpdate = prevLast })
+			client := saveVLESSClientMany(t, "reset-core-recovery", "41414141-4141-4141-8141-414141414099", []uint{inbound.Id})
+			if err := db.Where("client_id = ?", client.Id).Delete(&model.ClientUsage{}).Error; err != nil {
+				t.Fatalf("replace core recovery usage failed")
+			}
+			if err := db.Create(&model.ClientUsage{ClientId: client.Id, TotalUp: 100, TotalDown: 0, BaseUp: 0, BaseDown: 0, OnlineAt: 1700, Cycle: 0}).Error; err != nil {
+				t.Fatalf("seed core recovery usage failed")
+			}
+			if err := db.Model(&model.Client{}).Where("id = ?", client.Id).Update("enable", false).Error; err != nil {
+				t.Fatalf("disable core recovery client failed")
+			}
+			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+			resetScheduleConfigure(t, db, "* * * * *", now.Unix()-60)
+			beforeState, err := loadCoreApplyStateTx(db, false)
+			if err != nil {
+				t.Fatalf("load core apply state before reset failed")
+			}
+			attempts := 0
+			failApply := true
+			coreApplyApplyHook = func(version uint64, kind, target string) error {
+				if failApply && target == inbound.Tag && (kind == "inbound_users" || kind == "inbound_rebuild_add" || kind == "inbound_add" || kind == "revoke_invalid_auth") {
+					attempts++
+					return errors.New("injected core apply failure")
+				}
+				return nil
+			}
+			LastUpdate = 0
+			res, err := (&ClientService{}).RunScheduledGlobalReset(now)
+			if err != nil || res.State != ScheduledGlobalResetReset || len(res.InboundIDs) != 1 {
+				t.Fatalf("scheduled reset core apply failure setup failed state=%s err=%v", res.State, err)
+			}
+			if res.CoreApply.Version != beforeState.Version+1 || res.CoreApplyResult.State != "failed" || attempts == 0 {
+				t.Errorf("core apply failure result mismatch version=%d want=%d state=%s attempts=%d", res.CoreApply.Version, beforeState.Version+1, res.CoreApplyResult.State, attempts)
+			}
+			state, err := loadCoreApplyStateTx(db, false)
+			if err != nil || state.Version != res.CoreApply.Version || len(state.Pending) != 1 || state.Pending[0].Version != res.CoreApply.Version {
+				t.Errorf("failed core apply pending state missing")
+			}
+			if u := clientTxnUsage(t, db, client.Id); u.Cycle != 1 || u.BaseUp != 100 {
+				t.Errorf("committed reset usage lost after core apply failure cycle=%d", u.Cycle)
+			}
+			if LastUpdate != now.Unix() || len(clientTxnAudits(t, db, "reset")) != 1 {
+				t.Errorf("committed reset publish/audit mismatch after core apply failure")
+			}
+			wait, err := (&ClientService{}).RunScheduledGlobalReset(now.Add(time.Second))
+			if err != nil || wait.State != ScheduledGlobalResetWaiting {
+				t.Errorf("next tick after failed core apply did not wait state=%s err=%v", wait.State, err)
+			}
+			state2, _ := loadCoreApplyStateTx(db, false)
+			if state2.Version != res.CoreApply.Version || len(state2.Pending) != 1 {
+				t.Errorf("next tick re-registered reset/core apply version=%d want=%d", state2.Version, res.CoreApply.Version)
+			}
+			tx := db.Begin()
+			if err := database.ApplyClientUsageDelta(tx, client.Id, 25, 5, 1700000000); err != nil {
+				_ = tx.Rollback().Error
+				t.Fatalf("apply new traffic after core failure failed")
+			}
+			if err := tx.Commit().Error; err != nil {
+				t.Fatalf("commit new traffic after core failure failed")
+			}
+			failApply = false
+			coreApplyApplyHook = nil
+			retried, err := RetryCoreApply()
+			if err != nil || retried.State != "applied" || retried.Version != res.CoreApply.Version {
+				t.Errorf("RetryCoreApply after apply failure = %+v err=%v", retried, err)
+			}
+			state3, _ := loadCoreApplyStateTx(db, false)
+			if state3.Version != res.CoreApply.Version || len(state3.Pending) != 0 || state3.Applied != res.CoreApply.Version {
+				t.Errorf("core apply retry did not apply pending version only")
+			}
+			if u := clientTxnUsage(t, db, client.Id); u.TotalUp != 125 || u.TotalDown != 5 || u.BaseUp != 100 || u.BaseDown != 0 || u.Cycle != 1 {
+				t.Errorf("core apply retry re-ran reset or lost new traffic total=%d/%d base=%d/%d cycle=%d", u.TotalUp, u.TotalDown, u.BaseUp, u.BaseDown, u.Cycle)
+			}
+			if len(clientTxnAudits(t, db, "reset")) != 1 {
+				t.Errorf("core apply retry duplicated reset audit")
+			}
+		})
+	})
+	t.Run("lost_commit_ack_pending_retry", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			db, inbound, _ := setupProductionApplyCore(t, nil)
+			prevLast := LastUpdate
+			prevCommit := clientResourceCommit
+			t.Cleanup(func() {
+				LastUpdate = prevLast
+				clientResourceCommit = prevCommit
+			})
+			client := saveVLESSClientMany(t, "reset-lost-ack-core", "42424242-4242-4242-8242-424242424099", []uint{inbound.Id})
+			if err := db.Where("client_id = ?", client.Id).Delete(&model.ClientUsage{}).Error; err != nil {
+				t.Fatalf("replace lost ack core usage failed")
+			}
+			if err := db.Create(&model.ClientUsage{ClientId: client.Id, TotalUp: 100, TotalDown: 0, BaseUp: 0, BaseDown: 0, OnlineAt: 1700, Cycle: 0}).Error; err != nil {
+				t.Fatalf("seed lost ack core usage failed")
+			}
+			if err := db.Model(&model.Client{}).Where("id = ?", client.Id).Update("enable", false).Error; err != nil {
+				t.Fatalf("disable lost ack client failed")
+			}
+			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+			resetScheduleConfigure(t, db, "* * * * *", now.Unix()-60)
+			beforeState, _ := loadCoreApplyStateTx(db, false)
+			clientResourceCommit = func(tx *gorm.DB) error {
+				if err := tx.Commit().Error; err != nil {
+					return err
+				}
+				return errors.New("post-commit sentinel raw")
+			}
+			LastUpdate = 0
+			res, err := (&ClientService{}).RunScheduledGlobalReset(now)
+			var ce *ClientResourceError
+			if !errors.As(err, &ce) || ce.Code != "COMMIT_UNCERTAIN" || len(res.InboundIDs) != 0 || res.CoreApply.Version != 0 {
+				t.Errorf("lost ack expected COMMIT_UNCERTAIN/no published result")
+			}
+			if LastUpdate != 0 {
+				t.Errorf("lost ack published LastUpdate")
+			}
+			clientResourceCommit = prevCommit
+			withClientTxnFreshReadDB(t, db, func(t *testing.T, fresh *gorm.DB) {
+				got := clientTxnReload(t, fresh, client.Id)
+				u := clientTxnUsage(t, fresh, client.Id)
+				next, _ := (&SettingService{}).GetGlobalResetLast()
+				state, stateErr := loadCoreApplyStateTx(fresh, false)
+				if !got.Enable || u.Cycle != 1 || u.BaseUp != 100 || next <= now.Unix() || stateErr != nil ||
+					state.Version != beforeState.Version+1 || len(state.Pending) != 1 || state.Pending[0].Version != state.Version {
+					t.Errorf("lost ack committed reset/pending core apply not readable on fresh connection")
+				}
+			})
+			tx := db.Begin()
+			if err := database.ApplyClientUsageDelta(tx, client.Id, 25, 5, 1700000000); err != nil {
+				_ = tx.Rollback().Error
+				t.Fatalf("apply new traffic after lost ack failed")
+			}
+			if err := tx.Commit().Error; err != nil {
+				t.Fatalf("commit new traffic after lost ack failed")
+			}
+			wait, err := (&ClientService{}).RunScheduledGlobalReset(now.Add(time.Second))
+			if err != nil || wait.State != ScheduledGlobalResetWaiting {
+				t.Errorf("tick after lost ack committed boundary did not wait state=%s err=%v", wait.State, err)
+			}
+			retried, err := RetryCoreApply()
+			if err != nil || retried.State != "applied" || retried.Version != beforeState.Version+1 {
+				t.Errorf("RetryCoreApply after lost ack = %+v err=%v", retried, err)
+			}
+			state, _ := loadCoreApplyStateTx(db, false)
+			if state.Version != beforeState.Version+1 || len(state.Pending) != 0 || state.Applied != state.Version {
+				t.Errorf("lost ack pending core apply not applied once")
+			}
+			if u := clientTxnUsage(t, db, client.Id); u.TotalUp != 125 || u.TotalDown != 5 || u.BaseUp != 100 || u.BaseDown != 0 || u.Cycle != 1 {
+				t.Errorf("lost ack recovery re-ran reset or lost new traffic total=%d/%d base=%d/%d cycle=%d", u.TotalUp, u.TotalDown, u.BaseUp, u.BaseDown, u.Cycle)
+			}
+			if len(clientTxnAudits(t, db, "reset")) != 1 {
+				t.Errorf("lost ack recovery duplicated audit")
+			}
+		})
+	})
 }

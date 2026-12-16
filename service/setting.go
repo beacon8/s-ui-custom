@@ -161,11 +161,19 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 
 func (s *SettingService) ResetSettings() error {
 	db := database.GetDB()
-	// Keep the internal core apply bookkeeping row together with the schema
-	// version: dropping it would lose the commit-ordered version and pending
-	// core applies. It is not operator-visible (GetAllSetting filters it and
-	// Save rejects it as unknown).
-	return db.Where("key <> ? AND key <> ?", "version", coreApplyStateKey).Delete(model.Setting{}).Error
+	if db == nil {
+		return errors.New("database is not initialized")
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := lockGlobalResetScheduleTx(tx); err != nil {
+			return err
+		}
+		// Keep the internal core apply bookkeeping row together with the schema
+		// version: dropping it would lose the commit-ordered version and pending
+		// core applies. It is not operator-visible (GetAllSetting filters it and
+		// Save rejects it as unknown).
+		return tx.Where("key <> ? AND key <> ?", "version", coreApplyStateKey).Delete(model.Setting{}).Error
+	})
 }
 
 func (s *SettingService) getSetting(key string) (*model.Setting, error) {
