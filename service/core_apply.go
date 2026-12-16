@@ -254,11 +254,17 @@ type CoreApplyResult struct {
 	Error          string `json:"error,omitempty"`
 }
 
+type coreApplyTaskPart struct {
+	Version uint64           `json:"version"`
+	Req     CoreApplyRequest `json:"req"`
+}
+
 type coreApplyTask struct {
-	Version   uint64           `json:"version"`
-	Req       CoreApplyRequest `json:"req"`
-	Attempts  int              `json:"attempts,omitempty"`
-	LastError string           `json:"lastError,omitempty"`
+	Version   uint64              `json:"version"`
+	Req       CoreApplyRequest    `json:"req"`
+	Parts     []coreApplyTaskPart `json:"parts,omitempty"`
+	Attempts  int                 `json:"attempts,omitempty"`
+	LastError string              `json:"lastError,omitempty"`
 }
 
 type coreApplyOutcome struct {
@@ -564,13 +570,34 @@ func setCoreApplyOutcome(state *coreApplyState, version uint64, status string, a
 	}
 }
 
+func taskApplyParts(task coreApplyTask) []coreApplyTaskPart {
+	if len(task.Parts) == 0 {
+		return []coreApplyTaskPart{{Version: task.Version, Req: task.Req}}
+	}
+	return task.Parts
+}
+
+func expandPendingTasksForApply(tasks []coreApplyTask) []coreApplyTask {
+	expanded := make([]coreApplyTask, 0, len(tasks))
+	for _, task := range tasks {
+		for _, part := range taskApplyParts(task) {
+			expanded = append(expanded, coreApplyTask{Version: part.Version, Req: part.Req})
+		}
+	}
+	return expanded
+}
+
 func compactPendingLocked(state *coreApplyState, version uint64) {
 	if state == nil || len(state.Pending) <= maxCoreApplyPending {
 		return
 	}
-	merged := unionPendingRequest(state.Pending)
+	parts := make([]coreApplyTaskPart, 0, len(state.Pending))
+	for _, task := range state.Pending {
+		parts = append(parts, taskApplyParts(task)...)
+	}
+	merged := unionPendingRequest(expandPendingTasksForApply(state.Pending))
 	old := state.Pending
-	state.Pending = []coreApplyTask{{Version: version, Req: merged}}
+	state.Pending = []coreApplyTask{{Version: version, Req: merged, Parts: parts}}
 	for _, task := range old {
 		if task.Version == version {
 			continue
@@ -600,6 +627,9 @@ func RegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHandle, er
 	}
 	if req.ExpectedVersion != nil && *req.ExpectedVersion != state.Version {
 		return CoreApplyHandle{}, common.NewErrorf("core apply version conflict: expected %d, current %d", *req.ExpectedVersion, state.Version)
+	}
+	if covered, ok := coreApplySnapshotReceiptFor(); ok {
+		reconcileCoveredPendingState(&state, covered)
 	}
 	next := state.Version + 1
 	if len(normalized.InboundDeleteTags) > 0 {
@@ -742,6 +772,10 @@ func CoreApplyResultOf(version uint64) CoreApplyResult {
 				result.State = state.Outcomes[i].State
 				result.Attempts = state.Outcomes[i].Attempts
 				result.Error = state.Outcomes[i].Error
+				if result.State == "pending" && version <= state.Applied {
+					result.State = "applied"
+					result.Error = ""
+				}
 				found = true
 				break
 			}
@@ -1053,10 +1087,15 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 	if coreApplyPendingCapped(state.Pending) {
 		return prepared, nil
 	}
-	prepared.Request = unionPendingRequest(state.Pending)
+	snapshotCovered := uint64(0)
+	if covered, ok := coreApplySnapshotReceiptFor(); ok {
+		snapshotCovered = covered
+	}
+	uncoveredTasks := filterUncoveredPendingTasks(expandPendingTasksForApply(state.Pending), snapshotCovered)
+	prepared.Request = unionPendingRequest(uncoveredTasks)
 	deleteTags := make(map[string]bool)
 	deleteVersions := make(map[string]uint64)
-	for _, task := range state.Pending {
+	for _, task := range uncoveredTasks {
 		taskReq := normalizePendingTaskRequest(task)
 		for _, tag := range taskReq.InboundDeleteTags {
 			deleteTags[tag] = true
@@ -1065,6 +1104,7 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 			}
 		}
 	}
+	pruneCoreApplyReplacementReceipts(deleteTags)
 	prepared.DeleteInboundTags = deleteTags
 	prepared.DeleteIntentVersions = deleteVersions
 	req := prepared.Request
@@ -1572,6 +1612,70 @@ func maxPendingTaskVersion(tasks []coreApplyTask) uint64 {
 	return max
 }
 
+func filterUncoveredPendingTasks(tasks []coreApplyTask, covered uint64) []coreApplyTask {
+	if covered == 0 {
+		return tasks
+	}
+	uncovered := make([]coreApplyTask, 0, len(tasks))
+	for _, task := range tasks {
+		if task.Version > covered {
+			uncovered = append(uncovered, task)
+		}
+	}
+	return uncovered
+}
+
+// reconcileCoveredPendingState records tasks proven complete on the current
+// Box by a snapshot receipt, without touching any task newer than the receipt.
+// Callers must already be writing the state in a committed transaction.
+func reconcileCoveredPendingState(state *coreApplyState, covered uint64) bool {
+	if state == nil || covered == 0 {
+		return false
+	}
+	remaining := make([]coreApplyTask, 0, len(state.Pending))
+	changed := false
+	for _, task := range state.Pending {
+		if task.Version <= covered {
+			setCoreApplyOutcome(state, task.Version, "applied", task.Attempts, "")
+			changed = true
+			continue
+		}
+		if len(task.Parts) > 0 {
+			kept := make([]coreApplyTaskPart, 0, len(task.Parts))
+			for _, part := range task.Parts {
+				if part.Version > covered {
+					kept = append(kept, part)
+				}
+			}
+			if len(kept) == 0 {
+				setCoreApplyOutcome(state, task.Version, "applied", task.Attempts, "")
+				changed = true
+				continue
+			}
+			if len(kept) != len(task.Parts) {
+				task.Parts = kept
+				task.Req = unionPendingRequest(expandPendingTasksForApply([]coreApplyTask{{Version: task.Version, Parts: kept}}))
+				changed = true
+			}
+		}
+		remaining = append(remaining, task)
+	}
+	if !changed {
+		return false
+	}
+	state.Pending = remaining
+	if len(state.Pending) == 0 {
+		if state.Version > state.Applied {
+			state.Applied = state.Version
+		}
+		return true
+	}
+	if covered > state.Applied && covered <= state.Version {
+		state.Applied = covered
+	}
+	return true
+}
+
 func coreApplySnapshotCoversPending(tasks []coreApplyTask) bool {
 	snapshotVersion, ok := coreApplySnapshotReceiptFor()
 	if !ok {
@@ -1647,8 +1751,12 @@ func applyPendingCoreLocked() error {
 		if err != nil {
 			summary := coreApplyErrorSummary(err)
 			if prepared != nil && prepared.State.Version > 0 {
-				rememberCoreApplyFailure(prepared.State.Pending, prepared.State.Version, summary)
-				if recErr := recordCoreApplyFailure(prepared.State.Version, summary); recErr != nil {
+				covered := uint64(0)
+				if v, ok := coreApplySnapshotReceiptFor(); ok {
+					covered = v
+				}
+				rememberCoreApplyFailure(filterUncoveredPendingTasks(prepared.State.Pending, covered), prepared.State.Version, summary)
+				if recErr := recordCoreApplyFailureWithReconcile(prepared.State.Version, summary, true); recErr != nil {
 					logger.Warning("unable to persist core apply failure state: ", coreApplyErrorSummary(recErr))
 					return fmt.Errorf("%s; failure state not persisted", summary)
 				}
@@ -1681,8 +1789,12 @@ func applyPendingCoreLocked() error {
 		maxVersion := prepared.State.Version
 		if err := applyPreparedLocked(prepared, maxVersion); err != nil {
 			summary := coreApplyErrorSummary(err)
-			rememberCoreApplyFailure(prepared.State.Pending, maxVersion, summary)
-			if recErr := recordCoreApplyFailure(maxVersion, summary); recErr != nil {
+			covered := uint64(0)
+			if v, ok := coreApplySnapshotReceiptFor(); ok {
+				covered = v
+			}
+			rememberCoreApplyFailure(filterUncoveredPendingTasks(prepared.State.Pending, covered), maxVersion, summary)
+			if recErr := recordCoreApplyFailureWithReconcile(maxVersion, summary, true); recErr != nil {
 				logger.Warning("unable to persist core apply failure state: ", coreApplyErrorSummary(recErr))
 				return fmt.Errorf("%s; failure state not persisted", summary)
 			}
@@ -2314,6 +2426,10 @@ func markCoreApplyApplied(version uint64) error {
 }
 
 func recordCoreApplyFailure(version uint64, summary string) error {
+	return recordCoreApplyFailureWithReconcile(version, summary, false)
+}
+
+func recordCoreApplyFailureWithReconcile(version uint64, summary string, reconcileCovered bool) error {
 	if summary == "" {
 		summary = "core apply failed"
 	}
@@ -2331,6 +2447,11 @@ func recordCoreApplyFailure(version uint64, summary string) error {
 	if err != nil {
 		tx.Rollback()
 		return err
+	}
+	if reconcileCovered {
+		if covered, ok := coreApplySnapshotReceiptFor(); ok {
+			reconcileCoveredPendingState(&latest, covered)
+		}
 	}
 	for i := range latest.Pending {
 		if latest.Pending[i].Version <= version {
