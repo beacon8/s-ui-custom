@@ -1,11 +1,14 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
+	"time"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -235,4 +238,128 @@ func compareTrafficRestoreCheckpoints(expected, actual map[string]trafficRestore
 		}
 	}
 	return nil
+}
+
+const defaultTrafficRestoreGuardTimeout = 30 * time.Second
+
+// TrafficRestoreGuardConfig wires the explicit protected restore callback that
+// the application holder configures before starting web.Server. The holder is
+// responsible for supplying the real confirmed scheduler-stop step; the guard
+// runs the real ConfigTrafficCycleLifecycle.StopCoreAndSettle, blocks new core
+// lifecycle transitions through the existing lifecycleMu during the restore,
+// and then invokes RestoreTrafficProtectedBackupConfirmed under the same
+// accounting ledger. It never acquires the database-switch exclusive itself.
+type TrafficRestoreGuardConfig struct {
+	Lifecycle               *ConfigTrafficCycleLifecycle
+	Accounting              *TrafficAccounting
+	SampleOptions           TrafficAccountingSampleOptions
+	ConfirmSchedulerStopped func(context.Context) error
+	Timeout                 time.Duration
+}
+
+type trafficRestoreGuardState struct {
+	mu         sync.Mutex
+	settled    bool
+	db         *gorm.DB
+	target     string
+	accounting *TrafficAccounting
+}
+
+// NewTrafficRestoreGuard returns the explicit guard callback for
+// web.Server.SetTrafficRestoreGuard. It fails closed when the scheduler-stop
+// confirmation is missing, when StopCoreAndSettle cannot prove the old core
+// detached and settled against this exact accounting ledger/target, or when a
+// previous successful settlement is not bound to the current lifecycle,
+// database generation, target identity and ledger.
+func NewTrafficRestoreGuard(cfg TrafficRestoreGuardConfig) (func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error), error) {
+	if cfg.Lifecycle == nil || cfg.Lifecycle.configService == nil || cfg.Lifecycle.boundDB == nil {
+		return nil, fmt.Errorf("%w: traffic restore lifecycle is not initialized", ErrTrafficCycleLifecycleUnproven)
+	}
+	if cfg.Accounting == nil || cfg.Accounting.spool == nil {
+		return nil, errors.New("traffic restore accounting is nil")
+	}
+	if cfg.ConfirmSchedulerStopped == nil {
+		return nil, fmt.Errorf("%w: scheduler stop confirmation is required", ErrTrafficCycleLifecycleUnproven)
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = defaultTrafficRestoreGuardTimeout
+	}
+	state := &trafficRestoreGuardState{}
+	return func(ctx context.Context, path string, manifest *database.BackupManifest) (database.RestoreResult, error) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+		if err := cfg.ConfirmSchedulerStopped(ctx); err != nil {
+			return database.RestoreResult{}, fmt.Errorf("%w: scheduler stop was not confirmed", ErrTrafficCycleLifecycleUnproven)
+		}
+		db := database.GetDB()
+		if db == nil || db != cfg.Lifecycle.boundDB {
+			return database.RestoreResult{}, fmt.Errorf("%w: database generation changed", ErrTrafficTargetMismatch)
+		}
+		target, err := database.UsageBatchTargetIdentity(db)
+		if err != nil {
+			return database.RestoreResult{}, wrapTrafficDBError(err)
+		}
+		if target != cfg.Lifecycle.boundIdentity {
+			return database.RestoreResult{}, fmt.Errorf("%w: database target identity changed", ErrTrafficTargetMismatch)
+		}
+
+		running := corePtr != nil && (corePtr.IsRunning() || corePtr.GetInstance() != nil)
+		if running {
+			stopRes, stopErr := cfg.Lifecycle.StopCoreAndSettle(ctx, cfg.Accounting, cfg.SampleOptions)
+			if stopErr != nil {
+				return database.RestoreResult{}, stopErr
+			}
+			if !stopRes.Stopped || !stopRes.Succeeded {
+				return database.RestoreResult{}, fmt.Errorf("%w: core stop and final settlement were not confirmed", ErrTrafficCycleLifecycleUnproven)
+			}
+			if corePtr == nil || corePtr.IsRunning() || corePtr.GetInstance() != nil {
+				return database.RestoreResult{}, fmt.Errorf("%w: old core is still attached after stop", ErrTrafficCycleLifecycleUnproven)
+			}
+			state.mu.Lock()
+			state.settled = true
+			state.db = db
+			state.target = target
+			state.accounting = cfg.Accounting
+			state.mu.Unlock()
+		}
+
+		// Block new core starts/restarts/apply while the restore runs using the
+		// existing lifecycle lock. A transition already in progress means new
+		// starts cannot be confirmed blocked, so fail closed.
+		if !lifecycleMu.TryLock() {
+			return database.RestoreResult{}, fmt.Errorf("%w: core lifecycle transition in progress during protected restore", ErrTrafficCycleLifecycleUnproven)
+		}
+		defer lifecycleMu.Unlock()
+		if corePtr == nil || corePtr.IsRunning() || corePtr.GetInstance() != nil {
+			return database.RestoreResult{}, fmt.Errorf("%w: active core generation is present during protected restore", ErrTrafficCycleLifecycleUnproven)
+		}
+		if trafficCycleStopBlockedForCurrentCore() != nil {
+			return database.RestoreResult{}, fmt.Errorf("%w: unresolved core stop settlement remains", ErrTrafficCycleLifecycleUnproven)
+		}
+		if !running {
+			state.mu.Lock()
+			ok := state.settled && state.db == db && state.target == target && state.accounting == cfg.Accounting
+			state.mu.Unlock()
+			if !ok {
+				return database.RestoreResult{}, fmt.Errorf("%w: no confirmed successful stop settlement for this database and accounting ledger", ErrTrafficCycleLifecycleUnproven)
+			}
+		}
+		if current := database.GetDB(); current == nil || current != db {
+			return database.RestoreResult{}, fmt.Errorf("%w: database generation changed during protected restore", ErrTrafficTargetMismatch)
+		}
+		if currentTarget, err := database.UsageBatchTargetIdentity(db); err != nil || currentTarget != target {
+			if err != nil {
+				return database.RestoreResult{}, wrapTrafficDBError(err)
+			}
+			return database.RestoreResult{}, fmt.Errorf("%w: database target identity changed during protected restore", ErrTrafficTargetMismatch)
+		}
+		return RestoreTrafficProtectedBackupConfirmed(cfg.Accounting, path, manifest)
+	}, nil
 }

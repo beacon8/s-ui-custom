@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"reflect"
@@ -244,6 +245,32 @@ func (a *ApiService) RestorePreview(c *gin.Context) {
 	jsonObj(c, resp, nil)
 }
 
+// protectedRestoreError maps guard failures to safe fixed messages so a
+// ledger/spool path or internal detail is never returned to HTTP clients.
+// Migration commit uncertainty stays unchanged for the existing quarantine
+// branch that runs before this helper.
+func protectedRestoreError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, service.ErrTrafficCycleLifecycleUnproven):
+		return common.NewError("protected restore rejected: core stop and traffic settlement could not be confirmed")
+	case errors.Is(err, service.ErrTrafficNeedsReconciliation):
+		return common.NewError("protected restore rejected: traffic accounting requires manual reconciliation")
+	case errors.Is(err, service.ErrTrafficSpoolReplayRequired):
+		return common.NewError("protected restore rejected: traffic accounting has unconfirmed pending entries")
+	case errors.Is(err, service.ErrTrafficTargetMismatch):
+		return common.NewError("protected restore rejected: traffic accounting target mismatch")
+	case errors.Is(err, service.ErrTrafficBatchConflict):
+		return common.NewError("protected restore rejected: traffic accounting batch conflict")
+	case errors.Is(err, service.ErrTrafficRestoredSnapshot):
+		return common.NewError("protected restore rejected: traffic accounting snapshot verification failed")
+	default:
+		return common.NewError("protected restore failed")
+	}
+}
+
 // RestoreConfirm restores the previously previewed upload after writing a
 // safety backup, inside one transaction with staging tables.
 func (a *ApiService) RestoreConfirm(c *gin.Context) {
@@ -292,7 +319,16 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		if afterRestorePreviewRevalidate != nil {
 			afterRestorePreviewRevalidate(pending.path)
 		}
-		restored, restoreErr := database.RestoreBackupConfirmed(pending.path, &pending.manifest)
+		var restored database.RestoreResult
+		var restoreErr error
+		if a.trafficRestoreGuard != nil {
+			// Already inside the existing admin authorization, preview
+			// revalidation and switch exclusive section; the explicit guard
+			// must not acquire the switch exclusive again or stop HTTP.
+			restored, restoreErr = a.trafficRestoreGuard(c.Request.Context(), pending.path, &pending.manifest)
+		} else {
+			restored, restoreErr = database.RestoreBackupConfirmed(pending.path, &pending.manifest)
+		}
 		result = restored
 		if restoreErr != nil {
 			if database.IsMigrationCommitUncertain(restoreErr) {
@@ -301,6 +337,9 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 				abandonDatabaseSwitchAuth(c)
 				quarantineDatabaseSwitchAfterCleanup(restoreOutcomeUncertainMessage)
 				return common.NewError(restoreOutcomeUncertainMessage)
+			}
+			if a.trafficRestoreGuard != nil {
+				return protectedRestoreError(restoreErr)
 			}
 			return restoreErr
 		}

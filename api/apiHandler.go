@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/util/common"
 
 	"github.com/gin-gonic/gin"
@@ -14,9 +16,15 @@ type APIHandler struct {
 	apiv2 *APIv2Handler
 }
 
-func NewAPIHandler(g *gin.RouterGroup, a2 *APIv2Handler) {
+func NewAPIHandler(g *gin.RouterGroup, a2 *APIv2Handler, guard ...func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error)) {
 	a := &APIHandler{
 		apiv2: a2,
+	}
+	if len(guard) > 0 {
+		a.ApiService.trafficRestoreGuard = guard[0]
+		if a.apiv2 != nil {
+			a.apiv2.ApiService.trafficRestoreGuard = guard[0]
+		}
 	}
 	a.initRouter(g)
 }

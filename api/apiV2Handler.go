@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util/common"
 
@@ -30,8 +32,11 @@ type APIv2Handler struct {
 	tokenEpoch uint64
 }
 
-func NewAPIv2Handler(g *gin.RouterGroup) *APIv2Handler {
+func NewAPIv2Handler(g *gin.RouterGroup, guard ...func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error)) *APIv2Handler {
 	a := &APIv2Handler{}
+	if len(guard) > 0 {
+		a.ApiService.trafficRestoreGuard = guard[0]
+	}
 	a.ReloadTokens()
 	a.initRouter(g)
 	return a
