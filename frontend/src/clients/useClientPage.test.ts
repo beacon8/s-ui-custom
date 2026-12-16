@@ -52,7 +52,15 @@ afterEach(() => { transport.restore() })
 describe('client page server paging', () => {
   it('sends server filter, sort and page params and never api/load or full collections', async () => {
     transport.setHandler((req) => {
-      if (req.url === 'api/clients/page') return ok(pageResponse([row(1)], { total: 120, sampledAt: 99 }))
+      if (req.url === 'api/clients/page') {
+        const runtime = req.params.state === 'online' || ['online', 'connections', 'ips', 'speed'].includes(String(req.params.sort))
+        const runtimeSnapshot = typeof req.params.runtimeSnapshot === 'string' ? req.params.runtimeSnapshot : (runtime ? 'snap-test' : '')
+        return ok(pageResponse([row(1)], {
+          total: 120,
+          sampledAt: 99,
+          ...(runtimeSnapshot ? { runtimeSnapshot } : {}),
+        }))
+      }
       if (req.url === 'api/clients/runtime') return ok({ sampledAt: 100, items: [{ id: 1, runtime: { online: true, connections: 2, ips: 1, upBps: 100, downBps: 200 }, up: 1, down: 2, totalUp: 10, totalDown: 20, onlineAt: 50 }] })
       return ok({})
     })
@@ -78,6 +86,7 @@ describe('client page server paging', () => {
     expect(last.params.group).toBe('g1')
     expect(last.params.state).toBe('online')
     expect(last.params.usage).toBe('quota')
+    expect(last.params.runtimeSnapshot).toBe('snap-test')
 
     await page.refreshRuntime()
     const runtimeCalls = transport.find('POST', 'api/clients/runtime')

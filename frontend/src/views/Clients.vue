@@ -305,7 +305,7 @@
     </a-col>
     <a-col>
       <a-button
-        :disabled="total === 0 || loading"
+        :disabled="total === 0 || loading || runtimeSnapshotBlocked"
         :loading="selectionLoading"
         @click="selectAllFiltered"
       >
@@ -367,6 +367,23 @@
           <AppIcon name="magnify" />
         </template>
       </a-input>
+    </a-col>
+    <a-col v-if="runtimeQuery">
+      <a-tooltip :title="$t('client.refreshRuntime')">
+        <a-button
+          :disabled="loading || runtimeRefreshing"
+          :aria-label="$t('client.refreshRuntime')"
+          @click="refreshRuntimeQuery"
+        >
+          <template #icon>
+            <AppIcon
+              name="refresh"
+              :spin="runtimeRefreshing || loading"
+            />
+          </template>
+          {{ $t('client.refreshRuntime') }}
+        </a-button>
+      </a-tooltip>
     </a-col>
     <a-col>
       <a-popover
@@ -539,6 +556,7 @@
       :current="currentPage"
       :page-size="pageSize"
       :total="total"
+      :disabled="runtimeSnapshotBlocked || loading"
       simple
       class="client-cards-pagination"
       @change="(p: number) => goToPage(p)"
@@ -574,8 +592,8 @@
             <span v-if="isSelectionActive" class="client-selected-count">
               {{ selectedWords }}
             </span>
-            <span v-if="runtimeSampledAt">
-              {{ $t('client.runtimeSampledAt', { time: dateTime(runtimeSampledAt / 1000) }) }}
+            <span v-if="sampledAt">
+              {{ $t('client.runtimeSampledAt', { time: dateTime(sampledAt / 1000) }) }}
             </span>
           </div>
         </template>
@@ -1018,7 +1036,10 @@ const {
   items,
   total,
   counts,
-  runtimeSampledAt,
+  sampledAt,
+  runtimeQuery,
+  runtimeSnapshot,
+  runtimeSnapshotStale,
   loading: pageLoading,
   error: pageError,
   selectedIds,
@@ -1053,6 +1074,8 @@ const {
 
 const displayedClients = items
 const hasActiveFilter = computed(() => Object.keys(clientPage.activeFilter()).length > 0)
+const runtimeSnapshotBlocked = computed(() =>
+  runtimeQuery.value && (runtimeSnapshotStale.value || runtimeSnapshot.value === ''))
 const isSelectionActive = computed(() => selectionActive())
 const pageSize = limit
 const loadedOnce = ref(false)
@@ -1334,6 +1357,7 @@ const paginationConfig = computed(() => {
     current: currentPage.value,
     pageSize: limit.value,
     total: count,
+    disabled: runtimeSnapshotBlocked.value || loading.value,
     showSizeChanger: true,
     pageSizeOptions: ['10', '25', '50', '100'],
     showQuickJumper: true,
@@ -1591,6 +1615,17 @@ const showIps = (row: ClientRow) => {
   ips.value = { visible: true, tag: row.name, clientId: row.id }
 }
 const closeIps = () => { ips.value.visible = false }
+
+const runtimeRefreshing = ref(false)
+const refreshRuntimeQuery = async () => {
+  if (runtimeRefreshing.value || loading.value) return
+  runtimeRefreshing.value = true
+  try {
+    await refreshPage()
+  } finally {
+    runtimeRefreshing.value = false
+  }
+}
 
 const doFilter = async () => {
   const mode = filterSettings.value.groupMode

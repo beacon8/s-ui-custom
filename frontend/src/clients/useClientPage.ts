@@ -7,6 +7,8 @@ import clientApi, {
   buildClientFilter,
   clientError,
   isDependencyUnavailable,
+  isRuntimeClientQuery,
+  isRuntimeSnapshot,
   isSelectionUnavailable,
   isUnknownOutcome,
   normalizePageLimit,
@@ -96,6 +98,10 @@ export function useClientPage() {
   const counts = reactive({ expired: 0, expiring: 0, quota: 0 })
   const sampledAt = ref(0)
   const runtimeSampledAt = ref(0)
+  // Opaque URL-safe credential from the current runtime page snapshot.
+  // Empty for static queries, first runtime pages, stale/old-service results.
+  const runtimeSnapshot = ref('')
+  const runtimeSnapshotStale = ref(false)
   const nextCursor = ref('')
   const loading = ref(false)
   const error = ref('')
@@ -126,6 +132,7 @@ export function useClientPage() {
   const batchGuards = new Map<string, IdempotencyGuard>()
 
   const filterKey = computed(() => JSON.stringify(buildClientFilter(filter)))
+  const runtimeQuery = computed(() => isRuntimeClientQuery(filter.state, sort.value))
   const selectedCount = computed(() => selectedIds.value.length)
   const snapshotCount = computed(() => snapshot.value
     ? Math.max(0, snapshot.value.count - excludeIds.value.length)
@@ -173,6 +180,44 @@ export function useClientPage() {
       return { target: { ids }, count: ids.length, snapshotExcludes: 0 }
     }
     return null
+  }
+
+  function runtimeSnapshotStaleDetail(): ClientErrorDetail {
+    return {
+      code: 'RUNTIME_SNAPSHOT_STALE',
+      message: i18n.global.t('client.runtimeSnapshotStale'),
+      ids: [],
+      fields: [],
+      raw: null,
+    }
+  }
+
+  function runtimeSnapshotLimitDetail(): ClientErrorDetail {
+    return {
+      code: 'RUNTIME_SNAPSHOT_LIMIT',
+      message: i18n.global.t('client.runtimeSnapshotLimit'),
+      ids: [],
+      fields: [],
+      raw: null,
+    }
+  }
+
+  function markRuntimeSnapshotStale(): void {
+    runtimeSnapshot.value = ''
+    runtimeSnapshotStale.value = true
+    invalidateSelectionRequests()
+  }
+
+  function selectionContextKey(): string {
+    return [
+      filterKey.value,
+      sort.value,
+      order.value,
+      String(limit.value),
+      isRuntimeClientQuery(filter.state, sort.value) ? 'runtime' : 'static',
+      runtimeSnapshot.value,
+      runtimeSnapshotStale.value ? 'stale' : 'fresh',
+    ].join('|')
   }
 
   function invalidateSelectionRequests(): void {
@@ -225,7 +270,10 @@ export function useClientPage() {
     snapshot.value = next
   }
 
-  async function createSelection(filterInput: ClientFilter | Record<string, unknown>): Promise<{ ok: boolean, snapshot?: ClientSelection, detail?: ClientErrorDetail, stale?: boolean }> {
+  async function createSelection(
+    filterInput: ClientFilter | Record<string, unknown>,
+    runtimeSnapshotArg?: string,
+  ): Promise<{ ok: boolean, snapshot?: ClientSelection, detail?: ClientErrorDetail, stale?: boolean }> {
     let built: Record<string, unknown>
     try {
       built = buildClientFilter(filterInput as ClientFilter)
@@ -233,10 +281,22 @@ export function useClientPage() {
       const message = e instanceof Error ? e.message : String(e)
       return { ok: false, detail: { code: 'INVALID_FILTER', message, ids: [], fields: [], raw: null } }
     }
-    const msg = await clientApi.selection(built)
+    let snapshotArg = runtimeSnapshotArg
+    if (snapshotArg === undefined && built.state === 'online') {
+      if (!isRuntimeSnapshot(runtimeSnapshot.value) || runtimeSnapshotStale.value) {
+        return { ok: false, detail: runtimeSnapshotStaleDetail() }
+      }
+      snapshotArg = runtimeSnapshot.value
+    }
+    if (snapshotArg !== undefined && !isRuntimeSnapshot(snapshotArg)) {
+      return { ok: false, detail: runtimeSnapshotStaleDetail() }
+    }
+    const msg = await clientApi.selection(built, snapshotArg)
     if (destroyed) return { ok: false, stale: true }
     if (!msg.success || !msg.obj) {
       const detail = clientError(msg, 'selection')
+      if (detail.code === 'RUNTIME_SNAPSHOT_STALE') return { ok: false, detail: runtimeSnapshotStaleDetail() }
+      if (detail.code === 'RUNTIME_SNAPSHOT_LIMIT') return { ok: false, detail: runtimeSnapshotLimitDetail() }
       return { ok: false, detail }
     }
     return { ok: true, snapshot: msg.obj }
@@ -246,6 +306,7 @@ export function useClientPage() {
     const requestSeq = ++selectionSeq
     const epoch = selectionEpoch
     const keyAtStart = filterKey.value
+    const contextAtStart = selectionContextKey()
     let payload: ClientFilter
     try {
       payload = extraFilter ? { ...activeFilter(), ...extraFilter } : activeFilter()
@@ -253,12 +314,27 @@ export function useClientPage() {
       const message = e instanceof Error ? e.message : String(e)
       return { ok: false, detail: { code: 'INVALID_FILTER', message, ids: [], fields: [], raw: null } }
     }
-    const result = await createSelection(payload)
-    if (destroyed || requestSeq !== selectionSeq || epoch !== selectionEpoch || filterKey.value !== keyAtStart) {
+    let runtimeSnapshotArg: string | undefined
+    const needsRuntimeSnapshot = isRuntimeClientQuery(payload.state, sort.value)
+    if (needsRuntimeSnapshot) {
+      if (!isRuntimeSnapshot(runtimeSnapshot.value) || runtimeSnapshotStale.value) {
+        const detail = runtimeSnapshotStaleDetail()
+        error.value = detail.message
+        errorCode.value = detail.code
+        return { ok: false, detail }
+      }
+      runtimeSnapshotArg = runtimeSnapshot.value
+    }
+    const result = await createSelection(payload, runtimeSnapshotArg)
+    if (destroyed || requestSeq !== selectionSeq || epoch !== selectionEpoch
+      || filterKey.value !== keyAtStart || contextAtStart !== selectionContextKey()) {
       return { ok: false, stale: true }
     }
     if (!result.ok || !result.snapshot) {
       if (result.detail) {
+        if (result.detail.code === 'RUNTIME_SNAPSHOT_STALE' || result.detail.code === 'RUNTIME_SNAPSHOT_LIMIT') {
+          markRuntimeSnapshotStale()
+        }
         error.value = result.detail.message
         errorCode.value = result.detail.code
       }
@@ -273,22 +349,50 @@ export function useClientPage() {
     return result
   }
 
-  async function loadPage(): Promise<ClientPageResult> {
+  async function loadPageInternal(runtimeFirstRefresh = false): Promise<ClientPageResult> {
     const seq = ++pageSeq
     loading.value = true
     try {
-      let targetPage = page.value
+      let targetPage = runtimeFirstRefresh ? 1 : page.value
       for (let attempt = 0; attempt < 2; attempt++) {
+        const queryIsRuntime = isRuntimeClientQuery(filter.state, sort.value)
+        let snapshotForRequest = ''
+        if (queryIsRuntime) {
+          if (runtimeFirstRefresh) {
+            // Active runtime refresh starts a brand-new first-page snapshot.
+            snapshotForRequest = ''
+          } else if (isRuntimeSnapshot(runtimeSnapshot.value) && !runtimeSnapshotStale.value) {
+            snapshotForRequest = runtimeSnapshot.value
+          } else if (targetPage > 1) {
+            // Old services or an already stale snapshot must never issue an
+            // uncertain page request without the matching credential.
+            markRuntimeSnapshotStale()
+            const detail = runtimeSnapshotStaleDetail()
+            error.value = detail.message
+            errorCode.value = detail.code
+            return { ok: false, detail }
+          }
+        }
         const msg = await clientApi.page({
           ...activeFilter(),
           limit: limit.value,
           page: targetPage,
           sort: sort.value,
           order: order.value,
+          ...(snapshotForRequest ? { runtimeSnapshot: snapshotForRequest } : {}),
         })
         if (destroyed || seq !== pageSeq) return { ok: false, stale: true }
         if (!msg.success || !msg.obj) {
           const detail = clientError(msg, 'load')
+          if (detail.code === 'RUNTIME_SNAPSHOT_STALE' || detail.code === 'RUNTIME_SNAPSHOT_LIMIT') {
+            if (!runtimeFirstRefresh) markRuntimeSnapshotStale()
+            const safe = detail.code === 'RUNTIME_SNAPSHOT_LIMIT'
+              ? runtimeSnapshotLimitDetail()
+              : runtimeSnapshotStaleDetail()
+            error.value = safe.message
+            errorCode.value = safe.code
+            return { ok: false, detail: safe }
+          }
           error.value = detail.message
           errorCode.value = detail.code
           // Keep the previous valid rows/total/counts; never replace with mock
@@ -296,6 +400,21 @@ export function useClientPage() {
           return { ok: false, msg, detail }
         }
         const data = msg.obj
+        let snapshotMissing = false
+        if (queryIsRuntime) {
+          if (isRuntimeSnapshot(data.runtimeSnapshot)) {
+            runtimeSnapshot.value = data.runtimeSnapshot
+            runtimeSnapshotStale.value = false
+          } else {
+            // Older service without the credential: the current page may be
+            // read, but cross-page paging/selection stays blocked until refresh.
+            markRuntimeSnapshotStale()
+            snapshotMissing = true
+          }
+        } else {
+          runtimeSnapshot.value = ''
+          runtimeSnapshotStale.value = false
+        }
         const empty = !Array.isArray(data.items) || data.items.length === 0
         if (empty && data.total > 0 && targetPage > 1) {
           // Deleting the last row of a page must land on the previous/last
@@ -304,6 +423,7 @@ export function useClientPage() {
           page.value = targetPage
           continue
         }
+        page.value = targetPage
         items.value = (data.items ?? []).map(row => ({ ...row, runtime: row.runtime ?? null }))
         total.value = data.total ?? 0
         counts.expired = data.counts?.expired ?? 0
@@ -316,6 +436,11 @@ export function useClientPage() {
         nextCursor.value = data.nextCursor ?? ''
         error.value = ''
         errorCode.value = ''
+        if (snapshotMissing) {
+          const detail = runtimeSnapshotStaleDetail()
+          error.value = detail.message
+          errorCode.value = detail.code
+        }
         // Invalidate any runtime request belonging to the previous page so
         // its late success/failure cannot apply here. The in-flight slot is
         // owned by the real request and released only in its finally; a new
@@ -334,8 +459,19 @@ export function useClientPage() {
     }
   }
 
+  async function loadPage(): Promise<ClientPageResult> {
+    return loadPageInternal(false)
+  }
+
   async function refreshPage(): Promise<ClientPageResult> {
-    return loadPage()
+    if (!isRuntimeClientQuery(filter.state, sort.value)) return loadPage()
+    // Invalidate old page loads and in-flight runtime polls up front; the
+    // displayed page/rows/times/token stay untouched until a new first-page
+    // snapshot is actually applied. Frozen selection/excludes are preserved.
+    runtimeSeq++
+    dataVersion++
+    invalidateSelectionRequests()
+    return loadPageInternal(true)
   }
 
   function runtimeUnavailableDetail(): ClientErrorDetail {
@@ -362,7 +498,7 @@ export function useClientPage() {
   }
 
   async function refreshRuntime(): Promise<ClientPageResult> {
-    if (destroyed || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+    if (destroyed || loading.value || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
       return { ok: true, stale: true }
     }
     const ids = items.value.map(row => row.id).slice(0, 100)
@@ -499,6 +635,14 @@ export function useClientPage() {
       push.error({ title: i18n.global.t('failed'), message: detail.message || i18n.global.t('client.runtimeUnavailable') })
       return true
     }
+    if (detail.code === 'RUNTIME_SNAPSHOT_STALE') {
+      push.error({ title: i18n.global.t('failed'), message: detail.message || i18n.global.t('client.runtimeSnapshotStale') })
+      return true
+    }
+    if (detail.code === 'RUNTIME_SNAPSHOT_LIMIT') {
+      push.error({ title: i18n.global.t('failed'), message: detail.message || i18n.global.t('client.runtimeSnapshotLimit') })
+      return true
+    }
     if (isSelectionUnavailable({ success: false, msg: detail.message, obj: detail.raw })) {
       clearSnapshot()
       push.error({ title: i18n.global.t('failed'), message: detail.message || i18n.global.t('client.selectionExpired') })
@@ -511,7 +655,7 @@ export function useClientPage() {
   // state (filter, page, selection, rows) is kept intact.
   async function mutateQuery(
     mutate: () => void,
-    opts: { clearSelection?: boolean, revertSelection?: boolean } = {},
+    opts: { clearSelection?: boolean, revertSelection?: boolean, newQuery?: boolean } = {},
   ): Promise<ClientPageResult> {
     const previous = {
       filter: { ...filter },
@@ -522,8 +666,15 @@ export function useClientPage() {
       selectedIds: selectedIds.value.slice(),
       snapshot: snapshot.value,
       excludeIds: excludeIds.value.slice(),
+      runtimeSnapshot: runtimeSnapshot.value,
+      runtimeSnapshotStale: runtimeSnapshotStale.value,
     }
     mutate()
+    if (opts.newQuery) {
+      runtimeSnapshot.value = ''
+      runtimeSnapshotStale.value = false
+      invalidateSelectionRequests()
+    }
     if (opts.clearSelection !== false) clearSelection()
     const result = await loadPage()
     if (!result.ok) {
@@ -534,6 +685,10 @@ export function useClientPage() {
       order.value = previous.order
       limit.value = previous.limit
       persistLimit(previous.limit)
+      if (opts.newQuery && result.detail?.code !== 'RUNTIME_SNAPSHOT_STALE') {
+        runtimeSnapshot.value = previous.runtimeSnapshot
+        runtimeSnapshotStale.value = previous.runtimeSnapshotStale
+      }
       if (opts.revertSelection) {
         selectedIds.value = previous.selectedIds
         snapshot.value = previous.snapshot
@@ -551,7 +706,7 @@ export function useClientPage() {
     return mutateQuery(() => {
       filter.q = q
       page.value = 1
-    }, { revertSelection: true })
+    }, { revertSelection: true, newQuery: true })
   }
 
   async function applyFilter(next: Partial<ClientPageFilterDraft>): Promise<ClientPageResult> {
@@ -560,14 +715,14 @@ export function useClientPage() {
     return mutateQuery(() => {
       Object.assign(filter, next)
       page.value = 1
-    }, { revertSelection: true })
+    }, { revertSelection: true, newQuery: true })
   }
 
   async function clearFilterState(): Promise<ClientPageResult> {
     return mutateQuery(() => {
       Object.assign(filter, emptyFilter())
       page.value = 1
-    }, { revertSelection: true })
+    }, { revertSelection: true, newQuery: true })
   }
 
   async function toggleUsageFilter(key: ClientFilterUsage): Promise<ClientPageResult> {
@@ -581,7 +736,7 @@ export function useClientPage() {
       sort.value = key
       order.value = nextOrder
       page.value = 1
-    }, { clearSelection: false })
+    }, { clearSelection: false, newQuery: true })
   }
 
   async function setPageSize(size: number): Promise<ClientPageResult> {
@@ -591,12 +746,21 @@ export function useClientPage() {
     return mutateQuery(() => {
       limit.value = next
       page.value = 1
-    }, { clearSelection: false })
+    }, { clearSelection: false, newQuery: true })
   }
 
   async function goToPage(nextPage: number): Promise<ClientPageResult> {
     const target = Math.max(1, Math.floor(nextPage))
     if (target === page.value) return { ok: true }
+    if (isRuntimeClientQuery(filter.state, sort.value)
+      && (runtimeSnapshotStale.value || !isRuntimeSnapshot(runtimeSnapshot.value))) {
+      markRuntimeSnapshotStale()
+      const detail = runtimeSnapshotStaleDetail()
+      error.value = detail.message
+      errorCode.value = detail.code
+      notifyDependencyOrSelection(detail)
+      return { ok: false, detail }
+    }
     return mutateQuery(() => {
       page.value = target
     }, { clearSelection: false })
@@ -778,6 +942,9 @@ export function useClientPage() {
     counts,
     sampledAt,
     runtimeSampledAt,
+    runtimeSnapshot,
+    runtimeSnapshotStale,
+    runtimeQuery,
     nextCursor,
     loading,
     error,
