@@ -911,14 +911,14 @@ func (c *Core) RetireInboundAuthGenerations(tag string) (InboundAuthRevokeResult
 | 场景 | 精确连接载体生命周期/撤权 | 验证 |
 |---|---|---|
 | Hysteria TCP 流（标准 `*STDServerConfig` transport 路径） | 支持 | 真实本机 QUIC+TLS+Hysteria 握手回环（多流同 token、子流关闭、自然退出、主动踢、禁用新连接、旧回调/源复用隔离、混合 legacy 包路径） |
-| TUIC TCP 流（标准 transport） | 实现同接缝 | 编译 + 共享 quicgrace 载体测试（含 CachedConn `Upstream()` 解包）；未做真实 TUIC 握手 |
-| Hysteria2 TCP 流（标准 transport） | 实现同接缝 | 编译 + 共享 quicgrace 载体测试；未做真实 Hysteria2 握手 |
+| TUIC TCP 流（标准 transport） | 支持 | 真实本机 QUIC+TLS+TUIC 握手回环（第十四轮：认证、多流同载体、关闭子流、按 ID 踢、无关客户、同源重新拨号新载体、退出清理）；原共享 quicgrace 载体测试保留 |
+| Hysteria2 TCP 流（标准 transport） | 支持 | 真实本机 QUIC+TLS+Hysteria2 HTTP/3 认证握手回环（第十四轮同项）；原共享 quicgrace 载体测试保留 |
 | 三协议 UDP 包连接 | 否（legacy source 路径保持可用） | Hysteria 合成包 handler 验证 legacy 仍登记且不误关同 source 精确流；真实 UDP/迁移未测 |
 | 不可注入 ConnContext 的 inner `qtls.ServerConfig` listener | 否（legacy 路径可用） | 代码路径确认；未测自定义 inner listener 协议握手 |
 | 首次流前的用户/ID 撤权 | 否（未声称支持） | 仅 carrier 首流注册后进入 registry；后续需上游在认证时暴露连接身份/认证代际或协议级绑定 |
 | 载体身份 vs 认证代际 | 分离 | carrier key 独立于 `identity.AuthGeneration`；三 QUIC 协议认证代际未接（后续工作） |
 
-- 其他剩余边界：legacy UDP/特殊 listener 条目仍无连接退出回调（受上游无关联限制，后续需上游/协议认证链路补齐）；精确路径仅覆盖 TCP 流，不用地址/名称/ID 伪推；没有真实 UDP 回环、其他协议真实握手或 5 万/10 万真实并发/吞吐结论。
+- 其他剩余边界：legacy UDP/特殊 listener 条目仍无连接退出回调（受上游无关联限制，后续需上游/协议认证链路补齐）；精确路径仅覆盖 TCP 流，不用地址/名称/ID 伪推；TUIC/Hysteria2 真实 TCP 握手见第十四轮，仍未做真实 UDP 回环、其他协议真实握手或 5 万/10 万真实并发/吞吐结论。
 
 ## 4. 验证与日志
 
@@ -974,3 +974,52 @@ func (c *Core) RetireInboundAuthGenerations(tag string) (InboundAuthRevokeResult
   - `tmp/06a-quic2/affected-race.log`：`go test ./core/protocol/hysteria ./core/protocol/tuic ./core/protocol/hysteria2 -count=1 -race` 通过（TUIC/Hysteria2 无测试文件，完成编译）。
   - `tmp/06a-quic2/build-vet-diff.log`：`go build ./...`、`go vet ./core/... ./service`、`git diff --check` 通过。
 - 未测/边界：未新增真实 TUIC/Hysteria2 握手、真实 UDP 回环或 5 万/10 万并发/吞吐结论；首次认证流前撤权与 UDP 包精确关联仍不声称支持；模式仍不用名称/地址猜测，也不禁用 legacy UDP/inner listener；不修改协议行为与 05 接线。
+
+
+---
+
+# 第十四轮：TUIC/Hysteria2 真实握手载体证据与 cleanup owner 收尾
+
+## 起点与提交
+
+- 起点：`930d6e5c283fcb26d96e143fa52a3421a77d2a75`（干净；未合其他 SHA）。
+- 独立提交：
+  - `0f769a6` `refactor(quicgrace): keep cleanup conn local to owner closure`
+  - `790ebd6` `test(tuic): exercise real handshake and exact carrier lifecycle`
+  - `480ff59` `test(hysteria2): exercise real handshake and exact carrier lifecycle`
+  - 本文件所在文档提交。
+- 本轮仅改 `core/quicgrace/quicgrace.go` 窄收尾、新增 `core/protocol/{tuic,hysteria2}/carrier_e2e_test.go` 与文档；未改任何协议生产代码、原测试断言、Hysteria/QUIC/legacy 用例、05/数据库/依赖或版本。
+
+## 1. cleanup owner 局部 conn 收尾
+
+- `Carrier` 结构体移除 `cleanupConn *quic.Conn` 缓存字段；`Carrier.cleanup(closeConn bool)` 在 `sync.Once.Do` 闭包内使用该次调用局部变量 `conn` 完成 detach 与 `Sessions.remove` 清理，不再为每个已退役 carrier 强持有连接，也去掉 `sync.Once` 之后的二次 `c.mu` 取锁与公共缓存读取。
+- `Carrier.Close()` 只以 `cleanup(true)` 调用：若本调用是 `Once` owner，则在 `sync.Once` 返回后于所有锁外调用 `conn.CloseWithError(0, "")`；非 owner 调用不持有/关闭 conn（若清理已由连接 context 退出完成，连接已由 context 关闭）。`onContextDone()` 调用 `cleanup(false)`，不进行网络关闭。并发清理仍在 `sync.Once` 内等待首次 owner 完成实际 `UnregisterCarrier`/Sessions 索引释放后才返回，保留上一轮“等待实际注销、网络关闭锁外、Context 回调与 Close 不互等”的全部语义。
+- 回归：`tmp/06a-quic3/cleanup-refactor-race.log` 通过 `go test ./core/quicgrace ./core/usersession ./core/protocol/hysteria -count=1 -race`，覆盖真实 QUIC 清理/first-detach 与 watcher/listener.Close 交错、精确/legacy 互斥、Hysteria 真实回环及原断言。
+
+## 2. TUIC 真实握手与精确载体证据
+
+- `core/protocol/tuic/carrier_e2e_test.go` 真实启动生产入口 `NewInbound` + `Inbound.Start`（临时 ECDSA 证书、本机 `127.0.0.1` 临时 UDP 端口、TLS ALPN `h3`），使用上游真实 `sing-quic/tuic.Client.DialConn` 完成 TLS/QUIC 握手、UUID/password 认证与 TCP 流；身份注册表 `alice=42`、`bob=99` 经 `identity.ContextWithRegistry` 注入生产入站。
+- 断言：
+  - 路由回调收到的真实 TUIC 连接（可能经 `CachedConn` 包装）通过 `quicgrace.CarrierFromConn(conn)` 解析到非空 carrier，且与 `route1.carrier`/`EnsureTracked` token 一致；`inbound.quic.LiveConnections()==1 && LiveCarriers()==1`。
+  - 同 `tuic.Client` 第二次 `DialConn` 复用原 QUIC 连接：`route2.carrier == route1.carrier`、同 token，连接/载体数保持 1。
+  - 关闭第一个子流并等待路由端 `done` 后，第二条流仍可回显，第三条子流仍解析同一 carrier，连接/载体索引不丢；`bob` 使用独立凭据/独立 carrier 且长连接全程存活。
+  - 无关 ID `CloseClientSessions([]uint64{999}) == 0`；`KickClientSessions(42) == 1`（按捕获的稳定 ClientID 只切断 alice 的旧 carrier/全部旧流），旧流读写失败、旧 carrier `EnsureTracked` 返回 false、live 连接/载体只剩 bob 的 1 个，bob 长连接继续回显。
+  - 关闭旧客户端后以同一 alice 有效凭据、同一固定本地 UDP 源端口重新拨号（显式新客户端/新连接，不复用旧连接）获得与旧 carrier 指针/token 均不同的全新 carrier 并成功回显；证明不是按同地址/固定名称/固定端口推断，且旧 carrier 无法重开。
+  - 关闭所有客户端后等待 `LiveConnections/LiveCarriers == 0`、`KickClientSessions(42/99) == 0`；显式 `scope.Close()` 后索引仍为 0。
+- 首次真实握手用例运行即通过（生产代码已按上一轮接好精确 carrier，本轮只补真实验证，无伪造认证或绕过握手；未制造人为红灯）：`tmp/06a-quic3/tuic-first.log`、`protocol-race.log`、`protocol-race3.log`、`affected-race.log`。
+
+## 3. Hysteria2 真实握手与精确载体证据
+
+- `core/protocol/hysteria2/carrier_e2e_test.go` 真实启动生产入口 `NewInbound` + `Inbound.Start`（临时 ECDSA 证书、本机 `127.0.0.1` 临时 UDP 端口、ALPN `h3`），使用上游真实 `sing-quic/hysteria2.Client.DialConn` 完成 QUIC/TLS、HTTP/3 密码认证与 TCP 流；同样注入 `alice=42`、`bob=99` 稳定身份。
+- 断言与 TUIC 对齐：
+  - 路由真实 `*hysteria2.serverConn` 经 `CarrierFromConn` 解析非空 carrier，经 `EnsureTracked` 返回真实认证登记的 alice token；`LiveConnections/LiveCarriers == 1`。
+  - 同客户端多流复用同一 carrier/token；关闭子流后其余流与第三条流仍工作且同一 carrier；bob 独立 carrier 长连接存活；无关 ID 关闭为 0。
+  - `KickClientSessions(42) == 1` 关闭 alice 旧 carrier 及旧流，旧 carrier `EnsureTracked` false、旧流不可用，bob 长连接保持；关闭旧客户端后以同有效凭据、同固定本地 UDP 源端口重新拨号得到全新 carrier/token 且可用。
+  - 自然退出后 `LiveConnections/LiveCarriers == 0`、ID 42/99 无残留；显式 `scope.Close()` 后索引为 0。
+- 证据：`tmp/06a-quic3/hy2-first.log`、`protocol-race.log`、`protocol-race3.log`、`affected-race.log`。
+
+## 4. 回归、静态检查与未测边界
+
+- 受影响定向 race：`tmp/06a-quic3/affected-race.log` 通过 `go test ./core/quicgrace ./core/usersession ./core/protocol/hysteria ./core/protocol/tuic ./core/protocol/hysteria2 -count=1 -race`；`protocol-race3.log` 通过 TUIC/Hysteria2 真实握手用例 `-count=3 -race`；原 Hysteria 真实回环、原 QUIC 清理/交错/迁移/并发撤权及全部 legacy 断言未修改且通过。
+- 静态：`tmp/06a-quic3/build-vet-diff.log` 记录 `go build ./...`、`go vet ./core/... ./service`、`git diff --check` 与最终 HEAD 干净状态。
+- 未测/边界：本轮新增真实握手仅覆盖 TUIC/Hysteria2 TCP 流；UDP 包路径、特殊 inner listener 和首次认证流前撤权仍不宣称精确支持（legacy 路径保持可用）；未改协议认证代际/结构交接、05/service 接线、数据库/API/前端；无公网/现场/2095/其他工作树操作、无真实 UDP 回环或 5 万/10 万真实并发/吞吐结论。
