@@ -943,3 +943,45 @@ func RetryCoreApply() (CoreApplyResult, error)
 
 - 日志（`tmp/05-apply/`，不提交）：`round17_red_base.log`（修前新测试双库红灯）；`round17_new_initial.log`、`round17_new_green.log`（中间验证）；`round17_target_race_dual.log`（最终一次双库定向 `-race -count=1 -v`：32 顶层 PASS、43 子测试 PASS、0 FAIL、0 DATA RACE，覆盖 `TestImport*`、`TestCoreApplyImport*` 及非导入 reload 对照 `TestCoreApplyMergedReloadConfigFailureStillRevokes`）；`round17_build.log`、`round17_vet.log`、`round17_gofmt.txt`、`round17_diff_check.txt` 通过；此前 `round16_old_conflicts_red.log`、`round16_rework_fixture_red.log` 与子进程隔离日志保留未改。
 - **边界**：仅改 `service/import_nodes.go`、`service/core_apply_import*_test.go`、`docs/100k-apply.md`；未改 API/05 主体、全局锁、schema、旧断言、依赖、前端或其他树；未跑全包/容量/02A 固定端口/外网，SQLite 为语义回归，PG 真实冷启与锁证据使用私有 PG17 UTF8 Unix socket 禁 TCP（已停止）；跨模块联合交错仍由后续 integration 验证。
+
+---
+
+# 第五轮补强：Import 确认竞争、真实冷却故障与 Reapply 收口
+
+## 起点与提交
+
+- 起点：`2ac3806eb98c9201999b5bbf5bbb6cef0500c436`（干净，不合其他 SHA）。
+- 本轮逐项提交：
+  - `ba46961c26abf894ddc37771729a124f78e38008` `fix(core-apply): verify raced and replayed import result identity`
+  - `da05630efbb2d83d1615a2bd2ce79e9b065015de` `fix(core-apply): surface maintenance read errors and isolate cooldown test`
+  - `ee518d43d95fe542d7584c137283c5488594e122` `refactor(core-apply): centralize import reapply recovery and result reads`
+  - 本文件所在文档提交。
+- 写区严格为 `service/import_nodes.go`、`service/core_apply_import_safety_test.go`、`service/core_apply.go` 纯函数提取与 `docs/100k-apply.md`；未改 API、配置/订阅/守卫/全局锁、旧断言、schema、其他模块或发布状态。
+
+## 确认竞争与存储身份校验
+
+- **`confirmImportStatusRace` 严格只读确认**：条件状态更新 0 行后重取的行必须与旧快照具有相同批身份：行 `Id`、`BatchId`、`Actor`、`IdemKey`、`RequestHash`、原始 `Request`、`Count`、`Group`、`CreatedAt`；同时校验当前结果非空 `BatchID`/Group/正 `Count`/Items 数、对应 `outboundIds` 证据合法、成功结果 `Core.Status/BatchStatus == applied` 且无错误/原因、当前版本非 0 并等于本次目标 `coreStatus.ApplyVersion`。只有持久 `coreApplyVersionConfirmedApplied(state,version)` 也确证时，才可只读接受已 applied 行，且不改写批行；否则返回 `BATCH_STATUS_UNSAVED`，无写、无循环。迟到 pending/failed 对已确证 applied 行的不可降级语义保持。
+- **测试快照真正独立**：原 `TestImportRecordStatusRacesAndEnrichmentSafetyBothBackends` 在 applied 状态转换前独立加载三份旧批次/结果快照（applied 写入、迟到 pending、迟到 failed），不再复用可变或重新加载的同一对象；新增五类未确证 applied 行竞争（混批结果、错版本、空 items、核心状态未确证、请求身份被改）均拒绝且行保持原 applied 结果/哈希/状态。
+- **空结果/证据边界**：`validateImportStoredResultIdentity` 现在拒绝 `Count <= 0`、空 `Items`、Group 不一致；`parseImportBatchOutboundEvidence` 拒绝存在但 `[]`/`null`/空或含 0 的 `outboundIds`，历史缺失该字段仍合法。`decodeImportReplay` 与 `GetBatch` 均校验存储结果身份与出站证据：换批/错 Count 返回 `BATCH_CORRUPT`，同时合法旧版无 `outboundIds` 的 applied version 0 重放/GetBatch 只读兼容保持。
+
+## 维护读取故障与真实冷却子进程
+
+- **返回错误的维护读取**：Reapply 冷启前改用可返回错误的 `(&SettingService{}).GetMaintenance()`；读取失败释放 guard、返回固定脱敏 `DB_ERROR`（`unable to read the core maintenance setting; the batch was not started`），不启动/不发布/不改批或状态、不回显原始值或解析错误。维护为真时仍保持 skipped 反馈且不启动。
+- **移除旧测试直接写全局冷却变量**：删除迟滞测试对 `lastStartFailTime` 的直接赋值/恢复，改由 `TestImportReapplyColdStartCooldownSubprocessBothBackends` 启动同一测试二进制的有界子进程（SQLite 与私有 PG17 各一真实后端），在子进程内占用 `Core.Start` 的真实本地回环入站端口触发启动失败：
+  - 首次 `Reapply` 返回脱敏 `CORE_APPLY_FAILED`，核心未运行、guard 已释放，持久 pending 的 Attempts/LastError 与无关失败任务的预算完全不变，批次不被误标 applied。
+  - 立即释放占用端口后的下一次 `Reapply` 仍在真实冷却窗口内返回 skipped cooldown，不启动核心且不改写未关联重试预算。
+  - 父进程有界回收子进程并断言 `IMPORT_COOLDOWN_BACKEND_MARKER=sqlite|postgres` 与子项 PASS 标记；维护、nil-core、在线长流原控制仍保留。
+
+## Reapply 去重与状态读取区分
+
+- **共享加载/验证/收敛**：新增 `loadImportBatchForReapply` 统一加载批、归属、结果身份与证据校验；新增 `recordReapplyAndEnrich` 统一记录后标记 Replayed/补链；新增 `reapplyAppliedBatchReadOnly` 统一已 applied 批次只读对账（含旧 version 0 兼容）。`Reapply` 与 `reapplyThroughStoppedColdStart` 复用这些函数，消除多条 `releaseGuard→record→Replayed→Enrich→return` 重复链与重复批次/状态读取。
+- **guard 范围与错误语义**：停核 guard 只覆盖锁内加载/归属/版本/证据复验与真实 `startCoreLocked(false)`，在记录状态、Enrich、错误返回前释放；不再递归调用 `Reapply`（锁内发现已 applied 时释放 guard 后走只读对账）；所有错误返回不做无用补链。启动后状态读取失败明确返回 `DB_ERROR`（`unable to verify the core apply state after start`），与核心成功但未能确证该版本的 `CORE_APPLY_FAILED` 区分；锁内重新核验归属版本保持。
+- **纯结果读取**：`service/core_apply.go` 仅把原 `CoreApplyResultOf` 已读取状态的纯计算提取为 `coreApplyResultFromState(state,version)`，既有 `CoreApplyResultOf` 全套行为不变；Reapply 用同一已读状态/纯函数推导启动前后结果，避免对同一版本再次读取状态。
+
+## 验证日志与边界
+
+- 红灯：`tmp/05-apply/round18_red_base.log`（基线 `2ac3806` 上确认竞争/重放换批/空结果/维护读取/真实冷却测试失败，证明修复前红灯）。
+- 逐项验证：`round18_item1_tests.log`（确认竞争、换批与空结果、旧版兼容及状态竞争双库通过）；`round18_item2_tests.log`（维护读错误与 SQLite/PG17 真实端口冲突冷却子进程通过）。
+- 最终定向双库 race：`round18_target_race_dual.log`（SQLite + 私有 PG17 UTF8 Unix socket 禁 TCP，`-race -count=1 -v`：37 顶层 PASS、54 子测试 PASS、1 helper 顶层 SKIP、0 FAIL、0 DATA RACE；覆盖 `TestImport*`、`TestCoreApplyImport*` 与 `TestCoreApplyMergedReloadConfigFailureStillRevokes`，含真实冷启、版本竞争、applied 状态竞争、重放、Commit 未知、维护/nil/long-stream 控制）。
+- 检查：`round18_build.log`、`round18_vet.log`、`round18_gofmt.txt`、`round18_diff_check.txt` 通过；私有临时 PG17 已停止。
+- **边界**：仅定向测试，未跑全包/容量/02A 固定端口/外网；SQLite 仅语义回归，PG17 提供真实锁/冷启与端口冲突证据；跨写者 API/Import 联合交错、06B 挂接、其他协议/手工 auth_user 及最终规模验证仍未覆盖，不能据此宣称可发布。
