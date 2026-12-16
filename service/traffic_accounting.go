@@ -1461,8 +1461,9 @@ func (a *TrafficAccounting) ackLiveTracker(entry *trafficSpoolEntry, tracker *co
 	return tracker.AckTrafficBatch(entry.BatchID)
 }
 
-// buildTrafficHistoryRows projects a batch into legacy stats rows. Inbound,
-// outbound, managed user names and Unmanaged names all participate in the
+// buildTrafficHistoryRows projects a batch into stats rows. Inbound and
+// outbound tags, managed clients by stable ClientID (resource "client", tag
+// decimal id) and Unmanaged labels (resource "user") participate in the
 // optional history stream; Unmanaged never enters client_usage (that happens
 // only from batch.Users by stable ClientID). The history switch is not a usage
 // switch: callers always settle usage and only conditionally write these rows.
@@ -1483,7 +1484,7 @@ func buildTrafficHistoryRows(batch core.TrafficBatch) []model.Stats {
 		add("outbound", item.Tag, item.Up, item.Down)
 	}
 	for _, item := range batch.Users {
-		add("user", item.Name, item.Up, item.Down)
+		add(statsClientResource, statsClientTag(item.ClientID), item.Up, item.Down)
 	}
 	for _, item := range batch.Unmanaged {
 		add("user", item.Tag, item.Up, item.Down)
