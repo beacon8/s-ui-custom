@@ -952,6 +952,7 @@ func sampleClientRuntime(targets []clientRuntimeTarget, fallbackMs int64) (map[u
 	}
 	snap := registry.Acquire()
 	ids := make([]uint64, 0, len(targets))
+	names := make([]string, 0, len(targets))
 	seen := make(map[uint64]struct{}, len(targets))
 	for _, target := range targets {
 		if target.ID == 0 || target.Name == "" {
@@ -966,11 +967,12 @@ func sampleClientRuntime(targets []clientRuntimeTarget, fallbackMs int64) (map[u
 		}
 		seen[id] = struct{}{}
 		ids = append(ids, id)
+		names = append(names, target.Name)
 	}
 	if len(ids) == 0 {
 		return nil, fallbackMs
 	}
-	summary := tracker.ClientRuntimeSummarySnapshot(ids)
+	summary := tracker.ClientRuntimeSummarySnapshot(ids, names...)
 	// Prove the exact same Core/Box/tracker/authorization snapshot and that the
 	// core was still running/current when the tracker read finished.
 	if corePtr != c || !c.IsRunning() || c.GetInstance() != box || c.GetCtx() != ctx || box.SessionTracker() != tracker {
@@ -985,6 +987,11 @@ func sampleClientRuntime(targets []clientRuntimeTarget, fallbackMs int64) (map[u
 	result := make(map[uint]*ClientRuntime, len(summary.Clients))
 	for _, entry := range summary.Clients {
 		if entry.ClientID == 0 {
+			continue
+		}
+		if entry.Ambiguous {
+			// Unmanaged same-name activity means the stable-id view is
+			// incomplete; the display name only vetoes, never affirms.
 			continue
 		}
 		if !summary.ActivityKnown && entry.Connections == 0 {

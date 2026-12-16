@@ -102,6 +102,10 @@ type ClientRuntime struct {
 	// publication exists; callers must not treat Online=false as trusted
 	// offline without a live connection.
 	Online bool `json:"online"`
+	// Ambiguous is set when an unmanaged same-display-name live session or
+	// recent unmanaged traffic exists for this target name. The display name
+	// only vetoes attribution; it never affirms this stable id is online.
+	Ambiguous bool `json:"ambiguous,omitempty"`
 }
 
 // ClientRuntimeSnapshot is the batch response for stable client ids. Running
@@ -307,8 +311,11 @@ const (
 // userSessionIndex keeps one user's sessions in creation order (newest first)
 // so reading or closing a user never walks every session on the server.
 type userSessionIndex struct {
-	live  map[uint64]*Session
-	order *list.List
+	live map[uint64]*Session
+	// unmanaged counts live ClientID 0 sessions in this same-name bucket so
+	// runtime ambiguity checks are O(1) per requested target name.
+	unmanaged int
+	order     *list.List
 }
 
 func takeSessionPage(index *userSessionIndex, beforeID uint64, limit int, elemOf func(*Session) *list.Element) ([]*Session, uint64) {
@@ -393,6 +400,7 @@ type SessionTracker struct {
 	// access in the existing GetStats identities loop: ids with positive du/dd
 	// in the most recent normal period, cleared by the next empty period.
 	recentTrafficIDs     map[uint64]struct{}
+	recentUnmanagedNames map[string]struct{}
 	trafficCycleObserved bool
 	nextBatchID          uint64
 	pendingBatch         *TrafficBatch
@@ -414,34 +422,35 @@ type SessionTracker struct {
 
 func NewSessionTracker() *SessionTracker {
 	return &SessionTracker{
-		inbounds:         make(map[string]Counter),
-		outbounds:        make(map[string]Counter),
-		users:            make(map[string]Counter),
-		sessions:         make(map[uint64]*Session),
-		userSessions:     make(map[string]*userSessionIndex),
-		clientSessions:   make(map[uint64]*userSessionIndex),
-		authSessions:     make(map[*identity.AuthGeneration]map[uint64]*Session),
-		userLimits:       make(map[string]int),
-		userConns:        make(map[string]int),
-		userRates:        make(map[string]*userRate),
-		userIPLimits:     make(map[string]int),
-		userIPs:          make(map[string]map[netip.Prefix]*userIPState),
-		clientIPs:        make(map[uint64]map[netip.Prefix]*userIPState),
-		ipv4PrefixLen:    32,
-		ipv6PrefixLen:    64,
-		instanceID:       fmt.Sprintf("%d-%d", time.Now().UnixNano(), trackerInstanceSeq.Add(1)),
-		identities:       make(map[identityKey]Counter),
-		identityByID:     make(map[uint64]identityBuckets),
-		unmanaged:        make(map[string]Counter),
-		inboundAcked:     make(map[string]userTrafficTotal),
-		outboundAcked:    make(map[string]userTrafficTotal),
-		userAcked:        make(map[string]userTrafficTotal),
-		identityAcked:    make(map[identityKey]userTrafficTotal),
-		unmanagedAcked:   make(map[string]userTrafficTotal),
-		recentTrafficIDs: make(map[uint64]struct{}),
-		nextBatchID:      uint64(time.Now().UnixNano()),
-		activeIdentity:   make(map[string]uint64),
-		activeNameByID:   make(map[uint64]string),
+		inbounds:             make(map[string]Counter),
+		outbounds:            make(map[string]Counter),
+		users:                make(map[string]Counter),
+		sessions:             make(map[uint64]*Session),
+		userSessions:         make(map[string]*userSessionIndex),
+		clientSessions:       make(map[uint64]*userSessionIndex),
+		authSessions:         make(map[*identity.AuthGeneration]map[uint64]*Session),
+		userLimits:           make(map[string]int),
+		userConns:            make(map[string]int),
+		userRates:            make(map[string]*userRate),
+		userIPLimits:         make(map[string]int),
+		userIPs:              make(map[string]map[netip.Prefix]*userIPState),
+		clientIPs:            make(map[uint64]map[netip.Prefix]*userIPState),
+		ipv4PrefixLen:        32,
+		ipv6PrefixLen:        64,
+		instanceID:           fmt.Sprintf("%d-%d", time.Now().UnixNano(), trackerInstanceSeq.Add(1)),
+		identities:           make(map[identityKey]Counter),
+		identityByID:         make(map[uint64]identityBuckets),
+		unmanaged:            make(map[string]Counter),
+		inboundAcked:         make(map[string]userTrafficTotal),
+		outboundAcked:        make(map[string]userTrafficTotal),
+		userAcked:            make(map[string]userTrafficTotal),
+		identityAcked:        make(map[identityKey]userTrafficTotal),
+		unmanagedAcked:       make(map[string]userTrafficTotal),
+		recentTrafficIDs:     make(map[uint64]struct{}),
+		recentUnmanagedNames: make(map[string]struct{}),
+		nextBatchID:          uint64(time.Now().UnixNano()),
+		activeIdentity:       make(map[string]uint64),
+		activeNameByID:       make(map[uint64]string),
 	}
 }
 
@@ -1245,6 +1254,9 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 			t.userSessions[session.User] = index
 		}
 		index.live[session.ID] = session
+		if session.ClientID == 0 {
+			index.unmanaged++
+		}
 		session.listElem = index.order.PushFront(session)
 	}
 	if session.ClientID > 0 {
@@ -1280,6 +1292,9 @@ func (t *SessionTracker) removeSessionLocked(session *Session) bool {
 	if session.User != "" {
 		if index := t.userSessions[session.User]; index != nil {
 			delete(index.live, session.ID)
+			if session.ClientID == 0 && index.unmanaged > 0 {
+				index.unmanaged--
+			}
 			if session.listElem != nil {
 				index.order.Remove(session.listElem)
 				session.listElem = nil
@@ -1882,10 +1897,14 @@ func (t *SessionTracker) GetStats() *[]model.Stats {
 	}
 	t.recentTrafficIDs = recentTraffic
 	t.trafficCycleObserved = true
+	recentUnmanagedNames := make(map[string]struct{})
 	for name, counter := range t.unmanaged {
 		up, down := counter.read.Load(), counter.write.Load()
 		du, dd := trafficDelta(t.unmanagedAcked[name], up, down)
 		advanceNamedAck(t.unmanagedAcked, name, userTrafficTotal{up: up, down: down})
+		if name != "" && (du > 0 || dd > 0) {
+			recentUnmanagedNames[name] = struct{}{}
+		}
 		addUserDelta(name, du, dd)
 	}
 	// Legacy display-name counters are normally zero placeholders for routed
@@ -1894,8 +1913,12 @@ func (t *SessionTracker) GetStats() *[]model.Stats {
 		up, down := counter.read.Load(), counter.write.Load()
 		du, dd := trafficDelta(t.userAcked[name], up, down)
 		advanceNamedAck(t.userAcked, name, userTrafficTotal{up: up, down: down})
+		if name != "" && (du > 0 || dd > 0) {
+			recentUnmanagedNames[name] = struct{}{}
+		}
 		addUserDelta(name, du, dd)
 	}
+	t.recentUnmanagedNames = recentUnmanagedNames
 	names := make([]string, 0, len(userDeltas))
 	for name := range userDeltas {
 		names = append(names, name)
@@ -2245,23 +2268,55 @@ func (t *SessionTracker) ClientSessions(clientID uint64, beforeID uint64, limit 
 // has zero fields and an empty IP slice. ClientID 0 is not addressable and is
 // omitted. List/page polling should prefer ClientRuntimeSummarySnapshot when
 // only IPCount is needed.
-func (t *SessionTracker) ClientRuntimeSnapshot(clientIDs []uint64) ClientRuntimeSnapshot {
-	return t.clientRuntimeSnapshot(clientIDs, true)
+func (t *SessionTracker) ClientRuntimeSnapshot(clientIDs []uint64, targetNames ...string) ClientRuntimeSnapshot {
+	return t.clientRuntimeSnapshot(clientIDs, targetNames, true)
 }
 
 // ClientRuntimeSummarySnapshot returns the same stable-id runtime sample as
 // ClientRuntimeSnapshot (same Instance/SampledAt/connections/traffic) but
 // computes IPCount with len() only: no per-IP copy or sort. IPs is an empty
 // slice. Use this for list/page polling; use ClientRuntimeSnapshot only when
-// the client's IP details are actually displayed.
-func (t *SessionTracker) ClientRuntimeSummarySnapshot(clientIDs []uint64) ClientRuntimeSnapshot {
-	return t.clientRuntimeSnapshot(clientIDs, false)
+// the client's IP details are actually displayed. Optional targetNames is
+// aligned with clientIDs and only used as a same-name ambiguity veto.
+func (t *SessionTracker) ClientRuntimeSummarySnapshot(clientIDs []uint64, targetNames ...string) ClientRuntimeSnapshot {
+	return t.clientRuntimeSnapshot(clientIDs, targetNames, false)
 }
 
-func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bool) ClientRuntimeSnapshot {
+func (t *SessionTracker) hasUnmanagedSameNameActivityLocked(name string) bool {
+	if name == "" {
+		return false
+	}
+	if index := t.userSessions[name]; index != nil && index.unmanaged > 0 {
+		return true
+	}
+	if t.batchMode {
+		// Batch mode has no second publication. Existing unmanaged counters
+		// versus the batch acknowledgment watermark still prove pending
+		// unmanaged traffic for this name without reading or consuming a
+		// batch; acknowledged/cleared periods do not keep vetoing.
+		total := t.unmanagedTrafficLocked(name)
+		unmanagedAcked := t.unmanagedAcked[name]
+		legacyAcked := t.userAcked[name]
+		return total.Up > unmanagedAcked.up+legacyAcked.up || total.Down > unmanagedAcked.down+legacyAcked.down
+	}
+	if t.trafficCycleObserved {
+		if _, ok := t.recentUnmanagedNames[name]; ok {
+			return true
+		}
+	} else {
+		total := t.unmanagedTrafficLocked(name)
+		if total.Up > 0 || total.Down > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, targetNames []string, includeIPs bool) ClientRuntimeSnapshot {
 	unique := make([]uint64, 0, len(clientIDs))
+	uniqueNames := make([]string, 0, len(clientIDs))
 	seen := make(map[uint64]struct{}, len(clientIDs))
-	for _, id := range clientIDs {
+	for idx, id := range clientIDs {
 		if id == 0 {
 			continue
 		}
@@ -2270,6 +2325,11 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 		}
 		seen[id] = struct{}{}
 		unique = append(unique, id)
+		name := ""
+		if idx < len(targetNames) {
+			name = targetNames[idx]
+		}
+		uniqueNames = append(uniqueNames, name)
 	}
 	type rawEntry struct {
 		id          uint64
@@ -2278,6 +2338,7 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 		rawIPs      []rawUserIP
 		traffic     UserTraffic
 		online      bool
+		ambiguous   bool
 	}
 	entries := make([]rawEntry, 0, len(unique))
 	snapshot := ClientRuntimeSnapshot{
@@ -2288,7 +2349,7 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 	snapshot.Instance = t.instanceID
 	snapshot.SampledAt = time.Now().UnixMilli()
 	snapshot.ActivityKnown = !t.batchMode
-	for _, id := range unique {
+	for idx, id := range unique {
 		entry := rawEntry{id: id}
 		if index := t.clientSessions[id]; index != nil {
 			entry.connections = len(index.live)
@@ -2306,6 +2367,9 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 				// overflow into a false offline.
 				entry.online = true
 			}
+		}
+		if idx < len(uniqueNames) {
+			entry.ambiguous = t.hasUnmanagedSameNameActivityLocked(uniqueNames[idx])
 		}
 		if ips := t.clientIPs[id]; includeIPs {
 			entry.ipCount = len(ips)
@@ -2337,6 +2401,7 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 			Up:          entry.traffic.Up,
 			Down:        entry.traffic.Down,
 			Online:      entry.online,
+			Ambiguous:   entry.ambiguous,
 		})
 	}
 	return snapshot
