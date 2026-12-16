@@ -196,6 +196,14 @@ SUI_CLIENT_BATCH_SCALE=1000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/po
 4. `service/client.go` 的旧 `bulkEditPartial` 已改为复用集合 UPDATE 辅助（无逐人 SELECT/整批 Save、无新事务）；`LastUpdate` 三行属 05 写区，未改。
 5. `LastUpdate` 跨线协议：与 05 约定保留 `int64`，生产读写统一使用 `sync/atomic.LoadInt64`/`StoreInt64`；本线 `touchClientResourceLastUpdate` 已去掉 `68d165f` 的私有 mutex 改为 `atomic.StoreInt64`，旧读写由 05 处理；跨线 race 需在 05 接线后联测才算通过（本轮只验证本线定向 race）。
 
+### 合并 V7 业务缝与旧路径名称/行锁接线（本轮）
+
+- 合并提交 `ac79056f751633a60a231a370de2b44a9b9a88c6`：仅以 `git merge --no-ff --no-edit` 合入 `3f09b2f2b6ecb3af77502e1eb10fa6b8a4588eb6`，父提交为 `0cf238a7b21effed524d325f40f47447946d843a` 与 `3f09b2f2b6ecb3af77502e1eb10fa6b8a4588eb6`，合并树为 `5d9c2eec74dc1e5a5bc8e5332aedadcdc1826e38`；合并前唯一 merge-base 为 `0cf238a...`，双向文件交集为空（API 侧 0、目标侧 191 文件）。
+- 红线提交 `597a2862242a63a36925679c5ba8d975650cf903` 增加真实入口交错测试（红日志 `tmp/api-evidence/subtask_legacy_coord_red.log`，PG 四组红灯：旧新建未持名称锁、旧改名未先锁行、旧 addbulk 未持名称锁、导入未持名称锁；SQLite 因 BEGIN 即写锁串行均通过）。
+- 修复接线：`ConfigService.Save("clients", ...)` 在任何旧行读取/指纹读取前按稳定 ID 升序锁目标行（SQLite 为 no-op，依赖 BEGIN 写串行）；旧 `ClientService.Save` 的 new/edit 先锁客户行（edit）再取 PG 单一事务名称锁 `LockClientName`，名称校验/写入均在锁内，edit 目标缺失返回 `client #<id> no longer exists` 不再由 GORM Save 复活；addbulk 与全量数组 editbulk 每事务仅取 1 次名称锁，批量名称查询按 400 分块且不再逐人 `Count`，字段对象 `editbulk`（仅限速/上限）不取名称锁；导入真实提交在 `prepare` 前取同一名称锁并在锁内重查幂等记录，写批复用共享 addbulk helper（`lockName=false`，不重复加锁），同键并发重试等待后重放同一批次，不产生重名错误/双写；dry-run、首次命中幂等重放及新 API 已有幂等重放均不取锁。
+- 绿证据：`tmp/api-evidence/subtask_legacy_coord_green2.log`（双库四组全 PASS）；定向 race（含旧/新名称锁、导入幂等、旧 bulk）`tmp/api-evidence/subtask_legacy_coord_race_green.log` PASS；`go test ./service -count=1 -timeout 600s` 全包 PASS（`tmp/api-evidence/subtask_legacy_coord_service_full.log`，66.2s）；`go build ./...`、`go vet ./...`、`git diff --check` PASS。测试使用可控事务/锁等待屏障与有界 `select`，无固定 sleep 正确性等待。
+- 未声称/后续：05 资源写入与版本应用接线、09 运行时稳定 ID 索引仍在后续轮次；旧路径依赖应用层名称锁+行锁，未新增唯一索引/未改数据库恢复入口，绕过各写入口的直接 SQL 不在协调范围。
+
 ## 复现入口
 
 - 启动隔离 PG17（仅私有 Unix socket，禁 TCP）后设置 `SUI_TEST_PG_DSN`；所有测试使用专属临时 SQLite/PG 库与 `SUI_DB_ENV_FILE` 不存在路径。
