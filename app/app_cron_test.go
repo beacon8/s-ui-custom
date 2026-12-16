@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -695,16 +697,21 @@ func appCronRequireCronNotStarted(t *testing.T, a *APP) {
 	}
 }
 
+const (
+	appStopClaimChildEnv     = "SUI_APP_STOP_CLAIM_CHILD"
+	appStopClaimChildTimeout = 20 * time.Second
+)
+
 type appStopDeadlineBarrierContext struct {
-	entered chan struct{}
-	release <-chan struct{}
-	once    sync.Once
+	once            sync.Once
+	onFirstDeadline func()
 }
 
 func (c *appStopDeadlineBarrierContext) Deadline() (time.Time, bool) {
 	c.once.Do(func() {
-		close(c.entered)
-		<-c.release
+		if c.onFirstDeadline != nil {
+			c.onFirstDeadline()
+		}
 	})
 	return time.Time{}, false
 }
@@ -713,7 +720,63 @@ func (c *appStopDeadlineBarrierContext) Done() <-chan struct{} { return nil }
 func (c *appStopDeadlineBarrierContext) Err() error            { return nil }
 func (c *appStopDeadlineBarrierContext) Value(key any) any     { return nil }
 
+func appStopClaimChildEnvironment(workDir string) []string {
+	base := make([]string, 0, len(os.Environ())+6)
+	for _, item := range os.Environ() {
+		if strings.HasPrefix(item, "SUI_") || strings.HasPrefix(item, "TMPDIR=") {
+			continue
+		}
+		base = append(base, item)
+	}
+	return append(base,
+		appStopClaimChildEnv+"=1",
+		"TMPDIR="+workDir,
+		"SUI_DB_FOLDER="+filepath.Join(workDir, "db"),
+		"SUI_DB_TYPE=",
+		"SUI_DB_DSN=",
+		"SUI_DB_ENV_FILE="+filepath.Join(workDir, "absent.env"),
+	)
+}
+
+// appStopClaimChildExit terminates the isolated child non-zero without running
+// any remaining test/global cleanup when its own services/DB cannot be proven
+// stopped and collected.
+func appStopClaimChildExit(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "APP_STOP_CLAIM_CHILD_CLEANUP_FAILED "+format+"\n", args...)
+	os.Exit(91)
+}
+
 func TestAppStopDelayedContextCannotBypassCoreStopFailure(t *testing.T) {
+	if os.Getenv(appStopClaimChildEnv) == "" {
+		workDir := t.TempDir()
+		if err := os.Chmod(workDir, 0o700); err != nil {
+			t.Fatalf("chmod isolated stop-claim workdir: %v", err)
+		}
+		timeoutCtx, cancel := context.WithTimeout(context.Background(), appStopClaimChildTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(timeoutCtx, os.Args[0],
+			"-test.run=^TestAppStopDelayedContextCannotBypassCoreStopFailure$",
+			"-test.v=true",
+			"-test.count=1",
+		)
+		cmd.Env = appStopClaimChildEnvironment(workDir)
+		out, err := cmd.CombinedOutput()
+		if timeoutCtx.Err() != nil {
+			t.Fatalf("isolated stop-claim child exceeded hard timeout and was killed: %v; output=%s", timeoutCtx.Err(), out)
+		}
+		if err != nil {
+			t.Fatalf("isolated stop-claim child failed: %v; output=%s", err, out)
+		}
+		marker := `APP_STOP_CLAIM_RACE delayed_stop_err_preserves_injected=true concurrent_err="stop app: stop already in progress" stop_calls=1 later_delayed_stop_preserved=true start_blocked=true restart_blocked=true no_new_listeners=true no_new_cron=true`
+		if !strings.Contains(string(out), marker) {
+			t.Fatalf("isolated stop-claim child lacks business success marker: output=%s", out)
+		}
+		t.Logf("APP_STOP_CLAIM_PARENT_CHILD isolated=true business_marker=true exit_success=true hard_timeout_ms=%d", appStopClaimChildTimeout.Milliseconds())
+		return
+	}
+
+	// Child business path: this same test binary executes only this test with
+	// race instrumentation and a dedicated environment flag.
 	webPort, subPort := appCronSeedSettings(t, nil)
 	a := appCronInitSeededRaw(t)
 	injected := errors.New("injected core stop failure during delayed-context claim race")
@@ -728,74 +791,57 @@ func TestAppStopDelayedContextCannotBypassCoreStopFailure(t *testing.T) {
 	if a.GetCore() == nil || a.GetCore().IsRunning() {
 		t.Fatal("maintenance=true fixture unexpectedly has a running real core")
 	}
+	// Register cleanup before Start/HTTP waits. The first core stop failure is
+	// expected and sticky; a nil/empty-stop success or uncollected services
+	// exits this child directly without further cleanup.
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err := a.Stop(stopCtx)
+		cancel()
+		if err == nil || !errors.Is(err, injected) {
+			appStopClaimChildExit("cleanup Stop err=%v, want expected sticky injected failure without empty Stop whitewash", err)
+		}
+		if stopCalls != 1 {
+			appStopClaimChildExit("core stop phase calls=%d, want 1", stopCalls)
+		}
+		if appCronPortListening(webPort) || appCronPortListening(subPort) {
+			appStopClaimChildExit("web/sub listener remains active after cleanup")
+		}
+		if a.GetCore() != nil && a.GetCore().IsRunning() {
+			appStopClaimChildExit("real core remains running after cleanup")
+		}
+		db := database.GetDB()
+		if db == nil {
+			return
+		}
+		sqlDB, err := db.DB()
+		if err != nil {
+			appStopClaimChildExit("get SQLite DB for cleanup: %v", err)
+		}
+		if err := sqlDB.Close(); err != nil {
+			appStopClaimChildExit("close SQLite DB: %v", err)
+		}
+	})
+
 	if err := a.Start(); err != nil {
 		t.Fatalf("Start maintenance=true APP: %v", err)
 	}
 	appCronWaitHTTP(t, webPort, "/app/", "delayed-stop panel")
 	appCronWaitHTTP(t, subPort, "/sub/", "delayed-stop sub")
 
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseBarrier := func() { releaseOnce.Do(func() { close(release) }) }
-	barrierCtx := &appStopDeadlineBarrierContext{entered: entered, release: release}
-
-	aDone := make(chan error, 1)
-	aStarted := false
-	aJoined := false
-	var aErr error
-	waitA := func(timeout time.Duration) (error, bool) {
-		if !aStarted {
-			return nil, true
-		}
-		if aJoined {
-			return aErr, true
-		}
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case err := <-aDone:
-			aErr = err
-			aJoined = true
-			return err, true
-		case <-timer.C:
-			return nil, false
-		}
+	var bErr error
+	nestedRan := false
+	barrierCtx := &appStopDeadlineBarrierContext{
+		onFirstDeadline: func() {
+			nestedRan = true
+			bCtx, bCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			bErr = a.Stop(bCtx)
+			bCancel()
+		},
 	}
-	t.Cleanup(func() {
-		releaseBarrier()
-		if _, ok := waitA(3 * time.Second); !ok {
-			t.Errorf("delayed Stop goroutine did not join; leaving DB open")
-			return
-		}
-		if appCronPortListening(webPort) || appCronPortListening(subPort) {
-			t.Errorf("cleanup after delayed Stop still has active listeners; leaving DB open")
-			return
-		}
-		if a.GetCore() != nil && a.GetCore().IsRunning() {
-			t.Errorf("cleanup after delayed Stop found running core; leaving DB open")
-			return
-		}
-		appCronCloseDB()
-	})
-
-	aStarted = true
-	go func() { aDone <- a.Stop(barrierCtx) }()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("delayed Stop did not reach context Deadline barrier")
-	}
-
-	// While the delayed Stop is parked in the context seam, a concurrent Stop
-	// must not become a second owner or complete a failure that the delayed
-	// call can later overwrite with an empty Stop nil.
-	bCtx, bCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	bErr := a.Stop(bCtx)
-	bCancel()
-	releaseBarrier()
-	if _, ok := waitA(5 * time.Second); !ok {
-		t.Fatal("delayed Stop did not return after releasing context barrier")
+	aErr := a.Stop(barrierCtx)
+	if !nestedRan {
+		t.Fatal("Stop did not enter context Deadline seam")
 	}
 	if aErr == nil || !errors.Is(aErr, injected) {
 		t.Fatalf("delayed Stop err=%v, want retained injected failure; concurrent Stop err=%v, stop_calls=%d", aErr, bErr, stopCalls)
