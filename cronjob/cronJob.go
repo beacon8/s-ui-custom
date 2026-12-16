@@ -50,16 +50,37 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	if c.cron != nil {
 		return errors.New("cronjob already started")
 	}
+	// Bind this scheduler to the current database generation before building
+	// its jobs. A switch in progress or a quarantined fence must not start a
+	// scheduler, and jobs from a replaced generation must not run against the
+	// new database while SIGHUP restart is still pending.
+	generation, fenceOK, fenceReason := service.DatabaseSwitchFence.CaptureGeneration()
+	if !fenceOK {
+		return errors.New("cronjob start rejected: " + fenceReason)
+	}
+	fenceGate := func(job cron.Job) cron.Job {
+		return cron.FuncJob(func() {
+			if ok, _ := service.DatabaseSwitchFence.TryEnterNormalForGeneration(generation); !ok {
+				return
+			}
+			defer service.DatabaseSwitchFence.EndNormal()
+			job.Run()
+		})
+	}
+
 	// Recover: robfig/cron does not recover panics by default, and gin only
 	// covers the HTTP side. SkipIfStillRunning: the stats job fires every 10s,
 	// can block that long on the write lock, and overlapping runs each drain
-	// the core's traffic counters.
+	// the core's traffic counters. fenceGate is innermost so skipped ticks do
+	// not take a shared slot and every admitted job releases it via defer even
+	// on panic or error before Recover catches it.
 	nextCron := cron.New(
 		cron.WithLocation(loc),
 		cron.WithParser(service.CronParser),
 		cron.WithChain(
 			cron.Recover(cron.DefaultLogger),
 			cron.SkipIfStillRunning(cron.DefaultLogger),
+			fenceGate,
 		),
 	)
 
@@ -94,6 +115,13 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	// by a full minute after startup.
 	addJob("@every 30s", NewScheduledBackupJob(), "scheduled backup job")
 
+	// Revalidate and hold a shared slot across publication/start so a switch
+	// that raced the setup cannot leave this CronJob bound to an old or
+	// uncertain generation. The slot is released immediately after Start.
+	if ok, reason := service.DatabaseSwitchFence.TryEnterNormalForGeneration(generation); !ok {
+		return errors.New("cronjob start rejected: " + reason)
+	}
+	defer service.DatabaseSwitchFence.EndNormal()
 	c.cron = nextCron
 	nextCron.Start()
 	return nil

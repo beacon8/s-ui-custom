@@ -89,6 +89,11 @@ func isDatabaseSwitchRequest(c *gin.Context, switchRoute string) bool {
 }
 
 func invalidateAfterDatabaseSwitch() {
+	// This runs inside the exclusive switch section after the live database
+	// was replaced (or may have been replaced). Advancing the generation makes
+	// every cron task bound to the previous database reject before touching the
+	// new one, even though SIGHUP restarts the app asynchronously.
+	service.DatabaseSwitchFence.InvalidateGeneration()
 	service.InvalidateClientSelections()
 	clearPendingRestores()
 	service.InvalidateMigrationPreviewsAfterDatabaseSwitch()

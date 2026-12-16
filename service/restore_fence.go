@@ -4,7 +4,10 @@ import "sync"
 
 // DatabaseSwitchBusyMessage is returned to a caller that cannot enter because
 // another database replacement or exclusive operation is already active.
-const DatabaseSwitchBusyMessage = "another database operation is in progress"
+const (
+	DatabaseSwitchBusyMessage            = "another database operation is in progress"
+	DatabaseSwitchStaleGenerationMessage = "database generation was replaced; task rejected"
+)
 
 // DatabaseSwitchFenceState is the single process-local read/write admission
 // shared by the API database replacement actions (restoreConfirm/importdb),
@@ -18,6 +21,7 @@ type DatabaseSwitchFenceState struct {
 	switching      bool
 	blocked        bool
 	blockedMessage string
+	generation     uint64
 }
 
 // DatabaseSwitchFence is the only process-local fence instance. Do not add a
@@ -46,6 +50,51 @@ func (f *DatabaseSwitchFenceState) EndNormal() {
 	if f.active > 0 {
 		f.active--
 	}
+	f.mu.Unlock()
+}
+
+// CaptureGeneration returns the current database generation for a caller that
+// is about to bind long-lived work (currently CronJob.Start). It fails fast
+// while a switch is exclusive or the fence is quarantined, so new work is
+// never bound to a generation that is being replaced or unverified.
+func (f *DatabaseSwitchFenceState) CaptureGeneration() (uint64, bool, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.blocked {
+		return 0, false, f.blockedMessage
+	}
+	if f.switching {
+		return 0, false, DatabaseSwitchBusyMessage
+	}
+	return f.generation, true, ""
+}
+
+// TryEnterNormalForGeneration takes a shared slot only if generation is still
+// the current database generation. A task bound to a replaced database is
+// rejected before it can query the new database or consume old traffic.
+func (f *DatabaseSwitchFenceState) TryEnterNormalForGeneration(generation uint64) (bool, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.blocked {
+		return false, f.blockedMessage
+	}
+	if f.switching {
+		return false, DatabaseSwitchBusyMessage
+	}
+	if generation != f.generation {
+		return false, DatabaseSwitchStaleGenerationMessage
+	}
+	f.active++
+	return true, ""
+}
+
+// InvalidateGeneration advances the generation after the live database has
+// been replaced (or may have been replaced). Callers invoke it inside the
+// exclusive switch section so every task bound to the previous generation is
+// rejected even after the exclusive slot is released and before restart.
+func (f *DatabaseSwitchFenceState) InvalidateGeneration() {
+	f.mu.Lock()
+	f.generation++
 	f.mu.Unlock()
 }
 
@@ -93,5 +142,6 @@ func (f *DatabaseSwitchFenceState) ResetForTest() {
 	f.switching = false
 	f.blocked = false
 	f.blockedMessage = ""
+	f.generation = 0
 	f.mu.Unlock()
 }

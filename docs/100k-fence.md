@@ -1,30 +1,31 @@
-# 100k｜03D 恢复/导入切库与订阅请求互斥
+# 100k｜03D 恢复/导入切库的订阅与定时任务保护
 
 - 工作树：`/Users/yuzai/orca/workspaces/s-ui-custom/sui100k-fence`
 - 分支：`beacon8/sui100k-fence`
-- 起点：`2144d27700f632eb154416bdbcc1b64d2803d6ce`
-- 范围：`api/restore_fence.go`、新增 `service/restore_fence.go`、`sub/subHandler.go` 仅订阅组路由准入、`restore_fence*` 专用测试、本文件。未改 cronjob、app、核心、计费、schema、旧测试、cron 或路由业务处理。
+- 起点：`2144d27700f632eb154416bdbcc1b64d2803d6ce`；订阅/API 层提交 `714cc3e767332cad871b2a1140583ed6c64403a5`
+- 范围：`api/restore_fence.go` 切库结果处理、`service/restore_fence.go`、`sub/subHandler.go` 仅订阅组路由准入、`cronjob/cronJob.go` 仅 Start 的 WithChain 与启动捕获、`restore_fence*` 专用测试、本文件。未改 cronjob 其他文件、StatsJob 工厂/字段/注册、app、核心、计费、schema、旧测试或其他工作树；未合并 22987b2。
 
 ## 实现
 
-- 单一进程内读写准入 `service.DatabaseSwitchFence`（`TryEnterNormal/EndNormal`、`TryEnterSwitch/EndSwitch`、`Block`、`ResetForTest`）位于 `service/restore_fence.go`。API 与订阅都复用这一个互斥量，没有第二套独立锁。
-- API 调用点：`api/restore_fence.go:databaseSwitchFenceMiddleware` 在 `/api`、`/apiv2` 路由组进入：`restoreConfirm`/`importdb` 取独占，其余请求取共享；失败/panic 通过 defer 释放，结果不确定/提交后失败沿用 `Block` 隔离并由既有逻辑刷新鉴权、清理预览。
+- 单一进程内读写准入 `service.DatabaseSwitchFence`（`TryEnterNormal/EndNormal`、`TryEnterSwitch/EndSwitch`、`Block`、`ResetForTest`、`CaptureGeneration`、`TryEnterNormalForGeneration`、`InvalidateGeneration`）位于 `service/restore_fence.go`。API、订阅和 cron 复用同一个互斥量与同一代际计数器，没有第二套独立锁。
+- API 调用点：`api/restore_fence.go:databaseSwitchFenceMiddleware` 在 `/api`、`/apiv2` 路由组进入：`restoreConfirm`/`importdb` 取独占，其余请求取共享；失败/panic 通过 defer 释放。`invalidateAfterDatabaseSwitch` 在独占内先递增调度代际，再清理选择/预览；结果不确定或提交后失败继续 `Block` 隔离。
 - 订阅调用点：`sub/subHandler.go:initRouter` 在订阅路由组（个人、组、成员、legacy、HEAD、view/成员详情）统一挂 `subscriptionFenceMiddleware`。请求在进入任何 handler（查库或渲染缓存）前取共享槽，结束时 defer 释放；panic 时同样归还计数。
-- 后续 cron 可复用最小形式：进入前调用 `ok, reason := service.DatabaseSwitchFence.TryEnterNormal()`，成功则 `defer service.DatabaseSwitchFence.EndNormal()`；切库任务使用 `TryEnterSwitch/EndSwitch`（非阻塞，busy 不排队）。本轮未改 cron，不接管任何后台任务。
-- 切库中、结果不确定或已隔离时，订阅路由在 handler 前返回固定 `503 Service Unavailable`、`Cache-Control: no-store`、`Pragma: no-cache`、无 `Subscription-Userinfo`、非空纯文本；不返回内部隔离消息或库内数据，也不被客户端视为 200 空订阅成功。
-- API 原有业务/鉴权/JSON 失败语义与测试夹具保留；普通并发请求共享准入，在途订阅请求期间切库立即非阻塞 busy，不消费待确认预览。正常成功后准入解除，订阅首次请求仍先对当前库重新鉴权再查渲染缓存，跨库旧凭据不会因热缓存命中而返回旧数据（未新增或修改缓存实现）。
+- cron 调用点：`cronjob/cronJob.go:Start` 在创建调度器前用 `CaptureGeneration` 绑定当前数据库代际，并通过 `cron.WithChain(cron.Recover, cron.SkipIfStillRunning, fenceGate)` 让所有已注册任务（统计、动态限速、到期、全局重置、旧统计清理、核心 watchdog、WAL checkpoint、定时备份）在同一公共执行链先校验代际再取共享槽；任务真正返回、内部错误返回或 panic 时通过 defer 释放，Recover 仍按原顺序捕获 panic，SkipIfStillRunning 仍按原意跳过重叠 tick。`Start` 发布调度器前再次验证并短暂持有该代际共享槽，失败则不设置/启动调度器；`Stop`/`StopAndWait` 原有语义未改。
+- 后续其他后台入口可复用最小形式：进入前调用 `CaptureGeneration`/`TryEnterNormalForGeneration`，成功则 `defer EndNormal`；切库任务使用 `TryEnterSwitch/EndSwitch`（非阻塞，busy 不排队）。
+- 切库独占、结果不确定或隔离时：任务不进入执行体，`CronJob.Start` 拒绝启动；成功换库后即使独占已解除且 SIGHUP 异步重启尚未发生，旧代际 cron 与已排队 tick 也因代际不匹配拒绝，不查新库、不消耗流量；新 `Start` 仅在 fence 未隔离/未切库且新代稳定时接续。明确未换库的预写/预览校验失败与确定性回滚不递增代际，不误停旧调度。
+- 订阅路由拒绝固定返回 `503 Service Unavailable`、`Cache-Control: no-store`、`Pragma: no-cache`、无 `Subscription-Userinfo`、非空纯文本，不泄露内部消息/库数据，也不被客户端视为 200 空订阅成功。
+- API 原有业务/鉴权/JSON 失败语义与测试夹具保留；普通并发共享准入，在途请求期间切库立即非阻塞 busy，不消费待确认预览。恢复/导入成功后订阅首次请求仍先对当前库重新鉴权再查渲染缓存，跨库旧凭据不会因热缓存命中返回旧数据。
 
 ## 定向验证
 
 环境：macOS arm64，Go 1.27.3，`GOPROXY=off`；SQLite 使用每用例临时目录；PostgreSQL 17.10 为本次私有临时集群（`/tmp/sui-fence-pg-*`，仅私有 Unix socket，`-h ''` 禁 TCP），随机回环 httptest，仅合成数据。
 
-- 新增定向 `-race -count=1 -v`：
-  - `go test -race ./api -run 'TestRestoreFence|TestRestoreInvalidates|TestRestoreUncertain|TestRestoreDefinite|TestRestoreRestart|TestImportDB|TestV6BRestore|TestV6BImportDB|TestDatabaseSwitchFence|TestImportDBSwitchFencesSubscription'`：SQLite + PG 均通过（本机私有日志 `/tmp/sui-fence-existing-api-race.log`）；新增订阅互斥 5 项复跑见 `/tmp/sui-fence-new-api-race-final.log`。
-  - `go test -race ./sub -run 'TestSubscription02A|TestSubscription02C|TestLegacyNamePath|TestLegacySubscriptionRoutes|TestCustomer(GroupView|MemberData|ClientView|Subscriptions)|TestGroupAndPersonalSubscriptionLinks|TestSubscriptionFence|TestSubscriptionAccessLog|TestSubscriptionExpiry'`：SQLite + PG 通过（`/tmp/sui-fence-sub-race.log`）。
-  - `go test -race ./service ./sub -run 'TestDatabaseSwitchFence|TestSubscriptionFence'`：通过。
-- 覆盖：切库独占期间所有订阅路由 503/no-store/统一响应且 DB 查询为 0；在途订阅查询阻塞切库 busy 且预览文件与 pending 保留；不确定结果隔离期间订阅拒绝；原始 importdb 切库与预写失败释放、成功后的旧凭据热缓存拒绝与新库首次鉴权；普通并发、panic/defer 计数与 API/订阅共享同一准入。
+- cron 代际与执行链：`go test -race ./service ./cronjob -run 'TestDatabaseSwitchFence|TestCronJob' -count=1 -v` 通过（日志 `/tmp/sui-fence-cron-service-race.log`）。覆盖 8 类注册任务全部纳入公共链、切库/隔离时真实注册任务与 tick 零 DB 活动、已入任务阻止切库、panic/错误释放、SkipIfStillRunning、代际失效后的旧调度 tick 拒绝、成功 switch 后真实 `StopAndWait/Start` 接续，以及 Start 在独占/隔离下拒绝和原 StopAndWait 取消/重试语义。
+- API 切库结果与双库：`go test -race ./api -run 'TestRestoreFence|TestImportDBSwitch|TestDatabaseSwitchFence|TestRestoreInvalidates|TestRestoreUncertain|TestRestoreDefinite|TestRestoreRestart' -count=1 -v` 通过（SQLite + PG，日志 `/tmp/sui-fence-api-cron-race.log`）。新增覆盖 cron 旧代际在途阻塞 restore/import busy 且预览保留、独占内 Start 拒绝、成功恢复/导入后旧代际拒绝与新 Start/StopAndWait 接续、预写失败代际不变、不确定/提交后失败持续隔离并拒绝新 Start；订阅互斥 5 项及原恢复/导入夹具回归通过。
+- 订阅回归（复用上一提交结果）：`go test -race ./sub -run 'TestSubscription02A|TestSubscription02C|TestLegacyNamePath|TestLegacySubscriptionRoutes|TestCustomer(GroupView|MemberData|ClientView|Subscriptions)|TestGroupAndPersonalSubscriptionLinks|TestSubscriptionFence|TestSubscriptionAccessLog|TestSubscriptionExpiry'` SQLite + PG 通过。
+- 与 `22987b2` 核对：该提交只改 `cronJob.go` 的 `CronJob` 字段与 stats job 构造/注册；本次只改 Start 的 WithChain/启动捕获，不触碰其字段、StatsJobFactory/构造与注册，不合并该提交；文本 hunk 无重叠。
 
 ## 未覆盖与回退
 
-- 未覆盖：CLI 跨进程停服、cron 后台停写/结清、核心与出口停写、跨进程维护锁、前端/浏览器、真实外部网络、容量压测；未跑全仓整包、Linux 安装或前端构建。
-- 回退：撤销本分支本地提交即可，回到起点 `2144d27700f632eb154416bdbcc1b64d2803d6ce`；无数据库 schema/数据迁移改动。
+- 未覆盖：CLI 跨进程停服、真实核心停核与旧账结清、跨进程维护锁、app 重启的 SIGHUP 实测、前端/浏览器、真实外部网络、容量压测；未跑全仓整包、Linux 安装或前端构建。本线只证明进程内 cron 准入与代际拒绝，不声称已完成核心停核或真实旧账结清。
+- 回退：撤销本分支本地提交即可；无数据库 schema/数据迁移改动。
