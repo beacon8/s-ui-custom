@@ -326,7 +326,7 @@ func wrapTrafficDBError(err error) error {
 	if errors.As(err, &validation) {
 		return err
 	}
-	return fmt.Errorf("%w: %v", ErrTrafficDatabaseUnavailable, err)
+	return fmt.Errorf("%w: %w", ErrTrafficDatabaseUnavailable, err)
 }
 
 func checkTrafficLedgerAnchor(db *gorm.DB, ledger *trafficSpoolLedger) error {
@@ -454,7 +454,7 @@ func (a *TrafficAccounting) verifyPendingCommittedLocked(ledger *trafficSpoolLed
 	return false, cp, nil
 }
 
-func (a *TrafficAccounting) reconcileAckLostPendingLocked(ledger *trafficSpoolLedger, tracker *core.SessionTracker, db *gorm.DB) (*TrafficAccountingSettlementResult, error) {
+func (a *TrafficAccounting) reconcileAckLostPendingLocked(ledger *trafficSpoolLedger, tracker *core.SessionTracker, db *gorm.DB, observe func(instance string, batch core.TrafficBatch)) (*TrafficAccountingSettlementResult, error) {
 	if tracker == nil {
 		return nil, nil
 	}
@@ -501,6 +501,9 @@ func (a *TrafficAccounting) reconcileAckLostPendingLocked(ledger *trafficSpoolLe
 		return nil, err
 	}
 	acked := tracker.AckTrafficBatch(pending.ID)
+	if observe != nil {
+		observe(pending.Instance, pending)
+	}
 	return &TrafficAccountingSettlementResult{
 		Instance:         pending.Instance,
 		BatchID:          pending.ID,
@@ -917,7 +920,7 @@ func (a *TrafficAccounting) Settle(tracker *core.SessionTracker, db *gorm.DB) ([
 			heldBoundary = true
 			continue
 		}
-		results, settleErr := a.settleEntriesLocked(ledger, entries, tracker, db)
+		results, settleErr := a.settleEntriesLocked(ledger, entries, tracker, db, nil)
 		unlock()
 		if heldBoundary {
 			trafficAccountingResetMu.Unlock()
@@ -943,30 +946,41 @@ func (a *TrafficAccounting) Settle(tracker *core.SessionTracker, db *gorm.DB) ([
 // error, and does not run resetFn. A failing reset callback does not advance
 // our baseline (the callback owns its transaction) and settled traffic is not
 // recorded twice on retry.
-func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions, reset func() error) error {
-	if reset == nil {
-		return errors.New("nil traffic reset callback")
-	}
+type trafficBoundaryOutcome struct {
+	results     []TrafficAccountingSettlementResult
+	tailSample  TrafficAccountingSampleResult
+	tailSampled bool
+	online      *trafficOnlineCollector
+}
+
+// runTrafficBoundaryLocked is the single settlement pipeline shared by the
+// periodic billing cycle and reset boundaries. Callers must hold
+// trafficAccountingResetMu. It:
+//  1. settles every persisted pending entry/replays ACK-lost committed batches
+//     and verifies durable reconciliation state;
+//  2. when a tracker is supplied, finishes any entry-time memory-only pending
+//     batch first, then takes exactly one new sampling cut and settles it;
+//  3. verifies the durable ledger target and anchor once before returning.
+//
+// The reset callback (when any) stays outside this helper while the caller
+// still holds trafficAccountingResetMu.
+func (a *TrafficAccounting) runTrafficBoundaryLocked(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions) (outcome trafficBoundaryOutcome, err error) {
 	if a == nil {
-		return errors.New("traffic accounting is nil")
+		return outcome, errors.New("traffic accounting is nil")
 	}
-	trafficAccountingResetMu.Lock()
-	defer trafficAccountingResetMu.Unlock()
 	if db == nil {
-		return fmt.Errorf("%w: database handle is nil", ErrTrafficDatabaseUnavailable)
+		return outcome, fmt.Errorf("%w: database handle is nil", ErrTrafficDatabaseUnavailable)
 	}
 	unlock, err := a.lockOp()
 	if err != nil {
-		return err
+		return outcome, err
 	}
-	initialLedger, err := a.spool.loadLedger()
-	if err != nil {
-		unlock()
-		return err
-	}
-	if err := trafficReconciliationError(initialLedger); err != nil {
-		unlock()
-		return err
+	defer unlock()
+
+	var observe func(instance string, batch core.TrafficBatch)
+	if tracker != nil {
+		outcome.online = newTrafficOnlineCollector()
+		observe = outcome.online.observe
 	}
 	settleAll := func() error {
 		ledger, err := a.spool.loadLedger()
@@ -986,12 +1000,14 @@ func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker
 		if len(entries) == 0 && tracker == nil {
 			return nil
 		}
-		_, err = a.settleEntriesLocked(ledger, entries, tracker, db)
-		return err
+		results, settleErr := a.settleEntriesLocked(ledger, entries, tracker, db, observe)
+		if len(results) > 0 {
+			outcome.results = append(outcome.results, results...)
+		}
+		return settleErr
 	}
 	if err := settleAll(); err != nil {
-		unlock()
-		return err
+		return outcome, err
 	}
 	if tracker != nil {
 		// Finish an entry-time pending batch that could not be resolved from
@@ -1000,48 +1016,73 @@ func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker
 		// batch once before taking the new cut.
 		if _, hasPending := tracker.PendingTrafficBatch(); hasPending {
 			if _, err := a.sampleOpLocked(tracker, db, opts); err != nil {
-				unlock()
-				return err
+				return outcome, err
 			}
 			if err := settleAll(); err != nil {
-				unlock()
-				return err
+				return outcome, err
 			}
 			if _, stillPending := tracker.PendingTrafficBatch(); stillPending {
-				unlock()
-				return fmt.Errorf("%w: pending batch remained after finishing entry-time pending", ErrTrafficSpoolReplayRequired)
+				return outcome, fmt.Errorf("%w: pending batch remained after finishing entry-time pending", ErrTrafficSpoolReplayRequired)
 			}
 		}
 		// Exactly one new sampling cut for the still-unsampled tail. Traffic
-		// arriving after this snapshot belongs to the next cycle; do not loop
-		// chasing it to zero.
-		if _, err := a.sampleOpLocked(tracker, db, opts); err != nil {
-			unlock()
-			return err
+		// arriving after this snapshot belongs to the next cycle/reset period;
+		// do not loop chasing it to zero.
+		sample, err := a.sampleOpLocked(tracker, db, opts)
+		if err != nil {
+			return outcome, err
 		}
+		outcome.tailSample = sample
+		outcome.tailSampled = true
 		if err := settleAll(); err != nil {
-			unlock()
-			return err
+			return outcome, err
 		}
 		if _, stillPending := tracker.PendingTrafficBatch(); stillPending {
-			unlock()
-			return fmt.Errorf("%w: pending batch remained after reset tail cut", ErrTrafficSpoolReplayRequired)
+			return outcome, fmt.Errorf("%w: pending batch remained after tail cut", ErrTrafficSpoolReplayRequired)
 		}
 	}
 	finalLedger, err := a.spool.loadLedger()
 	if err != nil {
-		unlock()
-		return err
+		return outcome, err
 	}
 	if err := verifyTrafficBoundaryDB(db, finalLedger); err != nil {
-		unlock()
+		return outcome, err
+	}
+	return outcome, nil
+}
+
+// RunTrafficResetBoundary is the reset/sampling serialization point that future
+// reset callers (single/bulk/auto/global reset) must wrap. While holding the
+// boundary it:
+//  1. settles every existing pending spool entry (including failed replays and
+//     lost-ACK recoveries) and verifies ledger target/anchor/block state;
+//  2. if a tracker is supplied, performs exactly one explicit sampling cut of
+//     the tracker's unsampled tail, persists it with the caller's real history
+//     options, and settles that snapshot;
+//  3. runs resetFn while still holding the boundary. Traffic arriving after the
+//     sampling cut stays unsampled and belongs to the next cycle; it is never
+//     chased to zero.
+//
+// Any failure in steps 1-2 leaves the pending state in place, returns the
+// error, and does not run resetFn. A failing reset callback does not advance
+// our baseline (the callback owns its transaction) and settled traffic is not
+// recorded twice on retry.
+func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions, reset func() error) error {
+	if reset == nil {
+		return errors.New("nil traffic reset callback")
+	}
+	if a == nil {
+		return errors.New("traffic accounting is nil")
+	}
+	trafficAccountingResetMu.Lock()
+	defer trafficAccountingResetMu.Unlock()
+	if _, err := a.runTrafficBoundaryLocked(tracker, db, opts); err != nil {
 		return err
 	}
-	unlock()
 	return reset()
 }
 
-func (a *TrafficAccounting) settleEntriesLocked(ledger *trafficSpoolLedger, entries []trafficSpoolEntry, tracker *core.SessionTracker, db *gorm.DB) ([]TrafficAccountingSettlementResult, error) {
+func (a *TrafficAccounting) settleEntriesLocked(ledger *trafficSpoolLedger, entries []trafficSpoolEntry, tracker *core.SessionTracker, db *gorm.DB, observe func(instance string, batch core.TrafficBatch)) ([]TrafficAccountingSettlementResult, error) {
 	results := make([]TrafficAccountingSettlementResult, 0, len(entries))
 	keepInstances := keepTrafficEntryInstances(entries)
 	for i := range entries {
@@ -1050,9 +1091,12 @@ func (a *TrafficAccounting) settleEntriesLocked(ledger *trafficSpoolLedger, entr
 			return results, err
 		}
 		results = append(results, res)
+		if observe != nil {
+			observe(entries[i].Instance, entries[i].Batch)
+		}
 	}
 	if tracker != nil {
-		res, err := a.reconcileAckLostPendingLocked(ledger, tracker, db)
+		res, err := a.reconcileAckLostPendingLocked(ledger, tracker, db, observe)
 		if err != nil {
 			return results, err
 		}
@@ -1136,10 +1180,6 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 		if err := a.spool.saveLedgerKeep(ledger, keepInstances); err != nil {
 			return result, err
 		}
-		online := aggregateOnlineFromStats(historyRows)
-		statsMu.Lock()
-		onlineResources = online
-		statsMu.Unlock()
 		if err := a.spool.removeEntry(entry.Instance, entry.BatchID); err != nil {
 			return result, err
 		}
@@ -1301,11 +1341,11 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 	if trafficAccountingBeforeCommitHook != nil {
 		if err := trafficAccountingBeforeCommitHook(tx); err != nil {
 			_ = tx.Rollback().Error
-			return result, fmt.Errorf("%w: %v", ErrTrafficCommitUncertain, err)
+			return result, fmt.Errorf("%w: %w", ErrTrafficCommitUncertain, err)
 		}
 	}
 	if err := tx.Commit().Error; err != nil {
-		return result, fmt.Errorf("%w: %v", ErrTrafficCommitUncertain, err)
+		return result, fmt.Errorf("%w: %w", ErrTrafficCommitUncertain, err)
 	}
 	if trafficAccountingAfterCommitHook != nil {
 		if err := trafficAccountingAfterCommitHook(entry); err != nil {
@@ -1324,10 +1364,6 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 	if err := a.spool.saveLedgerKeep(ledger, keepInstances); err != nil {
 		return result, err
 	}
-	online := aggregateOnlineFromStats(historyRows)
-	statsMu.Lock()
-	onlineResources = online
-	statsMu.Unlock()
 	if err := a.spool.removeEntry(entry.Instance, entry.BatchID); err != nil {
 		return result, err
 	}
