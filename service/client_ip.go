@@ -42,16 +42,16 @@ type clientIPCursorPayload struct {
 	ClientID uint64 `json:"c"`
 	Instance string `json:"i"`
 	Anchor   string `json:"a"`
-	Since    int64  `json:"t"`
+	Order    uint64 `json:"o"`
 }
 
-func encodeClientIPCursor(clientID uint64, instance, anchor string, sinceNano int64) string {
+func encodeClientIPCursor(clientID uint64, instance, anchor string, anchorOrder uint64) string {
 	raw, err := json.Marshal(clientIPCursorPayload{
 		Version:  clientIPCursorVer,
 		ClientID: clientID,
 		Instance: instance,
 		Anchor:   anchor,
-		Since:    sinceNano,
+		Order:    anchorOrder,
 	})
 	if err != nil {
 		return ""
@@ -59,8 +59,8 @@ func encodeClientIPCursor(clientID uint64, instance, anchor string, sinceNano in
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
-func decodeClientIPCursor(cursor string, wantClientID uint64) (string, string, int64, *ClientResourceError) {
-	invalid := func() (string, string, int64, *ClientResourceError) {
+func decodeClientIPCursor(cursor string, wantClientID uint64) (string, string, uint64, *ClientResourceError) {
+	invalid := func() (string, string, uint64, *ClientResourceError) {
 		return "", "", 0, clientFieldErr("INVALID_CURSOR", "cursor", "cursor is not valid; restart from the first page")
 	}
 	if cursor == "" {
@@ -85,14 +85,14 @@ func decodeClientIPCursor(cursor string, wantClientID uint64) (string, string, i
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return invalid()
 	}
-	if payload.Version != clientIPCursorVer || payload.ClientID != wantClientID || payload.Instance == "" || payload.Anchor == "" || payload.Since <= 0 {
+	if payload.Version != clientIPCursorVer || payload.ClientID != wantClientID || payload.Instance == "" || payload.Anchor == "" || payload.Order == 0 {
 		return invalid()
 	}
 	prefix, err := netip.ParsePrefix(payload.Anchor)
 	if err != nil || prefix.String() != payload.Anchor {
 		return invalid()
 	}
-	return payload.Instance, payload.Anchor, payload.Since, nil
+	return payload.Instance, payload.Anchor, payload.Order, nil
 }
 
 // ClientIPPage returns one bounded page of active distinct source prefixes for
@@ -111,7 +111,7 @@ func (s *ClientResourceService) ClientIPPage(clientID uint, cursor string, limit
 	if limit < 1 || limit > clientIPMaxLimit {
 		return nil, clientFieldErr("INVALID_PAGINATION", "limit", "limit must be between 1 and 100")
 	}
-	expectedInstance, anchorPrefix, anchorSince, ce := decodeClientIPCursor(cursor, uint64(clientID))
+	expectedInstance, anchorPrefix, anchorOrder, ce := decodeClientIPCursor(cursor, uint64(clientID))
 	if ce != nil {
 		return nil, ce
 	}
@@ -138,7 +138,7 @@ func (s *ClientResourceService) ClientIPPage(clientID uint, cursor string, limit
 	if !ok || authorizedID != uint64(clientID) {
 		return unavailable()
 	}
-	page := view.tracker.ClientIPsStrict(uint64(clientID), limit, expectedInstance, anchorPrefix, anchorSince, current.Name)
+	page := view.tracker.ClientIPsStrict(uint64(clientID), limit, expectedInstance, anchorPrefix, anchorOrder, current.Name)
 	if !view.stillValid() || page.ClientID != uint64(clientID) || page.Instance == "" {
 		return unavailable()
 	}
@@ -162,7 +162,7 @@ func (s *ClientResourceService) ClientIPPage(clientID uint, cursor string, limit
 	}
 	nextCursor := ""
 	if page.NextAnchor != "" {
-		nextCursor = encodeClientIPCursor(uint64(clientID), page.Instance, page.NextAnchor, page.NextAnchorSinceNano)
+		nextCursor = encodeClientIPCursor(uint64(clientID), page.Instance, page.NextAnchor, page.NextAnchorOrder)
 		if nextCursor == "" || len(nextCursor) > clientIPCursorMaxLen {
 			return unavailable()
 		}

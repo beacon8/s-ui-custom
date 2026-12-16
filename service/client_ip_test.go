@@ -2,8 +2,11 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/core/identity"
@@ -66,7 +69,7 @@ func TestClientIPPageStablePrefixesPaginationIdentityAndReleaseDualBackend(t *te
 		if ce != nil || page == nil || page.ClientID != uint64(alice.Id) || page.Count != 3 || page.Limit != 7 || len(page.IPs) != 3 || page.NextCursor != "" || page.SampledAt <= 0 {
 			t.Fatalf("initial IP page shape ceNil=%v clientMatch=%v count=%d limit=%d ips=%d nextEmpty=%v", ce == nil, page != nil && page.ClientID == uint64(alice.Id), ipPageCount(page), ipPageLimit(page), len(ipPageIPs(page)), page != nil && page.NextCursor == "")
 		}
-		if page.IPs[0].IP != "192.0.2.10/32" || page.IPs[0].Sessions != 2 || page.IPs[1].IP != "192.0.2.11/32" || page.IPs[2].IP != "2001:db8:1:2::/64" {
+		if page.IPs[0].IP != "2001:db8:1:2::/64" || page.IPs[1].IP != "192.0.2.11/32" || page.IPs[2].IP != "192.0.2.10/32" || page.IPs[2].Sessions != 2 {
 			t.Fatalf("IP prefixes/order/sessions wrong: %s/%d %s/%d %s/%d", page.IPs[0].IP, page.IPs[0].Sessions, page.IPs[1].IP, page.IPs[1].Sessions, page.IPs[2].IP, page.IPs[2].Sessions)
 		}
 		for _, entry := range page.IPs {
@@ -312,6 +315,111 @@ func TestClientIPPageReadOnlyAccountingDualBackend(t *testing.T) {
 		}
 		if !tracker.AckTrafficBatch(batch.ID) {
 			t.Fatal("ack batch failed")
+		}
+	})
+}
+
+func TestClientIPPageConcurrentCreateCloseDualBackend(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := clientPageSetup(t)
+		client := &model.Client{Name: "crp-ip-conc", Enable: true, IPLimit: 0, Config: json.RawMessage(`{}`)}
+		if err := db.Create(client).Error; err != nil {
+			t.Fatal("create concurrent IP fixture failed")
+		}
+		identities, err := loadClientIdentitySnapshot(db)
+		if err != nil {
+			t.Fatal("load identity snapshot failed")
+		}
+		server := core.NewCore()
+		previousCore := corePtr
+		corePtr = server
+		t.Cleanup(func() {
+			corePtr = previousCore
+			_ = server.Stop()
+		})
+		publishStartSnapshot(&coreStartSnapshot{Identities: crpUint64Identities(identities)})
+		if err := server.Start([]byte(crpMinimalCoreConfig())); err != nil {
+			t.Fatal("start minimal core failed")
+		}
+		tracker := server.GetInstance().SessionTracker()
+		svc := &ClientResourceService{}
+		p := identity.Principal{ClientID: uint64(client.Id), Name: client.Name}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan string, 8)
+		report := func(msg string) {
+			select {
+			case errCh <- msg:
+			default:
+			}
+		}
+		for w := 0; w < 4; w++ {
+			w := w
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 25; i++ {
+					pair := crpClientSessionOpen(tracker, uint64(client.Id), client.Name, fmt.Sprintf("198.51.100.%d:%d", 100+w*25+i, 50000+i), &p, "")
+					pair.close()
+				}
+			}()
+		}
+		for r := 0; r < 4; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 60; i++ {
+					page, ce := svc.ClientIPPage(client.Id, "", 5)
+					if ce != nil {
+						report("concurrent IP page returned error")
+						return
+					}
+					if page.ClientID != uint64(client.Id) || page.Count < 0 || len(page.IPs) > 5 || page.Limit != 0 {
+						report("concurrent IP page shape invalid")
+						return
+					}
+					seen := map[string]bool{}
+					for _, entry := range page.IPs {
+						if seen[entry.IP] || entry.Sessions <= 0 || entry.Since <= 0 {
+							report("concurrent IP page entry invalid")
+							return
+						}
+						seen[entry.IP] = true
+					}
+					if page.NextCursor != "" {
+						if _, ce := svc.ClientIPPage(client.Id, page.NextCursor, 5); ce != nil && ce.Code != "INVALID_CURSOR" && ce.Code != "DEPENDENCY_UNAVAILABLE" {
+							report("concurrent IP continuation unexpected code")
+							return
+						}
+					}
+				}
+			}()
+		}
+		close(start)
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Fatal("concurrent IP page test did not finish within bounded wait")
+		}
+		select {
+		case msg := <-errCh:
+			t.Fatal(msg)
+		default:
+		}
+		ended, ce := svc.ClientIPPage(client.Id, "", 10)
+		if ce != nil || ended == nil || ended.Count != 0 || len(ended.IPs) != 0 {
+			t.Fatalf("concurrent release left IP residue count=%d ips=%d", ipPageCount(ended), len(ipPageIPs(ended)))
+		}
+		strict := tracker.ClientIPsStrict(uint64(client.Id), 10, "", "", 0, client.Name)
+		if strict.Count != 0 || len(strict.Entries) != 0 {
+			t.Fatalf("concurrent release strict residue count=%d entries=%d", strict.Count, len(strict.Entries))
 		}
 	})
 }
