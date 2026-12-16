@@ -435,11 +435,42 @@ const resetCloseState = () => {
   closeNotice.value = ''
 }
 
+// A changed or reopened legacy context can queue one replacement read while
+// the previous request finishes. Poll ticks and manual refreshes coalesce.
+let legacyGeneration = 0
+let legacyInFlight = false
+let legacyPending = false
+let legacyPaused = false
+
+const legacyDocumentHidden = () =>
+  typeof document !== 'undefined' && (document.hidden || stableDocumentHidden())
+const canLoadLegacy = () => props.visible && !isStableMode.value && !stableUnmounted && !legacyDocumentHidden()
+const ownsLegacyContext = (generation: number, resource: string, tag: string) =>
+  canLoadLegacy() && generation === legacyGeneration && resource === props.resource && tag === props.tag
+
 const legacyLoadData = async () => {
+  if (legacyInFlight || !canLoadLegacy()) return
+  const { resource, tag } = props
+  const generation = legacyGeneration
+  legacyInFlight = true
+  legacyPending = false
   loading.value = true
-  const msg = await HttpUtils.get<Session[]>('api/sessions', { resource: props.resource, tag: props.tag })
-  sessions.value = msg.success ? (msg.obj ?? []) : []
-  loading.value = false
+  try {
+    const msg = await HttpUtils.get<Session[]>('api/sessions', { resource, tag })
+    if (ownsLegacyContext(generation, resource, tag)) sessions.value = msg.success ? (msg.obj ?? []) : []
+  } finally {
+    legacyInFlight = false
+    if (legacyPending && canLoadLegacy()) void legacyLoadData()
+    else if (ownsLegacyContext(generation, resource, tag)) loading.value = false
+  }
+}
+
+const requestLegacyLoad = () => {
+  legacyPending = true
+  if (canLoadLegacy()) {
+    loading.value = true
+    void legacyLoadData()
+  }
 }
 
 const failStable = () => {
@@ -653,13 +684,19 @@ const closeSession = async (record: Session): Promise<void> => {
 
 const closeSessions = async () => {
   // Stable-ID mode never falls back to the name-based close endpoint.
-  if (isStableMode.value) return
+  if (!canLoadLegacy() || props.resource !== 'user' || closing.value) return
+  const { resource, tag } = props
+  const generation = legacyGeneration
   closing.value = true
-  const msg = await HttpUtils.post('api/closeSessions', { u: props.tag })
-  // Empty the list now rather than waiting for the next poll, so it matches
-  // what the operator just did even with auto refresh off.
-  if (msg.success) sessions.value = []
+  const msg = await HttpUtils.post('api/closeSessions', { u: tag })
+  if (!ownsLegacyContext(generation, resource, tag)) return
   closing.value = false
+  if (msg.success) {
+    ++legacyGeneration
+    legacyPending = false
+    sessions.value = []
+    loading.value = false
+  }
 }
 
 const fmt = (v: number) => HumanReadable.sizeFormat(v)
@@ -722,18 +759,46 @@ const closeStable = () => {
   loading.value = false
 }
 
-const openLegacy = () => {
-  void legacyLoadData()
-  if (autoRefresh.value) startAutoRefresh()
-}
-
 const closeLegacy = () => {
+  ++legacyGeneration
+  legacyPending = false
+  legacyPaused = false
   sessions.value = []
+  loading.value = false
+  closing.value = false
   stopAutoRefresh()
 }
 
+const openLegacy = () => {
+  closeLegacy()
+  legacyPaused = legacyDocumentHidden()
+  requestLegacyLoad()
+  if (autoRefresh.value && !legacyPaused) startAutoRefresh()
+}
+
+const onLegacyVisibilityChange = () => {
+  if (!props.visible) return
+  const hidden = legacyDocumentHidden()
+  if (legacyPaused === hidden) return
+  legacyPaused = hidden
+  if (hidden) {
+    ++legacyGeneration
+    legacyPending ||= loading.value
+    loading.value = false
+    closing.value = false
+    stopAutoRefresh()
+  } else {
+    if (autoRefresh.value || legacyPending) requestLegacyLoad()
+    if (autoRefresh.value) startAutoRefresh()
+  }
+}
+
 const onDocumentVisibilityChange = () => {
-  if (stableUnmounted || !isStableMode.value) return
+  if (stableUnmounted) return
+  if (!isStableMode.value) {
+    onLegacyVisibilityChange()
+    return
+  }
   if (stableDocumentHidden()) {
     stopAutoRefresh()
     resetCloseState()
@@ -746,26 +811,25 @@ const onDocumentVisibilityChange = () => {
   }
 }
 
-watch([() => props.visible, () => props.clientId], ([visible, clientId], [prevVisible, prevClientId]) => {
+watch([() => props.visible, () => props.clientId, () => props.resource, () => props.tag], ([visible, clientId, resource, tag], [prevVisible, prevClientId, prevResource, prevTag]) => {
   if (isStableMode.value) {
     if (visible && (!prevVisible || clientId !== prevClientId)) openStable()
     else if (!visible && prevVisible) closeStable()
     return
   }
-  if (visible !== prevVisible) {
-    if (visible) openLegacy()
-    else closeLegacy()
-  }
+  if (visible && (!prevVisible || prevClientId !== undefined || resource !== prevResource || tag !== prevTag)) openLegacy()
+  else if (!visible && prevVisible) closeLegacy()
 })
 
 watch(autoRefresh, (v) => {
   localStorage.setItem('sessionsAutoRefresh', v ? 'true' : 'false')
-  if (v && props.visible) startAutoRefresh()
+  if (v && props.visible && (isStableMode.value || !legacyDocumentHidden())) startAutoRefresh()
   else stopAutoRefresh()
 })
 
 onMounted(() => {
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onDocumentVisibilityChange)
+  if (props.visible && !isStableMode.value) openLegacy()
 })
 
 onBeforeUnmount(() => {
