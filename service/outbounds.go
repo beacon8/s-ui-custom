@@ -87,6 +87,9 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if act == "new" && outbound.Id != 0 {
 			return common.NewError("new outbound must not carry an id; use edit to change an existing outbound")
 		}
+		if err = lockOutboundTagWriteTx(tx); err != nil {
+			return err
+		}
 		var existing model.Outbound
 		oldTag := ""
 		bound := false
@@ -114,6 +117,18 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		}
 		if tagCount > 0 {
 			return common.NewErrorf("outbound tag %q is already in use", outbound.Tag)
+		}
+		// Check the reverse table only when the tag is new or being changed;
+		// leaving a legacy duplicate tag untouched keeps the row editable,
+		// while renaming away or deleting remains available to repair it.
+		if act == "new" || outbound.Tag != oldTag {
+			takenByEndpoint, conflictErr := outboundTagExistsTx(tx, "endpoints", outbound.Tag)
+			if conflictErr != nil {
+				return conflictErr
+			}
+			if takenByEndpoint {
+				return common.NewErrorf("outbound tag %q is already in use", outbound.Tag)
+			}
 		}
 		if act == "edit" {
 			boundNow, bindErr := isBoundOutbound(tx, existing.Id)

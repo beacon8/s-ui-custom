@@ -414,9 +414,11 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 	if err := LockClientName(tx, ""); err != nil {
 		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to coordinate import names"}
 	}
-	// Re-check after taking the name lock: a concurrent same-key retry may have
-	// committed while this transaction waited, and must replay instead of
-	// failing as a duplicate name.
+	if err := lockOutboundTagWriteTx(tx); err != nil {
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to coordinate outbound tags"}
+	}
+	// Re-check after both locks so a batch committed while we waited can replay
+	// or report the existing idempotency conflict before validating its tags.
 	if stored, replayErr, done := loadReplay(); done {
 		return stored, replayErr
 	}
@@ -1285,12 +1287,19 @@ func (s *ImportService) prepare(db *gorm.DB, req *ImportRequest) *preparedBatch 
 		if err != nil {
 			issues = append(issues, issue("DB_ERROR", "nodes", "unable to check existing outbound tags", -1, 0, ""))
 		}
+		existingEndpointTags, err := existingValues(db, "endpoints", "tag", tags)
+		if err != nil {
+			issues = append(issues, issue("DB_ERROR", "nodes", "unable to check existing endpoint tags", -1, 0, ""))
+		}
 		for i := range parsed {
 			if existingNames[names[i]] {
 				issues = append(issues, issue("CLIENT_NAME_CONFLICT", "nodes", "client name is already in use", parsed[i].index, parsed[i].line, names[i]))
 			}
 			if existingTags[tags[i]] {
 				issues = append(issues, issue("OUTBOUND_TAG_CONFLICT", "nodes", "outbound tag is already in use", parsed[i].index, parsed[i].line, tags[i]))
+			}
+			if existingEndpointTags[tags[i]] {
+				issues = append(issues, issue("ENDPOINT_TAG_CONFLICT", "nodes", "endpoint tag is already in use", parsed[i].index, parsed[i].line, tags[i]))
 			}
 		}
 	}

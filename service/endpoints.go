@@ -90,11 +90,27 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
+		// WARP calls above can wait on the network. Take the tag lock only
+		// for database validation and writes, since imports also lock names.
+		if err = lockOutboundTagWriteTx(tx); err != nil {
+			return err
+		}
 		var oldTag string
 		if act == "edit" {
 			err = tx.Model(model.Endpoint{}).Select("tag").Where("id = ?", endpoint.Id).Find(&oldTag).Error
 			if err != nil {
 				return err
+			}
+		}
+		// Only new tags must be free in the other table. An existing
+		// cross-table conflict can still be edited or renamed away.
+		if act == "new" || oldTag != endpoint.Tag {
+			taken, err := outboundTagExistsTx(tx, "outbounds", endpoint.Tag)
+			if err != nil {
+				return err
+			}
+			if taken {
+				return common.NewErrorf("endpoint tag %q is already in use", endpoint.Tag)
 			}
 		}
 		if plan == nil && corePtr.IsRunning() {

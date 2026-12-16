@@ -686,7 +686,9 @@ func (s *OutboundBatchService) CreateBatch(req *OutboundBatchRequest, actor, ide
 		finalized = true
 		return stored, replayErr
 	}
-	if err := LockClientName(tx, ""); err != nil {
+	// Coordinate outbound/endpoint tag validation with the single writers and
+	// import through the dedicated tag lock, not the client-name lock.
+	if err := lockOutboundTagWriteTx(tx); err != nil {
 		return nil, &OutboundBatchError{Code: "DB_ERROR", Message: "unable to coordinate the outbound batch"}
 	}
 	if stored, replayErr, done := outboundBatchLoadReplayTx(tx, actor, idemKey, hash); done {
