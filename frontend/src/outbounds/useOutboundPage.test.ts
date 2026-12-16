@@ -208,3 +208,95 @@ describe('outbound page server paging', () => {
     page.stop()
   })
 })
+
+describe('outbound page bounded online polling', () => {
+  it('asks online state only for current page ids and still refreshes when the page is unchanged', async () => {
+    let pageCalls = 0
+    let onlineCalls = 0
+    const onlineBodies: unknown[] = []
+    transport.setHandler((req) => {
+      if (req.url === 'api/outbounds/page') {
+        pageCalls++
+        if (pageCalls === 1) return ok(pageResponse([row(1), row(2)], { total: 100000, nextCursor: 'cursor-2' }))
+        return ok({ items: [], revision: 'o:1:100000:100000:id:asc::10:1:', unchanged: true })
+      }
+      if (req.url === 'api/outbounds/onlines') {
+        onlineCalls++
+        onlineBodies.push(req.data)
+        return ok({ online: onlineCalls === 1 ? [1] : [2] })
+      }
+      return ok({})
+    })
+    const page = useOutboundPage()
+    await page.start()
+    expect(page.items.value.map(r => r.id)).toEqual([1, 2])
+    expect(page.onlineIds.value).toEqual([1])
+    expect(onlineBodies[0]).toEqual({ ids: [1, 2] })
+    expect(transport.requests.some(r => r.url === 'api/onlines' || r.url === 'api/load')).toBe(false)
+
+    const polled = await page.poll()
+    expect(polled.unchanged).toBe(true)
+    expect(onlineCalls).toBe(2)
+    expect(onlineBodies[1]).toEqual({ ids: [1, 2] })
+    expect(page.onlineIds.value).toEqual([2])
+    const pageRequests = transport.find('GET', 'api/outbounds/page')
+    expect(pageRequests).toHaveLength(2)
+    expect(pageRequests[1].params.rev).toBeTruthy()
+    page.stop()
+  })
+
+  it('discards a late online response after changing pages', async () => {
+    const onlineResolvers: Array<(value: ReturnType<typeof ok>) => void> = []
+    transport.setHandler((req) => {
+      if (req.url === 'api/outbounds/page') {
+        if (req.params.page === 2) return ok(pageResponse([row(11)], { total: 11 }))
+        return ok(pageResponse([row(1)], { total: 11 }))
+      }
+      if (req.url === 'api/outbounds/onlines') {
+        return new Promise(resolve => { onlineResolvers.push(resolve) })
+      }
+      return ok({})
+    })
+    const page = useOutboundPage()
+    const first = page.loadPage()
+    await vi.waitFor(() => expect(onlineResolvers).toHaveLength(1))
+    const second = page.goToPage(2)
+    await vi.waitFor(() => expect(onlineResolvers).toHaveLength(2))
+    onlineResolvers[1](ok({ online: [11] }))
+    await second
+    expect(page.onlineIds.value).toEqual([11])
+    onlineResolvers[0](ok({ online: [1] }))
+    await first
+    expect(page.items.value.map(r => r.id)).toEqual([11])
+    expect(page.onlineIds.value).toEqual([11])
+    page.stop()
+  })
+
+  it('simulates 100k continuation pages with bounded request counts', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/outbounds/page') {
+        if (req.params.rev) return ok({ items: [], revision: 'rev-unchanged', unchanged: true })
+        return ok(pageResponse([row(1), row(2)], {
+          total: 100000,
+          nextCursor: 'cursor-2',
+          revision: 'rev-1',
+          counts: { total: 100000, testable: 100000, selectable: 100000, filteredTestable: 100000, filteredSelectable: 100000 },
+        }))
+      }
+      if (req.url === 'api/outbounds/onlines') return ok({ online: [1] })
+      return ok({})
+    })
+    const page = useOutboundPage()
+    await page.start()
+    expect(transport.requests).toHaveLength(2)
+    expect(transport.find('GET', 'api/outbounds/page')[0].params).toMatchObject({ limit: 10, sort: 'id', order: 'asc' })
+    expect(transport.find('POST', 'api/outbounds/onlines')[0].data).toEqual({ ids: [1, 2] })
+
+    const polled = await page.poll()
+    expect(polled.unchanged).toBe(true)
+    expect(transport.requests).toHaveLength(4)
+    expect(transport.find('GET', 'api/outbounds/page')[1].params.rev).toBe('rev-1')
+    expect(transport.find('POST', 'api/outbounds/onlines')[1].data).toEqual({ ids: [1, 2] })
+    page.stop()
+  })
+})

@@ -4,7 +4,6 @@
     v-model="modal.visible"
     :visible="modal.visible"
     :data="modal.data"
-    :tags="outboundTags"
     @close="closeModal"
   />
   <OutboundReplaceIp
@@ -16,7 +15,6 @@
   <OutboundBulk
     v-model="bulkModal.visible"
     :visible="bulkModal.visible"
-    :outbound-tags="outboundTags"
     @close="closeBulkModal"
   />
   <Stats
@@ -242,7 +240,7 @@
           </template>
           <template v-else-if="column.key === 'online'">
             <a-tooltip
-              v-if="onlines.includes(record.tag)"
+              v-if="isOnline(record)"
               :title="$t('sessions.title')"
             >
               <a-tag
@@ -373,13 +371,12 @@
 <script lang="ts" setup>
 import Data from '@/store/modules/data'
 import HttpUtils from '@/plugins/httputil'
-import clientApi from '@/clients/api'
 import OutboundVue from '@/layouts/modals/Outbound.vue'
 import OutboundBulk from '@/layouts/modals/OutboundBulk.vue'
 import OutboundReplaceIp from '@/layouts/modals/OutboundReplaceIp.vue'
 import Stats from '@/layouts/modals/Stats.vue'
 import Sessions from '@/layouts/modals/Sessions.vue'
-import { Outbound } from '@/types/outbounds'
+import type { Outbound } from '@/types/outbounds'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { i18n } from '@/locales'
 import UrlTestTarget from '@/components/UrlTestTarget.vue'
@@ -429,6 +426,7 @@ const {
   total,
   counts,
   loading,
+  onlineIds,
   setFilter,
   setPageSize,
   goToPage,
@@ -594,16 +592,8 @@ const rowSelection = computed(() => ({
   onChange: onSelectionChange,
 }))
 
-const outboundTags = computed((): string[] => {
-  const tags = new Set<string>()
-  for (const o of Data().outbounds ?? []) if (o?.tag) tags.add(o.tag)
-  for (const e of Data().endpoints ?? []) if (e?.tag) tags.add(e.tag)
-  return [...tags]
-})
-
-const onlines = computed(() => {
-  return Data().onlines.outbound?? []
-})
+const onlineSet = computed(() => new Set(onlineIds.value))
+const isOnline = (item: Pick<OutboundListRow, 'id'>): boolean => onlineSet.value.has(item.id)
 
 const display = (value: unknown): string => {
   if (value === undefined || value === null || value === '') return '—'
@@ -710,36 +700,12 @@ const headers = [
   { title: i18n.global.t('actions.action'), key: 'actions' },
 ]
 
-// The full outbound list is no longer preloaded. Actions that need tag choices
-// or duplicate checks fetch the credential-free options projection on demand,
-// scoped to the modal lifetime; dialogs share Data().checkTag/Dial helpers.
-let actionOptionsSeq = 0
+// The list projection only carries display fields. Editors fetch their own
+// bounded options/search pages; duplicate and stale-target checks stay on the
+// server instead of trusting a partial global store.
 const clearConfigCache = (): void => {
   Data().outbounds = []
   Data().endpoints = []
-}
-
-const loadActionOptions = async (): Promise<void> => {
-  const seq = ++actionOptionsSeq
-  const rows: Outbound[] = []
-  let cursor = ''
-  for (let page = 0; page < 2000; page++) {
-    const msg = await clientApi.options('outbound', '', [], cursor, 100)
-    if (seq !== actionOptionsSeq) return
-    if (!msg.success || !msg.obj) break
-    const items = Array.isArray(msg.obj.items) ? msg.obj.items : []
-    for (const option of items) {
-      const tag = String(option?.label ?? '')
-      if (!tag) continue
-      const id = Number(option?.value)
-      rows.push({ id: Number.isFinite(id) ? id : 0, type: '', tag } as Outbound)
-    }
-    const next = typeof msg.obj.nextCursor === 'string' ? msg.obj.nextCursor : ''
-    if (!next) break
-    cursor = next
-  }
-  if (seq !== actionOptionsSeq) return
-  Data().outbounds = rows
 }
 
 const modal = ref({
@@ -752,14 +718,11 @@ let editSeq = 0
 const showModal = async (id: number) => {
   const seq = ++editSeq
   if (id === 0) {
-    await loadActionOptions()
-    if (seq !== editSeq) return
     modal.value = { visible: true, id: 0, data: '' }
     return
   }
-  // The list projection only carries display fields; load full options (with
-  // credentials) on demand through the detail endpoint.
-  const [, msg] = await Promise.all([loadActionOptions(), outboundApi.detail(id)])
+  // The list projection has no credentials; load full options once on demand.
+  const msg = await outboundApi.detail(id)
   if (seq !== editSeq) return
   if (!msg.success || !msg.obj) {
     clearConfigCache()
@@ -772,17 +735,14 @@ const closeModal = () => {
   editSeq++
   const wasVisible = modal.value.visible
   modal.value.visible = false
-  actionOptionsSeq++
   clearConfigCache()
   if (wasVisible) void refreshPage()
 }
 
 const bulkModal = ref({ visible: false })
 
-const showBulkModal = async () => {
-  const seq = ++editSeq
-  await loadActionOptions()
-  if (seq !== editSeq) return
+const showBulkModal = () => {
+  editSeq++
   bulkModal.value.visible = true
 }
 
@@ -790,7 +750,6 @@ const closeBulkModal = () => {
   editSeq++
   const wasVisible = bulkModal.value.visible
   bulkModal.value.visible = false
-  actionOptionsSeq++
   clearConfigCache()
   if (wasVisible) void refreshPage()
 }
@@ -838,7 +797,6 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   editSeq++
-  actionOptionsSeq++
   stop()
   clearConfigCache()
 })

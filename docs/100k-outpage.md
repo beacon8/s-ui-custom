@@ -25,6 +25,15 @@ when an edit is opened via `GET api/outbounds/:id`.
 - `POST /api/outbounds/selection` and `/apiv2/outbounds/selection` — body `{ scope: "selectable"|"testable", q?, batch? }`.
   Returns the frozen matching display rows (up to 100000; `SELECTION_TOO_LARGE` above that) so a
   selection cannot silently absorb rows inserted later and does not shrink to the current page.
+- `POST /api/outbounds/onlines` and `/apiv2/outbounds/onlines` — body `{ ids: number[] }` (at most 100
+  current-page ids). Returns `{ online: number[] }` for those ids only. It reads the same traffic online
+  snapshot but filters by the requested page tags and never calls `GetOnlines`, merges connected users
+  or enumerates all users/outbounds. Invalid/oversized ids return `INVALID_IDS`.
+- `POST /api/outbounds/options` and `/apiv2/outbounds/options` — body `{ kind?: "all"|"outbound"|"endpoint",
+  q?, limit?, cursor?, ids?, tags? }` (limit 1..100, default 50; ids/tags at most 100 each). Returns
+  `{ items: [{ id, kind, type, tag }], nextCursor }` — a credential-free projection covering both
+  outbounds and endpoints for bounded on-demand search, cursor paging and selected-tag backfill.
+  `options`/`ext`/credentials are never selected, so page/options/selection responses cannot leak them.
 - `GET /api/outbounds/:id` and `/apiv2/outbounds/:id` — full outbound object (`NOT_FOUND` / `INVALID_ID`).
 
 ## Frontend behavior
@@ -33,34 +42,57 @@ when an edit is opened via `GET api/outbounds/:id`.
   loading, per-request sequence guard (late/out-of-order responses discarded), empty-page fallback after
   deleting the last row, and `rev` polling every 5 s (skipped while hidden/loading). It no longer watches the
   legacy full `Data().outbounds` array.
-- `frontend/src/router/index.ts` treats `/outbounds` as a migrated route: it calls `GET api/onlines` on entry
-  and every 10 s, never `api/load`; leaving it for an unmigrated page resets `Data().lastLoad` so the next full
-  poll is fresh. Route switches replace one timer, `/login`/logout stop it, and in-flight route polls are
-  invalidated so late responses cannot overwrite the store (`Data().invalidatePendingLoads()`).
+- `frontend/src/router/index.ts` treats `/outbounds` as a migrated route: the router starts no full
+  `api/load` or global `api/onlines` timer there. The view owns a bounded page poll (with `rev`
+  short-circuit) and a bounded current-page `api/outbounds/onlines` poll that still runs when the page
+  response is `unchanged`, so online markers refresh every round. Leaving it for an unmigrated page resets
+  `Data().lastLoad` so the next full poll is fresh. Route switches replace one timer, `/login`/logout stop
+  it, and in-flight route polls are invalidated so late responses cannot overwrite the store
+  (`Data().invalidatePendingLoads()`).
 - `Outbounds.vue` keeps the existing table columns/actions, cross-page row selection (`preserveSelectedRowKeys`)
   and batch-only "select all matches" snapshot selection. Test scopes use `counts` for labels and the bounded
   selection endpoint for the tag list. The local cache keeps only the current page rows plus selected rows
   (not all browsed pages); a selected tag that returns with a different id (delete + same-name rebuild) is
   dropped instead of targeting the new row. Select-all stays enabled when selections came from another filter.
-- Action dependencies are fetched per action: edit loads `GET api/outbounds/:id`; add/edit/bulk load tag choices
-  and duplicate-check rows from the credential-free `GET api/clients/options?kind=outbound` (paged, limited to
-  the modal lifetime and cleared on close/unmount). Replace-IP targets are built from selected display rows;
-  text/delete use existing `Save`/`ReplaceOutbounds` protocols, whose legacy full collection response is cleared
-  from the store after use. `api/load` and full `api/outbounds` are not requested on this route.
+- Action dependencies are fetched per action: edit loads only `GET api/outbounds/:id`; opening add/edit/bulk no
+  longer walks a 100-option loop over the whole table. Selector/UrlTest/Dial in the outbound editor use
+  `POST api/outbounds/options` on demand: selected tags are backfilled in one bounded request (missing tags
+  are pruned only after a successful server answer), dropdown search is debounced and results page by
+  cursor; non-outbound Dial users keep the existing global-store list. `Outbounds.vue` passes no full tag
+  list to the modals. Duplicate-tag and stale-target checks are server-side: Save rejects duplicate tags /
+  missing edit targets, bulk import asks `outbounds/options` with the candidate tags before renaming
+  collisions, and bulk save records each server rejection instead of trusting the partial global store.
+  Replace-IP targets are built from selected display rows; text/delete use existing
+  `Save`/`ReplaceOutbounds` protocols, whose legacy full collection response is cleared from the store
+  after use. `api/load`, full `api/outbounds` and global `api/onlines` are not requested on this route.
 
 ## Verification scope
 
-- Backend (`service/outbound_page_test.go`, `api/outbound_page_test.go`): SQLite and private-socket PostgreSQL 17
-  cover first/middle/last/beyond pages, default/max limits, invalid inputs, cursor stability across concurrent
-  inserts, search (single-line AND, batch OR/AND, literal `%`/`_`), counts, selection snapshot/top-limit,
-  revision short-circuit, detail, and both `/api` and `/apiv2` auth fronts (`TestAPIv2CoversEveryPanelAction` also green).
+- Backend (`service/outbound_page_test.go`, `service/outbound_page_options_test.go`,
+  `api/outbound_page_test.go`): SQLite and private-socket PostgreSQL 17 cover first/middle/last/beyond pages,
+  default/max limits, invalid inputs, cursor stability across concurrent inserts, search (single-line AND,
+  batch OR/AND, literal `%`/`_`), counts, selection snapshot/top-limit, revision short-circuit, detail,
+  bounded current-page online ids (no user enumeration/credential leak), credential-free outbound+endpoint
+  options search/paging/backfill, and both `/api` and `/apiv2` auth fronts (`TestAPIv2CoversEveryPanelAction`
+  also green).
 - Frontend (`frontend/src/router/clientsPoll.test.ts`, `frontend/src/outbounds/useOutboundPage.test.ts`,
-  `frontend/src/views/Outbounds.ui.test.ts`, `frontend/src/utils/outboundSearch.test.ts`): direct `/outbounds`
-  and 10 s ticks send `api/onlines` only (no `api/load`); switching among legacy pages, `/clients` and
-  `/outbounds` replaces the timer, refreshes legacy data without `lu`, stops on login/logout and drops late
-  responses; no reload when legacy `Data().outbounds` changes; bounded page request/page turn/late discard/
-  unchanged poll/deletion fallback/selection snapshot/batch select-all/cross-page selection/on-demand detail/
-  per-action options and same-name rebuild selection drop. `vue-tsc --noEmit` is clean.
-- Not exercised here: live Linux install/restart (no core/installer files changed), heavy-load/large-volume
-  UI rendering, and endpoint tags in detour selectors (no credential-free endpoint option projection exists;
-  only already-present endpoint tags are merged, without fetching full endpoint credentials).
+  `frontend/src/outbounds/outboundOptions.test.ts`, `frontend/src/outbounds/outboundModals.test.ts`,
+  `frontend/src/views/Outbounds.ui.test.ts`, `frontend/src/utils/outboundSearch.test.ts`): `/outbounds` starts
+  no full/global-online timer; switching among legacy pages, `/clients` and `/outbounds` replaces the timer,
+  refreshes legacy data without `lu`, stops on login/logout and drops late responses; no reload when legacy
+  `Data().outbounds` changes; bounded page request/page turn/late discard/unchanged poll/deletion fallback/
+  selection snapshot/batch select-all/cross-page selection/on-demand detail/same-name rebuild selection drop;
+  current-page onlines updates on unchanged polls and late online responses are discarded; remote
+  Selector/UrlTest/Dial search/cursor-paging/selected backfill/pruning, Dial non-outbound mode unchanged, add/
+  edit/bulk open without a full tag loop, and bulk/modal duplicate rejection comes from the server.
+  `vue-tsc --noEmit` is clean.
+- Request counts for a simulated 100k-row continuation fixture (frontend transport tests, no real load):
+  first screen = 2 requests (`GET api/outbounds/page` limit 10 + `POST api/outbounds/onlines` with current
+  page ids); opening one edit = 1 request (`GET api/outbounds/:id`; on-demand options are 0 for a plain
+  SOCKS/HTTP row and 1 bounded backfill/search request only when a selector/detour tag is opened); next
+  round = 2 requests (`GET api/outbounds/page` with `rev` returning `unchanged` + the bounded current-page
+  online poll); next page = the same 2 bounded requests. No full `api/load`, `api/onlines`,
+  `api/clients/options` loop or 1000-request serial chain.
+- Not exercised here: live Linux install/restart (no core/installer files changed) and heavy-load/large-volume
+  UI rendering. `service/stats.go` was not modified; all new queries live in `service/outbound_page*.go`
+  and `api/outbound_page*.go`.

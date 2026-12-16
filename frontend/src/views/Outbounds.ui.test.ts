@@ -56,6 +56,12 @@ beforeEach(() => {
     if (req.method === 'GET' && req.url === 'api/outbounds/1') {
       return ok({ id: 1, type: 'socks', tag: 'out-1', server: '203.0.113.1', server_port: 1080, username: 'secret-user', password: 'secret-pass' })
     }
+    if (req.method === 'POST' && req.url === 'api/outbounds/onlines') {
+      return ok({ online: [] })
+    }
+    if (req.method === 'POST' && req.url === 'api/outbounds/options') {
+      return ok({ items: [], nextCursor: '' })
+    }
     if (req.method === 'POST' && req.url === 'api/outbounds/selection') {
       return ok({
         scope: req.data && (req.data as { scope?: string }).scope === 'selectable' ? 'selectable' : 'testable',
@@ -191,53 +197,124 @@ describe('Outbounds.vue real server page wiring', () => {
     expect(wrapper!.text()).toContain('(2)')
   })
 
-  it('loads credential-free tag options per add/bulk action and never api/load', async () => {
-    let optionCalls = 0
+  it('opens add and bulk modals without collecting a full tag list', async () => {
     transport.setHandler((req) => {
       if (req.url === 'api/outbounds/page') {
         pageCalls.push(req.params)
         return ok(pageResponse([row(1)], { total: 25 }))
       }
-      if (req.url === 'api/clients/options') {
-        optionCalls++
-        return ok({ items: [{ value: 1, label: 'out-1' }, { value: 2, label: 'direct-x' }], nextCursor: '' })
-      }
+      if (req.method === 'POST' && req.url === 'api/outbounds/onlines') return ok({ online: [] })
       return ok({})
     })
     await mountPage()
-    expect(optionCalls).toBe(0)
+    transport.reset()
     const add = wrapper!.findAll('button').find(b => b.text().trim() === 'Add')!
     await add.trigger('click')
     await settle()
-    expect(optionCalls).toBe(1)
-    expect(transport.find('GET', 'api/clients/options')[0].params).toMatchObject({ kind: 'outbound', limit: 100 })
-    expect(Data().outbounds.map(o => o.tag)).toEqual(['out-1', 'direct-x'])
+    expect(transport.find('GET', 'api/clients/options')).toHaveLength(0)
+    expect(transport.find('POST', 'api/outbounds/options')).toHaveLength(0)
+    expect(transport.requests).toHaveLength(0)
     const modal = wrapper!.find('.outbound-modal-stub')
     expect(modal.attributes('data-visible')).toBe('true')
     expect(transport.requests.some(r => r.url === 'api/load' || r.url === 'api/outbounds')).toBe(false)
 
-    await modal.trigger('click')
     wrapper!.findComponent({ name: 'OutboundVue' }).vm.$emit('close')
     await settle()
     expect(Data().outbounds).toEqual([])
+
+    transport.reset()
+    const bulk = wrapper!.findAll('button').find(b => b.text().trim() === 'Add Bulk')!
+    await bulk.trigger('click')
+    await settle()
+    expect(transport.find('GET', 'api/clients/options')).toHaveLength(0)
+    expect(transport.find('POST', 'api/outbounds/options')).toHaveLength(0)
+    expect(transport.requests).toHaveLength(0)
   })
 
   it('fetches full outbound detail on demand before opening the edit modal', async () => {
     await mountPage()
     expect(transport.find('GET', 'api/outbounds/1')).toHaveLength(0)
+    transport.reset()
     const rowEl = wrapper!.find('tr[data-row-key="out-1"]')
     const buttons = rowEl.findAll('button')
     const edit = buttons.find(b => (b.attributes('aria-label') ?? '').toLowerCase().includes('edit'))
     expect(edit).toBeTruthy()
     await edit!.trigger('click')
     await settle()
-    expect(transport.find('GET', 'api/outbounds/1')).toHaveLength(1)
+    expect(transport.requests.map(r => `${r.method} ${r.url}`)).toEqual(['GET api/outbounds/1'])
     const modal = wrapper!.find('.outbound-modal-stub')
     expect(modal.exists()).toBe(true)
     expect(modal.text()).toContain('secret-user')
     expect(modal.text()).toContain('secret-pass')
     // The list request itself never carried credentials.
     expect(JSON.stringify(transport.find('GET', 'api/outbounds/page')[0] || {})).not.toContain('secret')
+  })
+
+  it('shows only bounded current-page online state and never requests api/onlines', async () => {
+    const onlineBodies: unknown[] = []
+    transport.setHandler((req) => {
+      if (req.url === 'api/outbounds/page') {
+        pageCalls.push(req.params)
+        return ok(pageResponse([row(1), row(2, { type: 'block', tag: 'out-block' })], { total: 100000, nextCursor: 'cursor-2' }))
+      }
+      if (req.method === 'POST' && req.url === 'api/outbounds/onlines') {
+        onlineBodies.push(req.data)
+        return ok({ online: [1] })
+      }
+      return ok({})
+    })
+    await mountPage()
+    expect(onlineBodies).toEqual([{ ids: [1, 2] }])
+    expect(transport.find('GET', 'api/onlines')).toHaveLength(0)
+    expect(wrapper!.find('tr[data-row-key="out-1"]').text()).toContain('Online')
+    expect(wrapper!.find('tr[data-row-key="out-block"]').text()).not.toContain('Online')
+  })
+
+  it('simulates 100k continuation pages with bounded first-screen, edit and next-page counts', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/outbounds/page') {
+        pageCalls.push(req.params)
+        if (req.params.page === 2) {
+          return ok(pageResponse([row(11)], {
+            total: 100000,
+            revision: 'rev-2',
+            counts: { total: 100000, testable: 100000, selectable: 100000, filteredTestable: 100000, filteredSelectable: 100000 },
+          }))
+        }
+        return ok(pageResponse([row(1)], {
+          total: 100000,
+          nextCursor: 'cursor-2',
+          revision: 'rev-1',
+          counts: { total: 100000, testable: 100000, selectable: 100000, filteredTestable: 100000, filteredSelectable: 100000 },
+        }))
+      }
+      if (req.method === 'POST' && req.url === 'api/outbounds/onlines') return ok({ online: [] })
+      return ok({})
+    })
+    await mountPage()
+    expect(transport.requests.map(r => `${r.method} ${r.url}`)).toEqual([
+      'GET api/outbounds/page',
+      'POST api/outbounds/onlines',
+    ])
+    expect(transport.find('GET', 'api/outbounds/page')[0].params).toMatchObject({ limit: 10, sort: 'id', order: 'asc' })
+    expect(transport.find('POST', 'api/outbounds/onlines')[0].data).toEqual({ ids: [1] })
+
+    transport.reset()
+    const edit = wrapper!.find('tr[data-row-key="out-1"]').findAll('button')
+      .find(b => (b.attributes('aria-label') ?? '').toLowerCase().includes('edit'))
+    await edit!.trigger('click')
+    await settle()
+    expect(transport.requests.map(r => `${r.method} ${r.url}`)).toEqual(['GET api/outbounds/1'])
+
+    transport.reset()
+    const page2 = wrapper!.findAll('.ant-pagination-item-2')[0]
+    await page2.trigger('click')
+    await settle()
+    expect(transport.requests.map(r => `${r.method} ${r.url}`)).toEqual([
+      'GET api/outbounds/page',
+      'POST api/outbounds/onlines',
+    ])
+    expect(transport.find('GET', 'api/outbounds/page')[0].params).toMatchObject({ page: 2 })
   })
 
   it('applies a batch filter and freezes select-all-matching rows without loading full data', async () => {

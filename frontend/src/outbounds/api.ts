@@ -63,6 +63,33 @@ export interface OutboundDetail extends Record<string, unknown> {
   tag: string
 }
 
+export type OutboundOptionKind = 'all' | 'outbound' | 'endpoint'
+
+export interface OutboundOptionRow {
+  id: number
+  kind: 'outbound' | 'endpoint'
+  type: string
+  tag: string
+}
+
+export interface OutboundOptionsQuery {
+  kind?: OutboundOptionKind
+  q?: string
+  limit?: number
+  cursor?: string
+  ids?: number[]
+  tags?: string[]
+}
+
+export interface OutboundOptionsResponse {
+  items: OutboundOptionRow[]
+  nextCursor: string
+}
+
+export interface OutboundOnlineResponse {
+  online: number[]
+}
+
 export function normalizeOutboundPageLimit(value: unknown): number {
   const n = Number(value)
   return (OUTBOUND_PAGE_LIMITS as readonly number[]).includes(n) ? n : DEFAULT_OUTBOUND_PAGE_LIMIT
@@ -104,6 +131,18 @@ const outboundApi = {
   },
   selection(body: OutboundSelectionRequest): Promise<Msg<OutboundSelectionResponse>> {
     return HttpUtils.post<OutboundSelectionResponse>('api/outbounds/selection', body, { headers: JSON_HEADERS }, true)
+  },
+  onlines(ids: number[]): Promise<Msg<OutboundOnlineResponse>> {
+    return HttpUtils.post<OutboundOnlineResponse>('api/outbounds/onlines', { ids }, { headers: JSON_HEADERS }, true)
+  },
+  options(query: OutboundOptionsQuery): Promise<Msg<OutboundOptionsResponse>> {
+    const body: Record<string, unknown> = { kind: query.kind ?? 'all' }
+    if (query.q?.trim()) body.q = query.q.trim()
+    if (query.limit) body.limit = query.limit
+    if (query.cursor) body.cursor = query.cursor
+    if (query.ids?.length) body.ids = query.ids
+    if (query.tags?.length) body.tags = query.tags
+    return HttpUtils.post<OutboundOptionsResponse>('api/outbounds/options', body, { headers: JSON_HEADERS }, true)
   },
   detail(id: number): Promise<Msg<OutboundDetail>> {
     return HttpUtils.get<OutboundDetail>(`api/outbounds/${id}`)

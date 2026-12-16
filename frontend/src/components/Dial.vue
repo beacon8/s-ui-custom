@@ -22,6 +22,7 @@
             style="margin-bottom: 0;"
           >
             <a-select
+              v-if="!remoteMode"
               v-model:value="dial.detour"
               style="width: 100%;"
             >
@@ -33,6 +34,18 @@
                 {{ tag }}
               </a-select-option>
             </a-select>
+            <a-select
+              v-else
+              v-model:value="dial.detour"
+              show-search
+              :filter-option="false"
+              :options="remoteOptions"
+              :loading="optionsLoading"
+              style="width: 100%;"
+              @search="searchOptions"
+              @dropdown-visible-change="onDropdown"
+              @popup-scroll="onPopupScroll"
+            />
           </a-form-item>
         </a-col>
         <a-col
@@ -326,8 +339,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Data from '@/store/modules/data'
+import { useOutboundOptions } from '@/outbounds/useOutboundOptions'
 
 // The dial options a sing-box object can carry. Only the fields this form
 // reads or writes are listed; the object the parent owns holds plenty more.
@@ -359,13 +373,47 @@ const model = defineModel<object>('dial', { required: true })
 // follow. The computed returns the same object, so edits still reach the parent.
 const dial = computed(() => model.value as DialOptions)
 
-defineProps<{
+const props = defineProps<{
   mode?: string
 }>()
 
 const menu = ref(false)
 
+// Only outbound editors opt into remote, bounded tag options; other routes
+// keep using the already-loaded global store unchanged.
+const remoteMode = computed(() => props.mode === 'outbound')
+const {
+  options: remoteOptions,
+  loading: optionsLoading,
+  hasMore: hasMoreOptions,
+  search: searchOptions,
+  ensureLoaded: ensureOptions,
+  loadMore: loadMoreOptions,
+  backfill: backfillOptions,
+  cancel: cancelOptions,
+} = useOutboundOptions('all')
+
 const outTags = computed((): string[] => [...(Data().outbounds?.map((o) => o.tag) ?? []), ...(Data().endpoints?.map((e) => e.tag) ?? [])])
+
+watch(() => dial.value.detour, async (tag) => {
+  if (!remoteMode.value) return
+  const missing = await backfillOptions(tag ? [tag] : [])
+  if (missing && missing.length) delete dial.value.detour
+}, { immediate: true })
+
+function onDropdown(open: boolean) {
+  if (open) ensureOptions()
+}
+
+function onPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
+  const el = event?.target ?? event?.currentTarget
+  if (!el || !hasMoreOptions.value) return
+  if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+    void loadMoreOptions()
+  }
+}
+
+onBeforeUnmount(() => { cancelOptions() })
 
 const connectTimeout = computed({
   get: (): number => dial.value.connect_timeout ? parseInt(dial.value.connect_timeout.replace('s','')) : 5,
@@ -380,7 +428,7 @@ const routingMark = computed({
 const optionDetour = computed({
   get: (): boolean => dial.value.detour != undefined,
   set: (v:boolean) => {
-    if (v) dial.value.detour = outTags.value[0]?? ''
+    if (v) dial.value.detour = remoteMode.value ? (remoteOptions.value[0]?.value ?? '') : (outTags.value[0] ?? '')
     else delete dial.value.detour
   },
 })

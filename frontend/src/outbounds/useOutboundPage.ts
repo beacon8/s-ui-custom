@@ -53,14 +53,41 @@ export function useOutboundPage() {
   const loading = ref(false)
   const error = ref('')
   const errorCode = ref('')
+  const onlineIds = ref<number[]>([])
 
   let pageSeq = 0
+  let onlineSeq = 0
   let destroyed = false
   let running = false
   let pollTimer: ReturnType<typeof setInterval> | null = null
 
   function activeQuery(): Pick<OutboundPageQuery, 'q' | 'batch'> {
     return { q: query.q, batch: query.batch }
+  }
+
+  // Online state is requested for the ids of the current page only. Polling
+  // this separately from the page revision short-circuit means an unchanged
+  // page still updates its online tags.
+  async function loadOnlines(): Promise<void> {
+    const ids = items.value.map(item => item.id).filter(id => Number.isInteger(id) && id > 0)
+    const seq = ++onlineSeq
+    if (ids.length === 0) {
+      onlineIds.value = []
+      return
+    }
+    try {
+      const msg = await outboundApi.onlines(ids)
+      if (destroyed || seq !== onlineSeq) return
+      if (!msg.success || !msg.obj) return
+      const allowed = new Set(ids)
+      const online = Array.isArray(msg.obj.online)
+        ? msg.obj.online.map(Number).filter(id => Number.isInteger(id) && allowed.has(id))
+        : []
+      onlineIds.value = online
+    } catch {
+      // A failed online poll keeps the previous page's markers until the next
+      // bounded poll; it must not fall back to the full onlines endpoint.
+    }
   }
 
   async function loadPage(opts: { poll?: boolean } = {}): Promise<OutboundPageResult> {
@@ -92,6 +119,7 @@ export function useOutboundPage() {
         const data = msg.obj
         if (data.unchanged) {
           if (typeof data.revision === 'string' && data.revision) revision.value = data.revision
+          await loadOnlines()
           return { ok: true, unchanged: true, data }
         }
         const list = Array.isArray(data.items) ? data.items : []
@@ -112,6 +140,7 @@ export function useOutboundPage() {
         revision.value = typeof data.revision === 'string' ? data.revision : ''
         error.value = ''
         errorCode.value = ''
+        await loadOnlines()
         return { ok: true, data }
       }
       return { ok: false }
@@ -222,9 +251,11 @@ export function useOutboundPage() {
     running = false
     destroyed = true
     pageSeq++
+    onlineSeq++
     stopPolling()
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
     loading.value = false
+    onlineIds.value = []
   }
 
   return {
@@ -239,9 +270,11 @@ export function useOutboundPage() {
     loading,
     error,
     errorCode,
+    onlineIds,
     loadPage,
     refreshPage,
     poll,
+    refreshOnlines: loadOnlines,
     setFilter,
     setSearch,
     setPageSize,

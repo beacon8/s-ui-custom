@@ -62,7 +62,6 @@ type Tagged = Inbound | Outbound | Srv | Endpoint
 
 let clientBootstrapSeq = 0
 let loadDataSeq = 0
-let outboundOnlinesSeq = 0
 
 const Data = defineStore('Data', {
   state: () => ({ 
@@ -99,20 +98,6 @@ const Data = defineStore('Data', {
     invalidatePendingLoads() {
       clientBootstrapSeq++
       loadDataSeq++
-      outboundOnlinesSeq++
-    },
-    // Lightweight outbounds-route poll: only online tags, never api/load.
-    async loadOutboundOnlines() {
-      const seq = ++outboundOnlinesSeq
-      const msg = await HttpUtils.get<Onlines>('api/onlines')
-      if (seq !== outboundOnlinesSeq) return
-      if (!msg.success || !msg.obj) return
-      const obj = msg.obj
-      this.onlines = {
-        inbound: Array.isArray(obj.inbound) ? obj.inbound : [],
-        outbound: Array.isArray(obj.outbound) ? obj.outbound : [],
-        user: Array.isArray(obj.user) ? obj.user : [],
-      }
     },
     // Lightweight client-route poll: only revision/maintenance/small globals.
     // Never fetches clients, inbounds, outbounds, config, online or IP maps.

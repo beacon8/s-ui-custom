@@ -88,15 +88,14 @@ const router = createRouter({
 let intervalId: ReturnType<typeof setInterval> | undefined
 let pollMode: 'none' | 'clients' | 'outbounds' | 'full' = 'none'
 
-// Migrated routes use bounded polls: clients has its own bootstrap revision,
-// and outbounds only refreshes online tags (the page polls its own server page).
-// Other (not yet migrated) routes keep the full api/load poll for compatibility;
-// switching routes replaces the one interval rather than stacking a second timer.
+// Migrated routes use bounded polls: clients has its own bootstrap revision;
+// outbounds owns its bounded page and page-id online polls inside the view, so
+// the router starts no full poll there. Other (not yet migrated) routes keep
+// the full api/load poll for compatibility; switching routes replaces the one
+// interval rather than stacking a second timer.
 const pollOnce = () => {
   if (pollMode === 'clients') {
     void Data().loadClientsBootstrap()
-  } else if (pollMode === 'outbounds') {
-    void Data().loadOutboundOnlines()
   } else if (pollMode === 'full') {
     void Data().loadData()
   }
@@ -112,13 +111,16 @@ const stopDataInterval = () => {
 }
 
 const startDataInterval = (mode: 'clients' | 'outbounds' | 'full') => {
-  if (intervalId && pollMode === mode) return
+  if (pollMode === mode && (mode === 'outbounds' || intervalId)) return
   const previous = pollMode
   stopDataInterval()
   // Leaving a partial route must leave unmigrated pages with a complete
   // global store; they must never see a stale partial snapshot.
   if (mode === 'full' && previous !== 'none') Data().lastLoad = 0
   pollMode = mode
+  // The outbounds view polls its own bounded server page and page-id online
+  // query; the router adds no full api/load or api/onlines poll.
+  if (mode === 'outbounds') return
   pollOnce()
   intervalId = setInterval(pollOnce, 10000)
 }
