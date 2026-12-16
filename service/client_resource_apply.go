@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util/common"
@@ -160,6 +159,13 @@ func clientCoreRequestForDelete(inboundIDs []uint, routeChanged bool) CoreApplyR
 	return req
 }
 
+func clientCoreRequestForCredentialRotation(inboundIDs []uint) CoreApplyRequest {
+	return CoreApplyRequest{
+		InboundIDs:      append([]uint{}, inboundIDs...),
+		IdentityChanged: true,
+	}
+}
+
 func clientAcquireRouteWriteGuard() (*coreRouteWriteGuard, *ClientResourceError) {
 	guard, err := tryAcquireCoreRouteWriteGuard()
 	if err != nil {
@@ -191,15 +197,20 @@ func clientRegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHand
 // any rollback error (including sql.ErrTxDone after a commit that actually
 // succeeded) leaves the outcome uncertain, so callers must return
 // COMMIT_UNCERTAIN instead of claiming that no changes were committed.
-func clientCommitResourceTx(tx *gorm.DB, op string) *ClientResourceError {
+func clientCommitResourceTxOutcome(tx *gorm.DB, op string) (*ClientResourceError, bool) {
 	if err := clientResourceCommit(tx); err != nil {
 		if rollbackErr := tx.Rollback().Error; rollbackErr == nil {
-			return clientDBError(op+" commit", err)
+			return clientDBError(op+" commit", err), false
 		}
 		logger.Error("client resource ", op, " commit outcome could not be confirmed")
-		return clientErr("COMMIT_UNCERTAIN", "the commit result could not be confirmed; inspect the stored data before retrying and do not repeat this write blindly")
+		return clientErr("COMMIT_UNCERTAIN", "the commit result could not be confirmed; inspect the stored data before retrying and do not repeat this write blindly"), true
 	}
-	return nil
+	return nil, false
+}
+
+func clientCommitResourceTx(tx *gorm.DB, op string) *ClientResourceError {
+	ce, _ := clientCommitResourceTxOutcome(tx, op)
+	return ce
 }
 
 func clientApplyStateFromResult(result CoreApplyResult, version uint64) string {
@@ -208,26 +219,19 @@ func clientApplyStateFromResult(result CoreApplyResult, version uint64) string {
 		return "applied"
 	case "failed":
 		return "failed"
-	case "pending":
-		return "pending"
 	case "noop":
 		return "notRequired"
-	case "superseded":
-		if result.AppliedVersion >= version {
+	case "pending", "superseded", "unknown":
+		if version > 0 && result.AppliedVersion >= version {
 			return "applied"
 		}
-		if db := database.GetDB(); db != nil {
-			if state, err := loadCoreApplyStateTx(db, false); err == nil {
-				for _, task := range state.Pending {
-					if task.Version >= version && (task.LastError != "" || task.Attempts > 0) {
-						return "failed"
-					}
-				}
-			}
-		}
+		// A superseded/higher task failure is not proof that this version's
+		// effects failed; without an applied watermark report pending.
 		return "pending"
 	default:
-		// Registered but not yet verifiable: never claim applied.
+		if version > 0 && result.AppliedVersion >= version {
+			return "applied"
+		}
 		return "pending"
 	}
 }

@@ -1379,6 +1379,11 @@ func rotateClientCredentials(client *model.Client) (string, json.RawMessage, *Cl
 			return "", nil, clientFieldErr("CONFIG_INVALID", "config", "client config cannot be read")
 		}
 	}
+	for _, fields := range configs {
+		if fields == nil {
+			return "", nil, clientFieldErr("CONFIG_INVALID", "config", "client protocol configuration is incomplete and cannot be rotated")
+		}
+	}
 	for _, protocol := range util.SharedCredentialProtocols {
 		fields := configs[protocol]
 		if fields == nil {
@@ -1481,20 +1486,16 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	if stored, found, ce := replayClientIdempotencyIfExists(db, actorID, key, hash); ce != nil {
 		return nil, ce
 	} else if found {
-		var replay ClientWriteResult
-		if err := json.Unmarshal(stored, &replay); err != nil {
-			return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-		}
-		return &replay, nil
+		return clientDecodeActionResult(stored)
 	}
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, clientDBError("begin action", tx.Error)
 	}
-	committed := false
+	settled := false
 	defer func() {
-		if !committed {
-			tx.Rollback()
+		if !settled {
+			_ = tx.Rollback().Error
 		}
 	}()
 	// Replay/conflict is checked before client existence or parameter parsing
@@ -1502,17 +1503,7 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	if row, err := findClientIdempotency(tx, actorID, key); err != nil {
 		return nil, clientDBError("action idempotency", err)
 	} else if row != nil {
-		stored, ce := clientIdempotencyReplay(row, hash)
-		if ce != nil {
-			return nil, ce
-		}
-		var result ClientWriteResult
-		if err := json.Unmarshal(stored, &result); err != nil {
-			return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-		}
-		tx.Rollback()
-		committed = true
-		return &result, nil
+		return clientReplayActionResult(row, hash)
 	}
 	if action == "kickSessions" || action == "closeSession" {
 		if action == "closeSession" {
@@ -1544,13 +1535,31 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	clientPtr, err := lockClientResourceRow(tx, id)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Recheck after waiting/failing the row lock so a concurrent same-key
+			// result (including one whose target was later deleted) replays.
+			if row, findErr := findClientIdempotency(tx, actorID, key); findErr != nil {
+				return nil, clientDBError("action idempotency", findErr)
+			} else if row != nil {
+				return clientReplayActionResult(row, hash)
+			}
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
 		return nil, clientDBError("action load", err)
 	}
 	client := *clientPtr
+	// Recheck after acquiring the target row lock: another same-key action may
+	// have committed while this transaction waited on the row lock.
+	if row, err := findClientIdempotency(tx, actorID, key); err != nil {
+		return nil, clientDBError("action idempotency", err)
+	} else if row != nil {
+		return clientReplayActionResult(row, hash)
+	}
 	changes := map[string]any{}
 	apply := ClientApply{State: "notRequired"}
+	var coreReq CoreApplyRequest
+	var coreHandle CoreApplyHandle
+	var predictedVersion uint64
+	hasCore := false
 	switch action {
 	case "resetUsage":
 		if err := database.ResetClientUsage(tx, []uint{id}); err != nil {
@@ -1574,7 +1583,12 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
 		changes["credentialRotated"] = true
-		apply = ClientApply{State: "pending"}
+		inboundMap, err := loadClientInboundIDs(tx, []uint{id})
+		if err != nil {
+			return nil, clientDBError("rotate inbounds", err)
+		}
+		coreReq = clientCoreRequestForCredentialRotation(inboundMap[id])
+		hasCore = true
 	}
 	result := &ClientWriteResult{ID: id, Changes: changes, Apply: apply}
 	if ce := insertClientAudit(tx, canonicalActor, action, map[string]any{
@@ -1582,39 +1596,63 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	}); ce != nil {
 		return nil, clientDBError("action audit", ce)
 	}
+	if hasCore {
+		// Bind the predicted version under the existing 05 transaction state lock
+		// (same PG advisory lock / SQLite write lock used by RegisterCoreApplyTx),
+		// then persist the versioned pending result in the idempotency row before
+		// RegisterCoreApplyTx remains the final DB operation before Commit.
+		currentState, err := loadCoreApplyStateTx(tx, true)
+		if err != nil {
+			return nil, clientDBError("load core apply state", err)
+		}
+		if currentState.Version == ^uint64(0) {
+			return nil, clientDBError("core apply version overflow", errors.New("core apply version overflow"))
+		}
+		expectedVersion := currentState.Version
+		predictedVersion = expectedVersion + 1
+		coreReq.ExpectedVersion = &expectedVersion
+		result.Apply = ClientApply{State: "pending", Version: strconv.FormatUint(predictedVersion, 10)}
+	}
 	if err := insertClientIdempotency(tx, actorID, key, hash, "action", result); err != nil {
-		tx.Rollback()
-		if stored, found, ce := clientIdempotencyConflictResolve(db, actorID, key, hash); found {
-			if ce != nil {
-				return nil, ce
+		settled = true
+		if rbErr := tx.Rollback().Error; rbErr != nil {
+			return nil, clientDBError("action idempotency rollback", err)
+		}
+		replay, found, replayErr := clientLookupActionReplay(db, actorID, key, hash)
+		if found {
+			if replayErr != nil {
+				return nil, replayErr
 			}
-			var replay ClientWriteResult
-			if err := json.Unmarshal(stored, &replay); err != nil {
-				return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-			}
-			return &replay, nil
-		} else if ce != nil {
-			return nil, ce
+			return replay, nil
 		}
 		return nil, clientDBError("action idempotency save", err)
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		tx.Rollback()
-		if stored, found, ce := clientIdempotencyConflictResolve(db, actorID, key, hash); found {
-			if ce != nil {
-				return nil, ce
-			}
-			var replay ClientWriteResult
-			if err := json.Unmarshal(stored, &replay); err != nil {
-				return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-			}
-			return &replay, nil
-		} else if ce != nil {
+	if hasCore {
+		handle, ce := clientRegisterCoreApplyTx(tx, coreReq)
+		if ce != nil {
 			return nil, ce
 		}
-		return nil, clientDBError("action commit", err)
+		if handle.Noop || handle.Version != predictedVersion {
+			return nil, clientDBError("verify rotated core apply", fmt.Errorf("registered version %d does not match stored version %d", handle.Version, predictedVersion))
+		}
+		coreHandle = handle
 	}
-	committed = true
+	commitCe, uncertain := clientCommitResourceTxOutcome(tx, "action")
+	settled = true
+	if uncertain {
+		// Only a verifiable committed idempotency result confirms this outcome;
+		// otherwise keep COMMIT_UNCERTAIN and do not publish or write again.
+		if replay, found, replayErr := clientLookupActionReplay(db, actorID, key, hash); found && replayErr == nil {
+			return replay, nil
+		}
+		return nil, commitCe
+	}
+	if commitCe != nil {
+		return nil, commitCe
+	}
 	touchClientResourceLastUpdate()
+	if hasCore {
+		result.Apply = clientApplyResultFromHandle(coreHandle)
+	}
 	return result, nil
 }
