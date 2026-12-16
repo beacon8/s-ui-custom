@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { RouterView } from 'vue-router'
-import { installTransport, fail, ok, type TestTransport, type TransportReply } from '@/clients/testTransport'
+import { installTransport, fail, ok, type RecordedRequest, type TestTransport, type TransportReply } from '@/clients/testTransport'
 import { setAuthenticated, clearAuthenticated } from '@/plugins/auth'
 import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
@@ -213,17 +213,41 @@ describe('/services bounded data', () => {
 })
 
 async function openEditor(data: object) {
-  wrapper = mount(Service, {
+  const editor = mount(Service, {
     props: { visible: true, id: row.id, data: JSON.stringify({ ...row, ...data }) },
     global: { plugins: [pinia, antd, i18n], stubs: { AppIcon: true, Teleport: true } },
   })
+  wrapper = editor
   await flushPromises()
   expect(transport.requests).toHaveLength(0)
-  return wrapper
+  return editor
 }
 
 function dropdown(component: Pick<VueWrapper, 'getComponent'>) {
   component.getComponent(select).vm.$emit('dropdownVisibleChange', true)
+}
+
+function strictServiceTagPage(req: RecordedRequest, options: { id: number; tag: string }[]) {
+  const tailscale = req.url === 'api/dns/options'
+  const { q = '', cursor = '', limit = 25, tags = [], kind } = req.data as {
+    q?: string; cursor?: string; limit?: number; tags?: string[]; kind?: string
+  }
+  const term = q.trim().toLowerCase()
+  const encode = (id: number) => tailscale ? String(id) : `${term}:${id}`
+  const after = cursor ? Number(tailscale ? cursor : cursor.slice(term.length + 1)) : 0
+  if (!Number.isInteger(limit) || limit < 1 || limit > (tailscale ? 100 : 50) || q.length > 256 ||
+      (tailscale && (kind !== 'tailscale' || tags.length > limit || (cursor && tags.length))) ||
+      (cursor && (after <= 0 || !Number.isSafeInteger(after) || cursor !== encode(after)))) {
+    return fail('invalid option filter or cursor', null, 400)
+  }
+  const ordered = [...options].sort((a, b) => a.id - b.id)
+  if (tags.length) {
+    const exact = ordered.filter(option => tags.includes(option.tag))
+    return ok({ items: exact.slice(0, tailscale ? limit : undefined), nextCursor: '' })
+  }
+  const matched = ordered.filter(option => option.id > after && option.tag.toLowerCase().includes(term))
+  const items = matched.slice(0, limit)
+  return ok({ items, nextCursor: matched.length > limit ? encode(items[limit - 1].id) : '' })
 }
 
 describe('service editor choices', () => {
@@ -232,7 +256,7 @@ describe('service editor choices', () => {
       if (req.url === 'api/clients/options') return ok({ items: [{ label: 'inbound', value: 1 }] })
       if (req.url === 'api/outbounds/options') return opts('endpoint')
       if (req.url === 'api/config/sections/dns') return ok({ value: { servers: [{ tag: 'new-dns' }] } })
-      return opts('new-tail', 'cursor-tail')
+      return strictServiceTagPage(req, [{ id: 3, tag: 'needle-tail' }, { id: 60, tag: 'old-tail' }])
     })
     const edit = await openEditor({ detour: 'old-listener', verify_client_endpoint: ['old-tail'], verify_client_url: [{ url: 'https://example.invalid', domain_resolver: 'old-dns' }] })
     expect(edit.getComponent(Derp).getComponent(Dial).props('mode')).toBe('basics')
@@ -242,13 +266,12 @@ describe('service editor choices', () => {
     dropdown(tail)
     dropdown(inbound)
     await flushPromises()
-    expect(tail.getComponent(select).props('options')).toEqual([{ label: 'old-tail', value: 'old-tail' }, { label: 'new-tail', value: 'new-tail' }])
-    expect(transport.find('POST', 'api/dns/options')[0].data).toEqual({ kind: 'tailscale', q: '', cursor: '', limit: 25, tags: ['old-tail'] })
+    expect(transport.find('POST', 'api/dns/options')[0].data).toEqual({ kind: 'tailscale', q: '', cursor: '', limit: 25 })
     expect(inbound.getComponent(select).props('options')).toContainEqual({ label: 'old-listener', value: 'old-listener' })
     expect(transport.find('POST', 'api/outbounds/options').map(r => r.data)).toContainEqual(expect.objectContaining({ kind: 'endpoint', listening: true, tags: ['old-listener'] }))
     tail.getComponent(select).vm.$emit('search', 'needle')
     await vi.advanceTimersByTimeAsync(250)
-    expect(transport.find('POST', 'api/dns/options').at(-1)?.data).toMatchObject({ q: 'needle', tags: ['old-tail'] })
+    expect(transport.find('POST', 'api/dns/options').at(-1)?.data).toEqual({ kind: 'tailscale', q: 'needle', cursor: '', limit: 25 })
     const resolver = edit.getComponent(Derp).getComponent(Dial).findAllComponents(select).find(control => control.props('value') === 'old-dns')
     expect(resolver).toBeDefined()
     resolver!.vm.$emit('dropdownVisibleChange', true)
@@ -257,24 +280,81 @@ describe('service editor choices', () => {
     expectOnly('api/dns/options', 'api/clients/options', 'api/outbounds/options', 'api/config/sections/dns')
   })
 
-  it('uses the dedicated Shadowsocks search and ignores an older response', async () => {
-    let respond: ((reply: TransportReply) => void) | undefined
-    transport.setHandler(req => (req.data as { q: string }).q === ''
-      ? new Promise<TransportReply>(resolve => { respond = resolve })
-      : opts('ss-new'))
-    const edit = await openEditor({ type: 'ssm-api', servers: { '/ss': ['ss-old'] } })
-    const picker = edit.getComponent(SSMAPI).getComponent(ServiceTagSelect)
+  it.each([
+    { kind: 'tailscale', url: 'api/dns/options', draft: { verify_client_endpoint: ['old-tag'] } },
+    { kind: 'ss', url: 'api/services/ss-options', draft: { type: 'ssm-api', servers: { '/ss': 'old-tag', '/other': 'untouched' } } },
+  ])('pages and saves new $kind tags while preserving off-page references', async ({ kind, url, draft }) => {
+    const options = [
+      ...Array.from({ length: 25 }, (_, i) => ({ id: i + 1, tag: `plain-${i + 1}` })),
+      ...Array.from({ length: 26 }, (_, i) => ({ id: i + 26, tag: `needle-${i + 1}` })),
+      { id: 52, tag: 'old-tag' }, { id: 53, tag: 'stale-late' },
+    ]
+    let late: (() => void) | undefined
+    let failContinuation = true
+    const cursor = kind === 'tailscale' ? '50' : 'needle:50'
+    transport.setHandler(req => {
+      if (req.url === 'api/save') return ok({ saved: true })
+      expect(req.url).toBe(url)
+      const request = req.data as { q: string; cursor: string }
+      if (request.q === 'stale') return new Promise(resolve => {
+        late = () => resolve(strictServiceTagPage(req, options))
+      })
+      if (request.cursor && failContinuation) {
+        failContinuation = false
+        return fail('temporary option failure')
+      }
+      return strictServiceTagPage(req, options)
+    })
+    const edit = await openEditor(draft)
+    const picker = kind === 'ss'
+      ? edit.getComponent(SSMAPI).findAllComponents(ServiceTagSelect)[0]
+      : edit.getComponent(Derp).getComponent(ServiceTagSelect)
     const control = picker.getComponent(select)
+    const values = () => (control.props('options') as { value: string }[]).map(option => option.value)
+    const search = async (q: string) => {
+      control.vm.$emit('search', q)
+      await vi.advanceTimersByTimeAsync(250)
+    }
+    const scroll = async () => {
+      control.vm.$emit('popupScroll', { target: { scrollTop: 80, clientHeight: 20, scrollHeight: 100 } })
+      await flushPromises()
+    }
+
     dropdown(picker)
     await flushPromises()
-    expect(control.props('options')).toContainEqual({ label: 'ss-old', value: 'ss-old' })
-    expect(transport.find('POST', 'api/services/ss-options')[0].data).toEqual({ q: '', cursor: '', limit: 25, tags: ['ss-old'] })
-    control.vm.$emit('search', 'ne')
-    await vi.advanceTimersByTimeAsync(250)
-    respond?.(opts('stale-ss'))
+    expect(values()).toEqual(['old-tag', ...options.slice(0, 25).map(option => option.tag)])
+    expect(edit.vm.srv).toMatchObject(draft)
+    await search('stale')
+    await search('needle')
+    late?.()
     await flushPromises()
-    expect(control.props('options')).toEqual([{ label: 'ss-old', value: 'ss-old' }, { label: 'ss-new', value: 'ss-new' }])
-    expectOnly('api/services/ss-options')
+    expect(values()).toEqual(['old-tag', ...options.slice(25, 50).map(option => option.tag)])
+    expect(edit.vm.srv).toMatchObject(draft)
+    await scroll()
+    expect(control.props('notFoundContent')).toBe('temporary option failure')
+    expect(values()).not.toContain('needle-26')
+    await scroll()
+    expect(values()).toContain('needle-26')
+    expect(control.props('notFoundContent')).toBeUndefined()
+    await scroll() // service has no further cursor
+    if (kind === 'tailscale') {
+      control.vm.$emit('update:value', [])
+      await flushPromises()
+      expect(edit.vm.srv).toMatchObject({ verify_client_endpoint: [] })
+    }
+    control.vm.$emit('update:value', kind === 'ss' ? 'needle-26' : ['needle-26'])
+    await search('')
+    expect(values()).toEqual(['needle-26', ...options.slice(0, 25).map(option => option.tag)])
+    await edit.vm.saveChanges()
+    expect(form(0).get('response')).toBe('serviceSaved')
+    expect(JSON.parse(form(0).get('data')!)).toMatchObject(kind === 'ss'
+      ? { servers: { '/ss': 'needle-26', '/other': 'untouched' } }
+      : { verify_client_endpoint: ['needle-26'] })
+    expect(transport.find('POST', 'api/save')).toHaveLength(1)
+    expect(transport.find('POST', url).map(req => req.data)).toEqual([
+      ['', ''], ['stale', ''], ['needle', ''], ['needle', cursor], ['needle', cursor], ['', ''],
+    ].map(([q, cursor]) => ({ ...(kind === 'tailscale' ? { kind } : {}), q, cursor, limit: 25 })))
+    expectOnly(url, 'api/save')
   })
 
   it.each([{ type: 'ccm', component: Ccm }, { type: 'ocm', component: Ocm }])('uses the bounded detour selector for $type', async ({ type, component }) => {

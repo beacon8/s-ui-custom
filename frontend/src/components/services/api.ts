@@ -29,9 +29,10 @@ export const readServices = (page: number, limit: number, q: string, cursor = ''
 
 export const readService = (id: number) => HttpUtils.get<Srv>(`api/services/${id}/detail`)
 
-export const readServiceTags = (kind: 'tailscale' | 'ss', q: string, cursor: string, tags: string[]) =>
+// A nonempty tags array requests an exact lookup. List and cursor requests omit it.
+export const readServiceTags = (kind: 'tailscale' | 'ss', q: string, cursor: string) =>
   HttpUtils.post<TagPage>(kind === 'tailscale' ? 'api/dns/options' : 'api/services/ss-options', {
-    ...(kind === 'tailscale' ? { kind } : {}), q, cursor, limit: 25, tags,
+    ...(kind === 'tailscale' ? { kind } : {}), q, cursor, limit: 25,
   }, { headers: { 'Content-Type': 'application/json' } }, true)
 
 export async function saveService(action: 'new' | 'edit' | 'del', data: unknown): Promise<boolean> {

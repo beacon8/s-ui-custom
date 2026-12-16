@@ -47,8 +47,7 @@ function useTagOptions(kind: 'tailscale' | 'ss') {
     loading.value = true
     error.value = ''
     try {
-      const known = [...new Set(selected().filter((tag): tag is string => !!tag))]
-      const msg = await readServiceTags(kind, q, append ? cursor : '', known.slice(0, 50))
+      const msg = await readServiceTags(kind, q, append ? cursor : '')
       if (token !== epoch || basicsHidden()) return
       if (!msg.success || !Array.isArray(msg.obj?.items)) {
         error.value = msg.msg || i18n.global.t('servicePage.loadError')
