@@ -21,6 +21,7 @@
           </a-tag>
         </span>
         <DocLink
+          v-if="ready"
           section="inbound"
           :type="inbound.type"
         />
@@ -31,11 +32,18 @@
       active
       :paragraph="{ rows: 6 }"
     />
+    <a-alert v-if="loadError" type="error" show-icon :message="loadError">
+      <template #action>
+        <a-button size="small" @click="updateData(id)">{{ $t('ui.dbAdmin.refresh') }}</a-button>
+      </template>
+    </a-alert>
     <div
+      v-if="ready"
       v-show="!loading"
       style="max-height: 70vh; overflow-y: auto; padding-right: 4px;"
     >
-      <a-form layout="vertical">
+      <a-alert v-if="saveError" type="error" show-icon :message="saveError" style="margin-bottom: 12px;" />
+      <a-form layout="vertical" :disabled="saving">
         <a-row :gutter="[12, 12]">
           <a-col
             :xs="24"
@@ -88,8 +96,11 @@
         >
           <Listen
             v-if="!NoListen.includes(inbound.type)"
+            :key="'listen:' + inbound.type"
             :data="inbound"
             :in-tags="inTags"
+            remote-options
+            :options-active="visible && side === 's'"
           />
           <ProxyProtocolOptions
             v-if="ProxyProtocolTypes.includes(inbound.type)"
@@ -155,16 +166,19 @@
             v-if="Object.hasOwn(inbound,'transport')"
             :data="inbound"
           />
-          <Users
+          <InboundClientSelection
             v-if="hasUser"
-            :clients="clients"
-            :data="initUsers"
+            :key="inbound.type"
+            v-model="clientScope"
+            :active="visible && side === 's'"
           />
           <InTls
             v-if="HasTls.includes(inbound.type)"
+            :key="'tls:' + inbound.type"
             :inbound="inbound"
             :tls-configs="tlsConfigs"
-            :tls_id="inbound.tls_id"
+            remote-options
+            :options-active="visible && side === 's'"
           />
           <Multiplex
             v-if="MuxAvailable.includes(inbound.type)"
@@ -191,8 +205,10 @@
           />
           <Dial
             v-if="inbound.out_json"
+            :key="inbound.type"
             :dial="inbound.out_json"
-            mode="client"
+            mode="basics"
+            :options-active="visible && side === 'c'"
           />
           <a-card
             size="small"
@@ -336,8 +352,8 @@
            failure only surfaced when sing-box refused to start. -->
       <a-button
         type="primary"
-        :loading="loading"
-        :disabled="!validate || (!dirty && id > 0)"
+        :loading="loading || saving"
+        :disabled="!ready || saving || !validate || (!dirty && id > 0)"
         @click="saveChanges"
       >
         {{ $t('actions.save') }}
@@ -348,7 +364,7 @@
 
 <script lang="ts">
 import { PropType } from 'vue'
-import { InTypes, createInbound, Addr, ShadowTLS } from '@/types/inbounds'
+import { InTypes, createInbound, type Addr, type Inbound, type ShadowTLS } from '@/types/inbounds'
 import { newInboundProxyProtocol, proxyProtocolDefaults, proxyProtocolMode } from '@/utils/proxyProtocol'
 import { tls } from '@/types/tls'
 import DocLink from '@/components/DocLink.vue'
@@ -356,7 +372,8 @@ import RandomUtil from '@/plugins/randomUtil'
 import Dial from '@/components/Dial.vue'
 import Listen from '@/components/Listen.vue'
 import Direct from '@/components/protocols/Direct.vue'
-import Users from '@/components/Users.vue'
+import InboundClientSelection from './InboundClientSelection.vue'
+import type { InboundClientScope } from './inboundOptions'
 import Shadowsocks from '@/components/protocols/Shadowsocks.vue'
 import Snell from '@/components/protocols/Snell.vue'
 import Cloudflared from '@/components/protocols/Cloudflared.vue'
@@ -374,16 +391,19 @@ import Transport from '@/components/Transport.vue'
 import ProxyProtocolOptions from '@/components/ProxyProtocol.vue'
 import AddrVue from '@/components/Addr.vue'
 import OutJsonVue from '@/components/OutJson.vue'
-import Data from '@/store/modules/data'
+import { configSectionApplyAlertType, configSectionApplyNotice, type ConfigSectionApply } from '@/clients/configSections'
 import HttpUtils from '@/plugins/httputil'
 import { i18n } from '@/locales'
 import { push } from 'notivue'
 import { confirmDiscard } from '@/composables/useUnsavedGuard'
+
+interface InboundSaved { saved: true; apply: ConfigSectionApply }
+
 export default {
   components: {
     DocLink,
     Listen, InTls, Hysteria2, Naive, Direct, Shadowsocks,
-    Users, Hysteria, ShadowTls, TProxy, Multiplex, Tuic, Tun,
+    InboundClientSelection, Hysteria, ShadowTls, TProxy, Multiplex, Tuic, Tun,
     AnyTls, Transport, AddrVue, OutJsonVue, Dial, Snell, Cloudflared,
     ProxyProtocolOptions
   },
@@ -393,12 +413,20 @@ export default {
     inTags: { type: Array as PropType<string[]>, default: () => [] },
     tlsConfigs: { type: Array as PropType<tls[]>, default: () => [] },
   },
-  emits: ['close'],
+  emits: {
+    close: () => true,
+    saved: (_result: InboundSaved) => true,
+  },
   data() {
     return {
       inbound: createInbound("direct",{ id:0, "tag": "" }),
       title: "add",
       loading: false,
+      ready: false,
+      loadError: '',
+      saveError: '',
+      saving: false,
+      dialogEpoch: 0,
       relaySaving: false,
       initialSnapshot: '',
       side: "s",
@@ -426,10 +454,7 @@ export default {
         'Cloudflared',
       ] as (keyof typeof InTypes)[],
       inboundWithUsers: ['mixed', 'socks', 'http', 'shadowsocks', 'vmess', 'trojan', 'naive', 'hysteria', 'shadowtls', 'tuic', 'hysteria2', 'vless', 'anytls', 'snell'],
-      initUsers: {
-        model: 'none',
-        values: <(number | string)[]>[],
-      },
+      clientScope: { mode: 'none' } as InboundClientScope,
       HasInData: [
         InTypes.SOCKS,
         InTypes.HTTP,
@@ -485,8 +510,12 @@ export default {
     }
   },
   computed: {
+    dialogId(): number | null {
+      return this.visible ? this.id : null
+    },
     dirty(): boolean {
-      return this.initialSnapshot !== '' && this.initialSnapshot !== JSON.stringify(this.inbound)
+      return this.initialSnapshot !== '' && (this.initialSnapshot !== JSON.stringify(this.inbound) ||
+        (this.hasUser && this.clientScope.mode !== 'none'))
     },
     validate() {
       if (this.inbound == undefined) return false
@@ -514,9 +543,6 @@ export default {
         return { value, error: serverError || portError }
       })
     },
-    clients() {
-      return Data().clients?? []
-    },
     hasUser() {
       if (this.$props.id > 0) return false
       if (!this.inboundWithUsers.includes(this.inbound.type)) return false
@@ -527,57 +553,68 @@ export default {
     },
   },
   watch: {
-    visible(newValue) {
-      if (newValue) {
-        this.loading = true
-        this.updateData(this.id)
-      }
+    dialogId: {
+      immediate: true,
+      handler(id: number | null) { this.updateData(id) },
     },
   },
+  beforeUnmount() {
+    this.dialogEpoch++
+  },
   methods: {
-    async loadData(id: number) {
-      this.loading = true
-      const inboundArray = await Data().loadInbounds([id])
-      this.inbound = inboundArray[0]
-      this.inbound.addrs = (this.inbound.addrs ?? []).map((addr, index) => ({
-        ...addr,
-        remark: String(addr.remark ?? '').trim().replace(/^-/, '') || `${i18n.global.t('in.lineName')} ${index + 1}`,
-      }))
-      if (this.HasInData.includes(this.inbound.type) && this.inbound.out_json == null) {
-        this.inbound.out_json = {}
-      }
-      // Normalize legacy enabled-only rows for display. This does not rewrite
-      // the database until the admin saves the form.
-      if (this.inbound.proxyProtocol) {
-        this.inbound.proxyProtocol = proxyProtocolDefaults(this.inbound.proxyProtocol)
-      }
-      this.loading = false
-      this.initialSnapshot = JSON.stringify(this.inbound)
+    currentDialog(epoch: number, id: number) {
+      return this.visible && this.id === id && this.dialogEpoch === epoch
     },
-    updateData(id: number) {
-      if (id > 0) {
-        this.loadData(id)
-        this.title = "edit"
-      }
-      else {
-        const port = RandomUtil.randomIntRange(10000, 60000)
-        this.inbound = createInbound("direct",{ id: 0, tag: "direct-"+port ,listen: "::", listen_port: port })
-        if (this.HasInData.includes(this.inbound.type)){
-          this.inbound.addrs = []
-          this.inbound.out_json = {}
-        } else {
-          delete this.inbound.addrs
-          delete this.inbound.out_json
+    async loadData(id: number, epoch: number) {
+      try {
+        const msg = await HttpUtils.get<{ inbounds: Inbound[] }>('api/inbounds', { id: String(id) })
+        if (!this.currentDialog(epoch, id)) return
+        const inbound = msg.success && Array.isArray(msg.obj?.inbounds)
+          ? msg.obj.inbounds.find(row => row.id === id) : undefined
+        if (!inbound) {
+          this.loadError = msg.msg || this.$t('failed')
+          return
         }
-        this.title = "add"
-        this.loading = false
+        this.inbound = inbound
+        this.inbound.addrs = (inbound.addrs ?? []).map((addr, index) => ({
+          ...addr,
+          remark: String(addr.remark ?? '').trim().replace(/^-/, '') || `${i18n.global.t('in.lineName')} ${index + 1}`,
+        }))
+        if (this.HasInData.includes(inbound.type) && inbound.out_json == null) inbound.out_json = {}
+        if (inbound.proxyProtocol) inbound.proxyProtocol = proxyProtocolDefaults(inbound.proxyProtocol)
+        this.initialSnapshot = JSON.stringify(inbound)
+        this.ready = true
+      } catch {
+        if (this.currentDialog(epoch, id)) this.loadError = this.$t('failed')
+      } finally {
+        if (this.currentDialog(epoch, id)) this.loading = false
       }
-      this.side = "s"
+    },
+    updateData(id: number | null) {
+      const epoch = ++this.dialogEpoch
+      this.ready = false
+      this.loading = false
+      this.saving = false
+      this.relaySaving = false
+      this.loadError = ''
+      this.saveError = ''
+      this.initialSnapshot = ''
+      this.side = 's'
+      this.clientScope = { mode: 'none' }
+      if (id !== 0) this.inbound = createInbound('direct', { id: 0, tag: '' })
+      if (id === null) return
+      this.title = id > 0 ? 'edit' : 'add'
+      if (id > 0) {
+        this.loading = true
+        void this.loadData(id, epoch)
+        return
+      }
+      const port = RandomUtil.randomIntRange(10000, 60000)
+      this.inbound = createInbound('direct', { id: 0, tag: 'direct-' + port, listen: '::', listen_port: port })
+      delete this.inbound.addrs
+      delete this.inbound.out_json
       this.initialSnapshot = JSON.stringify(this.inbound)
-      this.initUsers = {
-        model: 'none',
-        values: [],
-      }
+      this.ready = true
     },
     changeType() {
       if (!this.inbound.listen_port) this.inbound.listen_port = RandomUtil.randomIntRange(10000, 60000)
@@ -646,27 +683,27 @@ export default {
       ;[rows[index], rows[target]] = [rows[target], rows[index]]
     },
     async saveInboundRelayDefaults() {
-      if (!this.addrsValid || this.$props.id <= 0) return
+      if (!this.addrsValid || this.id <= 0 || this.relaySaving) return
+      const id = this.id
+      const epoch = this.dialogEpoch
+      const addrs = JSON.stringify(this.inbound.addrs ?? [])
       this.relaySaving = true
       try {
-        const msg = await HttpUtils.post('api/saveInboundRelay', {
-          inboundId: this.$props.id,
-          addrs: JSON.stringify(this.inbound.addrs ?? []),
-        })
-        if (msg.success) {
+        const msg = await HttpUtils.post('api/saveInboundRelay', { inboundId: id, addrs })
+        if (this.currentDialog(epoch, id) && msg.success) {
           push.success({ title: i18n.global.t('success'), message: i18n.global.t('in.savedInboundRelay') })
           // Mark only the address table as saved; other unsaved fields keep the
           // dialog dirty instead of being silently treated as persisted.
           const saved = JSON.parse(this.initialSnapshot || '{}')
-          saved.addrs = this.inbound.addrs
+          saved.addrs = JSON.parse(addrs)
           this.initialSnapshot = JSON.stringify(saved)
         }
       } finally {
-        this.relaySaving = false
+        if (this.currentDialog(epoch, id)) this.relaySaving = false
       }
     },
     async saveAsRelayPlan() {
-      if (!this.addrsValid) return
+      if (!this.addrsValid || this.relaySaving) return
       const suggested = i18n.global.t('in.relayPlanName')
       const name = window.prompt(i18n.global.t('in.relayPlanPrompt'), suggested)
       if (!name || !name.trim()) return
@@ -675,53 +712,62 @@ export default {
         server: String(addr.server ?? '').trim(),
         server_port: Number(addr.server_port),
       }))
+      const id = this.id
+      const epoch = this.dialogEpoch
       this.relaySaving = true
       try {
         const msg = await HttpUtils.post('api/saveRelayPlan', {
           name: name.trim(),
           entries: JSON.stringify(entries),
         })
-        if (msg.success) {
+        if (this.currentDialog(epoch, id) && msg.success) {
           push.success({ title: i18n.global.t('success'), message: i18n.global.t('in.savedRelayPlan') })
         }
       } finally {
-        this.relaySaving = false
+        if (this.currentDialog(epoch, id)) this.relaySaving = false
       }
     },
     closeModal() {
-      confirmDiscard(this.dirty, () => this.forceClose())
+      const id = this.id
+      const epoch = this.dialogEpoch
+      if (!this.saving) confirmDiscard(this.dirty, () => {
+        if (this.currentDialog(epoch, id) && !this.saving) this.forceClose()
+      })
     },
     forceClose() {
-      this.updateData(0) // reset
-      this.initialSnapshot = ''
+      this.updateData(null)
       this.$emit('close')
     },
     async saveChanges() {
-      if (!this.$props.visible) return
-      // check duplicate tag
-      const isDuplicatedTag = Data().checkTag("inbound", this.inbound.id, this.inbound.tag)
-      if (isDuplicatedTag) return
-
-      // save data
-      this.loading = true
-      // Persisted clients always carry an id, and in 'client' mode the
-      // selection holds ids rather than group names.
-      let clientIds: number[] = []
-      if (this.hasUser) {
-        switch (this.initUsers.model) {
-          case 'all':
-            clientIds = this.clients.map(c => c.id as number)
-            break
-          case 'group':
-            clientIds = this.clients.filter(c => this.initUsers.values.includes(c.group)).map(c => c.id as number)
-            break
-          case 'client':
-            clientIds = this.initUsers.values as number[]
-        }
+      if (!this.visible || !this.ready || this.saving || !this.validate || (!this.dirty && this.id > 0)) return
+      const id = this.id
+      const epoch = this.dialogEpoch
+      const payload = {
+        object: 'inbounds',
+        action: id > 0 ? 'edit' : 'new',
+        data: JSON.stringify(this.inbound, null, 2),
+        response: 'inboundSaved',
+        ...(id === 0 && this.hasUser && this.clientScope.mode !== 'none'
+          ? { clientSelection: JSON.stringify(this.clientScope) } : {}),
       }
-      const success = await Data().save("inbounds", this.$props.id == 0 ? "new" : "edit", this.inbound, clientIds)
-      if (success) this.forceClose()
-      this.loading = false
+      this.saving = true
+      this.saveError = ''
+      try {
+        const msg = await HttpUtils.post<InboundSaved>('api/save', payload, undefined, true)
+        if (!this.currentDialog(epoch, id)) return
+        if (!msg.success || msg.obj?.saved !== true) {
+          this.saveError = msg.msg || this.$t('failed')
+          return
+        }
+        const notify = configSectionApplyAlertType(msg.obj.apply)
+        push[notify]({ message: configSectionApplyNotice(msg.obj.apply, key => this.$t(key)) })
+        this.$emit('saved', msg.obj)
+        this.forceClose()
+      } catch {
+        if (this.currentDialog(epoch, id)) this.saveError = this.$t('failed')
+      } finally {
+        if (this.currentDialog(epoch, id)) this.saving = false
+      }
     },
   }
 }

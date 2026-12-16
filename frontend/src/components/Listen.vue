@@ -56,6 +56,13 @@
             style="margin-bottom: 0;"
           >
             <a-select
+              v-if="remoteOptions"
+              v-model:value="data.detour"
+              v-bind="detourOptions"
+              style="width: 100%"
+            />
+            <a-select
+              v-else
               v-model:value="data.detour"
               style="width: 100%;"
             >
@@ -211,6 +218,7 @@
 import { ref, computed } from 'vue'
 import { Inbound } from '@/types/inbounds'
 import { Srv } from '@/types/services'
+import { useBasicsOptions } from '@/basics/useBasicsOptions'
 
 // The listen options this form edits. sing-box flattens them into whatever
 // carries them, and an option that is switched off leaves no trace.
@@ -236,9 +244,12 @@ const model = defineModel<Inbound | Srv>('data', { required: true })
 // same object, so edits still reach the parent.
 const data = computed(() => model.value as unknown as ListenData)
 
-const { inTags } = defineProps<{
+const { inTags, remoteOptions = false, optionsActive = true } = defineProps<{
   inTags: string[]
+  remoteOptions?: boolean
+  optionsActive?: boolean
 }>()
+const detourOptions = useBasicsOptions('inbound', () => [data.value.detour], () => remoteOptions && optionsActive)
 
 const menu = ref(false)
 
@@ -271,7 +282,7 @@ const optionUDP = computed({
 
 const optionDetour = computed({
   get: (): boolean => data.value.detour != undefined,
-  set: (v: boolean) => { data.value.detour = v ? inTags[0] ?? '' : undefined },
+  set: (v: boolean) => { data.value.detour = v ? (remoteOptions ? '' : inTags[0] ?? '') : undefined },
 })
 
 const optionTcpKeepAlive = computed({
