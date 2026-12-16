@@ -86,24 +86,25 @@ const router = createRouter({
 })
 
 let intervalId: ReturnType<typeof setInterval> | undefined
-let pollMode: 'none' | 'home' | 'clients' | 'outbounds' | 'full' = 'none'
+let pollMode: 'none' | 'home' | 'bootstrap' | 'outbounds' | 'full' = 'none'
 let pollPausedForHidden = false
 
 const isDocumentHidden = (): boolean =>
   typeof document !== 'undefined'
   && (document.visibilityState === 'hidden' || document.hidden === true)
 
-// Migrated routes use bounded polls: home and clients share the bounded
-// clients/bootstrap poll (revision, maintenance and small globals only);
-// outbounds owns its bounded page and page-id online polls inside the view, so
-// the router starts no full poll there. Other (not yet migrated) routes keep
-// the full api/load poll for compatibility; switching routes replaces the one
-// interval rather than stacking a second timer.
+// Migrated routes use bounded polls: home adds the bounded onlineSummary poll
+// to clients/bootstrap; clients, admins and settings share that bootstrap poll
+// (revision, maintenance and small globals only); outbounds owns its bounded
+// page and page-id online polls inside the view, so the router starts no full
+// poll there. Other (not yet migrated) routes keep the full api/load poll for
+// compatibility; switching routes replaces the one interval rather than
+// stacking a second timer.
 const pollOnce = () => {
   if (pollMode === 'home') {
     void Data().loadClientsBootstrap()
     void Data().loadOnlineSummary(true)
-  } else if (pollMode === 'clients') {
+  } else if (pollMode === 'bootstrap') {
     void Data().loadClientsBootstrap()
   } else if (pollMode === 'full') {
     void Data().loadData()
@@ -129,7 +130,7 @@ const stopDataInterval = () => {
   pollPausedForHidden = false
 }
 
-const startDataInterval = (mode: 'home' | 'clients' | 'outbounds' | 'full') => {
+const startDataInterval = (mode: 'home' | 'bootstrap' | 'outbounds' | 'full') => {
   if (pollMode === mode && (mode === 'outbounds' || intervalId)) return
   const previous = pollMode
   stopDataInterval()
@@ -190,8 +191,10 @@ router.beforeEach((to) => {
     // Login redirect and direct `/` reuse the bounded clients/bootstrap poll
     // and the bounded onlineSummary poll; never the full api/load poll.
     startDataInterval('home')
-  } else if (path === '/clients') {
-    startDataInterval('clients')
+  } else if (path === '/clients' || path === '/admins' || path === '/settings') {
+    // These pages own their data APIs (users/tokens/changes, settings,
+    // subscriptions and backups). They only need the shared bounded bootstrap.
+    startDataInterval('bootstrap')
   } else if (path === '/outbounds') {
     startDataInterval('outbounds')
   } else {

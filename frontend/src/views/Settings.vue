@@ -676,9 +676,13 @@ const toggleMaintenance = async () => {
   const turningOn = !maintenance.value
   if (turningOn && !confirm(i18n.global.t('setting.maintenanceConfirm'))) return
 
+  // Drop polls started before the switch, then invalidate again on success
+  // to discard any polls issued while the request was in flight.
+  Data().invalidatePendingLoads()
   loading.value = true
   const msg = await HttpUtils.post('api/maintenance', { enable: turningOn })
   if (msg.success) {
+    Data().invalidatePendingLoads()
     Data().maintenance = turningOn
     push.success({
       title: i18n.global.t('success'),
