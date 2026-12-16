@@ -13,9 +13,10 @@ import (
 )
 
 type CronJob struct {
-	mu      sync.Mutex
-	cron    *cron.Cron
-	stopCtx context.Context
+	mu              sync.Mutex
+	cron            *cron.Cron
+	stopCtx         context.Context
+	statsJobFactory StatsJobFactory
 }
 
 func NewCronJob() *CronJob {
@@ -71,7 +72,11 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	}
 
 	// Start stats job
-	addJob("@every 10s", NewStatsJob(trafficAge > 0, statsBucketSeconds), "stats job")
+	statsJob, err := c.buildStatsJob(trafficAge > 0, statsBucketSeconds)
+	if err != nil {
+		return err
+	}
+	addJob("@every 10s", statsJob, "stats job")
 	// Sample dynamic download policies on the same rhythm. Runs even when
 	// historical traffic storage is off: it only reads the live counters.
 	addJob("@every 10s", NewDynamicLimitJob(), "dynamic download limit job")
