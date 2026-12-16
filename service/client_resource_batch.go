@@ -800,6 +800,10 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 	} else if found {
 		return clientDecodeBatchResult(stored)
 	}
+	if action == "resetUsage" {
+		unlockSettlement := lockLegacyStatsReset()
+		defer unlockSettlement()
+	}
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, clientDBError("begin batch", tx.Error)
@@ -1194,6 +1198,9 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 		case "resetUsage":
 			if len(params) != 0 {
 				return nil, clientFieldErr("INVALID_PARAMS", "params", "resetUsage params must be {}")
+			}
+			if ce := checkLegacyStatsReset(); ce != nil {
+				return nil, ce
 			}
 			if err := database.ResetClientUsage(tx, targetIDs); err != nil {
 				return nil, clientDBError("batch reset usage", err)

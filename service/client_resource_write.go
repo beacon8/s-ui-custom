@@ -1543,6 +1543,10 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	} else if found {
 		return clientDecodeActionResult(stored)
 	}
+	if action == "resetUsage" {
+		unlockSettlement := lockLegacyStatsReset()
+		defer unlockSettlement()
+	}
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, clientDBError("begin action", tx.Error)
@@ -1617,6 +1621,9 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	hasCore := false
 	switch action {
 	case "resetUsage":
+		if ce := checkLegacyStatsReset(); ce != nil {
+			return nil, ce
+		}
 		if err := database.ResetClientUsage(tx, []uint{id}); err != nil {
 			return nil, clientDBError("reset usage", err)
 		}
