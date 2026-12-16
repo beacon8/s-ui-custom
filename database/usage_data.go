@@ -233,19 +233,24 @@ func ResetClientUsage(tx *gorm.DB, clientIDs []uint) error {
 	if err := EnsureClientUsageForClients(tx, clientIDs); err != nil {
 		return err
 	}
+	const affectedMismatch = "client usage reset affected unexpected row count"
 	for start := 0; start < len(clientIDs); start += dataQueryChunk {
 		end := start + dataQueryChunk
 		if end > len(clientIDs) {
 			end = len(clientIDs)
 		}
-		if err := tx.Model(&model.ClientUsage{}).
+		result := tx.Model(&model.ClientUsage{}).
 			Where("client_id IN ?", clientIDs[start:end]).
 			Updates(map[string]any{
 				"base_up":   gorm.Expr("total_up"),
 				"base_down": gorm.Expr("total_down"),
 				"cycle":     gorm.Expr("cycle + 1"),
-			}).Error; err != nil {
-			return err
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != int64(end-start) {
+			return fmt.Errorf(affectedMismatch)
 		}
 	}
 	return nil
