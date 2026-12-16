@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1079,185 +1080,358 @@ func (s *ClientService) UpdateLinksByInboundChange(tx *gorm.DB, inbounds *[]mode
 	return nil
 }
 
-func (s *ClientService) DepleteClients() ([]uint, error) {
-	var err error
-	var clients []model.Client
-	var changes []model.Changes
-	var users []string
-	var inboundIds []uint
+const (
+	clientResetDelayNoPeriodicCondition = "enable = true AND delay_start = true AND auto_reset = false AND " + clientCurrentUsageExpr + " > 0"
+	clientResetDelayPeriodicCondition   = "enable = true AND delay_start = true AND auto_reset = true AND " + clientCurrentUsageExpr + " > 0"
+	clientPeriodicResetCondition        = "delay_start = false AND auto_reset = true AND reset_days > 0 AND next_reset < ?"
+	clientDepleteCondition              = "enable = true AND ((volume > 0 AND " + clientCurrentUsageExpr + " > volume) OR (expiry > 0 AND expiry < ?))"
+)
 
-	dt := time.Now().Unix()
-	db := database.GetDB()
-
-	tx := db.Begin()
-	defer func() {
-		if err == nil {
-			tx.Commit()
-			// WAL checkpoint is a SQLite concept; PostgreSQL checkpoints itself.
-			if db.Dialector.Name() != "postgres" {
-				if err1 := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err1 != nil {
-					logger.Error("Error checkpointing WAL: ", err1.Error())
-				}
-			}
-		} else {
-			tx.Rollback()
-		}
-	}()
-
-	// Reset clients
-	inboundIds, err = s.ResetClients(tx, dt)
-	if err != nil {
-		return nil, err
+func clientDBInTransaction(db *gorm.DB) bool {
+	if db == nil || db.Statement == nil {
+		return false
 	}
-
-	// Deplete clients
-	depleteCondition := "enable = true AND ((volume > 0 AND " + clientCurrentUsageExpr + " > volume) OR (expiry > 0 AND expiry < ?))"
-	err = tx.Model(model.Client{}).Where(depleteCondition, dt).Scan(&clients).Error
-	if err != nil {
-		return nil, err
-	}
-	depleteIDs := make([]uint, 0, len(clients))
-	for _, client := range clients {
-		depleteIDs = append(depleteIDs, client.Id)
-	}
-	depleteInbounds, err := loadClientInboundIDs(tx, depleteIDs)
-	if err != nil {
-		return nil, err
-	}
-	for _, client := range clients {
-		logger.Debug("Client ", client.Name, " is going to be disabled")
-		users = append(users, client.Name)
-		inboundIds = common.UnionUintArray(inboundIds, depleteInbounds[client.Id])
-		changes = append(changes, model.Changes{
-			DateTime: dt,
-			Actor:    "DepleteJob",
-			Key:      "clients",
-			Action:   "disable",
-			Obj:      clientNameJSON(client.Name),
-		})
-	}
-
-	// Save changes
-	if len(changes) > 0 {
-		err = tx.Model(model.Client{}).Where(depleteCondition, dt).Update("enable", false).Error
-		if err != nil {
-			return nil, err
-		}
-		err = tx.Model(model.Changes{}).Create(&changes).Error
-		if err != nil {
-			return nil, err
-		}
-		atomic.StoreInt64(&LastUpdate, dt)
-	}
-
-	return inboundIds, nil
+	_, ok := db.Statement.ConnPool.(gorm.TxCommitter)
+	return ok
 }
 
-func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
-	var err error
-	var resetClients, allClients []*model.Client
-	var changes []model.Changes
-	var inboundIds []uint
-	var reenabledIDs []uint
-	// Set delay start without periodic reset
-	err = tx.Model(model.Client{}).
-		Where("enable = true AND delay_start = true AND auto_reset = false AND " + clientCurrentUsageExpr + " > 0").Find(&resetClients).Error
-	if err != nil {
-		return nil, err
+func sortedUniqueClientIDs(ids []uint) []uint {
+	if len(ids) == 0 {
+		return nil
 	}
-	for _, client := range resetClients {
-		client.Expiry = dt + (int64(client.ResetDays) * 86400)
-		client.DelayStart = false
-		changes = append(changes, model.Changes{
-			DateTime: dt,
-			Actor:    "ResetJob",
-			Key:      "clients",
-			Action:   "reset",
-			Obj:      clientNameJSON(client.Name),
-		})
+	unique := make([]uint, 0, len(ids))
+	seen := make(map[uint]bool, len(ids))
+	for _, id := range ids {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
 	}
-	allClients = append(allClients, resetClients...)
+	sort.Slice(unique, func(i, j int) bool { return unique[i] < unique[j] })
+	return unique
+}
 
-	// Set delay start with periodic reset
-	err = tx.Model(model.Client{}).
-		Where("enable = true AND delay_start = true AND auto_reset = true AND " + clientCurrentUsageExpr + " > 0").Find(&resetClients).Error
-	if err != nil {
-		return nil, err
+func loadClientResetCandidateIDs(tx *gorm.DB, dt int64) ([]uint, *ClientResourceError) {
+	var ids []uint
+	condition := "(enable = true AND delay_start = true AND " + clientCurrentUsageExpr + " > 0) OR (" + clientPeriodicResetCondition + ")"
+	if err := tx.Model(&model.Client{}).Where(condition, dt).Order("id ASC").Pluck("id", &ids).Error; err != nil {
+		return nil, clientDBError("reset clients candidates", err)
 	}
-	for _, client := range resetClients {
-		client.NextReset = dt + (int64(client.ResetDays) * 86400)
-		client.DelayStart = false
-		changes = append(changes, model.Changes{
-			DateTime: dt,
-			Actor:    "ResetJob",
-			Key:      "clients",
-			Action:   "reset",
-			Obj:      clientNameJSON(client.Name),
-		})
-	}
-	allClients = append(allClients, resetClients...)
+	return sortedUniqueClientIDs(ids), nil
+}
 
-	// reset_days > 0 is a backstop: at zero, NextReset becomes dt + 0 == dt, so
-	// the row matches every minute and the volume quota is never reached.
-	err = tx.Model(model.Client{}).
-		Where("delay_start = false AND auto_reset = true AND reset_days > 0 AND next_reset < ?", dt).Find(&resetClients).Error
-	if err != nil {
-		return nil, err
+func loadClientDepleteCandidateIDs(tx *gorm.DB, dt int64) ([]uint, *ClientResourceError) {
+	var ids []uint
+	condition := "(enable = true AND delay_start = true AND " + clientCurrentUsageExpr + " > 0) OR (" + clientPeriodicResetCondition + ") OR (" + clientDepleteCondition + ")"
+	if err := tx.Model(&model.Client{}).Where(condition, dt, dt).Order("id ASC").Pluck("id", &ids).Error; err != nil {
+		return nil, clientDBError("deplete clients candidates", err)
 	}
-	periodicResetIDs := make([]uint, 0, len(resetClients))
-	for _, client := range resetClients {
-		periodicResetIDs = append(periodicResetIDs, client.Id)
-		client.NextReset = dt + (int64(client.ResetDays) * 86400)
-		client.TotalUp += client.Up
-		client.TotalDown += client.Down
-		client.Up = 0
-		client.Down = 0
-		changes = append(changes, model.Changes{
-			DateTime: dt,
-			Actor:    "ResetJob",
-			Key:      "clients",
-			Action:   "reset",
-			Obj:      clientNameJSON(client.Name),
-		})
-		if !client.Enable {
-			client.Enable = true
-			reenabledIDs = append(reenabledIDs, client.Id)
+	return sortedUniqueClientIDs(ids), nil
+}
+
+func loadClientResetRows(tx *gorm.DB, lockedIDs []uint, condition string, args ...any) ([]model.Client, *ClientResourceError) {
+	var rows []model.Client
+	for start := 0; start < len(lockedIDs); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(lockedIDs) {
+			end = len(lockedIDs)
+		}
+		var batch []model.Client
+		query := tx.Model(&model.Client{}).
+			Select("id", "name", "enable").
+			Where("id IN ?", lockedIDs[start:end]).
+			Where(condition, args...).
+			Order("id ASC")
+		if err := query.Find(&batch).Error; err != nil {
+			return nil, clientDBError("reset clients load", err)
+		}
+		rows = append(rows, batch...)
+	}
+	return rows, nil
+}
+
+func loadClientDepleteRows(tx *gorm.DB, lockedIDs []uint, dt int64) ([]model.Client, *ClientResourceError) {
+	var rows []model.Client
+	for start := 0; start < len(lockedIDs); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(lockedIDs) {
+			end = len(lockedIDs)
+		}
+		var batch []model.Client
+		query := tx.Model(&model.Client{}).
+			Select("id", "name").
+			Where("id IN ?", lockedIDs[start:end]).
+			Where(clientDepleteCondition, dt).
+			Order("id ASC")
+		if err := query.Find(&batch).Error; err != nil {
+			return nil, clientDBError("deplete clients load", err)
+		}
+		rows = append(rows, batch...)
+	}
+	return rows, nil
+}
+
+func updateClientRowsByID(tx *gorm.DB, ids []uint, fields map[string]any, op string) *ClientResourceError {
+	for start := 0; start < len(ids); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := tx.Model(&model.Client{}).Where("id IN ?", ids[start:end]).UpdateColumns(fields).Error; err != nil {
+			return clientDBError(op, err)
 		}
 	}
-	allClients = append(allClients, resetClients...)
+	return nil
+}
+
+type clientResetTxResult struct {
+	inboundIDs []uint
+	changed    bool
+}
+
+// resetClientsLocked updates only the columns owned by the reset action for
+// rows already locked by the caller. Callers re-read the locked rows with new
+// statements and pass their exact IDs; no whole-row Save can overwrite a
+// concurrent edit or revive a deleted row.
+func (s *ClientService) resetClientsLocked(tx *gorm.DB, dt int64, lockedIDs []uint) (clientResetTxResult, *ClientResourceError) {
+	var result clientResetTxResult
+	if len(lockedIDs) == 0 {
+		return result, nil
+	}
+	lockedIDs = sortedUniqueClientIDs(lockedIDs)
+
+	delayNoPeriodic, ce := loadClientResetRows(tx, lockedIDs, clientResetDelayNoPeriodicCondition)
+	if ce != nil {
+		return result, ce
+	}
+	delayPeriodic, ce := loadClientResetRows(tx, lockedIDs, clientResetDelayPeriodicCondition)
+	if ce != nil {
+		return result, ce
+	}
+	periodic, ce := loadClientResetRows(tx, lockedIDs, clientPeriodicResetCondition, dt)
+	if ce != nil {
+		return result, ce
+	}
+
+	var delayNoPeriodicIDs, delayPeriodicIDs, periodicIDs, reenabledIDs []uint
+	changes := make([]model.Changes, 0, len(delayNoPeriodic)+len(delayPeriodic)+len(periodic))
+	for _, client := range delayNoPeriodic {
+		delayNoPeriodicIDs = append(delayNoPeriodicIDs, client.Id)
+		changes = append(changes, model.Changes{
+			DateTime: dt,
+			Actor:    "ResetJob",
+			Key:      "clients",
+			Action:   "reset",
+			Obj:      clientNameJSON(client.Name),
+		})
+	}
+	for _, client := range delayPeriodic {
+		delayPeriodicIDs = append(delayPeriodicIDs, client.Id)
+		changes = append(changes, model.Changes{
+			DateTime: dt,
+			Actor:    "ResetJob",
+			Key:      "clients",
+			Action:   "reset",
+			Obj:      clientNameJSON(client.Name),
+		})
+	}
+	for _, client := range periodic {
+		periodicIDs = append(periodicIDs, client.Id)
+		if !client.Enable {
+			reenabledIDs = append(reenabledIDs, client.Id)
+		}
+		changes = append(changes, model.Changes{
+			DateTime: dt,
+			Actor:    "ResetJob",
+			Key:      "clients",
+			Action:   "reset",
+			Obj:      clientNameJSON(client.Name),
+		})
+	}
+
+	inboundIDs := make([]uint, 0)
 	if len(reenabledIDs) > 0 {
 		reenabledInbounds, err := loadClientInboundIDs(tx, reenabledIDs)
 		if err != nil {
-			return nil, err
+			return result, clientDBError("reset clients load inbounds", err)
 		}
 		for _, ids := range reenabledInbounds {
-			inboundIds = common.UnionUintArray(inboundIds, ids)
+			inboundIDs = append(inboundIDs, ids...)
 		}
 	}
 
-	if len(periodicResetIDs) > 0 {
-		if err := database.ResetClientUsage(tx, periodicResetIDs); err != nil {
-			return nil, err
+	if len(delayNoPeriodicIDs) > 0 {
+		if ce := updateClientRowsByID(tx, delayNoPeriodicIDs, map[string]any{
+			"expiry":      gorm.Expr("? + reset_days * 86400", dt),
+			"delay_start": false,
+		}, "reset clients delay start"); ce != nil {
+			return result, ce
 		}
 	}
-
-	// Save clients
-	if len(allClients) > 0 {
-		err = tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Save(allClients).Error
-		if err != nil {
-			return nil, err
+	if len(delayPeriodicIDs) > 0 {
+		if ce := updateClientRowsByID(tx, delayPeriodicIDs, map[string]any{
+			"next_reset":  gorm.Expr("? + reset_days * 86400", dt),
+			"delay_start": false,
+		}, "reset clients delay periodic"); ce != nil {
+			return result, ce
 		}
 	}
-
-	// Save changes
+	if len(periodicIDs) > 0 {
+		if ce := updateClientRowsByID(tx, periodicIDs, map[string]any{
+			"next_reset": gorm.Expr("? + reset_days * 86400", dt),
+		}, "reset clients periodic"); ce != nil {
+			return result, ce
+		}
+		if len(reenabledIDs) > 0 {
+			if ce := updateClientRowsByID(tx, reenabledIDs, map[string]any{"enable": true}, "reset clients reenable"); ce != nil {
+				return result, ce
+			}
+		}
+		if err := database.ResetClientUsage(tx, periodicIDs); err != nil {
+			return result, clientDBError("reset clients usage", err)
+		}
+	}
 	if len(changes) > 0 {
-		err = tx.Model(model.Changes{}).Create(&changes).Error
-		if err != nil {
-			return nil, err
+		if err := tx.Create(&changes).Error; err != nil {
+			return result, clientDBError("reset clients audit", err)
 		}
+	}
+	result.inboundIDs = sortedUniqueClientIDs(inboundIDs)
+	result.changed = len(changes) > 0
+	return result, nil
+}
+
+func (s *ClientService) depleteClientsTx(tx *gorm.DB, dt int64) ([]uint, bool, *ClientResourceError) {
+	candidateIDs, ce := loadClientDepleteCandidateIDs(tx, dt)
+	if ce != nil {
+		return nil, false, ce
+	}
+	if err := lockClientResourceRows(tx, candidateIDs); err != nil {
+		return nil, false, clientDBError("deplete clients lock", err)
+	}
+
+	resetResult, ce := s.resetClientsLocked(tx, dt, candidateIDs)
+	if ce != nil {
+		return nil, false, ce
+	}
+
+	depleteClients, ce := loadClientDepleteRows(tx, candidateIDs, dt)
+	if ce != nil {
+		return nil, false, ce
+	}
+	depleteIDs := make([]uint, 0, len(depleteClients))
+	for _, client := range depleteClients {
+		depleteIDs = append(depleteIDs, client.Id)
+	}
+	inboundIDs := append([]uint(nil), resetResult.inboundIDs...)
+	if len(depleteIDs) > 0 {
+		depleteInbounds, err := loadClientInboundIDs(tx, depleteIDs)
+		if err != nil {
+			return nil, false, clientDBError("deplete clients load inbounds", err)
+		}
+		changes := make([]model.Changes, 0, len(depleteClients))
+		for _, client := range depleteClients {
+			logger.Debug("Client ", client.Name, " is going to be disabled")
+			inboundIDs = append(inboundIDs, depleteInbounds[client.Id]...)
+			changes = append(changes, model.Changes{
+				DateTime: dt,
+				Actor:    "DepleteJob",
+				Key:      "clients",
+				Action:   "disable",
+				Obj:      clientNameJSON(client.Name),
+			})
+		}
+		// The candidate set was locked before any write; update only the
+		// exact locked IDs re-read from current state, never a broad
+		// condition that could pick up a newly-entering unlocked row.
+		if ce := updateClientRowsByID(tx, depleteIDs, map[string]any{"enable": false}, "deplete clients disable"); ce != nil {
+			return nil, false, ce
+		}
+		if err := tx.Create(&changes).Error; err != nil {
+			return nil, false, clientDBError("deplete clients audit", err)
+		}
+	}
+	return sortedUniqueClientIDs(inboundIDs), resetResult.changed || len(depleteIDs) > 0, nil
+}
+
+func (s *ClientService) DepleteClients() ([]uint, error) {
+	dt := time.Now().Unix()
+	db := database.GetDB()
+	if db == nil {
+		return nil, clientErr("DB_ERROR", "database is unavailable")
+	}
+	tx := db.Begin()
+	if tx.Error != nil {
+		return nil, clientDBError("deplete clients begin", tx.Error)
+	}
+	inboundIDs, changed, ce := s.depleteClientsTx(tx, dt)
+	if ce != nil {
+		_ = tx.Rollback().Error
+		return nil, ce
+	}
+	if commitCe, _ := clientCommitResourceTxOutcome(tx, "deplete clients"); commitCe != nil {
+		return nil, commitCe
+	}
+	if changed {
 		atomic.StoreInt64(&LastUpdate, dt)
 	}
-	return inboundIds, nil
+	// WAL checkpoint is a SQLite concept; PostgreSQL checkpoints itself.
+	if db.Dialector.Name() != "postgres" {
+		if err := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err != nil {
+			logger.Error("Error checkpointing WAL: ", err.Error())
+		}
+	}
+	return inboundIDs, nil
+}
+
+func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
+	if tx == nil {
+		return nil, clientErr("DB_ERROR", "database is unavailable")
+	}
+	// An existing caller-owned transaction participates without committing or
+	// publishing LastUpdate; the caller must publish only after its commit
+	// succeeds. A base DB gets one local transaction and commits here.
+	if clientDBInTransaction(tx) {
+		candidateIDs, ce := loadClientResetCandidateIDs(tx, dt)
+		if ce != nil {
+			return nil, ce
+		}
+		if err := lockClientResourceRows(tx, candidateIDs); err != nil {
+			return nil, clientDBError("reset clients lock", err)
+		}
+		result, ce := s.resetClientsLocked(tx, dt, candidateIDs)
+		if ce != nil {
+			return nil, ce
+		}
+		return result.inboundIDs, nil
+	}
+
+	runTx := tx.Begin()
+	if runTx.Error != nil {
+		return nil, clientDBError("reset clients begin", runTx.Error)
+	}
+	candidateIDs, ce := loadClientResetCandidateIDs(runTx, dt)
+	if ce != nil {
+		_ = runTx.Rollback().Error
+		return nil, ce
+	}
+	if err := lockClientResourceRows(runTx, candidateIDs); err != nil {
+		_ = runTx.Rollback().Error
+		return nil, clientDBError("reset clients lock", err)
+	}
+	result, ce := s.resetClientsLocked(runTx, dt, candidateIDs)
+	if ce != nil {
+		_ = runTx.Rollback().Error
+		return nil, ce
+	}
+	if commitCe, _ := clientCommitResourceTxOutcome(runTx, "reset clients"); commitCe != nil {
+		return nil, commitCe
+	}
+	if result.changed {
+		atomic.StoreInt64(&LastUpdate, dt)
+	}
+	return result.inboundIDs, nil
 }
 
 // ResetAllClientsTraffic zeroes up/down for every client (accumulating into the
