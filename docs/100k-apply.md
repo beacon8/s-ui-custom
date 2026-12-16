@@ -1220,3 +1220,39 @@ func RetryCoreApply() (CoreApplyResult, error)
 - 正式测试：`tmp/05-apply/round24_formal_preopt.log`（优化前新增正式回归通过）、`tmp/05-apply/round24_green_route_bindings.log`（优化后 4 顶层/13 子测试 PASS）；最终定向双库 `-race -count=1 -v`：`tmp/05-apply/round24_target_race_dual.log`（53 顶层 PASS、91 子测试 PASS、1 helper 顶层 SKIP、0 FAIL、0 DATA RACE；覆盖新增 NULL/空字段真启、历史表左右缺失、DELETE/INSERT 防线、PG FK UPDATE、字面/手工规则/查询故障/config save、现有登记读取故障、绑定/字面路线、真实冷启接缝及全部 `TestImport*`/`TestCoreApplyImport*`）。
 - 检查：`round24_build.log`、`round24_vet.log`、`round24_gofmt.txt`、`round24_diff_check.txt` 通过；SQLite 私有 077 临时 WAL/默认持久性，PG17 UTF8 私有 077 Unix socket 禁 TCP，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`，用后停止。无现场/2095/真实凭据/公网/面板/VM/其他树/其他智能体/版本/main/推送发布。
 - **边界**：仅新旧归档定点与相关定向测试，不跑整包/容量/5万/10万；SQLite 仅语义回归，PG/触发器/外键证据来自私有 PG17；UPDATE 孤儿为直接 SQL 故障注入，正常 API 不可制造；第 12 轮过宽结论已修正；数据库 constraints 未来修复不在本树；跨写者/其他损坏/最终规模仍不宣称可发布。
+
+---
+
+# 第十四轮同步与收口：集成合并、NUL 二元组键碰撞与解析复用
+
+## 合并核对与基线
+
+- 起点：`196ded95db63998daba0c02acbf9696a6f83e662`（干净）；唯一授权同步 `git merge --no-ff --no-edit ef45c27045b19f0ed8f263cb7b4ff05f048e9edd`。
+- 核对：唯一最佳祖先 `196ded95db63998daba0c02acbf9696a6f83e662`；`196ded9..ef45c27` 非 merge 历史 42 文件、`ef45c27..196ded9` 0 文件、无交集、区间无 merge 提交；合并生成 `11d9711a6ca4c68f4654864c84022215b55552ba`，双亲严格为 `196ded9`/`ef45c27`，合并树 `831cc745424c7ffb97d3717ad7c7ee9b7ba39dbf` 与 `ef45c27` 后代树完全一致，`git diff --check` 通过；同包标识符/编译由合并树基线构建与测试验证（未见新增同包顶层冲突，既有构建标签变体除外）。
+- 合并后先验基线：`TestClientRouteDomainExactManagedRuleStripDualBackend` 双库 `-race -count=1 -v` 通过（日志 `round25_baseline_strip.log`），随后才开发。
+- 本轮提交：
+  - `129a243d41a55ef12dfdad2b5cdefcda95884c46` `test(core-apply): cover NUL pair boundary and managed rule block behavior`
+  - `0284b548e7a2e5bcf034b4230f1b8603a91726e4` `fix(core-apply): key managed route pairs without NUL concatenation`
+  - `8c9ed9099770c7ac7afe2be734280be81b6ee942` `refactor(core-apply): reuse database route rule parsers`
+  - 本文件所在文档提交。
+- 写区仅 `service/egress_bindings.go`、新增 `service/core_apply_route_pair_test.go`、`docs/100k-apply.md`；等价性确认后按额外授权仅在 `service/client_resource_write.go` 与 `service/client_resource_batch.go` 各替换那一处 `routeRuleSummaryForConstraints` 调用；未改 database/协议/API/旧测试/其他逻辑。
+
+## NUL 拼接键碰撞实证与双字符串键修复
+
+- **边界成因**：原 `injectManagedRouteRules` 与 `stripManagedRouteRules` 用 `ClientName + "\x00" + OutboundTag` 作 map key；不同字面二元组 `(name="a\x00b", tag="c")` 与 `(name="a", tag="b\x00c")` 拼接同为 `"a\x00b\x00c"`。SQLite 本地夹具（私有临时 SQLite、直接测试库数据）构造绑定 `(a\x00b, c)` 与另一字面手工规则 `(a, b\x00c)`：
+  - 原红 `round25_red_nul_pair.log`：`injectManagedRouteRules` 仅输出 2 条规则且丢弃后者手工规则（`manualPreserved=false`）；`stripManagedRouteRules` 对合法 canonical 规则（sniff + 生成规则 + 互异手工规则）返回错误拒绝。
+  - 修复后 `round25_green_nul_pair.log`：`inject` 输出 3 条规则且手工/生成都保留；`strip` 接受并移除生成规则、保留 2 条规则且手工规则原样保留。
+- **范围与证据区分**：该夹具证明内部配置处理的真实字符串碰撞影响；SQLite 普通写者/编译探针 `round25_nul_probe.log` 记录 SQLite 下 `ClientResourceService.CreateClient`/`OutboundService.Save` 可接受并原样保留 NUL 字面名称/tag、`validationCore().ValidateConfig` 可接受含 NUL 字面路由（仅编译校验，未跑真实核心数据面，不宣称生产已发生）；PG text 不支持 NUL，不能在 PG 复现该碰撞，也未把夹具当 PG 行为。
+- **最小修复**：`injectManagedRouteRules`/`stripManagedRouteRules` 改用同一个可比较的双字符串键 `managedBindingRule{ClientName, OutboundTag}`（不再拼接 `\x00`），复用 `managedBindingRule`；删除无调用的 `bindingPairSet` 与只写未读的 `owner` map；保留手工规则顺序/动作、sniff/hijack-dns 插入规则与全部精确错误文案，不新增扫描、不改输入合法性。
+- **行为回归**：`TestManagedRouteRuleBlockBehaviorBothBackends` 覆盖完整受管块注入/剥离、重复规则、移位（含尾部移位）、缺项、无受管块返回原配置等价、普通与异常字面手工规则（拒绝动作、附加字段、标量规则）、合法手工规则与顺序；既有 `TestManagedRouteBindingHistoricalFixtureMissingSides`/NULL 空字段真启回归继续覆盖冷启缺边不回退。
+
+## 解析重复等价证明与复用
+
+- 临时差分对照（不提交、不永久复制旧实现到测试）：42 组输入覆盖缺字段、`null`、错类型、空白字面 tag、top-level scalar/array、依据 logical/invert、单/多用户、额外字段、action 前后空格/大小写、非法/空/尾随 JSON；结果 `ROUND25_DIFF_EQUIV cases=42 pairMismatches=0 summaryMismatches=0`（`round25_diff_equiv.log`）。源码逐项确认 `service.exactManagedRulePair` 与 `database.ExactManagedRulePair`、`routeRuleSummaryForConstraints` 与 `database.RouteRuleSummary` 在 JSON 解析错误、字段缺失/null/类型错误忽略、action TrimSpace 规范化、outbound 原样保留（含前后空格字面）、auth_user 标量/单元素数组、多用户/空用户、logical/invert/额外字段拒收等分支严格同义。
+- 复用删除重复：移除 service 两份解析函数，`inject`/`strip` 改用 `database.ExactManagedRulePair`；`routeRuleSummaryForConstraints` 三处调用（`service/egress_bindings.go` 内部、`service/client_resource_write.go`、`service/client_resource_batch.go` 各一处）全部改为 `database.RouteRuleSummary`；不改公共解析实现。行为回归与既有精确标签/配置保存/创建/Patch/批创约束回归验证无回退。
+
+## 验证日志与环境边界
+
+- 日志（`tmp/05-apply/`，不提交）：`round25_baseline_strip.log`（合并基线）；`round25_red_nul_pair.log`、`round25_green_nul_pair.log`、`round25_nul_probe.log`、`round25_diff_equiv.log`；`round25_green_parser_reuse.log`；最终定向双库 `-race -count=1 -v`：`round25_target_race_dual.log`（57 顶层 PASS、97 子测试 PASS、1 helper 顶层 SKIP、0 FAIL、0 DATA RACE；覆盖新增 NUL/块行为、缺失绑定/历史/真启 NULL 空字段、登记配置读取故障、精确标签与配置保存、创建/Patch/批创约束、真实 VLESS 字面出口对照、真实冷启接缝与全部 `TestImport*`/`TestCoreApplyImport*`）。
+- 检查：`round25_build.log`、`round25_vet.log`、`round25_gofmt.txt`、`round25_diff_check.txt` 通过；SQLite 私有 077 临时 WAL/默认持久性；PG17 UTF8 C 私有 077 Unix socket 禁 TCP，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`，资源已停止清理。禁现场/2095/真实凭据/公网/面板/VM/其他树/其他智能体/整包/容量/main/版本/推送发布。
+- **边界**：NUL 碰撞仅在 SQLite 内部配置/写入探针验证，PG 不支持 NUL；SQLite 正常写者接受 NUL 与核心编译校验仅为能力探针，未宣称生产样本或真实核心数据面已发生；解析复用基于 42 组差分与源码等价证明；仅定向测试，不跑整包/容量/真实面板/外网/最终规模，不宣称整体可发布。
