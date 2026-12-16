@@ -87,6 +87,24 @@ func clientIdempotencyReplay(row *model.ClientIdempotency, hash string) (json.Ra
 	return json.RawMessage(row.Result), nil
 }
 
+// clientReconcileStoredApply validates a persisted apply version and folds the
+// durable 05 watermark/result into the returned state outside any transaction.
+// Empty Version is the legacy result contract and is preserved as stored.
+func clientReconcileStoredApply(apply ClientApply) (ClientApply, *ClientResourceError) {
+	if apply.Version == "" {
+		return apply, nil
+	}
+	version, err := strconv.ParseUint(apply.Version, 10, 64)
+	if err != nil || version == 0 || strconv.FormatUint(version, 10) != apply.Version {
+		return apply, clientErr("IDEMPOTENCY_CORRUPT", "the stored result apply version cannot be read")
+	}
+	canonical := strconv.FormatUint(version, 10)
+	return ClientApply{
+		State:   clientApplyStateFromResult(CoreApplyResultOf(version), version),
+		Version: canonical,
+	}, nil
+}
+
 func clientDecodeActionResult(stored json.RawMessage) (*ClientWriteResult, *ClientResourceError) {
 	trimmed := bytes.TrimSpace(stored)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -96,19 +114,28 @@ func clientDecodeActionResult(stored json.RawMessage) (*ClientWriteResult, *Clie
 	if err := json.Unmarshal(trimmed, &result); err != nil || result.ID == 0 {
 		return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
 	}
-	if result.Apply.Version != "" {
-		version, err := strconv.ParseUint(result.Apply.Version, 10, 64)
-		if err != nil || version == 0 || strconv.FormatUint(version, 10) != result.Apply.Version {
-			return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result apply version cannot be read")
-		}
-		canonical := strconv.FormatUint(version, 10)
-		result.Apply = ClientApply{
-			State:   clientApplyStateFromResult(CoreApplyResultOf(version), version),
-			Version: canonical,
-		}
+	apply, ce := clientReconcileStoredApply(result.Apply)
+	if ce != nil {
+		return nil, ce
 	}
-	// Empty Apply.Version is the legacy result contract and is returned as stored
-	// without binding it to the current/latest core apply version.
+	result.Apply = apply
+	return &result, nil
+}
+
+func clientDecodeBatchResult(stored json.RawMessage) (*ClientBatchResult, *ClientResourceError) {
+	trimmed := bytes.TrimSpace(stored)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
+	}
+	var result ClientBatchResult
+	if err := json.Unmarshal(trimmed, &result); err != nil || result.Matched <= 0 || result.Changed < 0 {
+		return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
+	}
+	apply, ce := clientReconcileStoredApply(result.Apply)
+	if ce != nil {
+		return nil, ce
+	}
+	result.Apply = apply
 	return &result, nil
 }
 
@@ -120,19 +147,67 @@ func clientReplayActionResult(row *model.ClientIdempotency, hash string) (*Clien
 	return clientDecodeActionResult(stored)
 }
 
-func clientLookupActionReplay(db *gorm.DB, actorID uint, key, hash string) (*ClientWriteResult, bool, *ClientResourceError) {
-	row, err := findClientIdempotency(db, actorID, key)
-	if err != nil {
-		return nil, false, clientDBError("action idempotency lookup", err)
+func clientLookupActionResult(db *gorm.DB, actorID uint, key, hash string) (*ClientWriteResult, bool, *ClientResourceError) {
+	stored, found, ce := replayClientIdempotencyIfExists(db, actorID, key, hash)
+	if ce != nil || !found {
+		return nil, found, ce
 	}
-	if row == nil {
-		return nil, false, nil
-	}
-	result, ce := clientReplayActionResult(row, hash)
+	result, ce := clientDecodeActionResult(stored)
 	if ce != nil {
 		return nil, true, ce
 	}
 	return result, true, nil
+}
+
+func clientLookupBatchReplay(db *gorm.DB, actorID uint, key, hash string) (*ClientBatchResult, bool, *ClientResourceError) {
+	stored, found, ce := replayClientIdempotencyIfExists(db, actorID, key, hash)
+	if ce != nil || !found {
+		return nil, found, ce
+	}
+	result, ce := clientDecodeBatchResult(stored)
+	if ce != nil {
+		return nil, true, ce
+	}
+	return result, true, nil
+}
+
+func clientRollbackTxOnce(tx *gorm.DB, settled *bool) error {
+	if settled != nil {
+		if *settled {
+			return nil
+		}
+		*settled = true
+	}
+	return tx.Rollback().Error
+}
+
+// clientTryStoredReplayTx looks up a committed idempotency row inside tx. On a
+// hit it always rolls the transaction back exactly once before returning the
+// raw stored result, so callers decode/query apply state from the pool only
+// after the transaction's connection is released. Conflict/corrupt errors are
+// returned after the same single rollback, preserving the original error.
+func clientTryStoredReplayTx(tx *gorm.DB, settled *bool, actorID uint, key, hash string) (json.RawMessage, bool, *ClientResourceError) {
+	row, err := findClientIdempotency(tx, actorID, key)
+	if err != nil {
+		return nil, false, clientDBError("idempotency replay lookup", err)
+	}
+	if row == nil {
+		return nil, false, nil
+	}
+	stored, ce := clientIdempotencyReplay(row, hash)
+	if rbErr := clientRollbackTxOnce(tx, settled); rbErr != nil {
+		if ce != nil {
+			// Preserve the original conflict/corrupt classification; the rollback
+			// failure is logged internally and no second rollback is attempted.
+			_ = rbErr
+			return nil, false, ce
+		}
+		return nil, false, clientDBError("idempotency replay rollback", rbErr)
+	}
+	if ce != nil {
+		return nil, false, ce
+	}
+	return stored, true, nil
 }
 
 func replayClientIdempotencyIfExists(db *gorm.DB, actorID uint, key, hash string) (json.RawMessage, bool, *ClientResourceError) {

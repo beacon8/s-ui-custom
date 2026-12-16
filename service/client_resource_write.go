@@ -1500,10 +1500,10 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	}()
 	// Replay/conflict is checked before client existence or parameter parsing
 	// of mutable state so a committed result survives later deletion/expiry.
-	if row, err := findClientIdempotency(tx, actorID, key); err != nil {
-		return nil, clientDBError("action idempotency", err)
-	} else if row != nil {
-		return clientReplayActionResult(row, hash)
+	if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
+		return nil, replayErr
+	} else if found {
+		return clientDecodeActionResult(stored)
 	}
 	if action == "kickSessions" || action == "closeSession" {
 		if action == "closeSession" {
@@ -1537,10 +1537,10 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// Recheck after waiting/failing the row lock so a concurrent same-key
 			// result (including one whose target was later deleted) replays.
-			if row, findErr := findClientIdempotency(tx, actorID, key); findErr != nil {
-				return nil, clientDBError("action idempotency", findErr)
-			} else if row != nil {
-				return clientReplayActionResult(row, hash)
+			if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
+				return nil, replayErr
+			} else if found {
+				return clientDecodeActionResult(stored)
 			}
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
@@ -1549,10 +1549,10 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	client := *clientPtr
 	// Recheck after acquiring the target row lock: another same-key action may
 	// have committed while this transaction waited on the row lock.
-	if row, err := findClientIdempotency(tx, actorID, key); err != nil {
-		return nil, clientDBError("action idempotency", err)
-	} else if row != nil {
-		return clientReplayActionResult(row, hash)
+	if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
+		return nil, replayErr
+	} else if found {
+		return clientDecodeActionResult(stored)
 	}
 	changes := map[string]any{}
 	apply := ClientApply{State: "notRequired"}
@@ -1614,11 +1614,10 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 		result.Apply = ClientApply{State: "pending", Version: strconv.FormatUint(predictedVersion, 10)}
 	}
 	if err := insertClientIdempotency(tx, actorID, key, hash, "action", result); err != nil {
-		settled = true
-		if rbErr := tx.Rollback().Error; rbErr != nil {
-			return nil, clientDBError("action idempotency rollback", err)
+		if rbErr := clientRollbackTxOnce(tx, &settled); rbErr != nil {
+			return nil, clientDBError("action idempotency rollback", errors.Join(err, rbErr))
 		}
-		replay, found, replayErr := clientLookupActionReplay(db, actorID, key, hash)
+		replay, found, replayErr := clientLookupActionResult(db, actorID, key, hash)
 		if found {
 			if replayErr != nil {
 				return nil, replayErr
@@ -1642,7 +1641,7 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	if uncertain {
 		// Only a verifiable committed idempotency result confirms this outcome;
 		// otherwise keep COMMIT_UNCERTAIN and do not publish or write again.
-		if replay, found, replayErr := clientLookupActionReplay(db, actorID, key, hash); found && replayErr == nil {
+		if replay, found, replayErr := clientLookupActionResult(db, actorID, key, hash); found && replayErr == nil {
 			return replay, nil
 		}
 		return nil, commitCe
