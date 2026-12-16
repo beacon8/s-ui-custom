@@ -169,11 +169,22 @@ func routeFinalConflictError(tag, owner string) error {
 	return common.NewErrorf("route.final %q is exclusively bound to client %q; change the binding or route.final before saving", tag, owner)
 }
 
+type routeFirstDefaultConflict struct {
+	err error
+}
+
+func (e *routeFirstDefaultConflict) Error() string {
+	if e == nil || e.err == nil {
+		return "route.final is unset and the first outbound is exclusively bound"
+	}
+	return e.err.Error()
+}
+
 func routeFirstDefaultConflictError(tag, owner string) error {
 	if owner == "" {
-		return common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound; set route.final before saving", tag)
+		return &routeFirstDefaultConflict{err: common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound; set route.final before saving", tag)}
 	}
-	return common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound to client %q; set route.final before saving", tag, owner)
+	return &routeFirstDefaultConflict{err: common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound to client %q; set route.final before saving", tag, owner)}
 }
 
 func routeRuleOutboundConflictError(ruleIndex int, outbound, owner string) error {

@@ -2203,6 +2203,10 @@ func (s *ImportService) writeBatch(tx *gorm.DB, prepared *preparedBatch, hostnam
 		}
 	}
 	if err := CreateImportBindings(tx, saved, prepared.outbounds); err != nil {
+		var firstDefaultConflict *routeFirstDefaultConflict
+		if errors.As(err, &firstDefaultConflict) {
+			return nil, common.NewError("route.final is unset and the first outbound would be exclusively bound; set route.final before saving")
+		}
 		if strings.Contains(err.Error(), "already exclusively bound") {
 			return nil, common.NewError("unable to create imported bindings: an outbound is already exclusively bound")
 		}

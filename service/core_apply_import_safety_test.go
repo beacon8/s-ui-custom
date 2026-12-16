@@ -73,10 +73,65 @@ func importSafetySnapshotNow(t *testing.T, db *gorm.DB) importSafetySnapshot {
 	return snap
 }
 
+func importSafetySnapshotDiff(before, after importSafetySnapshot) string {
+	return fmt.Sprintf("counts old/new clients=%d/%d outbounds=%d/%d bindings=%d/%d batches=%d/%d changes=%d/%d groups=%d/%d members=%d/%d clientInbounds=%d/%d usages=%d/%d configFound=%t/%t configChanged=%t applyStateChanged=%t lastUpdateChanged=%t",
+		before.Clients, after.Clients, before.Outbounds, after.Outbounds, before.Bindings, after.Bindings,
+		before.Batches, after.Batches, before.Changes, after.Changes, before.Groups, after.Groups,
+		before.Members, after.Members, before.ClientInbounds, after.ClientInbounds, before.Usages, after.Usages,
+		before.ConfigFound, after.ConfigFound, before.ConfigValue != after.ConfigValue,
+		before.ApplyState != after.ApplyState, before.LastUpdate != after.LastUpdate)
+}
+
+func importSafetySafeResultSummary(res *ImportResult) string {
+	if res == nil {
+		return "result=nil"
+	}
+	linkPresent := res.GroupSubscription.Link != ""
+	itemLinkPresent := false
+	clientIDPresent := true
+	for _, item := range res.Items {
+		if item.SubscriptionLink != "" {
+			itemLinkPresent = true
+		}
+		if item.ClientID == 0 {
+			clientIDPresent = false
+		}
+	}
+	return fmt.Sprintf("result{batchIdPresent=%t batchStatus=%s valid=%t replayed=%t count=%d items=%d inboundIds=%d coreStatus=%s coreReasonPresent=%t coreErrorPresent=%t applyVersion=%d at=%d linkPresent=%t itemLinkPresent=%t clientIdPresent=%t retryPresent=%t}",
+		res.BatchID != "", res.BatchStatus, res.Valid, res.Replayed, res.Count, len(res.Items), len(res.InboundIDs),
+		res.Core.Status, res.Core.Reason != "", res.Core.Error != "", res.Core.ApplyVersion, res.Core.At,
+		linkPresent, itemLinkPresent, clientIDPresent, res.Retry != "")
+}
+
+func importSafetySafeErrorSummary(err *ImportError) string {
+	if err == nil {
+		return "error=nil"
+	}
+	return fmt.Sprintf("error{code=%s messageLen=%d batchIdPresent=%t corePresent=%t retryPresent=%t issues=%d}",
+		err.Code, len(err.Message), err.BatchID != "", err.Core != nil, err.Retry != "", len(err.Errors))
+}
+
+func importSafetySafeBatchSummary(batch *model.ImportBatch) string {
+	if batch == nil {
+		return "batch=nil"
+	}
+	return fmt.Sprintf("batch{idPresent=%t batchIdPresent=%t actorPresent=%t groupPresent=%t count=%d status=%s errorPresent=%t resultLen=%d requestLen=%d createdAt=%d appliedAt=%d}",
+		batch.Id != 0, batch.BatchId != "", batch.Actor != "", batch.Group != "", batch.Count, batch.Status,
+		batch.Error != "", len(batch.Result), len(batch.Request), batch.CreatedAt, batch.AppliedAt)
+}
+
+func importSafetySafeStateSummary(state coreApplyState) string {
+	pending := make([]string, 0, len(state.Pending))
+	for _, task := range state.Pending {
+		pending = append(pending, fmt.Sprintf("{version=%d attempts=%d errorPresent=%t}", task.Version, task.Attempts, task.LastError != ""))
+	}
+	return fmt.Sprintf("state{version=%d applied=%d pending=%v outcomes=%d}", state.Version, state.Applied, pending, len(state.Outcomes))
+}
+
 func importSafetyAssertUnchanged(t *testing.T, label string, before, after importSafetySnapshot) {
 	t.Helper()
 	if before != after {
-		t.Fatalf("%s left residue:\nbefore=%+v\nafter=%+v", label, before, after)
+		t.Fatalf("%s left residue: %s", label, importSafetySnapshotDiff(before, after))
 	}
 }
 
@@ -2031,4 +2086,44 @@ func TestImportReapplyColdStartCooldownSubprocessBothBackends(t *testing.T) {
 			t.Log(line)
 		}
 	}
+}
+
+func TestImportImplicitDefaultConflictKeepsDomainReasonBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = nil
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		if err := db.Where("tag = ?", "direct").Delete(&model.Outbound{}).Error; err != nil {
+			t.Fatalf("remove default direct outbound: %v", err)
+		}
+		before := importSafetySnapshotNow(t, db)
+		req := importTestRequest(inbound.Id, "203.0.2.71:1080:u:p")
+
+		dry := *req
+		dry.DryRun = true
+		dryRes, dryErr := (&ImportService{}).Import(&dry, "admin", "implicit-domain-dry", "panel.example")
+		if dryErr != nil || dryRes == nil || dryRes.Valid || len(dryRes.Errors) == 0 || !strings.Contains(dryRes.Errors[0].Message, "route.final") {
+			t.Fatalf("implicit-default dry run: %s / %s", importSafetySafeResultSummary(dryRes), importSafetySafeErrorSummary(dryErr))
+		}
+		if dryErr == nil && dryRes != nil {
+			if afterDry := importSafetySnapshotNow(t, db); afterDry != before {
+				t.Fatalf("implicit-default dry run left residue: %s", importSafetySnapshotDiff(before, afterDry))
+			}
+		}
+
+		res, ierr := (&ImportService{}).Import(req, "admin", "implicit-domain-key", "panel.example")
+		if res != nil || ierr == nil || ierr.Code != "DB_ERROR" || !strings.Contains(ierr.Message, "route.final") ||
+			strings.Contains(ierr.Message, "unable to create imported bindings") || strings.Contains(strings.ToLower(ierr.Message), "sql") {
+			t.Fatalf("implicit-default real import: %s / %s messageHasRouteFinal=%t messageHasBindingWrapper=%t messageHasSQL=%t",
+				importSafetySafeResultSummary(res), importSafetySafeErrorSummary(ierr),
+				ierr != nil && strings.Contains(ierr.Message, "route.final"),
+				ierr != nil && strings.Contains(ierr.Message, "unable to create imported bindings"),
+				ierr != nil && strings.Contains(strings.ToLower(ierr.Message), "sql"))
+		}
+		if after := importSafetySnapshotNow(t, db); after != before {
+			t.Fatalf("implicit-default real import left residue: %s", importSafetySnapshotDiff(before, after))
+		}
+		importSafetyAssertGuardFree(t, "implicit-default rejection")
+	})
 }
