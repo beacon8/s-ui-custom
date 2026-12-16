@@ -201,7 +201,8 @@ func TestTrafficAccountingRealVlessEndToEndBothBackends(t *testing.T) {
 		if err != nil || !cp.Exists || cp.LastBatchID != pending1.ID || cp.LastDigest != res.Digest {
 			t.Fatalf("checkpoint after batch1 = %+v err=%v", cp, err)
 		}
-		// History includes inbound/outbound and display names including Unmanaged.
+		// History includes inbound/outbound, stable-id managed clients, and
+		// display-labeled Unmanaged traffic kept separate.
 		var userLegacy model.Stats
 		if err := db.Where("resource = ? AND tag = ? AND direction = ?", "user", "legacy", true).First(&userLegacy).Error; err != nil {
 			t.Fatalf("unmanaged legacy history row missing: %v", err)
@@ -210,7 +211,7 @@ func TestTrafficAccountingRealVlessEndToEndBothBackends(t *testing.T) {
 			t.Fatalf("unmanaged legacy history up = %d, want 3", userLegacy.Traffic)
 		}
 		var bucketRow model.Stats
-		if err := db.Where("resource = ? AND tag = ? AND direction = ?", "user", "alice", true).First(&bucketRow).Error; err != nil {
+		if err := db.Where("resource = ? AND tag = ? AND direction = ?", statsClientResource, statsClientTag(uint64(alice.Id)), true).First(&bucketRow).Error; err != nil {
 			t.Fatal(err)
 		}
 		wantBucket := pending1.SampledAt/1000 - (pending1.SampledAt/1000)%60
@@ -593,7 +594,7 @@ func TestTrafficAccountingResetSamplingInterleavingRealVlessBothBackends(t *test
 			t.Fatalf("after during-reset traffic settle usage = %+v, want current 3/4", u)
 		}
 		var historyRows []model.Stats
-		if err := db.Where("resource = ? AND tag = ?", "user", "racer").Find(&historyRows).Error; err != nil {
+		if err := db.Where("resource = ? AND tag = ?", statsClientResource, statsClientTag(uint64(client.Id))).Find(&historyRows).Error; err != nil {
 			t.Fatal(err)
 		}
 		if len(historyRows) == 0 {
@@ -931,10 +932,10 @@ func TestTrafficAccountingConcurrentConservationRace(t *testing.T) {
 		// History totals across all batches must also conserve the same bytes.
 		var histUp, histDown int64
 		var upRows, downRows []model.Stats
-		if err := db.Where("resource = ? AND tag = ? AND direction = ?", "user", "concurrent", true).Find(&upRows).Error; err != nil {
+		if err := db.Where("resource = ? AND tag = ? AND direction = ?", statsClientResource, statsClientTag(uint64(client.Id)), true).Find(&upRows).Error; err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Where("resource = ? AND tag = ? AND direction = ?", "user", "concurrent", false).Find(&downRows).Error; err != nil {
+		if err := db.Where("resource = ? AND tag = ? AND direction = ?", statsClientResource, statsClientTag(uint64(client.Id)), false).Find(&downRows).Error; err != nil {
 			t.Fatal(err)
 		}
 		for _, row := range upRows {
