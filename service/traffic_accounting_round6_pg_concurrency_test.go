@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,11 +26,14 @@ import (
 )
 
 const (
-	pgOverlapAppA        = "cap_settle_a"
-	pgOverlapAppB        = "cap_settle_b"
-	pgOverlapAppEarlyA   = "cap_settle_early_a"
-	pgOverlapAppEarlyB   = "cap_settle_early_b"
-	pgOverlapWaitTimeout = 5 * time.Second
+	pgOverlapAppA           = "cap_settle_a"
+	pgOverlapAppB           = "cap_settle_b"
+	pgOverlapAppEarlyA      = "cap_settle_early_a"
+	pgOverlapAppEarlyB      = "cap_settle_early_b"
+	pgOverlapWaitTimeout    = 5 * time.Second
+	pgOverlapSQLTimeout     = 8 * time.Second
+	pgOverlapCleanupTimeout = 5 * time.Second
+	pgOverlapBTimeoutSample = 600 * time.Millisecond
 )
 
 var errPGRollbackBeforeCommit = errors.New("injected rollback before commit after history write")
@@ -64,28 +68,14 @@ func openPGNamedHandle(t *testing.T, dsn, appName string) *gorm.DB {
 	return db
 }
 
-func seedHistoryRow(t *testing.T, db *gorm.DB, bucket int64, tag string, traffic int64) {
-	t.Helper()
-	if err := db.Exec(`INSERT INTO stats (date_time, resource, tag, direction, traffic) VALUES (?, 'outbound', ?, true, ?)`, bucket, tag, traffic).Error; err != nil {
-		t.Fatal(err)
-	}
-}
-
-func readOutboundTraffic(t *testing.T, db *gorm.DB, bucket int64) (a, b int64) {
-	t.Helper()
-	a, b, err := readOutboundTrafficErr(db, bucket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return a, b
-}
-
 func readOutboundTrafficErr(db *gorm.DB, bucket int64) (a, b int64, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), pgOverlapSQLTimeout)
+	defer cancel()
 	var rows []struct {
 		Tag     string
 		Traffic int64
 	}
-	if err := db.Raw(`SELECT tag, traffic FROM stats WHERE date_time = ? AND resource = 'outbound' AND direction = true ORDER BY tag`, bucket).Scan(&rows).Error; err != nil {
+	if err := db.WithContext(ctx).Raw(`SELECT tag, traffic FROM stats WHERE date_time = ? AND resource = 'outbound' AND direction = true ORDER BY tag`, bucket).Scan(&rows).Error; err != nil {
 		return 0, 0, err
 	}
 	for _, row := range rows {
@@ -197,7 +187,7 @@ func newPGSettleOverlapActors(t *testing.T, dbA, dbB *gorm.DB) *pgSettleOverlapA
 
 type pgSettleOverlapResult struct {
 	waited                bool
-	earlyOutcome          *pgSettleOutcome
+	bWaited               bool
 	earlyDur              time.Duration
 	aOutcome              pgSettleOutcome
 	bOutcome              pgSettleOutcome
@@ -218,22 +208,65 @@ type pgSettleOverlapResult struct {
 	spoolAfterReplay      int
 	duplicateAckARejected bool
 	duplicateAckBRejected bool
+	hooksRestored         bool
 }
 
-func waitPGTargetWaitOrDone(db *gorm.DB, appName string, blockerPID int, aDone <-chan pgSettleOutcome) (waited bool, early *pgSettleOutcome, err error) {
-	deadline := time.Now().Add(pgOverlapWaitTimeout)
-	for time.Now().Before(deadline) {
+type pgOverlapOptions struct {
+	rollbackA bool
+	earlyErr  error
+	lockB     bool
+	bTimeout  time.Duration
+}
+
+type pgOverlapHookContextKey struct{}
+
+type pgOverlapHookMarker struct {
+	fired atomic.Bool
+}
+
+func (m *pgOverlapHookMarker) match(tx *gorm.DB) bool {
+	if m == nil || tx == nil || tx.Statement == nil || tx.Statement.Context == nil {
+		return false
+	}
+	marker, _ := tx.Statement.Context.Value(pgOverlapHookContextKey{}).(*pgOverlapHookMarker)
+	if marker != m {
+		return false
+	}
+	return m.fired.CompareAndSwap(false, true)
+}
+
+func waitPGBlockedOrDone(db *gorm.DB, appName string, blockerPID int, timeout time.Duration, done <-chan pgSettleOutcome) (waited bool, early *pgSettleOutcome, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for {
 		select {
-		case out := <-aDone:
+		case out := <-done:
 			copied := out
 			return false, &copied, nil
 		default:
 		}
+		if ctx.Err() != nil {
+			select {
+			case out := <-done:
+				copied := out
+				return false, &copied, nil
+			default:
+			}
+			return false, nil, fmt.Errorf("transaction %s did not enter target lock wait on L pid %d within %s: %w", appName, blockerPID, timeout, ctx.Err())
+		}
 		var count int64
-		queryErr := db.Raw(`SELECT count(*) FROM pg_stat_activity a
+		if queryErr := db.WithContext(ctx).Raw(`SELECT count(*) FROM pg_stat_activity a
 			WHERE a.application_name = ? AND a.wait_event_type = 'Lock'
-			  AND ? = ANY(pg_blocking_pids(a.pid))`, appName, blockerPID).Scan(&count).Error
-		if queryErr != nil {
+			  AND ? = ANY(pg_blocking_pids(a.pid))`, appName, blockerPID).Scan(&count).Error; queryErr != nil {
+			select {
+			case out := <-done:
+				copied := out
+				return false, &copied, nil
+			default:
+			}
+			if ctx.Err() != nil {
+				return false, nil, fmt.Errorf("transaction %s did not enter target lock wait on L pid %d within %s: %w", appName, blockerPID, timeout, ctx.Err())
+			}
 			return false, nil, queryErr
 		}
 		if count > 0 {
@@ -241,14 +274,15 @@ func waitPGTargetWaitOrDone(db *gorm.DB, appName string, blockerPID int, aDone <
 		}
 		runtime.Gosched()
 	}
-	return false, nil, fmt.Errorf("transaction A (%s) did not enter target lock wait on L pid %d within %s", appName, blockerPID, pgOverlapWaitTimeout)
 }
 
 func waitPGOutcome(done <-chan pgSettleOutcome, timeout time.Duration, what string) (pgSettleOutcome, error) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case out := <-done:
 		return out, nil
-	case <-time.After(timeout):
+	case <-timer.C:
 		return pgSettleOutcome{}, fmt.Errorf("%s did not finish within %s", what, timeout)
 	}
 }
@@ -259,177 +293,300 @@ func boolPending(tracker *core.SessionTracker) bool {
 }
 
 // runPGSettleOverlap drives production TrafficAccounting.Settle for both
-// independent connections. It always releases row lock L and joins A's
-// goroutine before returning any error, returning the original operational
-// error. earlyErr injects an A failure before history lock wait to exercise the
-// early-return cleanup path.
-func runPGSettleOverlap(t *testing.T, db, dbA, dbB *gorm.DB, appA, appB string, rollbackA bool, earlyErr error) (res pgSettleOverlapResult, err error) {
+// independent connections under bounded SQL contexts. L is always released and
+// A/B goroutines are joined before hooks are restored; cleanup failures are
+// returned together with the original error via errors.Join.
+func runPGSettleOverlap(t *testing.T, db, dbA, dbB *gorm.DB, appA, appB string, opts pgOverlapOptions) (res pgSettleOverlapResult, retErr error) {
 	t.Helper()
 	actors := newPGSettleOverlapActors(t, dbA, dbB)
-	if err := db.Exec("DELETE FROM stats").Error; err != nil {
-		return res, err
-	}
-	if err := db.Exec(`INSERT INTO stats (date_time, resource, tag, direction, traffic) VALUES (0, 'outbound', 'a', true, 100)`).Error; err != nil {
-		return res, err
-	}
-	prevBeforeCommit := trafficAccountingBeforeCommitHook
-	prevAfterApply := trafficAccountingAfterApplyHook
-	defer func() {
-		trafficAccountingBeforeCommitHook = prevBeforeCommit
-		trafficAccountingAfterApplyHook = prevAfterApply
+
+	seedCtx, cancelSeed := context.WithTimeout(context.Background(), pgOverlapSQLTimeout)
+	seedErr := func() error {
+		defer cancelSeed()
+		seedDB := db.WithContext(seedCtx)
+		if err := seedDB.Exec("DELETE FROM stats").Error; err != nil {
+			return err
+		}
+		if err := seedDB.Exec(`INSERT INTO stats (date_time, resource, tag, direction, traffic) VALUES (0, 'outbound', 'a', true, 100)`).Error; err != nil {
+			return err
+		}
+		if opts.lockB {
+			if err := seedDB.Exec(`INSERT INTO stats (date_time, resource, tag, direction, traffic) VALUES (0, 'outbound', 'b', true, 0)`).Error; err != nil {
+				return err
+			}
+		}
+		return nil
 	}()
-	trafficAccountingBeforeCommitHook = nil
-	trafficAccountingAfterApplyHook = nil
-	if earlyErr != nil {
-		trafficAccountingAfterApplyHook = func(*trafficSpoolEntry) error { return earlyErr }
+	if seedErr != nil {
+		return res, seedErr
 	}
 
-	txL := db.Begin()
+	prevBeforeCommit := trafficAccountingBeforeCommitHook
+	prevAfterApply := trafficAccountingAfterApplyHook
+
+	var (
+		txL                 *gorm.DB
+		lActive             bool
+		aStarted, aFinished bool
+		bStarted, bFinished bool
+		aDone, bDone        chan pgSettleOutcome
+		hooksRestored       bool
+	)
+	restoreHooks := func() {
+		if hooksRestored || (aStarted && !aFinished) || (bStarted && !bFinished) {
+			return
+		}
+		trafficAccountingBeforeCommitHook = prevBeforeCommit
+		trafficAccountingAfterApplyHook = prevAfterApply
+		hooksRestored = true
+		res.hooksRestored = true
+	}
+	releaseL := func() error {
+		if !lActive {
+			return nil
+		}
+		rbErr := txL.Rollback().Error
+		lActive = false
+		if rbErr != nil {
+			return fmt.Errorf("rollback lock transaction L: %w", rbErr)
+		}
+		return nil
+	}
+	cleanup := func() error {
+		var errs []error
+		if err := releaseL(); err != nil {
+			errs = append(errs, err)
+		}
+		if aStarted && !aFinished {
+			out, waitErr := waitPGOutcome(aDone, pgOverlapCleanupTimeout, "transaction A cleanup")
+			if waitErr != nil {
+				errs = append(errs, waitErr)
+			} else {
+				res.aOutcome = out
+				aFinished = true
+				res.pendingAfterA = boolPending(actors.trackerA)
+			}
+		}
+		if bStarted && !bFinished {
+			out, waitErr := waitPGOutcome(bDone, pgOverlapCleanupTimeout, "transaction B cleanup")
+			if waitErr != nil {
+				errs = append(errs, waitErr)
+			} else {
+				res.bOutcome = out
+				bFinished = true
+				res.pendingAfterB = boolPending(actors.trackerB)
+			}
+		}
+		restoreHooks()
+		if !hooksRestored {
+			errs = append(errs, errors.New("active Settle goroutine was not joined; global hooks left untouched"))
+		}
+		return errors.Join(errs...)
+	}
+	defer func() {
+		if cleanupErr := cleanup(); cleanupErr != nil {
+			if retErr == nil {
+				retErr = cleanupErr
+			} else {
+				retErr = errors.Join(retErr, cleanupErr)
+			}
+		}
+	}()
+
+	// Install scenario hooks before A starts. No global hook is rewritten while
+	// A or B is active; restoreHooks runs only after both are confirmed done.
+	var rollbackMarker *pgOverlapHookMarker
+	ctxA, cancelA := context.WithTimeout(context.Background(), pgOverlapSQLTimeout)
+	defer cancelA()
+	if opts.rollbackA {
+		rollbackMarker = &pgOverlapHookMarker{}
+		ctxA = context.WithValue(ctxA, pgOverlapHookContextKey{}, rollbackMarker)
+	}
+	switch {
+	case opts.earlyErr != nil:
+		trafficAccountingBeforeCommitHook = nil
+		trafficAccountingAfterApplyHook = func(*trafficSpoolEntry) error { return opts.earlyErr }
+	case opts.rollbackA:
+		trafficAccountingBeforeCommitHook = func(tx *gorm.DB) error {
+			if !rollbackMarker.match(tx) {
+				return nil
+			}
+			if err := tx.Rollback().Error; err != nil {
+				return err
+			}
+			return errPGRollbackBeforeCommit
+		}
+		trafficAccountingAfterApplyHook = nil
+	default:
+		trafficAccountingBeforeCommitHook = nil
+		trafficAccountingAfterApplyHook = nil
+	}
+
+	txL = db.Begin()
 	if txL.Error != nil {
 		return res, txL.Error
 	}
-	lActive := true
-	defer func() {
-		if lActive {
-			_ = txL.Rollback().Error
-		}
-	}()
+	lActive = true
+	lockCtx, cancelLock := context.WithTimeout(context.Background(), pgOverlapSQLTimeout)
+	defer cancelLock()
+	txLq := txL.WithContext(lockCtx)
+	if err := txLq.Exec(`SET LOCAL lock_timeout = '2s'`).Error; err != nil {
+		return res, err
+	}
 	var blockerPID int
-	if err := txL.Raw(`SELECT pg_backend_pid()`).Scan(&blockerPID).Error; err != nil {
+	if err := txLq.Raw(`SELECT pg_backend_pid()`).Scan(&blockerPID).Error; err != nil {
 		return res, err
 	}
 	var lockedID uint64
-	if err := txL.Raw(`SELECT id FROM stats WHERE date_time = 0 AND resource = 'outbound' AND tag = 'a' AND direction = true FOR UPDATE`).Scan(&lockedID).Error; err != nil {
+	if err := txLq.Raw(`SELECT id FROM stats WHERE date_time = 0 AND resource = 'outbound' AND tag = 'a' AND direction = true FOR UPDATE`).Scan(&lockedID).Error; err != nil {
 		return res, err
 	}
 	if lockedID == 0 {
 		return res, errors.New("failed to lock existing row a")
 	}
+	if opts.lockB {
+		var lockedBID uint64
+		if err := txLq.Raw(`SELECT id FROM stats WHERE date_time = 0 AND resource = 'outbound' AND tag = 'b' AND direction = true FOR UPDATE`).Scan(&lockedBID).Error; err != nil {
+			return res, err
+		}
+		if lockedBID == 0 {
+			return res, errors.New("failed to lock existing row b")
+		}
+	}
 
-	aDone := make(chan pgSettleOutcome, 1)
+	aDone = make(chan pgSettleOutcome, 1)
+	aStarted = true
 	start := time.Now()
 	go func() {
-		results, settleErr := actors.accA.Settle(actors.trackerA, dbA)
+		results, settleErr := actors.accA.Settle(actors.trackerA, dbA.WithContext(ctxA))
 		aDone <- pgSettleOutcome{results: results, err: settleErr}
 	}()
 
-	waited, early, waitErr := waitPGTargetWaitOrDone(db, appA, blockerPID, aDone)
+	waited, early, waitErr := waitPGBlockedOrDone(db, appA, blockerPID, pgOverlapWaitTimeout, aDone)
 	res.waited = waited
 	if waitErr != nil {
-		_ = txL.Rollback().Error
-		lActive = false
-		out, collectErr := waitPGOutcome(aDone, pgOverlapWaitTimeout, "transaction A after wait error")
-		if collectErr != nil {
-			return res, fmt.Errorf("%w; cleanup A failed: %v", waitErr, collectErr)
-		}
-		res.aOutcome = out
-		res.pendingAfterA = boolPending(actors.trackerA)
 		return res, waitErr
 	}
 	if early != nil {
-		res.earlyOutcome = early
 		res.earlyDur = time.Since(start)
-		_ = txL.Rollback().Error
-		lActive = false
 		res.aOutcome = *early
+		aFinished = true
 		res.pendingAfterA = boolPending(actors.trackerA)
-		res.spoolAfterA, err = pendingEntryFileCount(actors.accA.spool.pendingDir)
-		if err != nil {
-			return res, err
+		if res.spoolAfterA, retErr = pendingEntryFileCount(actors.accA.spool.pendingDir); retErr != nil {
+			return res, retErr
 		}
-		res.aTraffic, res.bTraffic, err = readOutboundTrafficErr(db, 0)
-		if err != nil {
-			return res, err
+		if res.aTraffic, res.bTraffic, retErr = readOutboundTrafficErr(db, 0); retErr != nil {
+			return res, retErr
 		}
+		restoreHooks()
 		if early.err != nil {
 			return res, early.err
 		}
 		return res, errors.New("transaction A finished before entering target lock wait")
 	}
 
-	// B uses production Settle on its own independent connection while A is
-	// blocked on row a in L.
-	res.bStarted = true
-	bResults, bErr := actors.accB.Settle(actors.trackerB, dbB)
-	res.bOutcome = pgSettleOutcome{results: bResults, err: bErr}
-	res.pendingAfterB = boolPending(actors.trackerB)
-	if spoolErr := func() error {
-		var e error
-		res.spoolAfterB, e = pendingEntryFileCount(actors.accB.spool.pendingDir)
-		return e
-	}(); spoolErr != nil {
-		_ = txL.Rollback().Error
-		lActive = false
-		out, collectErr := waitPGOutcome(aDone, pgOverlapWaitTimeout, "transaction A after spool error")
-		if collectErr == nil {
-			res.aOutcome = out
-		}
-		return res, spoolErr
+	bTimeout := opts.bTimeout
+	if bTimeout <= 0 {
+		bTimeout = pgOverlapSQLTimeout
 	}
-	if bErr == nil && len(bResults) == 1 && bResults[0].ACKed {
+	ctxB, cancelB := context.WithTimeout(context.Background(), bTimeout)
+	defer cancelB()
+	bDone = make(chan pgSettleOutcome, 1)
+	bStarted = true
+	res.bStarted = true
+	go func() {
+		results, settleErr := actors.accB.Settle(actors.trackerB, dbB.WithContext(ctxB))
+		bDone <- pgSettleOutcome{results: results, err: settleErr}
+	}()
+	if opts.lockB {
+		bWaited, bEarly, bWaitErr := waitPGBlockedOrDone(db, appB, blockerPID, pgOverlapWaitTimeout, bDone)
+		res.bWaited = bWaited
+		if bWaitErr != nil {
+			return res, bWaitErr
+		}
+		if bEarly != nil {
+			res.bOutcome = *bEarly
+			bFinished = true
+			if bEarly.err != nil {
+				return res, bEarly.err
+			}
+			return res, errors.New("transaction B finished before entering target lock wait")
+		}
+	}
+	bOut, bWaitErr := waitPGOutcome(bDone, pgOverlapWaitTimeout, "transaction B")
+	if bWaitErr != nil {
+		return res, bWaitErr
+	}
+	res.bOutcome = bOut
+	bFinished = true
+	res.pendingAfterB = boolPending(actors.trackerB)
+	if res.spoolAfterB, retErr = pendingEntryFileCount(actors.accB.spool.pendingDir); retErr != nil {
+		return res, retErr
+	}
+	if bOut.err == nil && len(bOut.results) == 1 && bOut.results[0].ACKed {
 		res.duplicateAckBRejected = !actors.trackerB.AckTrafficBatch(actors.batchB.ID)
 	}
-	if bErr != nil {
-		_ = txL.Rollback().Error
-		lActive = false
-		out, collectErr := waitPGOutcome(aDone, pgOverlapWaitTimeout, "transaction A after B error")
-		if collectErr != nil {
-			return res, fmt.Errorf("%w; cleanup A failed: %v", bErr, collectErr)
-		}
-		res.aOutcome = out
-		res.pendingAfterA = boolPending(actors.trackerA)
-		return res, bErr
-	}
 
-	if rollbackA {
-		trafficAccountingBeforeCommitHook = func(tx *gorm.DB) error {
-			_ = tx.Rollback().Error
-			return errPGRollbackBeforeCommit
-		}
-	}
-	if rbErr := txL.Rollback().Error; rbErr != nil {
-		lActive = false
-		if out, collectErr := waitPGOutcome(aDone, pgOverlapWaitTimeout, "transaction A after L rollback error"); collectErr == nil {
-			res.aOutcome = out
+	if rbErr := releaseL(); rbErr != nil {
+		if bOut.err != nil {
+			return res, errors.Join(bOut.err, rbErr)
 		}
 		return res, rbErr
 	}
-	lActive = false
 	aOut, aWaitErr := waitPGOutcome(aDone, pgOverlapWaitTimeout, "transaction A")
 	if aWaitErr != nil {
-		trafficAccountingBeforeCommitHook = prevBeforeCommit
+		if bOut.err != nil {
+			return res, errors.Join(bOut.err, aWaitErr)
+		}
 		return res, aWaitErr
 	}
 	res.aOutcome = aOut
+	aFinished = true
 	res.pendingAfterA = boolPending(actors.trackerA)
-	if res.spoolAfterA, err = pendingEntryFileCount(actors.accA.spool.pendingDir); err != nil {
-		return res, err
+	if res.spoolAfterA, retErr = pendingEntryFileCount(actors.accA.spool.pendingDir); retErr != nil {
+		if bOut.err != nil {
+			return res, errors.Join(bOut.err, retErr)
+		}
+		return res, retErr
 	}
-	if res.aTraffic, res.bTraffic, err = readOutboundTrafficErr(db, 0); err != nil {
-		return res, err
+	if res.aTraffic, res.bTraffic, retErr = readOutboundTrafficErr(db, 0); retErr != nil {
+		if bOut.err != nil {
+			return res, errors.Join(bOut.err, retErr)
+		}
+		return res, retErr
 	}
-	if !rollbackA && aOut.err == nil && len(aOut.results) == 1 && aOut.results[0].ACKed {
+	restoreHooks()
+	if bOut.err != nil && aOut.err != nil {
+		return res, errors.Join(bOut.err, aOut.err)
+	}
+	if bOut.err != nil {
+		return res, bOut.err
+	}
+	if !opts.rollbackA && aOut.err != nil {
+		return res, aOut.err
+	}
+	if !opts.rollbackA && len(aOut.results) == 1 && aOut.results[0].ACKed {
 		res.duplicateAckARejected = !actors.trackerA.AckTrafficBatch(actors.batchA.ID)
 	}
-	if rollbackA {
-		trafficAccountingBeforeCommitHook = prevBeforeCommit
+	if opts.rollbackA {
 		res.pendingAfterRollback = boolPending(actors.trackerA)
-		if res.spoolAfterRollback, err = pendingEntryFileCount(actors.accA.spool.pendingDir); err != nil {
-			return res, err
+		if res.spoolAfterRollback, retErr = pendingEntryFileCount(actors.accA.spool.pendingDir); retErr != nil {
+			return res, retErr
 		}
-		if res.afterRollbackA, res.afterRollbackB, err = readOutboundTrafficErr(db, 0); err != nil {
-			return res, err
+		if res.afterRollbackA, res.afterRollbackB, retErr = readOutboundTrafficErr(db, 0); retErr != nil {
+			return res, retErr
 		}
-		// Only replay when A failed as expected at the commit boundary.
 		if aOut.err != nil && errors.Is(aOut.err, ErrTrafficCommitUncertain) {
-			replayResults, replayErr := actors.accA.Settle(actors.trackerA, dbA)
+			replayCtx, cancelReplay := context.WithTimeout(context.Background(), pgOverlapSQLTimeout)
+			defer cancelReplay()
+			replayResults, replayErr := actors.accA.Settle(actors.trackerA, dbA.WithContext(replayCtx))
 			res.replayOutcome = pgSettleOutcome{results: replayResults, err: replayErr}
 			res.pendingAfterReplay = boolPending(actors.trackerA)
-			if res.spoolAfterReplay, err = pendingEntryFileCount(actors.accA.spool.pendingDir); err != nil {
-				return res, err
+			if res.spoolAfterReplay, retErr = pendingEntryFileCount(actors.accA.spool.pendingDir); retErr != nil {
+				return res, retErr
 			}
-			if res.afterReplayA, res.afterReplayB, err = readOutboundTrafficErr(db, 0); err != nil {
-				return res, err
+			if res.afterReplayA, res.afterReplayB, retErr = readOutboundTrafficErr(db, 0); retErr != nil {
+				return res, retErr
 			}
 			if replayErr == nil && len(replayResults) == 1 && replayResults[0].ACKed {
 				res.duplicateAckARejected = !actors.trackerA.AckTrafficBatch(actors.batchA.ID)
@@ -439,12 +596,39 @@ func runPGSettleOverlap(t *testing.T, db, dbA, dbB *gorm.DB, appA, appB string, 
 	return res, nil
 }
 
+func assertPGRowUnlocked(t *testing.T, db *gorm.DB, tag string) {
+	t.Helper()
+	tx := db.Begin()
+	if tx.Error != nil {
+		t.Fatal(tx.Error)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = tx.Rollback().Error
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), pgOverlapSQLTimeout)
+	defer cancel()
+	var id uint64
+	if err := tx.WithContext(ctx).Raw(`SELECT id FROM stats WHERE date_time = 0 AND resource = 'outbound' AND tag = ? AND direction = true FOR UPDATE NOWAIT`, tag).Scan(&id).Error; err != nil {
+		t.Fatalf("row %s lock was not released: %v", tag, err)
+	}
+	if id == 0 {
+		t.Fatalf("row %s missing", tag)
+	}
+	if err := tx.Rollback().Error; err != nil {
+		t.Fatal(err)
+	}
+	closed = true
+}
+
 func TestTrafficAccountingPGHistoryConcurrentInsertAtomicBothDirections(t *testing.T) {
 	db, dsn := setupPGOnlyAccountingDB(t)
 	dbA := openPGNamedHandle(t, dsn, pgOverlapAppA)
 	dbB := openPGNamedHandle(t, dsn, pgOverlapAppB)
 
-	commitRes, err := runPGSettleOverlap(t, db, dbA, dbB, pgOverlapAppA, pgOverlapAppB, false, nil)
+	commitRes, err := runPGSettleOverlap(t, db, dbA, dbB, pgOverlapAppA, pgOverlapAppB, pgOverlapOptions{})
 	if err != nil {
 		t.Fatalf("commit overlap returned error: %v", err)
 	}
@@ -472,7 +656,7 @@ func TestTrafficAccountingPGHistoryConcurrentInsertAtomicBothDirections(t *testi
 		t.Fatalf("commit overlap duplicate ACK was not rejected: %+v", commitRes)
 	}
 
-	rollbackRes, err := runPGSettleOverlap(t, db, dbA, dbB, pgOverlapAppA, pgOverlapAppB, true, nil)
+	rollbackRes, err := runPGSettleOverlap(t, db, dbA, dbB, pgOverlapAppA, pgOverlapAppB, pgOverlapOptions{rollbackA: true})
 	if err != nil {
 		t.Fatalf("rollback overlap returned error: %v", err)
 	}
@@ -514,7 +698,7 @@ func TestTrafficAccountingPGHistoryOverlapEarlyErrorCleanup(t *testing.T) {
 	dbB := openPGNamedHandle(t, dsn, pgOverlapAppEarlyB)
 	sentinel := errors.New("injected A error before history lock wait")
 	start := time.Now()
-	res, err := runPGSettleOverlap(t, db, dbA, dbB, pgOverlapAppEarlyA, pgOverlapAppEarlyB, false, sentinel)
+	res, err := runPGSettleOverlap(t, db, dbA, dbB, pgOverlapAppEarlyA, pgOverlapAppEarlyB, pgOverlapOptions{earlyErr: sentinel})
 	elapsed := time.Since(start)
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("early A error = %v, want original injected sentinel", err)
@@ -531,21 +715,76 @@ func TestTrafficAccountingPGHistoryOverlapEarlyErrorCleanup(t *testing.T) {
 	if res.aTraffic != 100 || res.bTraffic != 0 {
 		t.Fatalf("early error changed history: a=%d b=%d want a=100 b=0", res.aTraffic, res.bTraffic)
 	}
+	if !res.hooksRestored || trafficAccountingBeforeCommitHook != nil || trafficAccountingAfterApplyHook != nil {
+		t.Fatalf("global hooks not restored after early A error: restored=%v before=%v after=%v", res.hooksRestored, trafficAccountingBeforeCommitHook != nil, trafficAccountingAfterApplyHook != nil)
+	}
 	// L's row lock must have been released by cleanup.
-	verifyTx := db.Begin()
-	if verifyTx.Error != nil {
-		t.Fatal(verifyTx.Error)
-	}
-	var id uint64
-	if err := verifyTx.Raw(`SELECT id FROM stats WHERE date_time = 0 AND resource = 'outbound' AND tag = 'a' AND direction = true FOR UPDATE NOWAIT`).Scan(&id).Error; err != nil {
-		_ = verifyTx.Rollback().Error
-		t.Fatalf("row lock L was not released after early A error: %v", err)
-	}
-	if err := verifyTx.Rollback().Error; err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("PG_OVERLAP_EARLY_ERROR original_error_preserved=true elapsed_ms=%.2f early_cleanup_ms=%.2f lock_released=true pending_retained=true b_started=false",
+	assertPGRowUnlocked(t, db, "a")
+	t.Logf("PG_OVERLAP_EARLY_ERROR original_error_preserved=true elapsed_ms=%.2f early_cleanup_ms=%.2f lock_released=true hooks_restored=true pending_retained=true b_started=false",
 		float64(elapsed)/float64(time.Millisecond), float64(res.earlyDur)/float64(time.Millisecond))
+}
+
+func TestTrafficAccountingPGHistoryBTimeoutCleanupThenNormal(t *testing.T) {
+	db, dsn := setupPGOnlyAccountingDB(t)
+	dbA := openPGNamedHandle(t, dsn, pgOverlapAppA)
+	dbB := openPGNamedHandle(t, dsn, pgOverlapAppB)
+
+	timeoutRes, timeoutErr := runPGSettleOverlap(t, db, dbA, dbB, pgOverlapAppA, pgOverlapAppB, pgOverlapOptions{
+		lockB:    true,
+		bTimeout: pgOverlapBTimeoutSample,
+	})
+	t.Logf("PG_OVERLAP_B_TIMEOUT err=%q waited_a=%v waited_b=%v a_err=%v b_err=%v hooks_restored=%v pending_a=%v pending_b=%v spool_a=%d spool_b=%d traffic=%d/%d",
+		timeoutErr, timeoutRes.waited, timeoutRes.bWaited, timeoutRes.aOutcome.err, timeoutRes.bOutcome.err, timeoutRes.hooksRestored,
+		timeoutRes.pendingAfterA, timeoutRes.pendingAfterB, timeoutRes.spoolAfterA, timeoutRes.spoolAfterB, timeoutRes.aTraffic, timeoutRes.bTraffic)
+	if timeoutErr == nil {
+		t.Fatal("B local timeout was not returned")
+	}
+	if !errors.Is(timeoutErr, ErrTrafficDatabaseUnavailable) {
+		t.Fatalf("B timeout error not identifiable as traffic DB error: %v", timeoutErr)
+	}
+	if !errors.Is(timeoutErr, context.DeadlineExceeded) && !strings.Contains(timeoutErr.Error(), context.DeadlineExceeded.Error()) &&
+		!strings.Contains(timeoutErr.Error(), "context canceled") {
+		t.Fatalf("B timeout error lost its context timeout cause: %v", timeoutErr)
+	}
+	if !timeoutRes.waited || !timeoutRes.bWaited {
+		t.Fatalf("expected both A and B to wait on L: a_waited=%v b_waited=%v", timeoutRes.waited, timeoutRes.bWaited)
+	}
+	if timeoutRes.bOutcome.err == nil || !errors.Is(timeoutRes.bOutcome.err, ErrTrafficDatabaseUnavailable) {
+		t.Fatalf("B outcome err = %v, want original timeout error", timeoutRes.bOutcome.err)
+	}
+	if timeoutRes.aOutcome.err != nil || len(timeoutRes.aOutcome.results) != 1 || !timeoutRes.aOutcome.results[0].ACKed || !timeoutRes.aOutcome.results[0].RemovedEntry {
+		t.Fatalf("A was not collected cleanly after B timeout: %+v", timeoutRes.aOutcome)
+	}
+	if timeoutRes.pendingAfterA || timeoutRes.spoolAfterA != 0 {
+		t.Fatalf("A pending/spool not cleared after L release: pending=%v spool=%d", timeoutRes.pendingAfterA, timeoutRes.spoolAfterA)
+	}
+	if !timeoutRes.pendingAfterB || timeoutRes.spoolAfterB != 1 {
+		t.Fatalf("B timeout should retain pending/spool: pending=%v spool=%d", timeoutRes.pendingAfterB, timeoutRes.spoolAfterB)
+	}
+	if timeoutRes.aTraffic != 105 || timeoutRes.bTraffic != 7 {
+		t.Fatalf("traffic after B timeout rollback = a:%d b:%d, want a:105 b:7", timeoutRes.aTraffic, timeoutRes.bTraffic)
+	}
+	if !timeoutRes.hooksRestored || trafficAccountingBeforeCommitHook != nil || trafficAccountingAfterApplyHook != nil {
+		t.Fatalf("global hooks not restored after B timeout cleanup: restored=%v before=%v after=%v", timeoutRes.hooksRestored, trafficAccountingBeforeCommitHook != nil, trafficAccountingAfterApplyHook != nil)
+	}
+	assertPGRowUnlocked(t, db, "a")
+	assertPGRowUnlocked(t, db, "b")
+
+	normalRes, normalErr := runPGSettleOverlap(t, db, dbA, dbB, pgOverlapAppA, pgOverlapAppB, pgOverlapOptions{})
+	if normalErr != nil {
+		t.Fatalf("normal overlap after B timeout returned error: %v", normalErr)
+	}
+	if !normalRes.waited || normalRes.aOutcome.err != nil || normalRes.bOutcome.err != nil || len(normalRes.aOutcome.results) != 1 || len(normalRes.bOutcome.results) != 1 ||
+		!normalRes.aOutcome.results[0].ACKed || !normalRes.bOutcome.results[0].ACKed {
+		t.Fatalf("normal overlap after B timeout failed: %+v", normalRes)
+	}
+	if normalRes.aTraffic != 105 || normalRes.bTraffic != 27 || normalRes.pendingAfterA || normalRes.pendingAfterB ||
+		normalRes.spoolAfterA != 0 || normalRes.spoolAfterB != 0 || !normalRes.hooksRestored ||
+		!normalRes.duplicateAckARejected || !normalRes.duplicateAckBRejected {
+		t.Fatalf("normal overlap after B timeout business assertions failed: %+v", normalRes)
+	}
+	t.Logf("PG_OVERLAP_B_TIMEOUT_THEN_NORMAL original_error_preserved=true a_collected=true lock_released=true hooks_restored=true normal_traffic=%d/%d normal_ack=true",
+		normalRes.aTraffic, normalRes.bTraffic)
 }
 
 func TestTrafficAccountingPGHistoryRollbackReplayACK(t *testing.T) {
