@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 
@@ -573,6 +574,9 @@ func TestCoreApplyRouteGuardStoppedMaintenanceRenameDeleteRecreate(t *testing.T)
 		if corePtr.IsRunning() {
 			t.Fatal("maintenance save unexpectedly started core")
 		}
+		if stPending, lerr := loadCoreApplyStateTx(env.db, false); lerr != nil || len(stPending.Pending) == 0 || !stPending.Pending[len(stPending.Pending)-1].Req.ReloadConfig {
+			t.Fatalf("stopped managed rename pending missing ReloadConfig (err=%v pending=%d)", lerr, len(stPending.Pending))
+		}
 		var renamed model.Client
 		if err := env.db.First(&renamed, env.clientA.Id).Error; err != nil {
 			t.Fatal(err)
@@ -581,6 +585,44 @@ func TestCoreApplyRouteGuardStoppedMaintenanceRenameDeleteRecreate(t *testing.T)
 			t.Fatalf("renamed client name = %q", renamed.Name)
 		}
 
+		// Mixed array editbulk while stopped: bound rename + unbound rename in
+		// one transaction must take the guard, set ReloadConfig and refresh hints.
+		mixedBatch, merr := json.Marshal([]json.RawMessage{
+			json.RawMessage(routeGuardRenamePayload(t, env.clientB, "RG-002-maint")),
+			json.RawMessage(routeGuardRenamePayload(t, env.bob, "rg-bob-maint")),
+		})
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		beforeMixed := routeGuardSnapshotNow(t)
+		objs, err = env.cfg.Save("clients", "editbulk", mixedBatch, "", "admin", "panel.example")
+		if err != nil {
+			t.Fatalf("stopped mixed editbulk managed rename: %v", err)
+		}
+		if !routeGuardHasItem(objs, "outbounds") || !routeGuardHasItem(objs, "config") {
+			t.Fatalf("stopped mixed editbulk response missing refresh hints: %v", objs)
+		}
+		afterMixed := routeGuardSnapshotNow(t)
+		if afterMixed.AuditCount != beforeMixed.AuditCount+1 || afterMixed.ApplyVersion != beforeMixed.ApplyVersion+1 || afterMixed.ApplyPending == 0 || !reflect.DeepEqual(beforeMixed.Bindings, afterMixed.Bindings) || !reflect.DeepEqual(beforeMixed.SubscriptionMember, afterMixed.SubscriptionMember) || !reflect.DeepEqual(beforeMixed.Usage, afterMixed.Usage) {
+			t.Fatal("stopped mixed editbulk progression/binding/subscription/usage unexpected")
+		}
+		if stMixed, lerr := loadCoreApplyStateTx(env.db, false); lerr != nil || len(stMixed.Pending) == 0 || !stMixed.Pending[len(stMixed.Pending)-1].Req.ReloadConfig {
+			t.Fatalf("stopped mixed editbulk pending missing ReloadConfig (err=%v pending=%d)", lerr, len(stMixed.Pending))
+		}
+		var renamedB model.Client
+		if err := env.db.First(&renamedB, env.clientB.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if renamedB.Name != "RG-002-maint" {
+			t.Fatalf("mixed editbulk renamed B name = %q", renamedB.Name)
+		}
+		var renamedBob model.Client
+		if err := env.db.First(&renamedBob, env.bob.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if renamedBob.Name != "rg-bob-maint" {
+			t.Fatalf("mixed editbulk renamed Bob name = %q", renamedBob.Name)
+		}
 		if err := env.cfg.SetMaintenance(false); err != nil {
 			t.Fatalf("maintenance off after rename: %v", err)
 		}
@@ -623,6 +665,9 @@ func TestCoreApplyRouteGuardStoppedMaintenanceRenameDeleteRecreate(t *testing.T)
 		}
 		if _, ok := after.Bindings[env.clientA.Id]; ok {
 			t.Fatal("stopped managed delete retained binding")
+		}
+		if stDel, lerr := loadCoreApplyStateTx(env.db, false); lerr != nil || len(stDel.Pending) == 0 || !stDel.Pending[len(stDel.Pending)-1].Req.ReloadConfig {
+			t.Fatalf("stopped managed delete pending missing ReloadConfig (err=%v pending=%d)", lerr, len(stDel.Pending))
 		}
 
 		if err := env.cfg.SetMaintenance(false); err != nil {
@@ -700,4 +745,41 @@ func TestCoreApplyRouteGuardStoppedNonMaintenanceAutoStarts(t *testing.T) {
 		}
 		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
 	})
+}
+
+func TestCoreRouteWriteGuardStableStoppedConditions(t *testing.T) {
+	prevCore := corePtr
+	t.Cleanup(func() { corePtr = prevCore })
+	corePtr = nil
+	guard, err := tryAcquireCoreRouteWriteGuard()
+	if err != nil {
+		t.Fatalf("uninitialized nil core should be guardable when lifecycle is stable: %v", err)
+	}
+	if lifecycleMu.TryLock() {
+		lifecycleMu.Unlock()
+		guard.release()
+		t.Fatal("guard did not hold lifecycleMu")
+	}
+	guard.release()
+	if !lifecycleMu.TryLock() {
+		t.Fatal("guard release did not unlock lifecycleMu")
+	}
+	lifecycleMu.Unlock()
+
+	corePtr = core.NewCore()
+	guard, err = tryAcquireCoreRouteWriteGuard()
+	if err != nil {
+		t.Fatalf("initialized but stopped core should be guardable: %v", err)
+	}
+	guard.release()
+
+	corePtr = nil
+	lifecycleMu.Lock()
+	if _, err := tryAcquireCoreRouteWriteGuard(); err == nil {
+		lifecycleMu.Unlock()
+		t.Fatal("busy lifecycle lock unexpectedly allowed route guard")
+	} else {
+		routeGuardAssertError(t, err)
+	}
+	lifecycleMu.Unlock()
 }

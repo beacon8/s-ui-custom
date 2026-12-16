@@ -489,6 +489,7 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	var err error
 	var objs []string = []string{obj}
 	var restartForClients bool
+	var routeRefreshAdded bool
 
 	plan := newCoreApplyPlan()
 	db := database.GetDB()
@@ -504,6 +505,10 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			coreCommitMu.Unlock()
 		}
 	}()
+	var routeGuard *coreRouteWriteGuard
+	// Registered before the rollback defer: on panic/error, rollback runs
+	// first, then the lifecycle guard releases, then coreCommitMu unlocks.
+	defer func() { routeGuard.release() }()
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, tx.Error
@@ -550,6 +555,7 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 					// Let the caller refresh the outbound list and route config
 					// in the same response instead of showing stale data.
 					objs = append(objs, "outbounds", "config")
+					routeRefreshAdded = true
 				}
 			}
 		} else {
@@ -618,6 +624,7 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 				return nil, err
 			}
 		}
+		routeChanged := false
 		switch act {
 		case "new", "addbulk":
 			plan.req.IdentityChanged = true
@@ -625,6 +632,7 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		case "del", "delbulk":
 			plan.req.IdentityChanged = true
 			plan.req.SyncLimits = true
+			routeChanged = restartForClients
 		default:
 			if len(oldClientFP) > 0 || len(newClientFP) > 0 {
 				if identityChangedBetween(oldClientFP, newClientFP) {
@@ -660,9 +668,29 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 					}
 				}
 			}
+			renamedBound, bindErr := managedRenamedClientHasBinding(tx, oldClientFP, newClientFP)
+			if bindErr != nil {
+				return nil, bindErr
+			}
+			routeChanged = renamedBound
+			if renamedBound && !routeRefreshAdded {
+				// Managed auth_user rules are derived from the client name;
+				// callers should refresh the same outbound/route views as a
+				// managed delete that changes routing.
+				objs = append(objs, "outbounds", "config")
+				routeRefreshAdded = true
+			}
 		}
 		if restartForClients {
 			plan.req.ReloadConfig = true
+		}
+		if routeChanged {
+			plan.req.ReloadConfig = true
+			guard, guardErr := tryAcquireCoreRouteWriteGuard()
+			if guardErr != nil {
+				return nil, guardErr
+			}
+			routeGuard = guard
 		}
 	}
 
@@ -691,6 +719,10 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		return nil, common.NewErrorf("failed to commit config save: %v", cErr)
 	}
 	committed = true
+	// The route write guard must cover the complete transaction through
+	// commit/rollback, but must never be held across PublishCoreApply or
+	// StartCore below.
+	routeGuard.release()
 	atomic.StoreInt64(&LastUpdate, time.Now().Unix())
 	coreCommitMu.Unlock()
 	unlocked = true
