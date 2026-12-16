@@ -267,7 +267,10 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	if corePtr.IsRunning() {
 		// The watchdog also drains committed tasks that arrived while a long
 		// lifecycle sequence held the lock.
-		return applyPendingCoreLocked()
+		if err := applyPendingCoreLocked(); err != nil {
+			return err
+		}
+		return coreApplyRegistrationFailureError()
 	}
 	if !bypassCooldown && coolingDown() {
 		logger.Info("start core cooldown ", startCooldown/time.Second, " seconds")
@@ -308,8 +311,14 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	failMu.Lock()
 	lastStartFailTime = time.Time{}
 	failMu.Unlock()
-	if markErr != nil && drainErr != nil {
+	if drainErr != nil {
 		return drainErr
+	}
+	if markErr != nil {
+		if regErr := coreApplyRegistrationFailureError(); regErr != nil {
+			logger.Warning("unable to record core apply after start: ", regErr)
+			return regErr
+		}
 	}
 	logger.Info("sing-box started")
 	return nil

@@ -1712,9 +1712,38 @@ func effectiveDeleteInboundTags(prepared *corePreparedApply) map[string]bool {
 	return effective
 }
 
+func coreApplyVersionConfirmedApplied(state coreApplyState, version uint64) bool {
+	for _, task := range state.Pending {
+		if task.Version <= version {
+			return false
+		}
+	}
+	if state.Applied >= version {
+		return true
+	}
+	for i := len(state.Outcomes) - 1; i >= 0; i-- {
+		if state.Outcomes[i].Version == version {
+			return state.Outcomes[i].State == "applied" || state.Outcomes[i].State == "noop"
+		}
+	}
+	return false
+}
+
 func markCoreApplyAppliedObserved(version uint64) error {
 	if err := markCoreApplyApplied(version); err != nil {
 		summary := "core apply state write failed"
+		// A mark transaction may have committed while its acknowledgement was
+		// lost. Reconcile against the actual committed state before writing a
+		// failure: never overwrite already-applied tasks or newer pending ones.
+		if db := database.GetDB(); db != nil {
+			if state, loadErr := loadCoreApplyStateTx(db, false); loadErr == nil {
+				if coreApplyVersionConfirmedApplied(state, version) {
+					logger.Warning("core apply state write returned an error after commit; reconciled applied version ", version)
+					clearCoreApplyMemFailures(version)
+					return nil
+				}
+			}
+		}
 		var pending []coreApplyTask
 		if db := database.GetDB(); db != nil {
 			if state, loadErr := loadCoreApplyStateTx(db, false); loadErr == nil {
@@ -1729,6 +1758,35 @@ func markCoreApplyAppliedObserved(version uint64) error {
 		return errors.New(summary)
 	}
 	clearCoreApplyMemFailures(version)
+	return nil
+}
+
+// coreApplyRegistrationFailureError reports a still-visible registration
+// failure for pending work that current snapshot receipts already applied.
+func coreApplyRegistrationFailureError() error {
+	snapshotVersion, ok := coreApplySnapshotReceiptFor()
+	if !ok || snapshotVersion == 0 {
+		return nil
+	}
+	db := database.GetDB()
+	if db == nil {
+		return errors.New("core apply state write failed")
+	}
+	state, err := loadCoreApplyStateTx(db, false)
+	if err != nil {
+		return errors.New("core apply state write failed")
+	}
+	for _, task := range state.Pending {
+		if task.Version > snapshotVersion {
+			continue
+		}
+		if task.LastError == "" && task.Attempts == 0 {
+			if memAttempts, _, ok := coreApplyMemFailureOf(task.Version); !ok || memAttempts == 0 {
+				continue
+			}
+		}
+		return errors.New("core apply state write failed")
+	}
 	return nil
 }
 
