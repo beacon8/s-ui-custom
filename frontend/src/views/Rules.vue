@@ -322,6 +322,79 @@
     class="rules-content"
   >
     <template v-if="activeTab === 'rules'">
+      <div
+        class="managed-rules"
+        data-testid="managed-rules"
+      >
+        <div class="managed-rules-head">
+          <div class="managed-rules-title">
+            <span class="managed-rules-title-text">{{ $t('rule.managed.title') }}</span>
+            <a-tag color="blue">
+              {{ $t('rule.managed.badge') }}
+            </a-tag>
+          </div>
+          <div class="managed-rules-actions">
+            <a-input
+              v-model:value="managedSearch"
+              allow-clear
+              class="managed-rules-search"
+              :placeholder="$t('rule.managed.searchPlaceholder')"
+            />
+            <a-button
+              :loading="managedLoading"
+              data-testid="managed-rules-refresh"
+              @click="refreshManagedRules"
+            >
+              {{ $t('rule.managed.refresh') }}
+            </a-button>
+          </div>
+        </div>
+        <a-alert
+          v-if="managedError"
+          type="error"
+          show-icon
+          :message="managedError"
+          style="margin-bottom: 8px;"
+        />
+        <a-table
+          class="managed-rules-table"
+          :columns="managedHeaders"
+          :data-source="managedRules"
+          :pagination="managedPage"
+          :loading="managedLoading"
+          :row-key="(record: ManagedRouteRuleRow) => record.clientId"
+          :scroll="{ x: 'max-content' }"
+          size="small"
+          @change="onManagedTableChange"
+        >
+          <template #bodyCell="{ column, record }">
+            <template v-if="column.key === 'managed'">
+              <a-tag color="blue">
+                {{ $t('rule.managed.badge') }}
+              </a-tag>
+            </template>
+            <template v-else-if="column.key === 'client'">
+              {{ record.clientName }}
+            </template>
+            <template v-else-if="column.key === 'outbound'">
+              {{ record.outboundTag }}
+            </template>
+            <template v-else-if="column.key === 'rule'">
+              <span class="condition-summary">{{ managedRuleSummary(record) }}</span>
+            </template>
+            <template v-else-if="column.key === 'binding'">
+              <a-tag color="blue">
+                {{ record.binding ? $t('rule.managed.bound') : $t('rule.managed.unbound') }}
+              </a-tag>
+            </template>
+            <template v-else-if="column.key === 'effective'">
+              <a-tag :color="record.effective ? 'green' : 'red'">
+                {{ record.effective ? $t('rule.managed.effectiveOn') : $t('rule.managed.effectiveOff') }}
+              </a-tag>
+            </template>
+          </template>
+        </a-table>
+      </div>
       <a-table
         :columns="ruleHeaders"
         :data-source="filteredRuleRows"
@@ -500,6 +573,7 @@
 import { basicsHidden } from '@/basics/useBasicsOptions'
 import ReferenceSelect from '@/rules/ReferenceSelect.vue'
 import { firstRuleOutbound, useRuleLookup } from '@/rules/lookups'
+import { getManagedRouteRules, type ManagedRouteRuleRow } from '@/rules/managed'
 import { isPlainObject } from '@/clients/basicsSection'
 import { push } from 'notivue'
 import { computed, reactive, ref, watch, onBeforeMount, onBeforeUnmount, onMounted, nextTick } from 'vue'
@@ -618,6 +692,7 @@ onBeforeMount(() => {
 })
 onBeforeUnmount(() => {
   alive = false
+  if (managedSearchTimer) clearTimeout(managedSearchTimer)
   document.removeEventListener('visibilitychange', onVisibility)
 })
 
@@ -707,6 +782,97 @@ const ruleRows = computed((): RuleRow[] => rules.value.map((item, index) => ({
 
 const tableLoading = useListLoading(() => ruleRows.value)
 const search = ref('')
+
+// Managed rules live in a separate read-only projection. They come from
+// client_egress_bindings and are never part of routeDraft, so manual edits and
+// saves cannot add, remove, reorder or duplicate generated rules.
+const managedRules = ref<ManagedRouteRuleRow[]>([])
+const managedTotal = ref(0)
+const managedLoading = ref(false)
+const managedError = ref('')
+const managedSearch = ref('')
+let managedSeq = 0
+let managedSearchTimer: ReturnType<typeof setTimeout> | undefined
+const managedPage = reactive({
+  current: 1,
+  pageSize: 10,
+  showSizeChanger: true,
+  pageSizeOptions: ['10', '20', '50'],
+  total: 0,
+})
+
+const managedHeaders = computed(() => [
+  { title: i18n.global.t('rule.managed.mode'), key: 'managed', width: 100 },
+  { title: i18n.global.t('rule.managed.client'), key: 'client' },
+  { title: i18n.global.t('objects.outbound'), key: 'outbound' },
+  { title: i18n.global.t('rule.managed.rule'), key: 'rule' },
+  { title: i18n.global.t('rule.managed.binding'), key: 'binding', width: 100 },
+  { title: i18n.global.t('rule.managed.effective'), key: 'effective', width: 120 },
+])
+
+const managedRuleSummary = (record: ManagedRouteRuleRow): string =>
+  `${record.rule.auth_user.join(', ')} → ${record.rule.action} ${record.rule.outbound}`
+
+const loadManagedRules = async () => {
+  if (!alive || basicsHidden() || !sectionReady.value) return
+  const seq = ++managedSeq
+  managedLoading.value = true
+  managedError.value = ''
+  try {
+    const msg = await getManagedRouteRules({
+      q: managedSearch.value,
+      page: managedPage.current,
+      pageSize: managedPage.pageSize,
+    })
+    if (!alive || basicsHidden() || seq !== managedSeq) return
+    if (!msg.success || !msg.obj || !Array.isArray(msg.obj.items)) {
+      managedError.value = msg.msg || i18n.global.t('failed')
+      managedRules.value = []
+      managedTotal.value = 0
+      managedPage.total = 0
+      return
+    }
+    managedRules.value = msg.obj.items
+    managedTotal.value = typeof msg.obj.total === 'number' ? msg.obj.total : msg.obj.items.length
+    managedPage.total = managedTotal.value
+    const maxPage = Math.max(1, Math.ceil(managedTotal.value / managedPage.pageSize))
+    if (managedPage.current > maxPage) {
+      managedPage.current = maxPage
+      void loadManagedRules()
+    }
+  } finally {
+    if (seq === managedSeq) managedLoading.value = false
+  }
+}
+
+const refreshManagedRules = () => {
+  if (!alive || basicsHidden()) return
+  void loadManagedRules()
+}
+
+const onManagedTableChange = (p: { current?: number, pageSize?: number }) => {
+  const nextPageSize = p.pageSize ?? managedPage.pageSize
+  if (nextPageSize !== managedPage.pageSize) {
+    managedPage.pageSize = nextPageSize
+    managedPage.current = 1
+  } else {
+    managedPage.current = p.current ?? 1
+  }
+  void loadManagedRules()
+}
+
+watch(managedSearch, () => {
+  if (managedSearchTimer) clearTimeout(managedSearchTimer)
+  managedSearchTimer = setTimeout(() => {
+    managedSearchTimer = undefined
+    managedPage.current = 1
+    void loadManagedRules()
+  }, 250)
+})
+
+watch(sectionReady, (ready) => {
+  if (ready) void loadManagedRules()
+})
 
 const filteredRuleRows = computed(() => {
   const q = search.value.trim().toLowerCase()
@@ -1044,6 +1210,41 @@ function savePresetRulesets(items: ruleset[], rule: RuleEntry | null) {
   .rules-tab {
     padding: 6px 8px;
   }
+}
+.managed-rules {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid rgba(22, 119, 255, 0.2);
+  border-radius: 8px;
+  background: rgba(22, 119, 255, 0.03);
+}
+.managed-rules-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+}
+.managed-rules-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.managed-rules-title-text {
+  font-weight: 600;
+}
+.managed-rules-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.managed-rules-search {
+  width: 240px;
+  max-width: 100%;
 }
 .condition-summary {
   display: inline-block;
