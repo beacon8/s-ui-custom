@@ -25,6 +25,7 @@ import (
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/service"
 
+	"github.com/robfig/cron/v3"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 	"gorm.io/driver/postgres"
@@ -955,6 +956,10 @@ func TestAppTrafficCycleInjectedRestoreGuardBothBackends(t *testing.T) {
 			t.Fatal("injected APP did not install restore guard before web start")
 		}
 
+		oldInstance := a.GetCore().GetInstance().SessionTracker().UserRuntimeSnapshot(nil).Instance
+		a.mu.Lock()
+		oldGeneration := a.trafficCycle.generation
+		a.mu.Unlock()
 		backupDir := t.TempDir()
 		oldPath, oldManifest := appTrafficWriteBackup(t, backupDir, "old.suibak")
 		if ok, reason := service.DatabaseSwitchFence.TryEnterSwitch(); !ok {
@@ -968,6 +973,7 @@ func TestAppTrafficCycleInjectedRestoreGuardBothBackends(t *testing.T) {
 		if a.GetCore().IsRunning() || a.GetCore().GetInstance() != nil {
 			t.Fatal("guard old-backup failure expected confirmed old core stop")
 		}
+
 		stopCtx, stopCancel := appTrafficBoundedCtx(5)
 		if err := a.cronJob.StopAndWait(stopCtx); err != nil {
 			stopCancel()
@@ -987,24 +993,78 @@ func TestAppTrafficCycleInjectedRestoreGuardBothBackends(t *testing.T) {
 		service.DatabaseSwitchFence.InvalidateGeneration()
 		service.DatabaseSwitchFence.EndSwitch()
 
-		// Restore success invalidates the old scheduler generation. RestartApp
-		// must refuse the stale generation, retain the sticky safety block and
-		// report the error rather than starting a new core/runtime.
+		// Restore success invalidated the old scheduler generation. RestartApp
+		// must rebuild a fresh state only for the observed protected restore +
+		// exact next unblocked generation, detach old listener/tracker and start
+		// a new generation whose single consumer bills new traffic exactly once.
+		var newTracked net.Conn
+		t.Cleanup(func() {
+			if newTracked != nil {
+				_ = newTracked.Close()
+			}
+			cleanupCtx, cleanupCancel := appTrafficBoundedCtx(5)
+			_ = a.cronJob.StopAndWait(cleanupCtx)
+			if a.GetCore() != nil {
+				_ = a.GetCore().Stop()
+			}
+			if a.subServer != nil {
+				_ = a.subServer.StopContext(cleanupCtx)
+			}
+			if a.webServer != nil {
+				_ = a.webServer.StopContext(cleanupCtx)
+			}
+			cleanupCancel()
+		})
 		restartCtx, restartCancel := appTrafficBoundedCtx(10)
 		restartErr := a.RestartApp(restartCtx)
 		restartCancel()
-		if restartErr == nil || !strings.Contains(restartErr.Error(), "stale") {
-			t.Fatalf("RestartApp after restore generation invalidation err=%v want stale rejection", restartErr)
+		if restartErr != nil {
+			t.Fatalf("RestartApp after protected restore err=%v", restartErr)
 		}
-		if a.coreStopErr == nil {
-			t.Fatal("stale RestartApp did not retain sticky safety block")
+		if !a.GetCore().IsRunning() || a.GetCore().GetInstance() == nil {
+			t.Fatal("RestartApp after protected restore did not start new core")
 		}
-		if a.GetCore().IsRunning() || a.GetCore().GetInstance() != nil {
-			t.Fatal("stale RestartApp started a new core generation")
+		if a.coreStopErr != nil {
+			t.Fatalf("protected restore restart leaked sticky error: %v", a.coreStopErr)
 		}
-		if err := a.Start(); err == nil || !strings.Contains(err.Error(), "manual reconciliation") {
-			t.Fatalf("Start after stale RestartApp err=%v want retained block", err)
+		a.mu.Lock()
+		newState := a.trafficCycle
+		var newStatsJob cron.Job
+		factoryCalls := 0
+		if newState != nil {
+			newStatsJob = newState.statsJob
+			factoryCalls = newState.factoryCalls
 		}
-		t.Logf("APP_CYCLE_RESTORE_GUARD old_backup_rejected=true core_stopped=true cron_stopped=true fresh_backup_ok=true stale_restart_blocked=true")
+		a.mu.Unlock()
+		if newState == nil || newState.generation != oldGeneration+1 || factoryCalls != 1 || newStatsJob == nil {
+			t.Fatalf("new restored state generation/factory invalid: state=%+v calls=%d job=%T", newState, factoryCalls, newStatsJob)
+		}
+		newInstance := a.GetCore().GetInstance().SessionTracker().UserRuntimeSnapshot(nil).Instance
+		if newInstance == "" || newInstance == oldInstance {
+			t.Fatalf("new restored core reused old tracker: old=%s new=%s", oldInstance, newInstance)
+		}
+		appCronWaitHTTP(t, webPort, "/app/", "restored panel")
+		appCronWaitHTTP(t, subPort, "/sub/", "restored sub")
+		row, tracked := appTrafficOpenClient(t, a, "restored-new-client")
+		newTracked = tracked
+		appTrafficPump(t, tracked, 3, 4)
+		// Use the real factory-created StatsJob registered by new CronJob.Start.
+		runJob := newStatsJob.(interface{ Run() })
+		runJob.Run()
+		if reporter.count() != 1 || reporter.list[0].Err != nil || !reporter.list[0].Result.Succeeded ||
+			reporter.list[0].Result.Sample.Instance != newInstance {
+			t.Fatalf("new generation first cycle report=%+v count=%d", reporter.list, reporter.count())
+		}
+		firstBatch := reporter.list[0].Result.Sample.BatchID
+		appTrafficRequireUsage(t, row.Id, 3, 4, "new generation first cycle")
+		appTrafficRequireHistory(t, row.Id, row.Name, 3, 4, "new generation first cycle")
+		runJob.Run()
+		if reporter.count() != 2 || reporter.list[1].Err != nil || !reporter.list[1].Result.Succeeded ||
+			reporter.list[1].Result.Sample.Instance != newInstance || reporter.list[1].Result.Sample.BatchID <= firstBatch {
+			t.Fatalf("new generation second cycle report=%+v count=%d", reporter.list, reporter.count())
+		}
+		appTrafficRequireUsage(t, row.Id, 3, 4, "new generation no double count")
+		appTrafficRequireHistory(t, row.Id, row.Name, 3, 4, "new generation no double count")
+		t.Logf("APP_CYCLE_RESTORE_GUARD old_backup_rejected=true core_stopped=true cron_stopped=true fresh_backup_ok=true new_gen=%d new_instance=%s old_instance=%s usage=3/4 history=3/4 copies=1", newState.generation, newInstance, oldInstance)
 	})
 }

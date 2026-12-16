@@ -10,14 +10,28 @@ import (
 	"github.com/alireza0/s-ui/service"
 
 	"github.com/robfig/cron/v3"
+	"gorm.io/gorm"
 )
 
+type appTrafficRestoreProof struct {
+	fromGeneration uint64
+	db             *gorm.DB
+	targetIdentity string
+	accounting     *service.TrafficAccounting
+	reporter       service.TrafficCycleJobReporter
+	opts           service.TrafficAccountingSampleOptions
+}
+
 type appTrafficCycleState struct {
-	accounting *service.TrafficAccounting
-	lifecycle  *service.ConfigTrafficCycleLifecycle
-	job        *service.TrafficCycleJob
-	generation uint64
-	opts       service.TrafficAccountingSampleOptions
+	accounting     *service.TrafficAccounting
+	reporter       service.TrafficCycleJobReporter
+	lifecycle      *service.ConfigTrafficCycleLifecycle
+	job            *service.TrafficCycleJob
+	generation     uint64
+	opts           service.TrafficAccountingSampleOptions
+	db             *gorm.DB
+	targetIdentity string
+	restoreProof   *appTrafficRestoreProof
 
 	// Observability for same-package tests of the real CronJob.Start factory
 	// callback; production never exposes or mutates these after start.
@@ -60,11 +74,22 @@ func (a *APP) InjectTrafficCycle(accounting *service.TrafficAccounting, reporter
 	if err != nil {
 		return fmt.Errorf("traffic cycle injection: %w", err)
 	}
+	db := database.GetDB()
+	if db == nil {
+		return errors.New("traffic cycle injection: database is not initialized")
+	}
+	targetIdentity, err := database.UsageBatchTargetIdentity(db)
+	if err != nil {
+		return fmt.Errorf("traffic cycle injection: database target identity: %w", err)
+	}
 	state := &appTrafficCycleState{
-		accounting: accounting,
-		lifecycle:  lifecycle,
-		job:        cycleJob,
-		generation: generation,
+		accounting:     accounting,
+		reporter:       reporter,
+		lifecycle:      lifecycle,
+		job:            cycleJob,
+		generation:     generation,
+		db:             db,
+		targetIdentity: targetIdentity,
 	}
 	trafficAge, err := a.SettingService.GetTrafficAge()
 	if err != nil {
@@ -118,7 +143,7 @@ func (a *APP) buildTrafficRestoreGuard(state *appTrafficCycleState, cronJob *cro
 	if cronJob == nil {
 		return nil, errors.New("cronjob is nil")
 	}
-	return service.NewTrafficRestoreGuard(service.TrafficRestoreGuardConfig{
+	baseGuard, err := service.NewTrafficRestoreGuard(service.TrafficRestoreGuardConfig{
 		Lifecycle:     state.lifecycle,
 		Accounting:    state.accounting,
 		SampleOptions: opts,
@@ -129,6 +154,111 @@ func (a *APP) buildTrafficRestoreGuard(state *appTrafficCycleState, cronJob *cro
 			return cronJob.StopAndWait(ctx)
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	// Observe only the explicit protected restore's successful return. This is
+	// not a generic retry token: RestartApp later requires the fence to show
+	// exactly the next unblocked generation for the same database target and
+	// ledger, with the old core detached, before rebuilding a fresh state.
+	wrapped := func(ctx context.Context, path string, manifest *database.BackupManifest) (database.RestoreResult, error) {
+		result, restoreErr := baseGuard(ctx, path, manifest)
+		if restoreErr == nil {
+			a.mu.Lock()
+			if a.trafficCycle == state {
+				state.restoreProof = &appTrafficRestoreProof{
+					fromGeneration: state.generation,
+					db:             state.db,
+					targetIdentity: state.targetIdentity,
+					accounting:     state.accounting,
+					reporter:       state.reporter,
+					opts:           state.opts,
+				}
+			}
+			a.mu.Unlock()
+		}
+		return result, restoreErr
+	}
+	return wrapped, nil
+}
+
+// promoteProtectedRestoreState consumes an observed protected-restore success
+// only when the actual API switch order has advanced the fence to exactly the
+// next unblocked generation for the same DB target/ledger and the old core is
+// fully detached. It rebuilds a fresh lifecycle/job/cron state so the old
+// tracker/generation can never be reused, and refuses stale/blocked/wrong
+// target/mismatch states so the previous sticky safety block is preserved.
+func (a *APP) promoteProtectedRestoreState(old *appTrafficCycleState) (bool, error) {
+	if old == nil {
+		return false, nil
+	}
+	a.mu.Lock()
+	proof := old.restoreProof
+	a.mu.Unlock()
+	if proof == nil || proof.fromGeneration != old.generation || proof.db != old.db ||
+		proof.targetIdentity != old.targetIdentity || proof.accounting != old.accounting ||
+		a.configService == nil || a.core == nil {
+		return false, nil
+	}
+	generation, ok, _ := service.DatabaseSwitchFence.CaptureGeneration()
+	if !ok || generation != old.generation+1 {
+		return false, nil
+	}
+	db := database.GetDB()
+	if db == nil || db != proof.db {
+		return false, nil
+	}
+	target, err := database.UsageBatchTargetIdentity(db)
+	if err != nil || target != proof.targetIdentity {
+		return false, nil
+	}
+	if a.core.IsRunning() || a.core.GetInstance() != nil {
+		return false, nil
+	}
+	if status, err := proof.accounting.ReconciliationStatus(); err != nil || status.Blocked {
+		return false, nil
+	}
+	lifecycle, err := service.NewConfigTrafficCycleLifecycle(a.configService)
+	if err != nil {
+		return false, err
+	}
+	cycleJob, err := service.NewTrafficCycleJob(proof.accounting, lifecycle, proof.reporter)
+	if err != nil {
+		return false, err
+	}
+	newState := &appTrafficCycleState{
+		accounting:     proof.accounting,
+		reporter:       proof.reporter,
+		lifecycle:      lifecycle,
+		job:            cycleJob,
+		generation:     generation,
+		opts:           proof.opts,
+		db:             db,
+		targetIdentity: target,
+	}
+	newCron := cronjob.NewCronJobWithStatsJobFactory(func(saveTraffic bool, bucketSeconds int64) (cron.Job, error) {
+		statsJob, err := cronjob.NewTrafficCycleStatsJob(saveTraffic, bucketSeconds, cycleJob)
+		if err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		if a.trafficCycle == newState {
+			newState.factoryCalls++
+			newState.statsJob = statsJob
+			newState.enableTraffic = saveTraffic
+			newState.bucketSeconds = bucketSeconds
+		}
+		a.mu.Unlock()
+		return statsJob, nil
+	})
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.trafficCycle != old || old.restoreProof != proof {
+		return false, nil
+	}
+	a.cronJob = newCron
+	a.trafficCycle = newState
+	return true, nil
 }
 
 // beginTrafficCycleStart reserves one shared database-switch slot for the
@@ -221,6 +351,13 @@ func (a *APP) stopCorePhaseWithTrafficCycle(stopCtx context.Context) (bool, erro
 		case service.DatabaseSwitchBusyMessage:
 			return true, fmt.Errorf("database switch in progress: %s", reason)
 		case service.DatabaseSwitchStaleGenerationMessage:
+			promoted, promoteErr := a.promoteProtectedRestoreState(state)
+			if promoteErr != nil {
+				return false, promoteErr
+			}
+			if promoted {
+				return false, nil
+			}
 			return false, fmt.Errorf("database generation is stale: %s", reason)
 		default:
 			return false, fmt.Errorf("database switch fence unavailable: %s", reason)
