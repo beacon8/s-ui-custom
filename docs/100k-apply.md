@@ -627,3 +627,16 @@ func RetryCoreApply() (CoreApplyResult, error)
 
 - 本轮仅保护旧 `ConfigService.Save` 的 `clients` edit/editbulk 受管改名与 del/delbulk 路由/绑定变化；未改 Import/Reapply、ReplaceServers、OutboundService.Save（含绑定 outbound tag 改名）、手工 `auth_user` 规则、API 新批量/单客文件，后续需继续按路由安全审计处理。普通未绑定客户改名若被手工 `auth_user` 路由引用仍不在本轮 GetBindingByClientIDs 判定范围（未解析全量有效路由，以避免本轮禁止的全量解析与误拦）；停核/重建覆盖的同类残留规则与 06 尾量结清仍未完成。
 - 测试使用真实 Import 建绑定、真实 Save/Start 与 VLESS TCP/smux 回环；未跑前端/浏览器、真实外网、其他协议握手与 50k/100k 压测；未改变 05 全核 reload 对旧连接关闭与 06 尾量的既有边界。
+
+## 第十轮补证：拒绝探针、原长流与提交前持锁实证
+
+- 追加提交（起点 `1391e6a811a5524f1d7447e06a18c59ba23c7e00`）：
+  - `ae75ca94b62601b5ef025eca6e02d1e3287ec511` `test(core-apply): harden route rejection probes and guard evidence`
+  - `c24cb6188527e41f9877f6a090f5d67814698544` `refactor(core-apply): remove redundant legacy route refresh branch`（独立提交；删除互斥 clients 分支间无用的 `routeRefreshAdded`，删除响应顺序与重复 `ReloadConfig` 赋值行为不变）
+  - 本文件所在文档提交。
+- **旧凭据拒绝探针不再用 `tryOpenSocks` 的任意错误当拒绝**：新增测试内 `routeGuardCheckRejected` 逐步骤校验：本地 SOCKS 监听必须真实 dial 成功并完成无认证 greeting（回包必须 `05 00`），再发目标 IPv4 CONNECT；本地 dial 失败、greeting 超时/协议错误、写入失败、尾部读取失败等全部作为测试错误失败，绝不当作“旧凭据拒绝”。只有 CONNECT 明确非零拒绝状态或目标连接后非超时 EOF/reset/broken pipe 才算拒绝；若 CONNECT 成功并写出有效流后读到任何字节立即判定旧凭据仍被接受而失败。
+- **同端口同目标同轮成功对照**：`routeGuardAssertRejectedWithControls` 在每次旧凭据拒绝后，立即在同一 inbound 端口与同一 `echoPort` 目标用法定凭据探测并校验标记（`EXIT-RG-A`/`EXIT-RG-B`/`DIRECT-ECHO`）；同时保留原初始 A/B/Bob 探测与状态/审计/版本/pending/业务快照校验。双库 `-race` 真实日志显示旧凭据拒绝证据均为 `non-timeout stream close after target connect: EOF` 或 `connection reset by peer`（无 timeout 充当拒绝）；停核删除后旧 UUID 拒绝为 reset/EOF，重建后同名新 UUID 走 `DIRECT-ECHO`。
+- **负对照**：`TestCoreApplyRouteGuardRejectionProbeNegativeControls` 用有界本地回环验证关闭端口 dial 失败、畸形 greeting 协议错误、以及仅 80ms deadline 的本地 SOCKS 超时均返回 probe error 而 `rejected=false`；日志明确记录 `timeoutErr=... i/o timeout`，证明本地超时不会被误判为旧凭据拒绝。
+- **真实原 Box/长流观察**：改名为在拒绝前建立一条真实持续回环上行的未绑定 Bob 长流（`iv306aStartEcho` 多行回显，经本机 VLESS TCP/smux + DIRECT 路由），并在每次在线受管改名/混合 editbulk/删除/混合 delbulk/lifecycle 忙拒绝前后对同一连接做真实读写（`bob-long-*`），同时断言 `corePtr.GetInstance()` 原 Box 指针未变；改名/删除未重启 Box，Bob 原长流与 fresh Bob 均继续正常。既有 A/B 回环 mock 为单次应答后关闭，无法保持跨拒绝 A 长流；故按任务允许的边界只证明原 Box 未变、Bob 原长流保活及 A/B 法证新连接仍返回原 A/B 标记，不声称验证了 A/B 服务端长流复用。
+- **提交前守卫持锁与 hook 清理**：受控 `coreApplyCommitHook`/panic hook 内直接调用 `lifecycleMu.TryLock()`，确认返回 false（守卫在提交前仍持有 lifecycleMu），并记录原始注入错误经 Save 返回调用者（`errors.Is` 命中）及 panic hook 命中位；失败/panic 后回滚并验证 `lifecycleMu.TryLock()` 可重新获得；`routeGuardSetup` 注册 cleanup 清理 `coreApplyCommitHook`/`coreApplyApplyHook`，即使测试失败也不遗留全局 hook。
+- 验证日志（`tmp/05-apply/`）：`round10_supp_race_dual.log`（SQLite + 私有 PG17 UTF8 socket 禁 TCP `-race`：9 个顶层 PASS，含 7 项 route guard/负对照与 2 项原 V605 回归，0 DATA RACE；保留上述真实拒绝/对照/Bob 原长流/hook 持锁/负对照日志）；`round10_supp_build.log`、`round10_supp_vet.log`、`round10_supp_gofmt.txt`、`round10_supp_diff_check.txt` 均 PASS。临时 PG17 用后停止。未改其他文件或旧测试断言；未证边界仍为 Import/ReplaceServers/绑定 outbound tag、手工规则、新 API 批量与 06 尾量/其他协议，且 A/B 单次 mock 不支持原长流验证。
