@@ -580,6 +580,8 @@ npm run build   # vue-tsc + vite build passed
 
 ## 十四、V6-B2b1：CLI 恢复会话代际刷新与持久恢复意图
 
+> 注：本节记录 `6ffce60` 版实现；第十五节返修收窄了 CLI 会话接口（移除未绑定的独立预检/推进导出）并增强意图句柄身份，涉及接口名、字段与校验差异以第十五节为准。
+
 ### 1. 起点、范围与红灯
 
 - 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `2ca25bc52fd1f4f7b688e60ba3b652c1705d67f7`；未合入任何 SHA。仅改 `main.go`（启动前意图检查）、`cmd/restore.go`、`api/session_state.go`（窄 CLI 接口）、新增 `service/database_restore_intent.go`、各自新增专属测试与本文件；未改 `database/`、其他 CLI、HTTP 切换、旧测试、后台 cron/订阅/核心/计费、前端/版本，未 push/发布。
@@ -634,3 +636,53 @@ npm run build   # vue-tsc + vite build passed
   - `full-affected-packages-verbose.log`：`SUI_TEST_PG_DSN=... SUI_SCHEMA_FIXTURE_DIR=... go test ./service ./cmd ./api . -count=1 -v`（umask 077）→ exit 0，**372 PASS / 0 FAIL / 5 SKIP**；5 个跳过均为既有规模门控（`TestClientPageScaleSynthetic`、`TestClientBatchScaleSynthetic`、`TestClientExportScaleRealRows`、`TestOnlineAggregationScale`、`TestScaleSeedAndQueries`），无新增跳过。
   - `race-v6b2b1.log`：`go test -race ./service ./cmd ./api . -run 'TestRestoreIntent|TestCLIRestoreSessionStateValidationAndAdvance|TestV6B2b1|TestRunAppBlocksPendingRestoreIntentBeforeInitDB|TestV6B2a' -count=1 -v`（双库+fixtures，umask 077）→ exit 0，24 PASS / 0 FAIL / 0 SKIP。
   - `vet.log`、`build.log`、`build-linux-amd64.log`、`build-linux-386.log`、`build-linux-file.log`、`diff-check.log`：`go vet ./api ./service ./cmd .`、`go build ./api/... ./service/... ./cmd/... .`、`GOOS=linux GOARCH=amd64|386 CGO_ENABLED=0 go build .` 均通过（两个静态 x86 ELF）、`git diff --check` 通过。
+
+
+## 十五、V6-B2b1 返修：CLI 会话预检绑定与恢复意图句柄身份
+
+### 1. 起点、范围与红灯
+
+- 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `fe83adacf6d11cf4d453fadc7fa06db31ecb7c51`；未合入任何 SHA。本轮仅改 `api/session_state.go`、`cmd/restore.go`、`service/database_restore_intent.go`、`api/session_state_cli_test.go`（仅接口适配，保留全部原断言）、本阶段新增 `api/session_state_cli_binding_test.go`/`cmd/restore_session_binding_cli_test.go`/`service/database_restore_intent_identity_test.go` 与本文件；未改 `database/`、其他 CLI、`main.go`、HTTP 切换语义、后台/核心/计费、前端、版本；未推送/发布/操作现场、2095、真实凭据或其他树。
+- 已读规划与证据：`/Users/yuzai/Tools/ip_api/s-ui-custom-100k-parallel/{README.md,v6b2-cli-intent.md,v6-restore-auth-coherence.md}` 与 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-dbadmin-review-fe83ada/independent-real-pg.log`（真实 PG17 面板+CLI 正常恢复 1→2、旧 Cookie 401、新登录 200；预检后受控屏障内把合法同密钥 generation=2 文件原子换回 generation=1 时旧版仍 rc=0、DB 已恢复、intent 消失、磁盘回到预检 2、重启旧第 2 代 Cookie bootstrap 仍 200）。
+- 修复前先保留精确红灯（`tmp/v6b2c-evidence/`，真实 CLI 子进程 SQLite+PG，临时私有资源；红色测试使用真实 `afterCLIRestoreCommittedHook` 受控屏障在 Commit 后/代际推进前原子换入合法状态，无固定等待）：
+  - `red-cli-session-binding-dual.log`：
+    1. 合成合法 generation=2 会话状态并真实登录持有第 2 代 Cookie；确认/恢复预检成功并写 intent 后，屏障把 `.s-ui-session/state.json` 原子换回同 auth/enc key 的合法 generation=1 副本。旧版 CLI rc=0、`restore completed`、marker 已恢复、无 committed 失败提示、intent 被清空、状态文件逐字变回预检 generation=2 字节；重开 HTTP router 后旧第 2 代 Cookie bootstrap 仍 HTTP 200；重复 CLI 仍成功并再次写 DB/新建安全备份。
+    2. 更高代（同 key 2→3/预检 2 后出现 3）、同代换 auth/enc key、预检存在后文件/目录被删、预检缺失后出现合法状态/空目录/原空目录内出现状态：旧版均继续成功并按当前盘上状态递增/覆盖/重建，未保留变化原件或意图。
+    3. generation=`math.MaxUint64` 时旧版预检未拒绝，已写 intent、恢复并改写 DB、生成安全备份，直到推进溢出才报 committed failure。
+  - `red-service-intent-identity.log`：旧版 `Clear` 可删除“语义相同但字节重写（缩进/字段重排）”的标记；`Begin` 载荷缺少每标记唯一身份；意图目录存在无关文件时旧版先删掉 `intent.json` 再因目录非空报错。
+
+### 2. CLI 会话预检→收尾绑定（`api/session_state.go`、`cmd/restore.go`）
+
+- 收窄接口：移除未绑定的 `ValidatePanelSessionStateForCLIRestore()` 与 `AdvancePanelSessionGenerationForCLIRestore()` 正式导出；改为 `PrepareCLIRestoreSessionState() (*CLIRestoreSessionState, error)` 与 `(*CLIRestoreSessionState).AdvanceAfterRestoreCommit() error`。CLI 不再存在独立预检后无绑定推进的调用路径。
+- 预检（锁内、只读、无副作用）复用既有只读校验/解析：通过 `inspectCLISessionStateDisk`（同一 `panelSessionEntryForCurrentFolder` + `readPanelSessionStateFile`）记录当前绝对安装目录、父目录是否存在、`.s-ui-session` 目录是否存在、state 文件是否存在；存在时记录 version、generation、authKey、encKey（原始字节只在 api 包不透明绑定的未导出字段内，不序列化到意图、不返回/打印；`String`/`GoString` 固定文本，错误均为固定文案，不含 key/digest/Cookie/路径）。
+  - 缺失状态（无目录或合法目录但无 state 文件）允许并绑定为缺失事实，不创建任何文件。
+  - 已知损坏/权限/属主/符号链接/FIFO/父目录/安装不可读状态继续 fail closed 并保留原件。
+  - 已有状态 generation 已达 `uint64` 上限（`math.MaxUint64`）时预检直接拒绝，输出固定 `panel session state generation is at its maximum and cannot be advanced; restore aborted before writing`，发生在 `BeginRestoreIntent`/`InitDB`/安全备份之前，不会明知无法推进仍提交。
+- 收尾（`AdvanceAfterRestoreCommit`，绑定单次成功使用）：
+  - 校验当前安装绝对目录仍与预检绑定一致；只读重读当前盘上快照，要求目录/文件存在性、version、authKey、encKey、generation 与预检绑定逐项一致；任何合法但变化（回退 generation、更高 generation、同代换任一 key、版本变化、存在→缺失、缺失→出现/空目录出现/消失、替换为符号链接/FIFO/异常权限、安装目录变更）都 fail closed：不覆盖、不回退、不自行修复、不重建目录/文件，不采纳中途出现的合法状态为新基线。
+  - 原存在分支先只读确认一致，再把预检绑定快照作为基线与密钥注入既有缓存 entry 并调用抽出的既有原子写入器 `advanceLoadedPanelSessionEntryLocked`（复用原 `ensurePanelSessionDirectory`/`readPanelSessionStateFile`/临时文件 0600+fsync+rename+目录 fsync 逻辑），恰好推进一次 generation；写入前原有完整 key/generation 复验仍生效。
+  - 原缺失分支要求绑定中的缺失事实未变后，才经既有 `ensurePanelSessionDirectory` 与抽出的严格 `writeNewPanelSessionStateFile`（`O_CREATE|O_EXCL`，若中途出现文件返回 `os.ErrExist` 而不读取/采纳）首次创建，再经同一原子写入器推进一次；不存在→缺失不会默默重建。原 `createPanelSessionState` 继续复用严格 helper，并保留 HTTP 正常并发加载时“已存在则读取”的既有语义。
+- `cmd/restore.go`：确认后的锁内顺序仍为 离线锁→维护锁→意图检查→复验预览→`PrepareCLIRestoreSessionState`（只读绑定）→`BeginRestoreIntent`→`InitDB`→二次指纹/测试接缝→`RestoreBackupConfirmed`→`afterCLIRestoreCommittedHook`→`sessionState.AdvanceAfterRestoreCommit()`→`intent.Clear()`。绑定在首次预检失败或溢出时不写意图、不初始化/替换 DB、不创建安全备份；busy、确定回滚、普通重启原语义不变。
+- 已提交后绑定推进失败：仍由既有固定 `restore committed, but finalization failed (panel session generation update failed); manual verification is required and the panel remains blocked; do not retry` + 安全备份路径非零输出；不推进/清除意图，保留错误状态原件；重开面板（`main.runApp` 既有 `CheckPendingRestoreIntent` 检查）与再次 CLI（`CheckPendingRestoreIntent` 在复验/`InitDB` 前）均被阻断；真实 CLI 子进程双库验证已提交失败后重复恢复不改 DB/不新建安全备份/意图字节不变。
+- 正常路径：合成已有 generation=2 状态正常恢复后真实推进到 3，重开 HTTP router 旧第 2 代 Cookie 被拒、新登录 Cookie 不同且能读恢复 marker；缺失状态首次创建仍成功（`Prepare` 不创建、`Advance` 创建 0700/0600 并有效推进）；上一轮真实 PG17 恢复 1→2/旧 Cookie 401/新登录 200 作为回归保留。仅绑定预检→收尾，不宣称能抵抗持有宿主权限的持续恶意篡改；HTTP 切换/其他入口不走此绑定。
+
+### 3. 恢复意图句柄一次性身份与精确字节（`service/database_restore_intent.go`）
+
+- `restoreIntentState` 增加 `intentId`（每次 `BeginRestoreIntent` 用 `crypto/rand` 16 字节生成 32 位小写 hex 不透明一次性标识，不是秒级时间或备份摘要；无密钥/凭据/Cookie/DSN/路径）；严格解码要求 32 位小写 hex，旧版缺少 `intentId` 的残留意图按 `ErrRestoreIntentUnavailable` fail closed，仍阻断面板与重复 CLI（不自动删除/不当作可清标记）。
+- `RestoreIntent` 句柄额外保留本次写入的精确原始字节 `raw`；`Clear` 重新 `inspectRestoreIntent` 后要求目录/文件路径、完整解码状态（含 version/operation/backupSha256/intentId/createdAtUnix）与精确 `raw` 字节全部与创建时一致，再检查 `.s-ui-restore` 目录当前恰好只包含 `intent.json` 一个条目；之后才按原顺序删文件→同步目录→删目录→同步父目录。
+- 因此：旧句柄在标记清除后即使同一秒、同指纹再 `Begin` 的新标记上也因 `intentId`/`raw` 不同而拒绝清除；新标记内容被语义等价重写（缩进/字段顺序变化）因精确字节不等拒绝并保留；重复 `Clear` 因标记不存在失败；目录存在无关文件时在删除任何内容前拒绝，保留 `intent.json` 与无关文件。未决/损坏/异常目录/未知结果阻断与父目录同步失败保守残留逻辑保持，不增加强制清除/年龄过期/手工删除指引。
+
+### 4. 测试与证据（umask 077、临时 SQLite、PG17 私有 Unix socket 禁 TCP）
+
+- 资源：PG 临时集群 `/tmp/sui-dbadmin-pg-*` 以 `-h ''`/`listen_addresses=''` 仅私有 Unix socket（`?host=...` DSN）、无 TCP，回环临时端口仅用于测试面板 HTTP 子进程，运行后停止删除；原件全部合成在本树临时目录，未接触现场/2095/真实凭据/其他树/main。
+- 红灯（修复前运行，`tmp/v6b2c-evidence/`）：
+  - `red-cli-session-binding-dual.log`：真实 CLI 子进程双库失败：回退换入 generation=1 版旧状态后 rc=0/状态覆盖回预检 2/无意图/旧第 2 代 Cookie 仍 200/重复 CLI 再次写库；7 类合法但变化/存在性变化 case 双库均错误成功或覆盖/重建；溢出 case 双库已提交并写 DB/安全备份/意图。
+  - `red-service-intent-identity.log`：语义重写被清除、缺一次性身份、无关文件时先删标记。
+- 绿灯（修复后）：
+  - `green-cli-session-binding-dual.log`：`SUI_TEST_PG_DSN=... go test ./cmd -run '^TestV6B2cCLIRestore(NormalGenerationAndRelogin|BindingRollbackSwapFailClosed|SessionBindingMismatchCases|GenerationOverflowRejectedBeforeWrite)$' -count=1 -v`（umask 077）→ 双库全部 PASS；覆盖正常 2→3/旧 Cookie 拒/新登录可读恢复数据、回退 2→1 已提交失败保留 gen1 原件+意图+安全备份+重复 CLI 阻断+重开 router 旧第 2 代 Cookie 拒绝、higher/changed-key/removed-file/removed-dir/appeared-state/appeared-empty-dir/existing-empty-dir-appeared 双库 committed failure/状态精确保留/意图保留/重试在 InitDB 前拒绝、溢出双库写前拒绝且无 DB/安全备份/意图/状态变化。
+  - `green-service-intent-identity.log`：意图旧句柄/重复清除/新标记/语义重写/无关文件全部 PASS，同时原有全部 `TestRestoreIntent*` 回归 PASS。
+  - `green-api-session-binding.log`：`TestCLIRestoreSessionStateValidationAndAdvance`（适配后保留全部原断言）+ 新增 `TestCLIRestoreSessionBinding*` → 全 PASS；覆盖已有/缺失绑定推进一次或首次创建、二次复用/绑定点失败、generation 回退/更高/换 auth 或 enc key/非法版本/删除文件或目录/符号链接/FIFO/权限/安装目录变化/缺失目录出现状态或空目录/原空目录出现状态或目录删除/溢出预检/句柄格式化不泄露 key。
+  - `full-affected-packages-verbose.log`：`SUI_TEST_PG_DSN=... SUI_SCHEMA_FIXTURE_DIR=... go test ./service ./cmd ./api . -count=1 -v`（umask 077）→ exit 0，**386 PASS / 0 FAIL / 5 SKIP**；5 个跳过均为既有规模门控（`TestClientPageScaleSynthetic`、`TestClientBatchScaleSynthetic`、`TestClientExportScaleRealRows`、`TestOnlineAggregationScale`、`TestScaleSeedAndQueries`），无新增跳过；含上一轮 B2a/B2b1、B1 HTTP 切换/会话测试与旧 CLI 失败分类回归。
+  - `race-v6b2c-b1-binding.log`：`go test -race ./service ./cmd ./api . -run 'TestV6BCoherence|TestV6BSessionState|TestCLIRestoreSession|TestRestoreIntent|TestV6B2c|TestRunAppBlocksPendingRestoreIntentBeforeInitDB|TestV6B2a' -count=1 -v`（双库+fixtures，umask 077）→ exit 0，**39 PASS / 0 FAIL / 0 SKIP**。
+  - `vet.log`、`build.log`、`build-linux-amd64.log`、`build-linux-386.log`、`build-linux-file.log`、`diff-check.log`：`go vet ./api ./service ./cmd .`、`go build ./api/... ./service/... ./cmd/... .`、`GOOS=linux GOARCH=amd64|386 CGO_ENABLED=0 go build .` 均通过（两个静态 x86 ELF）、`git diff --check` 通过。
+- 边界：本轮仅收口 CLI 预检→代际推进绑定与恢复意图句柄身份；不宣称抵抗持有宿主权限的持续恶意篡改，不改变 HTTP 切换/旧 B1 语义、其他 CLI、后台/核心/订阅/计费、HTTP restore/importdb、原始 ImportDB WAL/fallback；运营清理/恢复流程仍未实现（继续保留材料并另行派单）；旧版无 `intentId` 的意图仍按异常 fail closed 阻断。
