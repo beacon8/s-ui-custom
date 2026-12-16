@@ -18,6 +18,7 @@ import (
 
 	"github.com/alireza0/s-ui/api"
 	"github.com/alireza0/s-ui/config"
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/middleware"
 	"github.com/alireza0/s-ui/network"
@@ -62,6 +63,8 @@ type Server struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	settingService service.SettingService
+
+	trafficRestoreGuard func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error)
 }
 
 func NewServer() *Server {
@@ -70,6 +73,18 @@ func NewServer() *Server {
 		ctx:    ctx,
 		cancel: cancel,
 	}
+}
+
+// SetTrafficRestoreGuard configures the explicit protected restore mode before
+// the server starts. The same holder-supplied callback is passed to both the
+// cookie and token API handlers. Nil keeps the legacy unprotected behavior.
+func (s *Server) SetTrafficRestoreGuard(guard func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.trafficRestoreGuard = guard
+	s.mu.Unlock()
 }
 
 func (s *Server) initRouter() (*gin.Engine, error) {
@@ -167,13 +182,16 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	engine.StaticFS(assetsBasePath, http.FS(assetsFS))
 
 	group_apiv2 := engine.Group(base_url + "apiv2")
-	apiv2 := api.NewAPIv2Handler(group_apiv2)
+	s.mu.Lock()
+	guard := s.trafficRestoreGuard
+	s.mu.Unlock()
+	apiv2 := api.NewAPIv2Handler(group_apiv2, guard)
 
 	// Only the cookie-authenticated group. apiv2 authenticates with a Token
 	// header, which a cross-site page cannot set without the panel answering a
 	// CORS preflight it never answers.
 	group_api := engine.Group(base_url+"api", middleware.SameOrigin())
-	api.NewAPIHandler(group_api, apiv2)
+	api.NewAPIHandler(group_api, apiv2, guard)
 
 	// Serve index.html as the entry point
 	// Handle all other routes by serving index.html

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -22,6 +23,10 @@ import (
 )
 
 type ApiService struct {
+	// trafficRestoreGuard enables the explicit protected restore mode when set
+	// by the holder through web.Server before startup. Nil keeps legacy paths.
+	trafficRestoreGuard func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error)
+
 	service.SettingService
 	service.UserService
 	service.ConfigService
@@ -531,6 +536,10 @@ func (a *ApiService) SubConvert(c *gin.Context) {
 }
 
 func (a *ApiService) ImportDb(c *gin.Context) {
+	if a.trafficRestoreGuard != nil {
+		jsonMsg(c, "", common.NewError("raw database import is disabled while protected traffic accounting restore mode is enabled"))
+		return
+	}
 	if _, ok := requireDatabaseAdmin(c); !ok {
 		return
 	}

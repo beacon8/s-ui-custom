@@ -29,3 +29,28 @@
 
 - 未覆盖：CLI 跨进程停服、真实核心停核与旧账结清、跨进程维护锁、app 重启的 SIGHUP 实测、前端/浏览器、真实外部网络、容量压测；未跑全仓整包、Linux 安装或前端构建。本线只证明进程内 cron 准入与代际拒绝，不声称已完成核心停核或真实旧账结清。
 - 回退：撤销本分支本地提交即可；无数据库 schema/数据迁移改动。
+
+## 06 受保护恢复路径（显式入口）
+
+- 新增 `service/restore_traffic.go:RestoreTrafficProtectedBackupConfirmed`，在调用方已持有上层切库独占、停调度并停核结清后显式使用；未接入默认 API/importdb/生产者，不改变已有 `RestoreBackupConfirmed` 行为。
+- 持有既有记账锁顺序 `trafficAccountingResetMu -> opMu -> spool flock`（与 Sample/Settle/reset 一致，不引入反向锁）期间，只读校验账本：拒绝缺失账本、未绑定目标、已隔离/待对账、待处理或不明 spool 文件；要求账本目标身份与实际数据库 `UsageBatchTargetIdentity` 一致，并逐受管实例核对水位/摘要/退役状态，缺失、倒退、摘要冲突、身份不符及无 pending 证据的超前水位均拒绝，不清账、不重放、不改变账本文件。
+- 通过 `database.RestoreBackupConfirmedWithVerify` 复用 `restoreBackupInTransactionOnDB` 的 `PreSwitchVerify / AfterSafetyVerify / Verify` 回调：写入安全备份后再次核对当前库，恢复事务内替换表后、提交前核对恢复后的 checkpoint 集合与切换前快照及账本一致；任何校验失败回滚原库（含 PG 事务性序列重置），保留可检视的安全备份。默认 `RestoreBackup`/`RestoreBackupConfirmed` 调用回调为空，行为不变。
+- 定向验证：`go test -race ./service -run 'TestTrafficProtectedRestore' -count=1 -v`（SQLite + PG17 私有 socket）通过，日志 `/tmp/sui-fence-protected-restore-race.log`。覆盖旧备份拒绝且原库/账本不变与序列回滚后可用、新鲜一致备份通过、残余 pending 拒绝且账本与 pending 文件不变、隔离/对账阻断、目标身份不符与未绑定账本、退役状态/摘要冲突、缺失账本不静默创建；默认恢复回归 `go test -race ./database -run 'TestRestoreBackupConfirmed|TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback'` 与既有 traffic restore 测试在 SQLite + PG 通过（日志 `/tmp/sui-fence-default-restore-race.log`、`/tmp/sui-fence-existing-traffic-restore-race.log`）。
+- 边界：原始 importdb、API 恢复接线、调用方真实停核/结清与跨进程停服不在本提交；PG 测试验证事务回滚后的序列与旧库可用，不代表跨进程崩溃恢复；未跑全仓整包、前端、Linux 安装或容量压测。回退撤销该本地提交即可，无 schema/账本格式/默认行为改动。
+
+## 03D 显式计费模式下受保护恢复 API 闭环
+
+- 合并固定点：本树从 `f73234fdd0775ef63bfb9b9baf147d3cb54a28f3` 以 `--no-ff --no-edit` 合入 `be1a8c4d788f430c2d7b903f1630a48993517301`，另一侧唯一祖先 `187d05c`；预测树 `e5effb588a93fcd8ce9e60d6a7a9f06ec4c4e4e6` 已核对。
+- `web/web.go` 新增启动前 `Server.SetTrafficRestoreGuard(func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error))`，由同一持有者配置并原样传给 Cookie `/api` 与 Token `/apiv2` 两路；构造器以可选参数注入，默认/旧测试调用保持无 guard。
+- `api/restore.go:RestoreConfirm` 仍先做既有管理员权限、预览指纹/manifest/兼容重验，并在既有切库独占内调用注入 guard；guard 不再次获取独占，不停止自身 HTTP 服务。guard 成功才走既有失效/鉴权刷新/重启与隔离流程；guard 失败映射为固定安全消息（不泄露 spool/账本路径或内部细节），迁移提交不确定仍沿用原 `IsMigrationCommitUncertain` 隔离分支。
+- `api/apiService.go:ImportDb` 在显式 guard 启用时于任何鉴权查库/表单读取前拒绝原始导入（`raw database import is disabled while protected traffic accounting restore mode is enabled`），不触库；guard 为 nil 时旧行为不变。
+- `service/restore_traffic.go:NewTrafficRestoreGuard` 提供持有者工厂：必须注入调度停止确认回调；每次先确认调度已停止，核心运行中调用真实 `ConfigTrafficCycleLifecycle.StopCoreAndSettle` 并要求 `Stopped && Succeeded` 且旧核脱离，随后在既有 `lifecycleMu` 下阻止新启动/重启/应用并复核数据库句柄/目标身份/无未清停核标记，再调用 `RestoreTrafficProtectedBackupConfirmed`；核心已停止时只有在同一 guard 已成功完成同目标、同账本停核结清后才继续，否则拒绝。
+- 定向验证（SQLite + PG17 私有 socket 禁 TCP，`GOPROXY=off`，`-race -count=1 -v`）：日志 `/tmp/sui-fence-api-traffic-guard-race.log`。覆盖真实 `StopCoreAndSettle` 无流量空尾批推进 checkpoint 导致停核前旧备份被拒（打印 `TRAFFIC_RESTORE_EMPTY_TAIL_REJECTED before_batch/after_batch/core_stopped`，未跳过检查）、结清后新鲜备份经 Cookie 恢复成功、旧备份在 Token 路仍被拒、残余真实 pending 拒绝且 checkpoint 不变、另一未确认停核 guard 拒绝不降级、原始 importdb 拒绝且 DB 查询为 0、配置缺失与含路径错误的安全映射；既有无 guard 恢复/导入回归 `TestRestoreFenceExclusiveSectionRejectsOldAndNewAPI`、`TestImportDBSwitchInvalidatesSelectionsAndPreviews` 双库通过。
+- 边界：仅完成持有者配置/API 回调闭环，未改 `app` 生产启动接线、默认生产行为、数据库/账本/结清算法、HTTP 协议或全局开关；无实际 APP 闭环证据，不能宣称生产已启用显式计费模式。未跑全仓整包、前端、Linux 安装或容量压测；回退撤销本提交（及合并提交）即可，无 schema/账本格式改动。
+
+## 03D 停核成功但结清失败的同账本安全重试修复
+
+- 修复 `service/restore_traffic.go:NewTrafficRestoreGuard` 的 stopped 分支：首次 `StopCoreAndSettle` 返回 `Stopped=true/Succeeded=false` 时旧核已脱离但待结标记保留，下一次 guard 不再被未清标记永久拒绝；只有待结标记确认 `stopConfirmed=true`、原 `ConfigTrafficCycleLifecycle` 持有者、同一 `*TrafficAccounting` 账本、同一数据库句柄与原目标身份，且核心已脱离时，才调用同一 `StopCoreAndSettle` 重试最终结清（沿用其不重复停核、不重复扣、无凭据/未确认停核/错代/错账本/未证 UDP 继续阻断的保证），成功后不自动清标记而是由原结清路径正常清除。
+- 同时收紧已成功 `settled` 状态绑定：活跃新核心代际开始时先作废旧 settled 证明，成功结清绑定当前 `corePtr`/DB/目标/账本；核心已停止时必须匹配这些绑定且无待结标记，旧成功状态不能绕过新代核验。HTTP 内不重启核心/服务，错误仍映射为安全固定消息。
+- 定向验证：`go test -race ./api -run 'TestTrafficRestoreAPIGuardRetriesConfirmedStopSettlementFailure|TestTrafficRestoreAPIExplicitGuardEmptyTailFreshBackupAndImportReject|TestRestoreFenceSubscriptionRoutesRejectDuringSwitchAndReauthAfterSuccess' -count=1 -v` SQLite + PG17 私有 socket 通过（日志 `/tmp/sui-fence-retry-race.log`）。新增用例用真实 `StopCoreAndSettle` + 临时 DB trigger 注入首次最终结清失败：确认停核并脱离、结清回滚且 checkpoint 不变、待结标记保留；移除故障后同 guard 同账本第二次请求完成结清重试并拒绝停核前旧备份（checkpoint `001→003`、无重复停核/重复扣、核心仍停止），随后结清后新鲜备份恢复成功且 checkpoint 不再推进。
+- 旧备份被拒后的服务恢复方式：调度保持停止、核心保持脱离（guard 内部 lifecycleMu 阻断新启动/重启/应用，旧代标记与阻断未被清除）；运维按既有恢复流程重新创建包含最新 checkpoint 的新鲜备份或手动核对后再走受保护恢复；确认恢复成功后由现有面板 SIGHUP/重启流程启动服务，不在 HTTP 恢复请求内重启。仍不覆盖未确认停核、未证 UDP、跨进程或真实 APP 启动接线；无 schema/账本/生命周期/APP/web/cron 改动。
