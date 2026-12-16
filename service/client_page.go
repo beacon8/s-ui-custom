@@ -44,12 +44,14 @@ type ClientPageFilter struct {
 }
 
 type ClientPageRequest struct {
-	Limit  int
-	Page   int
-	Cursor string
-	Sort   string
-	Order  string
-	Filter ClientPageFilter
+	Limit           int
+	Page            int
+	Cursor          string
+	Sort            string
+	Order           string
+	Filter          ClientPageFilter
+	RuntimeSnapshot string
+	Actor           string
 }
 
 type ClientRuntime struct {
@@ -119,11 +121,12 @@ type ClientListRow struct {
 }
 
 type ClientPageResponse struct {
-	Items      []ClientListRow      `json:"items"`
-	Total      int64                `json:"total"`
-	NextCursor string               `json:"nextCursor"`
-	SampledAt  int64                `json:"sampledAt"`
-	Counts     ClientOverviewCounts `json:"counts"`
+	Items           []ClientListRow      `json:"items"`
+	Total           int64                `json:"total"`
+	NextCursor      string               `json:"nextCursor"`
+	SampledAt       int64                `json:"sampledAt"`
+	RuntimeSnapshot string               `json:"runtimeSnapshot,omitempty"`
+	Counts          ClientOverviewCounts `json:"counts"`
 }
 
 type ClientBootstrap struct {
@@ -484,9 +487,6 @@ func (s *ClientResourceService) ClientPage(req ClientPageRequest) (*ClientPageRe
 	if ce != nil {
 		return nil, ce
 	}
-	if filter.State == "online" {
-		return nil, clientFieldErr("DEPENDENCY_UNAVAILABLE", "state", "online filtering requires the session index (09), which is not connected on this branch")
-	}
 	limit := req.Limit
 	if limit == 0 {
 		limit = clientPageDefaultLimit
@@ -501,6 +501,12 @@ func (s *ClientResourceService) ClientPage(req ClientPageRequest) (*ClientPageRe
 	order := strings.ToLower(strings.TrimSpace(req.Order))
 	if order == "" {
 		order = "asc"
+	}
+	if filter.State == "online" || isClientRuntimeSort(sort) {
+		return s.clientRuntimePage(db, req, filter, sort, order, limit)
+	}
+	if req.RuntimeSnapshot != "" {
+		return nil, clientRuntimeSnapshotStale()
 	}
 	spec, ce := clientPageSortSpec(db, sort, order)
 	if ce != nil {
@@ -628,11 +634,18 @@ func (s *ClientResourceService) clientPageQueryWithFilter(db *gorm.DB, req Clien
 }
 
 func projectClientRows(db *gorm.DB, dbRows []clientPageDBRow, nowMs int64) ([]ClientListRow, map[uint]*ClientRuntime, int64, *ClientResourceError) {
-	ids := make([]uint, 0, len(dbRows))
 	names := make([]clientRuntimeTarget, 0, len(dbRows))
 	for _, r := range dbRows {
-		ids = append(ids, r.Id)
 		names = append(names, clientRuntimeTarget{ID: r.Id, Name: r.Name})
+	}
+	runtimeMap, sampledAt := sampleClientRuntime(names, nowMs)
+	return projectClientRowsUsing(db, dbRows, runtimeMap, sampledAt, nowMs)
+}
+
+func projectClientRowsUsing(db *gorm.DB, dbRows []clientPageDBRow, runtimeMap map[uint]*ClientRuntime, sampledAt, nowMs int64) ([]ClientListRow, map[uint]*ClientRuntime, int64, *ClientResourceError) {
+	ids := make([]uint, 0, len(dbRows))
+	for _, r := range dbRows {
+		ids = append(ids, r.Id)
 	}
 	inbounds, err := loadClientInboundIDs(db, ids)
 	if err != nil {
@@ -655,7 +668,6 @@ func projectClientRows(db *gorm.DB, dbRows []clientPageDBRow, nowMs int64) ([]Cl
 		clientsForRuntime[i] = model.Client{Id: r.Id, Name: r.Name, DownMbps: r.DownMbps}
 	}
 	enrichClientRuntime(clientsForRuntime)
-	runtimeMap, sampledAt := sampleClientRuntime(names, nowMs)
 
 	out := make([]ClientListRow, 0, len(dbRows))
 	for i, r := range dbRows {

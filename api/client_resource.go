@@ -109,9 +109,11 @@ func (h *clientResourceAPI) options(c *gin.Context) {
 
 func (h *clientResourceAPI) page(c *gin.Context) {
 	req := service.ClientPageRequest{
-		Sort:   c.Query("sort"),
-		Order:  c.Query("order"),
-		Cursor: c.Query("cursor"),
+		Sort:            c.Query("sort"),
+		Order:           c.Query("order"),
+		Cursor:          c.Query("cursor"),
+		RuntimeSnapshot: clientRuntimeSnapshotQuery(c),
+		Actor:           h.actor(c),
 		Filter: service.ClientPageFilter{
 			Q:     c.Query("q"),
 			Match: c.Query("match"),
