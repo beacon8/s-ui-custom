@@ -236,6 +236,7 @@ type Session struct {
 	ipKey          netip.Prefix
 	listElem       *list.Element
 	clientListElem *list.Element
+	trafficDrain   trafficDrainCandidate
 }
 
 // SessionInfo is the snapshot handed to the API; the live atomics stay inside.
@@ -391,6 +392,9 @@ type SessionTracker struct {
 	// nextID only has to be unique among live sessions, so it is a counter
 	// rather than a UUID: this runs on every connection.
 	nextID uint64
+	// trafficDrain is the per-tracker admission/completion gate. It is inert
+	// until SealTrafficDrain is called; guarded by access.
+	trafficDrain trafficDrainState
 }
 
 func NewSessionTracker() *SessionTracker {
@@ -1127,6 +1131,11 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 
 	t.access.Lock()
 	defer t.access.Unlock()
+	if t.trafficDrain.sealed {
+		t.trafficDrain.rejected++
+		t.notifyTrafficDrainLocked()
+		return nil, nil, nil
+	}
 	// Re-check under the tracker lock: retirement happens before the revoke
 	// scan, so either this rejects now or the revoke scan sees the session.
 	if hasPrincipal && !principal.AuthValidForInbound(metadata.Inbound) {
@@ -1233,6 +1242,7 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 		index[session.ID] = session
 	}
 	t.trackIPLocked(session)
+	t.registerTrafficDrainCandidateLocked(session, network)
 	return session, readCounter, writeCounter
 }
 
@@ -1289,6 +1299,7 @@ func (t *SessionTracker) leave(session *Session) {
 	t.access.Lock()
 	defer t.access.Unlock()
 	t.removeSessionLocked(session)
+	t.leaveTrafficDrainCandidateLocked(session)
 }
 
 // cachedStreamConn owns the initial sniff buffers detached from one or more
@@ -1703,6 +1714,9 @@ func (c *cachedPacketConn) UpstreamReader() any {
 func (t *SessionTracker) attachSessionCloser(session *Session, closer io.Closer) bool {
 	t.access.Lock()
 	defer t.access.Unlock()
+	if t.trafficDrain.sealed {
+		return false
+	}
 	current, ok := t.sessions[session.ID]
 	if !ok || current != session {
 		return false
@@ -1715,6 +1729,9 @@ func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, me
 	session, readCounter, writeCounter := t.newSessionWithContext(ctx, metadata, matchedRule, matchOutbound, N.NetworkTCP)
 	if session == nil {
 		_ = conn.Close()
+		if t.trafficDrainIsSealed() {
+			return &trafficDrainRejectedConn{Conn: conn, tracker: t}
+		}
 		return conn
 	}
 	retargetCachedStreamBuffers(conn)
@@ -1735,6 +1752,7 @@ func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, me
 		cancel:       cancel,
 	}
 	if !t.attachSessionCloser(session, tracked) {
+		t.rejectUnhandedTrafficDrainCandidate(session)
 		_ = tracked.Close()
 	}
 	return tracked
@@ -1744,6 +1762,9 @@ func (t *SessionTracker) RoutedPacketConnection(ctx context.Context, conn N.Pack
 	session, readCounter, writeCounter := t.newSessionWithContext(ctx, metadata, matchedRule, matchOutbound, N.NetworkUDP)
 	if session == nil {
 		_ = conn.Close()
+		if t.trafficDrainIsSealed() {
+			return &trafficDrainRejectedPacketConn{PacketConn: conn, tracker: t}
+		}
 		return conn
 	}
 	retargetCachedPacketBuffers(conn)
@@ -1761,6 +1782,7 @@ func (t *SessionTracker) RoutedPacketConnection(ctx context.Context, conn N.Pack
 		cancel:     cancel,
 	}
 	if !t.attachSessionCloser(session, tracked) {
+		t.rejectUnhandedTrafficDrainCandidate(session)
 		_ = tracked.Close()
 	}
 	return tracked
