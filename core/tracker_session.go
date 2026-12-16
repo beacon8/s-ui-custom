@@ -2282,6 +2282,28 @@ func (t *SessionTracker) ClientRuntimeSummarySnapshot(clientIDs []uint64, target
 	return t.clientRuntimeSnapshot(clientIDs, targetNames, false)
 }
 
+func unmanagedCounterPending(counter Counter, acked userTrafficTotal, useAck bool) bool {
+	up, down := counter.read.Load(), counter.write.Load()
+	if !useAck {
+		return up > 0 || down > 0
+	}
+	return up > acked.up || down > acked.down
+}
+
+// unmanagedSourcePendingLocked compares each source independently, per
+// direction, against its own watermark (or zero on the first period). It must
+// never sum the two int64 buckets or the two ACK watermarks: max-value sources
+// that are individually valid would otherwise overflow and hide pending bytes.
+func (t *SessionTracker) unmanagedSourcePendingLocked(name string, useAck bool) bool {
+	if counter, ok := t.unmanaged[name]; ok && unmanagedCounterPending(counter, t.unmanagedAcked[name], useAck) {
+		return true
+	}
+	if counter, ok := t.users[name]; ok && unmanagedCounterPending(counter, t.userAcked[name], useAck) {
+		return true
+	}
+	return false
+}
+
 func (t *SessionTracker) hasUnmanagedSameNameActivityLocked(name string) bool {
 	if name == "" {
 		return false
@@ -2290,26 +2312,16 @@ func (t *SessionTracker) hasUnmanagedSameNameActivityLocked(name string) bool {
 		return true
 	}
 	if t.batchMode {
-		// Batch mode has no second publication. Existing unmanaged counters
-		// versus the batch acknowledgment watermark still prove pending
-		// unmanaged traffic for this name without reading or consuming a
-		// batch; acknowledged/cleared periods do not keep vetoing.
-		total := t.unmanagedTrafficLocked(name)
-		unmanagedAcked := t.unmanagedAcked[name]
-		legacyAcked := t.userAcked[name]
-		return total.Up > unmanagedAcked.up+legacyAcked.up || total.Down > unmanagedAcked.down+legacyAcked.down
+		// Batch mode has no second publication. Each existing unmanaged/legacy
+		// source versus its own ACK watermark still proves pending traffic for
+		// this name without reading or consuming a batch.
+		return t.unmanagedSourcePendingLocked(name, true)
 	}
 	if t.trafficCycleObserved {
-		if _, ok := t.recentUnmanagedNames[name]; ok {
-			return true
-		}
-	} else {
-		total := t.unmanagedTrafficLocked(name)
-		if total.Up > 0 || total.Down > 0 {
-			return true
-		}
+		_, ok := t.recentUnmanagedNames[name]
+		return ok
 	}
-	return false
+	return t.unmanagedSourcePendingLocked(name, false)
 }
 
 func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, targetNames []string, includeIPs bool) ClientRuntimeSnapshot {
@@ -2368,9 +2380,7 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, targetNames [
 				entry.online = true
 			}
 		}
-		if idx < len(uniqueNames) {
-			entry.ambiguous = t.hasUnmanagedSameNameActivityLocked(uniqueNames[idx])
-		}
+		entry.ambiguous = t.hasUnmanagedSameNameActivityLocked(uniqueNames[idx])
 		if ips := t.clientIPs[id]; includeIPs {
 			entry.ipCount = len(ips)
 			if len(ips) > 0 {
