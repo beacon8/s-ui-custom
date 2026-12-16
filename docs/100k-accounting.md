@@ -424,7 +424,7 @@ SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./se
 | SQLite | 100,000 | 275.39 | 2,121.31 | 2,380.09 | 3,763.00 | 1,382.91 | 256 | 2,408 | 667 | 400,002 | 11,378,697 | 22,175,735 | 598.6 / 563.7 / 1,068.7 | 95,052,520 | 95,249,128 | 457,424,896 | 17.248 / 0.669 |
 | PG17 | 100,000 | 293.01 | 4,980.56 | 5,266.49 | 6,618.98 | 1,352.49 | 258 | 2,410 | 667 | 400,002 | 11,378,594 | 22,175,838 | 2,325.9 / 545.4 / 4,814.8 | 926,991,456 | 286,810,112 | 460,750,848 | 18.592 / 0.980 |
 
-  说明：`max 成功轮 ms` = Sample + 成功 Settle；`max 含故障轮 ms` 额外含一次注入失败 Settle（回滚）。每成功轮显式事务 1 次 commit；失败轮额外 1 次显式 begin+rollback；Sample 无显式事务（只读/单语句）。逐轮 WAL/磁盘/RSS 记录见 summary 行（SQLite `wal_delta` 为实际 `-wal` 字节增长，PG 为 `pg_wal_lsn_diff` 区间增量，PG WAL 受共享集群其他活动影响仅作量级参考，`db_delta` 为 `pg_database_size` 精确增量）；`maxrss_raw` 为 Darwin `getrusage` 原始字节单位（进程含测试夹具，非纯 accounting RSS）。目标“每 10s 周期全链 ≤5s”：100k SQLite/PG 与 50k 两库成功轮均满足，但 100k PG 的最大成功轮采样 `5,266.49ms` 略高于 5s 目标（+266ms，仍远低于 10s 节拍与 120s 安全上限），记录为观察到的目标差距，未调上限、未关历史或放宽断言。
+  说明：`max 成功轮 ms` = Sample + 成功 Settle；`max 含故障轮 ms` 额外含一次注入失败 Settle（回滚）。每成功轮显式事务 1 次 commit；失败轮额外 1 次显式 begin+rollback；Sample 无显式事务（只读/单语句）。逐轮 WAL/磁盘/RSS 记录见 summary 行（SQLite `wal_delta` 为实际 `-wal` 字节增长，PG 为 `pg_wal_lsn_diff` 区间增量，PG WAL 受共享集群其他活动影响仅作量级参考，`db_delta` 为 `pg_database_size` 精确增量）；`maxrss_raw` 为 Darwin `getrusage` 原始字节单位（进程含测试夹具，非纯 accounting RSS）。目标“每 10s 周期全链 ≤5s”：50k 两库与 100k SQLite 的成功轮均 ≤5s；100k PG 的最大成功轮采样 `5,266.49ms` 略高于 5s 目标（+266ms，仍远低于 10s 节拍与 120s 安全上限），记录为观察到的目标差距，未调上限、未关历史或放宽断言。
 - 历史总量/唯一数（最终流式核对；入站 1 个公共 tag、用户 N 个、出口 N 个）：
 
 | 后端 | N | 入站 up/down | 用户 up/down (distinct) | 出口 up/down (distinct) | 桶数/原始 stats 行 | 同桶更新/跨桶插入轮数 |
