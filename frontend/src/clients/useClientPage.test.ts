@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { installTransport, ok, fail, type TestTransport } from './testTransport'
+import { installTransport, ok, fail, type TestTransport, type TransportReply } from './testTransport'
 import { useClientPage } from './useClientPage'
 import { buildClientFilter, IdempotencyGuard, clientError } from './api'
 import Data from '@/store/modules/data'
@@ -438,5 +438,261 @@ describe('helpers', () => {
     expect(detail.message).toBe('bad')
     expect(detail.ids).toEqual([1, 2])
     expect(detail.fields).toEqual(['name'])
+  })
+})
+
+
+describe('runtime snapshot ownership and failure semantics', () => {
+  const live = (online = true, connections = 2, ips = 1, upBps: number | null = 100, downBps: number | null = 200) => ({
+    online, connections, ips, upBps, downBps,
+  })
+  const rowWithOldRuntime = (id: number, name = `same-${id}`): ClientPageRow => row(id, {
+    name,
+    up: 10,
+    down: 20,
+    totalUp: 100,
+    totalDown: 200,
+    onlineAt: 55,
+    runtime: live(true, 4, 3, 400, 800),
+  })
+
+  it('omits missing IDs by stable ID (same name rows are not mapped together) and sets them unavailable', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') {
+        return ok(pageResponse([
+          rowWithOldRuntime(1, 'same-name'),
+          rowWithOldRuntime(2, 'same-name'),
+        ], { sampledAt: 1111 }))
+      }
+      if (req.url === 'api/clients/runtime') {
+        return ok({
+          sampledAt: 2222,
+          items: [
+            { id: 1, runtime: live(true, 5, 2, 500, 900), up: 11, down: 21, totalUp: 101, totalDown: 201, onlineAt: 56 },
+            // Unknown id with the same name must not substitute for missing id 2.
+            { id: 99, runtime: live(true, 9, 9, 999, 999), up: 99, down: 99, totalUp: 999, totalDown: 999, onlineAt: 99 },
+          ],
+        })
+      }
+      return ok({})
+    })
+    const page = useClientPage()
+    await page.loadPage()
+    expect(page.runtimeSampledAt.value).toBe(1111)
+    expect(page.items.value.map(r => r.runtime?.connections)).toEqual([4, 4])
+    const result = await page.refreshRuntime()
+    expect(result.ok).toBe(true)
+    expect(page.items.value.map(r => r.id)).toEqual([1, 2])
+    expect(page.items.value[0].runtime?.connections).toBe(5)
+    expect(page.items.value[1].runtime).toBeNull()
+    // Usage and stable identity remain; missing runtime is not guessed by name.
+    expect(page.items.value[1].up).toBe(10)
+    expect(page.items.value[1].totalUp).toBe(100)
+    expect(page.items.value[1].onlineAt).toBe(55)
+    expect(page.runtimeSampledAt.value).toBe(2222)
+    page.stop()
+  })
+
+  it('a failed or exceptional poll marks all rows unavailable, clears snapshot time, and preserves unrelated state', async () => {
+    const sensitive = 'POST /api/clients/runtime Authorization: Bearer secret-token response=http://internal'
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') {
+        return ok(pageResponse([rowWithOldRuntime(1), rowWithOldRuntime(2)], {
+          total: 7,
+          sampledAt: 1234,
+          counts: { expired: 3, expiring: 2, quota: 1 },
+        }))
+      }
+      if (req.url === 'api/clients/runtime') {
+        return fail(sensitive, {
+          code: 'UPSTREAM',
+          request: { url: '/api/clients/runtime?token=secret-token', headers: { authorization: 'Bearer secret-token' } },
+          response: { body: sensitive },
+          message: sensitive,
+        }, 503)
+      }
+      return ok({})
+    })
+    const page = useClientPage()
+    await page.loadPage()
+    expect(page.runtimeSampledAt.value).toBe(1234)
+    const before = page.items.value.map(r => ({
+      id: r.id, name: r.name, up: r.up, down: r.down, totalUp: r.totalUp, totalDown: r.totalDown, onlineAt: r.onlineAt,
+    }))
+    page.error.value = 'previous write conflict'
+    page.errorCode.value = 'CONFLICT'
+    page.setSelectedIds([1])
+    page.filter.q = 'keep'
+    page.filter.group = 'g1'
+    const result = await page.refreshRuntime()
+    expect(result.ok).toBe(false)
+    expect(result.detail?.message).toBe('Runtime unavailable')
+    expect(result.detail?.raw).toBeNull()
+    expect(JSON.stringify(result)).not.toContain('secret-token')
+    expect(JSON.stringify(result)).not.toContain('Authorization')
+    expect(JSON.stringify(result)).not.toContain('http://internal')
+    expect(page.items.value.map(r => r.runtime)).toEqual([null, null])
+    expect(page.items.value.map(r => ({
+      id: r.id, name: r.name, up: r.up, down: r.down, totalUp: r.totalUp, totalDown: r.totalDown, onlineAt: r.onlineAt,
+    }))).toEqual(before)
+    expect(page.runtimeSampledAt.value).toBe(0)
+    expect(page.error.value).toBe('previous write conflict')
+    expect(page.errorCode.value).toBe('CONFLICT')
+    expect(page.selectedIds.value).toEqual([1])
+    expect(page.filter.q).toBe('keep')
+    expect(page.filter.group).toBe('g1')
+    expect(page.total.value).toBe(7)
+    expect(page.counts.expired).toBe(3)
+
+    // Exception/network error follows the same contract and then a success restores.
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') return ok(pageResponse([rowWithOldRuntime(1)], { sampledAt: 4444 }))
+      if (req.url === 'api/clients/runtime') return { data: { success: false, msg: sensitive, obj: null }, networkError: true, message: sensitive }
+      return ok({})
+    })
+    await page.loadPage()
+    expect(page.runtimeSampledAt.value).toBe(4444)
+    expect(page.items.value[0].runtime?.connections).toBe(4)
+    page.error.value = 'keep this write error'
+    page.errorCode.value = 'VALIDATION'
+    const thrown = await page.refreshRuntime()
+    expect(thrown.ok).toBe(false)
+    expect(page.items.value[0].runtime).toBeNull()
+    expect(page.runtimeSampledAt.value).toBe(0)
+    expect(page.error.value).toBe('keep this write error')
+    expect(page.errorCode.value).toBe('VALIDATION')
+
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') return ok(pageResponse([rowWithOldRuntime(1)], { sampledAt: 4444 }))
+      if (req.url === 'api/clients/runtime') {
+        return ok({ sampledAt: 5555, items: [{ id: 1, runtime: live(true, 6, 2, 600, 700), up: 1, down: 2, totalUp: 3, totalDown: 4, onlineAt: 7 }] })
+      }
+      return ok({})
+    })
+    await page.refreshRuntime()
+    expect(page.items.value[0].runtime?.connections).toBe(6)
+    expect(page.runtimeSampledAt.value).toBe(5555)
+    expect(page.error.value).toBe('keep this write error')
+    page.stop()
+  })
+
+  it('late success/failure from an old page cannot overwrite the current page rows or sampled time', async () => {
+    const deferred: Array<(value: TransportReply) => void> = []
+    let pageCalls = 0
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') {
+        pageCalls++
+        if (pageCalls === 1) return ok(pageResponse([rowWithOldRuntime(1)], { sampledAt: 100 }))
+        return ok(pageResponse([row(2, { runtime: live(false, 0, 0, 0, 0), up: 8, down: 9 })], { sampledAt: 200 }))
+      }
+      if (req.url === 'api/clients/runtime') {
+        return new Promise(resolve => { deferred.push(resolve) })
+      }
+      return ok({})
+    })
+    const page = useClientPage()
+    await page.loadPage()
+    const oldSuccess = page.refreshRuntime()
+    await vi.waitFor(() => expect(deferred).toHaveLength(1))
+    await page.loadPage()
+    expect(page.items.value.map(r => r.id)).toEqual([2])
+    expect(page.runtimeSampledAt.value).toBe(200)
+    deferred[0](ok({ sampledAt: 999, items: [{ id: 1, runtime: live(true, 9, 9, 9, 9), up: 9, down: 9, totalUp: 9, totalDown: 9, onlineAt: 9 }] }))
+    await oldSuccess
+    expect(page.items.value.map(r => r.id)).toEqual([2])
+    expect(page.items.value[0].runtime?.connections).toBe(0)
+    expect(page.items.value[0].up).toBe(8)
+    expect(page.runtimeSampledAt.value).toBe(200)
+
+    // Old page failure after the new page loaded also must not null new page runtime/time.
+    const oldFailure = page.refreshRuntime()
+    await vi.waitFor(() => expect(deferred).toHaveLength(2))
+    await page.loadPage()
+    expect(page.runtimeSampledAt.value).toBe(200)
+    const pageRow = page.items.value[0]
+    expect(pageRow.runtime?.connections).toBe(0)
+    deferred[1](fail('old page failed', { code: 'UPSTREAM' }, 503))
+    await oldFailure
+    expect(page.items.value[0].runtime?.connections).toBe(0)
+    expect(page.runtimeSampledAt.value).toBe(200)
+    page.stop()
+  })
+
+  it('hidden polling and unmount ignore pending runtime responses; visible polling recovers', async () => {
+    const deferred: Array<(value: TransportReply) => void> = []
+    let runtimeCalls = 0
+    let visibility: 'visible' | 'hidden' = 'visible'
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility })
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') return ok(pageResponse([rowWithOldRuntime(1)], { sampledAt: 100 }))
+      if (req.url === 'api/clients/runtime') {
+        runtimeCalls++
+        if (runtimeCalls === 1) return new Promise(resolve => { deferred.push(resolve) })
+        return ok({ sampledAt: 300, items: [{ id: 1, runtime: live(true, 7, 2, 700, 800), up: 2, down: 3, totalUp: 4, totalDown: 5, onlineAt: 6 }] })
+      }
+      return ok({})
+    })
+    const page = useClientPage()
+    await page.start()
+    await vi.waitFor(() => expect(deferred).toHaveLength(1))
+    visibility = 'hidden'
+    document.dispatchEvent(new Event('visibilitychange'))
+    deferred[0](ok({ sampledAt: 250, items: [{ id: 1, runtime: live(false, 0, 0, 0, 0), up: 0, down: 0, totalUp: 0, totalDown: 0, onlineAt: 0 }] }))
+    await vi.waitFor(() => expect(page.items.value[0].runtime?.connections).toBe(4))
+    expect(page.runtimeSampledAt.value).toBe(100)
+    visibility = 'visible'
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.waitFor(() => expect(page.items.value[0].runtime?.connections).toBe(7))
+    expect(page.runtimeSampledAt.value).toBe(300)
+    expect(runtimeCalls).toBe(2)
+    page.stop()
+    if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor)
+    else Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' })
+
+    // Unmount/stop while pending: late answer must not write state.
+    let lateResolve: ((value: TransportReply) => void) | null = null
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') return ok(pageResponse([rowWithOldRuntime(1)], { sampledAt: 100 }))
+      if (req.url === 'api/clients/runtime') return new Promise(resolve => { lateResolve = resolve })
+      return ok({})
+    })
+    const page2 = useClientPage()
+    await page2.loadPage()
+    const pending = page2.refreshRuntime()
+    await vi.waitFor(() => expect(lateResolve).not.toBeNull())
+    page2.stop()
+    lateResolve!(ok({ sampledAt: 600, items: [{ id: 1, runtime: live(true, 8, 3, 800, 900), up: 1, down: 1, totalUp: 1, totalDown: 1, onlineAt: 1 }] }))
+    await pending
+    expect(page2.items.value[0].runtime?.connections).toBe(4)
+    expect(page2.runtimeSampledAt.value).toBe(100)
+  })
+
+  it('bounds runtime requests to one POST for up to 100 current page IDs without stacking', async () => {
+    const many = Array.from({ length: 100 }, (_, i) => row(i + 1, { runtime: live(true, 1, 1, 1, 1) }))
+    const deferred: Array<(value: TransportReply) => void> = []
+    let runtimeCalls = 0
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') return ok(pageResponse(many, { sampledAt: 100 }))
+      if (req.url === 'api/clients/runtime') {
+        runtimeCalls++
+        if (runtimeCalls === 1) return new Promise(resolve => { deferred.push(resolve) })
+        return ok({ sampledAt: 400, items: [] })
+      }
+      return ok({})
+    })
+    const page = useClientPage()
+    await page.loadPage()
+    const first = page.refreshRuntime()
+    await vi.waitFor(() => expect(deferred).toHaveLength(1))
+    const overlapping = await page.refreshRuntime()
+    expect(overlapping.stale).toBe(true)
+    expect(transport.find('POST', 'api/clients/runtime')).toHaveLength(1)
+    expect(transport.find('POST', 'api/clients/runtime')[0].data).toEqual({ ids: Array.from({ length: 100 }, (_, i) => i + 1) })
+    deferred[0](ok({ sampledAt: 200, items: [] }))
+    await first
+    await page.refreshRuntime()
+    expect(transport.find('POST', 'api/clients/runtime')).toHaveLength(2)
+    page.stop()
   })
 })

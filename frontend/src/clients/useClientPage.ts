@@ -310,9 +310,17 @@ export function useClientPage() {
         counts.expiring = data.counts?.expiring ?? 0
         counts.quota = data.counts?.quota ?? 0
         sampledAt.value = data.sampledAt ?? 0
+        // A page carries its own snapshot time; never let a previous page's
+        // runtime sampledAt label this page's rows.
+        runtimeSampledAt.value = data.sampledAt ?? 0
         nextCursor.value = data.nextCursor ?? ''
         error.value = ''
         errorCode.value = ''
+        // Invalidate any runtime request belonging to the previous page so
+        // its late success/failure cannot apply here, and allow a fresh poll
+        // immediately instead of stacking behind the old request.
+        runtimeSeq++
+        runtimeInFlight = false
         dataVersion++
         return { ok: true, data }
       }
@@ -330,6 +338,23 @@ export function useClientPage() {
     return loadPage()
   }
 
+  function runtimeUnavailableDetail(code = 'RUNTIME_UNAVAILABLE'): ClientErrorDetail {
+    return {
+      code,
+      message: i18n.global.t('client.runtimeUnavailable'),
+      ids: [],
+      fields: [],
+      raw: null,
+    }
+  }
+
+  function markRuntimeUnavailable(): void {
+    // Keep rows, usage, timestamps, selection/edits/filters untouched; only
+    // the authoritative per-page runtime becomes unavailable.
+    items.value = items.value.map(row => ({ ...row, runtime: null }))
+    runtimeSampledAt.value = 0
+  }
+
   async function refreshRuntime(): Promise<ClientPageResult> {
     if (destroyed || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
       return { ok: true, stale: true }
@@ -342,32 +367,44 @@ export function useClientPage() {
     runtimeInFlight = true
     try {
       const msg = await clientApi.runtime(ids)
-      if (destroyed || seq !== runtimeSeq || version !== dataVersion) return { ok: false, stale: true }
+      if (destroyed || seq !== runtimeSeq || version !== dataVersion) {
+        return { ok: false, stale: true }
+      }
       if (!msg.success || !msg.obj) {
+        // Do not leak raw server/axios request, response or credential text,
+        // and preserve unrelated page/load/write errors.
         const detail = clientError(msg, 'runtime')
-        error.value = detail.message
-        errorCode.value = detail.code
-        return { ok: false, msg, detail }
+        markRuntimeUnavailable()
+        return { ok: false, detail: runtimeUnavailableDetail(detail.code || 'RUNTIME_UNAVAILABLE') }
       }
       const byId = new Map<number, NonNullable<typeof msg.obj.items>[number]>()
-      for (const item of msg.obj.items ?? []) byId.set(Number(item.id), item)
+      for (const item of Array.isArray(msg.obj.items) ? msg.obj.items : []) {
+        const id = Number(item?.id)
+        // Invalid or unknown IDs never map to another row by name.
+        if (!Number.isInteger(id) || id <= 0) continue
+        byId.set(id, item)
+      }
       items.value = items.value.map(row => {
         const item = byId.get(row.id)
-        if (!item) return row
+        if (!item) return { ...row, runtime: null }
         return {
           ...row,
           runtime: item.runtime ?? null,
-          up: item.up,
-          down: item.down,
-          totalUp: item.totalUp,
-          totalDown: item.totalDown,
-          onlineAt: item.onlineAt,
+          ...(Object.hasOwn(item, 'up') ? { up: item.up } : {}),
+          ...(Object.hasOwn(item, 'down') ? { down: item.down } : {}),
+          ...(Object.hasOwn(item, 'totalUp') ? { totalUp: item.totalUp } : {}),
+          ...(Object.hasOwn(item, 'totalDown') ? { totalDown: item.totalDown } : {}),
+          ...(Object.hasOwn(item, 'onlineAt') ? { onlineAt: item.onlineAt } : {}),
         }
       })
       runtimeSampledAt.value = msg.obj.sampledAt ?? 0
       return { ok: true, data: msg.obj }
-    } catch (e) {
-      return { ok: false, detail: { code: '', message: String(e), ids: [], fields: [], raw: null } }
+    } catch {
+      if (destroyed || seq !== runtimeSeq || version !== dataVersion) {
+        return { ok: false, stale: true }
+      }
+      markRuntimeUnavailable()
+      return { ok: false, detail: runtimeUnavailableDetail('RUNTIME_UNAVAILABLE') }
     } finally {
       if (runtimeSeq === seq) runtimeInFlight = false
     }
