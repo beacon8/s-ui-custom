@@ -30,12 +30,33 @@ func setupBindingTest(t *testing.T) (*model.Inbound, *gorm.DB) {
 	if _, err := (&SettingService{}).GetAllSetting(); err != nil {
 		t.Fatalf("settings: %v", err)
 	}
-	inbound := &model.Inbound{Type: "mixed", Tag: "mixed-in", Enable: true, Options: json.RawMessage(`{"listen":"127.0.0.1","listen_port":21080}`), Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"server":"panel.example"}`)}
+	prevApplyImportCore := applyImportCore
+	applyImportCore = nil
+	t.Cleanup(func() { applyImportCore = prevApplyImportCore })
+	port := iv2FreePort(t)
+	inbound := &model.Inbound{Type: "mixed", Tag: "mixed-in", Enable: true, Options: json.RawMessage(fmt.Sprintf(`{"listen":"127.0.0.1","listen_port":%d}`, port)), Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"server":"panel.example"}`)}
 	if err := database.GetDB().Create(inbound).Error; err != nil {
 		t.Fatalf("inbound: %v", err)
 	}
-	applyImportCore = nil
 	return inbound, database.GetDB()
+}
+
+// ownBindingTestCore installs a test-owned core for one subtest. Cleanup runs
+// after setupBindingTest's cleanups were registered, so it stops only this
+// instance (checking the error), restores the original global corePtr, then
+// lets the import hook restore and DB close run in that order.
+func ownBindingTestCore(t *testing.T) *core.Core {
+	t.Helper()
+	prevCore := corePtr
+	owned := core.NewCore()
+	corePtr = owned
+	t.Cleanup(func() {
+		if err := owned.Stop(); err != nil {
+			t.Errorf("stop owned binding test core: %v", err)
+		}
+		corePtr = prevCore
+	})
+	return owned
 }
 
 func TestImportBindingsDryRunReplayAndApplyFailure(t *testing.T) {
@@ -201,10 +222,8 @@ func TestImportBindingConflictRollsBackWholeTransaction(t *testing.T) {
 
 func TestBindingRenameReplaceDeleteAndManualPreservation(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		prevCore := corePtr
-		corePtr = core.NewCore()
-		defer func() { corePtr = prevCore }()
 		inbound, db := setupBindingTest(t)
+		ownBindingTestCore(t)
 		applyImportCore = func() error { return nil }
 		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.10:1080:u:p", "203.0.2.11:1080:u:p"), "admin", "rename-key", "panel.example")
 		if ierr != nil {
@@ -303,9 +322,26 @@ func TestBindingRenameReplaceDeleteAndManualPreservation(t *testing.T) {
 		}
 
 		// Replace IP keeps the same outbound id/binding and the address shortcut shows it.
-		result, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{{Tag: itemA.OutboundTag, Server: "198.51.100.77", ServerPort: 2080}})
+		// The test-owned core was started by the config Save above; the same
+		// managed Replace must first be rejected while it is running, then the
+		// test owner stops that core with the normal lifecycle path and retries
+		// the exact same request.
+		if !corePtr.IsRunning() {
+			t.Fatal("owned test core is not running before managed ReplaceServers rejection check")
+		}
+		replaceItem := ReplaceOutboundItem{Tag: itemA.OutboundTag, Server: "198.51.100.77", ServerPort: 2080}
+		if rejected, rejectErr := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{replaceItem}); rejectErr == nil || !strings.Contains(rejectErr.Error(), "core maintenance") {
+			t.Fatalf("running owned core managed ReplaceServers err=%v res=%+v, want core maintenance rejection", rejectErr, rejected)
+		}
+		if err := (&ConfigService{}).StopCore(); err != nil {
+			t.Fatalf("StopCore owned test core: %v", err)
+		}
+		if corePtr.IsRunning() {
+			t.Fatal("owned test core still running after StopCore")
+		}
+		result, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{replaceItem})
 		if err != nil {
-			t.Fatalf("replace server: %v", err)
+			t.Fatalf("replace server after StopCore: %v", err)
 		}
 		if result.Saved != 1 {
 			t.Fatalf("replace saved = %d", result.Saved)
@@ -381,10 +417,8 @@ func TestBindingRenameReplaceDeleteAndManualPreservation(t *testing.T) {
 
 func TestExplicitOutboundDeleteAndRecreateDoesNotInheritBinding(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		prevCore := corePtr
-		corePtr = core.NewCore()
-		defer func() { corePtr = prevCore }()
 		inbound, db := setupBindingTest(t)
+		ownBindingTestCore(t)
 		applyImportCore = func() error { return nil }
 		// Ensure a default/final outbound is available so falling through is a
 		// real security outcome rather than an error.
@@ -572,10 +606,8 @@ func TestBindingAddressBatchIsBoundedAndIndependentOfRuleCount(t *testing.T) {
 
 func TestBindingSurvivesOutboundTagRename(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		prevCore := corePtr
-		corePtr = core.NewCore()
-		defer func() { corePtr = prevCore }()
 		inbound, db := setupBindingTest(t)
+		ownBindingTestCore(t)
 		applyImportCore = func() error { return nil }
 		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.40:1080:u:p"), "admin", "tag-rename", "panel.example")
 		if ierr != nil {
@@ -751,6 +783,341 @@ func TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound(t *testing.T) {
 		}
 		if matches != 1 {
 			t.Fatalf("managed rules for bound client = %d, want 1", matches)
+		}
+	})
+}
+
+func TestManagedOutboundEditAndNewSafety(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		inbound, db := setupBindingTest(t)
+		ownBindingTestCore(t)
+		applyImportCore = func() error { return nil }
+		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.60:1080:u:p"), "admin", "outbound-safety", "panel.example")
+		if ierr != nil {
+			t.Fatalf("import: %+v", ierr)
+		}
+		item := res.Items[0]
+		var outbound model.Outbound
+		if err := db.Where("tag = ?", item.OutboundTag).First(&outbound).Error; err != nil {
+			t.Fatal(err)
+		}
+		editJSON := func(typ, tag, server string) json.RawMessage {
+			raw, _ := json.Marshal(map[string]any{
+				"id": outbound.Id, "type": typ, "tag": tag, "server": server, "server_port": 1080,
+				"username": "u", "password": "p",
+			})
+			return raw
+		}
+		attemptEdit := func(payload json.RawMessage) error {
+			tx := db.Begin()
+			if tx.Error != nil {
+				t.Fatal(tx.Error)
+			}
+			err := (&OutboundService{}).Save(tx, "edit", payload)
+			tx.Rollback()
+			return err
+		}
+		// Direct/block type changes on a managed outbound are rejected before
+		// core or DB side effects.
+		for _, badType := range []string{"direct", "block"} {
+			err := attemptEdit(editJSON(badType, item.OutboundTag, "203.0.2.60"))
+			if err == nil || !strings.Contains(err.Error(), "cannot be changed to type") {
+				t.Fatalf("bound outbound -> %s err = %v", badType, err)
+			}
+			var after model.Outbound
+			db.First(&after, outbound.Id)
+			if after.Type != "socks" || after.Tag != item.OutboundTag {
+				t.Fatalf("rejected type change touched row: %+v", after)
+			}
+		}
+		// new with a non-zero id cannot overwrite a bound outbound.
+		newWithID, _ := json.Marshal(map[string]any{
+			"id": outbound.Id, "type": "direct", "tag": item.OutboundTag,
+		})
+		tx := db.Begin()
+		err := (&OutboundService{}).Save(tx, "new", newWithID)
+		tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "must not carry an id") {
+			t.Fatalf("new with id err = %v", err)
+		}
+		var after model.Outbound
+		db.First(&after, outbound.Id)
+		if after.Type != "socks" {
+			t.Fatalf("new with id changed bound outbound: %+v", after)
+		}
+		// Rename hits a manual reference to the old tag.
+		var cfgRow model.Setting
+		db.Where("key = ?", "config").First(&cfgRow)
+		var baseCfg map[string]json.RawMessage
+		_ = json.Unmarshal([]byte(cfgRow.Value), &baseCfg)
+		var routeMap map[string]json.RawMessage
+		_ = json.Unmarshal(baseCfg["route"], &routeMap)
+		var baseRules []json.RawMessage
+		_ = json.Unmarshal(routeMap["rules"], &baseRules)
+		manualRef, _ := json.Marshal(map[string]any{"domain_suffix": []string{"manual-ref.example"}, "action": "route", "outbound": item.OutboundTag})
+		encodedRules, _ := json.Marshal(append(baseRules, manualRef))
+		routeMap["rules"] = encodedRules
+		baseCfg["route"], _ = json.Marshal(routeMap)
+		encodedCfg, _ := json.Marshal(baseCfg)
+		if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encodedCfg)).Error; err != nil {
+			t.Fatal(err)
+		}
+		err = attemptEdit(editJSON("socks", "renamed-blocked", "203.0.2.60"))
+		if err == nil || !strings.Contains(err.Error(), "old tag is referenced") {
+			t.Fatalf("rename with old manual ref err = %v", err)
+		}
+		var still model.Outbound
+		db.First(&still, outbound.Id)
+		if still.Tag != item.OutboundTag {
+			t.Fatalf("rejected rename changed tag: %+v", still)
+		}
+		// Rename hits route.final referencing the new tag.
+		baseCfg = map[string]json.RawMessage{}
+		_ = json.Unmarshal([]byte(cfgRow.Value), &baseCfg)
+		routeMap = map[string]json.RawMessage{}
+		_ = json.Unmarshal(baseCfg["route"], &routeMap)
+		oldRules := routeMap["rules"]
+		routeMap["final"] = json.RawMessage(`"future-tag"`)
+		baseCfg["route"], _ = json.Marshal(routeMap)
+		encodedCfg, _ = json.Marshal(baseCfg)
+		db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encodedCfg))
+		err = attemptEdit(editJSON("socks", "future-tag", "203.0.2.60"))
+		if err == nil || !strings.Contains(err.Error(), "new tag is referenced") {
+			t.Fatalf("rename to route.final tag err = %v", err)
+		}
+		// Safe rename with explicit final direct and no manual reference works.
+		routeMap = map[string]json.RawMessage{}
+		_ = json.Unmarshal(baseCfg["route"], &routeMap)
+		routeMap["rules"] = oldRules
+		routeMap["final"] = json.RawMessage(`"direct"`)
+		baseCfg["route"], _ = json.Marshal(routeMap)
+		encodedCfg, _ = json.Marshal(baseCfg)
+		db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encodedCfg))
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "edit", editJSON("socks", "renamed-ok", "203.0.2.60")); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		db.First(&still, outbound.Id)
+		if still.Tag != "renamed-ok" {
+			t.Fatalf("safe rename failed: %+v", still)
+		}
+		// Legal address change via OutboundService.Save still works.
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "edit", editJSON("socks", "renamed-ok", "203.0.2.61")); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		addresses, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{item.ClientName})
+		if err != nil || addresses.Users[item.ClientName].Address != "203.0.2.61" || addresses.Users[item.ClientName].Outbound != "renamed-ok" {
+			t.Fatalf("address after legal edit = %+v %v", addresses, err)
+		}
+		// Implicit default scenario: remove default direct, clear route.final,
+		// so the bound outbound becomes the first outbound/default. Editing it
+		// must be rejected until route.final is set explicitly.
+		db.Where("tag = ?", "direct").Delete(&model.Outbound{})
+		routeMap = map[string]json.RawMessage{}
+		_ = json.Unmarshal(baseCfg["route"], &routeMap)
+		routeMap["rules"] = oldRules
+		delete(routeMap, "final")
+		baseCfg["route"], _ = json.Marshal(routeMap)
+		encodedCfg, _ = json.Marshal(baseCfg)
+		db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encodedCfg))
+		err = attemptEdit(editJSON("socks", "renamed-ok", "203.0.2.62"))
+		if err == nil || !strings.Contains(err.Error(), "implicit default") {
+			t.Fatalf("implicit default edit err = %v", err)
+		}
+		var unchanged model.Outbound
+		db.First(&unchanged, outbound.Id)
+		if unchanged.Options == nil || !strings.Contains(string(unchanged.Options), "203.0.2.61") {
+			t.Fatalf("rejected implicit-default edit touched row: %s", unchanged.Options)
+		}
+		// Setting route.final explicitly makes the address change safe again.
+		routeMap["final"] = json.RawMessage(`"direct"`)
+		baseCfg["route"], _ = json.Marshal(routeMap)
+		encodedCfg, _ = json.Marshal(baseCfg)
+		db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encodedCfg))
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "edit", editJSON("socks", "renamed-ok", "203.0.2.62")); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		var afterFinal model.Outbound
+		db.First(&afterFinal, outbound.Id)
+		if !strings.Contains(string(afterFinal.Options), "203.0.2.62") {
+			t.Fatalf("explicit-final edit not saved: %s", afterFinal.Options)
+		}
+	})
+}
+
+func TestImportRejectedWhenImplicitDefaultWouldBeBound(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = nil
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		applyImportCore = nil
+		// Remove the default direct outbound and leave route.final unset.
+		db.Where("tag = ?", "direct").Delete(&model.Outbound{})
+		req := importTestRequest(inbound.Id, "203.0.2.70:1080:u:p")
+		// Dry-run must reach the same verdict as the real import.
+		dry := *req
+		dry.DryRun = true
+		dryRes, dryErr := (&ImportService{}).Import(&dry, "admin", "implicit-dry", "panel.example")
+		if dryErr != nil || dryRes == nil || dryRes.Valid || len(dryRes.Errors) == 0 || !strings.Contains(dryRes.Errors[0].Message, "route.final") {
+			t.Fatalf("dry run should reject implicit default consistently: res=%+v err=%+v", dryRes, dryErr)
+		}
+		_, ierr := (&ImportService{}).Import(req, "admin", "implicit-key", "panel.example")
+		if ierr == nil || !strings.Contains(ierr.Message, "route.final") {
+			t.Fatalf("expected implicit-default rejection, got %+v", ierr)
+		}
+		var clients, outbounds, bindings int64
+		db.Model(&model.Client{}).Count(&clients)
+		db.Model(&model.Outbound{}).Count(&outbounds)
+		db.Model(&model.ClientEgressBinding{}).Count(&bindings)
+		if clients != 0 || outbounds != 0 || bindings != 0 {
+			t.Fatalf("failed import left rows clients=%d outbounds=%d bindings=%d", clients, outbounds, bindings)
+		}
+	})
+}
+
+func TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		inbound, db := setupBindingTest(t)
+		ownBindingTestCore(t)
+		applyImportCore = func() error { return nil }
+		// Default config from GetAllSetting has no route.final; InitDB's direct
+		// outbound is the first unbound outbound.
+		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.80:1080:u:p"), "admin", "implicit-delete", "panel.example")
+		if ierr != nil {
+			t.Fatalf("import: %+v", ierr)
+		}
+		item := res.Items[0]
+		if err := db.Create(&model.Client{Name: "manual-user", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}).Error; err != nil {
+			t.Fatal(err)
+		}
+		// Actual effective config/address page before deletion: direct is first
+		// and unbound; the manual user must resolve to direct, not the bound exit.
+		addrBefore, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{item.ClientName, "manual-user"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if addrBefore.Users[item.ClientName].Reason != OutboundAddressReasonBinding || addrBefore.Users["manual-user"].Outbound != "direct" {
+			t.Fatalf("addresses before = %+v", addrBefore.Users)
+		}
+		// Deleting the unbound first direct outbound would leave the bound
+		// outbound first under unset final -> reject before core/DB side effects.
+		tx := db.Begin()
+		err = (&OutboundService{}).Save(tx, "del", json.RawMessage(`"direct"`))
+		tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "implicitly shared default") && !strings.Contains(err.Error(), "route.final is unset") {
+			t.Fatalf("delete unbound default err = %v, want implicit default rejection", err)
+		}
+		var directStill, boundStill model.Outbound
+		if err := db.Where("tag = ?", "direct").First(&directStill).Error; err != nil {
+			t.Fatalf("direct removed despite rejection: %v", err)
+		}
+		if err := db.Where("tag = ?", item.OutboundTag).First(&boundStill).Error; err != nil {
+			t.Fatalf("bound outbound changed: %v", err)
+		}
+		rawCfg, err := (&ConfigService{}).GetConfig("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(*rawCfg), `"tag":"direct"`) && !strings.Contains(string(*rawCfg), `"tag": "direct"`) {
+			t.Fatalf("effective config lost direct after rejected delete")
+		}
+		// Rename path: editing the bound outbound while it is first with unset
+		// final is rejected; with direct present first, safe rename works
+		// (covered elsewhere). Delete bound itself is also rejected.
+		tx = db.Begin()
+		err = (&OutboundService{}).Save(tx, "del", json.RawMessage(`"`+item.OutboundTag+`"`))
+		tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "exclusively bound") {
+			t.Fatalf("delete bound err = %v", err)
+		}
+		// Explicit route.final to a new unbound outbound makes deleting direct safe.
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "new", json.RawMessage(`{"type":"socks","tag":"manual-default","server":"203.0.2.81","server_port":1080}`)); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		var cfgRow model.Setting
+		db.Where("key = ?", "config").First(&cfgRow)
+		var base map[string]json.RawMessage
+		_ = json.Unmarshal([]byte(cfgRow.Value), &base)
+		var route map[string]json.RawMessage
+		_ = json.Unmarshal(base["route"], &route)
+		route["final"] = json.RawMessage(`"manual-default"`)
+		base["route"], _ = json.Marshal(route)
+		encoded, _ := json.Marshal(base)
+		if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encoded)).Error; err != nil {
+			t.Fatal(err)
+		}
+		tx = db.Begin()
+		if err := (&OutboundService{}).Save(tx, "del", json.RawMessage(`"direct"`)); err != nil {
+			tx.Rollback()
+			t.Fatalf("delete direct with explicit final: %v", err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		addrAfter, err := (&OutboundAddressService{}).GetOutboundAddresses([]string{item.ClientName, "manual-user"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if addrAfter.Users[item.ClientName].Reason != OutboundAddressReasonBinding || addrAfter.Users["manual-user"].Outbound != "manual-default" {
+			t.Fatalf("addresses after explicit-final delete = %+v", addrAfter.Users)
+		}
+	})
+}
+
+func TestConfigSaveWithoutRouteStillRejectsImplicitDefault(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = nil
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		applyImportCore = nil
+		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.90:1080:u:p"), "admin", "no-route-guard", "panel.example")
+		if ierr != nil {
+			t.Fatalf("import: %+v", ierr)
+		}
+		_ = res
+		// Simulate the legacy/DB state where the first outbound is the bound
+		// one and route.final is absent or route is missing/null.
+		db.Where("tag = ?", "direct").Delete(&model.Outbound{})
+		var opts map[string]any
+		for _, payload := range []map[string]any{
+			{"log": map[string]any{"level": "info"}},
+			{"log": map[string]any{"level": "info"}, "route": nil},
+			{"log": map[string]any{"level": "info"}, "route": map[string]any{"rules": []any{}}},
+		} {
+			_ = opts
+			// Remember stored config before attempt.
+			row := model.Setting{}
+			db.Where("key = ?", "config").First(&row)
+			before := row.Value
+			encoded, _ := json.Marshal(payload)
+			if _, err := (&ConfigService{}).Save("config", "edit", encoded, "", "admin", "panel.example"); err == nil || !strings.Contains(err.Error(), "route.final is unset") {
+				t.Fatalf("payload %s: expected implicit-default rejection, got %v", string(encoded), err)
+			}
+			db.Where("key = ?", "config").First(&row)
+			if row.Value != before {
+				t.Fatalf("rejected config save changed stored config")
+			}
 		}
 	})
 }

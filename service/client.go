@@ -3,9 +3,9 @@ package service
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/core"
@@ -18,6 +18,10 @@ import (
 
 	"gorm.io/gorm"
 )
+
+// Test seams for legacy client save/import name and row-lock coordination.
+var clientLegacySaveBeforeNameLockHook func(act string)
+var clientLegacySaveAfterNameCheckHook func(act string)
 
 type ClientService struct{}
 
@@ -52,7 +56,14 @@ func (s *ClientService) GetAll() (*[]model.Client, error) {
 	db := database.GetDB()
 	var clients []model.Client
 	err := db.Model(model.Client{}).
-		Select("`id`, `enable`, `name`, `desc`, `group`, `remark`, `inbounds`, `up`, `down`, `volume`, `expiry`, `created_at`, `online_at`, `max_conns`, `ip_limit`, `up_mbps`, `down_mbps`, `uuid`, `dynamic_down_enabled`, `dynamic_down_threshold_mbps`, `dynamic_down_trigger_seconds`, `dynamic_down_limit_mbps`, `dynamic_down_limit_seconds`, `total_up`, `total_down`").
+		Select(
+			"id", "enable", "name", "desc", "group", "remark", "inbounds",
+			"up", "down", "volume", "expiry", "created_at", "online_at",
+			"max_conns", "ip_limit", "up_mbps", "down_mbps", "uuid",
+			"dynamic_down_enabled", "dynamic_down_threshold_mbps",
+			"dynamic_down_trigger_seconds", "dynamic_down_limit_mbps",
+			"dynamic_down_limit_seconds", "total_up", "total_down",
+		).
 		Scan(&clients).Error
 	if err != nil {
 		return nil, err
@@ -351,6 +362,73 @@ func (s *ClientService) validateClientName(tx *gorm.DB, client *model.Client) er
 	return nil
 }
 
+func validateClientNameWithExisting(client *model.Client, existing map[string][]uint, excludeOwnID bool) error {
+	name := strings.TrimSpace(client.Name)
+	if name == "" {
+		return common.NewError("client name must not be empty")
+	}
+	for _, id := range existing[name] {
+		if excludeOwnID && id == client.Id {
+			continue
+		}
+		return common.NewErrorf("client name %q is already in use", name)
+	}
+	client.Name = name
+	return nil
+}
+
+func (s *ClientService) loadClientNameIDs(tx *gorm.DB, clients []*model.Client) (map[string][]uint, error) {
+	names := make([]string, 0, len(clients))
+	seen := make(map[string]bool, len(clients))
+	for _, client := range clients {
+		if client == nil {
+			continue
+		}
+		name := strings.TrimSpace(client.Name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	out := make(map[string][]uint, len(names))
+	for start := 0; start < len(names); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(names) {
+			end = len(names)
+		}
+		var rows []struct {
+			ID   uint
+			Name string
+		}
+		if err := tx.Model(&model.Client{}).Select("id, name").Where("name IN ?", names[start:end]).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			out[row.Name] = append(out[row.Name], row.ID)
+		}
+	}
+	return out, nil
+}
+
+func loadExistingClientIDs(tx *gorm.DB, ids []uint) (map[uint]bool, error) {
+	out := make(map[uint]bool, len(ids))
+	for start := 0; start < len(ids); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		var found []uint
+		if err := tx.Model(&model.Client{}).Where("id IN ?", ids[start:end]).Pluck("id", &found).Error; err != nil {
+			return nil, err
+		}
+		for _, id := range found {
+			out[id] = true
+		}
+	}
+	return out, nil
+}
+
 func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, hostname string) ([]uint, error) {
 	var err error
 	var inboundIds []uint
@@ -362,8 +440,31 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if err != nil {
 			return nil, err
 		}
+		if act == "new" && client.Id != 0 {
+			return nil, common.NewError("new client must not carry an id; use edit to change an existing client")
+		}
+		if act == "edit" && client.Id == 0 {
+			return nil, common.NewError("client id is required for edit")
+		}
+		if act == "edit" {
+			if _, lockErr := lockClientResourceRow(tx, client.Id, "id"); lockErr != nil {
+				if database.IsNotFound(lockErr) {
+					return nil, common.NewErrorf("client #%d no longer exists", client.Id)
+				}
+				return nil, lockErr
+			}
+		}
+		if clientLegacySaveBeforeNameLockHook != nil {
+			clientLegacySaveBeforeNameLockHook(act)
+		}
+		if err = LockClientName(tx, client.Name); err != nil {
+			return nil, err
+		}
 		if err = s.validateClientName(tx, &client); err != nil {
 			return nil, err
+		}
+		if clientLegacySaveAfterNameCheckHook != nil {
+			clientLegacySaveAfterNameCheckHook(act)
 		}
 		var resetUsage bool
 		if act == "edit" {
@@ -439,72 +540,7 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			}
 		}
 	case "addbulk":
-		var clients []*model.Client
-		err = json.Unmarshal(data, &clients)
-		if err != nil {
-			return nil, err
-		}
-		now := time.Now().Unix()
-		// Every client is validated before any of them is written, so the
-		// batch has to be checked against itself as well as against the table.
-		seen := make(map[string]bool, len(clients))
-		for _, client := range clients {
-			if err = s.validateClientName(tx, client); err != nil {
-				return nil, err
-			}
-			if client.MaxConns < 0 {
-				client.MaxConns = 0
-			}
-			if client.IPLimit < 0 {
-				client.IPLimit = 0
-			}
-			if err = validateClientRates(client); err != nil {
-				return nil, err
-			}
-			if err = validateDynamicRule(dynamicRuleOf(client)); err != nil {
-				return nil, err
-			}
-			if strings.TrimSpace(client.UUID) == "" {
-				client.UUID = util.NewUUID()
-			}
-			if err = normalizeUnifiedUUID(client); err != nil {
-				return nil, err
-			}
-			if err = fillMissingUnifiedCredential(client); err != nil {
-				return nil, err
-			}
-			if seen[client.Name] {
-				return nil, common.NewErrorf("duplicate client name %q in request", client.Name)
-			}
-			seen[client.Name] = true
-			if err = setConfigIdentity(client); err != nil {
-				return nil, err
-			}
-			client.CreatedAt = now
-			var ids []uint
-			if ids, err = parseClientInboundIDs(client.Inbounds); err != nil {
-				return nil, err
-			}
-			inboundIds = common.UnionUintArray(inboundIds, ids)
-		}
-		err = s.updateLinksWithFixedInbounds(tx, clients, hostname)
-		if err != nil {
-			return nil, err
-		}
-		err = tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Save(clients).Error
-		if err != nil {
-			return nil, err
-		}
-		if err = saveClientInboundRelations(tx, clients); err != nil {
-			return nil, err
-		}
-		newIDs := make([]uint, 0, len(clients))
-		for _, c := range clients {
-			newIDs = append(newIDs, c.Id)
-		}
-		if err = database.EnsureClientUsageForClients(tx, newIDs); err != nil {
-			return nil, err
-		}
+		return s.saveClientAddBulk(tx, data, hostname, true)
 	case "editbulk":
 		// The limits dialog sends a field-level object; older callers (and the
 		// inbound add/remove actions) still send a full client array.
@@ -516,12 +552,12 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if err != nil {
 			return nil, err
 		}
-		s.preserveMissingRatesBulk(tx, clients, data)
-		s.preserveMissingDynamicRuleBulk(tx, clients, data)
-		s.preserveMissingUUIDBulk(tx, clients, data)
-		seen := make(map[string]bool, len(clients))
 		seenIds := make(map[uint]bool, len(clients))
-		for _, client := range clients {
+		ids := make([]uint, 0, len(clients))
+		for i, client := range clients {
+			if client == nil {
+				return nil, common.NewErrorf("editbulk client #%d is empty", i+1)
+			}
 			// GORM's Save would insert a missing row. A bulk edit must only
 			// touch clients that still exist, otherwise a user deleted in
 			// another tab would be resurrected by a stale selection.
@@ -532,14 +568,34 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 				return nil, common.NewErrorf("duplicate client id %d in request", client.Id)
 			}
 			seenIds[client.Id] = true
-			var exists int64
-			if err = tx.Model(&model.Client{}).Where("id = ?", client.Id).Count(&exists).Error; err != nil {
-				return nil, err
-			}
-			if exists == 0 {
+			ids = append(ids, client.Id)
+		}
+		if err = lockClientResourceRows(tx, ids); err != nil {
+			return nil, err
+		}
+		if clientLegacySaveBeforeNameLockHook != nil {
+			clientLegacySaveBeforeNameLockHook(act)
+		}
+		if err = LockClientName(tx, ""); err != nil {
+			return nil, err
+		}
+		s.preserveMissingRatesBulk(tx, clients, data)
+		s.preserveMissingDynamicRuleBulk(tx, clients, data)
+		s.preserveMissingUUIDBulk(tx, clients, data)
+		existingIDs, err := loadExistingClientIDs(tx, ids)
+		if err != nil {
+			return nil, err
+		}
+		existingNames, err := s.loadClientNameIDs(tx, clients)
+		if err != nil {
+			return nil, err
+		}
+		seen := make(map[string]bool, len(clients))
+		for _, client := range clients {
+			if !existingIDs[client.Id] {
 				return nil, common.NewErrorf("client %q no longer exists", client.Name)
 			}
-			if err = s.validateClientName(tx, client); err != nil {
+			if err = validateClientNameWithExisting(client, existingNames, true); err != nil {
 				return nil, err
 			}
 			if client.MaxConns < 0 {
@@ -573,6 +629,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 				inboundIds = common.UnionUintArray(inboundIds, changedInboundIds)
 			}
 		}
+		if clientLegacySaveAfterNameCheckHook != nil {
+			clientLegacySaveAfterNameCheckHook(act)
+		}
 		if len(inboundIds) > 0 {
 			err = s.updateLinksWithFixedInbounds(tx, clients, hostname)
 			if err != nil {
@@ -597,6 +656,101 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		return nil, common.NewErrorf("unknown action: %s", act)
 	}
 
+	return inboundIds, nil
+}
+
+// saveClientAddBulk is shared by legacy ConfigService.Save addbulk and real
+// imports. Import holds the name lock around its whole transaction, so it
+// calls this with lockName=false to avoid taking the same advisory lock twice.
+func (s *ClientService) saveClientAddBulk(tx *gorm.DB, data json.RawMessage, hostname string, lockName bool) ([]uint, error) {
+	var err error
+	var inboundIds []uint
+	var clients []*model.Client
+	if err = json.Unmarshal(data, &clients); err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	if lockName {
+		if clientLegacySaveBeforeNameLockHook != nil {
+			clientLegacySaveBeforeNameLockHook("addbulk")
+		}
+		if err = LockClientName(tx, ""); err != nil {
+			return nil, err
+		}
+	}
+	existingNames, err := s.loadClientNameIDs(tx, clients)
+	if err != nil {
+		return nil, err
+	}
+	// Every client is validated before any of them is written, so the
+	// batch has to be checked against itself as well as against the table.
+	seen := make(map[string]bool, len(clients))
+	for i, client := range clients {
+		if client == nil {
+			return nil, common.NewErrorf("addbulk client #%d is empty", i+1)
+		}
+		if client.Id != 0 {
+			return nil, common.NewErrorf("addbulk client #%d must not carry an id; new clients cannot overwrite existing rows", i+1)
+		}
+		if err = validateClientNameWithExisting(client, existingNames, false); err != nil {
+			return nil, err
+		}
+		if client.MaxConns < 0 {
+			client.MaxConns = 0
+		}
+		if client.IPLimit < 0 {
+			client.IPLimit = 0
+		}
+		if err = validateClientRates(client); err != nil {
+			return nil, err
+		}
+		if err = validateDynamicRule(dynamicRuleOf(client)); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(client.UUID) == "" {
+			client.UUID = util.NewUUID()
+		}
+		if err = normalizeUnifiedUUID(client); err != nil {
+			return nil, err
+		}
+		if err = fillMissingUnifiedCredential(client); err != nil {
+			return nil, err
+		}
+		if seen[client.Name] {
+			return nil, common.NewErrorf("duplicate client name %q in request", client.Name)
+		}
+		seen[client.Name] = true
+		if err = setConfigIdentity(client); err != nil {
+			return nil, err
+		}
+		client.CreatedAt = now
+		var ids []uint
+		if ids, err = parseClientInboundIDs(client.Inbounds); err != nil {
+			return nil, err
+		}
+		inboundIds = common.UnionUintArray(inboundIds, ids)
+	}
+	if lockName && clientLegacySaveAfterNameCheckHook != nil {
+		clientLegacySaveAfterNameCheckHook("addbulk")
+	}
+	err = s.updateLinksWithFixedInbounds(tx, clients, hostname)
+	if err != nil {
+		return nil, err
+	}
+	err = tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Save(clients).Error
+	if err != nil {
+		return nil, err
+	}
+	if err = saveClientInboundRelations(tx, clients); err != nil {
+		return nil, err
+	}
+	newIDs := make([]uint, 0, len(clients))
+	for _, c := range clients {
+		newIDs = append(newIDs, c.Id)
+	}
+	if err = database.EnsureClientUsageForClients(tx, newIDs); err != nil {
+		return nil, err
+	}
 	return inboundIds, nil
 }
 
@@ -650,97 +804,7 @@ func (s *ClientService) bulkEditPartial(tx *gorm.DB, data json.RawMessage) ([]ui
 	if err := json.Unmarshal(data, &req); err != nil {
 		return nil, err
 	}
-	if len(req.Ids) == 0 {
-		return nil, common.NewErrorf("no clients selected for bulk edit")
-	}
-	if req.AddDays > maxBulkAddDays || req.AddDays < -maxBulkAddDays {
-		return nil, common.NewErrorf("addDays must be between -%d and %d", maxBulkAddDays, maxBulkAddDays)
-	}
-	if req.AddVolume > maxBulkAddGB || req.AddVolume < -maxBulkAddGB {
-		return nil, common.NewErrorf("addVolume must be between -%d and %d GB", maxBulkAddGB, maxBulkAddGB)
-	}
-	clampLimit := func(v *int) *int {
-		if v == nil {
-			return nil
-		}
-		n := *v
-		if n < 0 {
-			n = 0
-		}
-		return &n
-	}
-	req.MaxConns = clampLimit(req.MaxConns)
-	req.IPLimit = clampLimit(req.IPLimit)
-	req.UpMbps = clampLimit(req.UpMbps)
-	req.DownMbps = clampLimit(req.DownMbps)
-	if req.UpMbps != nil && int64(*req.UpMbps) > rateconv.MaxMbps {
-		return nil, common.NewErrorf("upMbps must not exceed %d", rateconv.MaxMbps)
-	}
-	if req.DownMbps != nil && int64(*req.DownMbps) > rateconv.MaxMbps {
-		return nil, common.NewErrorf("downMbps must not exceed %d", rateconv.MaxMbps)
-	}
-	// The whole batch shares one policy, so it is validated once before any
-	// row is touched. A nil pointer means "keep"; enabled=false is a valid
-	// explicit release.
-	if req.DynamicDown != nil {
-		if err := validateDynamicRule(req.DynamicDown.rule()); err != nil {
-			return nil, err
-		}
-	}
-
-	seen := make(map[uint]bool, len(req.Ids))
-	clients := make([]*model.Client, 0, len(req.Ids))
-	for _, id := range req.Ids {
-		if id == 0 {
-			return nil, common.NewErrorf("client id is required for bulk edit")
-		}
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		var client model.Client
-		if err := tx.First(&client, id).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, common.NewErrorf("client #%d no longer exists", id)
-			}
-			return nil, err
-		}
-		if req.MaxConns != nil {
-			client.MaxConns = *req.MaxConns
-		}
-		if req.IPLimit != nil {
-			client.IPLimit = *req.IPLimit
-		}
-		if req.UpMbps != nil {
-			client.UpMbps = *req.UpMbps
-		}
-		if req.DownMbps != nil {
-			client.DownMbps = *req.DownMbps
-		}
-		if req.Enable != nil {
-			client.Enable = *req.Enable
-		}
-		if req.DynamicDown != nil {
-			if req.DynamicDown.Enabled {
-				applyDynamicRule(&client, req.DynamicDown.rule())
-			} else {
-				// Keep the parameters for a later re-enable, but release the
-				// running cap on the next runtime sync.
-				client.DynamicDownEnabled = false
-			}
-		}
-		if req.AddDays != 0 && client.Expiry > 0 {
-			client.Expiry += req.AddDays * 86400
-		}
-		if req.AddVolume != 0 && client.Volume > 0 {
-			client.Volume += req.AddVolume * (1024 * 1024 * 1024)
-		}
-		if err := validateClientRates(&client); err != nil {
-			return nil, err
-		}
-		clients = append(clients, &client)
-	}
-	if err := tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Save(clients).Error; err != nil {
+	if err := applyLegacyBulkEditPartial(tx, req); err != nil {
 		return nil, err
 	}
 	return nil, nil
@@ -806,11 +870,7 @@ func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, er
 		inboundIds = common.UnionUintArray(inboundIds, ids)
 	}
 
-	removedBindings, err := deleteBindingsForClients(tx, clientIDs)
-	if err != nil {
-		return nil, false, err
-	}
-	changed, err := s.removeClientRoutes(tx, names)
+	changed, err := deleteClientResources(tx, names, clientIDs)
 	if err != nil {
 		return nil, false, err
 	}
@@ -832,13 +892,6 @@ func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, er
 	if err = DeleteClientSubscriptions(tx, ids); err != nil {
 		return nil, false, err
 	}
-	bindingChanged, err := cleanupDeletedClientOutbounds(tx, removedBindings)
-	if err != nil {
-		return nil, false, err
-	}
-	if bindingChanged {
-		changed = true
-	}
 	return inboundIds, changed, nil
 }
 
@@ -855,130 +908,6 @@ func authUserNames(raw json.RawMessage) []string {
 		return []string{name}
 	}
 	return nil
-}
-
-// removeClientRoutes deletes the generated route/outbound pair for each name.
-// The stored config is updated in the same transaction as the outbound rows.
-func (s *ClientService) removeClientRoutes(tx *gorm.DB, names map[string]bool) (bool, error) {
-	var setting model.Setting
-	if err := tx.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil {
-		return false, err
-	}
-	if strings.TrimSpace(setting.Value) == "" {
-		return false, nil
-	}
-	var cfg SingBoxConfig
-	if err := json.Unmarshal([]byte(setting.Value), &cfg); err != nil {
-		return false, common.NewError("cannot read the stored route config: ", err)
-	}
-	route := map[string]json.RawMessage{}
-	if len(cfg.Route) > 0 {
-		if err := json.Unmarshal(cfg.Route, &route); err != nil {
-			return false, common.NewError("cannot read route: ", err)
-		}
-	}
-	var rules []json.RawMessage
-	if raw, ok := route["rules"]; ok && len(raw) > 0 {
-		if err := json.Unmarshal(raw, &rules); err != nil {
-			return false, common.NewError("cannot read route rules: ", err)
-		}
-	}
-
-	removedTags := make(map[string]bool)
-	removedRule := false
-	kept := make([]json.RawMessage, 0, len(rules))
-	for _, rule := range rules {
-		var probe struct {
-			AuthUser json.RawMessage `json:"auth_user"`
-			Action   string          `json:"action"`
-			Outbound string          `json:"outbound"`
-			Type     string          `json:"type"`
-			Invert   bool            `json:"invert"`
-		}
-		if err := json.Unmarshal(rule, &probe); err != nil {
-			kept = append(kept, rule)
-			continue
-		}
-		users := authUserNames(probe.AuthUser)
-		// Only simple top-level auth_user rules are safe to delete. Logical or
-		// inverted rules can affect other users, so they stay untouched.
-		if len(users) == 0 || probe.Type == "logical" || probe.Invert {
-			kept = append(kept, rule)
-			continue
-		}
-		allDeleted := true
-		for _, user := range users {
-			if !names[user] {
-				allDeleted = false
-				break
-			}
-		}
-		if !allDeleted {
-			kept = append(kept, rule)
-			continue
-		}
-		if probe.Outbound != "" {
-			removedTags[probe.Outbound] = true
-		}
-		removedRule = true
-	}
-	if !removedRule {
-		return false, nil
-	}
-
-	// Keep an outbound that is still the route.final or referenced by a
-	// surviving rule; deleting it would make the stored config invalid.
-	referenced := make(map[string]bool)
-	for _, rule := range kept {
-		var probe struct {
-			Outbound string `json:"outbound"`
-		}
-		if json.Unmarshal(rule, &probe) == nil && probe.Outbound != "" {
-			referenced[probe.Outbound] = true
-		}
-	}
-	referenced[routeFinal(route)] = true
-	for tag := range removedTags {
-		if referenced[tag] {
-			delete(removedTags, tag)
-		}
-	}
-
-	encodedRules, err := json.Marshal(kept)
-	if err != nil {
-		return false, err
-	}
-	route["rules"] = encodedRules
-	encodedRoute, err := json.Marshal(route)
-	if err != nil {
-		return false, err
-	}
-	cfg.Route = encodedRoute
-	encodedConfig, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return false, err
-	}
-	if err = tx.Model(model.Setting{}).Where("key = ?", "config").Update("value", string(encodedConfig)).Error; err != nil {
-		return false, err
-	}
-	for tag := range removedTags {
-		var outbound model.Outbound
-		err := tx.Where("tag = ?", tag).First(&outbound).Error
-		if err == gorm.ErrRecordNotFound {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		// Built-in outbounds are shared defaults, not per-client resources.
-		if outbound.Type == "direct" || outbound.Type == "block" {
-			continue
-		}
-		if err = tx.Where("tag = ?", tag).Delete(model.Outbound{}).Error; err != nil {
-			return false, err
-		}
-	}
-	return true, nil
 }
 
 func routeFinal(route map[string]json.RawMessage) string {
@@ -1136,7 +1065,7 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 		if err != nil {
 			return nil, err
 		}
-		LastUpdate = dt
+		atomic.StoreInt64(&LastUpdate, dt)
 	}
 
 	return inboundIds, nil
@@ -1244,7 +1173,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 		if err != nil {
 			return nil, err
 		}
-		LastUpdate = dt
+		atomic.StoreInt64(&LastUpdate, dt)
 	}
 	return inboundIds, nil
 }
@@ -1296,7 +1225,7 @@ func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 			}).Error; err != nil {
 				return err
 			}
-			LastUpdate = dt
+			atomic.StoreInt64(&LastUpdate, dt)
 		}
 		return nil
 	})

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"net/http"
 	"strings"
 
 	"github.com/alireza0/s-ui/util/common"
@@ -21,14 +22,20 @@ func NewAPIHandler(g *gin.RouterGroup, a2 *APIv2Handler) {
 }
 
 func (a *APIHandler) initRouter(g *gin.RouterGroup) {
+	g.Use(databaseSwitchFenceMiddleware(g.BasePath()))
 	g.Use(func(c *gin.Context) {
 		path := c.Request.URL.Path
-		if !strings.HasSuffix(path, "login") && !strings.HasSuffix(path, "logout") {
+		base := strings.TrimSuffix(g.BasePath(), "/")
+		rel := strings.TrimPrefix(path, base)
+		exempt := (c.Request.Method == http.MethodPost && rel == "/login") ||
+			(c.Request.Method == http.MethodGet && rel == "/logout")
+		if !exempt {
 			checkLogin(c)
 		}
 	})
 	g.POST("/:postAction", a.postHandler)
 	g.GET("/:getAction", a.getHandler)
+	registerClientResourceRoutes(g, func(c *gin.Context) string { return GetLoginUser(c) })
 }
 
 func (a *APIHandler) postHandler(c *gin.Context) {
@@ -60,11 +67,23 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 	case "subConvert":
 		a.ApiService.SubConvert(c)
 	case "importdb":
+		setDatabaseSwitchAuthHooks(c, a.databaseSwitchAuthHooks())
 		a.ApiService.ImportDb(c)
 	case "restorePreview":
 		a.ApiService.RestorePreview(c)
 	case "restoreConfirm":
+		setDatabaseSwitchAuthHooks(c, a.databaseSwitchAuthHooks())
 		a.ApiService.RestoreConfirm(c)
+	case "databaseBackupNow":
+		a.ApiService.BackupNow(c)
+	case "databaseScheduleSave":
+		a.ApiService.SaveBackupSchedule(c)
+	case "databaseMigrationPreflight":
+		a.ApiService.DatabaseMigrationPreflight(c)
+	case "databaseMigrationConfirm":
+		a.ApiService.DatabaseMigrationConfirm(c)
+	case "databaseMigrationCancel":
+		a.ApiService.DatabaseMigrationCancel(c)
 	case "addToken":
 		a.ApiService.AddToken(c, loginUser)
 		a.apiv2.ReloadTokens()
@@ -148,6 +167,10 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.ApiService.CheckUpdate(c)
 	case "getdb":
 		a.ApiService.GetDb(c)
+	case "databaseAdmin":
+		a.ApiService.GetDatabaseAdmin(c)
+	case "databaseBackupDownload":
+		a.ApiService.DownloadManagedBackup(c)
 	case "tokens":
 		a.ApiService.GetTokens(c, GetLoginUser(c))
 	case "singbox-config":

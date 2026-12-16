@@ -164,7 +164,8 @@ func (s *UserService) ChangePass(loginUser string, oldPass string, newUser strin
 func (s *UserService) LoadTokens() ([]byte, error) {
 	db := database.GetDB()
 	var tokens []model.Tokens
-	err := db.Model(model.Tokens{}).Preload("User").Where("expiry == 0 or expiry > ?", time.Now().Unix()).Find(&tokens).Error
+	now := time.Now().Unix()
+	err := db.Model(model.Tokens{}).Preload("User").Where("(expiry = ? OR expiry > ?)", 0, now).Find(&tokens).Error
 	if err != nil {
 		return nil, err
 	}

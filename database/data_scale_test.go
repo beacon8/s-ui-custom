@@ -74,6 +74,15 @@ func TestDataScaleSynthetic(t *testing.T) {
 	seedStart := time.Now()
 	seedSyntheticOld(t, raw, n)
 	seedDur := time.Since(seedStart)
+	if err := raw.AutoMigrate(&model.ClientEgressBinding{}); err != nil {
+		t.Fatal(err)
+	}
+	preflightStart := time.Now()
+	preflightReport, preflightPlans, preflightErr := database.PreflightEgressBindings(raw)
+	preflightDur := time.Since(preflightStart)
+	if preflightErr != nil || preflightReport == nil || len(preflightPlans) != n {
+		t.Fatalf("preflight scale build failed: plans=%d err=%v report=%+v", len(preflightPlans), preflightErr, preflightReport)
+	}
 	sqlDB, err := raw.DB()
 	if err != nil {
 		t.Fatal(err)
@@ -172,8 +181,8 @@ func TestDataScaleSynthetic(t *testing.T) {
 	if mem.Alloc > peakAlloc {
 		peakAlloc = mem.Alloc
 	}
-	t.Logf("SCALE backend=%s n=%d seed=%s upgrade=%s config=%s configBytes=%d addr50=%s addrSQL=%d import1000=%s heapAlloc=%d",
-		backend, n, seedDur, upgradeDur, configDur, configBytes, addrDur, sqlCount, importDur, peakAlloc)
+	t.Logf("SCALE backend=%s n=%d seed=%s preflight=%s upgrade=%s config=%s configBytes=%d addr50=%s addrSQL=%d import1000=%s heapAlloc=%d",
+		backend, n, seedDur, preflightDur, upgradeDur, configDur, configBytes, addrDur, sqlCount, importDur, peakAlloc)
 	_ = strings.Builder{}
 }
 

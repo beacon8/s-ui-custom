@@ -350,6 +350,9 @@ func (a *ApiService) Upgrade(c *gin.Context) {
 }
 
 func (a *ApiService) GetDb(c *gin.Context) {
+	if _, ok := requireDatabaseAdmin(c); !ok {
+		return
+	}
 	exclude := c.Query("exclude")
 	tmp, err := os.CreateTemp("", "s-ui-backup-*.suibak")
 	if err != nil {
@@ -358,7 +361,10 @@ func (a *ApiService) GetDb(c *gin.Context) {
 	}
 	path := tmp.Name()
 	defer os.Remove(path)
-	if _, err := database.BuildBackup(tmp, exclude); err != nil {
+	if err := service.WithDatabaseOperation(func() error {
+		_, buildErr := database.BuildBackup(tmp, exclude)
+		return buildErr
+	}); err != nil {
 		tmp.Close()
 		jsonMsg(c, "", err)
 		return
@@ -511,15 +517,82 @@ func (a *ApiService) SubConvert(c *gin.Context) {
 }
 
 func (a *ApiService) ImportDb(c *gin.Context) {
+	if _, ok := requireDatabaseAdmin(c); !ok {
+		return
+	}
 	file, _, err := c.Request.FormFile("db")
 	if err != nil {
 		jsonMsg(c, "", err)
 		return
 	}
 	defer file.Close()
-	err = database.ImportDB(file)
-	if err == nil {
-		err = service.EnsureSubscriptionShortCodes()
+	outcomeUncertain := false
+	committedPostFailure := false
+	committedRestartFailed := false
+	authRefreshFailed := false
+	var ordinaryErr error
+	err = service.WithDatabaseOperation(func() error {
+		importErr := importDatabaseFile(file)
+		if importErr != nil {
+			stage, ok := database.ImportDBErrorStage(importErr)
+			if !ok {
+				stage = database.ImportDBStageUnknown
+			}
+			switch stage {
+			case database.ImportDBStageBeforeWrite, database.ImportDBStageRolledBack:
+				ordinaryErr = importErr
+				return importErr
+			case database.ImportDBStageCommitted:
+				committedRestartFailed = true
+				invalidateAfterDatabaseSwitch()
+				abandonDatabaseSwitchAuth(c)
+				quarantineDatabaseSwitchAfterCleanup(importCommittedRestartFailedMessage)
+				return common.NewError(importCommittedRestartFailedMessage)
+			default:
+				outcomeUncertain = true
+				invalidateAfterDatabaseSwitch()
+				abandonDatabaseSwitchAuth(c)
+				quarantineDatabaseSwitchAfterCleanup(importOutcomeUncertainMessage)
+				return common.NewError(importOutcomeUncertainMessage)
+			}
+		}
+		// ImportDB returned nil, so the SQLite file was definitely replaced.
+		// Invalidate old selections/previews and refresh administrator auth even
+		// if a subsequent step fails.
+		invalidateAfterDatabaseSwitch()
+		if refreshErr := refreshDatabaseSwitchAuth(c); refreshErr != nil {
+			authRefreshFailed = true
+			abandonDatabaseSwitchAuth(c)
+			quarantineDatabaseSwitchAfterCleanup(importAuthRefreshFailedMessage)
+			return common.NewError(importAuthRefreshFailedMessage)
+		}
+		if ensureErr := ensureSubscriptionShortCodesAfterImport(); ensureErr != nil {
+			committedPostFailure = true
+			abandonDatabaseSwitchAuth(c)
+			quarantineDatabaseSwitchAfterCleanup(importPostFailureMessage)
+			return common.NewError(importPostFailureMessage)
+		}
+		return nil
+	})
+	if outcomeUncertain {
+		writeDatabaseSwitchFailure(c, importOutcomeUncertainMessage)
+		return
+	}
+	if committedRestartFailed {
+		writeDatabaseSwitchFailure(c, importCommittedRestartFailedMessage)
+		return
+	}
+	if authRefreshFailed {
+		writeDatabaseSwitchFailure(c, importAuthRefreshFailedMessage)
+		return
+	}
+	if committedPostFailure {
+		writeDatabaseSwitchFailure(c, importPostFailureMessage)
+		return
+	}
+	if ordinaryErr != nil {
+		jsonMsg(c, "", ordinaryErr)
+		return
 	}
 	jsonMsg(c, "", err)
 }

@@ -121,7 +121,11 @@ func TestEgressBindingPreflightListsAmbiguitiesAndKeepsManualRoutes(t *testing.T
 			// Rewrite the config with: renamed alice exclusive route, a manual
 			// route for a non-import client, a conditional route for bob's
 			// import, and a shared outbound used by carol + dave.
-			cfg := `{"route":{"rules":[
+			// Keep the baseline sample's explicit final=direct: without it the
+			// first outbound (out-alice, id=20) would become the implicit default
+			// for unbound users, contradicting this positive case's expectation
+			// that alice remains exclusively bound.
+			cfg := `{"route":{"final":"direct","rules":[
 				{"action":"sniff"},
 				{"protocol":["dns"],"action":"hijack-dns"},
 				{"auth_user":["alice-renamed"],"action":"route","outbound":"out-alice"},
@@ -281,6 +285,53 @@ func TestEgressBindingPreflightRejectsSharedFinalAndEarlierReject(t *testing.T) 
 			db.Where("key = ?", "config").First(&cfgRow)
 			if !strings.Contains(cfgRow.Value, `"out-alice"`) || !strings.Contains(cfgRow.Value, `"reject"`) {
 				t.Fatalf("manual/final rules changed: %s", cfgRow.Value)
+			}
+		})
+	}
+}
+
+func TestEgressBindingPreflightRejectsImplicitDefaultOutbound(t *testing.T) {
+	for _, backend := range []string{config.DBSQLite, config.DBPostgres} {
+		t.Run(backend, func(t *testing.T) {
+			dsn, _ := buildIsolatedOldSample(t, backend)
+			raw := openRawOldDatabase(t, backend, dsn)
+			// Remove route.final; out-alice (id 20) is scanned before direct
+			// (id 21), so it would become the implicit default.
+			cfg := `{"route":{"rules":[
+				{"action":"sniff"},
+				{"protocol":["dns"],"action":"hijack-dns"},
+				{"auth_user":["alice"],"action":"route","outbound":"out-alice"}
+			]}}`
+			if err := raw.Model(&model.Setting{}).Where("key = ?", "config").Update("value", cfg).Error; err != nil {
+				t.Fatal(err)
+			}
+			sqlDB, _ := raw.DB()
+			_ = sqlDB.Close()
+			upgradeOldSample(t, backend, dsn)
+			defer closeDB(t)
+			db := database.GetDB()
+			var bindings []model.ClientEgressBinding
+			db.Find(&bindings)
+			if len(bindings) != 0 {
+				t.Fatalf("implicit default bound outbound should not be claimed: %+v", bindings)
+			}
+			var row model.Setting
+			db.Where("key = ?", "migration_02b_conflicts").First(&row)
+			var conflicts []database.DataConflict
+			_ = json.Unmarshal([]byte(row.Value), &conflicts)
+			found := false
+			for _, c := range conflicts {
+				if c.Kind == "outbound_shared" && c.ObjectID == 1 {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("implicit default conflict missing: %+v", conflicts)
+			}
+			var cfgRow model.Setting
+			db.Where("key = ?", "config").First(&cfgRow)
+			if !strings.Contains(cfgRow.Value, `"out-alice"`) {
+				t.Fatalf("auto rule was removed despite implicit default conflict: %s", cfgRow.Value)
 			}
 		})
 	}

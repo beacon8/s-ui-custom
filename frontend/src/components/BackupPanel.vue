@@ -56,6 +56,8 @@
         {{ $t('ui.backupSchedule') }}
       </a-descriptions-item>
     </a-descriptions>
+
+    <DatabaseAdminPanel class="backup-admin" />
   </a-card>
 </template>
 
@@ -63,6 +65,7 @@
 import { computed, ref } from 'vue'
 import { i18n } from '@/locales'
 import { pickBackupFile } from '@/utils/restoreBackup'
+import DatabaseAdminPanel from '@/components/DatabaseAdminPanel.vue'
 
 const exclude = ref<string[]>(['stats', 'changes'])
 const lastBackup = ref<number>(Number(localStorage.getItem('lastBackupAt') ?? 0))
@@ -94,6 +97,10 @@ const restore = () => {
 }
 
 .backup-meta {
+  margin-top: 20px;
+}
+
+.backup-admin {
   margin-top: 20px;
 }
 </style>

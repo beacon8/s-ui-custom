@@ -98,12 +98,18 @@ func TestSuibakRoundTripBothBackends(t *testing.T) {
 		if manifest.PayloadSHA256 == "" || manifest.PayloadBytes == 0 {
 			t.Fatal("manifest missing payload checksum/size")
 		}
+		if manifest.SchemaLayout != "s-ui-21" || len(manifest.Tables) != 21 || !backupManifestHasTable(manifest, "traffic_checkpoints") {
+			t.Fatalf("current manifest = layout:%q tables:%d checkpoint:%v", manifest.SchemaLayout, len(manifest.Tables), backupManifestHasTable(manifest, "traffic_checkpoints"))
+		}
 		inspected, err := database.InspectBackup(backupPath)
 		if err != nil {
 			t.Fatalf("InspectBackup: %v", err)
 		}
 		if len(inspected.Tables) != len(manifest.Tables) {
 			t.Fatalf("inspected tables = %d, want %d", len(inspected.Tables), len(manifest.Tables))
+		}
+		if inspected.SchemaLayout != "s-ui-21" || !backupManifestHasTable(*inspected, "traffic_checkpoints") {
+			t.Fatalf("inspected manifest missing s-ui-21 checkpoint table: %+v", inspected)
 		}
 
 		db := database.GetDB()
@@ -211,6 +217,16 @@ var allBackupTables = []string{
 	"users", "tokens", "stats", "clients", "changes", "import_batches",
 	"subscription_groups", "subscription_members", "relay_plans",
 	"subscription_relay_bindings", "client_inbounds", "client_egress_bindings", "client_usage",
+	"client_idempotencies", "traffic_checkpoints",
+}
+
+func backupManifestHasTable(m database.BackupManifest, name string) bool {
+	for _, table := range m.Tables {
+		if table.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func writeCraftedBackup(t *testing.T, manifest map[string]any, ndjson string) string {
@@ -226,36 +242,25 @@ func writeCraftedBackupRaw(t *testing.T, manifest map[string]any, ndjson string)
 func writeCraftedBackupOpt(t *testing.T, manifest map[string]any, ndjson string, fillExcluded bool) string {
 	t.Helper()
 	if fillExcluded {
+		// Crafted current-layout fixtures list the requested test tables first
+		// (in their original order) and all remaining schema tables as empty
+		// included tables, with the independent current layout marker. Explicit
+		// manifest["excluded"] entries are preserved for negative tests.
+		tables, _ := manifest["tables"].([]map[string]any)
 		included := map[string]bool{}
-		if tables, ok := manifest["tables"].([]map[string]any); ok {
-			for _, row := range tables {
-				if name, ok := row["name"].(string); ok {
-					included[name] = true
-				}
-			}
-		}
-		excluded := map[string]bool{}
-		var excludedList []string
-		switch ex := manifest["excluded"].(type) {
-		case []string:
-			for _, name := range ex {
-				excluded[name] = true
-				excludedList = append(excludedList, name)
-			}
-		case []any:
-			for _, v := range ex {
-				if name, ok := v.(string); ok {
-					excluded[name] = true
-					excludedList = append(excludedList, name)
-				}
+		for _, row := range tables {
+			if name, ok := row["name"].(string); ok {
+				included[name] = true
 			}
 		}
 		for _, name := range allBackupTables {
-			if !included[name] && !excluded[name] {
-				excludedList = append(excludedList, name)
+			if !included[name] {
+				tables = append(tables, map[string]any{"name": name, "rows": 0})
+				included[name] = true
 			}
 		}
-		manifest["excluded"] = excludedList
+		manifest["tables"] = tables
+		manifest["schemaLayout"] = "s-ui-21"
 	}
 	var compressed bytes.Buffer
 	gz := gzip.NewWriter(&compressed)

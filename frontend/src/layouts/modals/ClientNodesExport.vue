@@ -18,12 +18,13 @@
                 <a-radio-group
                   v-model:value="scope"
                   size="small"
+                  :disabled="exporting"
                 >
                   <a-radio-button value="selected">
-                    {{ $t('client.exportSelected', { count: selectedClients.length }) }}
+                    {{ $t('client.exportSelected', { count: selectedScopeCount }) }}
                   </a-radio-button>
                   <a-radio-button value="filtered">
-                    {{ $t('client.exportFiltered', { count: filteredClients.length }) }}
+                    {{ $t('client.exportFiltered', { count: filteredScopeCount }) }}
                   </a-radio-button>
                 </a-radio-group>
               </div>
@@ -35,7 +36,11 @@
                   v-model:value="selectedProtocols"
                   :options="protocolOptions"
                   size="small"
+                  :disabled="exporting"
                 />
+                <div class="export-hint">
+                  {{ $t('client.exportAllProtocolsHint') }}
+                </div>
               </div>
             </div>
 
@@ -47,6 +52,7 @@
                 <a-input
                   v-model:value="serviceCode"
                   size="small"
+                  :disabled="exporting"
                   placeholder="JP-01"
                   :aria-label="$t('client.exportServiceCode')"
                   @blur="persistServiceCode"
@@ -60,6 +66,7 @@
                 <a-input
                   v-model:value="socksHost"
                   size="small"
+                  :disabled="exporting"
                   :status="socksHostError ? 'error' : undefined"
                   :aria-label="$t('client.exportSocksAddress')"
                 />
@@ -98,13 +105,38 @@
             <div class="export-table-bar">
               <div class="export-table-title">
                 {{ $t('client.exportTableTitle') }}
+                · {{ $t('client.exportPreviewPage', { page: previewPageNumber, total: scopeCount }) }}
               </div>
-              <a-button
-                size="small"
-                @click="relayLibraryVisible = true"
-              >
-                {{ $t('client.relayLibraryButton', { count: relayLibrary.length }) }}
-              </a-button>
+              <a-space>
+                <a-button
+                  size="small"
+                  :disabled="!canPreviewPrev"
+                  @click="previewPrev"
+                >
+                  {{ $t('client.exportPrevPage') }}
+                </a-button>
+                <a-button
+                  size="small"
+                  :disabled="!canPreviewNext"
+                  @click="previewNext"
+                >
+                  {{ $t('client.exportNextPage') }}
+                </a-button>
+                <a-button
+                  size="small"
+                  :disabled="exporting"
+                  :loading="scopeLoading"
+                  @click="reloadScope"
+                >
+                  {{ $t('client.exportReloadScope') }}
+                </a-button>
+                <a-button
+                  size="small"
+                  @click="relayLibraryVisible = true"
+                >
+                  {{ $t('client.relayLibraryButton', { count: relayLibrary.length }) }}
+                </a-button>
+              </a-space>
             </div>
 
             <div
@@ -122,11 +154,13 @@
                 >
                   <span class="export-socks-name">{{ item.clientName }}</span>
                   <a-select
-                    v-model:value="socksChoice[item.clientId]"
+                    :value="socksChoice[item.clientId]"
                     size="small"
+                    :disabled="exporting"
                     class="export-socks-select"
                     :options="socksOptions(item.clientId, item.clientName)"
                     :aria-label="$t('client.exportSocksEntry')"
+                    @change="(value: any) => onSocksChoiceChange(item.clientId, Number(value))"
                   />
                   <span class="export-socks-value">{{ socksCellForClient(item.clientId) }}</span>
                 </div>
@@ -158,13 +192,15 @@
                 </template>
                 <template v-else-if="column.key === 'server'">
                   <a-auto-complete
-                    v-model:value="record.server"
+                    :value="record.server"
+                    :disabled="exporting"
                     class="export-server-autocomplete"
                     :options="relayOptions"
                     :filter-option="false"
                     size="small"
                     :status="serverError(record) ? 'error' : undefined"
                     :aria-label="$t('client.exportRelayAddress')"
+                    @update:value="(value: string) => updateRowEdit(record.key, { server: value })"
                   />
                   <div
                     v-if="serverError(record)"
@@ -181,14 +217,16 @@
                 </template>
                 <template v-else-if="column.key === 'port'">
                   <a-input-number
-                    v-model:value="record.serverPort"
+                    :value="record.serverPort"
                     size="small"
+                    :disabled="exporting"
                     :min="1"
                     :max="65535"
                     :precision="0"
                     style="width: 105px;"
                     :status="portError(record) ? 'error' : undefined"
                     :aria-label="$t('client.exportRelayPort')"
+                    @update:value="(value: number | string | null) => updateRowEdit(record.key, { serverPort: Number(value ?? 0) })"
                   />
                   <div
                     v-if="portError(record)"
@@ -284,7 +322,7 @@
               {{ $t('actions.close') }}
             </a-button>
             <a-button
-              :disabled="!visibleRows.length || invalidCount > 0 || exporting"
+              :disabled="!canExport || invalidCount > 0 || exporting"
               :loading="exporting"
               @click="downloadHtml"
             >
@@ -298,8 +336,8 @@
                 :loading="exporting"
                 @click="downloadZip"
               >
-                <template v-if="exporting && exportTotal">
-                  {{ $t('client.exportZipPreparing', { current: exportProgress, total: exportTotal }) }}
+                <template v-if="exporting">
+                  {{ $t('client.exportZipVolumeProgress', { volume: exportVolume, rows: exportRows }) }}
                 </template>
                 <template v-else>
                   {{ $t('client.exportDownloadZip') }}
@@ -421,19 +459,20 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch, onUnmounted } from 'vue'
 import QrcodeVue from 'qrcode.vue'
 import api from '@/plugins/api'
+import clientApi, { buildClientFilter, clientError, isSelectionUnavailable } from '@/clients/api'
 import { i18n } from '@/locales'
 import { push } from 'notivue'
-import type { Client } from '@/types/clients'
+import type { ClientExportItem, ClientFilter, ClientSelection, Link } from '@/types/clients'
 import {
   formatNodeAddress,
   isValidNodePort,
   parseNodeAddress,
   rewriteNodeAddress,
 } from '@/utils/nodeExport'
-import type { OutboundAddressEntry, OutboundAddressResponse } from '@/utils/outboundAddress'
+import type { OutboundAddressEntry } from '@/utils/outboundAddress'
 import {
   assignPngNames,
   buildExportXlsx,
@@ -458,29 +497,65 @@ import {
   upsertRelayAddress,
   type RelayAddressEntry,
 } from '@/utils/relayAddresses'
-import { createZip, type ZipEntry } from '@/utils/zip'
+import { type ZipEntry } from '@/utils/zip'
+import {
+  DEFAULT_EXPORT_VOLUME_LIMITS,
+  ExportCancelledError,
+  htmlExportVolumes,
+  zipExportVolumes,
+} from '@/clients/exportVolumes'
+import {
+  createExportPageState,
+  ExportPageValidationError,
+  ExportRequestError,
+  validateExportPage,
+  validateExportPreviewPage,
+  type ExportTargetSpec,
+} from '@/clients/exportPages'
 import { drawQrCard, QR_CARD_HEIGHT, QR_CARD_SCALE, QR_CARD_WIDTH } from '@/utils/qrCard'
+
+interface ExportSelectionInput extends ClientSelection {
+  excludeIds?: number[]
+}
 
 const props = defineProps<{
   visible: boolean
-  clients: Client[]
-  filteredClients: Client[]
+  selectedIds: number[]
+  selection: ExportSelectionInput | null
+  filter: ClientFilter
 }>()
 
 const emit = defineEmits<{ close: [] }>()
 
+const cancelExport = (): void => {
+  // Keep the current run id so its catch/finally can report issued volumes and
+  // reset the active state; only reopening/unmounting supersedes the run.
+  exportCancelled.value = true
+}
+
+const close = (): void => {
+  if (exporting.value) cancelExport()
+  emit('close')
+}
+
 const loading = ref(false)
 const exporting = ref(false)
 const exportProgress = ref(0)
-const exportTotal = ref(0)
+const exportVolume = ref(0)
+const exportRows = ref(0)
+const exportCancelled = ref(false)
+let exportRunId = 0
 const loadError = ref('')
 const scope = ref<'selected' | 'filtered'>('selected')
+const scopeLoading = ref(false)
 const selectedProtocols = ref<string[]>([])
+const discoveredProtocols = ref<string[]>([])
 const rows = ref<ExportRow[]>([])
-const details = reactive<Record<number, Client>>({})
 const addresses = reactive<Record<string, OutboundAddressEntry>>({})
 const socksByClient = reactive<Record<number, SocksEntry[]>>({})
 const socksChoice = reactive<Record<number, number>>({})
+const socksChoiceSignatures = reactive<Record<number, string>>({})
+const rowEdits = reactive<Record<string, { server?: string, serverPort?: number }>>({})
 const socksHost = ref('')
 const serviceCode = ref('')
 const persistedServiceCode = ref('')
@@ -492,15 +567,64 @@ const relayLibraryVisible = ref(false)
 const relayDraftAddress = ref('')
 const relayDraftRemark = ref('')
 
-const selectedClients = computed(() => props.clients)
-const filteredClients = computed(() => props.filteredClients)
+const frozenFiltered = ref<ClientSelection | null>(null)
+let suppressScopeWatch = false
+let scopeEpoch = 0
+let previewSeq = 0
+let unmounted = false
 
-const protocolOptions = computed(() => {
-  const protocols = Array.from(new Set(rows.value.map(row => row.protocol))).sort()
-  return protocols.map(protocol => ({ label: protocol.toUpperCase(), value: protocol }))
+interface ExportRunContext {
+  specs: ExportTargetSpec[]
+  protocols: string[]
+  socksHost: string
+  serviceCode: string
+  rowEdits: Record<string, { server?: string, serverPort?: number }>
+  socksSignatures: Record<number, string>
+}
+
+const cloneTargetSpec = (spec: ExportTargetSpec): ExportTargetSpec => ({
+  ...spec,
+  target: {
+    ...(spec.target.ids ? { ids: [...spec.target.ids] } : {}),
+    ...(spec.target.selectionId ? { selectionId: spec.target.selectionId } : {}),
+    ...(spec.target.excludeIds ? { excludeIds: [...spec.target.excludeIds] } : {}),
+  },
+  ...(spec.expectedIds ? { expectedIds: [...spec.expectedIds] } : {}),
 })
 
-const visibleRows = computed(() => rows.value.filter(row => selectedProtocols.value.includes(row.protocol)))
+const createExportRunContext = (): ExportRunContext => ({
+  specs: currentSpecs.value.map(cloneTargetSpec),
+  protocols: [...selectedProtocols.value],
+  socksHost: normalizedSocksHost.value,
+  serviceCode: serviceCode.value.trim(),
+  rowEdits: JSON.parse(JSON.stringify(rowEdits)) as Record<string, { server?: string, serverPort?: number }>,
+  socksSignatures: JSON.parse(JSON.stringify(socksChoiceSignatures)) as Record<number, string>,
+})
+const currentSpecs = ref<ExportTargetSpec[]>([])
+const previewSpecIndex = ref(0)
+const previewCursor = ref('')
+const previewNextCursor = ref('')
+const previewHistory = ref<{ specIndex: number, cursor: string }[]>([])
+const previewPageNumber = ref(1)
+const previewTotal = ref(0)
+
+const selectedScopeCount = computed(() => {
+  if (props.selection) return Math.max(0, props.selection.count - (props.selection.excludeIds?.length ?? 0))
+  return props.selectedIds.length
+})
+const filteredScopeCount = computed(() => frozenFiltered.value?.count ?? 0)
+const scopeCount = computed(() => scope.value === 'selected' ? selectedScopeCount.value : filteredScopeCount.value)
+
+const protocolOptions = computed(() => discoveredProtocols.value.map(protocol => ({
+  label: protocol.toUpperCase(),
+  value: protocol,
+})))
+
+// No protocol ticked means all protocols. This avoids silently dropping
+// protocols that only exist on later preview pages.
+const visibleRows = computed(() => selectedProtocols.value.length
+  ? rows.value.filter(row => selectedProtocols.value.includes(row.protocol))
+  : rows.value)
 
 const normalizedSocksHost = computed(() => normalizeSocksHost(socksHost.value))
 
@@ -514,8 +638,14 @@ const socksHostError = computed(() => {
 const invalidCount = computed(() => visibleRows.value.filter(row => rowError(row)).length)
 
 const canExport = computed(() =>
-  visibleRows.value.length > 0 && invalidCount.value === 0 && !socksHostError.value,
+  scopeCount.value > 0 && invalidCount.value === 0 && !socksHostError.value && !loading.value && !loadError.value && !exporting.value,
 )
+
+const canPreviewPrev = computed(() => previewHistory.value.length > 0 && !loading.value && !exporting.value)
+const canPreviewNext = computed(() => !loading.value && !exporting.value && (
+  previewNextCursor.value !== ''
+  || previewSpecIndex.value < currentSpecs.value.length - 1
+))
 
 const columns = computed(() => [
   { title: i18n.global.t('client.exportClient'), key: 'client', width: 190 },
@@ -567,7 +697,8 @@ const serverError = (row: ExportRow): string =>
   String(row.server ?? '').trim() ? '' : i18n.global.t('client.exportRelayRequired')
 const portError = (row: ExportRow): string =>
   isValidNodePort(Number(row.serverPort)) ? '' : i18n.global.t('client.exportPortInvalid')
-const landingEntry = (row: ExportRow): OutboundAddressEntry | null => addresses[row.clientName] ?? null
+const landingEntry = (row: ExportRow): OutboundAddressEntry | null =>
+  ((row as ExportRow & { landing?: OutboundAddressEntry | null }).landing ?? addresses[row.clientName] ?? null)
 const ipText = (row: ExportRow): string => outboundIpText(landingEntry(row), {
   direct: i18n.global.t('client.outboundDirect'),
   multi: i18n.global.t('client.outboundMulti'),
@@ -591,8 +722,6 @@ const socksOptions = (clientId: number, clientName: string) => socksEntries(clie
   value: index,
 }))
 
-// The link remark can carry the client remark as a prefix when the panel's
-// subRemarkPrefix setting is on; the selector only needs the inbound label.
 const socksLabel = (entry: SocksEntry, clientName: string): string => {
   const prefix = `${clientName}-`
   return clientName && entry.label.startsWith(prefix) ? entry.label.slice(prefix.length) : entry.label
@@ -665,53 +794,12 @@ const persistRelayLibrary = async (): Promise<void> => {
   }
 }
 
-const rememberRelayAddresses = async (): Promise<void> => {
-  const addresses = visibleRows.value.map(row => row.server)
-  relayLibrary.value = mergeRelayUsage(relayLibrary.value, addresses, Date.now())
-  await persistRelayLibrary()
-}
-
-const close = () => emit('close')
-
-const loadDetails = async (): Promise<void> => {
-  const ids = Array.from(new Set([...props.clients, ...props.filteredClients]
-    .map(client => Number(client.id))
-    .filter(id => Number.isInteger(id) && id > 0)))
-  if (!ids.length) return
-  const res = await api.get<{ success: boolean, obj: { clients: Client[] } }>('api/clients', {
-    params: { id: ids.join(',') },
-    timeout: 10000,
-  })
-  if (!res.data?.success || !res.data.obj?.clients) {
-    throw new Error(i18n.global.t('client.exportLoadFailed'))
-  }
-  for (const client of res.data.obj.clients) {
-    if (client.id) details[client.id] = client
-  }
-}
-
-const loadAddresses = async (): Promise<void> => {
-  const names = Array.from(new Set(visibleRows.value.map(row => row.clientName)))
-  if (!names.length) return
-  try {
-    const res = await api.get<{ success: boolean, obj: OutboundAddressResponse }>('api/outboundAddresses', {
-      params: { users: JSON.stringify(names) },
-      timeout: 5000,
-    })
-    if (!res.data?.success || !res.data.obj?.users) return
-    for (const name of names) {
-      if (res.data.obj.users[name]) addresses[name] = res.data.obj.users[name]
-    }
-  } catch {
-    // The outbound address is informative only; export still works without it.
-  }
-}
-
-const loadSettings = async (): Promise<void> => {
+const loadSettings = async (epoch = scopeEpoch): Promise<void> => {
   try {
     const res = await api.get<{ success: boolean, obj: Record<string, string> }>('api/settings', {
       timeout: 8000,
     })
+    if (epoch !== scopeEpoch || unmounted) return
     if (res.data?.success && res.data.obj) {
       serviceCode.value = res.data.obj.serviceCode ?? ''
       persistedServiceCode.value = serviceCode.value
@@ -723,6 +811,7 @@ const loadSettings = async (): Promise<void> => {
   } catch {
     // Fall back to the browser host below.
   }
+  if (epoch !== scopeEpoch || unmounted) return
   if (!socksHost.value || !isValidSocksHost(normalizeSocksHost(socksHost.value))) {
     socksHost.value = normalizeSocksHost(window.location.hostname)
   }
@@ -743,10 +832,68 @@ const persistServiceCode = async (): Promise<void> => {
   }
 }
 
-const collectSocks = (client: Client): SocksEntry[] => {
+const socksSignature = (entry: SocksEntry): string =>
+  `${entry.label}|${entry.host}|${entry.port}|${entry.username}|${entry.password}`
+
+const hashLinkUri = (uri: string): string => {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < uri.length; i++) {
+    hash ^= uri.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return `${(hash >>> 0).toString(16).padStart(8, '0')}-${uri.length}`
+}
+
+const updateRowEdit = (key: string, patch: { server?: string, serverPort?: number }): void => {
+  if (exporting.value) return
+  rowEdits[key] = { ...(rowEdits[key] ?? {}), ...patch }
+  const row = rows.value.find(item => item.key === key)
+  if (!row) return
+  if (patch.server !== undefined) row.server = patch.server
+  if (patch.serverPort !== undefined) row.serverPort = patch.serverPort
+}
+
+const applyRowEdit = (
+  row: ExportRow,
+  edits: Record<string, { server?: string, serverPort?: number }> = rowEdits,
+): ExportRow => {
+  const edit = edits[row.key]
+  if (!edit) return row
+  return {
+    ...row,
+    ...(edit.server !== undefined ? { server: edit.server } : {}),
+    ...(edit.serverPort !== undefined ? { serverPort: edit.serverPort } : {}),
+  }
+}
+
+const resolveSocksIndex = (
+  clientId: number,
+  entries: SocksEntry[],
+  signatures: Record<number, string> = socksChoiceSignatures,
+): number => {
+  const chosen = signatures[clientId]
+  if (!chosen) return 0
+  const index = entries.findIndex(entry => socksSignature(entry) === chosen)
+  if (index >= 0) return index
+  // The source link changed and the previously chosen SOCKS node no longer
+  // exists: never point the selection at a different node.
+  delete signatures[clientId]
+  return 0
+}
+
+const onSocksChoiceChange = (clientId: number, index: number): void => {
+  const entries = socksByClient[clientId] ?? []
+  const safeIndex = Number.isInteger(index) && index >= 0 && index < entries.length ? index : 0
+  socksChoice[clientId] = safeIndex
+  const entry = entries[safeIndex]
+  if (entry) socksChoiceSignatures[clientId] = socksSignature(entry)
+  else delete socksChoiceSignatures[clientId]
+}
+
+const collectSocks = (links: Link[]): SocksEntry[] => {
   const entries: SocksEntry[] = []
   const seen = new Set<string>()
-  for (const link of client.links ?? []) {
+  for (const link of links) {
     if (link.type !== 'local') continue
     const entry = parseSocksLink(link.uri)
     if (!entry) continue
@@ -758,74 +905,374 @@ const collectSocks = (client: Client): SocksEntry[] => {
   return entries
 }
 
-const buildRows = (): void => {
-  const source = scope.value === 'selected' ? props.clients : props.filteredClients
+const rememberProtocols = (rowsToScan: ExportRow[]): void => {
+  const known = new Set(discoveredProtocols.value)
+  for (const row of rowsToScan) known.add(row.protocol)
+  discoveredProtocols.value = Array.from(known).sort()
+}
+
+const buildRowsFromItems = (
+  items: ClientExportItem[],
+  preview = false,
+  context?: ExportRunContext,
+): ExportRow[] => {
   const next: ExportRow[] = []
-  for (const client of source) {
-    const detail = client.id ? details[client.id] : undefined
-    if (!detail) continue
-    const links = (detail.links ?? []).filter(link => link.type === 'local')
-    links.forEach((link, index) => {
+  const edits = context?.rowEdits ?? rowEdits
+  const signatures = context?.socksSignatures ?? socksChoiceSignatures
+  if (preview) {
+    Object.keys(addresses).forEach(key => { delete addresses[key] })
+    Object.keys(socksByClient).forEach(key => { delete socksByClient[Number(key)] })
+  }
+  for (const item of items) {
+    const landing = (item.outboundAddress ?? null) as OutboundAddressEntry | null
+    if (preview && landing) addresses[item.name] = landing
+    const links = (item.links ?? []).filter(link => link.type === 'local')
+    const socks = collectSocks(links)
+    const clientId = Number(item.id)
+    const socksIndex = resolveSocksIndex(clientId, socks, signatures)
+    const resolvedSocks = socks[socksIndex]
+    if (preview) {
+      socksByClient[clientId] = socks
+      socksChoice[clientId] = socksIndex
+    }
+    const occurrence = new Map<string, number>()
+    links.forEach((link) => {
       const protocol = protocolOfUri(link.uri)
       const parsed = parseNodeAddress(link.uri)
-      next.push({
-        key: `${client.id}::${index}::${protocol}`,
-        clientId: Number(client.id),
-        clientName: client.name,
+      const base = `${clientId}::${hashLinkUri(link.uri)}::${protocol}`
+      const count = occurrence.get(base) ?? 0
+      occurrence.set(base, count + 1)
+      const key = count === 0 ? base : `${base}#${count}`
+      const row = applyRowEdit({
+        key,
+        clientId,
+        clientName: item.name,
         inboundTag: link.remark ?? '-',
         protocol,
         uri: link.uri,
         server: parsed?.server ?? '',
         serverPort: parsed?.serverPort ?? 0,
         credential: nodeCredential(link.uri),
-      })
+      } as ExportRow, edits)
+      ;(row as ExportRow & {
+        landing?: OutboundAddressEntry | null
+        socksEntries?: SocksEntry[]
+        resolvedSocks?: SocksEntry
+      }).landing = landing
+      ;(row as ExportRow & {
+        socksEntries?: SocksEntry[]
+        resolvedSocks?: SocksEntry
+      }).socksEntries = socks
+      ;(row as ExportRow & { resolvedSocks?: SocksEntry }).resolvedSocks = resolvedSocks
+      next.push(row)
     })
-    const socks = collectSocks(detail)
-    socksByClient[Number(client.id)] = socks
-    if (socksChoice[Number(client.id)] === undefined) {
-      socksChoice[Number(client.id)] = 0
-    } else if (socksChoice[Number(client.id)] >= socks.length) {
-      socksChoice[Number(client.id)] = 0
-    }
   }
-  rows.value = next
-  const available = Array.from(new Set(next.map(row => row.protocol)))
-  selectedProtocols.value = selectedProtocols.value.length
-    ? selectedProtocols.value.filter(protocol => available.includes(protocol))
-    : available
+  if (!context) rememberProtocols(next)
+  return next
 }
 
-const refresh = async (): Promise<void> => {
+const chunkIds = (ids: number[]): number[][] => {
+  const out: number[][] = []
+  const unique = Array.from(new Set(ids.map(Number).filter(id => Number.isInteger(id) && id > 0)))
+  for (let i = 0; i < unique.length; i += 100) out.push(unique.slice(i, i + 100))
+  return out
+}
+
+const frozenExpired = (selection: ClientSelection): boolean => Date.now() / 1000 >= selection.expiresAt
+
+const selectionErrorText = (msg: Parameters<typeof clientError>[0]): string => {
+  const detail = clientError(msg, 'selection')
+  if (isSelectionUnavailable(msg)) return detail.message || i18n.global.t('client.selectionExpired')
+  return detail.message
+}
+
+const isScopeCurrent = (epoch: number): boolean =>
+  !unmounted && props.visible && epoch === scopeEpoch
+
+const prepareScope = async (epoch: number): Promise<boolean> => {
+  if (!isScopeCurrent(epoch)) return false
+  loadError.value = ''
+  currentSpecs.value = []
+  previewTotal.value = 0
+  rows.value = []
+  discoveredProtocols.value = []
+  selectedProtocols.value = []
+  if (scope.value === 'selected') {
+    if (props.selection) {
+      if (frozenExpired(props.selection)) {
+        if (isScopeCurrent(epoch)) loadError.value = i18n.global.t('client.selectionExpired')
+        return false
+      }
+      const excludeIds = [...(props.selection.excludeIds ?? [])]
+      if (!isScopeCurrent(epoch)) return false
+      currentSpecs.value = [{
+        target: { selectionId: props.selection.selectionId, excludeIds },
+        expectedTotal: Math.max(0, props.selection.count - excludeIds.length),
+        label: props.selection.selectionId,
+      }]
+      previewTotal.value = currentSpecs.value[0].expectedTotal
+      return true
+    }
+    const chunks = chunkIds(props.selectedIds ?? [])
+    if (!chunks.length) {
+      if (isScopeCurrent(epoch)) loadError.value = i18n.global.t('client.exportNoNodes')
+      return false
+    }
+    if (!isScopeCurrent(epoch)) return false
+    currentSpecs.value = chunks.map(ids => ({
+      target: { ids },
+      expectedTotal: ids.length,
+      expectedIds: [...ids],
+      label: `ids:${ids[0]}`,
+    }))
+    previewTotal.value = chunks.reduce((sum, ids) => sum + ids.length, 0)
+    return true
+  }
+  // Filtered export freezes the whole current filter, never just this page.
+  // An expired/failed snapshot requires an explicit reload by the operator.
+  if (frozenFiltered.value && frozenExpired(frozenFiltered.value)) {
+    if (!isScopeCurrent(epoch)) return false
+    frozenFiltered.value = null
+    loadError.value = i18n.global.t('client.selectionExpired')
+    return false
+  }
+  if (!frozenFiltered.value) {
+    scopeLoading.value = true
+    try {
+      const msg = await clientApi.selection(buildClientFilter(props.filter))
+      if (!isScopeCurrent(epoch)) return false
+      if (!msg.success || !msg.obj) {
+        loadError.value = selectionErrorText(msg)
+        return false
+      }
+      frozenFiltered.value = msg.obj
+    } finally {
+      if (epoch === scopeEpoch) scopeLoading.value = false
+    }
+  }
+  if (!isScopeCurrent(epoch)) return false
+  const frozen = frozenFiltered.value
+  if (!frozen || frozenExpired(frozen)) {
+    if (isScopeCurrent(epoch)) {
+      if (frozen) frozenFiltered.value = null
+      loadError.value = i18n.global.t('client.selectionExpired')
+    }
+    return false
+  }
+  currentSpecs.value = [{
+    target: { selectionId: frozen.selectionId },
+    expectedTotal: frozen.count,
+    label: frozen.selectionId,
+  }]
+  previewTotal.value = frozen.count
+  return true
+}
+
+const fetchExportPage = async (spec: ExportTargetSpec, cursor: string, limit = 100) => {
+  const msg = await clientApi.exportPage({
+    target: spec.target,
+    ...(cursor ? { cursor } : {}),
+    limit,
+  })
+  if (!msg.success || !msg.obj) {
+    const detail = clientError(msg, 'export')
+    throw new ExportRequestError(selectionErrorText(msg), detail.code, detail.raw)
+  }
+  return msg.obj
+}
+
+const exportErrorMessage = (error: unknown): string => {
+  if (error instanceof ExportPageValidationError) {
+    return i18n.global.t('client.exportPageInvalid', { reason: error.message })
+  }
+  return error instanceof Error ? error.message : String(error)
+}
+
+const isSelectionExportError = (error: unknown): boolean => {
+  if (error instanceof ExportRequestError) {
+    return isSelectionUnavailable({ success: false, msg: error.message, obj: error.raw })
+      || error.code.toUpperCase().includes('SELECTION')
+  }
+  return false
+}
+
+const fetchPreview = async (epoch = scopeEpoch): Promise<void> => {
+  const requestSeq = ++previewSeq
+  const spec = currentSpecs.value[previewSpecIndex.value]
+  if (!spec) {
+    if (isScopeCurrent(epoch) && requestSeq === previewSeq) {
+      rows.value = []
+      previewNextCursor.value = ''
+    }
+    return
+  }
   loading.value = true
   loadError.value = ''
   try {
-    await Promise.all([loadSettings(), loadDetails()])
-    buildRows()
-    await loadAddresses()
+    const data = await fetchExportPage(spec, previewCursor.value, 100)
+    if (!isScopeCurrent(epoch) || requestSeq !== previewSeq) return
+    const previewCheck = validateExportPreviewPage(spec, data)
+    if (!isScopeCurrent(epoch) || requestSeq !== previewSeq) return
+    rows.value = buildRowsFromItems(data.items ?? [], true)
+    previewNextCursor.value = previewCheck.nextCursor
+    if (previewPageNumber.value === 1) previewTotal.value = spec.expectedTotal
   } catch (error) {
-    loadError.value = error instanceof Error ? error.message : String(error)
+    if (!isScopeCurrent(epoch) || requestSeq !== previewSeq) return
     rows.value = []
+    previewNextCursor.value = ''
+    loadError.value = exportErrorMessage(error)
+    if (scope.value === 'filtered' && isSelectionExportError(error)) {
+      frozenFiltered.value = null
+    }
   } finally {
-    loading.value = false
+    if (isScopeCurrent(epoch) && requestSeq === previewSeq) loading.value = false
+  }
+}
+
+const previewNext = async (): Promise<void> => {
+  if (!canPreviewNext.value || loading.value || exporting.value) return
+  const epoch = scopeEpoch
+  previewHistory.value = [...previewHistory.value, {
+    specIndex: previewSpecIndex.value,
+    cursor: previewCursor.value,
+  }]
+  if (previewNextCursor.value) {
+    previewCursor.value = previewNextCursor.value
+  } else {
+    previewSpecIndex.value += 1
+    previewCursor.value = ''
+  }
+  previewPageNumber.value += 1
+  await fetchPreview(epoch)
+}
+
+const previewPrev = async (): Promise<void> => {
+  if (!canPreviewPrev.value || loading.value || exporting.value) return
+  const epoch = scopeEpoch
+  const history = [...previewHistory.value]
+  const prev = history.pop()
+  previewHistory.value = history
+  if (!prev) return
+  previewSpecIndex.value = prev.specIndex
+  previewCursor.value = prev.cursor
+  previewPageNumber.value = Math.max(1, previewPageNumber.value - 1)
+  await fetchPreview(epoch)
+}
+
+const resetPreview = (): void => {
+  previewSeq++
+  previewSpecIndex.value = 0
+  previewCursor.value = ''
+  previewNextCursor.value = ''
+  previewHistory.value = []
+  previewPageNumber.value = 1
+  previewTotal.value = 0
+  rows.value = []
+  Object.keys(addresses).forEach(key => { delete addresses[key] })
+  Object.keys(socksByClient).forEach(key => { delete socksByClient[Number(key)] })
+  Object.keys(socksChoice).forEach(key => { delete socksChoice[Number(key)] })
+}
+
+const refresh = async (): Promise<void> => {
+  const epoch = ++scopeEpoch
+  resetPreview()
+  loading.value = true
+  scopeLoading.value = false
+  loadError.value = ''
+  try {
+    await loadSettings(epoch)
+    if (!isScopeCurrent(epoch)) return
+    if (!(await prepareScope(epoch))) return
+    if (!isScopeCurrent(epoch)) return
+    await fetchPreview(epoch)
+  } finally {
+    if (isScopeCurrent(epoch)) loading.value = false
+  }
+}
+
+const reloadScope = async (): Promise<void> => {
+  if (exporting.value) return
+  const epoch = ++scopeEpoch
+  if (scope.value === 'filtered') frozenFiltered.value = null
+  resetPreview()
+  loading.value = true
+  scopeLoading.value = false
+  loadError.value = ''
+  try {
+    if (!(await prepareScope(epoch))) return
+    if (!isScopeCurrent(epoch)) return
+    await fetchPreview(epoch)
+  } finally {
+    if (isScopeCurrent(epoch)) loading.value = false
   }
 }
 
 watch(() => props.visible, (visible) => {
-  if (!visible) return
-  scope.value = props.clients.length ? 'selected' : 'filtered'
+  if (!visible) {
+    scopeEpoch++
+    previewSeq++
+    cancelExport()
+    loading.value = false
+    scopeLoading.value = false
+    return
+  }
+  // New modal session: supersede any old scope/preview/export run so its late
+  // responses/finally blocks cannot overwrite or clear the new session.
+  scopeEpoch++
+  previewSeq++
+  exportRunId++
+  exportCancelled.value = false
+  exporting.value = false
+  exportProgress.value = 0
+  exportRows.value = 0
+  exportVolume.value = 0
+  Object.keys(rowEdits).forEach(key => { delete rowEdits[key] })
+  Object.keys(socksChoiceSignatures).forEach(key => { delete socksChoiceSignatures[Number(key)] })
+  suppressScopeWatch = true
+  scope.value = (props.selection || (props.selectedIds ?? []).length) ? 'selected' : 'filtered'
+  suppressScopeWatch = false
   selectedProtocols.value = []
-  rows.value = []
-  loadError.value = ''
+  discoveredProtocols.value = []
   serviceCode.value = ''
   persistedServiceCode.value = ''
   socksHost.value = ''
+  frozenFiltered.value = null
+  loadError.value = ''
+  loading.value = false
+  scopeLoading.value = false
+  resetPreview()
   void refresh()
 })
 
 watch(scope, () => {
-  if (!props.visible) return
-  buildRows()
-  void loadAddresses()
+  if (!props.visible || suppressScopeWatch || exporting.value) return
+  const epoch = ++scopeEpoch
+  resetPreview()
+  loading.value = true
+  scopeLoading.value = false
+  loadError.value = ''
+  void (async () => {
+    try {
+      if (!(await prepareScope(epoch))) return
+      if (!isScopeCurrent(epoch)) return
+      await fetchPreview(epoch)
+    } catch (error) {
+      if (isScopeCurrent(epoch)) {
+        loadError.value = exportErrorMessage(error)
+      }
+    } finally {
+      if (isScopeCurrent(epoch)) loading.value = false
+    }
+  })()
+}, { flush: 'sync' })
+
+onUnmounted(() => {
+  unmounted = true
+  scopeEpoch++
+  previewSeq++
+  exportRunId++
+  exportCancelled.value = true
+  currentSpecs.value = []
 })
 
 const escapeHtml = (value: string): string => value
@@ -834,30 +1281,135 @@ const escapeHtml = (value: string): string => value
   .replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;')
 
-const qrDataUrls = async (): Promise<Record<string, string>> => {
-  const result: Record<string, string> = {}
-  for (const row of visibleRows.value) {
-    const source = await renderQrSource(row)
-    result[row.key] = source.toDataURL('image/png')
-    await yieldToUi()
+const yieldToUi = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0))
+
+const sheetHeaders = (): SheetHeaders => ({
+  name: i18n.global.t('client.name'),
+  ip: i18n.global.t('client.exportIp'),
+  socks: i18n.global.t('client.exportSocksLink'),
+  credential: i18n.global.t('client.exportCredential'),
+  nodeLink: i18n.global.t('client.exportNodeLink'),
+  linkWithProtocol: protocol => i18n.global.t('client.exportLinkWithProtocol', { protocol: protocol.toUpperCase() }),
+})
+
+const rowSocksCell = (row: ExportRow, host = normalizedSocksHost.value): string => {
+  const meta = row as ExportRow & { resolvedSocks?: SocksEntry }
+  if (Object.hasOwn(row, 'resolvedSocks')) {
+    return meta.resolvedSocks ? formatSocksCell(host, meta.resolvedSocks) : ''
   }
-  return result
+  return socksCell(row)
 }
 
-const downloadHtml = async (): Promise<void> => {
-  if (!visibleRows.value.length || invalidCount.value > 0) return
-  exporting.value = true
-  try {
-    await rememberRelayAddresses()
-    const urls = await qrDataUrls()
-    const order = new Map(visibleRows.value.map((row, index) => [row.key, index]))
-    const groups = new Map<string, typeof visibleRows.value>()
-    for (const row of visibleRows.value) {
-      const list = groups.get(row.clientName) ?? []
-      list.push(row)
-      groups.set(row.clientName, list)
+const buildSheetRows = (list: ExportRow[], host = normalizedSocksHost.value): ExportSheetRow[] => list.map(row => ({
+  clientName: row.clientName,
+  ip: ipText(row),
+  socks: rowSocksCell(row, host),
+  credential: row.credential,
+  link: rowLink(row),
+}))
+
+const buildZipEntries = (
+  volumeRows: ExportRow[],
+  pngs: Uint8Array[],
+  suffix: string,
+  baseName: string,
+  host = normalizedSocksHost.value,
+): ZipEntry[] => {
+  const protocols = Array.from(new Set(volumeRows.map(row => row.protocol)))
+  const xlsx = buildExportXlsx(buildSheetRows(volumeRows, host), sheetHeaders(), protocols.length === 1 ? protocols[0] : null)
+  const names = assignPngNames(volumeRows)
+  const entries: ZipEntry[] = [{ name: `${baseName}${suffix}.xlsx`, data: xlsx }]
+  volumeRows.forEach((row, index) => {
+    entries.push({ name: `二维码/${names[index]}`, data: pngs[index] })
+  })
+  return entries
+}
+
+// Read the whole export scope (not only the preview page) in bounded pages,
+// validating each target cumulatively before any row on that page is handed to
+// rendering. Preview pages use separate per-page validation and never feed
+// these counters.
+async function* iterateScopeRows(
+  isCancelled?: () => boolean,
+  specs: ExportTargetSpec[] = currentSpecs.value,
+  context?: ExportRunContext,
+): AsyncGenerator<ExportRow> {
+  let yielded = 0
+  const checkCancelled = (): void => {
+    if (isCancelled?.()) throw new ExportCancelledError()
+  }
+  for (const spec of specs) {
+    const state = createExportPageState(spec)
+    let cursor = ''
+    do {
+      checkCancelled()
+      const data = await fetchExportPage(spec, cursor, 100)
+      checkCancelled()
+      // Validate the full page and terminal target set BEFORE rendering rows.
+      const check = validateExportPage(spec, data, state)
+      const pageRows = buildRowsFromItems(data.items ?? [], false, context)
+      for (const row of pageRows) {
+        checkCancelled()
+        yielded++
+        yield row
+      }
+      await yieldToUi()
+      checkCancelled()
+      cursor = check.nextCursor
+    } while (cursor !== '')
+  }
+  if (yielded === 0) throw new Error(i18n.global.t('client.exportNoNodes'))
+}
+
+async function* exportRowsForScope(
+  isCancelled?: () => boolean,
+  protocols: string[] = selectedProtocols.value,
+  specs: ExportTargetSpec[] = currentSpecs.value,
+  context?: ExportRunContext,
+): AsyncGenerator<ExportRow> {
+  let yielded = 0
+  const checkCancelled = (): void => {
+    if (isCancelled?.()) throw new ExportCancelledError()
+  }
+  const socksHostForRun = context?.socksHost ?? normalizedSocksHost.value
+  for await (const row of iterateScopeRows(isCancelled, specs, context)) {
+    // Check cancellation even for rows/pages removed by the protocol filter.
+    checkCancelled()
+    if (protocols.length && !protocols.includes(row.protocol)) continue
+    const invalid = rowError(row)
+    if (invalid) throw new Error(invalid)
+    const socks = (row as ExportRow & { socksEntries?: SocksEntry[] }).socksEntries ?? []
+    if (socks.length > 0 && !isValidSocksHost(socksHostForRun)) {
+      throw new Error(i18n.global.t('client.exportSocksInvalid'))
     }
-    const sections = Array.from(groups.entries()).map(([clientName, list]) => `
+    checkCancelled()
+    yielded++
+    yield row
+  }
+  checkCancelled()
+  if (yielded === 0) throw new Error(i18n.global.t('client.exportNoNodes'))
+}
+
+const rememberRelayServers = async (servers: Iterable<string>): Promise<void> => {
+  const list = Array.from(servers).filter(Boolean)
+  if (!list.length) return
+  relayLibrary.value = mergeRelayUsage(relayLibrary.value, list, Date.now())
+  await persistRelayLibrary()
+}
+
+const buildHtmlDocument = (
+  volumeRows: ExportRow[],
+  urls: Record<string, string>,
+  host = normalizedSocksHost.value,
+): string => {
+  const order = new Map(volumeRows.map((row, index) => [row.key, index]))
+  const groups = new Map<string, ExportRow[]>()
+  for (const row of volumeRows) {
+    const list = groups.get(row.clientName) ?? []
+    list.push(row)
+    groups.set(row.clientName, list)
+  }
+  const sections = Array.from(groups.entries()).map(([clientName, list]) => `
       <section>
         <h2>${escapeHtml(clientName)}</h2>
         <div class="grid">
@@ -869,12 +1421,12 @@ const downloadHtml = async (): Promise<void> => {
               <div class="rank">#${order.get(row.key)! + 1} · ${escapeHtml(row.protocol)}</div>
               <div class="addr">${escapeHtml(formatNodeAddress(row.server, row.serverPort))}</div>
               <div class="cred">${escapeHtml(row.credential)}</div>
-              <div class="socks">${escapeHtml(socksCell(row))}</div>
+              <div class="socks">${escapeHtml(rowSocksCell(row, host))}</div>
             </article>`
           }).join('')}
         </div>
       </section>`).join('')
-    const html = `<!doctype html>
+  return `<!doctype html>
 <html lang="zh">
 <head><meta charset="utf-8"><title>${escapeHtml(i18n.global.t('client.exportTitle'))}</title>
 <style>
@@ -886,20 +1438,98 @@ article{border:1px solid #e5e7eb;border-radius:10px;padding:12px;text-align:cent
 img{width:180px;height:180px}
 </style></head>
 <body><h1>${escapeHtml(i18n.global.t('client.exportTitle'))}</h1>${sections}</body></html>`
-    const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `s-ui-nodes-${exportDate()}.html`
-    a.click()
-    URL.revokeObjectURL(url)
-    push.success({ title: i18n.global.t('success'), message: i18n.global.t('client.exportDone') })
-  } finally {
-    exporting.value = false
-  }
 }
 
-const yieldToUi = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0))
+const downloadHtmlBlob = (bytes: Uint8Array, name: string): void => {
+  const body = new Uint8Array(bytes.length)
+  body.set(bytes)
+  const blob = new Blob([body], { type: 'text/html;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = name
+  a.click()
+  // Keep the URL alive briefly so browsers can start the download.
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+const downloadHtml = async (): Promise<void> => {
+  if (exporting.value || !canExport.value || loadError.value) return
+  const runId = ++exportRunId
+  exportCancelled.value = false
+  exporting.value = true
+  exportProgress.value = 0
+  exportVolume.value = 1
+  let volumes = 0
+  let processed = 0
+  try {
+    const baseName = `s-ui-nodes-${exportDate()}`
+    const limits = DEFAULT_EXPORT_VOLUME_LIMITS
+    const run = createExportRunContext()
+    const relayServers = new Set<string>()
+    const isCancelled = (): boolean => exportCancelled.value || runId !== exportRunId
+    const stream = htmlExportVolumes(exportRowsForScope(isCancelled, run.protocols, run.specs, run), {
+      baseName,
+      limits,
+      renderEntry: async (row) => {
+        if (isCancelled()) throw new ExportCancelledError()
+        const source = await renderQrSource(row)
+        if (isCancelled()) throw new ExportCancelledError()
+        return source.toDataURL('image/png')
+      },
+      buildHtml: (volumeRows, urls) => {
+        const urlMap: Record<string, string> = {}
+        volumeRows.forEach((row, index) => { urlMap[row.key] = urls[index] })
+        return buildHtmlDocument(volumeRows, urlMap, run.socksHost)
+      },
+      isCancelled,
+      onProgress: (progress) => {
+        processed = progress.rows
+        exportProgress.value = progress.rows
+        exportVolume.value = progress.phase === 'volume' ? progress.volumes : progress.volumes + 1
+      },
+    })
+    for await (const volume of stream) {
+      if (isCancelled()) throw new ExportCancelledError()
+      downloadHtmlBlob(volume.bytes, volume.name)
+      volumes++
+      exportVolume.value = volumes
+      for (const row of volume.rows) relayServers.add(row.server)
+      await yieldToUi()
+    }
+    if (isCancelled()) throw new ExportCancelledError()
+    await rememberRelayServers(relayServers)
+    push.success({
+      title: i18n.global.t('success'),
+      message: i18n.global.t('client.exportHtmlDownloadStarted', { volumes, rows: processed }),
+    })
+  } catch (error) {
+    // A superseded run (reopen/unmount/newer run) must never toast or clear
+    // the active run's state.
+    if (runId !== exportRunId) return
+    const cancelled = error instanceof ExportCancelledError
+    if (cancelled) {
+      push.error({
+        title: i18n.global.t('failed'),
+        message: volumes > 0
+          ? i18n.global.t('client.exportCancelledVolumes', { volumes })
+          : i18n.global.t('client.exportCancelled'),
+      })
+    } else {
+      const partial = volumes > 0 ? ` · ${i18n.global.t('client.exportPartialVolumes', { volumes })}` : ''
+      push.error({
+        title: i18n.global.t('failed'),
+        message: `${i18n.global.t('client.exportLoadFailed')}: ${exportErrorMessage(error)}${partial}`,
+      })
+    }
+  } finally {
+    if (runId === exportRunId) {
+      exporting.value = false
+      exportProgress.value = 0
+      exportVolume.value = 0
+    }
+  }
+}
 
 const renderQrSource = async (row: ExportRow): Promise<HTMLCanvasElement> => {
   qrRenderValue.value = rowLink(row)
@@ -912,7 +1542,7 @@ const renderQrSource = async (row: ExportRow): Promise<HTMLCanvasElement> => {
   throw new Error('QR canvas unavailable')
 }
 
-const renderQrCanvas = async (row: ExportRow): Promise<HTMLCanvasElement> => {
+const renderQrCanvas = async (row: ExportRow, serviceCodeText = serviceCode.value.trim()): Promise<HTMLCanvasElement> => {
   const source = await renderQrSource(row)
   const canvas = document.createElement('canvas')
   canvas.width = QR_CARD_WIDTH * QR_CARD_SCALE
@@ -923,7 +1553,7 @@ const renderQrCanvas = async (row: ExportRow): Promise<HTMLCanvasElement> => {
   drawQrCard(ctx, source, {
     name: row.clientName,
     protocol: row.protocol,
-    serviceCode: serviceCode.value.trim(),
+    serviceCode: serviceCodeText,
     port: row.serverPort,
     serviceLabel: i18n.global.t('client.exportServiceCode'),
     portLabel: i18n.global.t('client.exportClientPort'),
@@ -962,59 +1592,87 @@ const downloadBytes = (name: string, bytes: Uint8Array, type: string): void => {
 
 const downloadZip = async (): Promise<void> => {
   if (!canExport.value || exporting.value) return
+  const runId = ++exportRunId
+  exportCancelled.value = false
   exporting.value = true
   exportProgress.value = 0
-  exportTotal.value = visibleRows.value.length
+  exportRows.value = 0
+  exportVolume.value = 1
+  let volumes = 0
+  let processed = 0
   try {
+    const run = createExportRunContext()
     await persistServiceCode()
-    await rememberRelayAddresses()
-    const list = visibleRows.value
-    const protocols = Array.from(new Set(list.map(row => row.protocol)))
-    const headers: SheetHeaders = {
-      name: i18n.global.t('client.name'),
-      ip: i18n.global.t('client.exportIp'),
-      socks: i18n.global.t('client.exportSocksLink'),
-      credential: i18n.global.t('client.exportCredential'),
-      nodeLink: i18n.global.t('client.exportNodeLink'),
-      linkWithProtocol: protocol => i18n.global.t('client.exportLinkWithProtocol', { protocol: protocol.toUpperCase() }),
+    const baseName = `s-ui-nodes-${exportDate()}`
+    const relayServers = new Set<string>()
+    const isCancelled = (): boolean => exportCancelled.value || runId !== exportRunId
+    async function* sourceRows(): AsyncGenerator<ExportRow> {
+      for await (const row of exportRowsForScope(isCancelled, run.protocols, run.specs, run)) {
+        if (isCancelled()) throw new ExportCancelledError()
+        relayServers.add(row.server)
+        processed++
+        exportRows.value = processed
+        yield row
+      }
+      if (isCancelled()) throw new ExportCancelledError()
     }
-    const sheetRows: ExportSheetRow[] = list.map(row => ({
-      clientName: row.clientName,
-      ip: ipText(row),
-      socks: socksCell(row),
-      credential: row.credential,
-      link: rowLink(row),
-    }))
-    const xlsx = buildExportXlsx(sheetRows, headers, protocols.length === 1 ? protocols[0] : null)
-    const names = assignPngNames(list)
-    const entries: ZipEntry[] = [{
-      name: `s-ui-nodes-${exportDate()}.xlsx`,
-      data: xlsx,
-    }]
-    for (let index = 0; index < list.length; index++) {
-      const qr = await renderQrCanvas(list[index])
-      const png = await canvasToBytes(qr)
-      exportProgress.value = index + 1
-      entries.push({ name: `二维码/${names[index]}`, data: png })
+    const stream = zipExportVolumes(sourceRows(), {
+      baseName,
+      limits: DEFAULT_EXPORT_VOLUME_LIMITS,
+      renderEntry: async (row) => {
+        if (isCancelled()) throw new ExportCancelledError()
+        const canvas = await renderQrCanvas(row, run.serviceCode)
+        if (isCancelled()) throw new ExportCancelledError()
+        return canvasToBytes(canvas)
+      },
+      buildEntries: (volumeRows, pngs, suffix) => buildZipEntries(volumeRows, pngs, suffix, baseName, run.socksHost),
+      isCancelled,
+      onProgress: (progress) => {
+        exportRows.value = progress.rows
+        exportProgress.value = progress.rows
+        exportVolume.value = progress.phase === 'volume' ? progress.volumes : progress.volumes + 1
+      },
+    })
+    let images = 0
+    for await (const volume of stream) {
+      if (isCancelled()) throw new ExportCancelledError()
+      downloadBytes(volume.name, volume.zip, 'application/zip')
+      volumes++
+      images += volume.rows.length
+      exportVolume.value = volumes
       await yieldToUi()
     }
-    const zip = createZip(entries)
-    downloadBytes(`s-ui-nodes-${exportDate()}.zip`, zip, 'application/zip')
+    if (isCancelled()) throw new ExportCancelledError()
+    await rememberRelayServers(relayServers)
     push.success({
       title: i18n.global.t('success'),
-      message: i18n.global.t('client.exportZipDone', { rows: list.length, images: list.length }),
+      message: i18n.global.t('client.exportZipDownloadStarted', { rows: processed, images, volumes }),
     })
   } catch (error) {
-    push.error({
-      title: i18n.global.t('failed'),
-      message: `${i18n.global.t('client.exportZipFailed')}: ${error instanceof Error ? error.message : String(error)}`,
-    })
+    if (error instanceof ExportCancelledError && runId === exportRunId) {
+      push.error({
+        title: i18n.global.t('failed'),
+        message: volumes > 0
+          ? i18n.global.t('client.exportCancelledVolumes', { volumes })
+          : i18n.global.t('client.exportCancelled'),
+      })
+    } else if (runId === exportRunId) {
+      const partial = volumes > 0 ? ` · ${i18n.global.t('client.exportPartialVolumes', { volumes })}` : ''
+      push.error({
+        title: i18n.global.t('failed'),
+        message: `${i18n.global.t('client.exportZipFailed')}: ${exportErrorMessage(error)}${partial}`,
+      })
+    }
   } finally {
-    exporting.value = false
-    exportTotal.value = 0
-    exportProgress.value = 0
+    if (runId === exportRunId) {
+      exporting.value = false
+      exportProgress.value = 0
+      exportRows.value = 0
+      exportVolume.value = 0
+    }
   }
 }
+
 </script>
 
 <style scoped>

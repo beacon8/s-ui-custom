@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/quicgrace"
 	"github.com/alireza0/s-ui/core/usersession"
 
@@ -33,13 +34,14 @@ func RegisterInbound(registry *inbound.Registry) {
 
 type Inbound struct {
 	inbound.Adapter
-	router    adapter.ConnectionRouterEx
-	logger    log.ContextLogger
-	listener  *listener.Listener
-	tlsConfig tls.ServerConfig
-	server    *tuic.Service[string]
-	sessions  *usersession.Registry
-	quic      *quicgrace.Sessions
+	router     adapter.ConnectionRouterEx
+	logger     log.ContextLogger
+	listener   *listener.Listener
+	tlsConfig  tls.ServerConfig
+	server     *tuic.Service[identity.Principal]
+	identities *identity.Registry
+	sessions   *usersession.Registry
+	quic       *quicgrace.Sessions
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TUICInboundOptions) (adapter.Inbound, error) {
@@ -59,8 +61,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			Logger:  logger,
 			Listen:  options.ListenOptions,
 		}),
-		tlsConfig: tlsConfig,
-		quic:      quicgrace.NewSessions(),
+		tlsConfig:  tlsConfig,
+		quic:       quicgrace.NewSessions(),
+		identities: identity.RegistryFromContext(ctx),
 	}
 	var udpTimeout time.Duration
 	if options.UDPTimeout != 0 {
@@ -68,7 +71,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	} else {
 		udpTimeout = C.UDPTimeout
 	}
-	service, err := tuic.NewService[string](tuic.ServiceOptions{
+	service, err := tuic.NewService[identity.Principal](tuic.ServiceOptions{
 		Context: ctx,
 		Logger:  logger,
 		// quicgrace: see hysteria2 (qtls.Listen's defaults).
@@ -92,7 +95,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	var userList []string
+	var userList []identity.Principal
 	var userUUIDList [][16]byte
 	var userPasswordList []string
 	for index, user := range options.Users {
@@ -103,7 +106,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		if err != nil {
 			return nil, E.Cause(err, "invalid uuid for user ", index)
 		}
-		userList = append(userList, user.Name)
+		userList = append(userList, inbound.identities.Principal(user.Name))
 		userUUIDList = append(userUUIDList, userUUID)
 		userPasswordList = append(userPasswordList, user.Password)
 	}
@@ -114,7 +117,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 }
 
 func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	if !h.sessions.Allowed(source.String()) {
+	carrier := quicgrace.CarrierFromConn(conn)
+	if carrier == nil && !h.sessions.Allowed(source.String()) {
 		usersession.Reject(conn, onClose)
 		return
 	}
@@ -129,11 +133,27 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
-		metadata.User = userName
-		h.sessions.Bind(userName, source.String())
-		h.sessions.Track(source.String(), h.quic.Closer(source.String()))
-		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
+	if principal, loaded := auth.UserFromContext[identity.Principal](ctx); loaded {
+		ctx = identity.WithPrincipal(ctx, principal)
+		userName := principal.Name
+		if userName != "" || principal.ClientID != 0 {
+			metadata.User = userName
+			if carrier != nil {
+				if _, ok := carrier.EnsureTracked(h.sessions, principal); !ok {
+					// The exact QUIC connection carrier was revoked/closed; a
+					// late stream must not re-register or fall back to address.
+					usersession.Reject(conn, onClose)
+					return
+				}
+			} else {
+				// Legacy path: UDP packet conns and inner listener configs that
+				// lack ConnContext keep the original source-based behavior.
+				h.sessions.TrackIdentity(principal, source.String(), h.quic.Closer(source.String()))
+			}
+			h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
+		} else {
+			h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
+		}
 	} else {
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	}
@@ -156,11 +176,16 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
-		metadata.User = userName
-		h.sessions.Bind(userName, source.String())
-		h.sessions.Track(source.String(), h.quic.Closer(source.String()))
-		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
+	if principal, loaded := auth.UserFromContext[identity.Principal](ctx); loaded {
+		ctx = identity.WithPrincipal(ctx, principal)
+		userName := principal.Name
+		if userName != "" || principal.ClientID != 0 {
+			metadata.User = userName
+			h.sessions.TrackIdentity(principal, source.String(), h.quic.Closer(source.String()))
+			h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
+		} else {
+			h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
+		}
 	} else {
 		h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
 	}

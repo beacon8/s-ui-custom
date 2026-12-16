@@ -160,7 +160,11 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 
 func (s *SettingService) ResetSettings() error {
 	db := database.GetDB()
-	return db.Where("key <> ?", "version").Delete(model.Setting{}).Error
+	// Keep the internal core apply bookkeeping row together with the schema
+	// version: dropping it would lose the commit-ordered version and pending
+	// core applies. It is not operator-visible (GetAllSetting filters it and
+	// Save rejects it as unknown).
+	return db.Where("key <> ? AND key <> ?", "version", coreApplyStateKey).Delete(model.Setting{}).Error
 }
 
 func (s *SettingService) getSetting(key string) (*model.Setting, error) {

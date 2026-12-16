@@ -5,6 +5,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/manager"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -58,6 +59,11 @@ type Box struct {
 	sessionTracker      *SessionTracker
 	ntpService          *ntp.Service
 	scope               *adapter.Scope
+	// handovers is the box-scoped VLESS structural auth handover state:
+	// pending plans, per-tag busy owners and short in-memory critical sections.
+	// Scoping it to one Box keeps old-box operations from ever seeing a new box
+	// with the same tag after Stop/Start.
+	handovers inboundHandoverState
 }
 
 type Options struct {
@@ -141,6 +147,9 @@ func NewBox(options Options) (*Box, error) {
 	}
 
 	ctx = pause.WithDefaultManager(ctx)
+	if identity.RegistryFromContext(ctx) == nil {
+		ctx = identity.ContextWithRegistry(ctx, identity.NewRegistry())
+	}
 	experimentalOptions := common.PtrValueOrDefault(options.Experimental)
 	debugOptions := common.PtrValueOrDefault(experimentalOptions.Debug)
 	err := checkDebugOptions(debugOptions)
@@ -226,8 +235,13 @@ func NewBox(options Options) (*Box, error) {
 		return nil, E.Cause(err, "initialize network manager")
 	}
 	service.MustRegister[adapter.NetworkManager](ctx, networkManager)
+	sessionTracker := NewSessionTracker()
+	if registry := identity.RegistryFromContext(ctx); registry != nil {
+		sessionTracker.SetIdentityRegistry(registry)
+	}
 	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"))
-	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
+	drainConnectionManager := newTrafficDrainConnectionManager(connectionManager, sessionTracker)
+	service.MustRegister[adapter.ConnectionManager](ctx, drainConnectionManager)
 	// Must register after ConnectionManager: the Apple HTTP engine's proxy bridge reads it from the context when Manager.Start resolves the default client.
 	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
@@ -463,7 +477,6 @@ func NewBox(options Options) (*Box, error) {
 		})
 		timeService.TimeService = ntpService
 	}
-	sessionTracker := NewSessionTracker()
 	router.AppendTracker(sessionTracker)
 
 	return &Box{

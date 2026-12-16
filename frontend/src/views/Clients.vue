@@ -1,42 +1,46 @@
 
 <template>
-  <ClientModal 
+  <ClientModal
     :id="modal.id"
     v-model="modal.visible"
     :visible="modal.visible"
-    :groups="groups"
-    :inbound-tags="inboundTags"
     @close="closeModal"
+    @saved="onClientSaved"
   />
-  <ClientAddBulk 
+  <ClientAddBulk
     v-model="addBulkModal"
     :visible="addBulkModal"
-    :groups="groups"
-    :inbound-tags="inboundTags"
     @close="closeAddBulk"
+    @refresh="onChildRefresh"
   />
   <ClientImportNodes
     v-model="importNodesModal"
     :visible="importNodesModal"
-    :inbound-tags="inboundTags"
     @close="importNodesModal = false"
+    @refresh="onChildRefresh"
   />
   <SubscriptionsModal
     :visible="subscriptionsModal"
     @close="subscriptionsModal = false"
   />
-  <ClientEditBulk 
+  <ClientEditBulk
     v-model="editBulkModal"
     :visible="editBulkModal"
-    :inbound-tags="inboundTags"
-    :clients="clients"
-    :selected-ids="selectedClientIds"
+    :selected-ids="selectedIds"
+    :filter="exportFilter"
+    :snapshot="snapshot"
+    :exclude-ids="excludeIds"
+    @update:exclude-ids="clientPage.setExcludeIds"
+    @update:snapshot="clientPage.setSnapshot"
+    @selection-invalid="clearSelection"
     @close="closeEditBulk"
+    @done="onEditBulkDone"
   />
   <ClientNodesExport
     :visible="exportNodesVisible"
-    :clients="selectedClients"
-    :filtered-clients="displayedClients"
+    :selected-ids="selectedIds"
+    :selection="exportSelection"
+    :filter="exportFilter"
     @close="exportNodesVisible = false"
   />
   <QrCode
@@ -67,20 +71,42 @@
   <a-modal
     v-model:open="resetTrafficModal"
     :title="$t('actions.resetTraffic')"
-    :width="400"
+    :width="440"
   >
-    {{ $t('confirm') }}
+    <p v-if="resetTrafficPreparing">
+      {{ $t('loading') }}
+    </p>
+    <template v-else-if="resetTrafficTarget">
+      <p>{{ $t('client.bulkTargetCount', { count: resetTrafficTarget.count }) }}</p>
+      <p>{{ $t('client.riskHint') }}</p>
+    </template>
+    <a-alert
+      v-if="resetTrafficError"
+      type="error"
+      show-icon
+      :message="resetTrafficError"
+      style="margin-top: 8px;"
+    />
+    <a-alert
+      v-if="resetTrafficApply"
+      type="info"
+      show-icon
+      :message="applyStateText(resetTrafficApply)"
+      style="margin-top: 8px;"
+    />
     <template #footer>
       <a-button
         type="default"
-        @click="resetTrafficModal = false"
+        @click="closeResetTraffic"
       >
-        {{ $t('no') }}
+        {{ resetTrafficDone ? $t('actions.close') : $t('no') }}
       </a-button>
       <a-button
+        v-if="!resetTrafficDone"
         type="primary"
         danger
         :loading="resetTrafficLoading"
+        :disabled="!resetTrafficTarget || resetTrafficPreparing"
         @click="resetTraffic"
       >
         {{ $t('yes') }}
@@ -90,21 +116,77 @@
   <a-modal
     v-model:open="batchDeleteModal"
     :title="$t('actions.delbulk')"
-    :width="420"
+    :width="440"
   >
-    <p>{{ $t('client.deleteSelectedConfirm', { count: selectedNames.length }) }}</p>
+    <p>{{ $t('client.deleteSelectedConfirm', { count: batchTargetCount }) }}</p>
+    <p>{{ $t('client.riskHint') }}</p>
+    <a-alert
+      v-if="batchError"
+      type="error"
+      show-icon
+      :message="batchError"
+      style="margin-top: 8px;"
+    />
+    <a-alert
+      v-if="batchApply"
+      type="info"
+      show-icon
+      :message="applyStateText(batchApply)"
+      style="margin-top: 8px;"
+    />
     <template #footer>
       <a-button
         type="default"
-        @click="batchDeleteModal = false"
+        @click="closeBatchDelete"
       >
-        {{ $t('no') }}
+        {{ batchDone ? $t('actions.close') : $t('no') }}
       </a-button>
       <a-button
+        v-if="!batchDone"
         type="primary"
         danger
         :loading="batchDeleteLoading"
+        :disabled="batchTargetCount <= 0"
         @click="deleteSelected"
+      >
+        {{ $t('yes') }}
+      </a-button>
+    </template>
+  </a-modal>
+  <a-modal
+    v-model:open="batchToggleModal"
+    :title="batchToggleEnable ? $t('ui.batchEnable') : $t('ui.batchDisable')"
+    :width="440"
+  >
+    <p>{{ $t('client.bulkTargetCount', { count: batchTargetCount }) }}</p>
+    <p>{{ $t('client.riskHint') }}</p>
+    <a-alert
+      v-if="batchError"
+      type="error"
+      show-icon
+      :message="batchError"
+      style="margin-top: 8px;"
+    />
+    <a-alert
+      v-if="batchApply"
+      type="info"
+      show-icon
+      :message="applyStateText(batchApply)"
+      style="margin-top: 8px;"
+    />
+    <template #footer>
+      <a-button
+        type="default"
+        @click="closeBatchToggle"
+      >
+        {{ batchDone ? $t('actions.close') : $t('no') }}
+      </a-button>
+      <a-button
+        v-if="!batchDone"
+        type="primary"
+        :loading="batchToggleLoading"
+        :disabled="batchTargetCount <= 0"
+        @click="confirmBatchToggle"
       >
         {{ $t('yes') }}
       </a-button>
@@ -196,60 +278,78 @@
     <a-col>
       <a-button
         danger
-        :disabled="selectedNames.length === 0"
+        :disabled="batchTargetCount === 0"
         @click="confirmBatchDelete"
       >
-        {{ $t('actions.delbulk') }}<template v-if="selectedNames.length"> ({{ selectedNames.length }})</template>
+        {{ $t('actions.delbulk') }}<template v-if="batchTargetCount"> ({{ batchTargetCount }})</template>
       </a-button>
     </a-col>
     <a-col>
       <a-button
-        :disabled="selectedNames.length === 0"
-        :loading="batchToggling"
-        @click="batchToggle(true)"
+        :disabled="batchTargetCount === 0"
+        @click="openBatchToggle(true)"
       >
         {{ $t('ui.batchEnable') }}
       </a-button>
     </a-col>
     <a-col>
       <a-button
-        :disabled="selectedNames.length === 0"
-        :loading="batchToggling"
-        @click="batchToggle(false)"
+        :disabled="batchTargetCount === 0"
+        @click="openBatchToggle(false)"
       >
         {{ $t('ui.batchDisable') }}
       </a-button>
     </a-col>
     <a-col>
       <a-button
-        :disabled="clients.length === 0"
+        :disabled="total === 0 || loading"
+        :loading="selectionLoading"
+        @click="selectAllFiltered"
+      >
+        {{ $t('client.selectAllFiltered', { count: total }) }}
+      </a-button>
+    </a-col>
+    <a-col v-if="isSelectionActive">
+      <a-space>
+        <span class="client-selected-count">{{ selectedWords }}</span>
+        <a-button
+          size="small"
+          @click="clearSelection"
+        >
+          {{ $t('client.clearSelection') }}
+        </a-button>
+      </a-space>
+    </a-col>
+    <a-col>
+      <a-button
+        :disabled="total === 0"
         @click="exportNodesVisible = true"
       >
         <template #icon>
           <AppIcon name="download" />
         </template>
-        {{ $t('client.exportNodes') }}<template v-if="selectedNames.length"> ({{ selectedNames.length }})</template>
+        {{ $t('client.exportNodes') }}<template v-if="exportCount"> ({{ exportCount }})</template>
       </a-button>
     </a-col>
     <a-col class="client-quick-filters-col">
       <a-space wrap>
       <a-checkable-tag
         :checked="usageFilter === 'expired'"
-        @change="toggleUsageFilter('expired')"
+        @change="onUsageChip('expired')"
       >
-        {{ $t('ui.expired') }} ({{ expiredCount }})
+        {{ $t('ui.expired') }} ({{ counts.expired }})
       </a-checkable-tag>
       <a-checkable-tag
         :checked="usageFilter === 'expiring'"
-        @change="toggleUsageFilter('expiring')"
+        @change="onUsageChip('expiring')"
       >
-        {{ $t('ui.expiring') }} ({{ expiringCount }})
+        {{ $t('ui.expiring') }} ({{ counts.expiring }})
       </a-checkable-tag>
       <a-checkable-tag
         :checked="usageFilter === 'quota'"
-        @change="toggleUsageFilter('quota')"
+        @change="onUsageChip('quota')"
       >
-        {{ $t('ui.nearQuota') }} ({{ nearQuotaCount }})
+        {{ $t('ui.nearQuota') }} ({{ counts.quota }})
       </a-checkable-tag>
       </a-space>
     </a-col>
@@ -278,8 +378,8 @@
         >
           <template #icon>
             <AppIcon
-              :name="filterSettings.enabled ? 'filter-check-outline' : 'filter-menu-outline'"
-              :color="filterSettings.enabled ? 'primary' : undefined"
+              :name="hasActiveFilter ? 'filter-check-outline' : 'filter-menu-outline'"
+              :color="hasActiveFilter ? 'primary' : undefined"
             />
           </template>
         </a-button>
@@ -303,12 +403,30 @@
               :label="$t('client.group')"
               style="margin-bottom: 12px;"
             >
-              <a-select
-                v-model:value="filterSettings.group"
-                :options="[{ title: $t('all'), value: '-' }, ...groups.map(g => ({ title: g.length > 0 ? g : $t('none'), value: g }))]"
-                :field-names="{ label: 'title', value: 'value' }"
-                style="width: 100%"
-              />
+              <a-space
+                direction="vertical"
+                style="width: 100%;"
+              >
+                <a-select
+                  v-model:value="filterSettings.groupMode"
+                  :options="groupModeItems"
+                  :field-names="{ label: 'title', value: 'value' }"
+                  style="width: 100%"
+                />
+                <a-select
+                  v-if="filterSettings.groupMode === 'group'"
+                  v-model:value="filterSettings.group"
+                  show-search
+                  :filter-option="false"
+                  :options="groupSelectOptions"
+                  :loading="groupOptions.loading.value"
+                  :field-names="{ label: 'title', value: 'value' }"
+                  style="width: 100%"
+                  @search="onGroupSearch"
+                  @dropdown-visible-change="onGroupDropdown"
+                  @popup-scroll="onGroupPopupScroll"
+                />
+              </a-space>
             </a-form-item>
             <a-form-item
               :label="$t('client.name')"
@@ -339,6 +457,13 @@
       </a-popover>
     </a-col>
   </a-row>
+  <a-alert
+    v-if="pageError"
+    type="error"
+    show-icon
+    :message="pageError"
+    style="margin-bottom: 12px;"
+  />
   <div
     v-if="isMobile"
     class="client-cards"
@@ -349,7 +474,7 @@
     />
     <a-card
       v-for="row in mobileRows"
-      :key="row.name"
+      :key="row.id"
       size="small"
       class="client-card"
     >
@@ -358,7 +483,7 @@
           :checked="row.enable"
           size="small"
           :loading="toggling[row.id]"
-          @change="(v: any) => toggleEnable(row, !!v)"
+          @change="(v: any) => togglingRow(row, !!v)"
         />
         <span class="client-card-name">{{ row.name }}</span>
         <a-tag v-if="row.group">
@@ -407,13 +532,13 @@
       </a-space>
     </a-card>
     <a-pagination
-      v-if="displayedClients.length > pageSize"
+      v-if="total > 10"
       :current="currentPage"
       :page-size="pageSize"
-      :total="displayedClients.length"
+      :total="total"
       simple
       class="client-cards-pagination"
-      @change="(p: number) => { currentPage = p }"
+      @change="(p: number) => goToPage(p)"
     />
   </div>
   <a-row
@@ -428,7 +553,7 @@
         :row-selection="rowSelection"
         :scroll="{ x: 'max-content' }"
         :loading="loading"
-        row-key="name"
+        row-key="id"
         size="small"
         @change="onTableChange"
       >
@@ -438,13 +563,16 @@
         <template #footer>
           <div class="client-table-footer">
             <span>
-              {{ $t('client.totalItems', { total: clients.length }) }}
-              <template v-if="searchQuery.trim()">
-                · {{ $t('client.filteredItems', { count: displayedClients.length }) }}
+              {{ $t('client.totalItems', { total }) }}
+              <template v-if="hasActiveFilter || searchQuery.trim()">
+                · {{ $t('client.filteredItems', { count: total }) }}
               </template>
             </span>
-            <span v-if="selectedNames.length" class="client-selected-count">
-              {{ $t('client.selectedItems', { count: selectedNames.length }) }}
+            <span v-if="isSelectionActive" class="client-selected-count">
+              {{ selectedWords }}
+            </span>
+            <span v-if="runtimeSampledAt">
+              {{ $t('client.runtimeSampledAt', { time: dateTime(runtimeSampledAt / 1000) }) }}
             </span>
           </div>
         </template>
@@ -455,7 +583,7 @@
               :loading="toggling[record.id]"
               :disabled="toggling[record.id]"
               size="small"
-              @change="(val: any) => toggleEnable(record, !!val)"
+              @change="(val: any) => togglingRow(record, !!val)"
             />
           </template>
           <template v-else-if="column.key === 'name'">
@@ -513,54 +641,54 @@
                   </div>
                 </div>
               </template>
-              <span class="inbound-tags">{{ inboundLabel(record) }}</span>
+              <span class="inbound-tags">{{ (record.inbounds ?? []).map(inboundTag).join(', ') }}</span>
             </a-tooltip>
             <span v-else class="inbound-empty">-</span>
           </template>
           <template v-else-if="column.key === 'address'">
             <div class="address-cell">
-              <template v-if="addressEntry(record.name)?.status === 'split'">
+              <template v-if="addressEntry(record)?.status === 'split'">
                 <a-tooltip :title="$t('client.outboundSplitHint')">
-                  <a-tag class="address-click" @click="openAddressDetail(record.name)">{{ $t('client.outboundSplit') }}</a-tag>
+                  <a-tag class="address-click" @click="openAddressDetail(record)">{{ $t('client.outboundSplit') }}</a-tag>
                 </a-tooltip>
               </template>
-              <template v-else-if="addressEntry(record.name)?.status === 'unbound'">
+              <template v-else-if="addressEntry(record)?.status === 'unbound'">
                 <a-tooltip :title="$t('client.outboundUnboundHint')">
-                  <span class="address-muted address-click" @click="openAddressDetail(record.name)">{{ $t('client.outboundUnbound') }}</span>
+                  <span class="address-muted address-click" @click="openAddressDetail(record)">{{ $t('client.outboundUnbound') }}</span>
                 </a-tooltip>
               </template>
-              <template v-else-if="addressEntry(record.name)?.status === 'direct'">
-                <a-tooltip :title="addressEntry(record.name)?.outbound">
-                  <a-tag class="address-click" @click="openAddressDetail(record.name)">{{ $t('client.outboundDirect') }}</a-tag>
+              <template v-else-if="addressEntry(record)?.status === 'direct'">
+                <a-tooltip :title="addressEntry(record)?.outbound">
+                  <a-tag class="address-click" @click="openAddressDetail(record)">{{ $t('client.outboundDirect') }}</a-tag>
                 </a-tooltip>
               </template>
-              <template v-else-if="addressEntry(record.name)?.status === 'multi'">
-                <a-tooltip :title="addressEntry(record.name)?.outbound">
-                  <a-tag class="address-click" @click="openAddressDetail(record.name)">{{ $t('client.outboundMulti') }}</a-tag>
+              <template v-else-if="addressEntry(record)?.status === 'multi'">
+                <a-tooltip :title="addressEntry(record)?.outbound">
+                  <a-tag class="address-click" @click="openAddressDetail(record)">{{ $t('client.outboundMulti') }}</a-tag>
                 </a-tooltip>
               </template>
-              <template v-else-if="addressEntry(record.name)?.status === 'ok'">
+              <template v-else-if="addressEntry(record)?.status === 'ok'">
                 <a-tooltip placement="left">
                   <template #title>
-                    <div>{{ $t('client.outboundLabel') }}: {{ addressEntry(record.name)?.outbound }}</div>
-                    <div>{{ $t('client.outboundEndpoint') }}: {{ addressWithPort(record.name) }}</div>
+                    <div>{{ $t('client.outboundLabel') }}: {{ addressEntry(record)?.outbound }}</div>
+                    <div>{{ $t('client.outboundEndpoint') }}: {{ addressWithPort(record) }}</div>
                   </template>
-                  <span class="address-text address-click" @click="openAddressDetail(record.name)">{{ addressEntry(record.name)?.address }}</span>
+                  <span class="address-text address-click" @click="openAddressDetail(record)">{{ addressEntry(record)?.address }}</span>
                 </a-tooltip>
                 <a-tooltip :title="$t('client.outboundCopy')">
                   <a-button
                     type="text"
                     size="small"
                     :aria-label="$t('client.outboundCopy')"
-                    @click.stop="copyAddress(record.name)"
+                    @click.stop="copyAddress(record)"
                   >
                     <AppIcon name="content-copy" />
                   </a-button>
                 </a-tooltip>
               </template>
               <template v-else>
-                <a-tooltip :title="addressEntry(record.name)?.outbound">
-                  <span class="address-muted address-click" @click="openAddressDetail(record.name)">—</span>
+                <a-tooltip :title="addressEntry(record)?.outbound">
+                  <span class="address-muted address-click" @click="openAddressDetail(record)">—</span>
                 </a-tooltip>
               </template>
             </div>
@@ -622,8 +750,13 @@
             />
           </template>
           <template v-else-if="column.key === 'online'">
+            <span
+              v-if="!runtimeAvailable(record)"
+              class="runtime-unavailable"
+              :title="$t('client.runtimeUnavailable')"
+            >{{ $t('client.runtimeUnavailable') }}</span>
             <a-tooltip
-              v-if="isOnline(record.name).value"
+              v-else-if="onlineNow(record)"
               :title="$t('sessions.title')"
             >
               <a-tag
@@ -639,33 +772,55 @@
             </template>
           </template>
           <template v-else-if="column.key === 'connections'">
-            <a-tooltip :title="connHint(record)">
+            <span
+              v-if="!runtimeAvailable(record)"
+              class="runtime-unavailable"
+              :title="$t('client.runtimeUnavailable')"
+            >{{ $t('client.runtimeUnavailable') }}</span>
+            <a-tooltip
+              v-else
+              :title="connHint(record)"
+            >
               <a-tag
                 :color="connColor(record)"
                 style="cursor: pointer; font-variant-numeric: tabular-nums;"
                 @click="showSessions(record.name)"
               >
-                {{ activeConns(record.name) }} / {{ connLimitText(record) }}
+                {{ activeConns(record) }} / {{ connLimitText(record) }}
               </a-tag>
             </a-tooltip>
           </template>
           <template v-else-if="column.key === 'ips'">
-            <a-tooltip :title="ipHint(record)">
+            <span
+              v-if="!runtimeAvailable(record)"
+              class="runtime-unavailable"
+              :title="$t('client.runtimeUnavailable')"
+            >{{ $t('client.runtimeUnavailable') }}</span>
+            <a-tooltip
+              v-else
+              :title="ipHint(record)"
+            >
               <a-tag
                 :color="ipColor(record)"
                 style="cursor: pointer; font-variant-numeric: tabular-nums;"
                 @click="ipUser = record.name"
               >
-                {{ activeIPs(record.name) }} / {{ ipLimitText(record) }}
+                {{ activeIPs(record) }} / {{ ipLimitText(record) }}
               </a-tag>
             </a-tooltip>
           </template>
           <template v-else-if="column.key === 'speed'">
             <div class="speed-cell">
+              <span
+                v-if="!runtimeAvailable(record)"
+                class="runtime-unavailable"
+                :title="$t('client.runtimeUnavailable')"
+              >{{ $t('client.runtimeUnavailable') }}</span>
               <a-tag
+                v-else
                 style="margin-inline-end: 0; font-variant-numeric: tabular-nums; white-space: nowrap;"
               >
-                {{ speedPair(record.name) }}
+                {{ speedPair(record) }}
               </a-tag>
               <div
                 v-if="record.dynamicDownActive"
@@ -703,7 +858,7 @@
                 </a-button>
               </a-tooltip>
               <a-popconfirm
-                v-model:open="delOverlay[clients.findIndex(c => c.id == record.id)]"
+                v-model:open="delOverlay[record.id]"
                 :title="`${$t('confirm')} ${record.name}? ${$t('client.deleteHint')}`"
                 :ok-text="$t('yes')"
                 :cancel-text="$t('no')"
@@ -748,7 +903,7 @@
     :open="addressDetailUser !== null"
     :title="$t('client.outboundDetail')"
     :footer="null"
-    @cancel="addressDetailUser = null"
+    @cancel="closeAddressDetail"
   >
     <template v-if="addressDetailEntry">
       <p class="address-detail-hint">
@@ -832,137 +987,171 @@ import ClientNodesExport from '@/layouts/modals/ClientNodesExport.vue'
 import Stats from '@/layouts/modals/Stats.vue'
 import Sessions from '@/layouts/modals/Sessions.vue'
 import UserIps from '@/layouts/modals/UserIps.vue'
-import { Client } from '@/types/clients'
-import { Inbound } from '@/types/inbounds'
+import type { ClientApply, ClientFilter, ClientSortKey, ClientSortOrder, ClientPageRow } from '@/types/clients'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { HumanReadable } from '@/plugins/utils'
 import { i18n, locale } from '@/locales'
 import { push } from 'notivue'
 import HttpUtils from '@/plugins/httputil'
-import api from '@/plugins/api'
-import { formatSpeedPair, speedFromBytes } from '@/utils/formatSpeed'
-import { outboundAddressSortValue, outboundAddressText, outboundAddressWithPort, type OutboundAddressEntry, type OutboundAddressResponse } from '@/utils/outboundAddress'
+import { formatSpeedPair } from '@/utils/formatSpeed'
+import { outboundAddressText, outboundAddressWithPort, type OutboundAddressEntry } from '@/utils/outboundAddress'
 import { formatDateTime } from '@/utils/formatDate'
-import { useListLoading } from '@/composables/useListLoading'
-import { expiresWithinWeek, expiryInfo, sortByExpiryAsc } from '@/utils/expiry'
+import { expiryInfo } from '@/utils/expiry'
 import { useRouter } from 'vue-router'
+import { useClientPage } from '@/clients/useClientPage'
+import { useRemoteOptions } from '@/clients/useRemoteOptions'
+import { isSelectionUnavailable } from '@/clients/api'
 
-// A client as it comes back from the panel: saved, so it carries the id and
-// the timestamps that only a client built in the browser is still without.
-type ClientRow = Client & {
-  id: number
-  createdAt: number
-  onlineAt: number
-}
-
-// A rate is null until two valid snapshots from the same core instance exist.
-// The template renders null as an em dash.
-interface SpeedSample {
-  up: number | null
-  down: number | null
-}
-
-interface UserSpeedResponse {
-  running: boolean
-  instance: string
-  sampledAt: number
-  users?: Record<string, { up: number, down: number }>
-}
+type ClientRow = ClientPageRow
 
 const router = useRouter()
+const clientPage = useClientPage()
+const {
+  filter,
+  page: currentPage,
+  limit,
+  sort,
+  order,
+  items,
+  total,
+  counts,
+  runtimeSampledAt,
+  loading: pageLoading,
+  error: pageError,
+  selectedIds,
+  snapshot,
+  excludeIds,
+  selectedCount,
+  snapshotCount,
+  hasSnapshot,
+  toggling,
+  selectionActive,
+  targetInfo,
+  clearSelection,
+  setSelectedIds,
+  freezeFilterSnapshot,
+  createSelection,
+  refreshPage,
+  refreshRuntime,
+  start,
+  stop,
+  setSearch,
+  applyFilter,
+  clearFilter: clearServerFilter,
+  toggleUsageFilter,
+  setSort,
+  setPageSize,
+  goToPage,
+  toggleEnable,
+  deleteClient,
+  runBatch,
+  applyStateLabel,
+} = clientPage
 
-const clients = computed((): ClientRow[] => {
-  return <ClientRow[]> Data().clients
+const displayedClients = items
+const hasActiveFilter = computed(() => Object.keys(clientPage.activeFilter()).length > 0)
+const isSelectionActive = computed(() => selectionActive())
+const pageSize = limit
+const loadedOnce = ref(false)
+const loading = computed(() => pageLoading.value || !loadedOnce.value)
+const selectionLoading = ref(false)
+
+// Remote group options for the filter popover; no full client list is read.
+const groupOptions = useRemoteOptions('group')
+const groupSelectOptions = computed(() => {
+  const list = groupOptions.options.value.map(option => ({ title: option.label, value: String(option.value) }))
+  const current = filterSettings.value.groupMode === 'group' ? filterSettings.value.group : ''
+  if (current && !list.some(option => option.value === current)) {
+    list.unshift({ title: current, value: current })
+  }
+  return list
 })
 
-// A client is online when it has a live routed connection or recent traffic.
-// The connection map covers idle sessions, which the traffic-based list misses.
-const activeConns = (cname: string): number => Data().connections?.[cname] ?? 0
-const onlineNow = (cname: string): boolean => activeConns(cname) > 0 || (Data().onlines?.user?.includes(cname) ?? false)
-const isOnline = (cname: string) => computed(() => onlineNow(cname))
+// Inbound labels for the current page only, echoed by bounded ids queries.
+const inboundOptions = useRemoteOptions('inbound')
+const inboundLabelMap = computed(() => {
+  const map = new Map<number, string>()
+  for (const option of inboundOptions.options.value) {
+    map.set(Number(option.value), option.label)
+  }
+  return map
+})
+const currentPageInboundIds = computed(() => {
+  const ids = new Set<number>()
+  for (const row of items.value) {
+    for (const id of row.inbounds ?? []) ids.add(Number(id))
+  }
+  return Array.from(ids).filter(id => Number.isInteger(id) && id > 0)
+})
+const inboundTag = (id: number): string => inboundLabelMap.value.get(Number(id)) ?? `#${id}`
 
+const exportFilter = computed((): ClientFilter => clientPage.activeFilter())
+const exportSelection = computed(() => snapshot.value
+  ? { ...snapshot.value, excludeIds: excludeIds.value.slice() }
+  : null)
+
+const activeConns = (row: ClientRow): number => row.runtime?.connections ?? 0
+const onlineNow = (row: ClientRow): boolean => row.runtime?.online === true
+const runtimeAvailable = (row: ClientRow): boolean => row.runtime !== null && row.runtime !== undefined
 const connLimit = (c: ClientRow): number => (c.maxConns && c.maxConns > 0 ? c.maxConns : 0)
 const connLimitText = (c: ClientRow): string => connLimit(c) > 0 ? String(connLimit(c)) : '∞'
 const connColor = (c: ClientRow): string | undefined => {
   const limit = connLimit(c)
-  const active = activeConns(c.name)
+  const active = activeConns(c)
   if (limit > 0 && active >= limit) return 'red'
   if (limit > 0 && active >= Math.ceil(limit * 0.8)) return 'orange'
   return undefined
 }
 const connHint = (c: ClientRow): string => i18n.global.t('client.connectionsHint', {
-  current: activeConns(c.name),
+  current: activeConns(c),
   limit: connLimitText(c)
 })
-
-// Distinct client IPs currently used by the client. The backend groups IPv6
-// addresses by /64, so this is the number an ipLimit is compared against.
-const activeIPs = (cname: string): number => Data().ipCounts?.[cname] ?? 0
+const activeIPs = (row: ClientRow): number => row.runtime?.ips ?? 0
 const ipLimit = (c: ClientRow): number => (c.ipLimit && c.ipLimit > 0 ? c.ipLimit : 0)
 const ipLimitText = (c: ClientRow): string => ipLimit(c) > 0 ? String(ipLimit(c)) : '∞'
 const ipColor = (c: ClientRow): string | undefined => {
   const limit = ipLimit(c)
-  const active = activeIPs(c.name)
+  const active = activeIPs(c)
   if (limit > 0 && active >= limit) return 'red'
   if (limit > 0 && active >= Math.ceil(limit * 0.8)) return 'orange'
   return undefined
 }
 const ipHint = (c: ClientRow): string => i18n.global.t('client.ipHint', {
-  current: activeIPs(c.name),
+  current: activeIPs(c),
   limit: ipLimitText(c)
 })
-
-const inbounds = computed((): Inbound[] => {
-  return Data().inbounds?? []
-})
-
-const inboundTag = (id: number): string => {
-  return inbounds.value.find(inb => inb.id == id)?.tag ?? `#${id}`
+const speedPair = (row: ClientRow): string => {
+  const runtime = row.runtime
+  if (!runtime) return '—'
+  return formatSpeedPair(
+    runtime.upBps == null ? null : runtime.upBps * 8,
+    runtime.downBps == null ? null : runtime.downBps * 8,
+  )
 }
-
-const inboundLabel = (record: ClientRow): string => {
-  return record.inbounds?.length ? record.inbounds.map(inboundTag).join(', ') : '-'
-}
-
-// Only the inbound types that declare users are in the union, but any inbound
-// can carry one, so the field is read through a shape that only says that.
-const inboundTags = computed((): { title: string, value: number }[] => {
-  if (!inbounds.value) return []
-  return inbounds.value?.filter(i => i.tag != "" && (i as { users?: unknown }).users).map(i => { return { title: i.tag, value: i.id } })
-})
-
-const groups = computed((): string[] => {
-  if (!clients.value) return []
-  return Array.from(new Set(clients.value.map(c => c.group)))
-})
 
 const actionMenu = ref(false)
 const importNodesModal = ref(false)
 const subscriptionsModal = ref(false)
 const filterMenu = ref(false)
-const filterSettings = ref({
-  enabled: false,
-  state: '',
-  group: '-',
+const filterSettings = ref<{ state: ClientFilter['state']; groupMode: 'all' | 'ungrouped' | 'group'; group: string; text: string }>({
+  state: 'all',
+  groupMode: 'all',
+  group: '',
   text: '',
 })
-
+const groupModeItems = [
+  { title: i18n.global.t('all'), value: 'all' },
+  { title: i18n.global.t('none'), value: 'ungrouped' },
+  { title: i18n.global.t('client.group'), value: 'group' },
+]
 const filterItems = [
-  { title: i18n.global.t('none'), value: '' },
+  { title: i18n.global.t('all'), value: 'all' },
   { title: i18n.global.t('disable'), value: 'disable' },
   { title: i18n.global.t('date.expired'), value: 'expired' },
   { title: i18n.global.t('date.expiringWithinDays', { days: 7 }), value: 'expiring7' },
   { title: i18n.global.t('online'), value: 'online' },
 ]
 
-// Rates are kept per client name. They live only in this page: the two-second
-// poll must not reload the whole client list or touch the shared data store.
-const speedRates = ref<Record<string, SpeedSample>>({})
-const speedValue = (name: string, direction: 'up' | 'down'): number => speedRates.value[name]?.[direction] ?? -1
-const speedPair = (name: string): string => formatSpeedPair(speedRates.value[name]?.up ?? null, speedRates.value[name]?.down ?? null)
-
-// During a dynamic-limit window the row shows the cap in force and how long it
-// has left, rather than only the configured fixed rate.
 const dynamicLimitText = (record: ClientRow): string => {
   const mbps = record.effectiveDownMbps ?? record.downMbps ?? 0
   const remaining = Math.max(0, Math.round(record.dynamicDownRemaining ?? 0))
@@ -972,18 +1161,19 @@ const dynamicLimitText = (record: ClientRow): string => {
   return i18n.global.t('client.dynamicLimitActive', { mbps, remaining: left })
 }
 
-// The outbound address is read from the current config, not measured. It is
-// fetched once per visible page and rendered immediately; there is no polling
-// and no network probe.
-const addressByUser = ref<Record<string, OutboundAddressEntry>>({})
-const addressEntry = (name: string): OutboundAddressEntry | undefined => addressByUser.value[name]
+const addressEntry = (row: ClientRow): OutboundAddressEntry | null =>
+  (row.outboundAddress as OutboundAddressEntry | null | undefined) ?? null
 
 const addressDetailUser = ref<string | null>(null)
-const addressDetailEntry = computed((): OutboundAddressEntry | undefined =>
-  addressDetailUser.value ? addressEntry(addressDetailUser.value) : undefined)
+const addressDetailEntry = ref<OutboundAddressEntry | null>(null)
+const openAddressDetail = (row: ClientRow) => {
+  addressDetailUser.value = row.name
+  addressDetailEntry.value = addressEntry(row)
+}
 
-const openAddressDetail = (name: string) => {
-  addressDetailUser.value = name
+const closeAddressDetail = () => {
+  addressDetailUser.value = null
+  addressDetailEntry.value = null
 }
 
 const outboundStatusLabel = (entry: OutboundAddressEntry): string => {
@@ -996,12 +1186,10 @@ const outboundStatusLabel = (entry: OutboundAddressEntry): string => {
     default: return '—'
   }
 }
-
 const addressWithPortName = (entry: OutboundAddressEntry): string => {
   if (!entry.address) return '—'
   return entry.port ? `${entry.address}:${entry.port}` : entry.address
 }
-
 const outboundReasonText = (entry: OutboundAddressEntry): string => {
   const n = (entry.ruleIndex ?? -1) + 1
   switch (entry.reason) {
@@ -1017,7 +1205,6 @@ const outboundReasonText = (entry: OutboundAddressEntry): string => {
     default: return i18n.global.t('client.outboundReasonUnbound')
   }
 }
-
 const ruleText = (rule: unknown): string => {
   if (!rule) return ''
   try {
@@ -1033,55 +1220,16 @@ const ruleText = (rule: unknown): string => {
     return String(rule)
   }
 }
-
 const viewAddressRule = () => {
   const index = addressDetailEntry.value?.ruleIndex
   if (index === undefined || index < 0) return
-  addressDetailUser.value = null
+  closeAddressDetail()
   router.push({ path: '/rules', query: { rule: String(index) } })
 }
-const addressWithPort = (name: string): string => outboundAddressWithPort(addressEntry(name))
+const addressWithPort = (row: ClientRow): string => outboundAddressWithPort(addressEntry(row))
 const dateTime = (unixSeconds?: number): string => formatDateTime(unixSeconds) || '-'
-
-let addressTimer: ReturnType<typeof setTimeout> | null = null
-let addressSeq = 0
-const addressSeqByUser: Record<string, number> = {}
-
-const fetchAddresses = async () => {
-  const names = pageNames.value
-  if (names.length === 0) return
-  const seq = ++addressSeq
-  for (const name of names) addressSeqByUser[name] = seq
-  try {
-    const response = await api.get<{ success: boolean, obj: OutboundAddressResponse }>('api/outboundAddresses', {
-      params: { users: JSON.stringify(names) },
-      timeout: 5000,
-    })
-    const msg = response.data
-    if (!msg?.success || !msg.obj?.users) return
-    const next = { ...addressByUser.value }
-    for (const name of names) {
-      const entry = msg.obj.users[name]
-      if (!entry) continue
-      if ((addressSeqByUser[name] ?? 0) > seq) continue
-      next[name] = entry
-    }
-    addressByUser.value = next
-  } catch {
-    // Keep whatever was already shown; a page change will retry.
-  }
-}
-
-const scheduleAddressFetch = () => {
-  if (addressTimer !== null) clearTimeout(addressTimer)
-  addressTimer = setTimeout(() => {
-    addressTimer = null
-    void fetchAddresses()
-  }, 0)
-}
-
-const copyAddress = async (name: string) => {
-  const address = outboundAddressText(addressEntry(name))
+const copyAddress = async (row: ClientRow) => {
+  const address = outboundAddressText(addressEntry(row))
   if (!address) return
   try {
     await navigator.clipboard.writeText(address)
@@ -1091,42 +1239,31 @@ const copyAddress = async (name: string) => {
   }
 }
 
-const headers = [
-  { title: i18n.global.t('enable'), dataIndex: 'enable', key: 'enable', width: 64, sorter: (a: ClientRow, b: ClientRow) => Number(a.enable) - Number(b.enable) },
-  { title: i18n.global.t('client.name'), dataIndex: 'name', key: 'name', width: 200, sorter: (a: ClientRow, b: ClientRow) => (a.name ?? '').localeCompare(b.name ?? '') },
-  { title: i18n.global.t('client.group'), dataIndex: 'group', key: 'group', width: 100, sorter: (a: ClientRow, b: ClientRow) => (a.group ?? '').localeCompare(b.group ?? '') },
-  { title: i18n.global.t('pages.inbounds'), dataIndex: 'inbounds', key: 'inbounds', width: 120, sorter: (a: ClientRow, b: ClientRow) => (a.inbounds?.length ?? 0) - (b.inbounds?.length ?? 0) },
-  { title: i18n.global.t('client.outboundAddress'), key: 'address', width: 160, sorter: (a: ClientRow, b: ClientRow) => outboundAddressSortValue(addressByUser.value[a.name]).localeCompare(outboundAddressSortValue(addressByUser.value[b.name])) },
+const sortOrderOf = (key: ClientSortKey): 'ascend' | 'descend' | undefined => {
+  if (sort.value !== key) return undefined
+  return order.value === 'asc' ? 'ascend' : 'descend'
+}
+const headers = computed(() => [
+  { title: i18n.global.t('enable'), dataIndex: 'enable', key: 'enable', width: 64, sorter: true, sortOrder: sortOrderOf('enable'), sortDirections: ['ascend', 'descend'] },
+  { title: i18n.global.t('client.name'), dataIndex: 'name', key: 'name', width: 200, sorter: true, sortOrder: sortOrderOf('name'), sortDirections: ['ascend', 'descend'] },
+  { title: i18n.global.t('client.group'), dataIndex: 'group', key: 'group', width: 100, sorter: true, sortOrder: sortOrderOf('group'), sortDirections: ['ascend', 'descend'] },
+  { title: i18n.global.t('pages.inbounds'), dataIndex: 'inbounds', key: 'inbounds', width: 120, sorter: true, sortOrder: sortOrderOf('inbounds'), sortDirections: ['ascend', 'descend'] },
+  { title: i18n.global.t('client.outboundAddress'), key: 'address', width: 160, sorter: true, sortOrder: sortOrderOf('address'), sortDirections: ['ascend', 'descend'] },
   { title: i18n.global.t('client.createdExpiry'), key: 'dates', width: 250 },
-  { title: i18n.global.t('online'), key: 'online', width: 66, sorter: (a: ClientRow, b: ClientRow) => Number(isOnline(a.name).value) - Number(isOnline(b.name).value) },
-  { title: i18n.global.t('client.connections'), key: 'connections', width: 74, sorter: (a: ClientRow, b: ClientRow) => activeConns(a.name) - activeConns(b.name) },
-  { title: i18n.global.t('client.ips'), key: 'ips', width: 72, sorter: (a: ClientRow, b: ClientRow) => activeIPs(a.name) - activeIPs(b.name) },
-  // Sorted by what was used, not by the quota: with unlimited clients every
-  // volume is 0 and the column did not sort at all (#1277).
-  { title: i18n.global.t('stats.volume'), dataIndex: 'volume', key: 'volume', width: 125, sorter: (a: ClientRow, b: ClientRow) => (a.up + a.down) - (b.up + b.down) },
-  { title: i18n.global.t('client.speed'), key: 'speed', width: 181, sorter: (a: ClientRow, b: ClientRow) => (speedValue(a.name, 'up') + speedValue(a.name, 'down')) - (speedValue(b.name, 'up') + speedValue(b.name, 'down')) },
+  { title: i18n.global.t('online'), key: 'online', width: 66, sorter: true, sortOrder: sortOrderOf('online'), sortDirections: ['ascend', 'descend'] },
+  { title: i18n.global.t('client.connections'), key: 'connections', width: 74, sorter: true, sortOrder: sortOrderOf('connections'), sortDirections: ['ascend', 'descend'] },
+  { title: i18n.global.t('client.ips'), key: 'ips', width: 72, sorter: true, sortOrder: sortOrderOf('ips'), sortDirections: ['ascend', 'descend'] },
+  { title: i18n.global.t('stats.volume'), dataIndex: 'volume', key: 'volume', width: 125, sorter: true, sortOrder: sortOrderOf('volume'), sortDirections: ['ascend', 'descend'] },
+  { title: i18n.global.t('client.speed'), key: 'speed', width: 181, sorter: true, sortOrder: sortOrderOf('speed'), sortDirections: ['ascend', 'descend'] },
   { title: i18n.global.t('actions.action'), key: 'actions', width: 100 },
-  { title: i18n.global.t('date.lastOnline'), dataIndex: 'onlineAt', key: 'onlineAt', width: 125, sorter: (a: ClientRow, b: ClientRow) => a.onlineAt - b.onlineAt },
-  // The description stays at the far right so the operational columns keep
-  // their fixed positions.
-  { title: i18n.global.t('client.desc'), dataIndex: 'desc', key: 'desc', width: 95, sorter: (a: ClientRow, b: ClientRow) => (a.desc ?? '').localeCompare(b.desc ?? '') },
-]
+  { title: i18n.global.t('date.lastOnline'), dataIndex: 'onlineAt', key: 'onlineAt', width: 125, sorter: true, sortOrder: sortOrderOf('onlineAt'), sortDirections: ['ascend', 'descend'] },
+  { title: i18n.global.t('client.desc'), dataIndex: 'desc', key: 'desc', width: 95, sorter: true, sortOrder: sortOrderOf('desc'), sortDirections: ['ascend', 'descend'] },
+])
 
 const searchQuery = ref('')
-const usageFilter = ref<'all' | 'expired' | 'expiring' | 'quota'>('all')
+const usageFilter = computed(() => filter.usage)
 
-const usedBytes = (c: ClientRow) => (c.up ?? 0) + (c.down ?? 0)
-
-// The tag, the "expiring in 7 days" chip and the filter popover all read the
-// same clock and the same predicate, so a row highlighted orange is always a
-// row the filter would keep.
 const now = ref(Date.now())
-const isExpired = (c: ClientRow) => expiryInfo(c.expiry ?? 0, now.value).state === 'expired'
-// Same predicate as the orange expiry tag and the "expiring within 7 days"
-// type filter, so the chip and the highlight never disagree at the boundary.
-const isExpiringSoon = (c: ClientRow) => expiresWithinWeek(c.expiry ?? 0, now.value)
-const isNearQuota = (c: ClientRow) => (c.volume ?? 0) > 0 && usedBytes(c) >= c.volume * 0.9
-
 const expiryView = (expiry: number) => {
   const info = expiryInfo(expiry, now.value)
   switch (info.state) {
@@ -1149,412 +1286,260 @@ const expiryView = (expiry: number) => {
   }
 }
 
-const expiredCount = computed(() => clients.value.filter(isExpired).length)
-const expiringCount = computed(() => clients.value.filter(isExpiringSoon).length)
-const nearQuotaCount = computed(() => clients.value.filter(isNearQuota).length)
-
-const toggleUsageFilter = (key: 'expired' | 'expiring' | 'quota') => {
-  usageFilter.value = usageFilter.value === key ? 'all' : key
-  currentPage.value = 1
-}
-
 const isMobile = ref(typeof window !== 'undefined' && window.innerWidth < 768)
-const onResize = () => {
-  isMobile.value = window.innerWidth < 768
-}
+const onResize = () => { isMobile.value = window.innerWidth < 768 }
+const mobileRows = computed(() => items.value)
 
-const loading = useListLoading(() => clients.value)
-
-// Criteria, not a snapshot: a renewal or api/load refresh must drop the client
-// out of the 7-day view without re-applying the popover.
-const filteredBySettings = computed((): ClientRow[] => {
-  if (!filterSettings.value.enabled) return clients.value
-  const { state, group, text } = filterSettings.value
-  let list = clients.value.slice()
-  if (group && group !== '-') {
-    list = list.filter(c => c.group === group)
-  }
-  const q = text.trim().toLowerCase()
-  if (q) {
-    list = list.filter(c =>
-      (c.name ?? '').toLowerCase().includes(q)
-      || (c.desc ?? '').toLowerCase().includes(q)
-      || (c.remark ?? '').toLowerCase().includes(q))
-  }
-  switch (state) {
-    case 'disable':
-      list = list.filter(c => c.enable === false)
-      break
-    case 'expired':
-      list = list.filter(isExpired)
-      break
-    case 'expiring7':
-      list = list.filter(c => expiresWithinWeek(c.expiry ?? 0, now.value))
-      break
-    case 'online':
-      list = list.filter(c => onlineNow(c.name))
-      break
-  }
-  if (state === 'expiring7') list = sortByExpiryAsc(list)
-  return list
+let searchTimer: ReturnType<typeof setTimeout> | null = null
+watch(searchQuery, (value) => {
+  if (searchTimer !== null) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    searchTimer = null
+    void setSearch(value)
+  }, 250)
 })
 
-const displayedClients = computed((): ClientRow[] => {
-  let list = filteredBySettings.value
-  const query = searchQuery.value.trim().toLowerCase()
-  if (query) {
-    list = list.filter(c =>
-      (c.name ?? '').toLowerCase().includes(query)
-      || (c.group ?? '').toLowerCase().includes(query)
-      || (c.desc ?? '').toLowerCase().includes(query)
-      || (c.remark ?? '').toLowerCase().includes(query))
-  }
-  switch (usageFilter.value) {
-    case 'expired':
-      list = list.filter(isExpired)
-      break
-    case 'expiring':
-      list = list.filter(isExpiringSoon)
-      break
-    case 'quota':
-      list = list.filter(isNearQuota)
-      break
-  }
-  return list
-})
-
-const mobileRows = computed(() => {
-  const start = (currentPage.value - 1) * pageSize.value
-  return displayedClients.value.slice(start, start + pageSize.value)
-})
-
-const batchToggling = ref(false)
-const batchToggle = async (enable: boolean) => {
-  const rows = clients.value.filter(c => selectedNames.value.includes(c.name))
-  if (!rows.length) return
-  batchToggling.value = true
-  let ok = 0
-  let fail = 0
-  for (const row of rows) {
-    const full = await Data().loadClients(row.id)
-    if (!full?.id) {
-      fail++
-      continue
+const onTableChange = async (pagination: unknown, _filters: unknown, sorter: unknown, extra: unknown) => {
+  const action = (extra as { action?: string } | undefined)?.action
+  if (action === 'sort') {
+    const s = sorter as { columnKey?: string; field?: string; order?: string | null } | undefined
+    const key = (s?.columnKey ?? s?.field ?? 'id') as ClientSortKey
+    if (!s?.order) {
+      await setSort('id', 'asc')
+    } else {
+      const nextOrder: ClientSortOrder = s.order === 'descend' ? 'desc' : 'asc'
+      await setSort(key, nextOrder)
     }
-    full.enable = enable
-    const msg = await HttpUtils.post('api/save', {
-      object: 'clients',
-      action: 'edit',
-      data: JSON.stringify(full),
-    }, undefined, true)
-    if (msg.success) ok++
-    else fail++
+    return
   }
-  batchToggling.value = false
-  push.success({ title: i18n.global.t('ui.batchResult', { ok, fail }) })
-  selectedNames.value = []
-  await Data().loadData()
+  if (action === 'paginate' || !action) {
+    const p = pagination as { current?: number; pageSize?: number } | undefined
+    const nextSize = Number(p?.pageSize)
+    if (nextSize > 0 && nextSize !== limit.value) {
+      await setPageSize(nextSize)
+      return
+    }
+    const nextPage = Number(p?.current)
+    if (nextPage > 0) await goToPage(nextPage)
+  }
 }
-
-const itemPerPage = ref(localStorage.getItem('items-per-page') || '10')
-
-const pageSize = computed(() => {
-  const n = Number(itemPerPage.value)
-  return n > 0 ? n : 10
-})
-
-const setItemPerPage = (items: number) => {
-  itemPerPage.value = items.toString()
-  localStorage.setItem('items-per-page', items.toString())
-}
-
-// Pagination and the sorted data source are tracked explicitly so the poll
-// requests exactly the rows the table is showing. Ant's sorter runs inside the
-// table, hence tableData follows `extra.currentDataSource` from @change.
-const currentPage = ref(1)
-const tableData = ref<ClientRow[]>([])
-const clientSignature = computed((): string => displayedClients.value.map(c => c.name).join('\u0000'))
-const pageNames = computed((): string[] => {
-  const start = (currentPage.value - 1) * pageSize.value
-  return tableData.value.slice(start, start + pageSize.value).map(c => c.name)
-})
-const pageNamesKey = computed((): string => pageNames.value.join('\u0000'))
 
 const paginationConfig = computed(() => {
-  const total = displayedClients.value.length
-  if (total <= 10) return false
+  const count = total.value
+  if (count <= 10) return false
   return {
     current: currentPage.value,
-    pageSize: pageSize.value,
-    total,
+    pageSize: limit.value,
+    total: count,
     showSizeChanger: true,
     pageSizeOptions: ['10', '25', '50', '100'],
     showQuickJumper: true,
-    showTotal: (count: number, range: [number, number]) => `${range[0]}-${range[1]} / ${count}`,
-    onChange: (page: number) => {
-      currentPage.value = page
-    },
-    onShowSizeChange: (_: number, size: number) => {
-      setItemPerPage(size)
-      currentPage.value = 1
-    },
+    showTotal: (n: number, range: [number, number]) => `${range[0]}-${range[1]} / ${n}`,
   }
 })
 
-const selectedNames = ref<string[]>([])
-const exportNodesVisible = ref(false)
-const selectedClients = computed((): ClientRow[] => {
-  return clients.value.filter(client => selectedNames.value.includes(client.name))
+const selectedWords = computed(() => {
+  if (snapshot.value) {
+    const parts = [i18n.global.t('client.snapshotSelected', { count: snapshotCount.value })]
+    if (excludeIds.value.length) parts.push(i18n.global.t('client.excludedCount', { count: excludeIds.value.length }))
+    return parts.join(' · ')
+  }
+  return selectedCount.value ? i18n.global.t('client.selectedItems', { count: selectedCount.value }) : ''
 })
+const exportCount = computed(() => snapshot.value ? snapshotCount.value : selectedCount.value)
+
 const rowSelection = computed(() => ({
-  selectedRowKeys: selectedNames.value,
+  selectedRowKeys: snapshot.value ? [] : selectedIds.value,
   preserveSelectedRowKeys: true,
-  onChange: (keys: (string | number)[]) => {
-    selectedNames.value = keys.map(String)
-  },
+  getCheckboxProps: () => ({ disabled: hasSnapshot.value }),
+  onChange: (keys: (string | number)[]) => setSelectedIds(keys),
 }))
 
-watch(searchQuery, () => {
-  currentPage.value = 1
-})
-
-let speedBaseline: {
-  instance: string
-  sampledAt: number
-  users: Record<string, { up: number, down: number }>
-} | null = null
-let speedTimer: ReturnType<typeof setInterval> | null = null
-let speedRestartTimer: ReturnType<typeof setTimeout> | null = null
-let speedInFlight = false
-let speedInFlightSeq = 0
-let speedSeq = 0
-
-const clearSpeed = () => {
-  speedBaseline = null
-  speedRates.value = {}
-}
-
-const resetSpeedSampling = () => {
-  speedSeq++
-  speedInFlight = false
-  clearSpeed()
-}
-
-const stopSpeedPolling = () => {
-  if (speedTimer !== null) {
-    clearInterval(speedTimer)
-    speedTimer = null
+const onGroupSearch = (query: string) => { groupOptions.search(query) }
+const onGroupPopupScroll = (event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) => {
+  const el = event?.target ?? event?.currentTarget
+  if (!el || !groupOptions.hasMore.value) return
+  if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
+    void groupOptions.loadMore()
   }
 }
-
-const fetchSpeed = async () => {
-  if (speedInFlight || document.visibilityState !== 'visible') return
-  const names = pageNames.value
-  if (names.length === 0) {
-    clearSpeed()
-    return
-  }
-  const seq = ++speedSeq
-  speedInFlight = true
-  speedInFlightSeq = seq
+const onGroupDropdown = (open: boolean) => {
+  if (open) void groupOptions.searchNow('')
+}
+const selectAllFiltered = async () => {
+  if (selectionLoading.value || total.value <= 0) return
+  selectionLoading.value = true
   try {
-    const response = await api.get<{ success: boolean, obj: UserSpeedResponse }>('api/userRates', {
-      params: { users: JSON.stringify(names) },
-      timeout: 5000,
-    })
-    if (seq !== speedSeq) return
-    const msg = response.data
-    if (!msg?.success || !msg.obj || !msg.obj.running || !msg.obj.instance) {
-      clearSpeed()
-      return
+    const result = await freezeFilterSnapshot()
+    if (!result.ok && result.detail) {
+      push.error({ title: i18n.global.t('failed'), message: result.detail.message })
     }
-    const snapshot = msg.obj
-    const previous = speedBaseline
-    if (!previous || previous.instance !== snapshot.instance) {
-      const next: Record<string, SpeedSample> = {}
-      for (const name of names) {
-        next[name] = { up: null, down: null }
-      }
-      speedBaseline = { instance: snapshot.instance, sampledAt: snapshot.sampledAt, users: snapshot.users ?? {} }
-      speedRates.value = next
-      return
-    }
-    const seconds = (snapshot.sampledAt - previous.sampledAt) / 1000
-    const next: Record<string, SpeedSample> = {}
-    for (const name of names) {
-      const before = previous.users[name]
-      const current = snapshot.users?.[name]
-      if (!before || !current || seconds <= 0) {
-        next[name] = { up: null, down: null }
-        continue
-      }
-      next[name] = {
-        up: speedFromBytes(current.up - before.up, seconds),
-        down: speedFromBytes(current.down - before.down, seconds),
-      }
-    }
-    speedBaseline = { instance: snapshot.instance, sampledAt: snapshot.sampledAt, users: snapshot.users ?? {} }
-    speedRates.value = next
-  } catch {
-    // A failed poll (core down, network, canceled request) clears the baseline
-    // so the next success is a fresh baseline and cannot produce a spike.
-    if (seq === speedSeq) clearSpeed()
   } finally {
-    if (speedInFlightSeq === seq) speedInFlight = false
+    selectionLoading.value = false
   }
 }
 
-const startSpeedPolling = () => {
-  stopSpeedPolling()
-  resetSpeedSampling()
-  if (document.visibilityState !== 'visible') return
-  void fetchSpeed()
-  speedTimer = setInterval(() => { void fetchSpeed() }, 2000)
-}
-
-const scheduleSpeedRestart = () => {
-  if (speedRestartTimer !== null) clearTimeout(speedRestartTimer)
-  speedRestartTimer = setTimeout(() => {
-    speedRestartTimer = null
-    startSpeedPolling()
-  }, 0)
-}
-
-const onTableChange = (pagination: unknown, _filters: unknown, _sorter: unknown, extra: unknown) => {
-  const page = pagination as { current?: number, pageSize?: number } | undefined
-  const nextSize = Number(page?.pageSize)
-  if (nextSize > 0 && nextSize !== pageSize.value) setItemPerPage(nextSize)
-  const nextPage = Number(page?.current)
-  if (nextPage > 0) currentPage.value = nextPage
-  const source = (extra as { currentDataSource?: ClientRow[] } | undefined)?.currentDataSource
-  if (Array.isArray(source)) {
-    tableData.value = source
-  }
-}
-
-const onVisibilityChange = () => {
-  if (document.visibilityState === 'visible') {
-    startSpeedPolling()
-  } else {
-    stopSpeedPolling()
-    resetSpeedSampling()
-  }
-}
-
-watch(clientSignature, (signature, previous) => {
-  if (signature !== previous || tableData.value.length === 0) {
-    tableData.value = displayedClients.value
-    currentPage.value = 1
-  }
-  scheduleSpeedRestart()
-}, { immediate: true })
-
-watch(pageNamesKey, () => scheduleSpeedRestart())
-
-// immediate: opening the page or changing page/filter/sort asks for exactly
-// the rows the table now shows. Cached outbounds answer without probing.
-watch(pageNamesKey, () => scheduleAddressFetch(), { immediate: true })
-
-let nowTimer: ReturnType<typeof setInterval> | null = null
-
-onMounted(() => {
-  document.addEventListener('visibilitychange', onVisibilityChange)
-  window.addEventListener('resize', onResize)
-  // Re-evaluate expiry colours while the page stays open: a client can cross
-  // the 7-day, 24-hour or expiry boundary without any list refresh.
-  nowTimer = setInterval(() => { now.value = Date.now() }, 30000)
-  const q = router.currentRoute.value.query.q
-  if (typeof q === 'string' && q) searchQuery.value = q
-  scheduleSpeedRestart()
+const batchTargetCount = computed(() => {
+  return targetInfo()?.count ?? 0
 })
+const batchError = ref('')
+const batchApply = ref<ClientApply | null>(null)
+const batchDone = ref(false)
 
-onUnmounted(() => {
-  document.removeEventListener('visibilitychange', onVisibilityChange)
-  window.removeEventListener('resize', onResize)
-  if (nowTimer !== null) {
-    clearInterval(nowTimer)
-    nowTimer = null
-  }
-  stopSpeedPolling()
-  if (speedRestartTimer !== null) {
-    clearTimeout(speedRestartTimer)
-    speedRestartTimer = null
-  }
-  resetSpeedSampling()
-  if (addressTimer !== null) {
-    clearTimeout(addressTimer)
-    addressTimer = null
-  }
-  // Drop late responses after the page is gone.
-  addressSeq++
-})
+const resetBatchResult = () => {
+  batchError.value = ''
+  batchApply.value = null
+  batchDone.value = false
+}
 
-const modal = ref({
-  visible: false,
-  id: 0,
-})
-
-const delOverlay = ref(new Array<boolean>(clients.value.length).fill(false))
 const batchDeleteModal = ref(false)
 const batchDeleteLoading = ref(false)
-
 const confirmBatchDelete = () => {
-  if (selectedNames.value.length === 0) return
+  if (batchTargetCount.value <= 0) return
+  resetBatchResult()
   batchDeleteModal.value = true
 }
-
 const deleteSelected = async () => {
-  const selected = new Set(selectedNames.value)
-  const ids = clients.value.filter(c => selected.has(c.name)).map(c => c.id)
-  if (ids.length === 0) {
-    batchDeleteModal.value = false
-    return
-  }
+  if (batchDeleteLoading.value || batchDone.value) return
   batchDeleteLoading.value = true
-  const success = await Data().save("clients", "delbulk", ids)
-  batchDeleteLoading.value = false
-  if (success) {
-    selectedNames.value = []
-    batchDeleteModal.value = false
+  try {
+    const result = await runBatch('delete', {})
+    if (result.ok && result.result) {
+      batchApply.value = result.result.apply
+      batchDone.value = true
+      batchError.value = result.result.apply?.state === 'failed'
+        ? (result.result.apply.error || i18n.global.t('client.applyFailed'))
+        : ''
+      clearSelection()
+    } else {
+      batchError.value = result.detail?.message || i18n.global.t('failed')
+      batchApply.value = null
+    }
+  } finally {
+    batchDeleteLoading.value = false
   }
 }
+const closeBatchDelete = () => {
+  batchDeleteModal.value = false
+  resetBatchResult()
+}
 
-const showModal = async (id: number) => {
+const batchToggleModal = ref(false)
+const batchToggleLoading = ref(false)
+const batchToggleEnable = ref(true)
+const openBatchToggle = (enable: boolean) => {
+  if (batchTargetCount.value <= 0) return
+  batchToggleEnable.value = enable
+  resetBatchResult()
+  batchToggleModal.value = true
+}
+const confirmBatchToggle = async () => {
+  if (batchToggleLoading.value || batchDone.value) return
+  batchToggleLoading.value = true
+  try {
+    const result = await runBatch('patch', { enable: batchToggleEnable.value })
+    if (result.ok && result.result) {
+      batchApply.value = result.result.apply
+      batchDone.value = true
+      batchError.value = result.result.apply?.state === 'failed'
+        ? (result.result.apply.error || i18n.global.t('client.applyFailed'))
+        : ''
+      clearSelection()
+    } else {
+      batchError.value = result.detail?.message || i18n.global.t('failed')
+      batchApply.value = null
+    }
+  } finally {
+    batchToggleLoading.value = false
+  }
+}
+const closeBatchToggle = () => {
+  batchToggleModal.value = false
+  resetBatchResult()
+}
+
+const resetTrafficModal = ref(false)
+const resetTrafficLoading = ref(false)
+const resetTrafficPreparing = ref(false)
+const resetTrafficTarget = ref<{ selectionId: string; count: number } | null>(null)
+const resetTrafficError = ref('')
+const resetTrafficApply = ref<ClientApply | null>(null)
+const resetTrafficDone = ref(false)
+const confirmResetTraffic = async () => {
+  actionMenu.value = false
+  resetTrafficError.value = ''
+  resetTrafficApply.value = null
+  resetTrafficDone.value = false
+  resetTrafficTarget.value = null
+  resetTrafficModal.value = true
+  resetTrafficPreparing.value = true
+  // "Reset all traffic" keeps its old meaning: a frozen snapshot of all
+  // clients (empty filter), not just the current page/filter.
+  const result = await createSelection({ q: '', text: '', group: '', state: 'all', usage: 'all' })
+  resetTrafficPreparing.value = false
+  if (!result.ok || !result.snapshot) {
+    resetTrafficError.value = result.detail?.message || i18n.global.t('failed')
+    return
+  }
+  resetTrafficTarget.value = { selectionId: result.snapshot.selectionId, count: result.snapshot.count }
+}
+const resetTraffic = async () => {
+  if (resetTrafficLoading.value || resetTrafficDone.value || !resetTrafficTarget.value) return
+  resetTrafficLoading.value = true
+  try {
+    const result = await runBatch('resetUsage', {}, undefined, {
+      target: { selectionId: resetTrafficTarget.value.selectionId, excludeIds: [] },
+      count: resetTrafficTarget.value.count,
+      snapshotExcludes: 0,
+    })
+    if (result.ok && result.result) {
+      resetTrafficApply.value = result.result.apply
+      resetTrafficDone.value = true
+      resetTrafficError.value = result.result.apply?.state === 'failed'
+        ? (result.result.apply.error || i18n.global.t('client.applyFailed'))
+        : ''
+    } else {
+      resetTrafficError.value = result.detail?.message || i18n.global.t('failed')
+      if (isSelectionUnavailable({ success: false, msg: resetTrafficError.value, obj: result.detail?.raw }
+        ) || result.detail?.code === 'SELECTION_EXPIRED' || result.detail?.code === 'SELECTION_NOT_FOUND') {
+        resetTrafficTarget.value = null
+        push.error({ title: i18n.global.t('failed'), message: i18n.global.t('client.selectionExpired') })
+      }
+    }
+  } finally {
+    resetTrafficLoading.value = false
+  }
+}
+const closeResetTraffic = () => {
+  resetTrafficModal.value = false
+  resetTrafficTarget.value = null
+  resetTrafficError.value = ''
+  resetTrafficApply.value = null
+  resetTrafficDone.value = false
+}
+
+const modal = ref({ visible: false, id: 0 })
+const showModal = (id: number) => {
   modal.value.id = id
   modal.value.visible = true
 }
-const closeModal = () => {
-  modal.value.visible = false
+const closeModal = () => { modal.value.visible = false }
+const onClientSaved = async () => {
+  await refreshPage()
+  await refreshRuntime()
 }
 
-const toggling = ref<Record<number, boolean>>({})
-
-const toggleEnable = async (item: ClientRow, val: boolean) => {
-  if (item.enable === val) return
-  toggling.value = { ...toggling.value, [item.id]: true }
-  const full = await Data().loadClients(item.id)
-  if (full?.id) {
-    full.enable = val
-    await Data().save("clients", "edit", full)
-  }
-  toggling.value = { ...toggling.value, [item.id]: false }
+const togglingRow = async (row: ClientRow, val: boolean) => {
+  await toggleEnable(row, val)
 }
 
+const delOverlay = ref<Record<number, boolean>>({})
 const delClient = async (id: number) => {
-  const index = clients.value.findIndex(c => c.id === id)
-  const name = clients.value[index]?.name
-  const success = await Data().save("clients", "del", id)
-  if (success) {
-    delOverlay.value[index] = false
-    selectedNames.value = selectedNames.value.filter(n => n !== name)
-  }
+  const result = await deleteClient(id)
+  if (result.ok) delOverlay.value[id] = false
 }
 
-const qrcode = ref({
-  visible: false,
-  id: 0,
-})
-
+const qrcode = ref({ visible: false, id: 0 })
 const copyClientSubscription = async (id: number) => {
   const msg = await HttpUtils.post<{ link: string }>('api/enableClientSubscription', { clientId: id })
   if (msg.success && msg.obj?.link) {
@@ -1566,118 +1551,140 @@ const copyClientSubscription = async (id: number) => {
     }
   }
 }
-
 const showQrCode = (id: number) => {
   qrcode.value.id = id
   qrcode.value.visible = true
 }
-const closeQrCode = () => {
-  qrcode.value.visible = false
-}
+const closeQrCode = () => { qrcode.value.visible = false }
 
-const stats = ref({
-  visible: false,
-  resource: "user",
-  tag: "",
-})
-
+const stats = ref({ visible: false, resource: 'user', tag: '' })
 const showStats = (tag: string) => {
   stats.value.tag = tag
   stats.value.visible = true
 }
-const closeStats = () => {
-  stats.value.visible = false
-}
+const closeStats = () => { stats.value.visible = false }
 
-const sessions = ref({
-  visible: false,
-  tag: "",
-})
-
+const sessions = ref({ visible: false, tag: '' })
 const showSessions = (tag: string) => {
   sessions.value.tag = tag
   sessions.value.visible = true
 }
-const closeSessions = () => {
-  sessions.value.visible = false
-}
+const closeSessions = () => { sessions.value.visible = false }
 
-// Opening the IP list only needs the client name; the modal loads the rest.
 const ipUser = ref<string | null>(null)
 
-const doFilter = () => {
-  filterSettings.value.enabled = true
-  filterMenu.value = false
-  currentPage.value = 1
-}
-
-const clearFilter = () => {
-  filterSettings.value = {
-    enabled: false,
-    state: '',
-    group: '-',
-    text: '',
+const doFilter = async () => {
+  const mode = filterSettings.value.groupMode
+  const next = {
+    state: (filterSettings.value.state || 'all') as ClientFilter['state'],
+    group: mode === 'all' ? null : mode === 'ungrouped' ? '' : filterSettings.value.group,
+    text: filterSettings.value.text,
   }
-  filterMenu.value = false
-  currentPage.value = 1
+  const result = await applyFilter(next)
+  if (result.ok) filterMenu.value = false
+}
+const clearFilter = async () => {
+  filterSettings.value = { state: 'all', groupMode: 'all', group: '', text: '' }
+  const result = await clearServerFilter()
+  if (result.ok) filterMenu.value = false
+}
+const onUsageChip = async (key: 'expired' | 'expiring' | 'quota') => {
+  await toggleUsageFilter(key)
 }
 
 const addBulkModal = ref(false)
-
 const addBulk = () => {
   addBulkModal.value = true
   actionMenu.value = false
 }
-
-const closeAddBulk = () => {
-  addBulkModal.value = false
-}
+const closeAddBulk = () => { addBulkModal.value = false }
 
 const editBulkModal = ref(false)
-
-// Stable ids of the ticked clients; names are the table's key, ids are what
-// the API uses.
-const selectedClientIds = computed((): number[] => {
-  const names = new Set(selectedNames.value)
-  return clients.value
-    .filter(c => names.has(c.name))
-    .map(c => c.id)
-    .filter((id): id is number => id !== undefined)
-})
-
 const editBulk = () => {
   editBulkModal.value = true
   actionMenu.value = false
 }
-
-const closeEditBulk = () => {
-  editBulkModal.value = false
+const closeEditBulk = () => { editBulkModal.value = false }
+const onEditBulkDone = async () => {
+  await refreshPage()
+  await refreshRuntime()
 }
 
-const resetTrafficModal = ref(false)
-const resetTrafficLoading = ref(false)
+const exportNodesVisible = ref(false)
 
-const confirmResetTraffic = () => {
-  resetTrafficModal.value = true
-  actionMenu.value = false
+const onChildRefresh = async () => {
+  await refreshPage()
+  await refreshRuntime()
+  void Data().loadClientsBootstrap()
 }
 
-const resetTraffic = async () => {
-  resetTrafficLoading.value = true
-  const msg = await HttpUtils.post('api/resetTraffic', {})
-  resetTrafficLoading.value = false
-  if (msg.success) {
-    resetTrafficModal.value = false
-    await Data().loadData()
+const percent = (c: ClientRow) => c.volume > 0 ? Math.round((c.up + c.down) * 100 / c.volume) : 0
+const percentColor = (c: ClientRow) => (c.up + c.down) >= c.volume ? '#ff4d4f' : percent(c) > 90 ? '#faad14' : '#52c41a'
+
+let nowTimer: ReturnType<typeof setInterval> | null = null
+let inboundTimer: ReturnType<typeof setTimeout> | null = null
+
+const resolvePageInboundLabels = () => {
+  if (inboundTimer !== null) clearTimeout(inboundTimer)
+  inboundTimer = setTimeout(() => {
+    inboundTimer = null
+    const ids = currentPageInboundIds.value.filter(id => !inboundLabelMap.value.has(id))
+    if (ids.length) void inboundOptions.resolveIds(ids)
+  }, 0)
+}
+const currentPageInboundKey = computed(() => currentPageInboundIds.value.join(','))
+watch(currentPageInboundKey, () => resolvePageInboundLabels())
+
+onMounted(async () => {
+  document.addEventListener('visibilitychange', onVisibilityOnly)
+  window.addEventListener('resize', onResize)
+  nowTimer = setInterval(() => { now.value = Date.now() }, 30000)
+  const q = router.currentRoute.value.query.q
+  if (typeof q === 'string' && q) {
+    searchQuery.value = q
+    filter.q = q
   }
+  void groupOptions.searchNow('')
+  await start()
+  loadedOnce.value = true
+  resolvePageInboundLabels()
+})
+
+const onVisibilityOnly = () => {
+  // Runtime polling visibility is owned by the page composable; expiry colours
+  // only need their clock to settle when visible.
+  if (document.visibilityState === 'visible') now.value = Date.now()
 }
 
-const percent = (c: Client) => { return c.volume>0 ? Math.round((c.up+c.down) *100 / c.volume) : 0 }
-const percentColor = (c: Client) => { return (c.up+c.down) >= c.volume ? '#ff4d4f' : percent(c)>90 ? '#faad14' : '#52c41a' }
+onUnmounted(() => {
+  document.removeEventListener('visibilitychange', onVisibilityOnly)
+  window.removeEventListener('resize', onResize)
+  if (nowTimer !== null) {
+    clearInterval(nowTimer)
+    nowTimer = null
+  }
+  if (searchTimer !== null) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
+  if (inboundTimer !== null) {
+    clearTimeout(inboundTimer)
+    inboundTimer = null
+  }
+  groupOptions.cancel()
+  inboundOptions.cancel()
+  stop()
+})
 
+const applyStateText = (apply?: ClientApply | null): string => applyStateLabel(apply ?? undefined)
 </script>
 
 <style scoped>
+.runtime-unavailable {
+  color: rgba(0, 0, 0, 0.45);
+  font-size: 11px;
+  white-space: nowrap;
+}
 .client-search-col {
   flex: 1 1 200px;
   min-width: 180px;

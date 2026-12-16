@@ -149,18 +149,9 @@ func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, d
 		return err
 	}
 
-	// Record online tags from the merged stats batch in the same order as the
-	// legacy loop (first appearance), then persist usage by stable id.
-	for _, stat := range batch {
-		switch stat.Resource {
-		case "inbound":
-			online.Inbound = appendUnique(online.Inbound, stat.Tag)
-		case "outbound":
-			online.Outbound = appendUnique(online.Outbound, stat.Tag)
-		case "user":
-			online.User = appendUnique(online.User, stat.Tag)
-		}
-	}
+	// Record online tags from the merged stats batch in first-appearance order
+	// with O(n) seen maps, then persist usage by stable id.
+	online = aggregateOnlineFromStats(batch)
 	for _, delta := range mergedUsage {
 		if err := database.ApplyClientUsageDelta(tx, delta.ClientId, delta.Up, delta.Down, delta.OnlineAt); err != nil {
 			return fail(err)
@@ -184,31 +175,47 @@ func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, d
 	return nil
 }
 
-func appendUnique(list []string, value string) []string {
-	for _, existing := range list {
-		if existing == value {
-			return list
+// aggregateOnlineFromStats collects each resource tag once in first-appearance
+// order. One seen map per resource keeps this linear even at 100k users and
+// outbounds with both directions present.
+func aggregateOnlineFromStats(batch []model.Stats) *onlines {
+	online := &onlines{}
+	seenInbound := make(map[string]bool)
+	seenOutbound := make(map[string]bool)
+	seenUser := make(map[string]bool)
+	for _, stat := range batch {
+		switch stat.Resource {
+		case "inbound":
+			if !seenInbound[stat.Tag] {
+				seenInbound[stat.Tag] = true
+				online.Inbound = append(online.Inbound, stat.Tag)
+			}
+		case "outbound":
+			if !seenOutbound[stat.Tag] {
+				seenOutbound[stat.Tag] = true
+				online.Outbound = append(online.Outbound, stat.Tag)
+			}
+		case "user":
+			if !seenUser[stat.Tag] {
+				seenUser[stat.Tag] = true
+				online.User = append(online.User, stat.Tag)
+			}
 		}
 	}
-	return append(list, value)
+	return online
 }
 
-type statsTraffic struct{ up, down int64 }
-
-// persistUserTraffic writes each drained sample to the stable client id from
-// the collection-time identity snapshot. A same-name replacement created after
-// the snapshot is never charged; a deleted id simply affects zero rows.
-func persistUserTraffic(tx *gorm.DB, identity map[string]uint, userTraffic map[string]*statsTraffic, now int64) error {
-	for name, t := range userTraffic {
-		clientID, ok := identity[name]
-		if !ok {
-			continue
-		}
-		if err := database.ApplyClientUsageDelta(tx, clientID, t.up, t.down, now); err != nil {
-			return err
-		}
+// publishOnlineResources replaces the legacy GetOnlines traffic tags atomically.
+// The 06B billing cycle calls it only after the current active tracker's cycle
+// has settled and verified; old-instance replays and startup reconciliation do
+// not mutate it. GetOnlines still merges live idle-session users on read.
+func publishOnlineResources(online *onlines) {
+	if online == nil {
+		online = &onlines{}
 	}
-	return nil
+	statsMu.Lock()
+	onlineResources = online
+	statsMu.Unlock()
 }
 
 // upsertStats accumulates one cycle's traffic into the row for its bucket. The

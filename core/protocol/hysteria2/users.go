@@ -1,16 +1,17 @@
 package hysteria2
 
 import (
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/option"
 )
 
 func (h *Inbound) UpdateUsers(users []option.Hysteria2User) error {
-	userList := make([]string, 0, len(users))
+	userList := make([]identity.Principal, 0, len(users))
 	userPasswordList := make([]string, 0, len(users))
 	for _, user := range users {
-		userList = append(userList, user.Name)
+		userList = append(userList, h.identities.Principal(user.Name))
 		userPasswordList = append(userPasswordList, user.Password)
 	}
 	h.service.UpdateUsers(userList, userPasswordList)
@@ -30,4 +31,17 @@ func (h *Inbound) KickUserSessions(user string) int {
 	return h.sessions.KickUserSessions(user)
 }
 
+// CloseClientSessions permanently revokes protocol carriers by captured stable
+// ClientID (permanent blockTimeout fallback when a carrier cannot be located).
+func (h *Inbound) CloseClientSessions(clientIDs []uint64) int {
+	return h.sessions.CloseClients(clientIDs)
+}
+
+// KickClientSessions actively disconnects one still-authorized stable ClientID
+// (temporary kickMuteWindow fallback), preserving active-kick semantics.
+func (h *Inbound) KickClientSessions(clientID uint64) int {
+	return h.sessions.KickClient(clientID)
+}
+
+var _ usersession.ClientCloser = (*Inbound)(nil)
 var _ usersession.Closer = (*Inbound)(nil)
