@@ -71,6 +71,42 @@ func LockClientName(tx *gorm.DB, _ string) error {
 	return tx.Exec("SELECT pg_advisory_xact_lock(?)", clientNameWriteLockKey).Error
 }
 
+// lockClientResourceRows locks the given stable client rows in ascending ID
+// order on PostgreSQL before any name lock is taken, so rename/delete/write
+// paths cannot deadlock or validate against stale rows. SQLite serializes
+// writers at BEGIN, so this is a no-op there.
+func lockClientResourceRows(tx *gorm.DB, ids []uint) error {
+	if tx == nil || len(ids) == 0 || tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	unique := make([]uint, 0, len(ids))
+	seen := make(map[uint]bool, len(ids))
+	for _, id := range ids {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	sort.Slice(unique, func(i, j int) bool { return unique[i] < unique[j] })
+	for start := 0; start < len(unique); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(unique) {
+			end = len(unique)
+		}
+		var found []uint
+		if err := tx.Model(&model.Client{}).
+			Select("id").
+			Where("id IN ?", unique[start:end]).
+			Order("id ASC").
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Pluck("id", &found).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func lockClientResourceRow(tx *gorm.DB, id uint, columns ...string) (*model.Client, error) {
 	var client model.Client
 	q := tx.Where("id = ?", id)
@@ -415,10 +451,14 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 	if tx.Error != nil {
 		return nil, clientDBError("begin create", tx.Error)
 	}
-	committed := false
+	settled := false
+	var routeGuard *coreRouteWriteGuard
 	defer func() {
-		if !committed {
-			tx.Rollback()
+		if !settled {
+			_ = tx.Rollback().Error
+		}
+		if routeGuard != nil {
+			routeGuard.release()
 		}
 	}()
 	if ce := validateClientInboundAccess(tx, inbounds); ce != nil {
@@ -459,6 +499,20 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 			return nil, ce
 		}
 	}
+	afterState, err := loadClientCoreStateTx(tx, client.Id)
+	if err != nil {
+		return nil, clientDBError("load created client core state", err)
+	}
+	routeChanged := clientCoreRoutePairOf(afterState) != (clientCoreRoutePair{})
+	if routeChanged {
+		guard, guardErr := clientAcquireRouteWriteGuard()
+		if guard != nil {
+			routeGuard = guard
+		}
+		if guardErr != nil {
+			return nil, guardErr
+		}
+	}
 	changes := map[string]any{}
 	for _, field := range clientFieldNamesFromFields(provided) {
 		switch field {
@@ -474,17 +528,26 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 			changes[field] = clientFieldValue(&client, field)
 		}
 	}
-	apply := ClientApply{State: "pending"}
+	req := clientCoreRequestForCreate(afterState, routeChanged)
 	audit := map[string]any{"id": client.Id, "name": client.Name, "fields": clientFieldNames(changes)}
 	if err := insertClientAudit(tx, canonicalActor, "create", audit); err != nil {
 		return nil, clientDBError("create audit", err)
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		tx.Rollback()
-		return nil, clientDBError("create commit", err)
+	handle, ce := clientRegisterCoreApplyTx(tx, req)
+	if ce != nil {
+		return nil, ce
 	}
-	committed = true
+	commitCe := clientCommitResourceTx(tx, "create")
+	settled = true
+	if commitCe != nil {
+		return nil, commitCe
+	}
+	if routeGuard != nil {
+		routeGuard.release()
+		routeGuard = nil
+	}
 	touchClientResourceLastUpdate()
+	apply := clientApplyResultFromHandle(handle)
 	return &ClientWriteResult{ID: client.Id, Changes: changes, Apply: apply}, nil
 }
 
@@ -798,10 +861,14 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 	if tx.Error != nil {
 		return nil, clientDBError("begin patch", tx.Error)
 	}
-	committed := false
+	settled := false
+	var routeGuard *coreRouteWriteGuard
 	defer func() {
-		if !committed {
-			tx.Rollback()
+		if !settled {
+			_ = tx.Rollback().Error
+		}
+		if routeGuard != nil {
+			routeGuard.release()
 		}
 	}()
 	if clientSingleBeforeRowLockHook != nil {
@@ -830,6 +897,20 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 	oldBinding, hasOldBinding := oldBindings[id]
 	if clientSingleAfterLoadHook != nil {
 		clientSingleAfterLoadHook()
+	}
+	beforeState := &clientCoreState{
+		ID: client.Id, Name: client.Name, Enable: client.Enable, UUID: client.UUID, Config: string(client.Config),
+		MaxConns: client.MaxConns, IPLimit: client.IPLimit, UpMbps: client.UpMbps, DownMbps: client.DownMbps,
+		Dynamic:  dynamicRuleOf(&client),
+		Inbounds: append([]uint{}, oldInbounds...),
+		Bound:    hasOldBinding, OutboundID: oldBinding,
+	}
+	if hasOldBinding {
+		tag, tagErr := clientLoadOutboundTagTx(tx, oldBinding)
+		if tagErr != nil {
+			return nil, clientDBError("load bound outbound", tagErr)
+		}
+		beforeState.OutboundTag = tag
 	}
 
 	updates := map[string]any{}
@@ -1134,7 +1215,9 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 			changes["outboundId"] = oid
 		}
 	}
-	if len(changes) == 0 && len(updates) == 0 && !hasNewInbounds && newOutboundID == nil {
+	if len(changes) == 0 && len(updates) == 0 &&
+		(!hasNewInbounds || equalUintSlices(newInbounds, oldInbounds)) &&
+		(newOutboundID == nil || (hasOldBinding && oldBinding == *newOutboundID)) {
 		return &ClientWriteResult{ID: id, Changes: map[string]any{}, Apply: ClientApply{State: "notRequired"}}, nil
 	}
 	if hasNewInbounds {
@@ -1160,29 +1243,42 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
 	}
-	applyFieldNames := clientFieldNames(changes)
-	for _, sensitive := range []string{"config", "uuid"} {
-		if _, ok := updates[sensitive]; ok {
-			applyFieldNames = append(applyFieldNames, sensitive)
+	afterState, err := loadClientCoreStateTx(tx, id)
+	if err != nil {
+		return nil, clientDBError("load patched client core state", err)
+	}
+	req, routeChanged := clientCoreRequestForPatch(beforeState, afterState)
+	if routeChanged {
+		guard, guardErr := clientAcquireRouteWriteGuard()
+		if guard != nil {
+			routeGuard = guard
+		}
+		if guardErr != nil {
+			return nil, guardErr
 		}
 	}
-	if _, ok := updates["links"]; ok {
-		applyFieldNames = append(applyFieldNames, "links")
-	}
-	apply := clientApplyFor(applyFieldNames)
 	audit := map[string]any{"id": id, "name": candidate.Name, "fields": clientFieldNames(changes)}
 	if err := insertClientAudit(tx, canonicalActor, "patch", audit); err != nil {
 		return nil, clientDBError("patch audit", err)
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		tx.Rollback()
-		return nil, clientDBError("patch commit", err)
+	handle, ce := clientRegisterCoreApplyTx(tx, req)
+	if ce != nil {
+		return nil, ce
 	}
-	committed = true
+	commitCe := clientCommitResourceTx(tx, "patch")
+	settled = true
+	if commitCe != nil {
+		return nil, commitCe
+	}
+	if routeGuard != nil {
+		routeGuard.release()
+		routeGuard = nil
+	}
 	touchClientResourceLastUpdate()
 	if changes == nil {
 		changes = map[string]any{}
 	}
+	apply := clientApplyResultFromHandle(handle)
 	return &ClientWriteResult{ID: id, Changes: changes, Apply: apply}, nil
 }
 
@@ -1211,10 +1307,14 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 	if tx.Error != nil {
 		return nil, clientDBError("begin delete", tx.Error)
 	}
-	committed := false
+	settled := false
+	var routeGuard *coreRouteWriteGuard
 	defer func() {
-		if !committed {
-			tx.Rollback()
+		if !settled {
+			_ = tx.Rollback().Error
+		}
+		if routeGuard != nil {
+			routeGuard.release()
 		}
 	}()
 	if clientSingleBeforeRowLockHook != nil {
@@ -1228,20 +1328,45 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 		return nil, clientDBError("delete load", err)
 	}
 	client := *clientPtr
-	if _, _, err := (&ClientService{}).DeleteClients(tx, []uint{id}); err != nil {
+	inboundIDs, changed, err := (&ClientService{}).DeleteClients(tx, []uint{id})
+	if err != nil {
 		return nil, clientDBError("delete client", err)
 	}
+	// DeleteClients reports any removed legacy generated route/outbound change
+	// and any removed exclusive binding (cleanupDeletedClientOutbounds returns
+	// true whenever bindings were removed, even if the outbound row is kept).
+	// Reuse that transaction-derived result instead of extra global scans.
+	routeChanged := changed
+	if routeChanged {
+		guard, guardErr := clientAcquireRouteWriteGuard()
+		if guard != nil {
+			routeGuard = guard
+		}
+		if guardErr != nil {
+			return nil, guardErr
+		}
+	}
+	req := clientCoreRequestForDelete(inboundIDs, routeChanged)
 	audit := map[string]any{"id": id, "name": client.Name, "fields": []string{"deleted"}}
 	if err := insertClientAudit(tx, canonicalActor, "delete", audit); err != nil {
 		return nil, clientDBError("delete audit", err)
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		tx.Rollback()
-		return nil, clientDBError("delete commit", err)
+	handle, ce := clientRegisterCoreApplyTx(tx, req)
+	if ce != nil {
+		return nil, ce
 	}
-	committed = true
+	commitCe := clientCommitResourceTx(tx, "delete")
+	settled = true
+	if commitCe != nil {
+		return nil, commitCe
+	}
+	if routeGuard != nil {
+		routeGuard.release()
+		routeGuard = nil
+	}
 	touchClientResourceLastUpdate()
-	return &ClientWriteResult{ID: id, Changes: map[string]any{"deleted": true}, Apply: ClientApply{State: "pending"}}, nil
+	apply := clientApplyResultFromHandle(handle)
+	return &ClientWriteResult{ID: id, Changes: map[string]any{"deleted": true}, Apply: apply}, nil
 }
 
 // ---- explicit actions ----------------------------------------------------
@@ -1252,6 +1377,11 @@ func rotateClientCredentials(client *model.Client) (string, json.RawMessage, *Cl
 	if len(bytes.TrimSpace(client.Config)) > 0 && !bytes.Equal(bytes.TrimSpace(client.Config), []byte("null")) {
 		if err := json.Unmarshal(client.Config, &configs); err != nil {
 			return "", nil, clientFieldErr("CONFIG_INVALID", "config", "client config cannot be read")
+		}
+	}
+	for _, fields := range configs {
+		if fields == nil {
+			return "", nil, clientFieldErr("CONFIG_INVALID", "config", "client protocol configuration is incomplete and cannot be rotated")
 		}
 	}
 	for _, protocol := range util.SharedCredentialProtocols {
@@ -1356,20 +1486,16 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	if stored, found, ce := replayClientIdempotencyIfExists(db, actorID, key, hash); ce != nil {
 		return nil, ce
 	} else if found {
-		var replay ClientWriteResult
-		if err := json.Unmarshal(stored, &replay); err != nil {
-			return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-		}
-		return &replay, nil
+		return clientDecodeActionResult(stored)
 	}
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, clientDBError("begin action", tx.Error)
 	}
-	committed := false
+	settled := false
 	defer func() {
-		if !committed {
-			tx.Rollback()
+		if !settled {
+			_ = tx.Rollback().Error
 		}
 	}()
 	// Replay/conflict is checked before client existence or parameter parsing
@@ -1377,17 +1503,7 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	if row, err := findClientIdempotency(tx, actorID, key); err != nil {
 		return nil, clientDBError("action idempotency", err)
 	} else if row != nil {
-		stored, ce := clientIdempotencyReplay(row, hash)
-		if ce != nil {
-			return nil, ce
-		}
-		var result ClientWriteResult
-		if err := json.Unmarshal(stored, &result); err != nil {
-			return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-		}
-		tx.Rollback()
-		committed = true
-		return &result, nil
+		return clientReplayActionResult(row, hash)
 	}
 	if action == "kickSessions" || action == "closeSession" {
 		if action == "closeSession" {
@@ -1419,13 +1535,31 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	clientPtr, err := lockClientResourceRow(tx, id)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Recheck after waiting/failing the row lock so a concurrent same-key
+			// result (including one whose target was later deleted) replays.
+			if row, findErr := findClientIdempotency(tx, actorID, key); findErr != nil {
+				return nil, clientDBError("action idempotency", findErr)
+			} else if row != nil {
+				return clientReplayActionResult(row, hash)
+			}
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
 		return nil, clientDBError("action load", err)
 	}
 	client := *clientPtr
+	// Recheck after acquiring the target row lock: another same-key action may
+	// have committed while this transaction waited on the row lock.
+	if row, err := findClientIdempotency(tx, actorID, key); err != nil {
+		return nil, clientDBError("action idempotency", err)
+	} else if row != nil {
+		return clientReplayActionResult(row, hash)
+	}
 	changes := map[string]any{}
 	apply := ClientApply{State: "notRequired"}
+	var coreReq CoreApplyRequest
+	var coreHandle CoreApplyHandle
+	var predictedVersion uint64
+	hasCore := false
 	switch action {
 	case "resetUsage":
 		if err := database.ResetClientUsage(tx, []uint{id}); err != nil {
@@ -1449,7 +1583,12 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
 		changes["credentialRotated"] = true
-		apply = ClientApply{State: "pending"}
+		inboundMap, err := loadClientInboundIDs(tx, []uint{id})
+		if err != nil {
+			return nil, clientDBError("rotate inbounds", err)
+		}
+		coreReq = clientCoreRequestForCredentialRotation(inboundMap[id])
+		hasCore = true
 	}
 	result := &ClientWriteResult{ID: id, Changes: changes, Apply: apply}
 	if ce := insertClientAudit(tx, canonicalActor, action, map[string]any{
@@ -1457,39 +1596,63 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	}); ce != nil {
 		return nil, clientDBError("action audit", ce)
 	}
+	if hasCore {
+		// Bind the predicted version under the existing 05 transaction state lock
+		// (same PG advisory lock / SQLite write lock used by RegisterCoreApplyTx),
+		// then persist the versioned pending result in the idempotency row before
+		// RegisterCoreApplyTx remains the final DB operation before Commit.
+		currentState, err := loadCoreApplyStateTx(tx, true)
+		if err != nil {
+			return nil, clientDBError("load core apply state", err)
+		}
+		if currentState.Version == ^uint64(0) {
+			return nil, clientDBError("core apply version overflow", errors.New("core apply version overflow"))
+		}
+		expectedVersion := currentState.Version
+		predictedVersion = expectedVersion + 1
+		coreReq.ExpectedVersion = &expectedVersion
+		result.Apply = ClientApply{State: "pending", Version: strconv.FormatUint(predictedVersion, 10)}
+	}
 	if err := insertClientIdempotency(tx, actorID, key, hash, "action", result); err != nil {
-		tx.Rollback()
-		if stored, found, ce := clientIdempotencyConflictResolve(db, actorID, key, hash); found {
-			if ce != nil {
-				return nil, ce
+		settled = true
+		if rbErr := tx.Rollback().Error; rbErr != nil {
+			return nil, clientDBError("action idempotency rollback", err)
+		}
+		replay, found, replayErr := clientLookupActionReplay(db, actorID, key, hash)
+		if found {
+			if replayErr != nil {
+				return nil, replayErr
 			}
-			var replay ClientWriteResult
-			if err := json.Unmarshal(stored, &replay); err != nil {
-				return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-			}
-			return &replay, nil
-		} else if ce != nil {
-			return nil, ce
+			return replay, nil
 		}
 		return nil, clientDBError("action idempotency save", err)
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		tx.Rollback()
-		if stored, found, ce := clientIdempotencyConflictResolve(db, actorID, key, hash); found {
-			if ce != nil {
-				return nil, ce
-			}
-			var replay ClientWriteResult
-			if err := json.Unmarshal(stored, &replay); err != nil {
-				return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-			}
-			return &replay, nil
-		} else if ce != nil {
+	if hasCore {
+		handle, ce := clientRegisterCoreApplyTx(tx, coreReq)
+		if ce != nil {
 			return nil, ce
 		}
-		return nil, clientDBError("action commit", err)
+		if handle.Noop || handle.Version != predictedVersion {
+			return nil, clientDBError("verify rotated core apply", fmt.Errorf("registered version %d does not match stored version %d", handle.Version, predictedVersion))
+		}
+		coreHandle = handle
 	}
-	committed = true
+	commitCe, uncertain := clientCommitResourceTxOutcome(tx, "action")
+	settled = true
+	if uncertain {
+		// Only a verifiable committed idempotency result confirms this outcome;
+		// otherwise keep COMMIT_UNCERTAIN and do not publish or write again.
+		if replay, found, replayErr := clientLookupActionReplay(db, actorID, key, hash); found && replayErr == nil {
+			return replay, nil
+		}
+		return nil, commitCe
+	}
+	if commitCe != nil {
+		return nil, commitCe
+	}
 	touchClientResourceLastUpdate()
+	if hasCore {
+		result.Apply = clientApplyResultFromHandle(coreHandle)
+	}
 	return result, nil
 }

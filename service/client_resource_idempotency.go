@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -84,6 +85,54 @@ func clientIdempotencyReplay(row *model.ClientIdempotency, hash string) (json.Ra
 		return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
 	}
 	return json.RawMessage(row.Result), nil
+}
+
+func clientDecodeActionResult(stored json.RawMessage) (*ClientWriteResult, *ClientResourceError) {
+	trimmed := bytes.TrimSpace(stored)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
+	}
+	var result ClientWriteResult
+	if err := json.Unmarshal(trimmed, &result); err != nil || result.ID == 0 {
+		return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
+	}
+	if result.Apply.Version != "" {
+		version, err := strconv.ParseUint(result.Apply.Version, 10, 64)
+		if err != nil || version == 0 || strconv.FormatUint(version, 10) != result.Apply.Version {
+			return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result apply version cannot be read")
+		}
+		canonical := strconv.FormatUint(version, 10)
+		result.Apply = ClientApply{
+			State:   clientApplyStateFromResult(CoreApplyResultOf(version), version),
+			Version: canonical,
+		}
+	}
+	// Empty Apply.Version is the legacy result contract and is returned as stored
+	// without binding it to the current/latest core apply version.
+	return &result, nil
+}
+
+func clientReplayActionResult(row *model.ClientIdempotency, hash string) (*ClientWriteResult, *ClientResourceError) {
+	stored, ce := clientIdempotencyReplay(row, hash)
+	if ce != nil {
+		return nil, ce
+	}
+	return clientDecodeActionResult(stored)
+}
+
+func clientLookupActionReplay(db *gorm.DB, actorID uint, key, hash string) (*ClientWriteResult, bool, *ClientResourceError) {
+	row, err := findClientIdempotency(db, actorID, key)
+	if err != nil {
+		return nil, false, clientDBError("action idempotency lookup", err)
+	}
+	if row == nil {
+		return nil, false, nil
+	}
+	result, ce := clientReplayActionResult(row, hash)
+	if ce != nil {
+		return nil, true, ce
+	}
+	return result, true, nil
 }
 
 func replayClientIdempotencyIfExists(db *gorm.DB, actorID uint, key, hash string) (json.RawMessage, bool, *ClientResourceError) {

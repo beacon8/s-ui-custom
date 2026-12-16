@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -199,7 +200,7 @@ func syncPanelSessionDirectory(dir string) error {
 	return d.Sync()
 }
 
-func createPanelSessionState(dir, path string) (panelSessionState, []byte, []byte, error) {
+func writeNewPanelSessionStateFile(dir, path string) (panelSessionState, []byte, []byte, error) {
 	authKey, err := randomPanelSessionKey()
 	if err != nil {
 		return panelSessionState{}, nil, nil, err
@@ -214,7 +215,7 @@ func createPanelSessionState(dir, path string) (panelSessionState, []byte, []byt
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if os.IsExist(err) {
-		return readPanelSessionStateFile(path)
+		return panelSessionState{}, nil, nil, os.ErrExist
 	}
 	if err != nil {
 		logger.Warning("unable to create panel session state file")
@@ -247,6 +248,14 @@ func createPanelSessionState(dir, path string) (panelSessionState, []byte, []byt
 	}
 	ok = true
 	return readPanelSessionStateFile(path)
+}
+
+func createPanelSessionState(dir, path string) (panelSessionState, []byte, []byte, error) {
+	state, authKey, encKey, err := writeNewPanelSessionStateFile(dir, path)
+	if errors.Is(err, os.ErrExist) {
+		return readPanelSessionStateFile(path)
+	}
+	return state, authKey, encKey, err
 }
 
 func (e *panelSessionEntry) loadLocked() error {
@@ -333,6 +342,10 @@ func advancePanelSessionGenerationAfterSwitch() error {
 	if err := entry.loadLocked(); err != nil {
 		return err
 	}
+	return advanceLoadedPanelSessionEntryLocked(entry)
+}
+
+func advanceLoadedPanelSessionEntryLocked(entry *panelSessionEntry) error {
 	cachedGeneration := entry.state.Generation
 	next := cachedGeneration + 1
 	if next == 0 {
@@ -409,4 +422,166 @@ func resetPanelSessionStateForTest() {
 	panelSessionEntriesMu.Lock()
 	panelSessionEntries = map[string]*panelSessionEntry{}
 	panelSessionEntriesMu.Unlock()
+}
+
+// CLIRestoreSessionState is an opaque single-use preflight binding for the
+// install-private panel session state. It keeps the exact observed state
+// identity in memory only; keys are never returned, logged, or serialized.
+type CLIRestoreSessionState struct {
+	mu       sync.Mutex
+	used     bool
+	snapshot cliSessionDiskSnapshot
+}
+
+func (s *CLIRestoreSessionState) String() string   { return "CLIRestoreSessionState" }
+func (s *CLIRestoreSessionState) GoString() string { return "CLIRestoreSessionState" }
+
+type cliSessionDiskSnapshot struct {
+	parent      string
+	dir         string
+	path        string
+	dirExists   bool
+	stateExists bool
+	state       panelSessionState
+	authKey     []byte
+	encKey      []byte
+}
+
+func inspectCLISessionStateDisk() (cliSessionDiskSnapshot, error) {
+	unavailable := errors.New("panel session state is unsafe or unreadable; manual verification is required before restore")
+	entry, err := panelSessionEntryForCurrentFolder()
+	if err != nil {
+		return cliSessionDiskSnapshot{}, unavailable
+	}
+	parent := filepath.Dir(entry.dir)
+	parentInfo, err := os.Lstat(parent)
+	if err != nil || parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
+		return cliSessionDiskSnapshot{}, unavailable
+	}
+	snap := cliSessionDiskSnapshot{parent: parent, dir: entry.dir, path: entry.path}
+	dirInfo, err := os.Lstat(entry.dir)
+	if os.IsNotExist(err) {
+		return snap, nil
+	}
+	if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() ||
+		!panelSessionOwnedByCurrentUser(dirInfo) || dirInfo.Mode().Perm() != 0o700 {
+		return cliSessionDiskSnapshot{}, unavailable
+	}
+	snap.dirExists = true
+	state, authKey, encKey, err := readPanelSessionStateFile(entry.path)
+	if os.IsNotExist(err) {
+		return snap, nil
+	}
+	if err != nil {
+		return cliSessionDiskSnapshot{}, unavailable
+	}
+	snap.stateExists = true
+	snap.state = state
+	snap.authKey = authKey
+	snap.encKey = encKey
+	return snap, nil
+}
+
+// PrepareCLIRestoreSessionState performs the lock-protected read-only CLI
+// preflight and returns a binding that must be passed to the post-commit
+// finalizer. Missing state is allowed and bound as missing; existing unsafe,
+// unreadable, corrupt, or non-advanceable state fails closed before writes.
+func PrepareCLIRestoreSessionState() (*CLIRestoreSessionState, error) {
+	snap, err := inspectCLISessionStateDisk()
+	if err != nil {
+		return nil, err
+	}
+	if snap.stateExists && snap.state.Generation == math.MaxUint64 {
+		return nil, errors.New("panel session state generation is at its maximum and cannot be advanced; restore aborted before writing")
+	}
+	snap.authKey = append([]byte(nil), snap.authKey...)
+	snap.encKey = append([]byte(nil), snap.encKey...)
+	return &CLIRestoreSessionState{snapshot: snap}, nil
+}
+
+// AdvanceAfterRestoreCommit verifies the same installation/state identity that
+// preflight observed and only then advances generation exactly once through
+// the existing atomic writer. Any legal-but-changed/replaced/missing/appeared
+// state fails closed without overwriting, adopting, rolling back, or repairing
+// the original files.
+func (s *CLIRestoreSessionState) AdvanceAfterRestoreCommit() error {
+	if s == nil {
+		return errors.New("panel session state preflight binding is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.used {
+		return errors.New("panel session state preflight binding was already used")
+	}
+	bound := s.snapshot
+	if bound.parent == "" || bound.dir == "" || bound.path == "" {
+		return errors.New("panel session state preflight binding is invalid")
+	}
+	entry, err := panelSessionEntryForCurrentFolder()
+	if err != nil {
+		return err
+	}
+	parent := filepath.Dir(entry.dir)
+	if parent != bound.parent || entry.dir != bound.dir || entry.path != bound.path {
+		return errors.New("panel session state installation changed after preflight; refusing to advance")
+	}
+	if bound.stateExists && bound.state.Generation == math.MaxUint64 {
+		return errors.New("panel session state generation is at its maximum and cannot be advanced")
+	}
+	current, err := inspectCLISessionStateDisk()
+	if err != nil {
+		return errors.New("panel session state changed or became unsafe during restore; refusing to advance")
+	}
+	if current.parent != bound.parent || current.dir != bound.dir || current.path != bound.path ||
+		current.dirExists != bound.dirExists || current.stateExists != bound.stateExists {
+		return errors.New("panel session state changed during restore; refusing to advance")
+	}
+	if bound.stateExists {
+		if current.state != bound.state || !bytes.Equal(current.authKey, bound.authKey) || !bytes.Equal(current.encKey, bound.encKey) {
+			return errors.New("panel session state changed during restore; refusing to advance")
+		}
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		entry.dir = bound.dir
+		entry.path = bound.path
+		entry.state = bound.state
+		entry.authKey = append([]byte(nil), bound.authKey...)
+		entry.encKey = append([]byte(nil), bound.encKey...)
+		entry.loaded = true
+		if err := advanceLoadedPanelSessionEntryLocked(entry); err != nil {
+			return err
+		}
+		s.used = true
+		return nil
+	}
+	// Bound as missing: never adopt an appeared state; create a fresh first
+	// state only if the exact absence snapshot still holds, then advance once
+	// through the same atomic writer.
+	dir, err := ensurePanelSessionDirectory()
+	if err != nil {
+		return err
+	}
+	if dir != bound.dir {
+		return errors.New("panel session state installation changed after preflight; refusing to advance")
+	}
+	state, authKey, encKey, err := writeNewPanelSessionStateFile(dir, bound.path)
+	if errors.Is(err, os.ErrExist) {
+		return errors.New("panel session state appeared during restore; refusing to advance")
+	}
+	if err != nil {
+		return err
+	}
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	entry.dir = dir
+	entry.path = bound.path
+	entry.state = state
+	entry.authKey = authKey
+	entry.encKey = encKey
+	entry.loaded = true
+	if err := advanceLoadedPanelSessionEntryLocked(entry); err != nil {
+		return err
+	}
+	s.used = true
+	return nil
 }

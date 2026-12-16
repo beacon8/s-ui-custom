@@ -34,6 +34,10 @@ import (
 // writes share one transaction, and the core is only touched after that
 // transaction commits. A failed preflight therefore cannot leave a half batch
 // in the database or in the running core.
+// Test seams for real import name coordination.
+var importBeforeNameLockHook func()
+var importAfterNameCheckHook func()
+
 type ImportService struct{}
 
 const (
@@ -286,6 +290,28 @@ func issue(code, field, message string, index, line int, conflict string) Import
 
 func issueCount(issues []ImportIssue) int { return len(issues) }
 
+func decodeImportReplay(existing *model.ImportBatch, hash string) (*ImportResult, *ImportError) {
+	if existing.RequestHash != hash {
+		return nil, &ImportError{Code: "IDEMPOTENCY_CONFLICT", Message: "this Idempotency-Key was already used with a different request body", BatchID: existing.BatchId}
+	}
+	var stored ImportResult
+	if err := json.Unmarshal([]byte(existing.Result), &stored); err != nil {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result of this idempotency key cannot be read", BatchID: existing.BatchId}
+	}
+	stored.Replayed = true
+	if existing.Status == "apply_failed" {
+		core := stored.Core
+		return nil, &ImportError{
+			Code:    "CORE_APPLY_FAILED",
+			Message: "the batch was committed but the core rejected it; retry with reapplyImportBatch instead of creating it again",
+			BatchID: existing.BatchId,
+			Core:    &core,
+			Retry:   "POST apiv2/reapplyImportBatch {\"batchId\":\"" + existing.BatchId + "\"}",
+		}
+	}
+	return &stored, nil
+}
+
 // Import runs a dry run immediately, or validates and commits a batch inside
 // one transaction and then applies it to the core.
 func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname string) (*ImportResult, *ImportError) {
@@ -333,34 +359,46 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		var existing model.ImportBatch
 		err := tx.Where("actor = ? AND idem_key = ?", actor, idemKey).First(&existing).Error
 		if err == nil {
-			if existing.RequestHash != hash {
-				return nil, &ImportError{Code: "IDEMPOTENCY_CONFLICT", Message: "this Idempotency-Key was already used with a different request body", BatchID: existing.BatchId}
-			}
-			var stored ImportResult
-			if err := json.Unmarshal([]byte(existing.Result), &stored); err != nil {
-				return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result of this idempotency key cannot be read", BatchID: existing.BatchId}
-			}
-			stored.Replayed = true
-			if existing.Status == "apply_failed" {
-				core := stored.Core
-				return nil, &ImportError{
-					Code:    "CORE_APPLY_FAILED",
-					Message: "the batch was committed but the core rejected it; retry with reapplyImportBatch instead of creating it again",
-					BatchID: existing.BatchId,
-					Core:    &core,
-					Retry:   "POST apiv2/reapplyImportBatch {\"batchId\":\"" + existing.BatchId + "\"}",
-				}
+			stored, replayErr := decodeImportReplay(&existing, hash)
+			if replayErr != nil {
+				return nil, replayErr
 			}
 			tx.Rollback()
 			committed = true
-			s.EnrichImportResult(db, &stored, hostname, true)
-			return &stored, nil
+			s.EnrichImportResult(db, stored, hostname, true)
+			return stored, nil
 		}
 		if !database.IsNotFound(err) {
 			return nil, &ImportError{Code: "DB_ERROR", Message: err.Error()}
 		}
 	}
 
+	if importBeforeNameLockHook != nil {
+		importBeforeNameLockHook()
+	}
+	if err := LockClientName(tx, ""); err != nil {
+		return nil, &ImportError{Code: "DB_ERROR", Message: err.Error()}
+	}
+	// Re-check after taking the name lock: a concurrent same-key retry may have
+	// committed while this transaction waited, and must replay instead of
+	// failing as a duplicate name.
+	if idemKey != "" {
+		var existing model.ImportBatch
+		err := tx.Where("actor = ? AND idem_key = ?", actor, idemKey).First(&existing).Error
+		if err == nil {
+			stored, replayErr := decodeImportReplay(&existing, hash)
+			if replayErr != nil {
+				return nil, replayErr
+			}
+			tx.Rollback()
+			committed = true
+			s.EnrichImportResult(db, stored, hostname, true)
+			return stored, nil
+		}
+		if !database.IsNotFound(err) {
+			return nil, &ImportError{Code: "DB_ERROR", Message: err.Error()}
+		}
+	}
 	prepared := s.prepare(tx, req)
 	if len(prepared.issues) > 0 {
 		return nil, &ImportError{
@@ -368,6 +406,9 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 			Message: "the batch was not created; every listed issue must be fixed first",
 			Errors:  prepared.issues,
 		}
+	}
+	if importAfterNameCheckHook != nil {
+		importAfterNameCheckHook()
 	}
 
 	batchID, err := newBatchID()
@@ -1640,7 +1681,7 @@ func (s *ImportService) writeBatch(tx *gorm.DB, prepared *preparedBatch, hostnam
 	}
 	// Reuse the single-client batch path: it validates names, preserves
 	// non-local links, generates the local links and stamps createdAt.
-	if _, err := (&ClientService{}).Save(tx, "addbulk", clientsJSON, hostname); err != nil {
+	if _, err := (&ClientService{}).saveClientAddBulk(tx, clientsJSON, hostname, false); err != nil {
 		return nil, err
 	}
 	saved, err := clientsByNames(tx, names)
