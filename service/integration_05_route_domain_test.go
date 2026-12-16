@@ -491,6 +491,7 @@ func routeDomainObserveWait(holderPID int) (*routeDomainWaitEvidence, error) {
 		l.classid::bigint, l.objid::bigint, l.objsubid, l.database::bigint
 		FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
 		WHERE l.locktype = 'advisory' AND NOT l.granted
+		  AND a.wait_event_type = 'Lock' AND a.wait_event = 'advisory'
 		  AND l.classid::bigint = ? AND l.objid::bigint = ? AND l.objsubid = 2
 		  AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
 		ORDER BY a.pid, l.mode`, routeDomainLockNamespace, routeDomainLockKey).Rows()
