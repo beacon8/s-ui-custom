@@ -284,6 +284,7 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	if err != nil {
 		return err
 	}
+	clearCoreApplyReceipts()
 	publishStartSnapshot(snapshot)
 	if err = corePtr.Start(snapshot.RawConfig); err != nil {
 		failMu.Lock()
@@ -366,10 +367,14 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 		return err
 	}
 	if corePtr.IsRunning() {
-		if err := corePtr.Stop(); err != nil {
+		err := corePtr.Stop()
+		clearCoreApplyReceipts()
+		if err != nil {
 			logger.Error("restart sing-box err (stop):", err.Error())
 			return err
 		}
+	} else {
+		clearCoreApplyReceipts()
 	}
 	publishStartSnapshot(snapshot)
 	if err := corePtr.Start(snapshot.RawConfig); err != nil {
@@ -461,7 +466,9 @@ func (s *ConfigService) StopCore() error {
 
 // stopCoreLocked stops the core. The caller must hold lifecycleMu.
 func (s *ConfigService) stopCoreLocked() error {
-	if err := corePtr.Stop(); err != nil {
+	err := corePtr.Stop()
+	clearCoreApplyReceipts()
+	if err != nil {
 		return err
 	}
 	logger.Info("sing-box stopped")

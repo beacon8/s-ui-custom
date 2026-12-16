@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"weak"
 
 	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
@@ -1079,6 +1080,7 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 	}
 	prepared := &corePreparedApply{State: state}
 	if len(state.Pending) == 0 {
+		pruneCoreApplyReplacementReceipts(nil)
 		return prepared, nil
 	}
 	if coreApplySnapshotCoversPending(state.Pending) {
@@ -1515,7 +1517,7 @@ type coreApplyReplacementReceipt struct {
 
 var (
 	coreApplyReceiptMu              sync.Mutex
-	coreApplyReceiptBox             *core.Box
+	coreApplyReceiptBox             weak.Pointer[core.Box]
 	coreApplyReceiptSnapshotVersion uint64
 	coreApplyReceiptReplacements    map[string]coreApplyReplacementReceipt
 )
@@ -1528,10 +1530,41 @@ func currentCoreApplyReceiptBox() *core.Box {
 }
 
 func ensureCoreApplyReceiptBoxLocked(box *core.Box) {
-	if coreApplyReceiptBox != box {
-		coreApplyReceiptBox = box
+	if coreApplyReceiptBox.Value() != box {
+		// Weak reference: the global receipt state never keeps a stopped Box
+		// (and its tracker/router/user tables) alive.
+		coreApplyReceiptBox = weak.Make(box)
 		coreApplyReceiptSnapshotVersion = 0
 		coreApplyReceiptReplacements = make(map[string]coreApplyReplacementReceipt)
+	}
+}
+
+func clearCoreApplyReceipts() {
+	coreApplyReceiptMu.Lock()
+	defer coreApplyReceiptMu.Unlock()
+	coreApplyReceiptBox = weak.Pointer[core.Box]{}
+	coreApplyReceiptSnapshotVersion = 0
+	coreApplyReceiptReplacements = nil
+}
+
+// pruneCoreApplyReplacementReceipts drops receipts only for tags that no
+// longer have any pending delete intent. Useful receipts for tags still in
+// pending tasks are never evicted, and the map remains bounded by the current
+// pending delete-intent tags (reset on Box change / snapshot receipt).
+func pruneCoreApplyReplacementReceipts(needed map[string]bool) {
+	box := currentCoreApplyReceiptBox()
+	if box == nil {
+		return
+	}
+	coreApplyReceiptMu.Lock()
+	defer coreApplyReceiptMu.Unlock()
+	if coreApplyReceiptBox.Value() != box {
+		return
+	}
+	for tag := range coreApplyReceiptReplacements {
+		if !needed[tag] {
+			delete(coreApplyReceiptReplacements, tag)
+		}
 	}
 }
 
@@ -1540,10 +1573,6 @@ func ensureCoreApplyReceiptBoxLocked(box *core.Box) {
 // explicit delete intent. It is reset when the running Box changes and cleared
 // when a full snapshot receipt is recorded, so it cannot accumulate across
 // restarts or global apply rounds.
-func clearCoreApplyReceipts() {}
-
-func pruneCoreApplyReplacementReceipts(needed map[string]bool) {}
-
 func recordCoreApplyReplacementReceipt(tag string, entityID uint, version uint64) {
 	box := currentCoreApplyReceiptBox()
 	if box == nil || tag == "" || entityID == 0 || version == 0 {
@@ -1565,7 +1594,7 @@ func coreApplyReplacementReceiptFor(tag string) (coreApplyReplacementReceipt, bo
 	}
 	coreApplyReceiptMu.Lock()
 	defer coreApplyReceiptMu.Unlock()
-	if coreApplyReceiptBox != box {
+	if coreApplyReceiptBox.Value() != box {
 		return coreApplyReplacementReceipt{}, false
 	}
 	receipt, ok := coreApplyReceiptReplacements[tag]
@@ -1596,7 +1625,7 @@ func coreApplySnapshotReceiptFor() (uint64, bool) {
 	}
 	coreApplyReceiptMu.Lock()
 	defer coreApplyReceiptMu.Unlock()
-	if coreApplyReceiptBox != box || coreApplyReceiptSnapshotVersion == 0 {
+	if coreApplyReceiptBox.Value() != box || coreApplyReceiptSnapshotVersion == 0 {
 		return 0, false
 	}
 	return coreApplyReceiptSnapshotVersion, true
@@ -2378,9 +2407,13 @@ func restartCoreFromPrepared(prepared *corePreparedApply) error {
 		return nil
 	}
 	if corePtr.IsRunning() {
-		if err := corePtr.Stop(); err != nil {
+		err := corePtr.Stop()
+		clearCoreApplyReceipts()
+		if err != nil {
 			return err
 		}
+	} else {
+		clearCoreApplyReceipts()
 	}
 	corePtr.SetClientIdentities(prepared.Identities)
 	corePtr.SetUserLimits(prepared.Limits)
