@@ -108,20 +108,13 @@
             :label="$t('basic.httpClient.title')"
             style="margin-bottom: 0;"
           >
-            <a-select
+            <ReferenceSelect
               v-model:value="http_client"
-              :not-found-content="$t('basic.httpClient.none')"
+              kind="httpClient"
+              :active="visible"
               allow-clear
               style="width: 100%"
-            >
-              <a-select-option
-                v-for="hc in httpClients"
-                :key="hc"
-                :value="hc"
-              >
-                {{ hc }}
-              </a-select-option>
-            </a-select>
+            />
           </a-form-item>
         </a-col>
         <a-col
@@ -133,19 +126,13 @@
             :label="$t('objects.outbound')"
             style="margin-bottom: 0;"
           >
-            <a-select
+            <ReferenceSelect
               v-model:value="download_detour"
+              kind="outbound"
+              :active="visible"
               allow-clear
               style="width: 100%"
-            >
-              <a-select-option
-                v-for="tag in outTags"
-                :key="tag"
-                :value="tag"
-              >
-                {{ tag }}
-              </a-select-option>
-            </a-select>
+            />
           </a-form-item>
         </a-col>
         <a-col
@@ -176,7 +163,7 @@
       </a-button>
       <a-button
         type="primary"
-        :loading="loading"
+        :loading="loading || lookupLoading"
         @click="saveChanges"
       >
         {{ $t('actions.save') }}
@@ -189,15 +176,18 @@
 import RandomUtil from '@/plugins/randomUtil'
 import { ruleset } from '@/types/rules'
 import DocLink from '@/components/DocLink.vue'
-import { downloadHttpClient, httpClientTags, refDetour, refTag } from '@/plugins/httpClient'
-import type { PropType } from 'vue'
+import { refDetour, refTag } from '@/plugins/httpClient'
+import ReferenceSelect from '@/rules/ReferenceSelect.vue'
+import { rulesetDownloadClient, useRuleLookup } from '@/rules/lookups'
 export default {
-  components: { DocLink },
+  components: { DocLink, ReferenceSelect },
+  setup(props) {
+    return useRuleLookup(() => props.visible)
+  },
   props: {
     visible: { type: Boolean, required: true },
     data: { type: String, required: true },
     index: { type: Number, required: true },
-    outTags: { type: Array as PropType<string[]>, required: true },
   },
   emits: ['close', 'save'],
   data() {
@@ -208,14 +198,12 @@ export default {
     }
   },
   computed: {
-    httpClients(): string[] {
-      return httpClientTags()
-    },
     // Naming a shared client replaces any inline options, since http_client
     // holds one or the other.
     http_client: {
       get() { return refTag(this.rule_set.http_client) },
       set(v: string | undefined) {
+        this.cancelLookup()
         if (v) this.rule_set.http_client = v
         else delete this.rule_set.http_client
       }
@@ -225,9 +213,15 @@ export default {
     download_detour: {
       get() { return refDetour(this.rule_set.http_client) },
       set(v: string | undefined) {
-        const httpClient = v ? downloadHttpClient(v) : undefined
-        if (httpClient) this.rule_set.http_client = httpClient
-        else delete this.rule_set.http_client
+        if (!v) {
+          this.cancelLookup()
+          delete this.rule_set.http_client
+          return
+        }
+        void this.runLookup(current => rulesetDownloadClient(v, current), httpClient => {
+          if (httpClient) this.rule_set.http_client = httpClient
+          else delete this.rule_set.http_client
+        })
       }
     },
     update_intervals: {
@@ -254,6 +248,7 @@ export default {
       }
     },
     updateType(t:string) {
+      this.cancelLookup()
       if (t == 'local') {
         delete this.rule_set.url
         delete this.rule_set.http_client
@@ -266,6 +261,7 @@ export default {
       this.$emit('close')
     },
     saveChanges() {
+      if (this.lookupLoading) return
       this.loading = true
       this.$emit('save', this.rule_set)
       this.loading = false

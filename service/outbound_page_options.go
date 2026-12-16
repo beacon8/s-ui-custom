@@ -10,6 +10,7 @@ import (
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
+	"gorm.io/gorm"
 )
 
 const (
@@ -39,12 +40,13 @@ type OutboundOptionRow struct {
 }
 
 type OutboundOptionsRequest struct {
-	Kind   string
-	Q      string
-	Limit  int
-	Cursor string
-	IDs    []uint
-	Tags   []string
+	Kind      string
+	Q         string
+	Limit     int
+	Cursor    string
+	IDs       []uint
+	Tags      []string
+	Listening bool
 }
 
 type OutboundOptionsResponse struct {
@@ -53,11 +55,12 @@ type OutboundOptionsResponse struct {
 }
 
 type outboundOptionCursor struct {
-	Version  int    `json:"v"`
-	Kind     string `json:"k"`
-	Filter   string `json:"f"`
-	LastKind string `json:"lk"`
-	LastID   uint   `json:"li"`
+	Version   int    `json:"v"`
+	Kind      string `json:"k"`
+	Filter    string `json:"f"`
+	LastKind  string `json:"lk"`
+	LastID    uint   `json:"li"`
+	Listening bool   `json:"lp,omitempty"`
 }
 
 type outboundOptionDBRow struct {
@@ -165,12 +168,29 @@ func decodeOutboundOptionCursor(raw string) (*outboundOptionCursor, *ClientResou
 	return &cursor, nil
 }
 
-func outboundOptionRows(q string, kind string, cursor *outboundOptionCursor, limit int) ([]OutboundOptionRow, bool, *ClientResourceError) {
+// Filter before projection and pagination so listener options and backfill share the same eligibility.
+// Older option JSON may store the port as a decimal string.
+func listeningEndpointOptions(query *gorm.DB) *gorm.DB {
+	if query.Dialector.Name() == "postgres" {
+		const port = `(NULLIF(convert_from(options, 'UTF8'), '')::jsonb -> 'listen_port')`
+		const portText = `BTRIM(NULLIF(convert_from(options, 'UTF8'), '')::jsonb ->> 'listen_port')`
+		return query.Where(`(jsonb_typeof(` + port + `) = 'number' AND ` + port + ` > '0'::jsonb) OR (jsonb_typeof(` + port + `) = 'string' AND ` + portText + ` ~ '^[0-9]+$' AND REPLACE(` + portText + `, '0', '') <> '')`)
+	}
+	const text = `CAST(options AS TEXT)`
+	const port = `json_extract(` + text + `, '$.listen_port')`
+	const portText = `TRIM(` + port + `)`
+	return query.Where(`CASE WHEN json_valid(` + text + `) THEN (json_type(` + text + `, '$.listen_port') IN ('integer', 'real') AND ` + port + ` > 0) OR (json_type(` + text + `, '$.listen_port') = 'text' AND ` + portText + ` NOT GLOB '*[^0-9]*' AND REPLACE(` + portText + `, '0', '') <> '') END`)
+}
+
+func outboundOptionRows(q string, kind string, listening bool, cursor *outboundOptionCursor, limit int) ([]OutboundOptionRow, bool, *ClientResourceError) {
 	db := database.GetDB()
 	q = strings.ToLower(strings.TrimSpace(q))
 	fetch := func(tableKind string, rowsModel any, afterID uint) ([]outboundOptionDBRow, *ClientResourceError) {
 		var rows []outboundOptionDBRow
 		query := db.Model(rowsModel).Select("id, type, tag")
+		if listening {
+			query = listeningEndpointOptions(query)
+		}
 		if q != "" {
 			query = query.Where("LOWER(COALESCE(tag, '')) LIKE ? ESCAPE '!'", "%"+escapeClientLike(q)+"%")
 		}
@@ -243,7 +263,7 @@ func outboundOptionRows(q string, kind string, cursor *outboundOptionCursor, lim
 	return combined, hasMore, nil
 }
 
-func outboundOptionsBackfill(kind string, ids []uint, tags []string) ([]OutboundOptionRow, *ClientResourceError) {
+func outboundOptionsBackfill(kind string, listening bool, ids []uint, tags []string) ([]OutboundOptionRow, *ClientResourceError) {
 	if len(ids) > outboundOptionsMaxSelect {
 		return nil, clientFieldErr("INVALID_IDS", "ids", fmt.Sprintf("at most %d ids may be requested", outboundOptionsMaxSelect))
 	}
@@ -291,6 +311,9 @@ func outboundOptionsBackfill(kind string, ids []uint, tags []string) ([]Outbound
 		}
 		var rows []outboundOptionDBRow
 		query := db.Model(model).Select("id, type, tag")
+		if listening {
+			query = listeningEndpointOptions(query)
+		}
 		switch {
 		case len(normalizedIDs) > 0 && len(normalizedTags) > 0:
 			query = query.Where("id IN ? OR tag IN ?", normalizedIDs, normalizedTags)
@@ -367,8 +390,11 @@ func (o *OutboundService) OutboundOptions(req OutboundOptionsRequest) (*Outbound
 	if ce != nil {
 		return nil, ce
 	}
+	if req.Listening && kind != "endpoint" {
+		return nil, clientFieldErr("INVALID_FILTER", "listening", "listening requires kind=endpoint")
+	}
 	if len(req.IDs) > 0 || len(req.Tags) > 0 {
-		items, ce := outboundOptionsBackfill(kind, req.IDs, req.Tags)
+		items, ce := outboundOptionsBackfill(kind, req.Listening, req.IDs, req.Tags)
 		if ce != nil {
 			return nil, ce
 		}
@@ -388,14 +414,14 @@ func (o *OutboundService) OutboundOptions(req OutboundOptionsRequest) (*Outbound
 		if ce != nil {
 			return nil, ce
 		}
-		if cursor.Kind != kind || cursor.Filter != fingerprint {
+		if cursor.Kind != kind || cursor.Filter != fingerprint || cursor.Listening != req.Listening {
 			return nil, clientErr("CURSOR_MISMATCH", "cursor belongs to another options query; restart from the first page")
 		}
 		if (kind == "outbound" && cursor.LastKind != "outbound") || (kind == "endpoint" && cursor.LastKind != "endpoint") {
 			return nil, clientErr("CURSOR_MISMATCH", "cursor belongs to another options query; restart from the first page")
 		}
 	}
-	items, hasMore, ce := outboundOptionRows(req.Q, kind, cursor, limit)
+	items, hasMore, ce := outboundOptionRows(req.Q, kind, req.Listening, cursor, limit)
 	if ce != nil {
 		return nil, ce
 	}
@@ -404,7 +430,7 @@ func (o *OutboundService) OutboundOptions(req OutboundOptionsRequest) (*Outbound
 		last := items[len(items)-1]
 		next = encodeOutboundOptionCursor(outboundOptionCursor{
 			Version: 1, Kind: kind, Filter: fingerprint,
-			LastKind: last.Kind, LastID: last.ID,
+			LastKind: last.Kind, LastID: last.ID, Listening: req.Listening,
 		})
 	}
 	return &OutboundOptionsResponse{Items: items, NextCursor: next}, nil

@@ -292,6 +292,7 @@
 
 <script lang="ts">
 import { logicalRule, ruleset } from '@/types/rules'
+import { basicsHidden } from '@/basics/useBasicsOptions'
 import type { PropType } from 'vue'
 
 // A rule as it arrives from an imported config. A logical rule carries every
@@ -321,6 +322,7 @@ export default {
       rawJson: '',
       fetchUrl: '',
       fetching: false,
+      readSequence: 0,
       error: '',
       parsed: null as RouteBlock | null,
       mode: 'merge' as 'merge' | 'replace',
@@ -341,10 +343,26 @@ export default {
   watch: {
     visible(v: boolean) {
       if (v) this.reset()
+      else this.invalidateRead()
     },
   },
+  mounted() {
+    document.addEventListener('visibilitychange', this.onVisibility)
+  },
+  beforeUnmount() {
+    this.invalidateRead()
+    document.removeEventListener('visibilitychange', this.onVisibility)
+  },
   methods: {
+    onVisibility() {
+      if (basicsHidden()) this.invalidateRead()
+    },
+    invalidateRead() {
+      this.readSequence++
+      this.fetching = false
+    },
     tabChanged() {
+      this.invalidateRead()
       this.rawJson = ''
       this.fetchUrl = ''
       this.error = ''
@@ -368,6 +386,7 @@ export default {
       this.tabChanged()
     },
     parseJson() {
+      this.invalidateRead()
       this.error = ''
       this.parsed = null
       try {
@@ -382,19 +401,24 @@ export default {
       }
     },
     async fetchFromUrl() {
+      const seq = ++this.readSequence
+      const url = this.fetchUrl
+      const current = () => seq === this.readSequence && this.visible && !basicsHidden() && this.fetchUrl === url
       this.error = ''
       this.parsed = null
       this.fetching = true
       try {
-        const resp = await fetch(this.fetchUrl)
+        const resp = await fetch(url)
+        if (!current()) return
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
         const block = this.extractRouteBlock(await resp.json())
+        if (!current()) return
         if (!block) this.error = this.$t('rule.import.errNoArraysFetched')
         else this.setParsed(block)
       } catch (e: unknown) {
-        this.error = this.$t('rule.import.errFetch', { message: (<Error>e).message })
+        if (current()) this.error = this.$t('rule.import.errFetch', { message: (<Error>e).message })
       } finally {
-        this.fetching = false
+        if (seq === this.readSequence) this.fetching = false
       }
     },
     handleBeforeUpload(file: File) {
@@ -402,6 +426,8 @@ export default {
       return false
     },
     async onFileUpload(files: File | File[] | null) {
+      this.invalidateRead()
+      const seq = this.readSequence
       this.error = ''
       this.parsed = null
       const file = Array.isArray(files) ? files[0] : files
@@ -410,15 +436,16 @@ export default {
         return
       }
       try {
-        const block = this.extractRouteBlock(JSON.parse(await file.text()))
+        const text = await file.text()
+        if (seq !== this.readSequence || !this.visible || basicsHidden()) return
+        const block = this.extractRouteBlock(JSON.parse(text))
         if (!block) {
           this.error = this.$t('rule.import.errNoArraysInFile')
           return
         }
         this.setParsed(block)
       } catch (e: unknown) {
-        this.error = this.$t('rule.import.errJsonParse', { message: (<Error>e).message })
-        return
+        if (seq === this.readSequence && this.visible) this.error = this.$t('rule.import.errJsonParse', { message: (<Error>e).message })
       }
     },
     save() {
@@ -426,6 +453,7 @@ export default {
       this.$emit('save', this.parsed, this.mode, this.applyFinal)
     },
     close() {
+      this.invalidateRead()
       this.$emit('close')
     },
   },

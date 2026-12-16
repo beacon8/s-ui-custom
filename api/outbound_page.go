@@ -106,19 +106,20 @@ func (h *outboundPageAPI) onlines(c *gin.Context) {
 
 func (h *outboundPageAPI) options(c *gin.Context) {
 	var body struct {
-		Kind   string   `json:"kind"`
-		Q      string   `json:"q"`
-		Limit  int      `json:"limit"`
-		Cursor string   `json:"cursor"`
-		IDs    []uint   `json:"ids"`
-		Tags   []string `json:"tags"`
+		Kind      string   `json:"kind"`
+		Q         string   `json:"q"`
+		Limit     int      `json:"limit"`
+		Cursor    string   `json:"cursor"`
+		IDs       []uint   `json:"ids"`
+		Tags      []string `json:"tags"`
+		Listening bool     `json:"listening"`
 	}
 	if ce := decodeClientJSONBody(c, &body, 1<<20); ce != nil {
 		writeClientResourceError(c, ce)
 		return
 	}
 	res, ce := (&service.OutboundService{}).OutboundOptions(service.OutboundOptionsRequest{
-		Kind: body.Kind, Q: body.Q, Limit: body.Limit, Cursor: body.Cursor, IDs: body.IDs, Tags: body.Tags,
+		Kind: body.Kind, Q: body.Q, Limit: body.Limit, Cursor: body.Cursor, IDs: body.IDs, Tags: body.Tags, Listening: body.Listening,
 	})
 	if ce != nil {
 		writeClientResourceError(c, ce)

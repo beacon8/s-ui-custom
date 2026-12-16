@@ -47,6 +47,8 @@ func (a *APIHandler) initRouter(g *gin.RouterGroup) {
 	registerOutboundPageRoutes(g)
 	registerInboundPageRoutes(g)
 	registerTlsPageRoutes(g)
+	registerServicesPageRoutes(g)
+	registerEndpointsPageRoutes(g)
 	registerConfigSectionRoutes(g, func(c *gin.Context) string { return GetLoginUser(c) })
 }
 

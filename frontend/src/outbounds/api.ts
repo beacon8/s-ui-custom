@@ -79,6 +79,7 @@ export interface OutboundOptionsQuery {
   cursor?: string
   ids?: number[]
   tags?: string[]
+  listening?: boolean
 }
 
 export interface OutboundOptionsResponse {
@@ -142,6 +143,7 @@ const outboundApi = {
     if (query.cursor) body.cursor = query.cursor
     if (query.ids?.length) body.ids = query.ids
     if (query.tags?.length) body.tags = query.tags
+    if (query.listening) body.listening = true
     return HttpUtils.post<OutboundOptionsResponse>('api/outbounds/options', body, { headers: JSON_HEADERS }, true)
   },
   detail(id: number): Promise<Msg<OutboundDetail>> {

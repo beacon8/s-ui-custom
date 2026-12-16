@@ -79,7 +79,7 @@
         :quic="fieldGroup == 'quic'"
       />
       <Headers :data="client" />
-      <Dial :dial="client" />
+      <Dial :dial="client" :mode="dialMode" :options-active="visible" />
     </a-form>
     <template #footer>
       <a-button
@@ -128,6 +128,7 @@ export default {
     data: { type: String, required: true },
     index: { type: Number, required: true },
     tags: { type: Array as PropType<string[]>, required: true },
+    dialMode: { type: String, default: undefined },
   },
   emits: ['close', 'save'],
   data() {
