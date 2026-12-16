@@ -250,8 +250,8 @@ func TestTrafficAccountingDurableReplayFailureAndACKLossBothBackends(t *testing.
 		if results[0].Usage.AssignedUp != 13 || results[0].Usage.AssignedDown != 24 {
 			t.Fatalf("batch1 usage result = %+v", results[0].Usage)
 		}
-		if results[0].HistoryBucket != bucketStart || results[0].HistoryRows != 10 {
-			t.Fatalf("batch1 history = bucket %d rows %d, want %d/10", results[0].HistoryBucket, results[0].HistoryRows, bucketStart)
+		if results[0].HistoryBucket != bucketStart || results[0].HistoryRows != 12 {
+			t.Fatalf("batch1 history = bucket %d rows %d, want %d/12", results[0].HistoryBucket, results[0].HistoryRows, bucketStart)
 		}
 		if spoolEntryCount(t, acc) != 0 {
 			t.Fatal("batch1 entry still pending after settle")
@@ -263,20 +263,22 @@ func TestTrafficAccountingDurableReplayFailureAndACKLossBothBackends(t *testing.
 		if u := usage[c2.Id]; u.TotalUp != 3 || u.TotalDown != 4 || u.OnlineAt != baseSec {
 			t.Fatalf("batch1 bob usage = %+v", u)
 		}
-		// History uses the first sampled time bucket (not replay wall clock) and
-		// Unmanaged shares display history but never bills the same-name client.
+		// History uses the first sampled time bucket (not replay wall clock),
+		// attributes managed clients to their stable id, and keeps unmanaged
+		// display labels separate without billing the same-name client.
 		var stats []model.Stats
 		if err := db.Where("date_time = ?", bucketStart).Order("resource ASC, tag ASC, direction ASC").Find(&stats).Error; err != nil {
 			t.Fatal(err)
 		}
-		if len(stats) != 10 {
-			t.Fatalf("history rows at first-sampled bucket = %d (%+v), want 10", len(stats), stats)
+		if len(stats) != 12 {
+			t.Fatalf("history rows at first-sampled bucket = %d (%+v), want 12", len(stats), stats)
 		}
 		wantStats := map[string]int64{
 			"inbound/in/up": 4, "inbound/in/down": 5,
 			"outbound/direct/up": 4, "outbound/direct/down": 5,
-			"user/alice/up": 17, "user/alice/down": 28, // managed 10/20 + unmanaged 7/8 history, but billing stayed 10/20
-			"user/bob/up": 3, "user/bob/down": 4,
+			"client/" + statsClientTag(uint64(c1.Id)) + "/up": 10, "client/" + statsClientTag(uint64(c1.Id)) + "/down": 20,
+			"client/" + statsClientTag(uint64(c2.Id)) + "/up": 3, "client/" + statsClientTag(uint64(c2.Id)) + "/down": 4,
+			"user/alice/up": 7, "user/alice/down": 8,
 			"user/guest/up": 1, "user/guest/down": 2,
 		}
 		gotStats := make(map[string]int64, len(stats))

@@ -27,15 +27,27 @@ func v7b6ProductionTableCount(t *testing.T, db *gorm.DB) int64 {
 	return count
 }
 
-func v7b6UserStatTraffic(t *testing.T, db *gorm.DB, tag string, direction bool) int64 {
+func v7b6UserStatTraffic(t *testing.T, db *gorm.DB, clientID uint, direction bool) int64 {
 	t.Helper()
 	var total int64
+	tag := statsClientTag(uint64(clientID))
 	if err := db.Model(&model.Stats{}).
-		Where("resource = ? AND tag = ? AND direction = ?", "user", tag, direction).
+		Where("resource = ? AND tag = ? AND direction = ?", statsClientResource, tag, direction).
 		Select("COALESCE(SUM(traffic), 0)").Scan(&total).Error; err != nil {
-		t.Fatalf("sum user stats %s/%v: %v", tag, direction, err)
+		t.Fatalf("sum client stats %d/%v: %v", clientID, direction, err)
 	}
 	return total
+}
+
+func v7b6LegacyUserNameHistoryCount(t *testing.T, db *gorm.DB, names ...string) int64 {
+	t.Helper()
+	var count int64
+	if err := db.Model(&model.Stats{}).
+		Where("resource = ? AND tag IN ?", "user", names).
+		Count(&count).Error; err != nil {
+		t.Fatalf("count legacy user-name stats %v: %v", names, err)
+	}
+	return count
 }
 
 func v7b6UserDeltas(t *testing.T, batch core.TrafficBatch, clientID uint64) []core.UserTrafficDelta {
@@ -57,8 +69,8 @@ func v7b6UserDeltas(t *testing.T, batch core.TrafficBatch, clientID uint64) []co
 // local VLESS TCP connection to an asymmetric loopback echo server.
 //
 // Batch 1 is sampled and persisted to the real spool before an in-place rename
-// of the same stable client ID; it must settle to that ID and keep the history
-// label captured at sampling time. Batch 2 uses the renamed connection; its
+// of the same stable client ID; it must settle history to that stable ID while
+// no name-keyed rows are forged. Batch 2 uses the renamed connection; its
 // commit succeeds while the post-commit ACK is lost, so replay must prove the
 // committed checkpoint and ACK without counting the bytes twice. This is only
 // the new accounting consumer seam; the legacy SaveStats/GetStats consumer is
@@ -161,8 +173,8 @@ func TestIntegrationV706BProductionTrackerSampleRenameSettle(t *testing.T) {
 			t.Fatal("rename changed the persisted spool entry")
 		}
 
-		// Settle batch1 after the rename: still credits the same stable ID and
-		// preserves the old name captured at sampling time in history.
+		// Settle batch1 after the rename: still credits the same stable ID in
+		// usage and history without name-keyed rows.
 		settled1, err := acc.Settle(tracker, db)
 		requireSettled := func(context string, results []TrafficAccountingSettlementResult, wantPending core.TrafficBatch, wantDigest string, settleErr error, wantAlready bool) {
 			t.Helper()
@@ -188,14 +200,14 @@ func TestIntegrationV706BProductionTrackerSampleRenameSettle(t *testing.T) {
 		if err != nil || usage1[alice.Id].TotalUp != 3 || usage1[alice.Id].TotalDown != 4 || usage1[alice.Id].BaseUp != 0 || usage1[alice.Id].BaseDown != 0 {
 			t.Fatalf("batch1 usage = %+v err=%v, want total 3/4 base 0/0", usage1[alice.Id], err)
 		}
-		if got := v7b6UserStatTraffic(t, db, oldName, true); got != 3 {
-			t.Fatalf("batch1 old-name up history = %d, want 3", got)
+		if got := v7b6UserStatTraffic(t, db, alice.Id, true); got != 3 {
+			t.Fatalf("batch1 stable-id up history = %d, want 3", got)
 		}
-		if got := v7b6UserStatTraffic(t, db, oldName, false); got != 4 {
-			t.Fatalf("batch1 old-name down history = %d, want 4", got)
+		if got := v7b6UserStatTraffic(t, db, alice.Id, false); got != 4 {
+			t.Fatalf("batch1 stable-id down history = %d, want 4", got)
 		}
-		if got := v7b6UserStatTraffic(t, db, newName, true) + v7b6UserStatTraffic(t, db, newName, false); got != 0 {
-			t.Fatalf("batch1 was misattributed to the new name history: %d", got)
+		if got := v7b6LegacyUserNameHistoryCount(t, db, oldName, newName); got != 0 {
+			t.Fatalf("batch1 wrote name-keyed user history rows: %d", got)
 		}
 		cp1, err := database.LoadTrafficCheckpoint(db, pending1.Instance, false)
 		if err != nil || !cp1.Exists || cp1.LastBatchID != pending1.ID || cp1.LastDigest != sample1.Digest || cp1.Status != model.TrafficCheckpointActive {
@@ -258,17 +270,14 @@ func TestIntegrationV706BProductionTrackerSampleRenameSettle(t *testing.T) {
 		if err != nil || !cp2.Exists || cp2.LastBatchID != pending2.ID || cp2.LastDigest != sample2.Digest || cp2.Status != model.TrafficCheckpointActive {
 			t.Fatalf("batch2 committed watermark = %+v err=%v", cp2, err)
 		}
-		if got := v7b6UserStatTraffic(t, db, oldName, true); got != 3 {
-			t.Fatalf("old-name up history after batch2 commit = %d, want 3 (unchanged)", got)
+		if got := v7b6UserStatTraffic(t, db, alice.Id, true); got != 6 {
+			t.Fatalf("stable-id up history after batch2 commit = %d, want 3+3=6", got)
 		}
-		if got := v7b6UserStatTraffic(t, db, newName, true); got != 3 {
-			t.Fatalf("new-name up history after batch2 commit = %d, want 3", got)
+		if got := v7b6UserStatTraffic(t, db, alice.Id, false); got != 8 {
+			t.Fatalf("stable-id down history after batch2 commit = %d, want 4+4=8", got)
 		}
-		if got := v7b6UserStatTraffic(t, db, oldName, false); got != 4 {
-			t.Fatalf("old-name down history after batch2 commit = %d, want 4 (unchanged)", got)
-		}
-		if got := v7b6UserStatTraffic(t, db, newName, false); got != 4 {
-			t.Fatalf("new-name down history after batch2 commit = %d, want 4", got)
+		if got := v7b6LegacyUserNameHistoryCount(t, db, oldName, newName); got != 0 {
+			t.Fatalf("post-commit wrote name-keyed user history rows: %d", got)
 		}
 
 		// Replay proves the committed watermark/digest, ACKs exactly once, and
@@ -288,17 +297,14 @@ func TestIntegrationV706BProductionTrackerSampleRenameSettle(t *testing.T) {
 		if err != nil || usageFinal[alice.Id].TotalUp != 6 || usageFinal[alice.Id].TotalDown != 8 || usageFinal[alice.Id].BaseUp != 0 || usageFinal[alice.Id].BaseDown != 0 {
 			t.Fatalf("final usage = %+v err=%v, want total 6/8 base 0/0", usageFinal[alice.Id], err)
 		}
-		if got := v7b6UserStatTraffic(t, db, oldName, true); got != 3 {
-			t.Fatalf("old-name up history after replay = %d, want 3", got)
+		if got := v7b6UserStatTraffic(t, db, alice.Id, true); got != 6 {
+			t.Fatalf("stable-id up history after replay = %d, want 6", got)
 		}
-		if got := v7b6UserStatTraffic(t, db, oldName, false); got != 4 {
-			t.Fatalf("old-name down history after replay = %d, want 4", got)
+		if got := v7b6UserStatTraffic(t, db, alice.Id, false); got != 8 {
+			t.Fatalf("stable-id down history after replay = %d, want 8", got)
 		}
-		if got := v7b6UserStatTraffic(t, db, newName, true); got != 3 {
-			t.Fatalf("new-name up history after replay = %d, want 3", got)
-		}
-		if got := v7b6UserStatTraffic(t, db, newName, false); got != 4 {
-			t.Fatalf("new-name down history after replay = %d, want 4", got)
+		if got := v7b6LegacyUserNameHistoryCount(t, db, oldName, newName); got != 0 {
+			t.Fatalf("replay wrote name-keyed user history rows: %d", got)
 		}
 		cpFinal, err := database.LoadTrafficCheckpoint(db, pending2.Instance, false)
 		if err != nil || !cpFinal.Exists || cpFinal.LastBatchID != pending2.ID || cpFinal.LastDigest != sample2.Digest {

@@ -269,12 +269,28 @@ func runTrafficAccountingScaleScenario(t *testing.T, n int) trafficScaleMetrics 
 	if afterSum.Up != initialUp+sumUp || afterSum.Down != initialDown+sumDown {
 		t.Fatalf("scale totals after replay = %d/%d, want %d/%d", afterSum.Up, afterSum.Down, initialUp+sumUp, initialDown+sumDown)
 	}
-	var histUser struct{ Total int64 }
-	if err := db.Raw("SELECT COALESCE(SUM(traffic),0) AS total FROM stats WHERE resource = ?", "user").Scan(&histUser).Error; err != nil {
+	var histByResource []struct {
+		Resource string
+		Total    int64
+	}
+	if err := db.Raw("SELECT resource, COALESCE(SUM(traffic),0) AS total FROM stats GROUP BY resource").Scan(&histByResource).Error; err != nil {
 		t.Fatal(err)
 	}
-	if histUser.Total != sumUp+sumDown+deletedUp+deletedDown+11 {
-		t.Fatalf("scale user history total = %d, want %d", histUser.Total, sumUp+sumDown+deletedUp+deletedDown+11)
+	gotHist := make(map[string]int64, len(histByResource))
+	for _, row := range histByResource {
+		gotHist[row.Resource] = row.Total
+	}
+	if len(gotHist) != 4 {
+		t.Fatalf("scale history resources = %v, want inbound/outbound/client/user", gotHist)
+	}
+	if gotHist["user"] != 11 {
+		t.Fatalf("scale unmanaged user history total = %d, want 5+6=11 (all=%v)", gotHist["user"], gotHist)
+	}
+	if wantClient := sumUp + sumDown + deletedUp + deletedDown; gotHist[statsClientResource] != wantClient {
+		t.Fatalf("scale client history total = %d, want %d (all=%v)", gotHist[statsClientResource], wantClient, gotHist)
+	}
+	if gotHist["inbound"] != sumUp+sumDown || gotHist["outbound"] != sumUp+sumDown {
+		t.Fatalf("scale inbound/outbound history = %d/%d, want %d/%d", gotHist["inbound"], gotHist["outbound"], sumUp+sumDown, sumUp+sumDown)
 	}
 	// Spot check first/middle/last active clients and no orphan rows.
 	for _, idx := range []int{0, n / 2, n - 1} {
