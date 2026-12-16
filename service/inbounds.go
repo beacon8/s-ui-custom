@@ -283,6 +283,10 @@ func (s *InboundService) GetProxyProtocolPolicies(db *gorm.DB) (map[uint16]core.
 }
 
 func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, initUserIds string, hostname string) error {
+	return s.saveWithClientSelection(tx, act, data, initUserIds, hostname, nil)
+}
+
+func (s *InboundService) saveWithClientSelection(tx *gorm.DB, act string, data json.RawMessage, initUserIds string, hostname string, selection *InboundClientSelection) error {
 	var err error
 	plan := coreApplyPlanFrom(tx)
 
@@ -292,6 +296,11 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 		err = inbound.UnmarshalJSON(data)
 		if err != nil {
 			return err
+		}
+		if selection != nil {
+			if err := s.validateClientSelection(data, inbound.Type); err != nil {
+				return err
+			}
 		}
 		if inbound.TlsId > 0 {
 			err = tx.Model(model.Tls{}).Where("id = ?", inbound.TlsId).Find(&inbound.Tls).Error
@@ -387,7 +396,11 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 		}
 		switch act {
 		case "new":
-			err = s.ClientService.UpdateClientsOnInboundAdd(tx, initUserIds, inbound.Id, hostname)
+			if selection == nil {
+				err = s.ClientService.UpdateClientsOnInboundAdd(tx, initUserIds, inbound.Id, hostname)
+			} else {
+				err = bindInboundClientSelection(tx, inbound.Id, selection)
+			}
 		case "edit":
 			err = s.ClientService.UpdateLinksByInboundChange(tx, &[]model.Inbound{inbound}, hostname, oldTag)
 		}

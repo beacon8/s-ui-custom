@@ -515,6 +515,10 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 // optionally receives the committed core-apply state for callers that surface
 // saved-versus-applied separately.
 func (s *ConfigService) saveInternal(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string, sectionWrite *configSectionWrite, applyOut *ConfigSectionApply) ([]string, error) {
+	return s.saveWithInboundSelection(obj, act, data, initUsers, loginUser, hostname, sectionWrite, applyOut, nil)
+}
+
+func (s *ConfigService) saveWithInboundSelection(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string, sectionWrite *configSectionWrite, applyOut *ConfigSectionApply, selection *InboundClientSelection) ([]string, error) {
 	var err error
 	var objs []string = []string{obj}
 	var restartForClients bool
@@ -609,7 +613,7 @@ func (s *ConfigService) saveInternal(obj string, act string, data json.RawMessag
 		err = s.TlsService.Save(tx, act, data, hostname)
 		objs = append(objs, "clients", "inbounds")
 	case "inbounds":
-		err = s.InboundService.Save(tx, act, data, initUsers, hostname)
+		err = s.InboundService.saveWithClientSelection(tx, act, data, initUsers, hostname, selection)
 		objs = append(objs, "clients")
 	case "outbounds":
 		err = s.OutboundService.Save(tx, act, data)
