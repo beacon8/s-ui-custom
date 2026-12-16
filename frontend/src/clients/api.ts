@@ -10,6 +10,10 @@ import type {
   ClientBootstrap,
   ClientExportResponse,
   ClientFilter,
+  ClientIPPage,
+  ClientIPsErrorCode,
+  ClientIPsOutcome,
+  ClientIPsQuery,
   ClientOption,
   ClientOptionsResponse,
   ClientPageResponse,
@@ -276,6 +280,52 @@ const clientApi = {
         return handleExpired(status)
       }
       return failure(status)
+    }
+  },
+  // Stable-ID active IP detail page. Direct silent GET so raw server
+  // messages/codes never escape; auth expiry keeps the existing logout path.
+  // First page omits cursor; callers validate the response identity/shape.
+  async clientIps(clientId: number, query: ClientIPsQuery = {}): Promise<ClientIPsOutcome> {
+    const failure = (code: ClientIPsErrorCode): ClientIPsOutcome => ({ ok: false, code })
+    if (!Number.isSafeInteger(clientId) || clientId <= 0) return failure('UNAVAILABLE')
+    const rawLimit = query.limit ?? 50
+    const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50
+    const params: Record<string, unknown> = { limit }
+    if (typeof query.cursor === 'string' && query.cursor !== '') params.cursor = query.cursor
+    const rawMsg = (data: unknown): string => {
+      if (!data || typeof data !== 'object') return ''
+      const msg = (data as { msg?: unknown }).msg
+      return typeof msg === 'string' ? msg : ''
+    }
+    const rawCode = (data: unknown): string => {
+      if (!data || typeof data !== 'object') return ''
+      const obj = (data as { obj?: unknown }).obj
+      if (!obj || typeof obj !== 'object') return ''
+      const code = (obj as { code?: unknown }).code
+      return typeof code === 'string' ? code : ''
+    }
+    const handleExpired = (): ClientIPsOutcome => {
+      push.error({ title: i18n.global.t('invalidLogin') })
+      void logout()
+      return failure('UNAUTHORIZED')
+    }
+    const mapFailure = (status: number | undefined, data: unknown): ClientIPsOutcome => {
+      if (status === 401 || status === 403 || rawMsg(data) === 'Invalid login') return handleExpired()
+      const code = rawCode(data).toUpperCase()
+      if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN' || code === 'NOT_AUTHORIZED') return failure('UNAUTHORIZED')
+      return failure('UNAVAILABLE')
+    }
+    try {
+      const resp = await api.get<unknown>(`api/clients/${clientId}/ips`, { params })
+      const data = resp.data
+      if (data && typeof data === 'object' && (data as { success?: unknown }).success === true) {
+        return { ok: true, page: (data as { obj?: unknown }).obj as ClientIPPage }
+      }
+      return mapFailure(resp.status, data)
+    } catch (e: unknown) {
+      if (axios.isCancel(e)) return failure('UNAVAILABLE')
+      const err = e as { response?: { status?: number; data?: unknown } }
+      return mapFailure(err.response?.status, err.response?.data)
     }
   },
   // Single-session close for the stable-ID session panel. Uses a direct
