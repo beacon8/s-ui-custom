@@ -6,7 +6,7 @@
     :in-tags="inTags"
     :tls-configs="tlsConfigs"
     @close="closeModal"
-    @saved="loadPage"
+    @saved="loadPage()"
   />
   <InboundMembers
     :inbound="memberInbound"

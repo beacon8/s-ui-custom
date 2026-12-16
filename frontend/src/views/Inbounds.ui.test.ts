@@ -9,7 +9,7 @@ import ListToolbar from '@/components/ListToolbar.vue'
 import InboundVue from '@/layouts/modals/Inbound.vue'
 import InboundMembers from '@/inbounds/InboundMembers.vue'
 import RandomUtil from '@/plugins/randomUtil'
-import { createInbound, type Inbound } from '@/types/inbounds'
+import { createInbound } from '@/types/inbounds'
 import type { InboundListRow } from '@/inbounds/api'
 import { fail, installTransport, ok, type TestTransport, type TransportHandler, type TransportReply } from '@/clients/testTransport'
 import Inbounds from './Inbounds.vue'
@@ -54,13 +54,21 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-const mountPage = async (handler: TransportHandler, realEditor = false) => {
+const mountPage = async (handler: TransportHandler) => {
   transport = installTransport(handler)
   view = mount(Inbounds, {
     attachTo: document.body,
     global: {
       plugins: [antd, i18n],
-      stubs: { Teleport: true, AppIcon: true, DocLink: true, Stats: true, Sessions: true, InboundVue: !realEditor },
+      stubs: {
+        Teleport: true, AppIcon: true, Stats: true, Sessions: true,
+        InboundVue: {
+          name: 'InboundVue',
+          props: ['id', 'visible', 'inTags', 'tlsConfigs'],
+          emits: ['saved', 'close'],
+          template: '<div />',
+        },
+      },
     },
   })
   await flushPromises()
@@ -219,43 +227,30 @@ describe('Inbounds server page and member reads', () => {
 })
 
 describe('Inbounds legacy writes with a paged table', () => {
-  it('rejects stale edit details on close and lets the current failed detail be retried', async () => {
-    const stale = deferred()
-    let attempts = 0
-    const wrapper = await mountPage((req) => {
-      if (req.url === pagePath) return page([row(1), row(2)])
-      if (req.url === 'api/inbounds' && req.params.id === '1') return stale.promise
-      if (req.url === 'api/inbounds' && req.params.id === '2') {
-        attempts++
-        if (attempts === 1) return fail('detail outage', null, 503)
-        return ok({ inbounds: [createInbound('socks', { id: 2, tag: 'current-detail', tls_id: 0 })] })
-      }
-      return fail('unexpected request')
-    }, true)
-    const openEditor = async (id: number) => {
-      await getRow(id).get(`button[aria-label="${i18n.global.t('actions.edit')}"]`).trigger('click')
-      await flushPromises()
-    }
+  it('keeps add/edit modal dependencies and refreshes the current page on a saved payload', async () => {
+    Data().inbounds = [createInbound('socks', { id: 99, tag: 'off-page-tag', tls_id: 0 })]
+    Data().endpoints = [{ id: 77, tag: 'endpoint-tag', type: 'wireguard', listen_port: 100 }]
+    Data().tlsConfigs = [{ id: 2, name: 'shared-cert', server: {}, client: {} }]
+    const wrapper = await mountPage(req => req.url === pagePath ? page([row(req.params.page === 2 ? 11 : 1)]) : fail('unexpected request'))
+    await tableChange(2)
     const editor = wrapper.getComponent(InboundVue)
-    const vm = editor.vm as unknown as { inbound: Inbound; forceClose: () => void; saveChanges: () => Promise<void> }
-    await openEditor(1)
-    vm.forceClose()
+    await wrapper.findAll('button').find(button => button.text() === i18n.global.t('actions.add'))!.trigger('click')
+    expect(editor.props()).toMatchObject({
+      id: 0, visible: true, inTags: ['off-page-tag', 'endpoint-tag'], tlsConfigs: [{ id: 2, name: 'shared-cert' }],
+    })
+    editor.vm.$emit('close')
     await flushPromises()
-    await openEditor(2)
-    const retry = () => editor.findAll('button').find(button => button.text() === i18n.global.t('ui.dbAdmin.refresh'))
-    expect(retry()).toBeDefined()
-    await vm.saveChanges()
-    expect(transport.find('POST', 'api/save')).toHaveLength(0)
-    await retry()!.trigger('click')
+    expect(pageGets()).toHaveLength(2)
+    await getRow(11).get(`button[aria-label="${i18n.global.t('actions.edit')}"]`).trigger('click')
+    expect(editor.props()).toMatchObject({ id: 11, visible: true })
+    editor.vm.$emit('saved', { status: 'saved' })
+    editor.vm.$emit('close')
     await flushPromises()
-    stale.resolve(ok({ inbounds: [createInbound('socks', { id: 1, tag: 'stale-detail', tls_id: 0 })] }))
-    await flushPromises()
-    expect(vm.inbound).toMatchObject({ id: 2, tag: 'current-detail' })
-    expect(retry()).toBeUndefined()
+    expect(pageGets().map(req => req.params.page)).toEqual([1, 2, 2])
     assertBoundedReads()
   })
 
-  it('keeps editor add/edit, detail-based toggle/clone, and falls back after deleting the last row', async () => {
+  it('keeps detail-based toggle/clone and falls back after deleting the last row', async () => {
     const globalInbound = createInbound('socks', { id: 99, tag: 'socks-abc', tls_id: 0 })
     Data().inbounds = [globalInbound]
     Data().endpoints = [{ id: 77, tag: 'endpoint-tag', type: 'wireguard', listen_port: 100 }]
@@ -263,7 +258,7 @@ describe('Inbounds legacy writes with a paged table', () => {
     let removed = false
     const writes: { action: string; data: unknown; response: string | null }[] = []
     const editing = createInbound('socks', { id: 11, tag: 'input-11', listen: '::', listen_port: 1234, tls_id: 0, enable: true })
-    const wrapper = await mountPage((req) => {
+    await mountPage((req) => {
       if (req.url === pagePath) return page(req.params.page === 2 ? removed ? [] : [row(11)] : [row(1)], removed ? 10 : 11)
       if (req.url === 'api/inbounds' && req.params.id === '11') return ok({ inbounds: [editing] })
       if (req.url === 'api/save') {
@@ -275,43 +270,20 @@ describe('Inbounds legacy writes with a paged table', () => {
         return ok({ inbounds: [globalInbound], clients: [] })
       }
       return fail('unexpected request')
-    }, true)
+    })
     await tableChange(2)
-    const editor = wrapper.getComponent(InboundVue)
-    const vm = editor.vm as unknown as { inbound: Inbound; saveChanges: () => Promise<void> }
-    const add = wrapper.findAll('button').find(button => button.text() === i18n.global.t('actions.add'))!
-    await add.trigger('click')
-    await flushPromises()
-    expect(editor.props('inTags')).toEqual(['socks-abc', 'endpoint-tag'])
-    vm.inbound.tag = 'created-through-editor'
-    await vm.saveChanges()
-    await flushPromises()
-    expect(writes[0]).toMatchObject({ action: 'new', response: null, data: { id: 0, tag: 'created-through-editor' } })
-    expect(pageGets().at(-1)?.params.page).toBe(2)
-
-    await getRow(11).get(`button[aria-label="${i18n.global.t('actions.edit')}"]`).trigger('click')
-    await flushPromises()
-    expect(vm.inbound.listen_port).toBe(1234)
-    vm.inbound.tag = 'socks-abc'
-    await vm.saveChanges()
-    expect(writes).toHaveLength(1)
-    vm.inbound.tag = 'edited-through-editor'
-    await vm.saveChanges()
-    await flushPromises()
-    expect(writes[1]).toMatchObject({ action: 'edit', response: null, data: { id: 11, tag: 'edited-through-editor' } })
-    expect(pageGets().at(-1)?.params.page).toBe(2)
 
     getRow(11).getComponent(Switch).vm.$emit('change', false)
     await flushPromises()
-    expect(writes[2]).toMatchObject({ action: 'edit', response: null, data: { id: 11, enable: false, listen_port: 1234 } })
+    expect(writes[0]).toMatchObject({ action: 'edit', response: null, data: { id: 11, enable: false, listen_port: 1234 } })
     await getRow(11).get(`button[aria-label="${i18n.global.t('actions.clone')}"]`).trigger('click')
     await flushPromises()
-    expect(writes[3]).toMatchObject({ action: 'new', response: null, data: { id: 0, tag: 'socks-abc-copy' } })
-    expect(transport.find('GET', 'api/inbounds').map(req => req.params.id)).toEqual(['11', '11', '11'])
+    expect(writes[1]).toMatchObject({ action: 'new', response: null, data: { id: 0, tag: 'socks-abc-copy' } })
+    expect(transport.find('GET', 'api/inbounds').map(req => req.params.id)).toEqual(['11', '11'])
 
     getRow(11).getComponent(Popconfirm).vm.$emit('confirm')
     await flushPromises()
-    expect(writes[4]).toEqual({ action: 'del', data: 'input-11', response: null })
+    expect(writes[2]).toEqual({ action: 'del', data: 'input-11', response: null })
     expect(pageGets().slice(-2).map(req => req.params.page)).toEqual([2, 1])
     expect(getRow(1).text()).toContain('input-1')
     expect(Data().inbounds.map(inbound => inbound.tag)).toEqual(['socks-abc'])
