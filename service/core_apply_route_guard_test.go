@@ -423,6 +423,499 @@ func routeGuardAssertExits(t *testing.T, env *routeGuardEnv, uuidA, uuidB, uuidB
 	}
 }
 
+func routeGuardOpenClientLongStream(t *testing.T, env *routeGuardEnv, client model.Client) *iv306aEchoConn {
+	t.Helper()
+	socksPort := startApplySmuxClient(t, env.inboundPort, client.UUID)
+	conn := iv306aOpenSocks(t, socksPort, env.echoPort)
+	t.Cleanup(func() { _ = conn.conn.Close() })
+	return conn
+}
+
+func TestCoreApplyRouteGuardOnlineManagedChangesRejected(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeGuardSetup(t)
+		prevLU := atomic.SwapInt64(&LastUpdate, 123)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
+		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+		boxBefore := corePtr.GetInstance()
+		bobLong := routeGuardOpenBobLongStream(t, env)
+		bLong := routeGuardOpenClientLongStream(t, env, env.clientB)
+
+		// Online managed rename through old Save applies hot.
+		before := routeGuardSnapshotNow(t)
+		payload := routeGuardRenamePayload(t, env.clientA, "RG-001-renamed")
+		if _, err := env.cfg.Save("clients", "edit", payload, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("online managed rename: %v", err)
+		}
+		afterRename := routeGuardSnapshotNow(t)
+		if afterRename.AuditCount != before.AuditCount+1 || afterRename.ApplyVersion != before.ApplyVersion+1 || afterRename.ApplyPending != 0 || afterRename.ApplyApplied != afterRename.ApplyVersion {
+			t.Fatal("online managed rename apply/audit progression unexpected")
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("online managed rename replaced the running Box")
+		}
+		bobLong.exchange(t, "bob-long-after-rename")
+		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+
+		// Array editbulk mixing a bound rename with an unbound rename applies hot.
+		var batch []json.RawMessage
+		batch = append(batch, json.RawMessage(routeGuardRenamePayload(t, env.clientA, "RG-001-bulk")))
+		batch = append(batch, json.RawMessage(routeGuardRenamePayload(t, env.bob, "rg-bob-bulk")))
+		batchJSON, err := json.Marshal(batch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.cfg.Save("clients", "editbulk", batchJSON, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("mixed array editbulk managed rename: %v", err)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("mixed editbulk rename replaced the running Box")
+		}
+		if got := clientApplyRawLine(t, bLong, "b-long-after-bulk"); got != "EXIT-RG-B" {
+			t.Fatalf("B long after bulk = %q", got)
+		}
+		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+
+		// Unbound online rename remains a narrow path (no route reload/guard).
+		atomic.StoreInt64(&LastUpdate, 123)
+		before = routeGuardSnapshotNow(t)
+		var bobRow model.Client
+		if err := env.db.First(&bobRow, env.bob.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.cfg.Save("clients", "edit", routeGuardRenamePayload(t, bobRow, "rg-bob-renamed"), "", "admin", "panel.example"); err != nil {
+			t.Fatalf("unbound rename should not require stop-core guard: %v", err)
+		}
+		after := routeGuardSnapshotNow(t)
+		if after.LastUpdate == 123 || after.AuditCount != before.AuditCount+1 || after.ApplyVersion != before.ApplyVersion+1 || after.ApplyPending != 0 || after.ApplyApplied != after.ApplyVersion {
+			t.Fatalf("unbound rename apply/audit/version progression unexpected")
+		}
+		if !reflect.DeepEqual(before.Bindings, after.Bindings) || after.OutboundTags == nil {
+			t.Fatal("unbound rename changed bindings")
+		}
+		if got := routeGuardProbe(t, env.inboundPort, env.bob.UUID, env.echoPort, "bob-renamed"); got != "DIRECT-ECHO" {
+			t.Fatalf("unbound renamed Bob exit = %q, want DIRECT-ECHO", got)
+		}
+
+		// Bound credential/limit/remark/credential rotation stays online narrow (no reload).
+		var reloads int32
+		coreApplyApplyHook = func(version uint64, kind, target string) error {
+			if kind == "reload_config" {
+				atomic.AddInt32(&reloads, 1)
+			}
+			return nil
+		}
+		t.Cleanup(func() { coreApplyApplyHook = nil })
+		atomic.StoreInt64(&LastUpdate, 123)
+		before = routeGuardSnapshotNow(t)
+		var boundRow model.Client
+		if err := env.db.First(&boundRow, env.clientA.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		newUUID := "d2d2d2d2-d2d2-42d2-82d2-d2d2d2d2d211"
+		if _, err := env.cfg.Save("clients", "edit", routeGuardRotatePayload(t, boundRow, newUUID), "", "admin", "panel.example"); err != nil {
+			t.Fatalf("bound credential rotation should stay narrow: %v", err)
+		}
+		after = routeGuardSnapshotNow(t)
+		if reloads != 0 {
+			t.Fatalf("bound credential rotation triggered reload_config count=%d", reloads)
+		}
+		if after.LastUpdate == 123 || after.AuditCount != before.AuditCount+1 || after.ApplyVersion != before.ApplyVersion+1 || after.ApplyPending != 0 || after.ApplyApplied != after.ApplyVersion {
+			t.Fatalf("bound credential rotation apply/audit/version progression unexpected")
+		}
+		if !reflect.DeepEqual(before.Bindings, after.Bindings) || !reflect.DeepEqual(before.SubscriptionMember, after.SubscriptionMember) || !reflect.DeepEqual(before.Usage, after.Usage) {
+			t.Fatal("bound credential rotation changed binding/subscription/usage")
+		}
+		routeGuardAssertRejectedWithControls(t, env, boundRow.UUID,
+			routeGuardControl{UUID: newUUID, Marker: "EXIT-RG-A", Label: "rotated-a"},
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "rotated-b"},
+			routeGuardControl{UUID: env.bob.UUID, Marker: "DIRECT-ECHO", Label: "rotated-bob"},
+		)
+		// Enable toggle with same name/credential also stays narrow.
+		if err := env.db.First(&boundRow, env.clientA.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.cfg.Save("clients", "edit", routeGuardEnablePayload(t, boundRow, false), "", "admin", "panel.example"); err != nil {
+			t.Fatalf("bound disable should stay narrow: %v", err)
+		}
+		routeGuardAssertRejectedWithControls(t, env, newUUID,
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "disabled-b"},
+			routeGuardControl{UUID: env.bob.UUID, Marker: "DIRECT-ECHO", Label: "disabled-bob"},
+		)
+		if err := env.db.First(&boundRow, env.clientA.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.cfg.Save("clients", "edit", routeGuardEnablePayload(t, boundRow, true), "", "admin", "panel.example"); err != nil {
+			t.Fatalf("bound re-enable should stay narrow: %v", err)
+		}
+		if got := routeGuardProbe(t, env.inboundPort, newUUID, env.echoPort, "reenabled"); got != "EXIT-RG-A" {
+			t.Fatalf("re-enabled bound exit = %q, want EXIT-RG-A", got)
+		}
+		if reloads != 0 {
+			t.Fatalf("bound enable toggles triggered reload_config count=%d", reloads)
+		}
+		routeGuardAssertExits(t, env, newUUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+
+		// Unbound online delete remains narrow (no route reload).
+		var bobNow model.Client
+		if err := env.db.Where("name = ?", "rg-bob-renamed").First(&bobNow).Error; err != nil {
+			t.Fatal(err)
+		}
+		atomic.StoreInt64(&LastUpdate, 123)
+		before = routeGuardSnapshotNow(t)
+		if _, err := env.cfg.Save("clients", "del", json.RawMessage(fmt.Sprint(bobNow.Id)), "", "admin", "panel.example"); err != nil {
+			t.Fatalf("unbound delete should stay narrow: %v", err)
+		}
+		after = routeGuardSnapshotNow(t)
+		if after.LastUpdate == 123 || after.AuditCount != before.AuditCount+1 || after.ClientCount != before.ClientCount-1 || !reflect.DeepEqual(before.Bindings, after.Bindings) || after.ApplyPending != 0 || after.ApplyApplied != after.ApplyVersion {
+			t.Fatal("unbound delete apply/audit/business progression unexpected")
+		}
+		if reloads != 0 {
+			t.Fatalf("unbound delete triggered reload_config count=%d", reloads)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("unbound online delete replaced the running Box")
+		}
+		routeGuardAssertRejectedWithControls(t, env, bobNow.UUID,
+			routeGuardControl{UUID: newUUID, Marker: "EXIT-RG-A", Label: "after-bob-delete-a"},
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "after-bob-delete-b"},
+		)
+	})
+}
+
+func TestCoreApplyRouteGuardOnlineManagedDeletesRejected(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeGuardSetup(t)
+		prevLU := atomic.SwapInt64(&LastUpdate, 123)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
+		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+		boxBefore := corePtr.GetInstance()
+		bobLong := routeGuardOpenBobLongStream(t, env)
+
+		before := routeGuardSnapshotNow(t)
+		if _, err := env.cfg.Save("clients", "del", json.RawMessage(fmt.Sprint(env.clientA.Id)), "", "admin", "panel.example"); err != nil {
+			t.Fatalf("online managed single delete: %v", err)
+		}
+		after := routeGuardSnapshotNow(t)
+		if after.ClientCount != before.ClientCount-1 || after.BindingCount != before.BindingCount-1 || after.OutboundDigests["out-RG-001"] != "" || after.ApplyPending != 0 || after.ApplyApplied != after.ApplyVersion {
+			t.Fatalf("online managed single delete progression unexpected")
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("online managed delete replaced the running Box")
+		}
+		bobLong.exchange(t, "bob-long-after-delete")
+		routeGuardAssertRejectedWithControls(t, env, env.clientA.UUID,
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "after-del-b"},
+			routeGuardControl{UUID: env.bob.UUID, Marker: "DIRECT-ECHO", Label: "after-del-bob"},
+		)
+
+		// Mixed delbulk (managed + unbound) revokes only the listed targets.
+		ids, _ := json.Marshal([]uint{env.clientB.Id, env.bob.Id})
+		if _, err := env.cfg.Save("clients", "delbulk", ids, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("online mixed delbulk: %v", err)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("online mixed delbulk replaced the running Box")
+		}
+		clientApplyAssertEstablishedStreamClosed(t, bobLong, "bob-long-after-bulk-delete", "mixed delbulk bob stream")
+		routeGuardAssertRejectedWithControls(t, env, env.clientB.UUID)
+	})
+}
+
+func TestCoreApplyRouteGuardLifecycleBusyAndRollbackRelease(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeGuardSetup(t)
+		payload := routeGuardRenamePayload(t, env.clientA, "RG-001-during-lock")
+		boxBefore := corePtr.GetInstance()
+		bobLong := routeGuardOpenBobLongStream(t, env)
+
+		// A route write committed while lifecycleMu is held stays pending and
+		// drains hot once the lifecycle lock is free; the Box is not replaced.
+		lifecycleMu.Lock()
+		if _, err := env.cfg.Save("clients", "edit", payload, "", "admin", "panel.example"); err != nil {
+			lifecycleMu.Unlock()
+			t.Fatalf("rename while lifecycleMu occupied: %v", err)
+		}
+		lifecycleMu.Unlock()
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("lifecycle-busy rename replaced Box")
+		}
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("drain busy rename: %v", err)
+		}
+		bobLong.exchange(t, "bob-long-after-busy-rename")
+		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+
+		var currentA model.Client
+		if err := env.db.First(&currentA, env.clientA.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		payload = routeGuardRenamePayload(t, currentA, "RG-001-during-lock-2")
+
+		if err := env.cfg.SetMaintenance(true); err != nil {
+			t.Fatalf("maintenance on: %v", err)
+		}
+		before := routeGuardSnapshotNow(t)
+		var commitHookHit, commitHookSawUnlocked bool
+		injectedCommitErr := fmt.Errorf("injected route-guard commit failure")
+		coreApplyCommitHook = func(tx *gorm.DB) error {
+			commitHookHit = true
+			if lifecycleMu.TryLock() {
+				commitHookSawUnlocked = true
+				lifecycleMu.Unlock()
+			}
+			return injectedCommitErr
+		}
+		_, err := env.cfg.Save("clients", "edit", payload, "", "admin", "panel.example")
+		coreApplyCommitHook = nil
+		if err == nil {
+			t.Fatal("stopped-core managed rename committed despite commit hook failure")
+		}
+		if !errors.Is(err, injectedCommitErr) {
+			t.Fatalf("commit hook failure did not reach caller unchanged: %v", err)
+		}
+		if !commitHookHit || !commitHookSawUnlocked {
+			t.Fatalf("pre-commit hook evidence invalid: hit=%v sawUnlocked=%v", commitHookHit, commitHookSawUnlocked)
+		}
+		routeGuardRequireUnchanged(t, "commit failure rollback", before, routeGuardSnapshotNow(t))
+		if !lifecycleMu.TryLock() {
+			t.Fatal("lifecycle lock leaked after commit failure rollback")
+		}
+		lifecycleMu.Unlock()
+
+		before = routeGuardSnapshotNow(t)
+		var panicHookHit, panicHookSawUnlocked bool
+		coreApplyCommitHook = func(tx *gorm.DB) error {
+			panicHookHit = true
+			if lifecycleMu.TryLock() {
+				panicHookSawUnlocked = true
+				lifecycleMu.Unlock()
+			}
+			panic("route guard panic test")
+		}
+		func() {
+			defer func() {
+				if recovered := recover(); recovered == nil {
+					t.Fatal("expected panic from commit hook")
+				}
+			}()
+			_, _ = env.cfg.Save("clients", "edit", payload, "", "admin", "panel.example")
+		}()
+		coreApplyCommitHook = nil
+		if !panicHookHit || !panicHookSawUnlocked {
+			t.Fatalf("panic hook evidence invalid: hit=%v sawUnlocked=%v", panicHookHit, panicHookSawUnlocked)
+		}
+		routeGuardRequireUnchanged(t, "panic rollback", before, routeGuardSnapshotNow(t))
+		if !lifecycleMu.TryLock() {
+			t.Fatal("lifecycle lock leaked after panic rollback")
+		}
+		lifecycleMu.Unlock()
+
+		// Existing name conflict error remains and does not leave lock held.
+		before = routeGuardSnapshotNow(t)
+		conflict := routeGuardRenamePayload(t, currentA, "rg-bob")
+		if _, err := env.cfg.Save("clients", "edit", conflict, "", "admin", "panel.example"); err == nil {
+			t.Fatal("conflicting managed rename unexpectedly succeeded")
+		}
+		routeGuardRequireUnchanged(t, "name conflict rollback", before, routeGuardSnapshotNow(t))
+		if !lifecycleMu.TryLock() {
+			t.Fatal("lifecycle lock leaked after conflicting stopped-core save")
+		}
+		lifecycleMu.Unlock()
+
+		if err := env.cfg.SetMaintenance(false); err != nil {
+			t.Fatalf("maintenance off: %v", err)
+		}
+		boxBefore = corePtr.GetInstance()
+		bobLong = routeGuardOpenBobLongStream(t, env)
+		before = routeGuardSnapshotNow(t)
+		lifecycleMu.Lock()
+		if _, err := env.cfg.Save("clients", "del", json.RawMessage(fmt.Sprint(env.clientA.Id)), "", "admin", "panel.example"); err != nil {
+			lifecycleMu.Unlock()
+			t.Fatalf("delete while lifecycleMu occupied: %v", err)
+		}
+		lifecycleMu.Unlock()
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("drain busy delete: %v", err)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("lifecycle-busy delete replaced Box")
+		}
+		bobLong.exchange(t, "bob-long-after-busy-delete")
+		after := routeGuardSnapshotNow(t)
+		if after.ClientCount != before.ClientCount-1 || after.BindingCount != before.BindingCount-1 {
+			t.Fatal("lifecycle-busy delete did not complete after drain")
+		}
+		routeGuardAssertRejectedWithControls(t, env, env.clientA.UUID,
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "after-busy-delete-b"},
+			routeGuardControl{UUID: env.bob.UUID, Marker: "DIRECT-ECHO", Label: "after-busy-delete-bob"},
+		)
+	})
+}
+
+func TestCoreApplyRouteGuardStoppedMaintenanceRenameDeleteRecreate(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeGuardSetup(t)
+		prevLU := atomic.SwapInt64(&LastUpdate, 123)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
+		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+
+		if err := env.cfg.SetMaintenance(true); err != nil {
+			t.Fatalf("maintenance on: %v", err)
+		}
+		if corePtr.IsRunning() {
+			t.Fatal("core still running after maintenance on")
+		}
+		before := routeGuardSnapshotNow(t)
+		objs, err := env.cfg.Save("clients", "edit", routeGuardRenamePayload(t, env.clientA, "RG-001-maint"), "", "admin", "panel.example")
+		if err != nil {
+			t.Fatalf("stopped maintenance managed rename: %v", err)
+		}
+		if !routeGuardHasItem(objs, "outbounds") || !routeGuardHasItem(objs, "config") {
+			t.Fatalf("stopped managed rename response missing outbounds/config refresh: %v", objs)
+		}
+		after := routeGuardSnapshotNow(t)
+		if after.LastUpdate == 123 || after.AuditCount != before.AuditCount+1 || after.ApplyVersion != before.ApplyVersion+1 || after.ApplyPending == 0 || after.ApplyApplied >= after.ApplyVersion {
+			t.Fatalf("stopped managed rename audit/version/pending progression unexpected")
+		}
+		if !reflect.DeepEqual(before.Bindings, after.Bindings) || !reflect.DeepEqual(before.SubscriptionMember, after.SubscriptionMember) || !reflect.DeepEqual(before.Usage, after.Usage) {
+			t.Fatal("stopped managed rename changed binding/subscription/usage")
+		}
+		if corePtr.IsRunning() {
+			t.Fatal("maintenance save unexpectedly started core")
+		}
+		if stPending, lerr := loadCoreApplyStateTx(env.db, false); lerr != nil || len(stPending.Pending) == 0 || !stPending.Pending[len(stPending.Pending)-1].Req.ManagedRoutes {
+			t.Fatalf("stopped managed rename pending missing ManagedRoutes (err=%v pending=%d)", lerr, len(stPending.Pending))
+		}
+		var renamed model.Client
+		if err := env.db.First(&renamed, env.clientA.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if renamed.Name != "RG-001-maint" {
+			t.Fatalf("renamed client name = %q", renamed.Name)
+		}
+
+		// Mixed array editbulk while stopped: bound rename + unbound rename in
+		// one transaction must take the guard, set ReloadConfig and refresh hints.
+		mixedBatch, merr := json.Marshal([]json.RawMessage{
+			json.RawMessage(routeGuardRenamePayload(t, env.clientB, "RG-002-maint")),
+			json.RawMessage(routeGuardRenamePayload(t, env.bob, "rg-bob-maint")),
+		})
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		beforeMixed := routeGuardSnapshotNow(t)
+		objs, err = env.cfg.Save("clients", "editbulk", mixedBatch, "", "admin", "panel.example")
+		if err != nil {
+			t.Fatalf("stopped mixed editbulk managed rename: %v", err)
+		}
+		if !routeGuardHasItem(objs, "outbounds") || !routeGuardHasItem(objs, "config") {
+			t.Fatalf("stopped mixed editbulk response missing refresh hints: %v", objs)
+		}
+		afterMixed := routeGuardSnapshotNow(t)
+		if afterMixed.AuditCount != beforeMixed.AuditCount+1 || afterMixed.ApplyVersion != beforeMixed.ApplyVersion+1 || afterMixed.ApplyPending == 0 || !reflect.DeepEqual(beforeMixed.Bindings, afterMixed.Bindings) || !reflect.DeepEqual(beforeMixed.SubscriptionMember, afterMixed.SubscriptionMember) || !reflect.DeepEqual(beforeMixed.Usage, afterMixed.Usage) {
+			t.Fatal("stopped mixed editbulk progression/binding/subscription/usage unexpected")
+		}
+		if stMixed, lerr := loadCoreApplyStateTx(env.db, false); lerr != nil || len(stMixed.Pending) == 0 || !stMixed.Pending[len(stMixed.Pending)-1].Req.ManagedRoutes {
+			t.Fatalf("stopped mixed editbulk pending missing ManagedRoutes (err=%v pending=%d)", lerr, len(stMixed.Pending))
+		}
+		var renamedB model.Client
+		if err := env.db.First(&renamedB, env.clientB.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if renamedB.Name != "RG-002-maint" {
+			t.Fatalf("mixed editbulk renamed B name = %q", renamedB.Name)
+		}
+		var renamedBob model.Client
+		if err := env.db.First(&renamedBob, env.bob.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if renamedBob.Name != "rg-bob-maint" {
+			t.Fatalf("mixed editbulk renamed Bob name = %q", renamedBob.Name)
+		}
+		if err := env.cfg.SetMaintenance(false); err != nil {
+			t.Fatalf("maintenance off after rename: %v", err)
+		}
+		if !corePtr.IsRunning() {
+			t.Fatal("core not running after maintenance off")
+		}
+		state, err := loadCoreApplyStateTx(env.db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(state.Pending) != 0 || state.Applied != state.Version {
+			t.Fatalf("pending not cleared after maintenance start: version=%d applied=%d pending=%d", state.Version, state.Applied, len(state.Pending))
+		}
+		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+
+		// Stopped maintenance delete must commit a correct ReloadConfig and cleanup.
+		if err := env.cfg.SetMaintenance(true); err != nil {
+			t.Fatalf("maintenance on for delete: %v", err)
+		}
+		before = routeGuardSnapshotNow(t)
+		objs, err = env.cfg.Save("clients", "del", json.RawMessage(fmt.Sprint(env.clientA.Id)), "", "admin", "panel.example")
+		if err != nil {
+			t.Fatalf("stopped maintenance managed delete: %v", err)
+		}
+		if !routeGuardHasItem(objs, "outbounds") || !routeGuardHasItem(objs, "config") {
+			t.Fatalf("stopped managed delete response missing outbounds/config refresh: %v", objs)
+		}
+		after = routeGuardSnapshotNow(t)
+		if after.AuditCount != before.AuditCount+1 || after.ApplyVersion != before.ApplyVersion+1 || after.ApplyPending == 0 || after.ClientCount != before.ClientCount-1 || after.BindingCount != before.BindingCount-1 {
+			t.Fatalf("stopped managed delete business/version progression unexpected")
+		}
+		if after.OutboundDigests["out-RG-001"] != "" || len(after.SubscriptionMember) != len(before.SubscriptionMember)-1 {
+			t.Fatal("stopped managed delete did not cleanup outbound/subscription member")
+		}
+		for _, entry := range after.Usage {
+			_ = entry
+		}
+		if _, ok := after.Usage[env.clientA.Id]; ok {
+			t.Fatal("stopped managed delete did not cleanup client usage")
+		}
+		if _, ok := after.Bindings[env.clientA.Id]; ok {
+			t.Fatal("stopped managed delete retained binding")
+		}
+		if stDel, lerr := loadCoreApplyStateTx(env.db, false); lerr != nil || len(stDel.Pending) == 0 || !stDel.Pending[len(stDel.Pending)-1].Req.ManagedRoutes {
+			t.Fatalf("stopped managed delete pending missing ManagedRoutes (err=%v pending=%d)", lerr, len(stDel.Pending))
+		}
+
+		if err := env.cfg.SetMaintenance(false); err != nil {
+			t.Fatalf("maintenance off after delete: %v", err)
+		}
+		routeGuardAssertRejectedWithControls(t, env, env.clientA.UUID,
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "after-del-b"},
+			routeGuardControl{UUID: env.bob.UUID, Marker: "DIRECT-ECHO", Label: "after-del-bob"},
+		)
+
+		// Recreate same name online: new UUID is unbound, must not inherit old A exit.
+		newUUID := "e3e3e3e3-e3e3-43e3-83e3-e3e3e3e3e311"
+		recreate := map[string]any{
+			"name": "RG-001-maint", "enable": true, "remark": "recreated", "uuid": newUUID,
+			"config":   map[string]any{"vless": map[string]any{"name": "RG-001-maint", "uuid": newUUID, "flow": ""}},
+			"inbounds": []uint{env.inbound.Id}, "links": []map[string]string{},
+		}
+		data, err := json.Marshal(recreate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		atomic.StoreInt64(&LastUpdate, 123)
+		before = routeGuardSnapshotNow(t)
+		if _, err := env.cfg.Save("clients", "new", data, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("recreate same-name client online: %v", err)
+		}
+		after = routeGuardSnapshotNow(t)
+		if after.LastUpdate == 123 || after.AuditCount != before.AuditCount+1 || after.ApplyVersion != before.ApplyVersion+1 || after.ClientCount != before.ClientCount+1 || !reflect.DeepEqual(before.Bindings, after.Bindings) || after.ApplyPending != 0 || after.ApplyApplied != after.ApplyVersion {
+			t.Fatal("same-name recreate online progression unexpected")
+		}
+		routeGuardAssertRejectedWithControls(t, env, env.clientA.UUID,
+			routeGuardControl{UUID: newUUID, Marker: "DIRECT-ECHO", Label: "recreated-same-name"},
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "recreate-b"},
+			routeGuardControl{UUID: env.bob.UUID, Marker: "DIRECT-ECHO", Label: "recreate-bob"},
+		)
+	})
+}
+
 func TestCoreApplyRouteGuardStoppedNonMaintenanceAutoStarts(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		env := routeGuardSetup(t)

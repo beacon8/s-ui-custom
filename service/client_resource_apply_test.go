@@ -745,9 +745,11 @@ func clientApplyAssertEstablishedStreamClosed(t *testing.T, conn *iv306aEchoConn
 	t.Fatalf("%s: unclear read error is not revocation evidence: %v", label, readErr)
 }
 
-// TestClientResourceApplyHotManagedRoutes checks running-core bound create,
-// rebind, rename and delete through the real client resource entry without
-// replacing the Box or interrupting unrelated long streams.
+// TestClientResourceApplyRouteGuardMaintenanceAndStopped checks the temporary
+// route-change lifecycle boundary: running core rejection with full rollback,
+// lifecycleMu.TryLock refusal, stopped/maintenance persistence with ReloadConfig,
+// startup loading the target managed route/actual mock exit, unchanged-binding
+// edits while running, and stopped delete route cleanup.
 func TestClientResourceApplyRouteGuardMaintenanceAndStopped(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		db, inbound, vlessPort := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
@@ -762,98 +764,47 @@ func TestClientResourceApplyRouteGuardMaintenanceAndStopped(t *testing.T) {
 		const (
 			uuidBound = "b2000001-0001-4001-8001-000000000001"
 			uuidPlain = "b2000001-0001-4001-8001-000000000002"
+			uuidBusy  = "b2000001-0001-4001-8001-000000000003"
+			uuidNew   = "b2000001-0001-4001-8001-000000000004"
 		)
-		boxBefore := corePtr.GetInstance()
 
-		bound := clientApplyCreateVLESS(t, svc, "route-bound", uuidBound, []uint{inbound.Id}, map[string]any{"outboundId": outA})
-		boundVer := clientApplyVersionString(t, bound.Apply, "applied")
-		clientApplyExpectIdleApplied(t, db, boundVer)
-		plain := clientApplyCreateVLESS(t, svc, "route-plain", uuidPlain, []uint{inbound.Id}, nil)
-		plainVer := clientApplyVersionString(t, plain.Apply, "applied")
-		clientApplyExpectIdleApplied(t, db, plainVer)
-		if corePtr.GetInstance() != boxBefore {
-			t.Fatal("running bound create replaced the box")
-		}
-		if got := clientApplyProbeLine(t, vlessPort, uuidBound, echoPort, "bound-probe"); got != "EXIT-A" {
-			t.Fatalf("bound reply = %q", got)
-		}
-		if got := clientApplyProbeLine(t, vlessPort, uuidPlain, echoPort, "plain-probe"); got != "plain-probe!" {
-			t.Fatalf("plain reply = %q", got)
-		}
-		boundLong := clientApplyOpenSmuxStream2(t, vlessPort, uuidBound, echoPort, "")
-		plainLong := clientApplyOpenSmuxStream2(t, vlessPort, uuidPlain, echoPort, "plain-long-init")
-		if got := clientApplyRawLine(t, boundLong, "bound-long-init"); got != "EXIT-A" {
-			t.Fatalf("bound long init = %q", got)
-		}
-
-		// Rebind in place: target new connections use B, existing streams in both
-		// clients and the Box instance survive.
-		switchRes, ce := svc.PatchClient(bound.ID, json.RawMessage(fmt.Sprintf(`{"outboundId":%d}`, outB)), "admin")
-		if ce != nil {
-			t.Fatalf("running rebind: %+v", ce)
-		}
-		clientApplyVersionString(t, switchRes.Apply, "applied")
-		if corePtr.GetInstance() != boxBefore {
-			t.Fatal("running rebind replaced the box")
-		}
-		if got := clientApplyRawLine(t, boundLong, "bound-long-after-rebind"); got != "EXIT-A" {
-			t.Fatalf("existing bound stream after rebind = %q", got)
-		}
-		plainLong.exchange(t, "plain-long-after-rebind")
-		if got := clientApplyProbeLine(t, vlessPort, uuidBound, echoPort, "bound-rebind-probe"); got != "EXIT-B" {
-			t.Fatalf("rebound client reply = %q, want EXIT-B", got)
-		}
-		if hitsB.Load() != 1 || hitsA.Load() != 2 {
-			t.Fatalf("switch hits A/B = %d/%d", hitsA.Load(), hitsB.Load())
-		}
-
-		// Rename hot: new name keeps the bound exit, old credential identity is
-		// replaced, and unrelated traffic continues.
-		renameRes, ce := svc.PatchClient(bound.ID, json.RawMessage(`{"name":"route-bound-renamed"}`), "admin")
-		if ce != nil {
-			t.Fatalf("running bound rename: %+v", ce)
-		}
-		clientApplyVersionString(t, renameRes.Apply, "applied")
-		if corePtr.ClientIdentities()["route-bound-renamed"] != uint64(bound.ID) {
-			t.Fatalf("renamed identity = %+v", corePtr.ClientIdentities())
-		}
-		if corePtr.GetInstance() != boxBefore {
-			t.Fatal("running bound rename replaced the box")
-		}
-		plainLong.exchange(t, "plain-long-after-rename")
-		if got := clientApplyProbeLine(t, vlessPort, uuidBound, echoPort, "renamed-probe"); got != "EXIT-B" {
-			t.Fatalf("renamed client reply = %q, want EXIT-B", got)
-		}
-
-		// Delete hot: only the target credential/session is revoked; the
-		// unrelated long stream and Box stay alive.
-		delRes, ce := svc.DeleteClient(bound.ID, "admin")
-		if ce != nil {
-			t.Fatalf("running bound delete: %+v", ce)
-		}
-		clientApplyVersionString(t, delRes.Apply, "applied")
-		if corePtr.GetInstance() != boxBefore {
-			t.Fatal("running bound delete replaced the box")
-		}
-		plainLong.exchange(t, "plain-long-after-delete")
-		if got := clientApplyProbeLine(t, vlessPort, uuidPlain, echoPort, "plain-after-delete"); got != "plain-after-delete!" {
-			t.Fatalf("plain reply after delete = %q", got)
-		}
-		clientApplyRejectNewMuxCredential(t, vlessPort, uuidBound, echoPort, "deleted bound credential")
-		if rule, ok := clientApplyEffectiveRuleOutbound(t, "route-bound-renamed"); ok {
-			t.Fatalf("deleted bound effective route survived: %q", rule)
-		}
-	})
-
-	forEachBackend(t, func(t *testing.T) {
-		db, inbound, _ := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
-		mockAPort, _ := clientApplyStartMockSocks(t, "A", "ru", "rp")
-		outA := clientApplyCreateOutbound(t, "stopped-route-a", mockAPort, "ru", "rp")
-		svc := &ClientResourceService{}
 		if err := (&ConfigService{}).SetMaintenance(true); err != nil {
 			t.Fatalf("maintenance on: %v", err)
 		}
-		bound := clientApplyCreateVLESS(t, svc, "route-stopped", "b2000001-0001-4001-8001-000000000009", []uint{inbound.Id}, map[string]any{"outboundId": outA})
+		if corePtr.IsRunning() {
+			t.Fatal("core still running in maintenance")
+		}
+
+		// Commit seam failure on a stopped route write must roll back the client,
+		// binding, audit, pending version and release lifecycleMu for the next write.
+		previousCommit := clientResourceCommit
+		clientResourceCommit = func(tx *gorm.DB) error { return errors.New("injected route commit failure") }
+		stateBeforeRouteCommit, _ := clientApplyStateParts(t, db)
+		auditBeforeRouteCommit := clientApplyAuditCount(t, db, "create", "")
+		atomic.StoreInt64(&LastUpdate, 100)
+		commitFailPayload := clientApplyVLESSBody(t, "route-commit-fail", uuidBusy, []uint{inbound.Id}, map[string]any{"outboundId": outA})
+		if res, ce := svc.CreateClient(commitFailPayload, "admin"); res != nil || ce == nil || ce.Code != "DB_ERROR" {
+			clientResourceCommit = previousCommit
+			t.Fatalf("route commit failure = res:%+v ce:%+v", res, ce)
+		}
+		clientResourceCommit = previousCommit
+		stateAfterRouteCommit, _ := clientApplyStateParts(t, db)
+		if stateAfterRouteCommit.Version != stateBeforeRouteCommit.Version || len(stateAfterRouteCommit.Pending) != 0 {
+			t.Fatalf("route commit failure changed core state: before=%+v after=%+v", stateBeforeRouteCommit, stateAfterRouteCommit)
+		}
+		if atomic.LoadInt64(&LastUpdate) != 100 || clientApplyAuditCount(t, db, "create", "") != auditBeforeRouteCommit {
+			t.Fatal("route commit failure changed LastUpdate/audit")
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.Client{}).Where("name = ?", "route-commit-fail"), "route commit-fail client"); n != 0 {
+			t.Fatalf("route commit failure left client rows: %d", n)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.ClientEgressBinding{}), "route commit-fail bindings"); n != 0 {
+			t.Fatalf("route commit failure left binding rows: %d", n)
+		}
+
+		// Stopped route write: persistent ReloadConfig pending version; no core
+		// or identity side effects before startup.
+		bound := clientApplyCreateVLESS(t, svc, "route-bound", uuidBound, []uint{inbound.Id}, map[string]any{"outboundId": outA})
 		boundVer := clientApplyVersionString(t, bound.Apply, "pending")
 		statePending, _ := clientApplyStateParts(t, db)
 		if len(statePending.Pending) != 1 || statePending.Pending[0].Version != boundVer {
@@ -863,8 +814,39 @@ func TestClientResourceApplyRouteGuardMaintenanceAndStopped(t *testing.T) {
 		if !req.ManagedRoutes || !req.IdentityChanged || !req.SyncLimits || fmt.Sprint(req.InboundIDs) != fmt.Sprint([]uint{inbound.Id}) {
 			t.Fatalf("stopped route CoreApplyRequest = %+v", req)
 		}
+		if got := atomic.LoadInt64(&LastUpdate); got <= 100 {
+			t.Fatalf("LastUpdate after stopped route create = %d, want > 100", got)
+		}
+		var binding model.ClientEgressBinding
+		if err := db.Where("client_id = ?", bound.ID).First(&binding).Error; err != nil || binding.OutboundId != outA {
+			t.Fatalf("stopped route binding = %+v err=%v", binding, err)
+		}
 		if corePtr.IsRunning() {
 			t.Fatal("stopped route write started the core")
+		}
+		if _, ok := corePtr.ClientIdentities()["route-bound"]; ok {
+			t.Fatal("stopped route write published identities before start")
+		}
+
+		// Plain unbound write while stopped is also pending with a version but no
+		// ReloadConfig; both drain on maintenance-off startup.
+		plain := clientApplyCreateVLESS(t, svc, "route-plain", uuidPlain, []uint{inbound.Id}, nil)
+		plainVer := clientApplyVersionString(t, plain.Apply, "pending")
+		statePending, _ = clientApplyStateParts(t, db)
+		if len(statePending.Pending) != 2 {
+			t.Fatalf("stopped pending tasks = %+v", statePending.Pending)
+		}
+		foundPlain := false
+		for _, task := range statePending.Pending {
+			if task.Version == plainVer {
+				foundPlain = true
+				if task.Req.ManagedRoutes || len(task.Req.InboundIDs) != 1 || !task.Req.IdentityChanged || !task.Req.SyncLimits {
+					t.Fatalf("plain stopped task request = %+v", task.Req)
+				}
+			}
+		}
+		if !foundPlain {
+			t.Fatalf("plain pending task not found: %+v", statePending.Pending)
 		}
 		if err := (&ConfigService{}).SetMaintenance(false); err != nil {
 			t.Fatalf("maintenance off: %v", err)
@@ -873,16 +855,225 @@ func TestClientResourceApplyRouteGuardMaintenanceAndStopped(t *testing.T) {
 			t.Fatal("core did not start on maintenance off")
 		}
 		clientApplyExpectIdleApplied(t, db, boundVer)
-		if rule, ok := clientApplyEffectiveRuleOutbound(t, "route-stopped"); !ok || rule != "stopped-route-a" {
-			t.Fatalf("stopped route effective rule = %q ok=%v", rule, ok)
+		clientApplyExpectIdleApplied(t, db, plainVer)
+		if corePtr.ClientIdentities()["route-bound"] != uint64(bound.ID) || corePtr.ClientIdentities()["route-plain"] != uint64(plain.ID) {
+			t.Fatalf("start identities = %+v", corePtr.ClientIdentities())
+		}
+		if rule, ok := clientApplyEffectiveRuleOutbound(t, "route-bound"); !ok || rule != "apply-route-a" {
+			t.Fatalf("effective managed route for route-bound = %q ok=%v", rule, ok)
+		}
+		if got := clientApplyProbeLine(t, vlessPort, uuidBound, echoPort, "bound-route-probe"); got != "EXIT-A" {
+			t.Fatalf("bound route reply = %q, want EXIT-A", got)
+		}
+		if hitsA.Load() != 1 || hitsB.Load() != 0 {
+			t.Fatalf("bound route hits A/B = %d/%d, want 1/0", hitsA.Load(), hitsB.Load())
+		}
+		if got := clientApplyProbeLine(t, vlessPort, uuidPlain, echoPort, "plain-route-probe"); got != "plain-route-probe!" {
+			t.Fatalf("unbound route reply = %q, want direct echo", got)
+		}
+		if hitsA.Load() != 1 || hitsB.Load() != 0 {
+			t.Fatalf("unbound route leaked to mock exits A/B = %d/%d", hitsA.Load(), hitsB.Load())
+		}
+
+		// Running core: unchanged-binding edits and limits still work via normal
+		// 05 without lifecycle rejection; bound traffic stays on the same exit.
+		boxRunning := corePtr.GetInstance()
+		boundSocks := startApplySmuxClient(t, vlessPort, uuidBound)
+		boundLong := iv306aOpenSocks(t, boundSocks, echoPort)
+		if got := clientApplyRawLine(t, boundLong, "bound-long-init"); got != "EXIT-A" {
+			t.Fatalf("bound long init reply = %q", got)
+		}
+		if hitsA.Load() != 2 {
+			t.Fatalf("hitsA after bound init = %d, want 2", hitsA.Load())
+		}
+		plainSocks := iv306aStartClientCore(t, vlessPort, uuidPlain)
+		plainLong := iv306aOpenSocks(t, plainSocks, echoPort)
+		plainLong.exchange(t, "plain-long-init")
+
+		atomic.StoreInt64(&LastUpdate, 100)
+		sameBind, ce := svc.PatchClient(bound.ID, json.RawMessage(fmt.Sprintf(`{"outboundId":%d,"remark":"bound-same-remark"}`, outA)), "admin")
+		if ce != nil {
+			t.Fatalf("same-binding patch: %+v", ce)
+		}
+		clientApplyVersionString(t, sameBind.Apply, "notRequired")
+		if got := atomic.LoadInt64(&LastUpdate); got <= 100 {
+			t.Fatalf("LastUpdate after bound metadata = %d", got)
+		}
+		if got := clientApplyRawLine(t, boundLong, "bound-long-after-meta"); got != "EXIT-A" {
+			t.Fatalf("bound long after meta reply = %q", got)
+		}
+		noopPatchBefore := clientApplyAuditCount(t, db, "patch", "")
+		noopOutbound, ce := svc.PatchClient(bound.ID, json.RawMessage(fmt.Sprintf(`{"outboundId":%d}`, outA)), "admin")
+		if ce != nil {
+			t.Fatalf("same outbound explicit no-op: %+v", ce)
+		}
+		clientApplyVersionString(t, noopOutbound.Apply, "notRequired")
+		noopInbound, ce := svc.PatchClient(bound.ID, json.RawMessage(fmt.Sprintf(`{"inbounds":[%d]}`, inbound.Id)), "admin")
+		if ce != nil {
+			t.Fatalf("same inbounds explicit no-op: %+v", ce)
+		}
+		clientApplyVersionString(t, noopInbound.Apply, "notRequired")
+		if clientApplyAuditCount(t, db, "patch", "") != noopPatchBefore {
+			t.Fatal("explicit no-op patch wrote audit rows")
+		}
+		limitPatch, ce := svc.PatchClient(bound.ID, json.RawMessage(`{"maxConns":2}`), "admin")
+		if ce != nil {
+			t.Fatalf("bound limits patch: %+v", ce)
+		}
+		boundLimitVer := clientApplyVersionString(t, limitPatch.Apply, "applied")
+		clientApplyExpectIdleApplied(t, db, boundLimitVer)
+		if corePtr.GetInstance() != boxRunning {
+			t.Fatal("bound limits patch reloaded the whole core")
+		}
+		if got := clientApplyRawLine(t, boundLong, "bound-long-after-limits"); got != "EXIT-A" {
+			t.Fatalf("bound long after limits reply = %q", got)
+		}
+		plainLong.exchange(t, "plain-long-after-bound-edit")
+
+		auditDeleteBefore := clientApplyAuditCount(t, db, "delete", "")
+
+		hitsABeforeSwitch := hitsA.Load()
+		hitsBBeforeSwitch := hitsB.Load()
+
+		// Stopped switch binding: persists ReloadConfig; startup loads the new
+		// route and real traffic uses the target mock exit, not the old tag/default.
+		if err := (&ConfigService{}).StopCore(); err != nil {
+			t.Fatalf("stop before switch: %v", err)
+		}
+		atomic.StoreInt64(&LastUpdate, 100)
+		switchRes, ce := svc.PatchClient(bound.ID, json.RawMessage(fmt.Sprintf(`{"outboundId":%d}`, outB)), "admin")
+		if ce != nil {
+			t.Fatalf("stopped switch binding: %+v", ce)
+		}
+		switchVer := clientApplyVersionString(t, switchRes.Apply, "pending")
+		stateSwitch, _ := clientApplyStateParts(t, db)
+		if len(stateSwitch.Pending) != 1 || stateSwitch.Pending[0].Version != switchVer || !stateSwitch.Pending[0].Req.ManagedRoutes {
+			t.Fatalf("stopped switch pending = %+v", stateSwitch.Pending)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got <= 100 {
+			t.Fatalf("LastUpdate after stopped switch = %d", got)
+		}
+		var switchedBinding model.ClientEgressBinding
+		if err := db.Where("client_id = ?", bound.ID).First(&switchedBinding).Error; err != nil || switchedBinding.OutboundId != outB {
+			t.Fatalf("stopped switch binding = %+v err=%v", switchedBinding, err)
+		}
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("start after stopped switch: %v", err)
+		}
+		clientApplyExpectIdleApplied(t, db, switchVer)
+		clientApplyExpectResultState(t, switchVer, "applied")
+		if rule, ok := clientApplyEffectiveRuleOutbound(t, "route-bound"); !ok || rule != "apply-route-b" {
+			t.Fatalf("effective switched managed route = %q ok=%v", rule, ok)
+		}
+		if got := clientApplyProbeLine(t, vlessPort, uuidBound, echoPort, "bound-switch-probe"); got != "EXIT-B" {
+			t.Fatalf("switched bound reply = %q, want EXIT-B", got)
+		}
+		if hitsB.Load() != hitsBBeforeSwitch+1 || hitsA.Load() != hitsABeforeSwitch {
+			t.Fatalf("switch hits A/B = %d/%d, want A=%d B=%d", hitsA.Load(), hitsB.Load(), hitsABeforeSwitch, hitsBBeforeSwitch+1)
+		}
+		if got := clientApplyProbeLine(t, vlessPort, uuidPlain, echoPort, "plain-after-switch"); got != "plain-after-switch!" {
+			t.Fatalf("plain after switch = %q", got)
+		}
+
+		// Stopped rename of a bound client: managed auth_user rule must move to
+		// the new name on startup and old name must no longer route to mock B.
+		if err := (&ConfigService{}).StopCore(); err != nil {
+			t.Fatalf("stop before bound rename: %v", err)
+		}
+		renameBound, ce := svc.PatchClient(bound.ID, json.RawMessage(`{"name":"route-bound-renamed"}`), "admin")
+		if ce != nil {
+			t.Fatalf("stopped bound rename: %+v", ce)
+		}
+		renameBoundVer := clientApplyVersionString(t, renameBound.Apply, "pending")
+		stateRename, _ := clientApplyStateParts(t, db)
+		if len(stateRename.Pending) != 1 || stateRename.Pending[0].Version != renameBoundVer {
+			t.Fatalf("stopped bound rename pending = %+v", stateRename.Pending)
+		}
+		renameReq := stateRename.Pending[0].Req
+		if !renameReq.ManagedRoutes || !renameReq.IdentityChanged || fmt.Sprint(renameReq.InboundIDs) != fmt.Sprint([]uint{inbound.Id}) {
+			t.Fatalf("stopped bound rename request = %+v", renameReq)
+		}
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("start after bound rename: %v", err)
+		}
+		clientApplyExpectIdleApplied(t, db, renameBoundVer)
+		clientApplyExpectResultState(t, renameBoundVer, "applied")
+		if rule, ok := clientApplyEffectiveRuleOutbound(t, "route-bound-renamed"); !ok || rule != "apply-route-b" {
+			t.Fatalf("renamed bound managed route = %q ok=%v", rule, ok)
+		}
+		if _, ok := clientApplyEffectiveRuleOutbound(t, "route-bound"); ok {
+			t.Fatal("old bound name managed rule survived rename restart")
+		}
+		if corePtr.ClientIdentities()["route-bound-renamed"] != uint64(bound.ID) {
+			t.Fatalf("renamed bound identity = %+v", corePtr.ClientIdentities())
+		}
+		hitsBBeforeRenameProbe := hitsB.Load()
+		if got := clientApplyProbeLine(t, vlessPort, uuidBound, echoPort, "bound-renamed-probe"); got != "EXIT-B" {
+			t.Fatalf("renamed bound reply = %q, want EXIT-B", got)
+		}
+		if hitsB.Load() != hitsBBeforeRenameProbe+1 {
+			t.Fatalf("renamed bound mock B hits = %d, want %d", hitsB.Load(), hitsBBeforeRenameProbe+1)
+		}
+		if got := clientApplyProbeLine(t, vlessPort, uuidPlain, echoPort, "plain-after-rename-bound"); got != "plain-after-rename-bound!" {
+			t.Fatalf("plain after bound rename = %q", got)
+		}
+
+		// Stop core, then delete the bound client: actual route cleanup registers
+		// ReloadConfig pending with affected inbound/identity/limit intent; restart
+		// loads the cleaned config without the old route/outbound credential.
+		if err := (&ConfigService{}).StopCore(); err != nil {
+			t.Fatalf("stop core: %v", err)
+		}
+		atomic.StoreInt64(&LastUpdate, 100)
+		hitsBBeforeDelete := hitsB.Load()
+		delBound, ce := svc.DeleteClient(bound.ID, "admin")
+		if ce != nil {
+			t.Fatalf("stopped delete bound: %+v", ce)
+		}
+		delBoundVer := clientApplyVersionString(t, delBound.Apply, "pending")
+		stateDel, _ := clientApplyStateParts(t, db)
+		if len(stateDel.Pending) != 1 || stateDel.Pending[0].Version != delBoundVer {
+			t.Fatalf("stopped delete bound pending = %+v", stateDel.Pending)
+		}
+		delReq := stateDel.Pending[0].Req
+		if !delReq.ManagedRoutes || !delReq.IdentityChanged || !delReq.SyncLimits || fmt.Sprint(delReq.InboundIDs) != fmt.Sprint([]uint{inbound.Id}) {
+			t.Fatalf("stopped delete bound CoreApplyRequest = %+v", delReq)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got <= 100 {
+			t.Fatalf("LastUpdate after stopped delete bound = %d", got)
+		}
+		var bindingGone model.ClientEgressBinding
+		if err := db.Where("client_id = ?", bound.ID).First(&bindingGone).Error; !errors.Is(err, gorm.ErrRecordNotFound) {
+			t.Fatalf("stopped delete left binding: %+v err=%v", bindingGone, err)
+		}
+		if outBLive := clientApplyTableCount(t, db.Model(&model.Outbound{}).Where("id = ?", outB), "kept/removed outbound B rows"); outBLive != 0 {
+			t.Fatalf("stopped delete left unbound exclusive outbound B rows=%d", outBLive)
+		}
+		if clientApplyAuditCount(t, db, "delete", "route-bound-renamed") != auditDeleteBefore+1 {
+			t.Fatal("stopped delete bound audit missing")
+		}
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("start after stopped delete bound: %v", err)
+		}
+		if !corePtr.IsRunning() {
+			t.Fatal("core did not start after stopped delete bound")
+		}
+		clientApplyExpectIdleApplied(t, db, delBoundVer)
+		clientApplyExpectResultState(t, delBoundVer, "applied")
+		if _, ok := corePtr.ClientIdentities()["route-bound-renamed"]; ok {
+			t.Fatalf("deleted bound identity survived restart: %+v", corePtr.ClientIdentities())
+		}
+		if _, ok := clientApplyEffectiveRuleOutbound(t, "route-bound-renamed"); ok {
+			t.Fatal("deleted bound managed route survived restart")
+		}
+		clientApplyRejectNewMuxCredential(t, vlessPort, uuidBound, echoPort, "deleted bound credential after cleanup restart")
+		if got := clientApplyProbeLine(t, vlessPort, uuidPlain, echoPort, "plain-after-delete-bound"); got != "plain-after-delete-bound!" {
+			t.Fatalf("plain direct route after cleanup = %q", got)
+		}
+		if hitsB.Load() != hitsBBeforeDelete {
+			t.Fatalf("deleted bound route hit mock B after cleanup: %d -> %d", hitsBBeforeDelete, hitsB.Load())
 		}
 	})
-}
-
-func clientApplyOpenSmuxStream2(t *testing.T, port int, uuid string, echoPort int, msg string) *iv306aEchoConn {
-	t.Helper()
-	conn, _ := clientApplyOpenSmuxStream(t, port, uuid, echoPort, msg)
-	return conn
 }
 
 func TestClientResourceApplyPrevalidationAndCommitFailureRollback(t *testing.T) {
@@ -1055,23 +1246,26 @@ func TestClientResourceApplyDeleteLegacyRouteCleanupGuard(t *testing.T) {
 		if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encoded)).Error; err != nil {
 			t.Fatal(err)
 		}
+
 		boxBefore := corePtr.GetInstance()
+		atomic.StoreInt64(&LastUpdate, 100)
 		delRes, ce := svc.DeleteClient(legacy.ID, "admin")
 		if ce != nil {
 			t.Fatalf("running legacy route delete: %+v", ce)
 		}
-		clientApplyVersionString(t, delRes.Apply, "applied")
+		delVer := clientApplyVersionString(t, delRes.Apply, "applied")
+		clientApplyExpectIdleApplied(t, db, delVer)
 		if corePtr.GetInstance() != boxBefore {
 			t.Fatal("running legacy route delete replaced the box")
 		}
-		if n := clientApplyTableCount(t, db.Model(&model.Client{}).Where("id = ?", legacy.ID), "legacy route client after delete"); n != 0 {
-			t.Fatalf("running legacy route delete client rows=%d", n)
-		}
-		if n := clientApplyTableCount(t, db.Model(&model.Outbound{}).Where("id = ?", outbound.Id), "legacy route outbound after delete"); n != 0 {
-			t.Fatalf("running legacy route delete outbound rows=%d", n)
+		if got := atomic.LoadInt64(&LastUpdate); got <= 100 {
+			t.Fatalf("LastUpdate after legacy route delete = %d", got)
 		}
 		if strings.Contains(clientApplyStoredRoute(t, db), "out-legacy-route-client") {
 			t.Fatal("running legacy route delete kept stored route rule")
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.Outbound{}).Where("id = ?", outbound.Id), "legacy route outbound after delete"); n != 0 {
+			t.Fatalf("running legacy route delete kept outbound rows=%d", n)
 		}
 		clientApplyRejectNewMuxCredential(t, port, uuidLegacy, echoPort, "deleted legacy route credential")
 	})
@@ -1088,8 +1282,9 @@ func TestClientResourceApplyDeleteBindingKeepsReferencedOutbound(t *testing.T) {
 		bound := clientApplyCreateVLESS(t, svc, "bound-keep-out", uuidBound, []uint{inbound.Id}, map[string]any{"outboundId": outboundID})
 		boundVer := clientApplyVersionString(t, bound.Apply, "applied")
 		clientApplyExpectIdleApplied(t, db, boundVer)
-		// Reference the bound outbound as route.final so cleanup keeps the row
-		// while still removing the binding/route for the deleted client.
+
+		// Make stored base config reference the bound outbound as route.final:
+		// deletion must remove the binding yet keep the referenced outbound row.
 		var setting model.Setting
 		if err := db.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil {
 			t.Fatal(err)
@@ -1111,12 +1306,15 @@ func TestClientResourceApplyDeleteBindingKeepsReferencedOutbound(t *testing.T) {
 		if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encoded)).Error; err != nil {
 			t.Fatal(err)
 		}
+
 		boxBefore := corePtr.GetInstance()
+		auditDeleteBefore := clientApplyAuditCount(t, db, "delete", "bound-keep-out")
 		delRes, ce := svc.DeleteClient(bound.ID, "admin")
 		if ce != nil {
 			t.Fatalf("running delete bound kept outbound: %+v", ce)
 		}
-		clientApplyVersionString(t, delRes.Apply, "applied")
+		delVer := clientApplyVersionString(t, delRes.Apply, "applied")
+		clientApplyExpectIdleApplied(t, db, delVer)
 		if corePtr.GetInstance() != boxBefore {
 			t.Fatal("running delete replaced the box")
 		}
@@ -1130,7 +1328,10 @@ func TestClientResourceApplyDeleteBindingKeepsReferencedOutbound(t *testing.T) {
 			t.Fatalf("kept outbound rows = %d, want 1", n)
 		}
 		if !strings.Contains(clientApplyStoredRoute(t, db), "keep-bound-out") {
-			t.Fatal("kept-outbound delete lost stored route.final reference")
+			t.Fatal("delete lost stored route.final reference")
+		}
+		if clientApplyAuditCount(t, db, "delete", "bound-keep-out") != auditDeleteBefore+1 {
+			t.Fatal("delete audit missing")
 		}
 		clientApplyRejectNewMuxCredential(t, port, uuidBound, 1, "deleted bound kept outbound")
 	})

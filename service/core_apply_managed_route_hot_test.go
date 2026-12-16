@@ -3,49 +3,232 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database/model"
 )
 
+func hotRouteOpenStream(t *testing.T, env *routeOutboundEnv, uuid string) *iv306aEchoConn {
+	t.Helper()
+	socksPort := startApplySmuxClient(t, env.inboundPort, uuid)
+	conn := iv306aOpenSocks(t, socksPort, env.echoPort)
+	t.Cleanup(func() { _ = conn.conn.Close() })
+	return conn
+}
+
+func hotRouteExchangeBytes(t *testing.T, conn *iv306aEchoConn, msg string) (int, int, string) {
+	t.Helper()
+	request := msg + "\n"
+	if _, err := conn.conn.Write([]byte(request)); err != nil {
+		t.Fatalf("hot exchange write %q: %v", msg, err)
+	}
+	line, err := conn.r.ReadString('\n')
+	if err != nil {
+		t.Fatalf("hot exchange read %q: %v", msg, err)
+	}
+	return len(request), len(line), strings.TrimSpace(line)
+}
+
+type hotRouteTraffic struct {
+	users map[uint64][2]int64
+	tags  map[string][2]int64
+}
+
+func newHotRouteTraffic() *hotRouteTraffic {
+	return &hotRouteTraffic{users: map[uint64][2]int64{}, tags: map[string][2]int64{}}
+}
+
+func (h *hotRouteTraffic) add(t *testing.T, conn *iv306aEchoConn, clientID uint64, outboundTag, msg string) string {
+	t.Helper()
+	up, down, line := hotRouteExchangeBytes(t, conn, msg)
+	u := h.users[clientID]
+	u[0] += int64(up)
+	u[1] += int64(down)
+	h.users[clientID] = u
+	o := h.tags[outboundTag]
+	o[0] += int64(up)
+	o[1] += int64(down)
+	h.tags[outboundTag] = o
+	return line
+}
+
+func hotRouteBatchUserSum(batch core.TrafficBatch, id uint64) (int64, int64) {
+	var up, down int64
+	for _, entry := range batch.Users {
+		if entry.ClientID == id {
+			up += entry.Up
+			down += entry.Down
+		}
+	}
+	return up, down
+}
+
+func hotRouteBatchOutboundSum(batch core.TrafficBatch, tag string) (int64, int64) {
+	var up, down int64
+	for _, entry := range batch.Outbound {
+		if entry.Tag == tag {
+			up += entry.Up
+			down += entry.Down
+		}
+	}
+	return up, down
+}
+
+const managedRouteOutboundTagForTest = "__sui_managed_route__"
+
 func TestManagedRouteHotRenameTrafficAndStats(t *testing.T) {
-	env := routeGuardSetup(t)
+	env := routeOutboundSetup(t)
 	boxBefore := corePtr.GetInstance()
-	bobLong := routeGuardOpenBobLongStream(t, env)
-	payload := routeGuardRenamePayload(t, env.clientA, "RG-001-hot")
-	if _, err := env.cfg.Save("clients", "edit", payload, "", "admin", "panel.example"); err != nil {
+	tracker := boxBefore.SessionTracker()
+	// Unrelated B and direct Bob streams stay open for the entire sequence.
+	bLong := hotRouteOpenStream(t, env, env.clientB.UUID)
+	bobLong := routeGuardOpenBobLongStream(t, env.routeGuardEnv)
+	aLong := hotRouteOpenStream(t, env, env.clientA.UUID)
+
+	base := tracker.ReadTrafficBatch()
+	if base.ID == 0 || base.Instance == "" || !tracker.AckTrafficBatch(base.ID) {
+		t.Fatalf("baseline traffic batch unavailable: %+v", base)
+	}
+	traffic := newHotRouteTraffic()
+
+	// Phase 1: A before rename.
+	if line := traffic.add(t, aLong, uint64(env.clientA.Id), "out-RG-001", "a-before"); !strings.HasPrefix(line, "EXIT-RG-A") {
+		t.Fatalf("A before rename = %q", line)
+	}
+	if line := traffic.add(t, bLong, uint64(env.clientB.Id), "out-RG-002", "b-before"); !strings.HasPrefix(line, "EXIT-RG-B") {
+		t.Fatalf("B before = %q", line)
+	}
+	if line := traffic.add(t, bobLong, uint64(env.bob.Id), "direct", "bob-before"); line != "bob-before!" {
+		t.Fatalf("Bob before = %q", line)
+	}
+
+	// Phase 2: hot rename A (new name keeps out-RG-001).
+	if _, err := env.cfg.Save("clients", "edit", routeGuardRenamePayload(t, env.clientA, "RG-001-hot"), "", "admin", "panel.example"); err != nil {
 		t.Fatalf("hot rename: %v", err)
 	}
 	if corePtr.GetInstance() != boxBefore {
 		t.Fatal("hot rename replaced the running Box")
 	}
-	bobLong.exchange(t, "after-rename")
-	if got := routeGuardProbe(t, env.inboundPort, env.clientA.UUID, env.echoPort, "renamed-a"); got != "EXIT-RG-A" {
-		t.Fatalf("renamed A exit = %q", got)
+	if line := traffic.add(t, bLong, uint64(env.clientB.Id), "out-RG-002", "b-after-rename"); !strings.HasPrefix(line, "EXIT-RG-B") {
+		t.Fatalf("B long after rename = %q", line)
 	}
-	if got := routeGuardProbe(t, env.inboundPort, env.clientB.UUID, env.echoPort, "b"); got != "EXIT-RG-B" {
-		t.Fatalf("B exit = %q", got)
+	if line := traffic.add(t, bobLong, uint64(env.bob.Id), "direct", "bob-after-rename"); line != "bob-after-rename!" {
+		t.Fatalf("Bob long after rename = %q", line)
 	}
-	if got := routeGuardProbe(t, env.inboundPort, env.bob.UUID, env.echoPort, "bob"); got != "DIRECT-ECHO" {
-		t.Fatalf("Bob exit = %q", got)
+	aNew := hotRouteOpenStream(t, env, env.clientA.UUID)
+	if line := traffic.add(t, aNew, uint64(env.clientA.Id), "out-RG-001", "a-new-name"); !strings.HasPrefix(line, "EXIT-RG-A") {
+		t.Fatalf("renamed A exit = %q", line)
 	}
-	if routes := corePtr.ManagedRoutes(); routes["RG-001-hot"] != "out-RG-001" || routes["RG-001"] != "" {
-		t.Fatalf("runtime routes after rename = %v", routes)
+
+	// Phase 3: hot IP change on out-RG-001 -> exit C; existing A stream stays on
+	// old target, new A stream uses C.
+	if _, err := env.cfg.Save("outbounds", "edit", routeOutboundEditPayload(t, routeOutboundRow(t, env.db, "out-RG-001"), func(p map[string]any) {
+		p["server"] = "127.0.0.1"
+		p["server_port"] = env.exitCPort
+		p["username"] = "rg-user-c"
+		p["password"] = "rg-pass-c"
+	}), "", "admin", "panel.example"); err != nil {
+		t.Fatalf("hot IP switch: %v", err)
 	}
-	// Session/outbound statistics must report the actual target outbound, not
-	// the internal dispatcher tag, and user bytes remain single-counted.
-	sessions := corePtr.GetInstance().SessionTracker().Sessions()
-	for _, session := range sessions {
-		if session.User == "RG-001-hot" && session.Outbound == managedRouteOutboundTagForTest {
-			t.Fatalf("session recorded internal dispatcher outbound: %+v", session)
+	if corePtr.GetInstance() != boxBefore {
+		t.Fatal("hot IP switch replaced the Box")
+	}
+	if line := traffic.add(t, aNew, uint64(env.clientA.Id), "out-RG-001", "a-old-ip-stream"); !strings.HasPrefix(line, "EXIT-RG-A") {
+		t.Fatalf("existing A stream after IP switch = %q", line)
+	}
+	aNewIP := hotRouteOpenStream(t, env, env.clientA.UUID)
+	if line := traffic.add(t, aNewIP, uint64(env.clientA.Id), "out-RG-001", "a-new-ip"); !strings.HasPrefix(line, "EXIT-RG-C") {
+		t.Fatalf("A new stream after IP switch = %q", line)
+	}
+	if line := traffic.add(t, bLong, uint64(env.clientB.Id), "out-RG-002", "b-after-ip"); !strings.HasPrefix(line, "EXIT-RG-B") {
+		t.Fatalf("B long after IP switch = %q", line)
+	}
+	if line := traffic.add(t, bobLong, uint64(env.bob.Id), "direct", "bob-after-ip"); line != "bob-after-ip!" {
+		t.Fatalf("Bob long after IP switch = %q", line)
+	}
+
+	// Phase 4: hot rebind A to a fresh unbound outbound pointing at exit B.
+	newOut := fmt.Sprintf(`{"type":"socks","tag":"hot-target","server":"127.0.0.1","server_port":%d,"username":"rg-user-b","password":"rg-pass-b"}`, env.exitBPort)
+	if _, err := env.cfg.Save("outbounds", "new", json.RawMessage(newOut), "", "admin", "panel.example"); err != nil {
+		t.Fatalf("add outbound: %v", err)
+	}
+	var outRow, oldOut model.Outbound
+	if err := env.db.Where("tag = ?", "hot-target").First(&outRow).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := env.db.Where("tag = ?", "out-RG-001").First(&oldOut).Error; err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"action":"rebindOutbounds","target":{"ids":[%d]},"params":{"dryRun":false,"pairs":[{"clientId":%d,"expectedOutboundId":%d,"outboundId":%d}]}}`,
+		env.clientA.Id, env.clientA.Id, oldOut.Id, outRow.Id)
+	res, ce := (&ClientResourceService{}).ClientBatch(json.RawMessage(body), "admin", "hot-rebind")
+	if ce != nil || res.Apply.State != "applied" {
+		t.Fatalf("hot rebind res=%+v ce=%+v", res, ce)
+	}
+	if corePtr.GetInstance() != boxBefore {
+		t.Fatal("hot rebind replaced the Box")
+	}
+	aRebound := hotRouteOpenStream(t, env, env.clientA.UUID)
+	if line := traffic.add(t, aRebound, uint64(env.clientA.Id), "hot-target", "a-rebound"); !strings.HasPrefix(line, "EXIT-RG-B") {
+		t.Fatalf("A after rebind = %q", line)
+	}
+	if line := traffic.add(t, bLong, uint64(env.clientB.Id), "out-RG-002", "b-after-rebind"); !strings.HasPrefix(line, "EXIT-RG-B") {
+		t.Fatalf("B long after rebind = %q", line)
+	}
+	if line := traffic.add(t, bobLong, uint64(env.bob.Id), "direct", "bob-after-rebind"); line != "bob-after-rebind!" {
+		t.Fatalf("Bob long after rebind = %q", line)
+	}
+
+	// Phase 5: hot delete A; only A is revoked, B/Bob streams continue.
+	if _, err := env.cfg.Save("clients", "del", jsonRawUint(env.clientA.Id), "", "admin", "panel.example"); err != nil {
+		t.Fatalf("hot delete: %v", err)
+	}
+	if corePtr.GetInstance() != boxBefore {
+		t.Fatal("hot delete replaced the Box")
+	}
+	if line := traffic.add(t, bLong, uint64(env.clientB.Id), "out-RG-002", "b-after-delete"); !strings.HasPrefix(line, "EXIT-RG-B") {
+		t.Fatalf("B long after delete = %q", line)
+	}
+	if line := traffic.add(t, bobLong, uint64(env.bob.Id), "direct", "bob-after-delete"); line != "bob-after-delete!" {
+		t.Fatalf("Bob long after delete = %q", line)
+	}
+	if !routeGuardRejected(t, env.inboundPort, env.clientA.UUID, env.echoPort) {
+		t.Fatal("deleted A still accepted")
+	}
+
+	// Usage and real outbound statistics must match the measured bytes exactly:
+	// no loss, no double count, and no internal dispatcher tag.
+	final := tracker.ReadTrafficBatch()
+	if final.ID <= base.ID || final.Instance != base.Instance {
+		t.Fatalf("final traffic batch id/instance = %d/%q base=%d/%q", final.ID, final.Instance, base.ID, base.Instance)
+	}
+	for _, tc := range []struct {
+		name string
+		id   uint64
+	}{
+		{"A", uint64(env.clientA.Id)},
+		{"B", uint64(env.clientB.Id)},
+		{"Bob", uint64(env.bob.Id)},
+	} {
+		wantUp, wantDown := traffic.users[tc.id][0], traffic.users[tc.id][1]
+		gotUp, gotDown := hotRouteBatchUserSum(final, tc.id)
+		if gotUp != wantUp || gotDown != wantDown {
+			t.Fatalf("%s usage = %d/%d, want %d/%d (batch=%+v)", tc.name, gotUp, gotDown, wantUp, wantDown, final.Users)
 		}
 	}
-	if batch := corePtr.GetInstance().SessionTracker().ReadTrafficBatch(); batch.Instance == "" {
-		t.Fatal("traffic batch instance missing")
+	for _, tag := range []string{"out-RG-001", "hot-target", "out-RG-002", "direct"} {
+		wantUp, wantDown := traffic.tags[tag][0], traffic.tags[tag][1]
+		gotUp, gotDown := hotRouteBatchOutboundSum(final, tag)
+		if gotUp != wantUp || gotDown != wantDown {
+			t.Fatalf("outbound %s stats = %d/%d, want %d/%d (batch=%+v)", tag, gotUp, gotDown, wantUp, wantDown, final.Outbound)
+		}
+	}
+	if up, down := hotRouteBatchOutboundSum(final, managedRouteOutboundTagForTest); up != 0 || down != 0 {
+		t.Fatalf("internal dispatcher tag appeared in outbound stats: %d/%d", up, down)
 	}
 }
-
-const managedRouteOutboundTagForTest = "__sui_managed_route__"
 
 func TestManagedRouteHotReplaceDeleteAndRebind(t *testing.T) {
 	env := routeOutboundSetup(t)
@@ -191,30 +374,45 @@ func TestManagedRouteHotSwitchFailureKeepsOldState(t *testing.T) {
 	}
 }
 
-func TestLegacyMaintenanceTrueRecoversCoreOnStart(t *testing.T) {
+func TestMaintenanceTrueBlocksStartUntilExplicitRecovery(t *testing.T) {
 	db, _, _ := setupProductionApplyCore(t, nil)
 	cfg := &ConfigService{}
 	if err := cfg.StopCore(); err != nil {
 		t.Fatalf("stop core: %v", err)
 	}
 	if err := (&SettingService{}).SetMaintenance(true); err != nil {
-		t.Fatalf("seed historical maintenance: %v", err)
+		t.Fatalf("seed maintenance=true: %v", err)
 	}
 	if corePtr.IsRunning() {
-		t.Fatal("core still running before recovery start")
+		t.Fatal("core still running before start attempt")
 	}
+	// Boot/watchdog StartCore must not clear legacy maintenance or start core.
 	if err := cfg.StartCore(); err != nil {
-		t.Fatalf("recovery StartCore: %v", err)
+		t.Fatalf("StartCore under maintenance: %v", err)
 	}
-	if !corePtr.IsRunning() {
-		t.Fatal("historical maintenance=true did not actively recover core")
+	if corePtr.IsRunning() {
+		t.Fatal("StartCore ignored maintenance=true and started the core")
 	}
 	stored, err := (&SettingService{}).GetMaintenance()
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !stored {
+		t.Fatal("StartCore cleared historical maintenance=true")
+	}
+	// Only an explicit recovery clears maintenance and starts.
+	if err := cfg.SetMaintenance(false); err != nil {
+		t.Fatalf("explicit recovery: %v", err)
+	}
+	if !corePtr.IsRunning() {
+		t.Fatal("explicit recovery did not start core")
+	}
+	stored, err = (&SettingService{}).GetMaintenance()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if stored {
-		t.Fatal("historical maintenance=true was not cleared on recovery")
+		t.Fatal("explicit recovery did not clear maintenance")
 	}
 	_ = db
 }

@@ -577,11 +577,52 @@ func (a *ApiService) RestartSb(c *gin.Context) {
 	jsonMsg(c, "restartSb", err)
 }
 
-// SetMaintenance is kept only so stale clients get an explicit error instead
-// of silently stopping the core. Managed route edits apply online now, so the
-// panel no longer exposes a manual core stop.
+// SetMaintenance is recovery-only: it accepts exactly an explicit
+// enable=false, starts the core through the normal lifecycle path and clears
+// the persisted maintenance flag. enable=true and malformed parameters are
+// rejected without changing the database or stopping the core.
 func (a *ApiService) SetMaintenance(c *gin.Context) {
-	jsonMsg(c, "maintenance", common.NewError("manual core maintenance stop has been removed"))
+	if !maintenanceRecoveryRequested(c) {
+		jsonMsg(c, "maintenance", common.NewError("maintenance is recovery-only: explicit enable=false is required"))
+		return
+	}
+	err := a.ConfigService.SetMaintenance(false)
+	jsonMsg(c, "maintenance", err)
+}
+
+func maintenanceRecoveryRequested(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	contentType := strings.ToLower(c.GetHeader("Content-Type"))
+	if strings.Contains(contentType, "application/json") {
+		body, err := io.ReadAll(io.LimitReader(c.Request.Body, 4096))
+		if err != nil {
+			return false
+		}
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(body, &payload) != nil || len(payload) != 1 {
+			return false
+		}
+		raw, ok := payload["enable"]
+		if !ok {
+			return false
+		}
+		var value bool
+		if json.Unmarshal(raw, &value) == nil {
+			return !value
+		}
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			return text == "false"
+		}
+		return false
+	}
+	if c.Request.ParseForm() != nil || len(c.Request.PostForm) != 1 {
+		return false
+	}
+	values, ok := c.Request.PostForm["enable"]
+	return ok && len(values) == 1 && values[0] == "false"
 }
 
 func (a *ApiService) ResetTraffic(c *gin.Context) {

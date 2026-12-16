@@ -358,7 +358,7 @@ func TestClientBatchRouteGuardRunningAndStopped(t *testing.T) {
 		}
 		clientApplyVersionString(t, boundRes.Apply, "applied")
 		if corePtr.GetInstance() != boxBefore {
-			t.Fatal("running bound batch create replaced the box")
+			t.Fatal("running bound batch create replaced Box")
 		}
 		baseLong.exchange(t, "batch-guard-base-after-create")
 		if got := clientApplyProbeLine(t, port, "f9000001-0001-4001-8001-000000000002", echoPort, "bound-batch-probe"); got != "EXIT-A" {
@@ -372,6 +372,7 @@ func TestClientBatchRouteGuardRunningAndStopped(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// Running bound batch delete revokes only the target; base stream lives.
 		delBody := batchApplyJSON(t, map[string]any{"target": map[string]any{"ids": []uint{boundRow.Id}}, "action": "delete", "params": map[string]any{}})
 		delRes, ce := svc.ClientBatch(delBody, "admin", "batch-guard-delete")
 		if ce != nil || delRes == nil {
@@ -379,48 +380,69 @@ func TestClientBatchRouteGuardRunningAndStopped(t *testing.T) {
 		}
 		clientApplyVersionString(t, delRes.Apply, "applied")
 		if corePtr.GetInstance() != boxBefore {
-			t.Fatal("running bound batch delete replaced the box")
+			t.Fatal("running bound batch delete replaced Box")
 		}
 		baseLong.exchange(t, "batch-guard-base-after-delete")
 		clientApplyRejectNewMuxCredential(t, port, "f9000001-0001-4001-8001-000000000002", echoPort, "deleted bound batch credential")
 		if n := clientApplyTableCount(t, db.Model(&model.ClientEgressBinding{}).Where("client_id = ?", boundRow.Id), "bound batch delete binding"); n != 0 {
 			t.Fatalf("bound batch delete left bindings = %d", n)
 		}
-	})
 
-	forEachBackend(t, func(t *testing.T) {
-		db, inbound, _ := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
-		mockAPort, _ := clientApplyStartMockSocks(t, "A", "ru", "rp")
-		outA := clientApplyCreateOutbound(t, "batch-stopped-out-a", mockAPort, "ru", "rp")
-		svc := &ClientResourceService{}
+		// Stopped maintenance batch create/delete persists ManagedRoutes pending.
+		outStopped := clientApplyCreateOutbound(t, "batch-stopped-out-a", mockAPort, "ru", "rp")
 		if err := (&ConfigService{}).SetMaintenance(true); err != nil {
 			t.Fatalf("maintenance on: %v", err)
 		}
-		createBound := batchApplyJSON(t, map[string]any{
+		createStopped := batchApplyJSON(t, map[string]any{
 			"action": "create", "params": map[string]any{"items": []map[string]any{{
-				"name": "batch-stopped-bound", "enable": true, "inbounds": []uint{inbound.Id}, "outboundId": outA,
-				"config": map[string]any{"vless": map[string]any{"name": "batch-stopped-bound", "uuid": "f9000001-0001-4001-8001-000000000009", "flow": ""}},
+				"name": "batch-stopped-bound", "enable": true, "group": "batch-stopped", "inbounds": []uint{inbound.Id}, "outboundId": outStopped,
+				"config": map[string]any{"vless": map[string]any{"name": "batch-stopped-bound", "uuid": "f9000001-0001-4001-8001-000000000003", "flow": ""}},
 			}}},
 		})
-		boundRes, ce := svc.ClientBatch(createBound, "admin", "batch-stopped-create")
-		if ce != nil || boundRes == nil {
-			t.Fatalf("stopped bound batch create nil=%v err=%+v", boundRes == nil, ce)
+		atomic.StoreInt64(&LastUpdate, 100)
+		stoppedRes, ce := svc.ClientBatch(createStopped, "admin", "batch-guard-stopped-create")
+		if ce != nil || stoppedRes == nil {
+			t.Fatalf("stopped bound batch create nil=%v err=%+v", stoppedRes == nil, ce)
 		}
-		boundVer := clientApplyVersionString(t, boundRes.Apply, "pending")
+		stoppedVer := clientApplyVersionString(t, stoppedRes.Apply, "pending")
 		stateStop := batchApplyState(t, db)
-		if len(stateStop.Pending) != 1 || stateStop.Pending[0].Version != boundVer || !stateStop.Pending[0].Req.ManagedRoutes || !stateStop.Pending[0].Req.IdentityChanged || !stateStop.Pending[0].Req.SyncLimits {
+		if len(stateStop.Pending) != 1 || stateStop.Pending[0].Version != stoppedVer || !stateStop.Pending[0].Req.ManagedRoutes || !stateStop.Pending[0].Req.IdentityChanged || !stateStop.Pending[0].Req.SyncLimits {
 			t.Fatalf("stopped bound batch create pending = %+v", stateStop.Pending)
 		}
 		if corePtr.IsRunning() {
 			t.Fatal("stopped bound batch create started core")
 		}
 		if err := (&ConfigService{}).SetMaintenance(false); err != nil {
-			t.Fatalf("start after bound batch create: %v", err)
+			t.Fatalf("maintenance off after bound batch create: %v", err)
 		}
-		clientApplyExpectIdleApplied(t, db, boundVer)
+		clientApplyExpectIdleApplied(t, db, stoppedVer)
 		if rule, ok := clientApplyEffectiveRuleOutbound(t, "batch-stopped-bound"); !ok || rule != "batch-stopped-out-a" {
 			t.Fatalf("bound batch create managed rule = %q ok=%v", rule, ok)
 		}
+		if got := clientApplyProbeLine(t, port, "f9000001-0001-4001-8001-000000000003", echoPort, "bound-stopped-probe"); got != "EXIT-A" {
+			t.Fatalf("bound stopped batch create route reply = %q", got)
+		}
+		var stoppedRow model.Client
+		if err := db.Where("name = ?", "batch-stopped-bound").First(&stoppedRow).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := (&ConfigService{}).SetMaintenance(true); err != nil {
+			t.Fatalf("maintenance on for delete: %v", err)
+		}
+		delStopped := batchApplyJSON(t, map[string]any{"target": map[string]any{"ids": []uint{stoppedRow.Id}}, "action": "delete", "params": map[string]any{}})
+		delStoppedRes, ce := svc.ClientBatch(delStopped, "admin", "batch-guard-stopped-delete")
+		if ce != nil || delStoppedRes == nil {
+			t.Fatalf("stopped bound batch delete nil=%v err=%+v", delStoppedRes == nil, ce)
+		}
+		delStoppedVer := clientApplyVersionString(t, delStoppedRes.Apply, "pending")
+		if got := batchApplyState(t, db); len(got.Pending) != 1 || !got.Pending[0].Req.ManagedRoutes || got.Pending[0].Version != delStoppedVer {
+			t.Fatalf("stopped bound batch delete pending = %+v", got.Pending)
+		}
+		if err := (&ConfigService{}).SetMaintenance(false); err != nil {
+			t.Fatalf("maintenance off after bound batch delete: %v", err)
+		}
+		clientApplyExpectIdleApplied(t, db, delStoppedVer)
+		clientApplyRejectNewMuxCredential(t, port, "f9000001-0001-4001-8001-000000000003", echoPort, "deleted bound stopped credential")
 	})
 }
 

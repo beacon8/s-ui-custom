@@ -190,6 +190,10 @@ func (a *APP) startCorePhase() error {
 	if a.coreStartHook != nil {
 		return a.coreStartHook()
 	}
+	if maintenance, mErr := a.SettingService.GetMaintenance(); mErr == nil && maintenance {
+		logger.Warning("maintenance mode is on: core not started, clients cannot connect")
+		return nil
+	}
 	return a.configService.StartCore()
 }
 

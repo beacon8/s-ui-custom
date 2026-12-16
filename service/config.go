@@ -28,9 +28,6 @@ var (
 	failMu            sync.Mutex
 	lastStartFailTime time.Time
 	startCooldown     = 15 * time.Second
-
-	manualMaintenanceMu sync.Mutex
-	manualMaintenanceDB *gorm.DB
 )
 
 type ConfigService struct {
@@ -251,32 +248,7 @@ func isEmptyRawJSON(raw json.RawMessage) bool {
 // paths start the core -- boot, the five-second watchdog, every config save,
 // the scheduled traffic reset and a base config change -- and a maintenance
 // mode that any one of them could undo would not be one.
-func manualMaintenanceActive() bool {
-	manualMaintenanceMu.Lock()
-	defer manualMaintenanceMu.Unlock()
-	return manualMaintenanceDB != nil && manualMaintenanceDB == database.GetDB()
-}
-
-func setManualMaintenance(enabled bool) {
-	manualMaintenanceMu.Lock()
-	defer manualMaintenanceMu.Unlock()
-	if enabled {
-		manualMaintenanceDB = database.GetDB()
-	} else {
-		manualMaintenanceDB = nil
-	}
-}
-
 func (s *ConfigService) inMaintenance() bool {
-	if !manualMaintenanceActive() {
-		if stored, err := s.SettingService.GetMaintenance(); err == nil && stored {
-			logger.Warning("legacy maintenance=true setting detected; clearing it for active core recovery")
-			if setErr := s.SettingService.SetMaintenance(false); setErr != nil {
-				logger.Warning("unable to clear legacy maintenance setting:", setErr)
-			}
-		}
-		return false
-	}
 	maintenance, err := s.SettingService.GetMaintenance()
 	if err != nil {
 		logger.Warning("unable to read maintenance setting, assuming off:", err)
@@ -508,7 +480,6 @@ func (s *ConfigService) SetMaintenance(enabled bool) error {
 	if err := s.SettingService.SetMaintenance(enabled); err != nil {
 		return err
 	}
-	setManualMaintenance(enabled)
 	if enabled {
 		if !corePtr.IsRunning() {
 			return nil

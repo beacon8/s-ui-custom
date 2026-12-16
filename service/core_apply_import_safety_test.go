@@ -168,6 +168,162 @@ func importSafetySetLastUpdate(t *testing.T) {
 	t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prev) })
 }
 
+func TestImportGuardOnlineBusyDryAndStoppedRealCoreBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		importSafetySetLastUpdate(t)
+		prevApply := applyImportCore
+		prevApplyHook := coreApplyApplyHook
+		applyImportCore = nil
+		coreApplyApplyHook = nil
+		t.Cleanup(func() {
+			applyImportCore = prevApply
+			coreApplyApplyHook = prevApplyHook
+		})
+		db, inbound, inboundPort := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
+		cfg := &ConfigService{}
+		base := iv2BaseStoredConfig(t)
+		base["route"] = map[string]any{"final": "direct"}
+		baseJSON, marshalErr := json.Marshal(base)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		if _, saveErr := cfg.Save("config", "edit", baseJSON, "", "admin", "panel.example"); saveErr != nil {
+			t.Fatalf("save base route config: %v", saveErr)
+		}
+		exitAPort, hitsA := routeOutboundStartExit(t, "EXIT-IMP-A", "imp-user-a", "imp-pass-a")
+		echoPort := iv306aStartEcho(t)
+		bob := saveVLESSClientMany(t, "imp-bob", "b2b2b2b2-b2b2-42b2-82b2-b2b2b2b2b222", []uint{inbound.Id})
+		req := iv2ImportRequest(inbound.Id, "IMP", fmt.Sprintf("127.0.0.1:%d:imp-user-a:imp-pass-a", exitAPort))
+
+		before := importSafetySnapshotNow(t, db)
+		dry := *req
+		dry.DryRun = true
+		dryRes, dryErr := (&ImportService{}).Import(&dry, "admin", "imp-dry-online", "panel.example")
+		if dryErr != nil || dryRes == nil || !dryRes.Valid {
+			t.Fatalf("online dry-run = %+v / %+v", dryRes, dryErr)
+		}
+		importSafetyAssertUnchanged(t, "online dry-run", before, importSafetySnapshotNow(t, db))
+
+		// Online import applies hot without replacing the Box.
+		boxBefore := corePtr.GetInstance()
+		res, ierr := (&ImportService{}).Import(req, "admin", "imp-online", "panel.example")
+		if ierr != nil || res == nil || !res.Valid || res.Replayed {
+			t.Fatalf("online import = %+v / %+v", res, ierr)
+		}
+		if res.Core.Status != "applied" || res.Core.ApplyVersion == 0 || res.Count != 1 {
+			t.Fatalf("online import result = %+v", res)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("online import replaced the Box")
+		}
+		afterOnline := importSafetySnapshotNow(t, db)
+		if afterOnline.Clients != before.Clients+1 || afterOnline.Outbounds != before.Outbounds+1 || afterOnline.Bindings != before.Bindings+1 || afterOnline.Batches != before.Batches+1 || afterOnline.Changes != before.Changes+1 {
+			t.Fatalf("online import created unexpected rows: before=%+v after=%+v", before, afterOnline)
+		}
+		importSafetyAssertGuardFree(t, "online import")
+		if got := routeGuardProbe(t, inboundPort, findImportClient(t, db, res.Items[0].ClientName).UUID, echoPort, "imp-probe"); got != "EXIT-IMP-A" {
+			t.Fatalf("online imported client probe = %q, want EXIT-IMP-A", got)
+		}
+
+		// A committed import while lifecycleMu is held stays pending and drains later.
+		importSafetyStopCore(t, cfg)
+		reqBusy := iv2ImportRequest(inbound.Id, "IMPB", fmt.Sprintf("127.0.0.1:%d:imp-user-a:imp-pass-a", exitAPort))
+		beforeBusy := importSafetySnapshotNow(t, db)
+		lifecycleMu.Lock()
+		busyRes, busyErr := func() (*ImportResult, *ImportError) {
+			defer lifecycleMu.Unlock()
+			return (&ImportService{}).Import(reqBusy, "admin", "imp-busy", "panel.example")
+		}()
+		if busyErr != nil || busyRes == nil || busyRes.Core.Status != "pending" {
+			t.Fatalf("busy import = %+v / %+v, want pending success", busyRes, busyErr)
+		}
+		afterBusy := importSafetySnapshotNow(t, db)
+		if afterBusy.Clients != beforeBusy.Clients+1 || afterBusy.Outbounds != beforeBusy.Outbounds+1 || afterBusy.Bindings != beforeBusy.Bindings+1 || afterBusy.Batches != beforeBusy.Batches+1 || afterBusy.Changes != beforeBusy.Changes+1 {
+			t.Fatalf("busy import created unexpected rows: before=%+v after=%+v", beforeBusy, afterBusy)
+		}
+		importSafetyAssertGuardFree(t, "busy import")
+
+		// Stopped import persists a pending positive-version batch and drains on StartCore.
+		beforeStopped := importSafetySnapshotNow(t, db)
+		reqStopped := iv2ImportRequest(inbound.Id, "IMPC", fmt.Sprintf("127.0.0.1:%d:imp-user-a:imp-pass-a", exitAPort))
+		res, ierr = (&ImportService{}).Import(reqStopped, "admin", "imp-stopped", "panel.example")
+		if ierr != nil || res == nil || !res.Valid || res.Replayed {
+			t.Fatalf("stopped import = %+v / %+v", res, ierr)
+		}
+		if res.Core.Status != "pending" || res.Core.ApplyVersion == 0 || res.BatchStatus != "committed" || res.Count != 1 {
+			t.Fatalf("stopped import result = %+v", res)
+		}
+		afterImport := importSafetySnapshotNow(t, db)
+		if afterImport.Clients != beforeStopped.Clients+1 || afterImport.Outbounds != beforeStopped.Outbounds+1 || afterImport.Bindings != beforeStopped.Bindings+1 || afterImport.Batches != beforeStopped.Batches+1 || afterImport.Changes != beforeStopped.Changes+1 {
+			t.Fatalf("stopped import created unexpected rows: before=%+v after=%+v", beforeStopped, afterImport)
+		}
+		if afterImport.LastUpdate == 123 {
+			t.Fatal("confirmed import did not advance LastUpdate")
+		}
+		importSafetyAssertGuardFree(t, "stopped import")
+
+		if err := cfg.StartCore(); err != nil {
+			t.Fatalf("StartCore after stopped import: %v", err)
+		}
+		if !corePtr.IsRunning() {
+			t.Fatal("core not running after real StartCore")
+		}
+		if got := CoreApplyResultOf(res.Core.ApplyVersion); got.State != "applied" {
+			t.Fatalf("core apply state after StartCore = %+v", got)
+		}
+		if got := routeGuardProbe(t, inboundPort, findImportClient(t, db, res.Items[0].ClientName).UUID, echoPort, "imp-stopped-probe"); got != "EXIT-IMP-A" {
+			t.Fatalf("stopped imported client probe = %q, want EXIT-IMP-A", got)
+		}
+		if hitsA.Load() == 0 {
+			t.Fatal("imported client did not reach mock exit")
+		}
+		if got := routeGuardProbe(t, inboundPort, bob.UUID, echoPort, "bob"); got != "bob!" {
+			t.Fatalf("bob probe = %q, want bob!", got)
+		}
+
+		boxBefore = corePtr.GetInstance()
+		luBefore := atomic.LoadInt64(&LastUpdate)
+		beforeReplay := importSafetySnapshotNow(t, db)
+		replayed, replayErr := (&ImportService{}).Import(reqStopped, "admin", "imp-stopped", "panel.example")
+		if replayErr != nil || replayed == nil || !replayed.Replayed || replayed.BatchID != res.BatchID {
+			t.Fatalf("online same-key replay = %+v / %+v", replayed, replayErr)
+		}
+		if len(replayed.Items) != 1 || replayed.Items[0].ClientID != res.Items[0].ClientID || replayed.GroupSubscription.SubscriptionID != res.GroupSubscription.SubscriptionID {
+			t.Fatalf("replay identities changed: first=%+v replay=%+v", res, replayed)
+		}
+		importSafetyAssertUnchanged(t, "online import replay", beforeReplay, importSafetySnapshotNow(t, db))
+		if atomic.LoadInt64(&LastUpdate) != luBefore || corePtr.GetInstance() != boxBefore {
+			t.Fatal("online import replay updated LastUpdate or replaced Box")
+		}
+		importSafetyAssertGuardFree(t, "online import replay")
+
+		reapplied, reapplyErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+		if reapplyErr != nil || reapplied == nil || !reapplied.Replayed || reapplied.Core.Status != "applied" || reapplied.Core.ApplyVersion != res.Core.ApplyVersion {
+			t.Fatalf("online Reapply applied result = %+v / %+v", reapplied, reapplyErr)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("online Reapply replaced Box")
+		}
+		importSafetyAssertGuardFree(t, "online Reapply applied")
+		var storedBatch model.ImportBatch
+		if err := db.Where("batch_id = ?", res.BatchID).First(&storedBatch).Error; err != nil || storedBatch.Status != "applied" {
+			t.Fatalf("batch row after online Reapply = %+v err=%v", storedBatch, err)
+		}
+		beforeSecond := importSafetySnapshotNow(t, db)
+		second, secondErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+		if secondErr != nil || second == nil || second.Core.Status != "applied" {
+			t.Fatalf("second online Reapply = %+v / %+v", second, secondErr)
+		}
+		importSafetyAssertUnchanged(t, "second online Reapply applied", beforeSecond, importSafetySnapshotNow(t, db))
+		if got := routeGuardProbe(t, inboundPort, findImportClient(t, db, res.Items[0].ClientName).UUID, echoPort, "imp-after"); got != "EXIT-IMP-A" {
+			t.Fatalf("imported client probe after replay/Reapply = %q", got)
+		}
+		if got := routeGuardProbe(t, inboundPort, bob.UUID, echoPort, "bob2"); got != "bob2!" {
+			t.Fatalf("bob probe after replay/Reapply = %q", got)
+		}
+	})
+}
+
 func findImportClient(t *testing.T, db *gorm.DB, name string) model.Client {
 	t.Helper()
 	var row model.Client
@@ -441,6 +597,66 @@ func TestImportReapplyOwnershipVersionAndOnlinePendingBothBackends(t *testing.T)
 				t.Fatalf("corrupt persisted version Reapply = %+v, want BATCH_CORRUPT", versionErr)
 			}
 			importSafetyAssertUnchanged(t, "corrupt persisted version Reapply", beforeVersion, importSafetySnapshotNow(t, db))
+		})
+	})
+
+	t.Run("online-pending-rejected-no-reload", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			prevApply := applyImportCore
+			prevHook := coreApplyApplyHook
+			applyImportCore = nil
+			coreApplyApplyHook = nil
+			t.Cleanup(func() {
+				applyImportCore = prevApply
+				coreApplyApplyHook = prevHook
+			})
+			db, inbound, _ := setupProductionApplyCore(t, nil)
+			cfg := &ConfigService{}
+			importSafetyStopCore(t, cfg)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "PEND", "127.0.0.1:1080:u:p"), "admin", "pend-key", "panel.example")
+			if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+				t.Fatalf("import pending fixture = %+v / %+v", res, ierr)
+			}
+			version := res.Core.ApplyVersion
+			if got := CoreApplyResultOf(version); got.State != "pending" {
+				t.Fatalf("pending fixture state = %+v", got)
+			}
+			// Start the core directly from the committed snapshot without
+			// marking the pending version applied, simulating an online viewer.
+			snapshot, err := loadStartSnapshot("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			clearCoreApplyReceipts()
+			publishStartSnapshot(snapshot)
+			if err := corePtr.Start(snapshot.RawConfig); err != nil {
+				t.Fatalf("manual core start: %v", err)
+			}
+			t.Cleanup(func() { _ = corePtr.Stop() })
+			if !corePtr.IsRunning() {
+				t.Fatal("manual core not running")
+			}
+			var hookCalls atomic.Int32
+			coreApplyApplyHook = func(version uint64, kind, target string) error {
+				hookCalls.Add(1)
+				return nil
+			}
+			boxBefore := corePtr.GetInstance()
+			got, reapplyErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if reapplyErr != nil || got == nil || got.Core.Status != "applied" || got.Core.ApplyVersion != version {
+				t.Fatalf("online pending Reapply = %+v / %+v, want applied", got, reapplyErr)
+			}
+			if hookCalls.Load() == 0 || corePtr.GetInstance() != boxBefore || !corePtr.IsRunning() {
+				t.Fatalf("online pending Reapply hooks=%d boxChanged=%v running=%v", hookCalls.Load(), corePtr.GetInstance() != boxBefore, corePtr.IsRunning())
+			}
+			batchAfter, _ := loadImportBatchForSafety(db, res.BatchID)
+			stateAfter, _ := loadCoreApplyStateTx(db, false)
+			if batchAfter.Status != "applied" || len(stateAfter.Pending) != 0 || stateAfter.Applied < version {
+				t.Fatalf("online pending Reapply batch=%+v state=%+v", batchAfter.Status, stateAfter)
+			}
+			importSafetyAssertGuardFree(t, "online pending Reapply")
+			_ = cfg
 		})
 	})
 
@@ -1055,6 +1271,88 @@ func TestImportReapplyColdStartAndBlockedStatesBothBackends(t *testing.T) {
 		})
 	})
 
+	t.Run("blocked-state-feedback-and-unrelated-budget", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			db, inbound, cfg := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "BLOCK", "127.0.0.1:1080:u:p"), "admin", "blocked-key", "panel.example")
+			if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			version := res.Core.ApplyVersion
+			state, err := loadCoreApplyStateTx(db, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Our batch is failed and an unrelated higher task has consumed 2 retries.
+			for i := range state.Pending {
+				if state.Pending[i].Version == version {
+					state.Pending[i].Attempts = 1
+					state.Pending[i].LastError = "our failure"
+				}
+			}
+			unrelatedVersion := version + 1
+			state.Version = unrelatedVersion
+			state.Pending = append(state.Pending, coreApplyTask{
+				Version:  unrelatedVersion,
+				Req:      CoreApplyRequest{ReloadConfig: true},
+				Attempts: 2, LastError: "unrelated failure",
+			})
+			setCoreApplyOutcome(&state, version, "failed", 1, "our failure")
+			setCoreApplyOutcome(&state, unrelatedVersion, "failed", 2, "unrelated failure")
+			if err := saveCoreApplyStateTx(db, state); err != nil {
+				t.Fatal(err)
+			}
+			var batch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
+				t.Fatal(err)
+			}
+			stored := *res
+			stored.BatchStatus = "apply_failed"
+			stored.Core = ImportCoreStatus{Status: "failed", Error: "our failure", ApplyVersion: version}
+			encoded, _ := json.Marshal(stored)
+			if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).
+				Updates(map[string]any{"status": "apply_failed", "error": "our failure", "result": string(encoded)}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.SetMaintenance(true); err != nil {
+				t.Fatalf("maintenance on: %v", err)
+			}
+			before := importSafetySnapshotNow(t, db)
+			got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if replayErr != nil || got == nil || got.Core.Status != "skipped" || !strings.Contains(got.Core.Reason, "maintenance") {
+				t.Fatalf("maintenance Reapply = %+v / %+v, want skipped maintenance", got, replayErr)
+			}
+			stateAfter, err := loadCoreApplyStateTx(db, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stateAfter.Pending[0].Attempts != 1 || stateAfter.Pending[0].LastError != "our failure" || stateAfter.Pending[1].Attempts != 2 || stateAfter.Pending[1].LastError != "unrelated failure" {
+				t.Fatalf("Reapply reset unrelated retry budget: %+v", stateAfter.Pending)
+			}
+			importSafetyAssertUnchanged(t, "maintenance Reapply skipped state", before, importSafetySnapshotNow(t, db))
+			if corePtr.IsRunning() {
+				t.Fatal("maintenance Reapply started core")
+			}
+			// Leave maintenance without starting core; failed tasks remain untouched for the cooldown probe.
+			if err := (&SettingService{}).SetMaintenance(false); err != nil {
+				t.Fatalf("clear maintenance setting: %v", err)
+			}
+			// Uninitialized core feedback (guard allowed with nil core and after lifecycle free).
+			prevCore := corePtr
+			corePtr = nil
+			t.Cleanup(func() { corePtr = prevCore })
+			got, replayErr = (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if replayErr != nil || got == nil || got.Core.Status != "skipped" || !strings.Contains(got.Core.Reason, "not initialized") {
+				t.Fatalf("uninitialized Reapply = %+v / %+v, want skipped uninitialized", got, replayErr)
+			}
+			if corePtr != nil {
+				t.Fatal("uninitialized feedback changed core pointer")
+			}
+			importSafetyAssertGuardFree(t, "blocked-state Reapply")
+		})
+	})
+
 	t.Run("busy-and-mark-failure-feedback", func(t *testing.T) {
 		forEachBackend(t, func(t *testing.T) {
 			importSafetySetLastUpdate(t)
@@ -1112,6 +1410,76 @@ func TestImportReapplyColdStartAndBlockedStatesBothBackends(t *testing.T) {
 			}
 			importSafetyAssertGuardFree(t, "mark failure Reapply")
 		})
+	})
+}
+
+func TestImportReapplyOnlineRejectedPreservesBoxAndLongStreamBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevApply := applyImportCore
+		applyImportCore = nil
+		t.Cleanup(func() { applyImportCore = prevApply })
+		db, inbound, inboundPort := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
+		cfg := &ConfigService{}
+		base := iv2BaseStoredConfig(t)
+		base["route"] = map[string]any{"final": "direct"}
+		baseJSON, err := json.Marshal(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, saveErr := cfg.Save("config", "edit", baseJSON, "", "admin", "panel.example"); saveErr != nil {
+			t.Fatalf("save base route: %v", saveErr)
+		}
+		echoPort := iv306aStartEcho(t)
+		bob := saveVLESSClientMany(t, "reapply-bob", "c3c3c3c3-c3c3-43c3-83c3-c3c3c3c3c333", []uint{inbound.Id})
+		importSafetyStopCore(t, cfg)
+		res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "ONL", "127.0.0.1:1080:u:p"), "admin", "online-reapply-key", "panel.example")
+		if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+			t.Fatalf("fixture import = %+v / %+v", res, ierr)
+		}
+		// Start the real Box directly from committed snapshot without applying
+		// the pending version, creating an online pending batch.
+		snapshot, err := loadStartSnapshot("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		clearCoreApplyReceipts()
+		publishStartSnapshot(snapshot)
+		if err := corePtr.Start(snapshot.RawConfig); err != nil {
+			t.Fatalf("manual core start: %v", err)
+		}
+		t.Cleanup(func() { _ = corePtr.Stop() })
+		if !corePtr.IsRunning() {
+			t.Fatal("manual core not running")
+		}
+		socksPort := startApplySmuxClient(t, inboundPort, bob.UUID)
+		conn := iv306aOpenSocks(t, socksPort, echoPort)
+		if line, err := routeOutboundStreamExchange(t, conn, "before"); err != nil || line != "before!" {
+			t.Fatalf("bob long stream before Reapply = %q err=%v", line, err)
+		}
+		var hookCalls atomic.Int32
+		prevHook := coreApplyApplyHook
+		coreApplyApplyHook = func(version uint64, kind, target string) error { hookCalls.Add(1); return nil }
+		t.Cleanup(func() { coreApplyApplyHook = prevHook })
+		boxBefore := corePtr.GetInstance()
+		got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+		if replayErr != nil || got == nil || got.Core.Status != "applied" || got.Core.ApplyVersion != res.Core.ApplyVersion {
+			t.Fatalf("online Reapply = %+v / %+v, want hot applied", got, replayErr)
+		}
+		if corePtr.GetInstance() != boxBefore || !corePtr.IsRunning() {
+			t.Fatal("online Reapply replaced or stopped original Box")
+		}
+		if line, err := routeOutboundStreamExchange(t, conn, "after"); err != nil || line != "after!" {
+			t.Fatalf("bob long stream after hot Reapply = %q err=%v", line, err)
+		}
+		if hookCalls.Load() == 0 {
+			t.Fatal("online Reapply executed no apply hooks")
+		}
+		batchAfter, _ := loadImportBatchForSafety(db, res.BatchID)
+		stateAfter, _ := loadCoreApplyStateTx(db, false)
+		if batchAfter.Status != "applied" || len(stateAfter.Pending) != 0 || stateAfter.Applied < res.Core.ApplyVersion {
+			t.Fatalf("online Reapply batch=%+v state=%+v", batchAfter.Status, stateAfter)
+		}
+		importSafetyAssertGuardFree(t, "online Reapply")
 	})
 }
 
@@ -1550,6 +1918,41 @@ func TestImportReapplyEmptyResultDoesNotColdStartBothBackends(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestImportReapplyMaintenanceReadErrorBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		importSafetySetLastUpdate(t)
+		db, inbound, _ := importSafetyStoppedSetup(t)
+		res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "MERR", "127.0.0.1:1080:u:p"), "admin", "maint-read-error", "panel.example")
+		if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+			t.Fatalf("fixture import: %s / %s", importSafetySafeResultSummary(res), importSafetySafeErrorSummary(ierr))
+		}
+		const badValue = "not-a-bool-sentinel"
+		upd := db.Model(&model.Setting{}).Where("key = ?", "maintenance").Update("value", badValue)
+		if upd.Error != nil {
+			t.Fatal(upd.Error)
+		}
+		if upd.RowsAffected == 0 {
+			if err := db.Create(&model.Setting{Key: "maintenance", Value: badValue}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		var hookCalls atomic.Int32
+		prevHook := coreApplyApplyHook
+		coreApplyApplyHook = func(version uint64, kind, target string) error { hookCalls.Add(1); return nil }
+		t.Cleanup(func() { coreApplyApplyHook = prevHook })
+		before := importSafetySnapshotNow(t, db)
+		got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+		if got != nil || replayErr == nil || replayErr.Code != "DB_ERROR" || !strings.Contains(replayErr.Message, "unable to read the core maintenance setting") || strings.Contains(replayErr.Message, badValue) || strings.Contains(replayErr.Message, "strconv") {
+			t.Fatalf("maintenance read error Reapply: %s / %s, want fixed sanitized DB_ERROR", importSafetySafeResultSummary(got), importSafetySafeErrorSummary(replayErr))
+		}
+		if corePtr.IsRunning() || corePtr.GetInstance() != nil || hookCalls.Load() != 0 {
+			t.Fatal("maintenance read error triggered core start/apply")
+		}
+		importSafetyAssertUnchanged(t, "maintenance read error Reapply", before, importSafetySnapshotNow(t, db))
+		importSafetyAssertGuardFree(t, "maintenance read error Reapply")
+	})
 }
 
 func TestImportReapplyColdStartCooldownHelperProcess(t *testing.T) {

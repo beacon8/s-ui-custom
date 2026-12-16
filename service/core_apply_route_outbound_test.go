@@ -3,6 +3,7 @@ package service
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -423,6 +424,96 @@ func routeOutboundPendingRequest(t *testing.T, env *routeOutboundEnv) CoreApplyR
 	return state.Pending[len(state.Pending)-1].Req
 }
 
+func TestCoreApplyRouteOutboundOnlineManagedTagRenameRejected(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeOutboundSetup(t)
+		prevLU := atomic.SwapInt64(&LastUpdate, 123)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
+		routeGuardAssertExits(t, env.routeGuardEnv, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+		boxBefore := corePtr.GetInstance()
+		aLong := routeOutboundStreamMarker(t, env, env.clientA.UUID)
+		bLong := routeOutboundStreamMarker(t, env, env.clientB.UUID)
+		bobLong := routeGuardOpenBobLongStream(t, env.routeGuardEnv)
+
+		before := routeGuardSnapshotNow(t)
+		rowA := routeOutboundRow(t, env.db, "out-RG-001")
+		payload := routeOutboundEditPayload(t, rowA, func(p map[string]any) {
+			p["tag"] = "out-RG-001-online"
+		})
+		if _, err := env.cfg.Save("outbounds", "edit", payload, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("online bound outbound tag rename: %v", err)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("online bound tag rename replaced the running Box")
+		}
+		after := routeGuardSnapshotNow(t)
+		if after.AuditCount != before.AuditCount+1 || after.ApplyVersion != before.ApplyVersion+1 || after.ApplyPending != 0 || !reflectEqualBindings(before.Bindings, after.Bindings) {
+			t.Fatal("online bound tag rename progression/binding unexpected")
+		}
+		rowAfter := routeOutboundRow(t, env.db, "out-RG-001-online")
+		if rowAfter.Id != rowA.Id {
+			t.Fatal("online tag rename changed stable outbound id")
+		}
+		if line, err := routeOutboundStreamExchange(t, aLong, "after-rename"); err != nil || line != "EXIT-RG-A:after-rename" {
+			t.Fatalf("A long stream after rename = %q err=%v", line, err)
+		}
+		if line, err := routeOutboundStreamExchange(t, bLong, "after-rename-b"); err != nil || line != "EXIT-RG-B:after-rename-b" {
+			t.Fatalf("B long stream after rename = %q err=%v", line, err)
+		}
+		if line, err := routeOutboundStreamExchange(t, bobLong, "after-rename-bob"); err != nil || line != "after-rename-bob!" {
+			t.Fatalf("Bob long stream after rename = %q err=%v", line, err)
+		}
+		routeGuardAssertExits(t, env.routeGuardEnv, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+	})
+}
+
+func TestCoreApplyRouteOutboundOnlineManagedReplaceRejected(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeOutboundSetup(t)
+		prevLU := atomic.SwapInt64(&LastUpdate, 123)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
+		routeGuardAssertExits(t, env.routeGuardEnv, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+		manualID := routeOutboundCreateManual(t, env, "rg-manual", env.exitAPort, "rg-user-a", "rg-pass-a", true)
+		boxBefore := corePtr.GetInstance()
+		bLong := routeOutboundStreamMarker(t, env, env.clientB.UUID)
+		bobLong := routeGuardOpenBobLongStream(t, env.routeGuardEnv)
+
+		before := routeGuardSnapshotNow(t)
+		res, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{{
+			Tag: "out-RG-002", Server: "127.0.0.1", ServerPort: uint16(env.exitCPort), Username: "rg-user-c", Password: "rg-pass-c",
+		}, {
+			Tag: "rg-manual", Server: "127.0.0.1", ServerPort: uint16(env.exitCPort), Username: "rg-user-c", Password: "rg-pass-c",
+		}})
+		if err != nil {
+			t.Fatalf("online mixed bound ReplaceServers: %v", err)
+		}
+		if res.Saved != 2 || !res.Applied || res.Warning != "" {
+			t.Fatalf("online mixed bound Replace result Saved=%d Applied=%v Warning=%q", res.Saved, res.Applied, res.Warning)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("online mixed Replace replaced the Box")
+		}
+		if got := routeOutboundServerPort(t, routeOutboundRow(t, env.db, "out-RG-002")); got != env.exitCPort {
+			t.Fatalf("bound outbound port = %d, want %d", got, env.exitCPort)
+		}
+		if got := routeOutboundServerPort(t, routeOutboundRow(t, env.db, "rg-manual")); got != env.exitCPort {
+			t.Fatalf("manual outbound port = %d, want %d", got, env.exitCPort)
+		}
+		after := routeGuardSnapshotNow(t)
+		if after.AuditCount != before.AuditCount+1 || after.ApplyVersion != before.ApplyVersion+1 || after.ApplyPending != 0 {
+			t.Fatal("online mixed Replace progression unexpected")
+		}
+		_ = manualID
+		if line, err := routeOutboundStreamExchange(t, bLong, "after-replace"); err != nil || line != "EXIT-RG-B:after-replace" {
+			t.Fatalf("B long stream after Replace = %q err=%v", line, err)
+		}
+		if line, err := routeOutboundStreamExchange(t, bobLong, "after-replace-bob"); err != nil || line != "after-replace-bob!" {
+			t.Fatalf("Bob long stream after Replace = %q err=%v", line, err)
+		}
+		routeGuardAssertExits(t, env.routeGuardEnv, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-C", "DIRECT-ECHO")
+	})
+}
+
 func routeNormalizeOutboundPort(t *testing.T, row model.Outbound) int {
 	t.Helper()
 	return routeOutboundServerPort(t, row)
@@ -611,4 +702,577 @@ func reflectEqualBindings(a, b map[uint]uint) bool {
 		}
 	}
 	return true
+}
+
+func TestCoreApplyRouteOutboundLifecycleBusyAndStoppedReplace(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeOutboundSetup(t)
+		prevLU := atomic.SwapInt64(&LastUpdate, 123)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
+		routeGuardAssertExits(t, env.routeGuardEnv, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+		manualID := routeOutboundCreateManual(t, env, "rg-manual", env.exitAPort, "rg-user-a", "rg-pass-a", true)
+		boxBefore := corePtr.GetInstance()
+		bLong := routeOutboundStreamMarker(t, env, env.clientB.UUID)
+		bobLong := routeGuardOpenBobLongStream(t, env.routeGuardEnv)
+
+		// Running core + occupied lifecycleMu commits a pending Replace; the old
+		// state keeps serving until the lock frees and drains hot.
+		before := routeGuardSnapshotNow(t)
+		lifecycleMu.Lock()
+		res, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{{
+			Tag: "out-RG-002", Server: "127.0.0.1", ServerPort: uint16(env.exitCPort), Username: "rg-user-c", Password: "rg-pass-c",
+		}, {
+			Tag: "rg-manual", Server: "127.0.0.1", ServerPort: uint16(env.exitCPort), Username: "rg-user-c", Password: "rg-pass-c",
+		}})
+		lifecycleMu.Unlock()
+		if err != nil {
+			t.Fatalf("lifecycle-busy bound Replace: %v", err)
+		}
+		if res.Saved != 2 || res.Applied || res.Warning == "" {
+			t.Fatalf("lifecycle-busy Replace result Saved=%d Applied=%v Warning=%q", res.Saved, res.Applied, res.Warning)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("lifecycle-busy Replace replaced Box")
+		}
+		if got := routeGuardProbe(t, env.inboundPort, env.clientB.UUID, env.echoPort, "busy-b"); got != "EXIT-RG-B" {
+			t.Fatalf("B before drain = %q, want old EXIT-RG-B", got)
+		}
+		if line, err := routeOutboundStreamExchange(t, bLong, "after-busy-b"); err != nil || line != "EXIT-RG-B:after-busy-b" {
+			t.Fatalf("B long after busy = %q err=%v", line, err)
+		}
+		if line, err := routeOutboundStreamExchange(t, bobLong, "after-busy-bob"); err != nil || line != "after-busy-bob!" {
+			t.Fatalf("Bob long after busy = %q err=%v", line, err)
+		}
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("drain busy Replace: %v", err)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("draining Replace replaced Box")
+		}
+		state, err := loadCoreApplyStateTx(env.db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(state.Pending) != 0 || state.Applied != state.Version {
+			t.Fatalf("state not converged after busy drain: version=%d applied=%d pending=%d", state.Version, state.Applied, len(state.Pending))
+		}
+		if got := routeGuardProbe(t, env.inboundPort, env.clientB.UUID, env.echoPort, "drained-b"); got != "EXIT-RG-C" {
+			t.Fatalf("B after drain = %q, want EXIT-RG-C", got)
+		}
+		if line, err := routeOutboundStreamExchange(t, bLong, "after-drain-b"); err != nil || line != "EXIT-RG-B:after-drain-b" {
+			t.Fatalf("B long after drain = %q err=%v", line, err)
+		}
+		if line, err := routeOutboundStreamExchange(t, bobLong, "after-drain-bob"); err != nil || line != "after-drain-bob!" {
+			t.Fatalf("Bob long after drain = %q err=%v", line, err)
+		}
+
+		// Stopped maintenance mixed Replace persists ManagedRoutes/upserts and
+		// applies from the committed snapshot on explicit start.
+		if err := env.cfg.SetMaintenance(true); err != nil {
+			t.Fatalf("maintenance on: %v", err)
+		}
+		if corePtr.IsRunning() {
+			t.Fatal("core running after maintenance on")
+		}
+		before = routeGuardSnapshotNow(t)
+		boundID := routeOutboundRow(t, env.db, "out-RG-002").Id
+		res, err = (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{{
+			Tag: "out-RG-002", Server: "127.0.0.1", ServerPort: uint16(env.exitBPort), Username: "rg-user-b", Password: "rg-pass-b",
+		}, {
+			Tag: "rg-manual", Server: "127.0.0.1", ServerPort: uint16(env.exitBPort), Username: "rg-user-b", Password: "rg-pass-b",
+		}})
+		if err != nil {
+			t.Fatalf("stopped maintenance mixed Replace: %v", err)
+		}
+		if res.Saved != 2 || res.Applied || res.Warning == "" {
+			t.Fatalf("stopped maintenance mixed Replace result Saved=%d Applied=%v Warning=%q", res.Saved, res.Applied, res.Warning)
+		}
+		after := routeGuardSnapshotNow(t)
+		if after.AuditCount != before.AuditCount+1 || after.ApplyVersion != before.ApplyVersion+1 || after.ApplyPending == 0 || !reflectEqualBindings(before.Bindings, after.Bindings) {
+			t.Fatal("stopped maintenance mixed Replace progression/binding unexpected")
+		}
+		req := routeOutboundPendingRequest(t, env)
+		if !req.ManagedRoutes || !containsUint(req.OutboundUpsertIDs, boundID) || !containsUint(req.OutboundUpsertIDs, manualID) {
+			t.Fatalf("stopped mixed Replace pending request missing ManagedRoutes/accurate upserts: %+v", req)
+		}
+		if corePtr.IsRunning() {
+			t.Fatal("stopped maintenance Replace unexpectedly started core")
+		}
+		if err := env.cfg.SetMaintenance(false); err != nil {
+			t.Fatalf("maintenance off after mixed Replace: %v", err)
+		}
+		if !corePtr.IsRunning() {
+			t.Fatal("core not running after maintenance off")
+		}
+		state, err = loadCoreApplyStateTx(env.db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(state.Pending) != 0 || state.Applied != state.Version {
+			t.Fatalf("state not converged after maintenance off: version=%d applied=%d pending=%d", state.Version, state.Applied, len(state.Pending))
+		}
+		if got := routeGuardProbe(t, env.inboundPort, env.clientA.UUID, env.echoPort, "after-maint-a"); got != "EXIT-RG-A" {
+			t.Fatalf("A after stopped mixed Replace = %q", got)
+		}
+		if got := routeGuardProbe(t, env.inboundPort, env.clientB.UUID, env.echoPort, "after-maint-b"); got != "EXIT-RG-B" {
+			t.Fatalf("B after stopped mixed Replace = %q, want EXIT-RG-B", got)
+		}
+		if got := routeGuardProbe(t, env.inboundPort, env.bob.UUID, env.echoPort, "after-maint-bob"); got != "DIRECT-ECHO" {
+			t.Fatalf("Bob after stopped mixed Replace = %q", got)
+		}
+	})
+}
+
+func TestCoreApplyRouteOutboundStoppedManagedTagRename(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeOutboundSetup(t)
+		prevLU := atomic.SwapInt64(&LastUpdate, 123)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
+		routeGuardAssertExits(t, env.routeGuardEnv, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+		oldBox := corePtr.GetInstance()
+		aLong := routeOutboundStreamMarker(t, env, env.clientA.UUID)
+		bobLong := routeGuardOpenBobLongStream(t, env.routeGuardEnv)
+		if err := env.cfg.SetMaintenance(true); err != nil {
+			t.Fatalf("maintenance on: %v", err)
+		}
+		if corePtr.IsRunning() || corePtr.GetInstance() != nil {
+			t.Fatal("core not detached after maintenance on")
+		}
+		before := routeGuardSnapshotNow(t)
+		rowA := routeOutboundRow(t, env.db, "out-RG-001")
+		payload := routeOutboundEditPayload(t, rowA, func(p map[string]any) { p["tag"] = "out-RG-001-maint" })
+		objs, err := env.cfg.Save("outbounds", "edit", payload, "", "admin", "panel.example")
+		if err != nil {
+			t.Fatalf("stopped maintenance managed tag rename: %v", err)
+		}
+		if !routeGuardHasItem(objs, "outbounds") {
+			t.Fatalf("stopped tag rename response missing outbounds object: %v", objs)
+		}
+		after := routeGuardSnapshotNow(t)
+		if after.LastUpdate == 123 || after.AuditCount != before.AuditCount+1 || after.ApplyVersion != before.ApplyVersion+1 || after.ApplyPending == 0 || !reflectEqualBindings(before.Bindings, after.Bindings) {
+			t.Fatal("stopped tag rename progression/binding unexpected")
+		}
+		req := routeOutboundPendingRequest(t, env)
+		if !req.ManagedRoutes || !containsUint(req.OutboundUpsertIDs, rowA.Id) || !containsString(req.OutboundRemovals, "out-RG-001") {
+			t.Fatalf("stopped tag rename pending request missing ManagedRoutes/accurate upserts/removals: %+v", req)
+		}
+		var oldTagRow model.Outbound
+		if err := env.db.Where("tag = ?", "out-RG-001").First(&oldTagRow).Error; err == nil {
+			t.Fatal("old outbound tag still exists after stopped rename")
+		}
+		renamed := routeOutboundRow(t, env.db, "out-RG-001-maint")
+		if renamed.Id != rowA.Id {
+			t.Fatal("renamed outbound changed stable id")
+		}
+		effective, err := (&ConfigService{}).GetConfig("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(*effective), `"out-RG-001-maint"`) {
+			t.Fatal("effective config does not reference renamed managed outbound tag")
+		}
+
+		if err := env.cfg.SetMaintenance(false); err != nil {
+			t.Fatalf("maintenance off after tag rename: %v", err)
+		}
+		if !corePtr.IsRunning() || corePtr.GetInstance() == oldBox {
+			t.Fatal("maintenance off did not start a fresh Box")
+		}
+		state, err := loadCoreApplyStateTx(env.db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(state.Pending) != 0 || state.Applied != state.Version {
+			t.Fatalf("state not converged after tag rename restart: version=%d applied=%d pending=%d", state.Version, state.Applied, len(state.Pending))
+		}
+		if got := routeGuardProbe(t, env.inboundPort, env.clientA.UUID, env.echoPort, "renamed-a"); got != "EXIT-RG-A" {
+			t.Fatalf("renamed managed A exit = %q, want EXIT-RG-A", got)
+		}
+		if got := routeGuardProbe(t, env.inboundPort, env.clientB.UUID, env.echoPort, "renamed-b"); got != "EXIT-RG-B" {
+			t.Fatalf("managed B after A tag rename = %q, want EXIT-RG-B", got)
+		}
+		if got := routeGuardProbe(t, env.inboundPort, env.bob.UUID, env.echoPort, "renamed-bob"); got != "DIRECT-ECHO" {
+			t.Fatalf("Bob after A tag rename = %q, want DIRECT-ECHO", got)
+		}
+		if line, err := routeOutboundStreamExchange(t, aLong, "old-a-after-restart"); err == nil {
+			t.Fatalf("old A long stream survived tag rename restart unexpectedly: %q", line)
+		}
+		if line, err := routeOutboundStreamExchange(t, bobLong, "old-bob-after-restart"); err == nil {
+			t.Fatalf("old Bob long stream survived tag rename restart unexpectedly: %q", line)
+		}
+	})
+}
+
+func TestCoreApplyRouteOutboundFailureRollbackAndRelease(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeOutboundSetup(t)
+		if err := env.cfg.SetMaintenance(true); err != nil {
+			t.Fatalf("maintenance on: %v", err)
+		}
+		before := routeGuardSnapshotNow(t)
+
+		// ReplaceServers commit hook failure: guard must already be held inside
+		// the pre-commit hook, original error returned, rollback + release.
+		injected := errors.New("injected outbound replace commit failure")
+		var hookHit, hookSawLockFree bool
+		coreApplyCommitHook = func(tx *gorm.DB) error {
+			hookHit = true
+			if lifecycleMu.TryLock() {
+				hookSawLockFree = true
+				lifecycleMu.Unlock()
+			}
+			return injected
+		}
+		_, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{{
+			Tag: "out-RG-002", Server: "127.0.0.1", ServerPort: uint16(env.exitCPort), Username: "rg-user-c", Password: "rg-pass-c",
+		}})
+		coreApplyCommitHook = nil
+		if !errors.Is(err, injected) || !hookHit || !hookSawLockFree {
+			t.Fatalf("Replace commit hook check failed: err=%v hit=%v lockFree=%v", err, hookHit, hookSawLockFree)
+		}
+		routeOutboundAssertNoCoreChanges(t, before, routeGuardSnapshotNow(t), corePtr.GetInstance(), "Replace commit failure rollback")
+		if !lifecycleMu.TryLock() {
+			t.Fatal("Replace commit failure leaked lifecycleMu")
+		}
+		lifecycleMu.Unlock()
+
+		// ReplaceServers panic in commit hook: rollback, recover, release guard.
+		hookHit, hookSawLockFree = false, false
+		coreApplyCommitHook = func(tx *gorm.DB) error {
+			hookHit = true
+			if lifecycleMu.TryLock() {
+				hookSawLockFree = true
+				lifecycleMu.Unlock()
+			}
+			panic("injected outbound replace panic")
+		}
+		func() {
+			defer func() {
+				if recovered := recover(); recovered == nil {
+					t.Fatal("expected panic from Replace commit hook")
+				}
+			}()
+			_, _ = (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{{
+				Tag: "out-RG-002", Server: "127.0.0.1", ServerPort: uint16(env.exitCPort), Username: "rg-user-c", Password: "rg-pass-c",
+			}})
+		}()
+		coreApplyCommitHook = nil
+		if !hookHit || !hookSawLockFree {
+			t.Fatalf("Replace panic hook check failed: hit=%v lockFree=%v", hookHit, hookSawLockFree)
+		}
+		routeOutboundAssertNoCoreChanges(t, before, routeGuardSnapshotNow(t), corePtr.GetInstance(), "Replace panic rollback")
+		if !lifecycleMu.TryLock() {
+			t.Fatal("Replace panic leaked lifecycleMu")
+		}
+		lifecycleMu.Unlock()
+
+		// Outbound edit commit hook failure: guard held through hook, rollback,
+		// original error returned, lifecycle released.
+		rowA := routeOutboundRow(t, env.db, "out-RG-001")
+		payload := routeOutboundEditPayload(t, rowA, func(p map[string]any) { p["tag"] = "out-RG-001-fail" })
+		editInjected := errors.New("injected outbound edit commit failure")
+		hookHit, hookSawLockFree = false, false
+		coreApplyCommitHook = func(tx *gorm.DB) error {
+			hookHit = true
+			if lifecycleMu.TryLock() {
+				hookSawLockFree = true
+				lifecycleMu.Unlock()
+			}
+			return editInjected
+		}
+		_, err = env.cfg.Save("outbounds", "edit", payload, "", "admin", "panel.example")
+		coreApplyCommitHook = nil
+		if !errors.Is(err, editInjected) || !hookHit || !hookSawLockFree {
+			t.Fatalf("outbound edit commit hook check failed: err=%v hit=%v lockFree=%v", err, hookHit, hookSawLockFree)
+		}
+		routeOutboundAssertNoCoreChanges(t, before, routeGuardSnapshotNow(t), corePtr.GetInstance(), "outbound edit commit failure rollback")
+		if !lifecycleMu.TryLock() {
+			t.Fatal("outbound edit commit failure leaked lifecycleMu")
+		}
+		lifecycleMu.Unlock()
+
+		// Existing Replace validation error contract remains and leaks no lock.
+		if _, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{{
+			Tag: "out-RG-002", Server: "127.0.0.1", ServerPort: 1080,
+		}, {
+			Tag: "out-RG-002", Server: "127.0.0.1", ServerPort: 1081,
+		}}); err == nil || !strings.Contains(err.Error(), "appears more than once") {
+			t.Fatalf("duplicate Replace target error contract changed: %v", err)
+		}
+		routeOutboundAssertNoCoreChanges(t, before, routeGuardSnapshotNow(t), corePtr.GetInstance(), "invalid Replace rollback")
+		if !lifecycleMu.TryLock() {
+			t.Fatal("invalid Replace leaked lifecycleMu")
+		}
+		lifecycleMu.Unlock()
+	})
+}
+
+func TestCoreApplyRouteOutboundExactNumericNoOpPreservesPersistedOptions(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeOutboundSetup(t)
+		prevLU := atomic.SwapInt64(&LastUpdate, 123)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
+		hooks := routeOutboundCaptureApplyHooks()
+		boxBefore := corePtr.GetInstance()
+		aLong := routeOutboundStreamMarker(t, env, env.clientA.UUID)
+
+		rowA := routeOutboundRow(t, env.db, "out-RG-001")
+		var opts map[string]json.RawMessage
+		if err := json.Unmarshal(rowA.Options, &opts); err != nil {
+			t.Fatal(err)
+		}
+		opts["large_integer"] = json.RawMessage(`9007199254740993`)
+		opts["precision_meta"] = json.RawMessage(`{"retain":"yes","zero":0}`)
+		opts["nested"] = json.RawMessage(`{"a":1,"b":{"x":0,"y":false}}`)
+		opts["ordered_array"] = json.RawMessage(`[1,2,{"k":"v"}]`)
+		opts["meaningful_false"] = json.RawMessage(`false`)
+		opts["zero_number"] = json.RawMessage(`0`)
+		delete(opts, "tls")
+		exactRaw, err := json.MarshalIndent(opts, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := env.db.Model(&model.Outbound{}).Where("id = ?", rowA.Id).Update("options", exactRaw).Error; err != nil {
+			t.Fatal(err)
+		}
+		stored := routeOutboundRow(t, env.db, "out-RG-001")
+		var storedOpts map[string]json.RawMessage
+		if err := json.Unmarshal(stored.Options, &storedOpts); err != nil {
+			t.Fatal(err)
+		}
+		if string(storedOpts["large_integer"]) != "9007199254740993" {
+			t.Fatalf("fixture did not preserve exact integer before save: %s", storedOpts["large_integer"])
+		}
+
+		// Same managed target, same exact integer, but compact/reordered JSON.
+		req := map[string]json.RawMessage{
+			"id":   json.RawMessage(fmt.Sprint(rowA.Id)),
+			"type": json.RawMessage(`"socks"`),
+			"tag":  json.RawMessage(`"out-RG-001"`),
+		}
+		for k, v := range opts {
+			req[k] = v
+		}
+		req["precision_meta"] = json.RawMessage(`{"zero":0,"retain":"yes"}`)
+		req["nested"] = json.RawMessage(`{"b":{"y":false,"x":0},"a":1}`)
+		req["ordered_array"] = json.RawMessage(`[1, 2, {"k":"v"}]`)
+		req["tls"] = json.RawMessage(`{"meta":"disabled-meta"}`)
+		payload, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hooks.reset()
+		before := routeGuardSnapshotNow(t)
+		if _, err := env.cfg.Save("outbounds", "edit", payload, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("same effective managed outbound with large integer should be no-op success online: %v", err)
+		}
+		upserts, reloads, versions := hooks.snapshot()
+		if len(upserts) != 0 || reloads != 0 || versions != 0 {
+			t.Fatalf("exact numeric no-op edit applied core changes: upserts=%v reloads=%d versions=%d", upserts, reloads, versions)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("exact numeric no-op edit replaced Box")
+		}
+		persisted := routeOutboundRow(t, env.db, "out-RG-001")
+		var persistedOpts map[string]json.RawMessage
+		if err := json.Unmarshal(persisted.Options, &persistedOpts); err != nil {
+			t.Fatal(err)
+		}
+		if string(persistedOpts["large_integer"]) != "9007199254740993" {
+			t.Fatalf("persisted options lost exact integer precision: got %s", persistedOpts["large_integer"])
+		}
+		var meta map[string]any
+		if err := json.Unmarshal(persistedOpts["precision_meta"], &meta); err != nil {
+			t.Fatalf("persisted precision_meta invalid: %v", err)
+		}
+		if meta["retain"] != "yes" || meta["zero"] != float64(0) {
+			t.Fatalf("persisted non-dialing metadata lost or altered: %v", meta)
+		}
+		var persistedTLS map[string]any
+		if err := json.Unmarshal(persistedOpts["tls"], &persistedTLS); err != nil || persistedTLS["meta"] != "disabled-meta" {
+			t.Fatalf("persisted disabled-TLS metadata lost: %v", persistedTLS)
+		}
+		if string(persistedOpts["meaningful_false"]) != "false" || string(persistedOpts["zero_number"]) != "0" {
+			t.Fatalf("meaningful false/zero changed: false=%s zero=%s", persistedOpts["meaningful_false"], persistedOpts["zero_number"])
+		}
+		// Disabled TLS metadata remains editable while effective TLS stays omitted.
+		req["tls"] = json.RawMessage(`{"enabled":false,"meta":"edited-disabled-meta"}`)
+		req["nested"] = json.RawMessage(`{"a":1,"b":{"x":0,"y":false}}`)
+		req["ordered_array"] = json.RawMessage(`[1,2,{"k":"v"}]`)
+		payload, err = json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hooks.reset()
+		if _, err := env.cfg.Save("outbounds", "edit", payload, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("disabled-TLS metadata edit should stay no-op success online: %v", err)
+		}
+		upserts, reloads, versions = hooks.snapshot()
+		if len(upserts) != 0 || reloads != 0 || versions != 0 {
+			t.Fatalf("disabled-TLS metadata edit applied core changes: upserts=%v reloads=%d versions=%d", upserts, reloads, versions)
+		}
+		persisted = routeOutboundRow(t, env.db, "out-RG-001")
+		if err := json.Unmarshal(persisted.Options, &persistedOpts); err != nil {
+			t.Fatal(err)
+		}
+		var editedTLS map[string]any
+		if err := json.Unmarshal(persistedOpts["tls"], &editedTLS); err != nil || editedTLS["meta"] != "edited-disabled-meta" || editedTLS["enabled"] != false {
+			t.Fatalf("edited disabled-TLS metadata was not persisted: %v", editedTLS)
+		}
+		for _, mutate := range []struct {
+			name string
+			set  func(map[string]json.RawMessage)
+		}{
+			{name: "numeric-change", set: func(m map[string]json.RawMessage) { m["large_integer"] = json.RawMessage(`9007199254740992`) }},
+			{name: "array-order", set: func(m map[string]json.RawMessage) { m["ordered_array"] = json.RawMessage(`[2,1,{"k":"v"}]`) }},
+			{name: "meaningful-false", set: func(m map[string]json.RawMessage) { m["meaningful_false"] = json.RawMessage(`true`) }},
+			{name: "zero-change", set: func(m map[string]json.RawMessage) { m["zero_number"] = json.RawMessage(`0.0`) }},
+		} {
+			changedReq := map[string]json.RawMessage{}
+			for k, v := range req {
+				changedReq[k] = v
+			}
+			mutate.set(changedReq)
+			changedPayload, err := json.Marshal(changedReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeReject := routeGuardSnapshotNow(t)
+			_, err = env.cfg.Save("outbounds", "edit", changedPayload, "", "admin", "panel.example")
+			if err == nil {
+				t.Fatalf("%s was treated as no-op and allowed online", mutate.name)
+			}
+			if strings.Contains(strings.ToLower(err.Error()), "maintenance") {
+				t.Fatalf("%s unexpectedly required maintenance: %v", mutate.name, err)
+			}
+			routeGuardRequireUnchanged(t, mutate.name+" rejection", beforeReject, routeGuardSnapshotNow(t))
+		}
+		after := routeGuardSnapshotNow(t)
+		if after.AuditCount != before.AuditCount+2 || after.LastUpdate == 123 || !reflectEqualBindings(before.Bindings, after.Bindings) {
+			t.Fatal("exact numeric no-op edit broke audit/LastUpdate/binding contract")
+		}
+		if line, err := routeOutboundStreamExchange(t, aLong, "after-exact-noop"); err != nil || line != "EXIT-RG-A:after-exact-noop" {
+			t.Fatalf("A long stream after exact numeric no-op = %q err=%v", line, err)
+		}
+	})
+}
+
+func TestCoreApplyRouteOutboundOnlineSameTagTargetAndAuthRejected(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeOutboundSetup(t)
+		prevLU := atomic.SwapInt64(&LastUpdate, 123)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
+		routeGuardAssertExits(t, env.routeGuardEnv, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+		boxBefore := corePtr.GetInstance()
+		aLong := routeOutboundStreamMarker(t, env, env.clientA.UUID)
+		bLong := routeOutboundStreamMarker(t, env, env.clientB.UUID)
+		bobLong := routeGuardOpenBobLongStream(t, env.routeGuardEnv)
+
+		// Same-tag target+auth edit applies hot; existing streams survive while
+		// new connections use the new target.
+		rowA := routeOutboundRow(t, env.db, "out-RG-001")
+		targetPayload := routeOutboundEditPayload(t, rowA, func(p map[string]any) {
+			p["server"] = "127.0.0.1"
+			p["server_port"] = env.exitCPort
+			p["username"] = "rg-user-c"
+			p["password"] = "rg-pass-c"
+		})
+		if _, err := env.cfg.Save("outbounds", "edit", targetPayload, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("save-target online managed Save: %v", err)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("save-target replaced Box")
+		}
+		opts := routeOutboundOptionValues(t, routeOutboundRow(t, env.db, "out-RG-001"))
+		if int(opts["server_port"].(float64)) != env.exitCPort || opts["username"] != "rg-user-c" || opts["password"] != "rg-pass-c" {
+			t.Fatal("save-target did not persist new target/auth")
+		}
+		if got := routeGuardProbe(t, env.inboundPort, env.clientA.UUID, env.echoPort, "save-target-a"); got != "EXIT-RG-C" {
+			t.Fatalf("A after save-target = %q, want EXIT-RG-C", got)
+		}
+		if line, err := routeOutboundStreamExchange(t, aLong, "a-old-stream"); err != nil || line != "EXIT-RG-A:a-old-stream" {
+			t.Fatalf("A existing stream after save-target = %q err=%v", line, err)
+		}
+		if line, err := routeOutboundStreamExchange(t, bLong, "b-after-a-target"); err != nil || line != "EXIT-RG-B:b-after-a-target" {
+			t.Fatalf("B existing stream after A target change = %q err=%v", line, err)
+		}
+		if line, err := routeOutboundStreamExchange(t, bobLong, "bob-after-a-target"); err != nil || line != "bob-after-a-target!" {
+			t.Fatalf("Bob existing stream after A target change = %q err=%v", line, err)
+		}
+
+		// Same-tag auth edit applies hot; existing streams keep running and new
+		// connections are rejected by the wrong exit credentials (no direct fallback).
+		rowA = routeOutboundRow(t, env.db, "out-RG-001")
+		authPayload := routeOutboundEditPayload(t, rowA, func(p map[string]any) {
+			p["username"] = "changed-user"
+			p["password"] = "changed-pass"
+		})
+		if _, err := env.cfg.Save("outbounds", "edit", authPayload, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("save-auth online managed Save: %v", err)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("save-auth replaced Box")
+		}
+		opts = routeOutboundOptionValues(t, routeOutboundRow(t, env.db, "out-RG-001"))
+		if opts["username"] != "changed-user" || opts["password"] != "changed-pass" {
+			t.Fatal("save-auth did not persist changed auth")
+		}
+		if line, err := routeOutboundTryMarker(t, env, env.clientA.UUID); err == nil && line == "EXIT-RG-C" {
+			t.Fatal("new A connection succeeded with wrong exit credentials")
+		}
+		if line, err := routeOutboundStreamExchange(t, aLong, "a-old-stream-after-auth"); err != nil || line != "EXIT-RG-A:a-old-stream-after-auth" {
+			t.Fatalf("A existing stream after auth change = %q err=%v", line, err)
+		}
+
+		// ReplaceServers target-only edit on B applies hot.
+		rowB := routeOutboundRow(t, env.db, "out-RG-002")
+		valsB := routeOutboundOptionValues(t, rowB)
+		bServer, _ := valsB["server"].(string)
+		bPort, _ := valsB["server_port"].(float64)
+		bUser, _ := valsB["username"].(string)
+		bPass, _ := valsB["password"].(string)
+		if res, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{{
+			Tag: "out-RG-002", Server: "127.0.0.1", ServerPort: uint16(env.exitCPort), Username: "rg-user-c", Password: "rg-pass-c",
+		}}); err != nil || !res.Applied {
+			t.Fatalf("replace-target online managed Replace res=%+v err=%v", res, err)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("replace-target replaced Box")
+		}
+		if got := routeGuardProbe(t, env.inboundPort, env.clientB.UUID, env.echoPort, "replace-target-b"); got != "EXIT-RG-C" {
+			t.Fatalf("B after replace-target = %q, want EXIT-RG-C", got)
+		}
+		optsB := routeOutboundOptionValues(t, routeOutboundRow(t, env.db, "out-RG-002"))
+		if optsB["server"] != "127.0.0.1" || int(optsB["server_port"].(float64)) != env.exitCPort || optsB["username"] != "rg-user-c" || optsB["password"] != "rg-pass-c" {
+			t.Fatal("replace-target did not persist B target")
+		}
+		if line, err := routeOutboundStreamExchange(t, bLong, "b-old-stream"); err != nil || line != "EXIT-RG-B:b-old-stream" {
+			t.Fatalf("B existing stream after replace-target = %q err=%v", line, err)
+		}
+
+		// ReplaceServers auth-only edit on B applies hot and rejects new auth.
+		if res, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{{
+			Tag: "out-RG-002", Server: bServer, ServerPort: uint16(bPort), Username: "changed-b", Password: "changed-b-pass",
+		}}); err != nil || !res.Applied {
+			t.Fatalf("replace-auth online managed Replace res=%+v err=%v", res, err)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("replace-auth replaced Box")
+		}
+		optsB = routeOutboundOptionValues(t, routeOutboundRow(t, env.db, "out-RG-002"))
+		if optsB["server"] != bServer || int(optsB["server_port"].(float64)) != int(bPort) || optsB["username"] != "changed-b" || optsB["password"] != "changed-b-pass" {
+			t.Fatal("replace-auth did not persist B auth")
+		}
+		if line, err := routeOutboundTryMarker(t, env, env.clientB.UUID); err == nil && line != "" {
+			t.Fatalf("new B connection succeeded with wrong exit auth line=%q", line)
+		}
+		if line, err := routeOutboundStreamExchange(t, bLong, "b-old-stream-after-auth"); err != nil || line != "EXIT-RG-B:b-old-stream-after-auth" {
+			t.Fatalf("B existing stream after auth change = %q err=%v", line, err)
+		}
+		if line, err := routeOutboundStreamExchange(t, bobLong, "bob-after-same-tag"); err != nil || line != "bob-after-same-tag!" {
+			t.Fatalf("Bob existing stream after same-tag edits = %q err=%v", line, err)
+		}
+		_ = bUser
+		_ = bPass
+	})
 }
