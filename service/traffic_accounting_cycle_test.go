@@ -329,14 +329,15 @@ func cycleRequireUsage(t *testing.T, db *gorm.DB, id uint, wantUp, wantDown int6
 	return row
 }
 
-func cycleRequireHistory(t *testing.T, db *gorm.DB, user string, wantUp, wantDown int64, label string) {
+func cycleRequireClientHistory(t *testing.T, db *gorm.DB, clientID uint, wantUp, wantDown int64, label string) {
 	t.Helper()
 	var rows []struct {
 		Direction bool
 		Traffic   int64
 	}
-	if err := db.Raw(`SELECT direction, COALESCE(SUM(traffic),0) AS traffic FROM stats WHERE resource = 'user' AND tag = ? GROUP BY direction`, user).Scan(&rows).Error; err != nil {
-		t.Fatalf("%s history query for %s: %v", label, user, err)
+	tag := statsClientTag(uint64(clientID))
+	if err := db.Raw(`SELECT direction, COALESCE(SUM(traffic),0) AS traffic FROM stats WHERE resource = ? AND tag = ? GROUP BY direction`, statsClientResource, tag).Scan(&rows).Error; err != nil {
+		t.Fatalf("%s history query for client %d: %v", label, clientID, err)
 	}
 	var up, down int64
 	for _, row := range rows {
@@ -347,7 +348,29 @@ func cycleRequireHistory(t *testing.T, db *gorm.DB, user string, wantUp, wantDow
 		}
 	}
 	if up != wantUp || down != wantDown {
-		t.Fatalf("%s history for %s = %d/%d, want %d/%d", label, user, up, down, wantUp, wantDown)
+		t.Fatalf("%s client history for %d = %d/%d, want %d/%d", label, clientID, up, down, wantUp, wantDown)
+	}
+}
+
+// cycleRequireHistory resolves the fixture's current stable id by name and
+// checks the stable-id client history, never legacy name-keyed user rows.
+func cycleRequireHistory(t *testing.T, db *gorm.DB, user string, wantUp, wantDown int64, label string) {
+	t.Helper()
+	var client model.Client
+	if err := db.Where("name = ?", user).First(&client).Error; err != nil {
+		t.Fatalf("%s history client lookup for %s: %v", label, user, err)
+	}
+	cycleRequireClientHistory(t, db, client.Id, wantUp, wantDown, label)
+}
+
+func cycleRequireNoLegacyUserHistory(t *testing.T, db *gorm.DB, label string, users ...string) {
+	t.Helper()
+	var count int64
+	if err := db.Model(&model.Stats{}).Where("resource = ? AND tag IN ?", "user", users).Count(&count).Error; err != nil {
+		t.Fatalf("%s legacy user history query: %v", label, err)
+	}
+	if count != 0 {
+		t.Fatalf("%s wrote %d legacy name-keyed user history rows for %v", label, count, users)
 	}
 }
 
@@ -551,9 +574,9 @@ func TestTrafficAccountingCycleProductionVlessBothBackends(t *testing.T) {
 		}
 
 		// Rename in place after a real pending batch was sampled; the cycle must
-		// settle the old persisted batch to the same stable id with old history
-		// label, then sample and settle the renamed tail, and publish online
-		// tags only from the active tail.
+		// settle the old persisted batch to the same stable id, then sample and
+		// settle the renamed tail to that same id, and publish online tags only
+		// from the active tail.
 		conn.exchange(t, "a4")
 		cycleWaitTrackerUserBytes(t, tracker, oldName, 12, 16)
 		oldSample, err := acc.Sample(tracker, db, optsHistory)
@@ -607,8 +630,8 @@ func TestTrafficAccountingCycleProductionVlessBothBackends(t *testing.T) {
 			t.Fatalf("cycle5 renamed settlement = %+v", settledNew)
 		}
 		cycleRequireUsage(t, db, row.Id, 15, 20, "cycle5 rename")
-		cycleRequireHistory(t, db, oldName, 9, 12, "cycle5 old history")
-		cycleRequireHistory(t, db, newName, 3, 4, "cycle5 renamed history")
+		cycleRequireClientHistory(t, db, row.Id, 12, 16, "cycle5 renamed stable history")
+		cycleRequireNoLegacyUserHistory(t, db, "cycle5 rename", oldName, newName)
 		cycleRequireCheckpoint(t, db, cy5.Sample.Instance, cy5.Sample.BatchID, cy5.Sample.Digest, "cycle5")
 		cycleRequireNoPending(t, acc, tracker, "cycle5")
 		// Both batches belong to the same live tracker instance: the old
@@ -640,12 +663,12 @@ func TestTrafficAccountingCycleProductionVlessBothBackends(t *testing.T) {
 			t.Fatalf("cycle6 result = %+v", cy6)
 		}
 		cycleRequireUsage(t, db, row.Id, 15, 20, "cycle6 retry")
-		cycleRequireHistory(t, db, oldName, 9, 12, "cycle6 retry old history")
-		cycleRequireHistory(t, db, newName, 3, 4, "cycle6 retry renamed history")
+		cycleRequireClientHistory(t, db, row.Id, 12, 16, "cycle6 retry stable history")
+		cycleRequireNoLegacyUserHistory(t, db, "cycle6 retry rename", oldName, newName)
 		cycleRequireCheckpoint(t, db, cy6.Sample.Instance, cy6.Sample.BatchID, cy6.Sample.Digest, "cycle6")
 		cycleRequireNoPending(t, acc, tracker, "cycle6")
 		cycleRequireOnlineTags(t, "cycle6 empty retry", nil, nil, nil)
-		t.Logf("CYCLE_PRODUCTION_SUMMARY old=%s new=%s usage=15/20 old_history=9/12 new_history=3/4 batches=%d/%d/%d/%d/%d/%d",
+		t.Logf("CYCLE_PRODUCTION_SUMMARY old=%s new=%s usage=15/20 stable_history=12/16 batches=%d/%d/%d/%d/%d/%d",
 			oldName, newName, cy1.Sample.BatchID, cy2.Sample.BatchID, cy3.Sample.BatchID, cy4.Sample.BatchID, cy5.Sample.BatchID, cy6.Sample.BatchID)
 	})
 }
