@@ -77,6 +77,18 @@ func lockLegacyStatsReset() func() {
 	return sync.OnceFunc(legacyStatsSettlementMu.RUnlock)
 }
 
+// checkLegacyStatsReset requires the caller to hold the legacy settlement
+// read lock until its transaction has completed.
+func checkLegacyStatsReset() *ClientResourceError {
+	statsMu.Lock()
+	hasPending := len(pendingStats) != 0 || len(pendingUsage) != 0
+	statsMu.Unlock()
+	if hasPending {
+		return clientErr("DB_BUSY", "traffic settlement is pending; retry the reset after settlement succeeds")
+	}
+	return nil
+}
+
 func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error {
 	legacyStatsSettlementMu.Lock()
 	defer legacyStatsSettlementMu.Unlock()

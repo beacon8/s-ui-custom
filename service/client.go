@@ -1418,11 +1418,8 @@ func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 // All callers take the legacy settlement read lock before opening tx. Check
 // pending only for an actual reset, after schedule and idempotency checks.
 func (s *ClientService) resetAllClientsTrafficTx(tx *gorm.DB, dt int64) ([]uint, bool, *ClientResourceError) {
-	statsMu.Lock()
-	hasPending := len(pendingStats) != 0 || len(pendingUsage) != 0
-	statsMu.Unlock()
-	if hasPending {
-		return nil, false, clientErr("DB_BUSY", "traffic settlement is pending; retry the reset after settlement succeeds")
+	if ce := checkLegacyStatsReset(); ce != nil {
+		return nil, false, ce
 	}
 	lockedIDs, ce := loadClientCandidateIDs(tx, "1 = 1")
 	if ce != nil {
