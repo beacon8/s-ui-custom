@@ -24,6 +24,7 @@ func traceStatsMigrationSQL(query string) {
 const (
 	statsBucketIndexName = "idx_stats_bucket"
 	statsTableName       = "stats"
+	statsCollationProbe  = "__sui_stats_collation_probe"
 )
 
 var statsRequiredColumns = map[string]bool{
@@ -63,9 +64,29 @@ func sqliteValueString(value any) string {
 	}
 }
 
-func querySQLitePragma(db *gorm.DB, pragma string) ([]map[string]string, error) {
-	traceStatsMigrationSQL(pragma)
-	rows, err := db.Raw(pragma).Rows()
+// sqliteFoldIdentifier implements SQLite's ASCII-only identifier folding
+// (sqlite3StrICmp): ASCII A-Z fold to a-z; other bytes are compared exactly.
+func sqliteFoldIdentifier(name string) string {
+	b := []byte(name)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+func escapeSQLiteLiteral(value string) string {
+	return strings.ReplaceAll(value, "'", "''")
+}
+
+func quoteSQLiteIdentifier(value string) string {
+	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
+}
+
+func querySQLiteRows(db *gorm.DB, query string) ([]map[string]string, error) {
+	traceStatsMigrationSQL(query)
+	rows, err := db.Raw(query).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -96,19 +117,33 @@ func querySQLitePragma(db *gorm.DB, pragma string) ([]map[string]string, error) 
 	return out, nil
 }
 
-func statsTableExists(db *gorm.DB) (bool, error) {
-	const query = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'stats'"
-	traceStatsMigrationSQL(query)
-	var count int64
-	if err := db.Raw(query).Scan(&count).Error; err != nil {
-		return false, err
+// statsTableName finds the real table object matching "stats" under SQLite's
+// case-insensitive identifier rules. A case-variant name is returned so the
+// caller can refuse it before any rewrite (GORM canonical schema uses exact
+// "stats").
+func findStatsTableName(db *gorm.DB) (string, bool, error) {
+	const query = "SELECT name FROM sqlite_master WHERE type = 'table'"
+	rows, err := querySQLiteRows(db, query)
+	if err != nil {
+		return "", false, err
 	}
-	return count > 0, nil
+	matches := make([]string, 0, 1)
+	for _, row := range rows {
+		if sqliteFoldIdentifier(row["name"]) == sqliteFoldIdentifier(statsTableName) {
+			matches = append(matches, row["name"])
+		}
+	}
+	if len(matches) == 0 {
+		return "", false, nil
+	}
+	if len(matches) > 1 {
+		return "", false, fmt.Errorf("multiple table objects match stats: %v", matches)
+	}
+	return matches[0], true, nil
 }
 
 func statsBucketIndexColumns(db *gorm.DB, indexName string) (string, error) {
-	escaped := strings.ReplaceAll(indexName, "'", "''")
-	rows, err := querySQLitePragma(db, fmt.Sprintf("PRAGMA index_xinfo('%s')", escaped))
+	rows, err := querySQLiteRows(db, fmt.Sprintf("PRAGMA index_xinfo('%s')", escapeSQLiteLiteral(indexName)))
 	if err != nil {
 		return "", err
 	}
@@ -141,98 +176,113 @@ func statsBucketIndexColumns(db *gorm.DB, indexName string) (string, error) {
 	return "", nil
 }
 
-// inspectStatsBucketIndex checks the real SQLite index semantics rather than
-// the index name alone: canonical idx_stats_bucket must be a non-partial unique
-// BINARY index over exactly (resource, tag, date_time, direction). Any other
-// equivalent unique non-partial BINARY index on stats is also sufficient proof
-// that duplicate buckets cannot exist; GORM AutoMigrate can still add the
-// canonical name without reading stats rows. A same-name object on another
-// table, partial/non-unique/wrong-column index, or expression/collation index
-// is rejected without deleting user schema.
-func inspectStatsBucketIndex(db *gorm.DB) (statsIndexState, string, error) {
-	const objectQuery = "SELECT type AS object_type, tbl_name AS table_name FROM sqlite_master WHERE name = 'idx_stats_bucket'"
-	traceStatsMigrationSQL(objectQuery)
-	var objects []struct {
-		ObjectType string
-		TableName  string
-	}
-	if err := db.Raw(objectQuery).Scan(&objects).Error; err != nil {
-		return statsIndexInvalid, "", err
-	}
-	indexList, err := querySQLitePragma(db, "PRAGMA index_list('stats')")
+// inspectStatsBucketIndex checks real SQLite index semantics and identifier
+// conflicts (SQLite folds ASCII identifiers case-insensitively). Canonical
+// idx_stats_bucket must be a non-partial unique BINARY index on exactly
+// (resource, tag, date_time, direction). Any other equivalent unique non-partial
+// BINARY index on stats is sufficient proof that duplicate buckets cannot
+// exist, provided no object conflicts with the canonical index identifier.
+func inspectStatsBucketIndex(db *gorm.DB, tableName string) (statsIndexState, string, error) {
+	const objectQuery = "SELECT type AS object_type, name AS object_name, tbl_name AS table_name FROM sqlite_master"
+	objects, err := querySQLiteRows(db, objectQuery)
 	if err != nil {
 		return statsIndexInvalid, "", err
 	}
-	canonicalSeen := false
+	var canonicalObject map[string]string
+	canonicalFold := sqliteFoldIdentifier(statsBucketIndexName)
+	for _, obj := range objects {
+		if sqliteFoldIdentifier(obj["object_name"]) != canonicalFold {
+			continue
+		}
+		if canonicalObject != nil {
+			return statsIndexInvalid, fmt.Sprintf("multiple sqlite objects conflict with index name %q", statsBucketIndexName), nil
+		}
+		canonicalObject = obj
+	}
+	if canonicalObject != nil {
+		name := canonicalObject["object_name"]
+		typ := canonicalObject["object_type"]
+		table := canonicalObject["table_name"]
+		if name != statsBucketIndexName {
+			return statsIndexInvalid, fmt.Sprintf("sqlite object %q conflicts with canonical index %q (SQLite identifiers are case-insensitive)", name, statsBucketIndexName), nil
+		}
+		if typ != "index" || sqliteFoldIdentifier(table) != sqliteFoldIdentifier(tableName) {
+			return statsIndexInvalid, fmt.Sprintf("sqlite object named %q is a %s on %q, not a unique index on stats", name, typ, table), nil
+		}
+	}
+	indexList, err := querySQLiteRows(db, fmt.Sprintf("PRAGMA index_list('%s')", escapeSQLiteLiteral(tableName)))
+	if err != nil {
+		return statsIndexInvalid, "", err
+	}
 	validEquivalent := false
 	for _, row := range indexList {
 		name := row["name"]
-		isCanonical := name == statsBucketIndexName
+		isCanonical := sqliteFoldIdentifier(name) == canonicalFold
 		if isCanonical {
-			canonicalSeen = true
-		}
-		if row["unique"] != "1" {
-			if isCanonical {
+			if name != statsBucketIndexName {
+				return statsIndexInvalid, fmt.Sprintf("index %q conflicts with canonical index %q (SQLite identifiers are case-insensitive)", name, statsBucketIndexName), nil
+			}
+			if canonicalObject == nil {
+				return statsIndexInvalid, fmt.Sprintf("index %q is not present as a canonical sqlite index object", name), nil
+			}
+			if row["unique"] != "1" {
 				return statsIndexInvalid, fmt.Sprintf("index %q on stats is not UNIQUE", name), nil
 			}
-			continue
-		}
-		if row["partial"] != "0" {
-			if isCanonical {
+			if row["partial"] != "0" {
 				return statsIndexInvalid, fmt.Sprintf("index %q on stats is a PARTIAL unique index", name), nil
 			}
+			reason, err := statsBucketIndexColumns(db, name)
+			if err != nil {
+				return statsIndexInvalid, "", err
+			}
+			if reason != "" {
+				return statsIndexInvalid, fmt.Sprintf("index %q on stats %s", name, reason), nil
+			}
+			return statsIndexValid, "", nil
+		}
+		if row["unique"] != "1" || row["partial"] != "0" {
 			continue
 		}
 		reason, err := statsBucketIndexColumns(db, name)
 		if err != nil {
 			return statsIndexInvalid, "", err
 		}
-		if reason != "" {
-			if isCanonical {
-				return statsIndexInvalid, fmt.Sprintf("index %q on stats %s", name, reason), nil
-			}
-			continue
+		if reason == "" {
+			validEquivalent = true
 		}
-		if isCanonical {
-			return statsIndexValid, "", nil
-		}
-		validEquivalent = true
 	}
-	if len(objects) > 0 {
-		// sqlite_master has an object with the canonical name. If it was not the
-		// valid stats index handled above, refuse before touching stats.
-		typ := ""
-		table := ""
-		if len(objects) > 0 {
-			typ = objects[0].ObjectType
-			table = objects[0].TableName
-		}
-		return statsIndexInvalid, fmt.Sprintf("sqlite object named %q is a %s on %q, not a unique index on stats", statsBucketIndexName, typ, table), nil
+	if canonicalObject != nil {
+		return statsIndexInvalid, fmt.Sprintf("sqlite object named %q is a %s on %q, not a valid unique index on stats", canonicalObject["object_name"], canonicalObject["object_type"], canonicalObject["table_name"]), nil
 	}
-	if !canonicalSeen && validEquivalent {
+	if validEquivalent {
 		return statsIndexValid, "", nil
-	}
-	if canonicalSeen {
-		return statsIndexInvalid, fmt.Sprintf("index %q on stats could not be validated", statsBucketIndexName), nil
 	}
 	return statsIndexAbsent, "", nil
 }
 
-func validateStatsTableDefinition(db *gorm.DB) error {
-	rows, err := querySQLitePragma(db, "PRAGMA table_info('stats')")
+func validateStatsTableDefinition(db *gorm.DB, tableName string) error {
+	rows, err := querySQLiteRows(db, fmt.Sprintf("PRAGMA table_xinfo('%s')", escapeSQLiteLiteral(tableName)))
 	if err != nil {
 		return err
 	}
 	columns := make(map[string]bool, len(rows))
-	idPK := false
-	idInteger := false
+	pkCount := 0
+	idPK := 0
+	idType := ""
 	for _, row := range rows {
 		name := row["name"]
+		hidden := strings.TrimSpace(row["hidden"])
+		if hidden != "" && hidden != "0" {
+			return fmt.Errorf("stats table has hidden or generated column %q (hidden=%s); generated/virtual columns are not supported", name, hidden)
+		}
 		columns[name] = true
-		if name == "id" {
+		if row["pk"] != "" && row["pk"] != "0" {
+			pkCount++
 			pk, _ := strconv.Atoi(row["pk"])
-			idPK = pk > 0
-			idInteger = strings.Contains(strings.ToUpper(strings.TrimSpace(row["type"])), "INT")
+			if name == "id" {
+				idPK = pk
+				idType = row["type"]
+			}
 		}
 	}
 	var unexpected []string
@@ -255,8 +305,57 @@ func validateStatsTableDefinition(db *gorm.DB) error {
 		sort.Strings(missing)
 		return fmt.Errorf("stats table is missing column(s) %s", strings.Join(missing, ", "))
 	}
-	if !idPK || !idInteger {
-		return errors.New("stats table id column is not an INTEGER primary key; refusing to merge statistics")
+	if pkCount != 1 || idPK != 1 || !strings.EqualFold(strings.TrimSpace(idType), "INTEGER") {
+		return errors.New("stats table id must be the single-column declared INTEGER PRIMARY KEY rowid alias; refusing to merge statistics")
+	}
+	const rowidQuery = "SELECT rowid FROM stats LIMIT 0"
+	traceStatsMigrationSQL(rowidQuery)
+	rowidRows, err := db.Raw(rowidQuery).Rows()
+	if err != nil {
+		return errors.New("stats table is not a rowid table with id as the single-column INTEGER PRIMARY KEY rowid alias; refusing to merge statistics")
+	}
+	_ = rowidRows.Close()
+	indexList, err := querySQLiteRows(db, fmt.Sprintf("PRAGMA index_list('%s')", escapeSQLiteLiteral(tableName)))
+	if err != nil {
+		return err
+	}
+	for _, row := range indexList {
+		if row["origin"] == "pk" {
+			return errors.New("stats table id has a separate primary-key index instead of the single-column INTEGER PRIMARY KEY rowid alias; refusing to merge statistics")
+		}
+	}
+	return nil
+}
+
+// validateStatsBucketColumnCollations checks the effective column collations
+// by creating a temporary non-unique probe index and reading its real SQLite
+// metadata (index_xinfo). Non-BINARY column collations such as NOCASE/RTRIM
+// would fold keys during GROUP BY and would also make future GORM/ON CONFLICT
+// upserts use wrong semantics, so they are rejected before any data rewrite.
+func validateStatsBucketColumnCollations(db *gorm.DB, tableName string) error {
+	probeCreate := fmt.Sprintf("CREATE INDEX %s ON %s (%s, %s, %s, %s)",
+		quoteSQLiteIdentifier(statsCollationProbe), quoteSQLiteIdentifier(tableName),
+		quoteSQLiteIdentifier("resource"), quoteSQLiteIdentifier("tag"), quoteSQLiteIdentifier("date_time"), quoteSQLiteIdentifier("direction"))
+	traceStatsMigrationSQL(probeCreate)
+	if err := db.Exec(probeCreate).Error; err != nil {
+		return fmt.Errorf("creating stats collation probe index: %w", err)
+	}
+	rows, err := querySQLiteRows(db, fmt.Sprintf("PRAGMA index_xinfo('%s')", escapeSQLiteLiteral(statsCollationProbe)))
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row["key"] != "1" {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(row["coll"]), "BINARY") {
+			return fmt.Errorf("stats column %q uses collation %s; BINARY collation is required for canonical stats buckets", row["name"], row["coll"])
+		}
+	}
+	dropProbe := fmt.Sprintf("DROP INDEX %s", quoteSQLiteIdentifier(statsCollationProbe))
+	traceStatsMigrationSQL(dropProbe)
+	if err := db.Exec(dropProbe).Error; err != nil {
+		return fmt.Errorf("dropping stats collation probe index: %w", err)
 	}
 	return nil
 }
@@ -292,41 +391,42 @@ func validateStatsRowsForRewrite(db *gorm.DB) error {
 	return nil
 }
 
-func collapseStatsDuplicates(groups int64) error {
+// collapseStatsDuplicates runs inside the caller's transaction after table
+// validation and under the acquired write lock.
+func collapseStatsDuplicates(tx *gorm.DB, groups int64) error {
 	log.Printf("stats: collapsing %d duplicate group(s) before adding unique index", groups)
-	return db.Transaction(func(tx *gorm.DB) error {
-		const dropExistingTempSQL = "DROP TABLE IF EXISTS temp.stats_dedup"
-		traceStatsMigrationSQL(dropExistingTempSQL)
-		if err := tx.Exec(dropExistingTempSQL).Error; err != nil {
-			return err
-		}
-		const createDedupSQL = `CREATE TEMP TABLE stats_dedup AS
-			SELECT MIN(id) AS id, resource, tag, date_time, direction, SUM(traffic) AS traffic
-			FROM stats GROUP BY resource, tag, date_time, direction`
-		traceStatsMigrationSQL(createDedupSQL)
-		if err := tx.Exec(createDedupSQL).Error; err != nil {
-			return fmt.Errorf("aggregating duplicate stats buckets (possible int64 traffic overflow): %w", err)
-		}
-		traceStatsMigrationSQL("DELETE FROM stats")
-		if err := tx.Exec("DELETE FROM stats").Error; err != nil {
-			return err
-		}
-		const insertDedupSQL = `INSERT INTO stats (id, resource, tag, date_time, direction, traffic)
-			SELECT id, resource, tag, date_time, direction, traffic FROM temp.stats_dedup`
-		traceStatsMigrationSQL(insertDedupSQL)
-		if err := tx.Exec(insertDedupSQL).Error; err != nil {
-			return err
-		}
-		traceStatsMigrationSQL("DROP TABLE temp.stats_dedup")
-		return tx.Exec("DROP TABLE temp.stats_dedup").Error
-	})
+	const dropExistingTempSQL = "DROP TABLE IF EXISTS temp.stats_dedup"
+	traceStatsMigrationSQL(dropExistingTempSQL)
+	if err := tx.Exec(dropExistingTempSQL).Error; err != nil {
+		return err
+	}
+	const createDedupSQL = `CREATE TEMP TABLE stats_dedup AS
+		SELECT MIN(id) AS id, resource, tag, date_time, direction, SUM(traffic) AS traffic
+		FROM stats GROUP BY resource COLLATE BINARY, tag COLLATE BINARY, date_time COLLATE BINARY, direction COLLATE BINARY`
+	traceStatsMigrationSQL(createDedupSQL)
+	if err := tx.Exec(createDedupSQL).Error; err != nil {
+		return fmt.Errorf("aggregating duplicate stats buckets (possible int64 traffic overflow): %w", err)
+	}
+	traceStatsMigrationSQL("DELETE FROM stats")
+	if err := tx.Exec("DELETE FROM stats").Error; err != nil {
+		return err
+	}
+	const insertDedupSQL = `INSERT INTO stats (id, resource, tag, date_time, direction, traffic)
+		SELECT id, resource, tag, date_time, direction, traffic FROM temp.stats_dedup`
+	traceStatsMigrationSQL(insertDedupSQL)
+	if err := tx.Exec(insertDedupSQL).Error; err != nil {
+		return err
+	}
+	traceStatsMigrationSQL("DROP TABLE temp.stats_dedup")
+	return tx.Exec("DROP TABLE temp.stats_dedup").Error
 }
 
-// dedupStats is the SQLite startup stats upgrade path. It performs the
-// historical duplicate-traffic merge/rewrite only when the table does not
-// already have a proven complete unique bucket constraint. Normal startups
-// (valid index present) read only schema/index metadata and never scan or
-// rewrite historical stats rows. PostgreSQL startup does not call this path.
+// dedupStats is the SQLite startup stats upgrade path. It performs schema/
+// duplicate validation, historical merge and canonical unique-index creation
+// inside one write transaction only when no proven complete unique bucket
+// constraint exists. Normal startups with a valid constraint read only schema/
+// index metadata and never scan or rewrite stats rows. PostgreSQL startup does
+// not call this path.
 func dedupStats() error {
 	if db == nil {
 		return errors.New("database is not open")
@@ -334,14 +434,17 @@ func dedupStats() error {
 	if db.Dialector.Name() != "sqlite" {
 		return nil
 	}
-	exists, err := statsTableExists(db)
+	tableName, exists, err := findStatsTableName(db)
 	if err != nil {
-		return fmt.Errorf("stats migration: checking stats table: %w", err)
+		return fmt.Errorf("stats migration: locating stats table: %w", err)
 	}
 	if !exists {
 		return nil
 	}
-	state, reason, err := inspectStatsBucketIndex(db)
+	if tableName != statsTableName {
+		return fmt.Errorf("stats migration: table %q conflicts with canonical table %q (SQLite identifiers are case-insensitive); refusing to modify stats", tableName, statsTableName)
+	}
+	state, reason, err := inspectStatsBucketIndex(db, tableName)
 	if err != nil {
 		return fmt.Errorf("stats migration: inspecting stats unique constraint: %w", err)
 	}
@@ -351,24 +454,62 @@ func dedupStats() error {
 	case statsIndexInvalid:
 		return fmt.Errorf("stats migration: %s; refusing to modify stats or drop existing schema", reason)
 	}
-	if err := validateStatsTableDefinition(db); err != nil {
-		return fmt.Errorf("stats migration: %w", err)
-	}
-	// The old no-index table is about to receive a unique constraint. Refuse
-	// corrupt rows (NULL/wrong type/invalid direction) before any rewrite so we
-	// never coerce or drop historical statistics silently.
-	if err := validateStatsRowsForRewrite(db); err != nil {
-		return fmt.Errorf("stats migration: %w", err)
-	}
-	groups, err := countDuplicateStatsBuckets(db)
-	if err != nil {
-		return fmt.Errorf("stats migration: counting duplicate stats buckets: %w", err)
-	}
-	if groups == 0 {
+	return db.Transaction(func(tx *gorm.DB) error {
+		// Re-inspect under the write lock so validation and rewrite cannot be
+		// separated by a concurrent schema/index change.
+		state, reason, err := inspectStatsBucketIndex(tx, tableName)
+		if err != nil {
+			return fmt.Errorf("stats migration: re-inspecting stats constraint: %w", err)
+		}
+		switch state {
+		case statsIndexValid:
+			return nil
+		case statsIndexInvalid:
+			return fmt.Errorf("stats migration: %s; refusing to modify stats or drop existing schema", reason)
+		}
+		if err := validateStatsTableDefinition(tx, tableName); err != nil {
+			return fmt.Errorf("stats migration: %w", err)
+		}
+		if err := validateStatsBucketColumnCollations(tx, tableName); err != nil {
+			return fmt.Errorf("stats migration: %w", err)
+		}
+		if err := validateStatsRowsForRewrite(tx); err != nil {
+			return fmt.Errorf("stats migration: %w", err)
+		}
+		groups, err := countDuplicateStatsBuckets(tx)
+		if err != nil {
+			return fmt.Errorf("stats migration: counting duplicate stats buckets: %w", err)
+		}
+		if groups > 0 {
+			if err := collapseStatsDuplicates(tx, groups); err != nil {
+				return fmt.Errorf("stats migration: %w", err)
+			}
+		}
+		state, reason, err = inspectStatsBucketIndex(tx, tableName)
+		if err != nil {
+			return fmt.Errorf("stats migration: re-inspecting stats constraint before index creation: %w", err)
+		}
+		switch state {
+		case statsIndexValid:
+			return nil
+		case statsIndexInvalid:
+			return fmt.Errorf("stats migration: %s; refusing to commit inconsistent stats schema", reason)
+		}
+		const createIndexSQL = `CREATE UNIQUE INDEX "idx_stats_bucket" ON "stats" ("resource", "tag", "date_time", "direction")`
+		traceStatsMigrationSQL(createIndexSQL)
+		if err := tx.Exec(createIndexSQL).Error; err != nil {
+			return fmt.Errorf("stats migration: creating canonical stats unique index: %w", err)
+		}
+		state, reason, err = inspectStatsBucketIndex(tx, tableName)
+		if err != nil {
+			return fmt.Errorf("stats migration: verifying canonical stats unique index: %w", err)
+		}
+		if state != statsIndexValid {
+			if reason == "" {
+				reason = "canonical stats unique index did not verify"
+			}
+			return fmt.Errorf("stats migration: verifying canonical stats unique index: %s", reason)
+		}
 		return nil
-	}
-	if err := collapseStatsDuplicates(groups); err != nil {
-		return fmt.Errorf("stats migration: %w", err)
-	}
-	return nil
+	})
 }

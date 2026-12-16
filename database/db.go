@@ -161,6 +161,13 @@ func InitDB(dbPath string) error {
 		return initPostgres()
 	}
 
+	// Validate/migrate legacy SQLite stats before any other initialization
+	// writes so a rejected dangerous stats structure leaves the database
+	// untouched (no default outbound or schema side effects).
+	if err = dedupStats(); err != nil {
+		return err
+	}
+
 	// Default Outbounds
 	if !db.Migrator().HasTable(&model.Outbound{}) {
 		db.Migrator().CreateTable(&model.Outbound{})
@@ -168,10 +175,6 @@ func InitDB(dbPath string) error {
 			{Type: "direct", Tag: "direct", Options: json.RawMessage(`{}`)},
 		}
 		db.Create(&defaultOutbound)
-	}
-
-	if err = dedupStats(); err != nil {
-		return err
 	}
 
 	err = db.AutoMigrate(schemaModels()...)
