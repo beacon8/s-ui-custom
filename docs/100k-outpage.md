@@ -31,12 +31,22 @@ when an edit is opened via `GET api/outbounds/:id`.
 
 - `frontend/src/outbounds/api.ts` builds only bounded page params; `useOutboundPage.ts` owns page/cursor-safe
   loading, per-request sequence guard (late/out-of-order responses discarded), empty-page fallback after
-  deleting the last row, `rev` polling every 5 s (skipped while hidden/loading), and `Data().outbounds`
-  change refresh.
+  deleting the last row, and `rev` polling every 5 s (skipped while hidden/loading). It no longer watches the
+  legacy full `Data().outbounds` array.
+- `frontend/src/router/index.ts` treats `/outbounds` as a migrated route: it calls `GET api/onlines` on entry
+  and every 10 s, never `api/load`; leaving it for an unmigrated page resets `Data().lastLoad` so the next full
+  poll is fresh. Route switches replace one timer, `/login`/logout stop it, and in-flight route polls are
+  invalidated so late responses cannot overwrite the store (`Data().invalidatePendingLoads()`).
 - `Outbounds.vue` keeps the existing table columns/actions, cross-page row selection (`preserveSelectedRowKeys`)
   and batch-only "select all matches" snapshot selection. Test scopes use `counts` for labels and the bounded
-  selection endpoint for the tag list; edit fetches detail first. `Data().outbounds`, `api/load`,
-  `ReplaceOutbounds`, `Save`, `OutboundReplaceIp` and the edit/bulk modals remain unchanged.
+  selection endpoint for the tag list. The local cache keeps only the current page rows plus selected rows
+  (not all browsed pages); a selected tag that returns with a different id (delete + same-name rebuild) is
+  dropped instead of targeting the new row. Select-all stays enabled when selections came from another filter.
+- Action dependencies are fetched per action: edit loads `GET api/outbounds/:id`; add/edit/bulk load tag choices
+  and duplicate-check rows from the credential-free `GET api/clients/options?kind=outbound` (paged, limited to
+  the modal lifetime and cleared on close/unmount). Replace-IP targets are built from selected display rows;
+  text/delete use existing `Save`/`ReplaceOutbounds` protocols, whose legacy full collection response is cleared
+  from the store after use. `api/load` and full `api/outbounds` are not requested on this route.
 
 ## Verification scope
 
@@ -44,9 +54,13 @@ when an edit is opened via `GET api/outbounds/:id`.
   cover first/middle/last/beyond pages, default/max limits, invalid inputs, cursor stability across concurrent
   inserts, search (single-line AND, batch OR/AND, literal `%`/`_`), counts, selection snapshot/top-limit,
   revision short-circuit, detail, and both `/api` and `/apiv2` auth fronts (`TestAPIv2CoversEveryPanelAction` also green).
-- Frontend (`frontend/src/outbounds/useOutboundPage.test.ts`, `frontend/src/views/Outbounds.ui.test.ts`): bounded
-  page request with no `api/load`, page turn, late response discard, empty `rev` poll keeping rows, deletion
-  page fallback, selection snapshot freeze, batch select-all, retained cross-page selection, on-demand detail.
-  `vue-tsc --noEmit` is clean.
-- Not exercised here: live Linux install/restart (no core/installer files changed) and heavy-load/large-volume
-  UI rendering.
+- Frontend (`frontend/src/router/clientsPoll.test.ts`, `frontend/src/outbounds/useOutboundPage.test.ts`,
+  `frontend/src/views/Outbounds.ui.test.ts`, `frontend/src/utils/outboundSearch.test.ts`): direct `/outbounds`
+  and 10 s ticks send `api/onlines` only (no `api/load`); switching among legacy pages, `/clients` and
+  `/outbounds` replaces the timer, refreshes legacy data without `lu`, stops on login/logout and drops late
+  responses; no reload when legacy `Data().outbounds` changes; bounded page request/page turn/late discard/
+  unchanged poll/deletion fallback/selection snapshot/batch select-all/cross-page selection/on-demand detail/
+  per-action options and same-name rebuild selection drop. `vue-tsc --noEmit` is clean.
+- Not exercised here: live Linux install/restart (no core/installer files changed), heavy-load/large-volume
+  UI rendering, and endpoint tags in detour selectors (no credential-free endpoint option projection exists;
+  only already-present endpoint tags are merged, without fetching full endpoint credentials).

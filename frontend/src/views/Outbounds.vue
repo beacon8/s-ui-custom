@@ -373,6 +373,7 @@
 <script lang="ts" setup>
 import Data from '@/store/modules/data'
 import HttpUtils from '@/plugins/httputil'
+import clientApi from '@/clients/api'
 import OutboundVue from '@/layouts/modals/Outbound.vue'
 import OutboundBulk from '@/layouts/modals/OutboundBulk.vue'
 import OutboundReplaceIp from '@/layouts/modals/OutboundReplaceIp.vue'
@@ -420,10 +421,6 @@ const checkOutbound = async (tag: string, link: string = testLink.value ?? ''): 
 // restriction the replace-IP action needs.
 const testable = (o: Pick<OutboundListRow, 'type'>) => o.type !== 'block'
 
-const outbounds = computed((): Outbound[] => {
-  return <Outbound[]> Data().outbounds
-})
-
 const {
   query,
   page,
@@ -470,44 +467,42 @@ watch(searchQuery, (q) => {
 })
 
 const selectedTags = ref<string[]>([])
+const selectedRows = ref<Record<string, OutboundListRow>>({})
 const replaceModal = ref(false)
 const replaceDone = ref(false)
 const selectable = (item: Pick<OutboundListRow, 'type'>): boolean => ['socks', 'http'].includes(item.type)
-const knownRows = ref<Record<string, OutboundListRow>>({})
 
-const legacyRow = (tag: string): OutboundListRow | undefined => {
-  const legacy = outbounds.value.find(o => o.tag === tag)
-  if (!legacy) return undefined
-  const row: OutboundListRow = {
-    id: legacy.id,
-    type: legacy.type,
-    tag: legacy.tag,
-    server: legacy.server,
-    server_port: legacy.server_port,
-  }
-  if (Object.hasOwn(legacy, 'tls')) row.tls = Boolean(legacy.tls?.enabled)
-  return row
+const selectedRow = (tag: string): OutboundListRow | undefined => selectedRows.value[tag]
+
+const dropSelected = (tag: string): void => {
+  if (!Object.hasOwn(selectedRows.value, tag)) return
+  const next = { ...selectedRows.value }
+  delete next[tag]
+  selectedRows.value = next
+  selectedTags.value = selectedTags.value.filter(item => item !== tag)
 }
 
-const rememberRows = (rows: OutboundListRow[]): void => {
-  if (rows.length === 0) return
-  const next = { ...knownRows.value }
-  let changed = false
-  for (const row of rows) {
-    if (!row?.tag) continue
-    if (next[row.tag] !== row) {
-      next[row.tag] = row
-      changed = true
+// Keep only the current page and selected rows. A selected tag returning with
+// a different id was deleted and rebuilt; drop the old selection so a later
+// action cannot silently hit the new same-name outbound.
+watch(items, (list) => {
+  const next = { ...selectedRows.value }
+  const stale: string[] = []
+  for (const item of list) {
+    const prev = next[item.tag]
+    if (!prev) continue
+    if (prev.id !== item.id || !selectable(item)) {
+      delete next[item.tag]
+      stale.push(item.tag)
+    } else {
+      next[item.tag] = item
     }
   }
-  if (changed) knownRows.value = next
-}
-
-const findRow = (tag: string): OutboundListRow | undefined => {
-  return knownRows.value[tag] ?? legacyRow(tag)
-}
-
-watch(items, (list) => rememberRows(list), { immediate: true })
+  if (stale.length > 0) {
+    selectedRows.value = next
+    selectedTags.value = selectedTags.value.filter(tag => !stale.includes(tag))
+  }
+}, { immediate: true })
 
 // Zero outside batch mode so a disabled button does not advertise a count for
 // the full list ("select everything" by accident was the caveat).
@@ -516,18 +511,11 @@ const selectableMatchCount = computed(() => {
   return counts.filteredSelectable
 })
 
-const selectedSelectableCount = computed(() => {
-  return selectedTags.value.filter((tag) => {
-    const row = findRow(tag)
-    return row !== undefined && selectable(row)
-  }).length
-})
-
-// Only an applied batch query may select across pages. Clearing the search
-// restores the full list, and this must not become "select every outbound".
+// Selections from another filter must not disable selecting the new match set:
+// only an empty filtered match set blocks this action. Re-selecting already
+// selected tags is a harmless snapshot merge.
 const canSelectAllMatching = computed(() => {
-  if (!batchActive.value) return false
-  return counts.filteredSelectable > selectedSelectableCount.value
+  return batchActive.value && counts.filteredSelectable > 0
 })
 
 const selectAllLoading = ref(false)
@@ -539,12 +527,15 @@ const selectAllMatching = async () => {
     if (!result.ok || !result.items) return
     // Freeze the server's snapshot rows into the local selection; later new
     // matches on the server must not silently join an existing selection.
-    rememberRows(result.items)
-    const existing = new Set(selectedTags.value)
-    const additions = result.items
-      .filter(item => selectable(item) && !existing.has(item.tag))
-      .map(item => item.tag)
-    selectedTags.value = [...selectedTags.value, ...additions]
+    const nextRows = { ...selectedRows.value }
+    const nextTags = [...selectedTags.value]
+    for (const item of result.items) {
+      if (!item?.tag || !selectable(item)) continue
+      if (!Object.hasOwn(nextRows, item.tag)) nextTags.push(item.tag)
+      nextRows[item.tag] = item
+    }
+    selectedRows.value = nextRows
+    selectedTags.value = nextTags
   } finally {
     selectAllLoading.value = false
   }
@@ -554,13 +545,16 @@ const closeReplace = () => {
   replaceModal.value = false
   if (replaceDone.value) {
     selectedTags.value = []
+    selectedRows.value = {}
     replaceDone.value = false
+    clearConfigCache()
+    void refreshPage()
   }
 }
 
 const replaceTargets = computed((): Outbound[] => {
   return selectedTags.value
-    .map(tag => findRow(tag))
+    .map(tag => selectedRows.value[tag])
     .filter((item): item is OutboundListRow => item !== undefined && selectable(item))
     .map(item => item as unknown as Outbound)
 })
@@ -568,17 +562,28 @@ const replaceTargets = computed((): Outbound[] => {
 // Ant reports the selected keys in table order. Keep the existing order and
 // append only newly selected keys, so C -> B -> A is preserved.
 const onSelectionChange = (keys: (string | number)[]) => {
-  rememberRows(items.value)
   const next = keys.map(String)
-  for (const tag of next) {
-    if (!knownRows.value[tag]) {
-      const row = legacyRow(tag)
-      if (row) rememberRows([row])
-    }
-  }
   const nextSet = new Set(next)
-  const kept = selectedTags.value.filter(tag => nextSet.has(tag))
-  const added = next.filter(tag => !selectedTags.value.includes(tag))
+  const pageByTag = new Map(items.value.map(item => [item.tag, item]))
+  const rows = { ...selectedRows.value }
+  for (const tag of Object.keys(rows)) {
+    if (!nextSet.has(tag)) delete rows[tag]
+  }
+  for (const tag of next) {
+    const pageRow = pageByTag.get(tag)
+    if (!pageRow) continue
+    const prev = rows[tag]
+    if (prev && prev.id !== pageRow.id) {
+      // Same-name rebuild: never redirect the old selection onto the new row.
+      delete rows[tag]
+      continue
+    }
+    rows[tag] = pageRow
+  }
+  const finalTags = next.filter(tag => Object.hasOwn(rows, tag))
+  selectedRows.value = rows
+  const kept = selectedTags.value.filter(tag => finalTags.includes(tag))
+  const added = finalTags.filter(tag => !selectedTags.value.includes(tag))
   selectedTags.value = [...kept, ...added]
 }
 
@@ -590,7 +595,10 @@ const rowSelection = computed(() => ({
 }))
 
 const outboundTags = computed((): string[] => {
-  return [...(Data().outbounds?.map((o:Outbound) => o.tag) ?? []), ...(Data().endpoints?.map(e => e.tag) ?? [])]
+  const tags = new Set<string>()
+  for (const o of Data().outbounds ?? []) if (o?.tag) tags.add(o.tag)
+  for (const e of Data().endpoints ?? []) if (e?.tag) tags.add(e.tag)
+  return [...tags]
 })
 
 const onlines = computed(() => {
@@ -636,7 +644,7 @@ const testableAllCount = computed(() => counts.testable)
 const testableFilteredCount = computed(() => counts.filteredTestable)
 const testableSelectedTags = computed(() => {
   return selectedTags.value.filter((tag) => {
-    const row = findRow(tag)
+    const row = selectedRow(tag)
     return row !== undefined && testable(row)
   })
 })
@@ -702,6 +710,38 @@ const headers = [
   { title: i18n.global.t('actions.action'), key: 'actions' },
 ]
 
+// The full outbound list is no longer preloaded. Actions that need tag choices
+// or duplicate checks fetch the credential-free options projection on demand,
+// scoped to the modal lifetime; dialogs share Data().checkTag/Dial helpers.
+let actionOptionsSeq = 0
+const clearConfigCache = (): void => {
+  Data().outbounds = []
+  Data().endpoints = []
+}
+
+const loadActionOptions = async (): Promise<void> => {
+  const seq = ++actionOptionsSeq
+  const rows: Outbound[] = []
+  let cursor = ''
+  for (let page = 0; page < 2000; page++) {
+    const msg = await clientApi.options('outbound', '', [], cursor, 100)
+    if (seq !== actionOptionsSeq) return
+    if (!msg.success || !msg.obj) break
+    const items = Array.isArray(msg.obj.items) ? msg.obj.items : []
+    for (const option of items) {
+      const tag = String(option?.label ?? '')
+      if (!tag) continue
+      const id = Number(option?.value)
+      rows.push({ id: Number.isFinite(id) ? id : 0, type: '', tag } as Outbound)
+    }
+    const next = typeof msg.obj.nextCursor === 'string' ? msg.obj.nextCursor : ''
+    if (!next) break
+    cursor = next
+  }
+  if (seq !== actionOptionsSeq) return
+  Data().outbounds = rows
+}
+
 const modal = ref({
   visible: false,
   id: 0,
@@ -712,30 +752,47 @@ let editSeq = 0
 const showModal = async (id: number) => {
   const seq = ++editSeq
   if (id === 0) {
+    await loadActionOptions()
+    if (seq !== editSeq) return
     modal.value = { visible: true, id: 0, data: '' }
     return
   }
   // The list projection only carries display fields; load full options (with
   // credentials) on demand through the detail endpoint.
-  const msg = await outboundApi.detail(id)
+  const [, msg] = await Promise.all([loadActionOptions(), outboundApi.detail(id)])
   if (seq !== editSeq) return
-  if (!msg.success || !msg.obj) return
+  if (!msg.success || !msg.obj) {
+    clearConfigCache()
+    return
+  }
   modal.value = { visible: true, id, data: JSON.stringify(msg.obj) }
 }
 
 const closeModal = () => {
   editSeq++
+  const wasVisible = modal.value.visible
   modal.value.visible = false
+  actionOptionsSeq++
+  clearConfigCache()
+  if (wasVisible) void refreshPage()
 }
 
 const bulkModal = ref({ visible: false })
 
-const showBulkModal = () => {
+const showBulkModal = async () => {
+  const seq = ++editSeq
+  await loadActionOptions()
+  if (seq !== editSeq) return
   bulkModal.value.visible = true
 }
 
 const closeBulkModal = () => {
+  editSeq++
+  const wasVisible = bulkModal.value.visible
   bulkModal.value.visible = false
+  actionOptionsSeq++
+  clearConfigCache()
+  if (wasVisible) void refreshPage()
 }
 
 const stats = ref({
@@ -747,7 +804,9 @@ const stats = ref({
 const delOutbound = async (tag: string) => {
   const ok = await Data().save('outbounds', 'del', tag)
   if (ok) {
-    selectedTags.value = selectedTags.value.filter(item => item !== tag)
+    // Save answers with the legacy full collection; keep only bounded page rows.
+    clearConfigCache()
+    dropSelected(tag)
     await refreshPage()
   }
 }
@@ -773,8 +832,16 @@ const closeSessions = () => {
   sessions.value.visible = false
 }
 
-onMounted(() => { void start() })
-onBeforeUnmount(stop)
+onMounted(() => {
+  clearConfigCache()
+  void start()
+})
+onBeforeUnmount(() => {
+  editSeq++
+  actionOptionsSeq++
+  stop()
+  clearConfigCache()
+})
 </script>
 
 

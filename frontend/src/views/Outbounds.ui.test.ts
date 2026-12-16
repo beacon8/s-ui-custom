@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
 import Outbounds from './Outbounds.vue'
+import Data from '@/store/modules/data'
 import { installTransport, ok, type TestTransport } from '@/clients/testTransport'
 import type { OutboundListRow, OutboundPageResponse } from '@/outbounds/api'
 
@@ -88,7 +89,7 @@ const mountPage = async () => {
         OutboundVue: {
           name: 'OutboundVue',
           props: ['id', 'visible', 'data', 'tags'],
-          template: '<div class="outbound-modal-stub" :data-id="id" :data-visible="visible">{{ data }}</div>',
+          template: '<div class="outbound-modal-stub" :data-id="id" :data-visible="visible" :data-tags="(tags || []).join(\',\')">{{ data }}</div>',
         },
         OutboundReplaceIp: true,
         OutboundBulk: true,
@@ -132,6 +133,93 @@ describe('Outbounds.vue real server page wiring', () => {
     // Selection survives moving to page 2 (selected tag is not on this page).
     expect(wrapper!.text()).toContain('(1)')
     expect(transport.find('POST', 'api/outbounds/selection')).toHaveLength(0)
+  })
+
+  it('keeps same-name rebuilt rows from inheriting an old selection', async () => {
+    await mountPage()
+    const checkbox = wrapper!.find('tr[data-row-key="out-1"] input[type="checkbox"]')
+    await checkbox.setValue(true)
+    await settle()
+    expect(wrapper!.text()).toContain('(1)')
+
+    page2Rows = [row(99, { tag: 'out-1' })]
+    await wrapper!.find('.ant-pagination-item-2').trigger('click')
+    await settle()
+    expect(wrapper!.text()).toContain('out-1')
+    expect(wrapper!.text()).not.toContain('(1)')
+    const replace = wrapper!.findAll('button').find(b => b.text().includes('Replace'))!
+    expect(replace.attributes('disabled')).toBeDefined()
+  })
+
+  it('allows select-all-matching even when selections came from another filter', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/outbounds/page') {
+        pageCalls.push(req.params)
+        if (req.params.batch) {
+          return ok(pageResponse([row(11, { tag: 'out-new', type: 'http' })], {
+            total: 1,
+            counts: { total: 25, testable: 23, selectable: 2, filteredTestable: 1, filteredSelectable: 1 },
+          }))
+        }
+        return ok(pageResponse([row(1)], { total: 25 }))
+      }
+      if (req.method === 'POST' && req.url === 'api/outbounds/selection') {
+        return ok({ scope: 'selectable', items: [row(11, { tag: 'out-new', type: 'http' })], total: 1, revision: 'sel-2' })
+      }
+      return ok({})
+    })
+    await mountPage()
+    await wrapper!.find('tr[data-row-key="out-1"] input[type="checkbox"]').setValue(true)
+    await settle()
+    expect(wrapper!.text()).toContain('(1)')
+
+    const batchButton = wrapper!.findAll('button').find(b => b.text().includes('Batch search'))!
+    await batchButton.trigger('click')
+    await settle()
+    const textarea = document.body.querySelector('.batch-search textarea') as HTMLTextAreaElement | null
+    textarea!.value = 'new'
+    textarea!.dispatchEvent(new Event('input', { bubbles: true }))
+    await settle()
+    const apply = Array.from(document.body.querySelectorAll('.batch-actions button')).find(b => b.textContent?.includes('Apply')) as HTMLButtonElement | undefined
+    apply!.click()
+    await settle()
+    const selectAll = wrapper!.findAll('button').find(b => b.text().includes('Select all matches (1)'))!
+    expect(selectAll.attributes('disabled')).toBeUndefined()
+    await selectAll.trigger('click')
+    await settle()
+    expect(transport.find('POST', 'api/outbounds/selection')).toHaveLength(1)
+    expect(wrapper!.text()).toContain('(2)')
+  })
+
+  it('loads credential-free tag options per add/bulk action and never api/load', async () => {
+    let optionCalls = 0
+    transport.setHandler((req) => {
+      if (req.url === 'api/outbounds/page') {
+        pageCalls.push(req.params)
+        return ok(pageResponse([row(1)], { total: 25 }))
+      }
+      if (req.url === 'api/clients/options') {
+        optionCalls++
+        return ok({ items: [{ value: 1, label: 'out-1' }, { value: 2, label: 'direct-x' }], nextCursor: '' })
+      }
+      return ok({})
+    })
+    await mountPage()
+    expect(optionCalls).toBe(0)
+    const add = wrapper!.findAll('button').find(b => b.text().trim() === 'Add')!
+    await add.trigger('click')
+    await settle()
+    expect(optionCalls).toBe(1)
+    expect(transport.find('GET', 'api/clients/options')[0].params).toMatchObject({ kind: 'outbound', limit: 100 })
+    expect(Data().outbounds.map(o => o.tag)).toEqual(['out-1', 'direct-x'])
+    const modal = wrapper!.find('.outbound-modal-stub')
+    expect(modal.attributes('data-visible')).toBe('true')
+    expect(transport.requests.some(r => r.url === 'api/load' || r.url === 'api/outbounds')).toBe(false)
+
+    await modal.trigger('click')
+    wrapper!.findComponent({ name: 'OutboundVue' }).vm.$emit('close')
+    await settle()
+    expect(Data().outbounds).toEqual([])
   })
 
   it('fetches full outbound detail on demand before opening the edit modal', async () => {

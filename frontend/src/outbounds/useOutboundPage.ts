@@ -1,5 +1,4 @@
-import { reactive, ref, watch } from 'vue'
-import Data from '@/store/modules/data'
+import { reactive, ref } from 'vue'
 import { clientError } from '@/clients/api'
 import outboundApi, {
   normalizeOutboundPageLimit,
@@ -59,7 +58,6 @@ export function useOutboundPage() {
   let destroyed = false
   let running = false
   let pollTimer: ReturnType<typeof setInterval> | null = null
-  let stopDataWatch: (() => void) | null = null
 
   function activeQuery(): Pick<OutboundPageQuery, 'q' | 'batch'> {
     return { q: query.q, batch: query.batch }
@@ -211,13 +209,9 @@ export function useOutboundPage() {
   async function start(): Promise<OutboundPageResult> {
     running = true
     destroyed = false
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange)
-    if (!stopDataWatch) {
-      // Legacy api/load still keeps Data().outbounds complete for modals and
-      // other views; when that bounded update lands, refresh only this page.
-      stopDataWatch = watch(() => Data().outbounds, (next, prev) => {
-        if (running && next !== prev) void loadPage()
-      })
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      document.addEventListener('visibilitychange', onVisibilityChange)
     }
     const result = await loadPage()
     if (!destroyed && running) startPolling()
@@ -230,10 +224,6 @@ export function useOutboundPage() {
     pageSeq++
     stopPolling()
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
-    if (stopDataWatch) {
-      stopDataWatch()
-      stopDataWatch = null
-    }
     loading.value = false
   }
 

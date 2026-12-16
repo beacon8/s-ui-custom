@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { installTransport, ok, fail, type TestTransport } from '@/clients/testTransport'
+import Data from '@/store/modules/data'
 import { useOutboundPage } from './useOutboundPage'
 import type { OutboundListRow, OutboundPageCounts, OutboundPageResponse } from './api'
 
@@ -169,6 +170,22 @@ describe('outbound page server paging', () => {
     expect(all.items?.map(r => r.id)).toEqual([1, 2, 3])
     const allBody = transport.find('POST', 'api/outbounds/selection')[1].data
     expect(allBody).toEqual({ scope: 'testable' })
+    page.stop()
+  })
+
+
+  it('does not reload a page when legacy Data().outbounds is mutated', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/outbounds/page') return ok(pageResponse([row(1)], { total: 1 }))
+      return ok({})
+    })
+    const page = useOutboundPage()
+    await page.start()
+    expect(transport.find('GET', 'api/outbounds/page')).toHaveLength(1)
+    Data().outbounds = [row(99) as never]
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(transport.find('GET', 'api/outbounds/page')).toHaveLength(1)
+    expect(transport.requests.some(r => r.url === 'api/load')).toBe(false)
     page.stop()
   })
 
