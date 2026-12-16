@@ -410,3 +410,54 @@ func resetPanelSessionStateForTest() {
 	panelSessionEntries = map[string]*panelSessionEntry{}
 	panelSessionEntriesMu.Unlock()
 }
+
+// ValidatePanelSessionStateForCLIRestore verifies existing install-private
+// session state without creating or rotating it. Missing state is allowed
+// because no previously issued panel cookie can validate against newly created
+// keys; any existing unsafe, unreadable or corrupt state fails closed so the
+// CLI never overwrites an abnormal original during restore.
+func ValidatePanelSessionStateForCLIRestore() error {
+	const unavailable = "panel session state is unsafe or unreadable; manual verification is required before restore"
+	parent := config.GetDBFolderPath()
+	if parent == "" {
+		return errors.New(unavailable)
+	}
+	parentInfo, err := os.Lstat(parent)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
+		return errors.New(unavailable)
+	}
+	dir := panelSessionDirPath()
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() ||
+		!panelSessionOwnedByCurrentUser(info) || info.Mode().Perm() != 0o700 {
+		return errors.New(unavailable)
+	}
+	path := panelSessionStatePath()
+	if info, err := os.Lstat(path); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return errors.New(unavailable)
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() ||
+		!panelSessionOwnedByCurrentUser(info) || info.Mode().Perm() != 0o600 ||
+		info.Size() <= 0 || info.Size() > panelSessionMaxFileBytes {
+		return errors.New(unavailable)
+	}
+	if _, _, _, err := readPanelSessionStateFile(path); err != nil {
+		return errors.New(unavailable)
+	}
+	return nil
+}
+
+// AdvancePanelSessionGenerationForCLIRestore advances the persisted panel
+// session generation exactly once after a confirmed CLI restore commits. It
+// reuses the same full validation/atomic writer as the online switch path and
+// never overwrites an abnormal or changed session state file.
+func AdvancePanelSessionGenerationForCLIRestore() error {
+	return advancePanelSessionGenerationAfterSwitch()
+}
