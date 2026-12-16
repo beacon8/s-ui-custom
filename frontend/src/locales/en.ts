@@ -1539,6 +1539,14 @@ export default {
       confirmFailed: "Rebind failed.",
     },
   },
+  outboundBatch: {
+    limitExceeded: "A batch may contain at most {max} outbounds",
+    saved: "Saved {count} outbounds",
+    savedPending: "Saved {count} outbounds; waiting to apply",
+    applyFailed: "Saved {count} outbounds, but apply failed",
+    uncertain: "Batch result could not be confirmed. Check before retrying.",
+    issueLine: "Item {index}: {reason}",
+  },
   date: {
     lessThanHour: "Under 1 hour",
     remainingHours: "Remaining {n} hours",

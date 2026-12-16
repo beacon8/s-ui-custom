@@ -1537,6 +1537,14 @@ export default {
       confirmFailed: "换绑失败。",
     },
   },
+  outboundBatch: {
+    limitExceeded: "单批最多新增 {max} 个出站",
+    saved: "已保存 {count} 个出站",
+    savedPending: "已保存 {count} 个出站，等待应用",
+    applyFailed: "已保存 {count} 个出站，但应用失败",
+    uncertain: "批量结果未确认，请核查后再重试。",
+    issueLine: "第 {index} 项：{reason}",
+  },
   date: {
     lessThanHour: "不足 1 小时",
     remainingHours: "剩余 {n} 小时",

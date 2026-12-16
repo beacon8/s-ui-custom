@@ -18,6 +18,7 @@ func registerOutboundPageRoutes(g *gin.RouterGroup) {
 	h := &outboundPageAPI{}
 	g.GET("/outbounds/page", h.page)
 	g.POST("/outbounds/selection", h.selection)
+	g.POST("/outbounds/batch", h.batchCreate)
 	g.POST("/outbounds/onlines", h.onlines)
 	g.POST("/outbounds/options", h.options)
 	g.GET("/outbounds/:id", h.detail)
