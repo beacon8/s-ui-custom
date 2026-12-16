@@ -39,8 +39,15 @@ const deferred = () => {
 let transport: TestTransport
 let wrapper: ReturnType<typeof mount> | undefined
 const requests = (url: string, method = 'GET') => transport.find(method, `api/${url}`)
+let visibilityDescriptor: PropertyDescriptor | undefined
+
+function setVisibility(value: 'hidden' | 'visible') {
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+  document.dispatchEvent(new Event('visibilitychange'))
+}
 
 beforeEach(() => {
+  visibilityDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState')
   localStorage.clear()
   setAuthenticated()
   i18n.global.locale.value = 'en'
@@ -58,6 +65,8 @@ afterEach(async () => {
   clearAuthenticated()
   await router.push('/login')
   transport.restore()
+  if (visibilityDescriptor) Object.defineProperty(document, 'visibilityState', visibilityDescriptor)
+  else Reflect.deleteProperty(document, 'visibilityState')
   vi.useRealTimers()
 })
 
@@ -114,6 +123,107 @@ describe('endpoints bounded route', () => {
     expect(requests('endpoints/page')).toHaveLength(2)
     expect(requests('clients/bootstrap')).toHaveLength(2)
     assertNoFullReads()
+  })
+
+  it('discards the hidden page response and restores the current filtered page once, including after a failed refresh', async () => {
+    vi.useFakeTimers()
+    const late = deferred()
+    let filteredSecondPage = 0
+    transport.setHandler(req => {
+      if (req.url !== 'api/endpoints/page') return ok({})
+      if (req.params.q !== 'wireguard' || req.params.page !== 2) return page([1], 25)
+      filteredSecondPage++
+      if (filteredSecondPage === 1) return page([11], 25)
+      if (filteredSecondPage === 2) return late.promise
+      if (filteredSecondPage === 3) return fail('page unavailable')
+      return page([12], 25)
+    })
+    const view = await openPage()
+    await view.get('input[aria-label="Search endpoints by tag or type"]').setValue('wireguard')
+    await view.get('.ant-input-search-button').trigger('click')
+    await flushPromises()
+    await view.get('.ant-pagination-item-2').trigger('click')
+    await flushPromises()
+    expect(view.text()).toContain('endpoint-11')
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(filteredSecondPage).toBe(2)
+
+    setVisibility('hidden')
+    late.resolve(page([99], 25))
+    await flushPromises()
+    expect(view.text()).not.toContain('endpoint-99')
+    expect(view.text()).toContain('endpoint-11')
+    await vi.advanceTimersByTimeAsync(29800)
+    expect(filteredSecondPage).toBe(2)
+
+    setVisibility('visible')
+    setVisibility('visible')
+    await flushPromises()
+    expect(filteredSecondPage).toBe(3)
+    expect(requests('endpoints/page').at(-1)?.params).toEqual({ page: 2, limit: 10, q: 'wireguard' })
+    expect(view.text()).toContain('page unavailable')
+    await vi.advanceTimersByTimeAsync(9999)
+    expect(filteredSecondPage).toBe(3)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushPromises()
+    expect(filteredSecondPage).toBe(4)
+    expect(view.text()).toContain('endpoint-12')
+    expect(view.text()).not.toContain('page unavailable')
+    assertNoFullReads()
+  })
+
+  it('defers the refresh when an edit acknowledgement arrives while hidden', async () => {
+    vi.useFakeTimers()
+    const saveReply = deferred()
+    let saved = false
+    transport.setHandler(req => {
+      if (req.url === 'api/endpoints/page') return page([saved ? 2 : 1])
+      if (req.url === 'api/endpoints/1/detail') return ok(detail)
+      if (req.url === 'api/save') return saveReply.promise
+      return ok({})
+    })
+    const view = await openPage()
+    await view.get('[aria-label="Edit"]').trigger('click')
+    await flushPromises()
+    const modal = view.getComponent(EndpointModal)
+    await modal.findAll('button').find(button => button.text() === 'Save')!.trigger('click')
+    await flushPromises()
+    expect(requests('save', 'POST')).toHaveLength(1)
+    setVisibility('hidden')
+    saved = true
+    saveReply.resolve(ok({ saved: true }))
+    await flushPromises()
+    expect(modal.props('visible')).toBe(false)
+    expect(requests('endpoints/page')).toHaveLength(1)
+    expect(view.text()).toContain('endpoint-1')
+
+    setVisibility('visible')
+    await flushPromises()
+    expect(requests('endpoints/page')).toHaveLength(2)
+    expect(requests('save', 'POST')).toHaveLength(1)
+    expect(view.text()).toContain('endpoint-2')
+    expect(requests('endpoints/1/detail')).toHaveLength(1)
+  })
+
+  it('waits for visibility on hidden mount and stops listening on unmount with a request pending', async () => {
+    vi.useFakeTimers()
+    setVisibility('hidden')
+    const late = deferred()
+    transport.setHandler(req => req.url === 'api/endpoints/page' ? late.promise : ok({}))
+    await openPage()
+    expect(requests('endpoints/page')).toHaveLength(0)
+    setVisibility('visible')
+    await flushPromises()
+    expect(requests('endpoints/page')).toHaveLength(1)
+
+    wrapper?.unmount()
+    wrapper = undefined
+    late.resolve(page([1]))
+    setVisibility('hidden')
+    setVisibility('visible')
+    await vi.advanceTimersByTimeAsync(20000)
+    await flushPromises()
+    expect(requests('endpoints/page')).toHaveLength(1)
   })
 
   it('ignores late pages and details when searching or changing selection', async () => {
