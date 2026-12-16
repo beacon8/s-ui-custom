@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -21,6 +22,68 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
+func crpHTTPRateTCPPair(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("listen loopback TCP pair failed")
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	tcpListener, ok := listener.(*net.TCPListener)
+	if !ok {
+		_ = listener.Close()
+		t.Fatal("loopback TCP listener type invalid")
+	}
+	if err := tcpListener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		_ = listener.Close()
+		t.Fatal("set listener accept deadline failed")
+	}
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		_ = listener.Close()
+		t.Fatal("dial loopback TCP pair failed")
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		_ = client.Close()
+		_ = listener.Close()
+		t.Fatal("set loopback client deadline failed")
+	}
+	server, err := tcpListener.Accept()
+	if err != nil {
+		_ = client.Close()
+		_ = listener.Close()
+		t.Fatal("accept loopback TCP pair failed")
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	if err := server.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		_ = server.Close()
+		_ = client.Close()
+		_ = listener.Close()
+		t.Fatal("set loopback server deadline failed")
+	}
+	_ = listener.Close()
+	if client.RemoteAddr().String() != server.LocalAddr().String() || client.LocalAddr().String() != server.RemoteAddr().String() {
+		_ = server.Close()
+		_ = client.Close()
+		t.Fatal("loopback TCP pair addresses mismatch")
+	}
+	if !client.RemoteAddr().(*net.TCPAddr).IP.IsLoopback() || !server.LocalAddr().(*net.TCPAddr).IP.IsLoopback() {
+		_ = server.Close()
+		_ = client.Close()
+		t.Fatal("loopback TCP pair not bound to loopback")
+	}
+	return client, server
+}
+
+func crpHTTPRatePattern(n int, seed byte) []byte {
+	out := make([]byte, n)
+	for i := range out {
+		out[i] = seed + byte(i)
+	}
+	return out
+}
+
 func crpHTTPRateExchangeTraffic(t *testing.T, client, tracked net.Conn, up, down int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -30,64 +93,32 @@ func crpHTTPRateExchangeTraffic(t *testing.T, client, tracked net.Conn, up, down
 	if err := tracked.SetDeadline(deadline); err != nil {
 		t.Fatal("set exchange tracked deadline failed")
 	}
-	closeBoth := func() {
-		_ = tracked.Close()
-		_ = client.Close()
-	}
-	waitDone := func(done <-chan error) {
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			closeBoth()
-			t.Fatal("synthetic exchange did not finish within bounded wait")
-		}
-	}
 	if up > 0 {
-		done := make(chan error, 1)
-		go func() {
-			_, err := client.Write(make([]byte, up))
-			done <- err
-		}()
+		payload := crpHTTPRatePattern(up, 0x41)
+		n, err := client.Write(payload)
+		if err != nil || n != up {
+			t.Fatal("synthetic upload write failed")
+		}
 		buffer := make([]byte, up)
 		if _, err := io.ReadFull(tracked, buffer); err != nil {
-			closeBoth()
-			waitDone(done)
 			t.Fatal("synthetic upload read failed")
 		}
-		select {
-		case err := <-done:
-			if err != nil {
-				closeBoth()
-				t.Fatal("synthetic upload write failed")
-			}
-		case <-time.After(2 * time.Second):
-			closeBoth()
-			waitDone(done)
-			t.Fatal("synthetic upload write not collected")
+		if !bytes.Equal(buffer, payload) {
+			t.Fatal("synthetic upload byte mismatch")
 		}
 	}
 	if down > 0 {
-		done := make(chan error, 1)
-		go func() {
-			buffer := make([]byte, down)
-			_, err := io.ReadFull(client, buffer)
-			done <- err
-		}()
-		if _, err := tracked.Write(make([]byte, down)); err != nil {
-			closeBoth()
-			waitDone(done)
+		payload := crpHTTPRatePattern(down, 0x61)
+		n, err := tracked.Write(payload)
+		if err != nil || n != down {
 			t.Fatal("synthetic download write failed")
 		}
-		select {
-		case err := <-done:
-			if err != nil {
-				closeBoth()
-				t.Fatal("synthetic download read failed")
-			}
-		case <-time.After(2 * time.Second):
-			closeBoth()
-			waitDone(done)
-			t.Fatal("synthetic download read not collected")
+		buffer := make([]byte, down)
+		if _, err := io.ReadFull(client, buffer); err != nil {
+			t.Fatal("synthetic download read failed")
+		}
+		if !bytes.Equal(buffer, payload) {
+			t.Fatal("synthetic download byte mismatch")
 		}
 	}
 }
@@ -197,14 +228,7 @@ func TestClientRuntimePageRateHTTPDualAuthDualBackend(t *testing.T) {
 			t.Fatalf("core start running=%v identityMatch=%v", diagCore.IsRunning(), diagCore.ClientIdentities()[clientName] == uint64(created.ID))
 		}
 		tracker := diagCore.GetInstance().SessionTracker()
-		clientPeer, serverPeer := net.Pipe()
-		initialDeadline := time.Now().Add(10 * time.Second)
-		if err := clientPeer.SetDeadline(initialDeadline); err != nil {
-			t.Fatal("set client deadline failed")
-		}
-		if err := serverPeer.SetDeadline(initialDeadline); err != nil {
-			t.Fatal("set server deadline failed")
-		}
+		clientPeer, serverPeer := crpHTTPRateTCPPair(t)
 		ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(created.ID), Name: clientName})
 		metadata := adapter.InboundContext{
 			Inbound:     "crp-rate-in",
@@ -213,6 +237,8 @@ func TestClientRuntimePageRateHTTPDualAuthDualBackend(t *testing.T) {
 			ClientAddr:  M.ParseSocksaddr("192.0.2.10:50000"),
 			Destination: M.ParseSocksaddr("example.com:443"),
 		}
+		// Real tracker with a synthesized stable Principal (not VLESS); the real VLESS
+		// dual-backend coverage lives in service TestClientRuntimePageRateRealVLESSDualBackend.
 		tracked := tracker.RoutedConnection(ctx, serverPeer, metadata, nil, nil)
 		liveClosed := false
 		closeLive := func() {
