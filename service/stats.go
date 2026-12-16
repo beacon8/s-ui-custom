@@ -168,20 +168,19 @@ func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, d
 			return fail(err)
 		}
 	}
+	var bucket int64
 	if enableTraffic {
 		if bucketSeconds < 1 {
 			bucketSeconds = 1
 		}
-		bucket := now - (now % bucketSeconds)
+		bucket = now - (now % bucketSeconds)
 		if err := upsertStats(tx, batch, bucket); err != nil {
 			return fail(err)
 		}
 	}
-	if err := statsCommit(tx); err != nil {
-		return fail(err)
-	}
-	publishOnlineResources(online)
-	return nil
+	return finishStatsCommit(tx, statsCommitBatch{
+		db: db, stats: batch, usage: mergedUsage, writeHistory: enableTraffic, historyBucket: bucket,
+	}, online, restorePending)
 }
 
 // aggregateOnlineFromStats collects each resource tag once in first-appearance
