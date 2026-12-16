@@ -21,6 +21,7 @@
 - 首次调用先核对当前运行 core、Box/tracker 实例 ID、绑定 DB 句柄与 `UsageBatchTargetIdentity`，在停核前 `SealTrafficDrain`，再调真实 `stopCoreLocked`。仅当停核返回 nil 且 `corePtr` 已脱离旧实例时置 `Stopped=true`；随后才用同一有界 `ctx` 调 `RunTrafficFinalSettlement`，`Succeeded=true` 仅代表停核确认且最终结清成功。
 - `stopCoreLocked` 报错或不脱离视为停核结果不明：不尝试最终结算、不报告成功，保留旧代凭据与 sealed tracker 并持续拒绝重试结算。停核成功后最终结算失败/超时会保留同一 sealed 旧 tracker、DB 句柄、目标身份与 ledger，供同一调用者对同一目标重试；重试若换了 `*TrafficAccounting` 账本、DB 句柄/目标身份，或存在活动的新 core 代际，都在结算前拒绝（不写新库、不 ACK 新 tracker、不覆盖在线投影）。成功后清掉待结凭据；再次调用不会重复入账。
 - 不手动清计数、伪造 drain 或回退 SaveStats；unhanded/in-flight/unprovable closed/UDP packet 等沿用 `RunTrafficFinalSettlement` 拒绝并保留可重试状态。
+- 在真正 Seal 前通过原子发布的同一核心生命周期未清标记（绑定当前 `corePtr` 实例、原持有者、旧 tracker/DB/目标身份与账本）持续阻止新代启动：`startCoreLocked`（覆盖 watchdog、import 冷启动、`StartCore`、`RestartCore`、`restartCoreWithConfig`、`SetMaintenance(false)`）、`restartCoreFromPrepared`、`applyPendingCore`/`applyPendingCoreLocked`/`applyPreparedLocked`、`PublishCoreApply` 与 `RetryCoreApply` 均在写状态/停启/应用前拒绝；`SetMaintenance(false)` 在写 maintenance=false 前拒绝。新周期 `AcquireTrafficCycleTarget` 和其他 `ConfigService`/新适配器接管同样被拒绝。只有原持有者经同目标同账本 `StopCoreAndSettle` 成功结清会原子清除该标记；无定时解锁、强制清除或跨代误用。未调用显式停核结清时标记为空，原启动/重启/维护/核心应用行为不变。
 
 ## 生产接线点（尚未接线）
 
@@ -50,6 +51,9 @@
   - `TestTrafficCycleStopUnconfirmedStopFailureBlocksRetryBothBackends`：真实停核后注入停核返回错误，拒绝最终结算/成功，重试持续阻塞且无任何用量/历史/待处理写入。
   - `TestTrafficCycleStopRefusesUnhandedTimeoutAndUDPUnprovableBothBackends`：真实停核后 unhanded 未交接超时与 UDP packet 不可证明均拒绝成功、无消费且释放锁。
   - `TestTrafficCycleStopRejectsUnboundedContextBothBackends`：nil/无 deadline ctx 在 Seal/停核前拒绝。
+  - `TestTrafficCycleStopOldCallbackRefusesSimulatedNewGenerationBothBackends`：隔离模拟已出现新代（绕开 ConfigService 直接启动新 Box/tracker）时旧回调拒绝、不停止/封存/消费新代、旧 pending 保留；原持有者同目标结清后释放并按正常路径可再启动。
+  - `TestTrafficCycleStopBlocksStartRestartAndApplyEntriesBothBackends`：未清标记期间实际跨 `ConfigService` 的 `StartCore`/`startCoreLocked`（watchdog/import 路径）、`RestartCore`、`restartCoreWithConfig`、`restartCoreFromPrepared`、`applyPendingCore`、`PublishCoreApply`、`RetryCoreApply` 与 `SetMaintenance(false)` 全部拒绝；核心应用保持 pending/未 applied 且不写 attempts/outcome，maintenance=false 未落盘；同持有者结清后正常启动恢复。
+  - `TestTrafficCycleStopDefaultStartPathsCompatibleBothBackends`：未使用停核结清标记时默认 Stop/Start/Restart/维护开关保持原行为。
 
 命令示例（本树 `tmp/` 日志；PG17 使用私有 socket 与 `listen_addresses=''`）：
 
@@ -60,6 +64,6 @@ GOPROXY=off go test ./cronjob -run 'TestCronJob(DefaultStatsJobPathUnchanged|Inv
 
 ## 未验证/边界
 
-- 未接生产 `app`/`core` 启动/停机与恢复入口，未改 UDP 尾量、自动/手动重置、恢复导入、容量矩阵、Linux 安装或发行构建；未启用生产持久消费者或默认停核结清。恢复/导入共享保护尚未集成，真实切库未验证。
+- 未接生产 `app`/`core` 启动/停机与恢复入口，未改 UDP 尾量、自动/手动重置、恢复导入、容量矩阵、Linux 安装或发行构建；未启用生产持久消费者或默认停核结清。恢复/导入共享保护尚未集成，真实切库未验证；未清标记只覆盖当前进程同一 `corePtr` 生命周期，不替代上层切库独占、跨进程/重启恢复或崩溃后人工对账。
 - `RunTrafficCycle` 仍是单周期入口，非新调度器；真实 `@every 10s` 长时吞吐、持续 10 万在线、强杀替换及跨主机恢复未在本线测；隔离测试以真实注册入口、真实 `WrappedJob`/`SkipIfStillRunning` 和 `StopAndWait` 为证据，杀进程/驱动不响应取消等边界沿用既有 06B/06C 记录。
 - 计费守恒只在本线合成的稳定 client ID/内存 `net.Conn` 计数器 + 真实双库与真实 `RunTrafficCycle` 路径验证，不含真实公网连接、真实认证握手或独立出口。

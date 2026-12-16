@@ -1086,6 +1086,10 @@ func PublishCoreApply(handle CoreApplyHandle) CoreApplyResult {
 	if handle.Version == 0 {
 		return CoreApplyResult{State: "unknown"}
 	}
+	if err := trafficCycleStartBlockedError(); err != nil {
+		logger.Warning("core apply blocked: ", coreApplyErrorSummary(err))
+		return CoreApplyResultOf(handle.Version)
+	}
 	if err := applyPendingCore(); err != nil {
 		logger.Warning("core apply failed: ", coreApplyErrorSummary(err))
 	}
@@ -1182,6 +1186,9 @@ func CoreApplyPending() (pending int, version uint64, applied uint64, err error)
 // RetryCoreApply resets the retry budget of failed/pending tasks and applies
 // them from the latest committed snapshot.
 func RetryCoreApply() (CoreApplyResult, error) {
+	if err := trafficCycleStartBlockedError(); err != nil {
+		return CoreApplyResult{}, err
+	}
 	coreCommitMu.Lock()
 	db := database.GetDB()
 	if db == nil {
@@ -1865,6 +1872,9 @@ func coreApplyFault(version uint64, kind string, target string) error {
 }
 
 func applyPendingCore() error {
+	if err := trafficCycleStartBlockedError(); err != nil {
+		return err
+	}
 	if corePtr == nil {
 		return nil
 	}
@@ -2188,6 +2198,9 @@ func coreApplyRegistrationFailureError() error {
 }
 
 func applyPendingCoreLocked() error {
+	if err := trafficCycleStartBlockedError(); err != nil {
+		return err
+	}
 	if corePtr == nil {
 		return nil
 	}
@@ -2518,6 +2531,9 @@ func applyDeferredFreshInboundAddsLocked(version uint64, deferred []preparedInbo
 }
 
 func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
+	if err := trafficCycleStartBlockedError(); err != nil {
+		return err
+	}
 	req := prepared.Request
 	deleteTags := effectiveDeleteInboundTags(prepared)
 	var errs []error
@@ -2771,6 +2787,9 @@ func applyLimitsFromPrepared(prepared *corePreparedApply) error {
 }
 
 func restartCoreFromPrepared(prepared *corePreparedApply) error {
+	if err := trafficCycleStartBlockedError(); err != nil {
+		return err
+	}
 	if corePtr == nil {
 		return nil
 	}
