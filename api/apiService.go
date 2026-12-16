@@ -489,7 +489,8 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 // because the database transaction has already committed.
 func (a *ApiService) ReplaceOutbounds(c *gin.Context) {
 	var req struct {
-		Items []service.ReplaceOutboundItem `json:"items"`
+		Items    []service.ReplaceOutboundItem `json:"items"`
+		Response json.RawMessage               `json:"response"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
 	decoder.DisallowUnknownFields()
@@ -501,7 +502,18 @@ func (a *ApiService) ReplaceOutbounds(c *gin.Context) {
 		jsonMsg(c, "replaceOutbounds", common.NewError("the body must contain exactly one JSON object"))
 		return
 	}
-	result, err := a.OutboundService.ReplaceServers(req.Items)
+	var result any
+	var err error
+	if len(req.Response) == 0 {
+		result, err = a.OutboundService.ReplaceServers(req.Items)
+	} else {
+		var response string
+		if json.Unmarshal(req.Response, &response) != nil || response != "summary" {
+			jsonMsg(c, "replaceOutbounds", common.NewError("unsupported response mode"))
+			return
+		}
+		result, err = a.OutboundService.ReplaceServersSummary(req.Items)
+	}
 	if err != nil {
 		jsonMsg(c, "replaceOutbounds", err)
 		return
