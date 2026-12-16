@@ -53,10 +53,12 @@
       <AcmeVue
         v-if="provider.type == 'acme'"
         :data="provider"
+        :http-clients="httpClients"
       />
       <OriginCaVue
         v-else-if="provider.type == 'cloudflare-origin-ca'"
         :data="provider"
+        :http-clients="httpClients"
       />
       <a-row
         v-else-if="provider.type == 'tailscale'"
@@ -114,6 +116,7 @@ export default {
     data: { type: String, required: true },
     index: { type: Number, required: true },
     tags: { type: Array as PropType<string[]>, required: true },
+    httpClients: { type: Array as PropType<string[]>, required: true },
   },
   emits: ['close', 'save'],
   data() {

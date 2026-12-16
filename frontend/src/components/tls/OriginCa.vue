@@ -146,8 +146,9 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { httpClientTags } from '@/plugins/httpClient'
 import { certProvider, originCaProvider } from '@/types/tls'
+
+defineProps<{ httpClients: string[] }>()
 
 // The parent owns the object and this component edits it in place, so it is a
 // model rather than a plain prop.
@@ -165,8 +166,6 @@ const requestTypes: { title: string, value: 'origin-rsa' | 'origin-ecc' }[] = [
 
 // The only validities Cloudflare accepts, in days.
 const validities: number[] = [7, 30, 90, 365, 730, 1095, 5475]
-
-const httpClients = computed((): string[] => httpClientTags())
 
 const domains = computed({
   get: (): string => data.value.domain ? data.value.domain.join(',') : '',
