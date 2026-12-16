@@ -115,9 +115,9 @@
 <script lang="ts">
 import HttpUtils from '@/plugins/httputil'
 import RandomUtil from '@/plugins/randomUtil';
-import Data from '@/store/modules/data'
 import { createOutbound, Outbound } from '@/types/outbounds'
 import outboundApi from '@/outbounds/api'
+import { saveOutbound } from '@/outbounds/save'
 
 export default {
   props: {
@@ -199,7 +199,7 @@ export default {
         for (let index = 0; index < this.outbounds.length; index++) {
           const o = this.outbounds[index]
           this.outChecks[index] = 3
-          const success = await Data().save("outbounds", "new", o)
+          const success = await saveOutbound("new", o)
           this.outChecks[index] = success ? 1 : 2
         }
       } finally {

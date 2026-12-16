@@ -273,7 +273,7 @@ import Selector from '@/components/protocols/Selector.vue'
 import UrlTest from '@/components/protocols/UrlTest.vue'
 import HttpUtils from '@/plugins/httputil'
 import AnyTls from '@/components/protocols/AnyTls.vue'
-import Data from '@/store/modules/data'
+import { saveOutbound } from '@/outbounds/save'
 export default {
   components: { DocLink, Dial, Multiplex, Transport, OutTLS,
     Socks, Http, Shadowsocks, Vmess, Trojan,
@@ -342,7 +342,7 @@ export default {
       // client store cannot be trusted to approve the save.
       this.loading = true
       try {
-        const success = await Data().save("outbounds", this.$props.id == 0 ? "new" : "edit", this.outbound)
+        const success = await saveOutbound(this.$props.id == 0 ? "new" : "edit", this.outbound)
         if (success) this.closeModal()
       } finally {
         this.loading = false

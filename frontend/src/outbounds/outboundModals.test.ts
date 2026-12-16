@@ -29,7 +29,7 @@ beforeEach(() => {
     if (req.url === 'api/outbounds/options') {
       return ok({ items: [{ id: 99, kind: 'outbound', type: 'socks', tag: 'dup' }], nextCursor: '' })
     }
-    if (req.url === 'api/save') return ok({})
+    if (req.url === 'api/save') return ok({ saved: true })
     return ok({})
   })
 })
@@ -79,7 +79,7 @@ describe('outbound bulk import and modal validation use the server', () => {
         const params = new URLSearchParams(typeof req.data === 'string' ? req.data : '')
         const parsed = params.get('data') ? JSON.parse(params.get('data')!) as { tag?: string } : {}
         if (parsed.tag === 'dup') return fail('outbound tag "dup" is already in use')
-        return ok({})
+        return ok({ saved: true })
       }
       return ok({})
     })
@@ -99,8 +99,14 @@ describe('outbound bulk import and modal validation use the server', () => {
     ]
     vm.outChecks = [0, 0]
     await vm.saveChanges()
-    expect(transport.find('POST', 'api/save')).toHaveLength(2)
+    const saves = transport.find('POST', 'api/save')
+    expect(saves).toHaveLength(2)
+    for (const call of saves) {
+      const form = new URLSearchParams(typeof call.data === 'string' ? call.data : '')
+      expect(form.get('response')).toBe('saved')
+    }
     expect(vm.outChecks).toEqual([2, 1])
+    expect(Data().outbounds).toEqual([])
   })
 
   it('keeps the edit modal open when the server rejects a duplicate tag', async () => {
@@ -124,7 +130,30 @@ describe('outbound bulk import and modal validation use the server', () => {
     await vm.saveChanges()
     expect(vm.loading).toBe(false)
     expect(JSON.stringify(vm.outbound)).toBe(before)
-    expect(transport.find('POST', 'api/save')).toHaveLength(1)
+    const saves = transport.find('POST', 'api/save')
+    expect(saves).toHaveLength(1)
+    const form = new URLSearchParams(typeof saves[0].data === 'string' ? saves[0].data : '')
+    expect(form.get('response')).toBe('saved')
     expect(bulkWrapper).toBeNull()
+  })
+
+  it('closes the edit modal only after the small saved acknowledgement', async () => {
+    Data().outbounds = [{ id: 77, type: 'direct', tag: 'untouched' } as never]
+    const before = Data().outbounds
+    modalWrapper = mount(Outbound, {
+      props: { visible: true, id: 0, data: '', tags: [] },
+      attachTo: document.body,
+      global: { plugins: [antd, i18n] },
+    })
+    const vm = modalWrapper.vm as unknown as {
+      outbound: { tag: string, type: string }
+      saveChanges: () => Promise<void>
+    }
+    vm.outbound.tag = 'saved-out'
+    vm.outbound.type = 'socks'
+    await vm.saveChanges()
+    expect(transport.find('POST', 'api/save')).toHaveLength(1)
+    expect(modalWrapper.emitted('close')).toHaveLength(1)
+    expect(Data().outbounds).toBe(before)
   })
 })

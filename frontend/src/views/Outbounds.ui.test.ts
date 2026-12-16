@@ -62,6 +62,9 @@ beforeEach(() => {
     if (req.method === 'POST' && req.url === 'api/outbounds/options') {
       return ok({ items: [], nextCursor: '' })
     }
+    if (req.method === 'POST' && req.url === 'api/save') {
+      return ok({ saved: true })
+    }
     if (req.method === 'POST' && req.url === 'api/outbounds/selection') {
       return ok({
         scope: req.data && (req.data as { scope?: string }).scope === 'selectable' ? 'selectable' : 'testable',
@@ -218,9 +221,15 @@ describe('Outbounds.vue real server page wiring', () => {
     expect(modal.attributes('data-visible')).toBe('true')
     expect(transport.requests.some(r => r.url === 'api/load' || r.url === 'api/outbounds')).toBe(false)
 
+    transport.reset()
     wrapper!.findComponent({ name: 'OutboundVue' }).vm.$emit('close')
     await settle()
     expect(Data().outbounds).toEqual([])
+    expect(transport.requests.map(r => `${r.method} ${r.url}`)).toEqual([
+      'GET api/outbounds/page',
+      'POST api/outbounds/onlines',
+    ])
+    expect(transport.find('GET', 'api/load')).toHaveLength(0)
 
     transport.reset()
     const bulk = wrapper!.findAll('button').find(b => b.text().trim() === 'Add Bulk')!
@@ -315,6 +324,56 @@ describe('Outbounds.vue real server page wiring', () => {
       'POST api/outbounds/onlines',
     ])
     expect(transport.find('GET', 'api/outbounds/page')[0].params).toMatchObject({ page: 2 })
+  })
+
+  it('deletes with the small saved acknowledgement and refreshes only the current page and online', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/outbounds/page') {
+        pageCalls.push(req.params)
+        return ok(pageResponse([row(1)], { total: 1 }))
+      }
+      if (req.method === 'POST' && req.url === 'api/outbounds/onlines') return ok({ online: [1] })
+      if (req.method === 'POST' && req.url === 'api/save') return ok({ saved: true })
+      return ok({})
+    })
+    await mountPage()
+    transport.reset()
+    const vm = wrapper!.vm as unknown as { delOutbound: (tag: string) => Promise<void> }
+    await vm.delOutbound('out-1')
+    await settle()
+    expect(transport.requests.map(r => `${r.method} ${r.url}`)).toEqual([
+      'POST api/save',
+      'GET api/outbounds/page',
+      'POST api/outbounds/onlines',
+    ])
+    const save = transport.find('POST', 'api/save')[0]
+    const form = new URLSearchParams(typeof save.data === 'string' ? save.data : '')
+    expect(form.get('object')).toBe('outbounds')
+    expect(form.get('action')).toBe('del')
+    expect(form.get('response')).toBe('saved')
+    expect(JSON.parse(form.get('data') ?? 'null')).toBe('out-1')
+    expect(transport.find('GET', 'api/load')).toHaveLength(0)
+    expect(transport.find('GET', 'api/outbounds')).toHaveLength(0)
+    expect(Data().outbounds).toEqual([])
+  })
+
+  it('does not refresh the page when the delete save result is unconfirmed or rejected', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/outbounds/page') {
+        pageCalls.push(req.params)
+        return ok(pageResponse([row(1)], { total: 1 }))
+      }
+      if (req.method === 'POST' && req.url === 'api/outbounds/onlines') return ok({ online: [] })
+      if (req.method === 'POST' && req.url === 'api/save') return { networkError: true, data: null }
+      return ok({})
+    })
+    await mountPage()
+    transport.reset()
+    const vm = wrapper!.vm as unknown as { delOutbound: (tag: string) => Promise<void> }
+    await vm.delOutbound('out-1')
+    await settle()
+    expect(transport.requests.map(r => `${r.method} ${r.url}`)).toEqual(['POST api/save'])
+    expect(Data().outbounds).toEqual([])
   })
 
   it('applies a batch filter and freezes select-all-matching rows without loading full data', async () => {

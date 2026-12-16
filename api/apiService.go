@@ -438,9 +438,38 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 	act := c.Request.FormValue("action")
 	data := c.Request.FormValue("data")
 	initUsers := c.Request.FormValue("initUsers")
+	// The outbound page may explicitly opt into a small acknowledgement that
+	// only confirms the database save. Legacy requests (empty response) keep
+	// the full partial-data response contract unchanged.
+	response := c.Request.FormValue("response")
+	switch response {
+	case "":
+	case "saved":
+		if obj != "outbounds" {
+			jsonMsg(c, "save", common.NewError("saved response is only available for outbounds"))
+			return
+		}
+		if act != "new" && act != "edit" && act != "del" {
+			jsonMsg(c, "save", common.NewError("saved response is not available for this outbound action"))
+			return
+		}
+		if initUsers != "" {
+			jsonMsg(c, "save", common.NewError("initUsers is not supported with saved response"))
+			return
+		}
+	default:
+		jsonMsg(c, "save", common.NewError("unsupported response mode"))
+		return
+	}
 	objs, err := a.ConfigService.Save(obj, act, json.RawMessage(data), initUsers, loginUser, hostname)
 	if err != nil {
 		jsonMsg(c, "save", err)
+		return
+	}
+	if response == "saved" {
+		// Saved means the write transaction committed. It deliberately says
+		// nothing about runtime application and carries no outbound payload.
+		jsonObj(c, map[string]bool{"saved": true}, nil)
 		return
 	}
 	err = a.LoadPartialData(c, objs)
