@@ -2,14 +2,14 @@
   <AdminModal 
     v-model="editModal.visible"
     :visible="editModal.visible"
-    :user="editModal.user"
+    :user="editUser"
     @close="closeEditModal"
     @save="saveEditModal"
   />
   <ChangeModal 
     v-model="changesModal.visible"
     :visible="changesModal.visible"
-    :admins="users.map((u:any) => u.username)"
+    :admins="users.map(user => user.username)"
     :actor="changesModal.actor"
     @close="closeChangesModal"
   />
@@ -42,7 +42,7 @@
   </a-row>
   <a-row :gutter="[12, 12]">
     <a-col
-      v-for="item in <any[]>users"
+      v-for="item in users"
       :key="item.id"
       :xs="24"
       :sm="8"
@@ -114,7 +114,8 @@ import ChangeModal  from '@/layouts/modals/Changes.vue'
 import TokenModal from '@/layouts/modals/Token.vue'
 import { i18n } from '@/locales'
 import HttpUtils from '@/plugins/httputil'
-import { Ref, ref, inject, onMounted } from 'vue'
+import { isAuthenticated } from '@/plugins/auth'
+import { computed, type Ref, ref, inject, onBeforeUnmount, onMounted } from 'vue'
 
 const loading:Ref = inject('loading')?? ref(false)
 
@@ -143,32 +144,50 @@ interface CredentialChange {
   newPass: string
 }
 
-const users = ref(<AdminRow[]>[])
+const users = ref<AdminRow[]>([])
+let active = true
+let readingUsers = false
+let saving = false
+let sessionExpired = false
+let editEpoch = 0
 
 onMounted(async () => {
+  readingUsers = true
   loading.value = true
-  await loadData()
-  loading.value = false
+  try {
+    await loadData()
+  } finally {
+    readingUsers = false
+    if (active) loading.value = false
+  }
+})
+
+onBeforeUnmount(() => {
+  active = false
+  if (readingUsers || saving) loading.value = false
 })
 
 const loadData = async () => {
-  loading.value = true
+  const hadSession = isAuthenticated()
   const msg = await HttpUtils.get<AdminAccount[]>('api/users')
-  loading.value = false
-  if (msg.success) {
-    msg.obj.forEach(u => {
-      const lastLogin = u.lastLogin.split(" ")
-      const localLastLogin = lastLogin.length > 2 ? dateFormatted(Date.parse(lastLogin[0] + " " + lastLogin[1])) : "- -"
-      const loginDateTime = localLastLogin.split(" ")
-      users.value.push({
-        id: u.id,
-        username: u.username,
-        loginDate: loginDateTime[0],
-        loginTime: loginDateTime[1],
-        ip: lastLogin[2]?? "-",
-      })
-    })
-  }
+  if (!active) return
+  if (msg.msg === 'Invalid login') sessionExpired = true
+  if (!msg.success || !Array.isArray(msg.obj) || (hadSession && !isAuthenticated())) return
+  // The server changes the authenticated account, regardless of the form's ID.
+  // Replace the collection from the authoritative response so cards and audit
+  // options agree even when the displayed account was a different one.
+  users.value = msg.obj.map(u => {
+    const lastLogin = u.lastLogin.split(' ')
+    const localLastLogin = lastLogin.length > 2 ? dateFormatted(Date.parse(lastLogin[0] + ' ' + lastLogin[1])) : '- -'
+    const [loginDate, loginTime] = localLastLogin.split(' ')
+    return {
+      id: u.id,
+      username: u.username,
+      loginDate,
+      loginTime,
+      ip: lastLogin[2] ?? '-',
+    }
+  })
 }
 
 const dateFormatted = (dt: number): string => {
@@ -177,29 +196,44 @@ const dateFormatted = (dt: number): string => {
   return date.toLocaleString(locale)
 }
 
-const editModal = ref<{ visible: boolean, user: Partial<AdminRow> }>({
-  visible: false,
-  user: {},
-})
+const editModal = ref<{ visible: boolean, userId?: number }>({ visible: false })
+const editUser = computed(() => users.value.find(user => user.id === editModal.value.userId) ?? {})
 
 const showEditModal = (user: AdminRow) => {
-  editModal.value.user = user
+  ++editEpoch
+  editModal.value.userId = user.id
   editModal.value.visible = true
 }
 const closeEditModal = () => {
+  ++editEpoch
   editModal.value.visible = false
-  editModal.value.user = {}
+  editModal.value.userId = undefined
 }
-const saveEditModal = async (data:CredentialChange) => {
-  loading.value=true
-  const response = await HttpUtils.post('api/changePass',data)
-  if(response.success){
-    setTimeout(() => {
-      loading.value=false
-      editModal.value.visible = false
-    }, 500)
-  } else {
-    loading.value=false
+const saveEditModal = async (data: CredentialChange) => {
+  const clearPasswords = () => {
+    data.oldPass = ''
+    data.newPass = ''
+  }
+  if (!active || sessionExpired || !editModal.value.visible || saving) {
+    clearPasswords()
+    return
+  }
+  saving = true
+  loading.value = true
+  const epoch = editEpoch
+  const hadSession = isAuthenticated()
+  try {
+    const request = HttpUtils.post('api/changePass', { ...data })
+    clearPasswords()
+    const response = await request
+    if (!active) return
+    if (response.msg === 'Invalid login') sessionExpired = true
+    if (!response.success || (hadSession && !isAuthenticated())) return
+    if (epoch === editEpoch) closeEditModal()
+    await loadData()
+  } finally {
+    saving = false
+    if (active) loading.value = false
   }
 }
 
