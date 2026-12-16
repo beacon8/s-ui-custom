@@ -830,3 +830,29 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 
 - 仅运行受影响定向双库 `-race`（本文件 11 组）及必要 `go build ./...`/`git diff --check`；未重跑 `./service` 整包、`./core`、`./database`、容量、前端、Linux 发行构建。未做真实生产锁/调度接线，不宣称 Stop 尾量已在生产自动结清。
 - ctx 可取消等待与 DB 操作；`trafficAccountingResetMu.Lock`、`opMu.Lock`、spool `flock` 及本地文件 IO 仍不可被 ctx 中断；未测试驱动忽略 ctx/进程强杀或跨主机恢复；手工屏障测试为测试内连接包装经真实 Router/tracker/manager 路径，不等同 VLESS 真实线上延迟；VLESS TCP/smux 主测试为真实 Core/client/echo 无屏障。PG17 为本机隔离 Unix socket 单机验证，非高可用/故障切换。
+
+
+## 19. 06C2 取消边界与 CronJob 在途收齐
+
+### 19.1 起点、写区与双库环境
+
+- 起点：`3dfcddcf0ee2225550799d21ec3f169c29c1b7cc`（干净工作树，分支 `beacon8/sui100k-accounting`），无新合并/未合其他 SHA；仅写本单允许文件：`service/traffic_accounting_cycle.go`、`service/traffic_accounting.go`（仅共用边界检查）、`service/traffic_accounting_final_test.go`、`cronjob/cronJob.go`、`cronjob/cron_stop_test.go`、本文件。`core/`、`Stop`、`app/main`、生产消费者、reset 后端入口、schema、依赖与版本均未改；`tmp/06c2-stop`、`tmp/06c2-drain`、`tmp/06c2-packet`、`tmp/06c2-final` 原诊断保留不动。
+- 双库环境：`umask 077`；临时 SQLite + 本树私有 PG17 17.10 UTF8 集群 `tmp/06c2-final-pg17`（`initdb -E UTF8 --locale=C`，端口 55471，`listen_addresses=''`，仅 Unix socket `tmp/06c2-final-pg17/sock`，`LC_ALL=C LANG=C`，`SUI_TEST_PG_DSN=postgres://yuzai@localhost:55471/postgres?host=$PWD/tmp/06c2-final-pg17/sock&sslmode=disable`，测试后已停）；随机本机回环，无现场/2095/真实凭据/其他树/额外智能体。
+
+### 19.2 取消边界：真实红与最小必要修复
+
+- 新增双库测试（`service/traffic_accounting_final_test.go`）：`TestTrafficAccountingFinalSettlementContextBoundaryBothBackends`（已 seal、真实 Stop、完整 drained 旧 tracker 上先传预取消 ctx，再传已过期 deadline；均断言不只看 Sampled：错误为 `context.Canceled`/`DeadlineExceeded`、Sample 为零、无 `Settlements`、`TrafficBatchMode()==false`（未切批模式）、`PendingTrafficBatch()` 不存在、spool/quarantine=0、ledger 目标/anchor/instances/block 全空、无 checkpoint、client_usage 汇总 0/0、stats=0、在线哨兵未变、无 ACK；随后第一次有效 retry 正常结算 3/4）；`TestTrafficAccountingFinalSettlementCancelWhileResetLockWaitBothBackends`（测试持有 `trafficAccountingResetMu`，入口等待中取消，确认取消后仍持锁不返回，释放锁后入口以 Canceled 返回且无任何上述副作用，重试成功）；`TestTrafficAccountingFinalSettlementCancelWhileOpMuWaitBothBackends`（持有 `acc.opMu` 等待中取消再释放，共用边界在 `lockOp` 等待后拒绝且无副作用，重试成功）。
+- 原始红灯（`tmp/06c2-cancel-cron/logs/red-service-context-dual-race.log`，`-race -v -count=1` 双库）：
+  - 修复前 `WaitTrafficDrain` 在已 drained 时先按状态直接返回 nil，未检查 `ctx.Err()`；入口继续进入 `runTrafficBoundaryLocked`/`sampleOpLocked`，先 `ReadTrafficBatch` 切模式并写 spool/pending，再做 SQL；日志中预取消/SQLite 与 PG 均得到 `Sampled:true, Sample.Persisted:true, DBUnavailable:true`，错误为 `traffic accounting database unavailable: context canceled`（PG 为 `cannot determine PostgreSQL database identity: context canceled`）；reset 锁/opMu 等待取消同样出现 `Sampled:true/Persisted:true` 红。原始红灯保留未改写。
+- 修复（最小位置，不在每个 SQL 重复检查）：
+  1. `RunTrafficFinalSettlement`：先按既有语义调用 `WaitTrafficDrain(ctx)`；若其返回 nil，再检查真实 `ctx.Err()`，已取消/到 deadline 立即返回且不读取实例/不取 reset 锁/不走管线；在取得 `trafficAccountingResetMu` 之后、调用共用管线之前再检查一次 `ctx.Err()`，覆盖等待 reset 锁期间取消。
+  2. `service/traffic_accounting.go` 新增窄助手 `trafficAccountingDBContextErr(db)`（只读 `db.Statement.Context`）：`runTrafficBoundaryLocked` 在 `lockOp()`（`opMu→flock`）返回之后、任何 ledger/spool/settle/sample 前检查；`sampleOpLocked` 顶部在 `loadLedger`/`ReadTrafficBatch` 之前检查。这样等待 resetMu/opMu/flock 期间取消后，一开始做事前即拒绝；不把不可中断的互斥/flock 等待声称为硬超时。
+  3. 不在每个 SQL 加重复检查，不改既有 transaction/apply/checkpoint/ACK 证据链；执行中取消仍经 DB ctx 传播（既有 `TestTrafficAccountingCycleContextCancelBothBackends` 双库继续通过，提交前取消仍为 `ErrTrafficCommitUncertain + context.Canceled`、重试一次结算）；已提交进度仍通过 `outcome.results` 保留，不在取消时丢弃或越过 ACK 证明。
+- 夹具清理收尾：`TestTrafficAccountingFinalSettlementWaitCancelRetryBothBackends` 去掉未使用的六返回值匿名闭包，直接写 fixture 初始化；manual wait 与 `lockOp` probe 的失败路径先 `manual.cancel()`、`barrier.release()`，非阻塞/有界回收 probe unlock（若已拿到锁先释放）并 join entry/probe（各 3s 上限）再暴露错误，不让 `t.Fatal` 留下持锁 goroutine 或越过后续全局状态；原有取消/超时/屏障等待、锁空闲证明和有效重试断言保持。
+- 绿证（`tmp/06c2-cancel-cron/logs/final-service-targeted-race.log`，`LC_ALL=C LANG=C` + 上述私有 PG DSN）：
+  `go test -race -v -count=1 ./service -run '^(TestTrafficAccountingFinalSettlement|TestTrafficAccountingCycleContextCancelBothBackends$)'`
+  → **15 个顶层测试、30 个后端/子项全部 PASS，0 FAIL、无 DATA RACE**，`ok github.com/alireza0/s-ui/service 15.565s`。新增三项日志 `FINAL_CONTEXT_BOUNDARY ... precanceled_no_work=true deadline_no_work=true batch_mode_untouched=true spool_pending_untouched=true retry_batch=... usage=3/4 history=3/4 online_sentinel_preserved=true`、`FINAL_RESET_LOCK_CANCEL ... waited_reset_lock=true canceled_no_work=true batch_mode_untouched=true`、`FINAL_OPMU_WAIT_CANCEL ... waited_opmu=true canceled_no_work=true batch_mode_untouched=true` 双库各一；此前有效项（真实 VLESS TCP/smux、内存 pending、提交后 ACK 丢失、部分进度、目标不符、历史关闭、备份回退、DB 提交取消、屏障取消重试、拒绝项）保持 PASS。
+
+### 19.3 本项边界
+
+- `trafficAccountingResetMu`/`opMu`/spool `flock` 与本地文件 IO 本身不可被 ctx 中断；本项只保证等待完锁开始做事前检查实际 ctx 取消，不宣称锁等待有硬 deadline；未测驱动忽略 ctx 或强制杀进程。未跑整包、容量、前端、Linux 发行构建；未改生产接线/外部消费者。

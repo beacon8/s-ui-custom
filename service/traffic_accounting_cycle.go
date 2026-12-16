@@ -207,6 +207,9 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 	if err != nil {
 		return result, err
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return result, ctxErr
+	}
 	if !drainStatus.Sealed || drainStatus.Unhanded != 0 || drainStatus.InFlightTCP != 0 ||
 		drainStatus.UnprovableClosed != 0 || drainStatus.PacketUnsupported != 0 {
 		return result, fmt.Errorf("%w: sealed=%v unhanded=%d in_flight_tcp=%d unprovable_closed=%d packet_unsupported=%d",
@@ -219,6 +222,9 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 
 	trafficAccountingResetMu.Lock()
 	defer trafficAccountingResetMu.Unlock()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return result, ctxErr
+	}
 
 	outcome, err := a.runTrafficBoundaryLocked(tracker, db.WithContext(ctx), opts, nil)
 	result.Settlements = outcome.results
