@@ -43,6 +43,11 @@ type APP struct {
 	settingsLoadHook func() error
 	coreStartHook    func() error
 	coreStopHook     func() error
+
+	// trafficCycle is populated only by the explicit isolated
+	// InjectTrafficCycle call. Default NewApp/Init leaves it nil so cron keeps
+	// the legacy SaveStats consumer and all stop/restart paths are unchanged.
+	trafficCycle *appTrafficCycleState
 }
 
 func NewApp() *APP {
@@ -133,6 +138,11 @@ func (a *APP) start() (coreErr error, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("start app: stats bucket: %w", err)
 	}
+	finishTrafficCycleFence, err := a.beginTrafficCycleStart(trafficAge, statsBucketSeconds)
+	if err != nil {
+		return nil, fmt.Errorf("start app: traffic cycle: %w", err)
+	}
+	defer finishTrafficCycleFence()
 
 	// Start listener-facing servers before scheduling cron so a bind/config
 	// failure leaves no fresh cron/watchdog behind. On later failure, roll back
@@ -310,8 +320,16 @@ func (a *APP) Stop(ctx context.Context) error {
 		}
 	}
 	if a.configService != nil {
-		if err := a.stopCorePhase(); err != nil {
-			sticky := coreStopUnconfirmedError(err)
+		retryable, stopErr := a.stopCorePhaseWithTrafficCycle(stopCtx)
+		if stopErr != nil {
+			if retryable {
+				// Core stop was confirmed but durable tail settlement failed or
+				// timed out. Keep stopPending so no new generation starts, and
+				// allow a later Stop/RestartApp to retry without repeating the
+				// already-confirmed core stop.
+				return finish(fmt.Errorf("stop app: traffic settlement: %w", stopErr))
+			}
+			sticky := coreStopUnconfirmedError(stopErr)
 			a.mu.Lock()
 			if a.coreStopErr == nil {
 				a.coreStopErr = sticky
