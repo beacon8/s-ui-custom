@@ -1,9 +1,12 @@
 package service
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -241,15 +244,16 @@ SELECT w.pid AS waiter_pid, h.pid AS holder_pid, w.mode AS waiter_mode,
        array_to_string(pg_blocking_pids(w.pid), ',') AS blocking_pids
 FROM pg_locks w
 JOIN pg_stat_activity a ON a.pid = w.pid
-JOIN pg_locks h ON h.pid = ANY(pg_blocking_pids(w.pid))
+JOIN pg_locks h ON h.pid = ? AND ? = ANY(pg_blocking_pids(w.pid))
   AND h.locktype = 'advisory' AND h.granted
   AND h.classid::bigint = ? AND h.objid::bigint = ? AND h.objsubid = 2
 WHERE a.datname = current_database()
   AND w.locktype = 'advisory' AND NOT w.granted
   AND w.classid::bigint = ? AND w.objid::bigint = ? AND w.objsubid = 2
   AND w.mode = ? AND w.pid <> h.pid
+  AND ? = ANY(pg_blocking_pids(w.pid))
   AND a.wait_event_type = 'Lock' AND a.wait_event = 'advisory'
-  AND a.query ILIKE ?`, routeConfigLockNamespace, routeConfigLockKey, routeConfigLockNamespace, routeConfigLockKey, wantMode, "%"+querySubstr+"%").Scan(&rows).Error
+  AND a.query ILIKE ?`, holderPID, holderPID, routeConfigLockNamespace, routeConfigLockKey, routeConfigLockNamespace, routeConfigLockKey, wantMode, holderPID, "%"+querySubstr+"%").Scan(&rows).Error
 		if err != nil {
 			t.Fatalf("%s: observe route advisory wait: %v", label, err)
 		}
@@ -261,7 +265,7 @@ WHERE a.datname = current_database()
 			if ev.WaiterPID <= 0 || ev.WaiterPID == ev.HolderPID || ev.HolderPID != holderPID || ev.WaiterMode != wantMode ||
 				ev.WaitType != "Lock" || ev.WaitEvent != "advisory" ||
 				!strings.Contains(ev.Query, querySubstr) ||
-				!strings.Contains(ev.BlockingPIDs, fmt.Sprintf("%d", holderPID)) {
+				!clientRouteDomainPGBlockedByExactHolder(ev.BlockingPIDs, holderPID) {
 				t.Fatalf("%s: unexpected route advisory wait evidence: %+v (holder pid=%d xid=%s)", label, ev, holderPID, holderXID)
 			}
 			t.Logf("%s: PG route lock wait evidence holder_pid=%d holder_xid=%s waiter_pid=%d waiter_mode=%s wait=%s/%s blockers=[%s] query=%q", label, ev.HolderPID, holderXID, ev.WaiterPID, ev.WaiterMode, ev.WaitType, ev.WaitEvent, ev.BlockingPIDs, strings.TrimSpace(ev.Query))
@@ -272,6 +276,25 @@ WHERE a.datname = current_database()
 		}
 		runtime.Gosched()
 	}
+}
+
+func clientRouteDomainPGBlockedByExactHolder(blockingPIDs string, holderPID int) bool {
+	want := fmt.Sprintf("%d", holderPID)
+	for _, token := range strings.Split(blockingPIDs, ",") {
+		if strings.TrimSpace(token) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func clientRouteDomainAbortUncollected(label string) {
+	msg := fmt.Sprintf("CLEANUP TIMEOUT: %s operation was not collected within %s; globals/fixtures kept", label, outboundLockCleanupTimeout)
+	if os.Getenv(outboundLockChildEnv) == "1" {
+		fmt.Fprintln(os.Stderr, msg)
+		os.Exit(2)
+	}
+	panic(msg)
 }
 
 // runBlockedUnderRouteLock holds one advisory lock mode in a blocker
@@ -291,9 +314,12 @@ func runBlockedUnderRouteLock(t *testing.T, db *gorm.DB, holderMode, wantWaiterM
 			holderOpen = false
 		}
 		if call != nil && !collected {
-			deadline := time.Now().Add(coordCleanupLimit)
-			if err := coordWaitDone(call.done, label+" operation", deadline); err != nil {
-				panic(label + " cleanup could not collect operation: " + err.Error())
+			timer := time.NewTimer(outboundLockCleanupTimeout)
+			select {
+			case <-call.done:
+				timer.Stop()
+			case <-timer.C:
+				clientRouteDomainAbortUncollected(label)
 			}
 		}
 	}()
@@ -324,9 +350,12 @@ func runUnderExclusiveWithoutBlock(t *testing.T, db *gorm.DB, label string, fn f
 			holderOpen = false
 		}
 		if call != nil && !collected {
-			deadline := time.Now().Add(coordCleanupLimit)
-			if err := coordWaitDone(call.done, label+" operation", deadline); err != nil {
-				panic(label + " cleanup could not collect operation: " + err.Error())
+			timer := time.NewTimer(outboundLockCleanupTimeout)
+			select {
+			case <-call.done:
+				timer.Stop()
+			case <-timer.C:
+				clientRouteDomainAbortUncollected(label)
 			}
 		}
 	}()
@@ -352,6 +381,14 @@ func clientRouteDomainBatchResult(res *ClientBatchResult, ce *ClientResourceErro
 }
 
 func TestClientRouteDomainLockProtocolPG(t *testing.T) {
+	outboundLockIsolate(t, testClientRouteDomainLockProtocolPGBody)
+}
+
+func testClientRouteDomainLockProtocolPGBody(t *testing.T) {
+	if clientRouteDomainPGBlockedByExactHolder("1123, 1234", 123) ||
+		!clientRouteDomainPGBlockedByExactHolder("456, 123, 789", 123) {
+		t.Fatal("pg_blocking_pids holder match is not exact integer matching")
+	}
 	db, _, _, _ := clientRouteDomainSetupPG(t)
 
 	// Exclusive key (1414089025,6) is independent from core-apply key (1414089025,5).
@@ -361,28 +398,19 @@ func TestClientRouteDomainLockProtocolPG(t *testing.T) {
 		_ = holder.Rollback().Error
 		t.Fatalf("exclusive holder pg_locks = %+v", rows)
 	}
-	key5Done := make(chan error, 1)
-	go func() {
-		tx := db.Begin()
-		if tx.Error != nil {
-			key5Done <- tx.Error
-			return
-		}
-		err := tx.Exec("SELECT pg_advisory_xact_lock_shared(1414089025, 5)").Error
-		if rbErr := tx.Rollback().Error; err == nil {
-			err = rbErr
-		}
-		key5Done <- err
-	}()
-	select {
-	case err := <-key5Done:
-		if err != nil {
-			_ = holder.Rollback().Error
-			t.Fatalf("core-apply advisory key 5 conflicted with route key 6: %v", err)
-		}
-	case <-time.After(coordWaitLimit):
+	key5Tx := db.Begin()
+	if key5Tx.Error != nil {
 		_ = holder.Rollback().Error
-		t.Fatal("core-apply advisory key 5 blocked while route key 6 exclusive held, keys collide")
+		t.Fatalf("begin key5 independent probe tx: %v", key5Tx.Error)
+	}
+	var key5Acquired bool
+	key5Err := key5Tx.Raw("SELECT pg_try_advisory_xact_lock_shared(1414089025, 5)").Scan(&key5Acquired).Error
+	if rbErr := key5Tx.Rollback().Error; key5Err == nil {
+		key5Err = rbErr
+	}
+	if key5Err != nil || !key5Acquired {
+		_ = holder.Rollback().Error
+		t.Fatalf("core-apply advisory key 5 conflicted with route key 6: acquired=%v err=%v", key5Acquired, key5Err)
 	}
 	if err := holder.Rollback().Error; err != nil {
 		t.Fatal(err)
@@ -432,6 +460,10 @@ func TestClientRouteDomainLockProtocolPG(t *testing.T) {
 }
 
 func TestClientRouteDomainLockModesPG(t *testing.T) {
+	outboundLockIsolate(t, testClientRouteDomainLockModesPGBody)
+}
+
+func testClientRouteDomainLockModesPGBody(t *testing.T) {
 	db, in1, _, _ := clientRouteDomainSetupPG(t)
 	svc := &ClientResourceService{}
 	cfg := &ConfigService{}
@@ -686,6 +718,10 @@ func pageErr(_ any, ce *ClientResourceError) error {
 }
 
 func TestClientRouteDomainFailureReleasePG(t *testing.T) {
+	outboundLockIsolate(t, testClientRouteDomainFailureReleasePGBody)
+}
+
+func testClientRouteDomainFailureReleasePGBody(t *testing.T) {
 	db, in1, _, _ := clientRouteDomainSetupPG(t)
 	svc := &ClientResourceService{}
 	cfg := &ConfigService{}
@@ -716,6 +752,86 @@ func TestClientRouteDomainFailureReleasePG(t *testing.T) {
 		t.Fatalf("release after exclusive-lock validation failure: %v", err)
 	}
 	t.Logf("PG route lock failure release verified for shared validation failure and exclusive config rejection")
+}
+
+const clientRouteDomainCleanupFailureEnv = "SUI_CLIENT_ROUTE_DOMAIN_CLEANUP_FAILURE_HELPER"
+
+// TestClientRouteDomainCleanupFailureHelperProcess intentionally drives a real
+// production participant into the route advisory wait, then lets cleanup
+// release the route holder while a second real production lock (core-apply key
+// 5) keeps the operation blocked. Collection times out in the race child and
+// exits immediately without running deferred global/fixture cleanups.
+func TestClientRouteDomainCleanupFailureHelperProcess(t *testing.T) {
+	if os.Getenv(clientRouteDomainCleanupFailureEnv) != "1" {
+		t.Skip("subprocess helper")
+	}
+	env := outboundLockSetupPG(t)
+	if err := env.cfg.SetMaintenance(true); err != nil {
+		t.Fatalf("maintenance for cleanup failure helper: %v", err)
+	}
+	db, in1 := env.db, env.inbound
+	svc := &ClientResourceService{}
+	out := clientRouteDomainNewOutbound(t, db, "rd-cleanup-fail-out")
+	routeHolderTx, holderPID, holderXID := clientRouteDomainHolder(t, db, "exclusive")
+	key5Tx := db.Begin()
+	if key5Tx.Error != nil {
+		t.Fatalf("begin key5 blocker: %v", key5Tx.Error)
+	}
+	if err := key5Tx.Exec("SELECT pg_advisory_xact_lock(1414089025, 5)").Error; err != nil {
+		t.Fatalf("lock key5 blocker: %v", err)
+	}
+	call := launchClientRouteDomainCall(func() clientRouteDomainResult {
+		return clientRouteDomainAPIResult(svc.CreateClient(clientRouteDomainClientBody(t, "rd-cleanup-fail-client", "f9b00001-0001-4001-8001-000000000001", in1.Id, &out.Id), "admin"))
+	})
+	ev := clientRouteDomainWaitAdvisory(t, db, holderPID, holderXID, "ShareLock", "pg_advisory_xact_lock_shared(1414089025, 6)", call, "cleanup failure real business")
+	fmt.Fprintf(os.Stderr, "ROUTE_DOMAIN_CLEANUP_FAILURE real business waiter_pid=%d holder_pid=%d query=%q\n", ev.WaiterPID, ev.HolderPID, strings.TrimSpace(ev.Query))
+	cleanup := newOutboundLockCleanup("route-domain real business", call.done)
+	cleanup.release(func() {
+		fmt.Fprintln(os.Stderr, "ROUTE_DOMAIN_CLEANUP_FAILURE release route holder called")
+		if err := routeHolderTx.Rollback().Error; err != nil {
+			fmt.Fprintf(os.Stderr, "ROUTE_DOMAIN_CLEANUP_FAILURE release route holder error=%v\n", err)
+		}
+	})
+	cleanup.finish(t)
+	t.Fatal("route-domain failure helper executor was unexpectedly collected")
+}
+
+func TestClientRouteDomainCleanupFailureIsolation(t *testing.T) {
+	if os.Getenv("SUI_TEST_PG_DSN") == "" {
+		t.Skip("SUI_TEST_PG_DSN not set")
+	}
+	if os.Getenv(clientRouteDomainCleanupFailureEnv) == "1" {
+		t.Skip("inside failure helper child")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClientRouteDomainCleanupFailureHelperProcess$", "-test.v")
+	cmd.Env = append(os.Environ(), outboundLockChildEnv+"=1", clientRouteDomainCleanupFailureEnv+"=1")
+	cmd.WaitDelay = 5 * time.Second
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	err := cmd.Run()
+	raw := output.String()
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("failure isolation child did not exit bounded and was killed\n%s", raw)
+	}
+	if err == nil {
+		t.Fatalf("failure isolation child unexpectedly exited zero despite cleanup timeout\n%s", raw)
+	}
+	for _, marker := range []string{
+		"ROUTE_DOMAIN_CLEANUP_FAILURE real business waiter_pid=",
+		"pg_advisory_xact_lock_shared(1414089025, 6)",
+		"ROUTE_DOMAIN_CLEANUP_FAILURE release route holder called",
+		"CLEANUP TIMEOUT: route-domain real business",
+	} {
+		if !strings.Contains(raw, marker) {
+			t.Fatalf("failure isolation child output missing %q (err=%v)\n%s", marker, err, raw)
+		}
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
+		t.Log(line)
+	}
 }
 
 func TestClientRouteDomainSerialInvariantsDualBackend(t *testing.T) {

@@ -1423,7 +1423,7 @@ func validateBatchCreateOutbounds(tx *gorm.DB, clients []*model.Client, itemOutb
 	ruleTags := map[string]bool{}
 	ruleUsers := map[string]bool{}
 	for _, raw := range route.Rules {
-		action, tag, ok := database.RouteRuleSummary(raw)
+		action, tag, ok := routeRuleSummaryForConstraints(raw)
 		if !ok {
 			continue
 		}

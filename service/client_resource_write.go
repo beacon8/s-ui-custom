@@ -309,39 +309,20 @@ func insertClientAudit(tx *gorm.DB, actor, action string, obj any) error {
 
 // ---- route / outbound assignment guard -----------------------------------
 
-type clientStoredRoute struct {
-	Final string
-	Rules []json.RawMessage
-}
+type clientStoredRoute = storedRouteDefinition
 
 func readClientStoredRoute(tx *gorm.DB) (clientStoredRoute, *ClientResourceError) {
-	var out clientStoredRoute
-	var setting model.Setting
-	if err := tx.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil {
-		return out, clientDBError("route config read", err)
+	route, parseErr, err := readStoredRouteDefinition(tx)
+	if err != nil {
+		return clientStoredRoute{}, clientDBError("route config read", err)
 	}
-	value := strings.TrimSpace(setting.Value)
-	if value == "" {
-		value = defaultConfig
+	if parseErr != nil {
+		if parseErr.Section == "config" {
+			return clientStoredRoute{}, clientErr("CONFIG_INVALID", "the stored route config cannot be read")
+		}
+		return clientStoredRoute{}, clientErr("CONFIG_INVALID", "the stored route cannot be read")
 	}
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(value), &root); err != nil {
-		return out, clientErr("CONFIG_INVALID", "the stored route config cannot be read")
-	}
-	rawRoute, ok := root["route"]
-	if !ok || len(bytes.TrimSpace(rawRoute)) == 0 || bytes.Equal(bytes.TrimSpace(rawRoute), []byte("null")) {
-		return out, nil
-	}
-	var route struct {
-		Final string            `json:"final"`
-		Rules []json.RawMessage `json:"rules"`
-	}
-	if err := json.Unmarshal(rawRoute, &route); err != nil {
-		return out, clientErr("CONFIG_INVALID", "the stored route cannot be read")
-	}
-	out.Final = strings.TrimSpace(route.Final)
-	out.Rules = route.Rules
-	return out, nil
+	return route, nil
 }
 
 // lockClientOutboundRowsTx locks the given outbound rows in stable ascending ID
@@ -422,7 +403,7 @@ func validateClientOutboundAssignmentLocked(tx *gorm.DB, clientID uint, clientNa
 		}
 	}
 	for i, raw := range route.Rules {
-		action, tag, ok := database.RouteRuleSummary(raw)
+		action, tag, ok := routeRuleSummaryForConstraints(raw)
 		if !ok {
 			continue
 		}
@@ -1273,10 +1254,10 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 		}
 		if hasOldBinding {
 			oldRow, ok := lockedOutbounds[oldBinding]
-			if !ok || strings.TrimSpace(oldRow.Tag) == "" {
+			if !ok || oldRow.Tag == "" {
 				return nil, clientDBError("load bound outbound", fmt.Errorf("exclusive outbound %d does not exist", oldBinding))
 			}
-			beforeState.OutboundTag = strings.TrimSpace(oldRow.Tag)
+			beforeState.OutboundTag = oldRow.Tag
 		}
 		if outboundRebind {
 			if ce := validateClientOutboundAssignmentLocked(tx, id, candidate.Name, *newOutboundID, lockedOutbounds); ce != nil {

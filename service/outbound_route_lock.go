@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 
 	"github.com/alireza0/s-ui/database/model"
@@ -17,24 +18,22 @@ import (
 // 7283940011223344 is distinct. SQLite transactions are immediate-write and
 // already serialize all writers, so these helpers are no-ops there.
 const (
-	routeConfigLockNamespace    int32  = 1414089025
-	routeConfigLockKey          int32  = 6
-	routeConfigLockSharedSQL    string = "SELECT pg_advisory_xact_lock_shared(1414089025, 6)"
-	routeConfigLockExclusiveSQL string = "SELECT pg_advisory_xact_lock(1414089025, 6)"
+	routeConfigLockNamespace int32 = 1414089025
+	routeConfigLockKey       int32 = 6
 )
 
 func lockRouteConfigSharedTx(tx *gorm.DB) error {
 	if tx == nil || tx.Dialector.Name() != "postgres" {
 		return nil
 	}
-	return tx.Exec(routeConfigLockSharedSQL).Error
+	return tx.Exec(fmt.Sprintf("SELECT pg_advisory_xact_lock_shared(%d, %d)", routeConfigLockNamespace, routeConfigLockKey)).Error
 }
 
 func lockRouteConfigExclusiveTx(tx *gorm.DB) error {
 	if tx == nil || tx.Dialector.Name() != "postgres" {
 		return nil
 	}
-	return tx.Exec(routeConfigLockExclusiveSQL).Error
+	return tx.Exec(fmt.Sprintf("SELECT pg_advisory_xact_lock(%d, %d)", routeConfigLockNamespace, routeConfigLockKey)).Error
 }
 
 // lockOutboundRowsByIDsTx locks the requested outbound rows in globally
