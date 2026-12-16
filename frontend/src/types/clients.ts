@@ -106,6 +106,9 @@ export interface ClientPageResponse {
   nextCursor: string
   sampledAt: number
   counts: ClientCounts
+  // Opaque URL-safe snapshot credential returned by runtime queries
+  // (state=online or runtime sort). Absent for static queries/old services.
+  runtimeSnapshot?: string
 }
 
 export interface ClientRuntimeItem {

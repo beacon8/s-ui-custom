@@ -43,6 +43,17 @@ export function isCanonicalSessionId(value: unknown): value is string {
   return typeof value === 'string' && /^[1-9][0-9]*$/.test(value)
 }
 
+export const RUNTIME_CLIENT_SORT_KEYS = ['online', 'connections', 'ips', 'speed'] as const
+const RUNTIME_SNAPSHOT_PATTERN = /^[A-Za-z0-9._~-]+$/
+
+export function isRuntimeClientQuery(state?: string | null, sort?: string | null): boolean {
+  return state === 'online' || (RUNTIME_CLIENT_SORT_KEYS as readonly string[]).includes(sort ?? '')
+}
+
+export function isRuntimeSnapshot(value: unknown): value is string {
+  return typeof value === 'string' && RUNTIME_SNAPSHOT_PATTERN.test(value)
+}
+
 export function normalizePageLimit(value: unknown): number {
   const n = Number(value)
   return (CLIENT_PAGE_LIMITS as readonly number[]).includes(n) ? n : DEFAULT_CLIENT_PAGE_LIMIT
@@ -103,6 +114,7 @@ export interface ClientPageQuery extends ClientFilter {
   page?: number
   sort?: ClientSortKey
   order?: ClientSortOrder
+  runtimeSnapshot?: string
 }
 
 export function buildClientPageParams(query: ClientPageQuery): Record<string, unknown> {
@@ -118,6 +130,9 @@ export function buildClientPageParams(query: ClientPageQuery): Record<string, un
   if (query.cursor) params.cursor = query.cursor
   else if (query.page && query.page > 1) params.page = query.page
   Object.assign(params, buildClientFilter(query))
+  if (typeof query.runtimeSnapshot === 'string' && query.runtimeSnapshot !== '') {
+    params.runtimeSnapshot = query.runtimeSnapshot
+  }
   return params
 }
 
@@ -207,6 +222,7 @@ export function isDependencyUnavailable(msg: Msg<unknown>): boolean {
 export function isSelectionUnavailable(msg: Msg<unknown>): boolean {
   const detail = clientError(msg)
   const code = detail.code.toUpperCase()
+  if (code === 'RUNTIME_SNAPSHOT_STALE') return false
   return code.includes('SELECTION') || code.includes('SNAPSHOT') || code === 'EXPIRED'
 }
 
@@ -398,8 +414,10 @@ const clientApi = {
       headers: { ...JSON_HEADERS, 'Idempotency-Key': idempotencyKey },
     }, true)
   },
-  selection(filter: ClientFilter | Record<string, unknown>): Promise<Msg<ClientSelection>> {
-    return HttpUtils.post<ClientSelection>('api/clients/selection', { filter }, { headers: JSON_HEADERS }, true)
+  selection(filter: ClientFilter | Record<string, unknown>, runtimeSnapshot?: string): Promise<Msg<ClientSelection>> {
+    const body: Record<string, unknown> = { filter }
+    if (typeof runtimeSnapshot === 'string' && runtimeSnapshot !== '') body.runtimeSnapshot = runtimeSnapshot
+    return HttpUtils.post<ClientSelection>('api/clients/selection', body, { headers: JSON_HEADERS }, true)
   },
   batch(request: ClientBatchRequest, idempotencyKey: string): Promise<Msg<ClientBatchResult>> {
     return HttpUtils.post<ClientBatchResult>('api/clients/batch', request, {

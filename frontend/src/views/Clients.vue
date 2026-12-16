@@ -304,7 +304,7 @@
     </a-col>
     <a-col>
       <a-button
-        :disabled="total === 0 || loading"
+        :disabled="total === 0 || loading || runtimeSnapshotBlocked"
         :loading="selectionLoading"
         @click="selectAllFiltered"
       >
@@ -573,8 +573,8 @@
             <span v-if="isSelectionActive" class="client-selected-count">
               {{ selectedWords }}
             </span>
-            <span v-if="runtimeSampledAt">
-              {{ $t('client.runtimeSampledAt', { time: dateTime(runtimeSampledAt / 1000) }) }}
+            <span v-if="sampledAt">
+              {{ $t('client.runtimeSampledAt', { time: dateTime(sampledAt / 1000) }) }}
             </span>
           </div>
         </template>
@@ -1017,7 +1017,10 @@ const {
   items,
   total,
   counts,
-  runtimeSampledAt,
+  sampledAt,
+  runtimeQuery,
+  runtimeSnapshot,
+  runtimeSnapshotStale,
   loading: pageLoading,
   error: pageError,
   selectedIds,
@@ -1052,6 +1055,8 @@ const {
 
 const displayedClients = items
 const hasActiveFilter = computed(() => Object.keys(clientPage.activeFilter()).length > 0)
+const runtimeSnapshotBlocked = computed(() =>
+  runtimeQuery.value && (runtimeSnapshotStale.value || runtimeSnapshot.value === ''))
 const isSelectionActive = computed(() => selectionActive())
 const pageSize = limit
 const loadedOnce = ref(false)

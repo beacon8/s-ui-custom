@@ -506,6 +506,7 @@ export default {
     exportPageInvalid: "匯出校驗失敗：{reason}",
     runtimeSampledAt: "狀態取樣時間 {time}",
     runtimeUnavailable: "執行狀態無法使用",
+    runtimeSnapshotStale: "執行狀態查詢快照已失效，請重新整理後從第一頁重新查詢。",
     selectionExpired: "選擇快照已過期或無法使用，請重新選擇確認。",
     applyNotRequired: "無需套用",
     applyPending: "等待生效",

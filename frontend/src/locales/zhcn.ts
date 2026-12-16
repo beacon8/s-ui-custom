@@ -508,6 +508,7 @@ export default {
     exportPageInvalid: "导出校验失败：{reason}",
     runtimeSampledAt: "状态采样时间 {time}",
     runtimeUnavailable: "运行状态不可用",
+    runtimeSnapshotStale: "运行态查询快照已失效，请刷新后从第一页重新查询。",
     selectionExpired: "选择快照已过期或不可用，请重新选择确认。",
     applyNotRequired: "无需应用",
     applyPending: "等待生效",

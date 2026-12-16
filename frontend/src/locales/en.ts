@@ -508,6 +508,7 @@ export default {
     exportPageInvalid: "Export validation failed: {reason}",
     runtimeSampledAt: "Status sampled {time}",
     runtimeUnavailable: "Runtime unavailable",
+    runtimeSnapshotStale: "Runtime snapshot expired. Refresh to start again from the first page.",
     selectionExpired: "The frozen selection expired or is no longer available. Select again to confirm.",
     applyNotRequired: "Not required",
     applyPending: "Pending apply",
