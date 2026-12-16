@@ -96,6 +96,12 @@ type ClientRuntime struct {
 	IPs         []UserIPInfo `json:"ips"`
 	Up          int64        `json:"up"`
 	Down        int64        `json:"down"`
+	// Online follows the legacy online definition: a live routed connection
+	// (including idle) or traffic drained in the most recent normal GetStats
+	// cycle. ActivityKnown is false in batch mode, where no second online
+	// publication exists; callers must not treat Online=false as trusted
+	// offline without a live connection.
+	Online bool `json:"online"`
 }
 
 // ClientRuntimeSnapshot is the batch response for stable client ids. Running
@@ -106,10 +112,14 @@ type ClientRuntime struct {
 // is not addressable and is omitted). Rate is computed by callers from two
 // snapshots of Up/Down with the same Instance and real elapsed time.
 type ClientRuntimeSnapshot struct {
-	Running   bool            `json:"running"`
-	Instance  string          `json:"instance"`
-	SampledAt int64           `json:"sampledAt"`
-	Clients   []ClientRuntime `json:"clients"`
+	Running   bool   `json:"running"`
+	Instance  string `json:"instance"`
+	SampledAt int64  `json:"sampledAt"`
+	// ActivityKnown reports whether the recent-traffic online projection is
+	// available (legacy GetStats mode). In batch mode it is false and a row
+	// with zero connections cannot prove offline.
+	ActivityKnown bool            `json:"activityKnown"`
+	Clients       []ClientRuntime `json:"clients"`
 }
 
 // ClientSessionPage is one bounded page of a stable client id's live routed
@@ -371,18 +381,23 @@ type SessionTracker struct {
 	instanceID string
 	// Stable-id accounting ledger (see tracker_usage.go): monotonic counters
 	// plus per-category acknowledgment watermarks and immutable read batches.
-	identities      map[identityKey]Counter
-	identityByID    map[uint64]identityBuckets
-	unmanaged       map[string]Counter
-	inboundAcked    map[string]userTrafficTotal
-	outboundAcked   map[string]userTrafficTotal
-	userAcked       map[string]userTrafficTotal
-	identityAcked   map[identityKey]userTrafficTotal
-	unmanagedAcked  map[string]userTrafficTotal
-	nextBatchID     uint64
-	pendingBatch    *TrafficBatch
-	pendingSnapshot *trafficBatchSnapshot
-	batchMode       bool
+	identities     map[identityKey]Counter
+	identityByID   map[uint64]identityBuckets
+	unmanaged      map[string]Counter
+	inboundAcked   map[string]userTrafficTotal
+	outboundAcked  map[string]userTrafficTotal
+	userAcked      map[string]userTrafficTotal
+	identityAcked  map[identityKey]userTrafficTotal
+	unmanagedAcked map[string]userTrafficTotal
+	// recentTrafficIDs is the read-only stable-id projection maintained under
+	// access in the existing GetStats identities loop: ids with positive du/dd
+	// in the most recent normal period, cleared by the next empty period.
+	recentTrafficIDs     map[uint64]struct{}
+	trafficCycleObserved bool
+	nextBatchID          uint64
+	pendingBatch         *TrafficBatch
+	pendingSnapshot      *trafficBatchSnapshot
+	batchMode            bool
 	// identityRegistry is the current authorization snapshot (name -> client
 	// id) for panel/speed display filtering; nil in standalone trackers falls
 	// back to the newest authenticated identity seen per name.
@@ -399,33 +414,34 @@ type SessionTracker struct {
 
 func NewSessionTracker() *SessionTracker {
 	return &SessionTracker{
-		inbounds:       make(map[string]Counter),
-		outbounds:      make(map[string]Counter),
-		users:          make(map[string]Counter),
-		sessions:       make(map[uint64]*Session),
-		userSessions:   make(map[string]*userSessionIndex),
-		clientSessions: make(map[uint64]*userSessionIndex),
-		authSessions:   make(map[*identity.AuthGeneration]map[uint64]*Session),
-		userLimits:     make(map[string]int),
-		userConns:      make(map[string]int),
-		userRates:      make(map[string]*userRate),
-		userIPLimits:   make(map[string]int),
-		userIPs:        make(map[string]map[netip.Prefix]*userIPState),
-		clientIPs:      make(map[uint64]map[netip.Prefix]*userIPState),
-		ipv4PrefixLen:  32,
-		ipv6PrefixLen:  64,
-		instanceID:     fmt.Sprintf("%d-%d", time.Now().UnixNano(), trackerInstanceSeq.Add(1)),
-		identities:     make(map[identityKey]Counter),
-		identityByID:   make(map[uint64]identityBuckets),
-		unmanaged:      make(map[string]Counter),
-		inboundAcked:   make(map[string]userTrafficTotal),
-		outboundAcked:  make(map[string]userTrafficTotal),
-		userAcked:      make(map[string]userTrafficTotal),
-		identityAcked:  make(map[identityKey]userTrafficTotal),
-		unmanagedAcked: make(map[string]userTrafficTotal),
-		nextBatchID:    uint64(time.Now().UnixNano()),
-		activeIdentity: make(map[string]uint64),
-		activeNameByID: make(map[uint64]string),
+		inbounds:         make(map[string]Counter),
+		outbounds:        make(map[string]Counter),
+		users:            make(map[string]Counter),
+		sessions:         make(map[uint64]*Session),
+		userSessions:     make(map[string]*userSessionIndex),
+		clientSessions:   make(map[uint64]*userSessionIndex),
+		authSessions:     make(map[*identity.AuthGeneration]map[uint64]*Session),
+		userLimits:       make(map[string]int),
+		userConns:        make(map[string]int),
+		userRates:        make(map[string]*userRate),
+		userIPLimits:     make(map[string]int),
+		userIPs:          make(map[string]map[netip.Prefix]*userIPState),
+		clientIPs:        make(map[uint64]map[netip.Prefix]*userIPState),
+		ipv4PrefixLen:    32,
+		ipv6PrefixLen:    64,
+		instanceID:       fmt.Sprintf("%d-%d", time.Now().UnixNano(), trackerInstanceSeq.Add(1)),
+		identities:       make(map[identityKey]Counter),
+		identityByID:     make(map[uint64]identityBuckets),
+		unmanaged:        make(map[string]Counter),
+		inboundAcked:     make(map[string]userTrafficTotal),
+		outboundAcked:    make(map[string]userTrafficTotal),
+		userAcked:        make(map[string]userTrafficTotal),
+		identityAcked:    make(map[identityKey]userTrafficTotal),
+		unmanagedAcked:   make(map[string]userTrafficTotal),
+		recentTrafficIDs: make(map[uint64]struct{}),
+		nextBatchID:      uint64(time.Now().UnixNano()),
+		activeIdentity:   make(map[string]uint64),
+		activeNameByID:   make(map[uint64]string),
 	}
 }
 
@@ -434,6 +450,13 @@ func NewSessionTracker() *SessionTracker {
 // of a managed client's display name. Core.NewBox wires the per-core registry.
 func (t *SessionTracker) SetIdentityRegistry(registry *identity.Registry) {
 	t.identityRegistry.Store(registry)
+}
+
+// IdentityRegistryMatches reports whether this tracker is attached to the
+// exact authorization registry instance. Internal sample checks use it to prove
+// the tracker and identity snapshot belong to the same Core/Box.
+func (t *SessionTracker) IdentityRegistryMatches(registry *identity.Registry) bool {
+	return t != nil && registry != nil && t.identityRegistry.Load() == registry
 }
 
 // SetUserIPLimits replaces the per-user distinct-IP limits. A limit <= 0
@@ -1843,13 +1866,22 @@ func (t *SessionTracker) GetStats() *[]model.Stats {
 		appendStat("outbound", outbound, dd, du)
 	}
 	// Each user-level counter is sampled once per direction; its delta and the
-	// advanced acknowledgment watermark come from the same sampled values.
+	// advanced acknowledgment watermark come from the same sampled values. The
+	// same du/dd under the same lock maintains the stable-id recent-activity
+	// projection used by read-only runtime summaries (cleared next normal empty
+	// period; unmanaged traffic is never added).
+	recentTraffic := make(map[uint64]struct{})
 	for key, counter := range t.identities {
 		up, down := counter.read.Load(), counter.write.Load()
 		du, dd := trafficDelta(t.identityAcked[key], up, down)
 		advanceIdentityAck(t.identityAcked, key, userTrafficTotal{up: up, down: down})
+		if key.ClientID != 0 && (du > 0 || dd > 0) {
+			recentTraffic[key.ClientID] = struct{}{}
+		}
 		addUserDelta(key.Name, du, dd)
 	}
+	t.recentTrafficIDs = recentTraffic
+	t.trafficCycleObserved = true
 	for name, counter := range t.unmanaged {
 		up, down := counter.read.Load(), counter.write.Load()
 		du, dd := trafficDelta(t.unmanagedAcked[name], up, down)
@@ -2254,6 +2286,7 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 	t.access.Lock()
 	snapshot.Instance = t.instanceID
 	snapshot.SampledAt = time.Now().UnixMilli()
+	snapshot.ActivityKnown = !t.batchMode
 	for _, id := range unique {
 		entry := rawEntry{id: id}
 		if index := t.clientSessions[id]; index != nil {
@@ -2282,6 +2315,18 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 			ipCount = summary.Count
 			ips = summary.IPs
 		}
+		entryOnline := entry.connections > 0
+		if !t.batchMode {
+			if t.trafficCycleObserved {
+				if _, ok := t.recentTrafficIDs[entry.id]; ok {
+					entryOnline = true
+				}
+			} else if entry.traffic.Up+entry.traffic.Down > 0 {
+				// Before the first normal cycle, traffic counters contain the
+				// pending period; this is still a read-only stable-id view.
+				entryOnline = true
+			}
+		}
 		snapshot.Clients = append(snapshot.Clients, ClientRuntime{
 			ClientID:    entry.id,
 			Connections: entry.connections,
@@ -2289,6 +2334,7 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 			IPs:         ips,
 			Up:          entry.traffic.Up,
 			Down:        entry.traffic.Down,
+			Online:      entryOnline,
 		})
 	}
 	return snapshot
