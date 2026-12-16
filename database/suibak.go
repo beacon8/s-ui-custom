@@ -562,13 +562,21 @@ func decodeBackupValue(kind backupKind, raw json.RawMessage) (any, error) {
 
 func decodeBackupRow(spec backupTableSpec, raw json.RawMessage) ([]any, error) {
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	inbound := spec.name == "inbounds"
+	if inbound {
+		var err error
+		fields, err = decodeInboundBackupFields(raw)
+		if err != nil {
+			return nil, err
+		}
+	} else if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil, fmt.Errorf("row is not a JSON object: %w", err)
 	}
 	if len(fields) != len(spec.columns) {
 		return nil, fmt.Errorf("row has %d columns, want %d", len(fields), len(spec.columns))
 	}
 	values := make([]any, len(spec.columns))
+	var inboundType, inboundTag, inboundOptions any
 	for i, col := range spec.columns {
 		rawVal, ok := fields[col.name]
 		if !ok {
@@ -579,6 +587,21 @@ func decodeBackupRow(spec backupTableSpec, raw json.RawMessage) ([]any, error) {
 			return nil, fmt.Errorf("column %s: %w", col.name, err)
 		}
 		values[i] = val
+		if inbound {
+			switch col.name {
+			case "type":
+				inboundType = val
+			case "tag":
+				inboundTag = val
+			case "options":
+				inboundOptions = val
+			}
+		}
+	}
+	if inbound {
+		if err := validateStoredInboundOptions(inboundType, inboundTag, inboundOptions); err != nil {
+			return nil, err
+		}
 	}
 	return values, nil
 }

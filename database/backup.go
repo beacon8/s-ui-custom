@@ -297,7 +297,7 @@ func validateImport(path string) error {
 	if integrityResult != "ok" {
 		return common.NewErrorf("Database integrity check failed: %s", integrityResult)
 	}
-	return nil
+	return checkSQLiteImportInboundIdentities(candidate)
 }
 
 // removeSidecars drops the -wal and -shm files belonging to path; they describe
