@@ -10,6 +10,7 @@ import { setAuthenticated, clearAuthenticated } from '@/plugins/auth'
 import { logout } from '@/plugins/httputil'
 import Data from '@/store/modules/data'
 import router from '@/router'
+import { legacyPollPath, registerLegacyPollRoute } from './legacyPollFixture'
 import Settings from '@/views/Settings.vue'
 
 vi.mock('notivue', () => ({ push: { error: vi.fn(), success: vi.fn() } }))
@@ -73,7 +74,10 @@ let transport: TestTransport
 let visibilityDescriptor: PropertyDescriptor | undefined
 let view: ReturnType<typeof mount> | undefined
 
+let removeLegacyRoute: () => void
+
 beforeEach(() => {
+  removeLegacyRoute = registerLegacyPollRoute(router)
   vi.useFakeTimers()
   visibilityDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState')
   setActivePinia(createPinia())
@@ -96,6 +100,7 @@ afterEach(async () => {
   view = undefined
   clearAuthenticated()
   await router.push('/login').catch(() => {})
+  removeLegacyRoute()
   restoreVisibility(visibilityDescriptor)
   vi.useRealTimers()
   transport.restore()
@@ -121,7 +126,7 @@ describe('router bounded polling for admins and settings routes', () => {
   })
 
   it('switches with one timer and keeps legacy, home, clients and outbounds compatibility', async () => {
-    await router.push('/inbounds')
+    await router.push(legacyPollPath)
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
@@ -163,7 +168,7 @@ describe('router bounded polling for admins and settings routes', () => {
     expect(transport.requests).toHaveLength(0)
 
     transport.reset()
-    await router.push('/inbounds')
+    await router.push(legacyPollPath)
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
@@ -373,7 +378,7 @@ describe('router bounded polling for admins and settings routes', () => {
       }
       return ok({})
     })
-    await router.push('/inbounds')
+    await router.push(legacyPollPath)
     await flushPromises()
     expect(resolveLoad).toBeTruthy()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)

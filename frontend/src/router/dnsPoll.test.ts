@@ -7,6 +7,7 @@ import { clearAuthenticated, setAuthenticated } from '@/plugins/auth'
 import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
 import router from '@/router'
+import { legacyPollPath, registerLegacyPollRoute } from './legacyPollFixture'
 import Data from '@/store/modules/data'
 import Dns from '@/views/Dns.vue'
 import DnsModal from '@/layouts/modals/Dns.vue'
@@ -29,6 +30,7 @@ let wrapper: VueWrapper | undefined
 let transport: TestTransport
 let visibilityBefore: PropertyDescriptor | undefined
 let maintenance = false
+let removeLegacyRoute: () => void
 
 function visibility(value: string) {
   Object.defineProperty(document, 'visibilityState', { configurable: true, value })
@@ -36,6 +38,7 @@ function visibility(value: string) {
 }
 
 beforeEach(() => {
+  removeLegacyRoute = registerLegacyPollRoute(router)
   vi.useFakeTimers()
   visibilityBefore = Object.getOwnPropertyDescriptor(document, 'visibilityState')
   setActivePinia(createPinia())
@@ -66,6 +69,7 @@ afterEach(async () => {
   wrapper = undefined
   clearAuthenticated()
   await router.push('/login')
+  removeLegacyRoute()
   if (visibilityBefore) Object.defineProperty(document, 'visibilityState', visibilityBefore)
   else Reflect.deleteProperty(document, 'visibilityState')
   transport.restore()
@@ -172,10 +176,14 @@ describe('/dns bounded reads', () => {
     wrapper!.unmount()
     wrapper = undefined
     Data().lastLoad = 123
-    await router.push('/inbounds')
+    await router.push(legacyPollPath)
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
+    const beforeLegacyTick = transport.find('GET', 'api/clients/bootstrap').length
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(transport.find('GET', 'api/load')).toHaveLength(2)
+    expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(beforeLegacyTick)
   })
 
   it('drops hidden and stale reads, retries a section load and a resource search', async () => {

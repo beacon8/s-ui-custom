@@ -7,6 +7,7 @@ import { setAuthenticated, clearAuthenticated } from '@/plugins/auth'
 import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
 import router from '@/router'
+import { legacyPollPath, registerLegacyPollRoute } from './legacyPollFixture'
 import Data from '@/store/modules/data'
 import Basics from '@/views/Basics.vue'
 import Dial from '@/components/Dial.vue'
@@ -34,7 +35,10 @@ const visibility = (value: string) => {
   document.dispatchEvent(new Event('visibilitychange'))
 }
 
+let removeLegacyRoute: () => void
+
 beforeEach(() => {
+  removeLegacyRoute = registerLegacyPollRoute(router)
   vi.useFakeTimers()
   oldVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
   setActivePinia(createPinia())
@@ -62,6 +66,7 @@ afterEach(async () => {
   wrapper = undefined
   clearAuthenticated()
   await router.push('/login')
+  removeLegacyRoute()
   if (oldVisibility) Object.defineProperty(document, 'visibilityState', oldVisibility)
   else Reflect.deleteProperty(document, 'visibilityState')
   transport.restore()
@@ -174,7 +179,7 @@ describe('/basics bounded reads', () => {
     wrapper!.unmount()
     wrapper = undefined
     Data().lastLoad = 123
-    await router.push('/inbounds')
+    await router.push(legacyPollPath)
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
