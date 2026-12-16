@@ -14,7 +14,15 @@
         <div>
           <div>{{ $t('stats.graphTitle') }}</div>
           <div style="font-size: 12px; font-weight: normal; opacity: 0.65;">
-            {{ $t('objects.' + resource) + " : " + tag }}
+            <template v-if="isClientEntry">
+              {{ displayName || legacyClientName || $t('objects.client') }}
+              <template v-if="stableClientId">
+                · {{ $t('stats.clientIdLabel', { id: stableClientId }) }}
+              </template>
+            </template>
+            <template v-else>
+              {{ $t('objects.' + resource) + " : " + tag }}
+            </template>
           </div>
         </div>
         <a-space>
@@ -45,6 +53,37 @@
     </template>
 
     <div style="text-align: center;">
+      <div
+        v-if="isClientEntry"
+        style="margin-bottom: 10px;"
+      >
+        <a-radio-group
+          :value="scope"
+          option-type="button"
+          button-style="solid"
+          size="small"
+          @change="onScopeChange"
+        >
+          <a-radio-button
+            v-if="stableClientId"
+            value="id"
+          >
+            {{ $t('stats.scopeClientId') }}
+          </a-radio-button>
+          <a-radio-button
+            v-if="legacyClientName"
+            value="legacy"
+          >
+            {{ $t('stats.scopeLegacyName') }}
+          </a-radio-button>
+        </a-radio-group>
+        <div
+          v-if="scopeHint"
+          style="font-size: 12px; opacity: 0.75; margin-top: 6px; padding: 0 12px;"
+        >
+          {{ scopeHint }}
+        </div>
+      </div>
       <a-radio-group
         v-model:value="limit"
         option-type="button"
@@ -123,7 +162,13 @@
         />
         <template v-else>
           <a-alert
-            v-if="alert"
+            v-if="scopeMissing"
+            :message="$t('stats.missingClientId')"
+            type="info"
+            show-icon
+          />
+          <a-alert
+            v-else-if="alert"
             :message="$t('noData')"
             type="warning"
             show-icon
@@ -200,6 +245,9 @@ export default {
     visible: { type: Boolean, required: true },
     resource: { type: String, required: true },
     tag: { type: String, required: true },
+    // Set by the client list so the modal can separate stable-ID history from
+    // legacy by-name records. Old resource callers leave it empty.
+    displayName: { type: String, default: '' },
   },
   emits: ['close'],
   data() {
@@ -215,6 +263,8 @@ export default {
       limit: 1,
       rangeStart: 0,
       rangeEnd: 0,
+      scope: <'' | 'id' | 'legacy'>'',
+      requestSeq: 0,
       periods: [
         { value: 1, title: i18n.global.n(1) + i18n.global.t('date.h')},
         { value: 6, title: i18n.global.n(6) + i18n.global.t('date.h')},
@@ -264,6 +314,26 @@ export default {
     }
   },
   computed: {
+    isClientEntry(): boolean {
+      return this.resource === 'client' || this.displayName !== ''
+    },
+    stableClientId(): string {
+      if (this.resource !== 'client') return ''
+      return /^[1-9][0-9]*$/.test(this.tag) ? this.tag : ''
+    },
+    legacyClientName(): string {
+      if (this.resource === 'user') return this.displayName || this.tag
+      return this.displayName
+    },
+    scopeMissing(): boolean {
+      return this.isClientEntry && !this.scope
+    },
+    scopeHint(): string {
+      if (!this.isClientEntry) return ''
+      if (this.scope === 'id') return i18n.global.t('stats.scopeIdHint')
+      if (this.scope === 'legacy') return i18n.global.t('stats.scopeLegacyHint', { name: this.legacyClientName })
+      return ''
+    },
     themeName(): string {
       return currentThemeName.value
     },
@@ -298,33 +368,88 @@ export default {
         this.limit = 1
         this.rangeStart = 0
         this.rangeEnd = 0
+        this.loaded = false
+        this.alert = false
+        this.loading = false
+        this.requestSeq++
+        this.resetChart()
+        this.scope = this.isClientEntry && this.stableClientId ? 'id' : ''
+        if (!this.requestTarget()) {
+          this.stopAutoRefresh()
+          return
+        }
         this.loadData()
         if (this.autoRefresh) this.startAutoRefresh()
       } else {
+        this.requestSeq++
         this.loaded = false
         this.alert = false
-        this.usage.labels = []
-        if (this.usage.datasets) {
-          this.usage.datasets[0].data = []
-          this.usage.datasets[1].data = []
-        }
+        this.loading = false
+        this.resetChart()
         this.stopAutoRefresh()
       }
     },
     autoRefresh(v) {
       localStorage.setItem('statsAutoRefresh', v ? 'true' : 'false')
       // Live refresh only makes sense on presets, not a fixed custom range
-      if (v && this.limit !== 0) this.startAutoRefresh()
+      if (v && this.visible && this.limit !== 0 && this.requestTarget()) this.startAutoRefresh()
       else this.stopAutoRefresh()
     }
   },
+  beforeUnmount() {
+    this.requestSeq++
+    this.stopAutoRefresh()
+  },
   methods: {
+    resetChart() {
+      this.totalUp = 0
+      this.totalDown = 0
+      this.usage = { labels: [], datasets: [] }
+    },
+    requestTarget(): { resource: string; tag: string } | null {
+      if (!this.isClientEntry) return { resource: this.resource, tag: this.tag }
+      if (this.scope === 'id' && this.stableClientId) {
+        return { resource: 'client', tag: this.stableClientId }
+      }
+      if (this.scope === 'legacy' && this.legacyClientName) {
+        return { resource: 'user', tag: this.legacyClientName }
+      }
+      return null
+    },
+    onScopeChange(e: { target?: { value?: string } }) {
+      if (!this.isClientEntry) return
+      const next = e?.target?.value
+      if (next !== 'id' && next !== 'legacy') return
+      if (next === 'id' && !this.stableClientId) return
+      if (next === 'legacy' && !this.legacyClientName) return
+      if (this.scope === next) return
+      this.scope = next
+      this.alert = false
+      this.loaded = false
+      this.resetChart()
+      this.loadData()
+      if (this.autoRefresh && this.limit !== 0) this.startAutoRefresh()
+      else this.stopAutoRefresh()
+    },
     async loadData() {
+      const target = this.requestTarget()
+      const seq = ++this.requestSeq
+      if (!target) {
+        this.loading = false
+        this.loaded = false
+        this.alert = false
+        this.resetChart()
+        return
+      }
       this.loading = true
-      let params: StatsParams = { resource: this.resource, tag: this.tag }
+      this.alert = false
+      this.loaded = false
+      this.resetChart()
+      let params: StatsParams = { resource: target.resource, tag: target.tag }
       let span = this.limit
       if (this.limit === 0) {
         if (!this.rangeStart || !this.rangeEnd || this.rangeEnd <= this.rangeStart) {
+          if (seq !== this.requestSeq) return
           this.alert = true
           this.loaded = false
           this.loading = false
@@ -336,55 +461,64 @@ export default {
       } else {
         params.limit = this.limit
       }
-      const data = await HttpUtils.get<StatsResponse>('api/stats', params)
-      if (data.success && data.obj.stats) {
-        const {stats, bucketSpan, startTime} = data.obj
-        const count = data.obj.numBuckets ?? 360
-        const l = String(i18n.global.locale) == 'fa' ? "fa-IR" : "en-US"
-        const labels = <string[]>[]
-        const uplinkData = <(number|null)[]>[]
-        const downlinkData = <(number|null)[]>[]
-        this.totalUp = 0
-        this.totalDown = 0
-        for (let i = 0; i<count; i++) {
-          const step = startTime + (i*bucketSpan)
-          labels.push(this.genLable(step*1000,l,span))
-          if (!stats[i]) {
-            uplinkData.push(null)
-            downlinkData.push(null)
-          } else {
-            uplinkData.push(stats[i][0])
-            downlinkData.push(stats[i][1])
-            this.totalUp += stats[i][0] ?? 0
-            this.totalDown += stats[i][1] ?? 0
-          }
-        }
-        this.usage = {
-          labels: labels,
-          datasets: [
-            {
-              label: i18n.global.t('stats.upload'),
-              backgroundColor: 'rgba(255, 165, 0, 0.4)',
-              borderColor: 'rgba(255, 165, 0)',
-              fill: true,
-              data: uplinkData
-            },
-            {
-              label: i18n.global.t('stats.download'),
-              backgroundColor: 'rgba(0, 128, 0, 0.2)',
-              borderColor: 'rgba(0, 128, 0)',
-              fill: true,
-              data: downlinkData
+      try {
+        const data = await HttpUtils.get<StatsResponse>('api/stats', params)
+        if (seq !== this.requestSeq || !this.visible) return
+        const result = data.obj
+        if (data.success && result && result.stats) {
+          const {stats, bucketSpan, startTime} = result
+          const count = result.numBuckets ?? 360
+          const l = String(i18n.global.locale) == 'fa' ? "fa-IR" : "en-US"
+          const labels = <string[]>[]
+          const uplinkData = <(number|null)[]>[]
+          const downlinkData = <(number|null)[]>[]
+          this.totalUp = 0
+          this.totalDown = 0
+          for (let i = 0; i<count; i++) {
+            const step = startTime + (i*bucketSpan)
+            labels.push(this.genLable(step*1000,l,span))
+            if (!stats[i]) {
+              uplinkData.push(null)
+              downlinkData.push(null)
+            } else {
+              uplinkData.push(stats[i][0])
+              downlinkData.push(stats[i][1])
+              this.totalUp += stats[i][0] ?? 0
+              this.totalDown += stats[i][1] ?? 0
             }
-          ],
+          }
+          this.usage = {
+            labels: labels,
+            datasets: [
+              {
+                label: i18n.global.t('stats.upload'),
+                backgroundColor: 'rgba(255, 165, 0, 0.4)',
+                borderColor: 'rgba(255, 165, 0)',
+                fill: true,
+                data: uplinkData
+              },
+              {
+                label: i18n.global.t('stats.download'),
+                backgroundColor: 'rgba(0, 128, 0, 0.2)',
+                borderColor: 'rgba(0, 128, 0)',
+                fill: true,
+                data: downlinkData
+              }
+            ],
+          }
+          this.loaded = true
+          this.alert = false
+        } else {
+          this.alert = true
+          this.loaded = false
         }
-        this.loaded = true
-        this.alert = false
-      } else {
+      } catch {
+        if (seq !== this.requestSeq || !this.visible) return
         this.alert = true
         this.loaded = false
+      } finally {
+        if (seq === this.requestSeq) this.loading = false
       }
-      this.loading = false
     },
     startAutoRefresh() {
       if (!this.intervalId) {
