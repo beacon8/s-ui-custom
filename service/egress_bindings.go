@@ -2,7 +2,6 @@ package service
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"strings"
 	"time"
@@ -17,8 +16,6 @@ import (
 const OutboundAddressReasonBinding = "binding"
 
 type managedBindingRule struct {
-	ClientId    uint
-	OutboundId  uint
 	ClientName  string
 	OutboundTag string
 }
@@ -528,32 +525,20 @@ func CreateImportBindings(tx *gorm.DB, clients []*model.Client, outbounds []*mod
 }
 
 func loadBindingRules(db *gorm.DB) ([]managedBindingRule, error) {
-	var scanned []struct {
-		ClientId    uint
-		OutboundId  uint
-		ClientName  sql.NullString `gorm:"column:client_name"`
-		OutboundTag sql.NullString `gorm:"column:outbound_tag"`
-	}
+	var rows []managedBindingRule
 	err := db.Table("client_egress_bindings").
-		Select("client_egress_bindings.client_id, client_egress_bindings.outbound_id, clients.name AS client_name, outbounds.tag AS outbound_tag").
+		Select("COALESCE(clients.name, '') AS client_name, COALESCE(outbounds.tag, '') AS outbound_tag").
 		Joins("LEFT JOIN clients ON clients.id = client_egress_bindings.client_id").
 		Joins("LEFT JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
 		Order("client_egress_bindings.client_id ASC").
-		Scan(&scanned).Error
+		Scan(&rows).Error
 	if err != nil {
 		return nil, newStorageReadError(err)
 	}
-	rows := make([]managedBindingRule, 0, len(scanned))
-	for _, row := range scanned {
-		if !row.ClientName.Valid || !row.OutboundTag.Valid || row.ClientName.String == "" || row.OutboundTag.String == "" {
+	for _, row := range rows {
+		if row.ClientName == "" || row.OutboundTag == "" {
 			return nil, common.NewError("managed route bindings reference incomplete client or outbound data")
 		}
-		rows = append(rows, managedBindingRule{
-			ClientId:    row.ClientId,
-			OutboundId:  row.OutboundId,
-			ClientName:  row.ClientName.String,
-			OutboundTag: row.OutboundTag.String,
-		})
 	}
 	return rows, nil
 }
