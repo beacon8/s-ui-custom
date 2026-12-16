@@ -2,6 +2,7 @@ package sub
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/alireza0/s-ui/logger"
@@ -29,6 +30,7 @@ func NewSubHandler(g *gin.RouterGroup, customer ...CustomerAssets) {
 }
 
 func (s *SubHandler) initRouter(g *gin.RouterGroup) {
+	g.Use(subscriptionFenceMiddleware())
 	g.GET("/:subid", s.subs)
 	g.HEAD("/:subid", s.subHeaders)
 	// Token-protected links carry both an independent id and a token. The
@@ -43,6 +45,25 @@ func (s *SubHandler) initRouter(g *gin.RouterGroup) {
 	g.GET("/view/g/:subid", s.groupView)
 	g.GET("/view/g/:subid/member/:memberId", s.groupMemberData)
 	g.GET("/view/c/:subid", s.clientView)
+}
+
+// subscriptionFenceMiddleware admits subscription requests through the same
+// process-local read/write fence as API restoreConfirm/importdb. It rejects
+// before any handler can touch the database or render cache, with a generic
+// non-cacheable 503 that cannot be mistaken for a successful empty subscription.
+func subscriptionFenceMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ok, _ := service.DatabaseSwitchFence.TryEnterNormal()
+		if !ok {
+			c.Header("Cache-Control", "no-store")
+			c.Header("Pragma", "no-cache")
+			c.Abort()
+			c.String(http.StatusServiceUnavailable, "Service Unavailable")
+			return
+		}
+		defer service.DatabaseSwitchFence.EndNormal()
+		c.Next()
+	}
 }
 
 func (s *SubHandler) subs(c *gin.Context) {
