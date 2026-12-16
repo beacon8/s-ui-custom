@@ -671,10 +671,13 @@ func compactCoreApplyParts(tasks []coreApplyTask, fallbackVersion uint64) []core
 						continue
 					}
 					if current, ok := removalGuards[tag]; !ok || v >= current.Version {
+						// Share the already-normalized slices: every plain removal
+						// tag from the same part references the same guard without
+						// copying the full upsert/restart lists per tag.
 						removalGuards[tag] = coreApplyRemovalGuard{
 							Version:        v,
-							UpsertIDs:      append([]uint(nil), req.InboundUpsertIDs...),
-							RestartInbound: append([]uint(nil), req.RestartInboundIDs...),
+							UpsertIDs:      req.InboundUpsertIDs,
+							RestartInbound: req.RestartInboundIDs,
 						}
 					}
 				}
@@ -742,6 +745,10 @@ func compactCoreApplyParts(tasks []coreApplyTask, fallbackVersion uint64) []core
 	for id, v := range inboundUpsertIDs {
 		part(v).InboundUpsertIDs = append(part(v).InboundUpsertIDs, id)
 	}
+	for id, v := range restartInboundIDs {
+		part(v).RestartInboundIDs = append(part(v).RestartInboundIDs, id)
+	}
+	guardApplied := make(map[uint64]bool)
 	for tag, v := range inboundRemovals {
 		removeVersion := v
 		if deleteVersion := deleteVersions[tag]; deleteVersion > removeVersion {
@@ -749,9 +756,17 @@ func compactCoreApplyParts(tasks []coreApplyTask, fallbackVersion uint64) []core
 		}
 		req := part(removeVersion)
 		req.InboundRemovals = append(req.InboundRemovals, tag)
-		if guard, ok := removalGuards[tag]; ok && guard.Version == removeVersion {
-			req.InboundUpsertIDs = append(req.InboundUpsertIDs, guard.UpsertIDs...)
-			req.RestartInboundIDs = append(req.RestartInboundIDs, guard.RestartInbound...)
+		if guard, ok := removalGuards[tag]; ok && guard.Version == removeVersion && !guardApplied[removeVersion] {
+			// The guard only prevents legacy normalization from reclassifying a
+			// plain removal as delete; attach it once per version and only when
+			// this part does not already carry a real upsert/restart marker.
+			if len(req.InboundUpsertIDs) > 0 || len(req.RestartInboundIDs) > 0 {
+				guardApplied[removeVersion] = true
+			} else if len(guard.UpsertIDs) > 0 || len(guard.RestartInbound) > 0 {
+				req.InboundUpsertIDs = append(req.InboundUpsertIDs, guard.UpsertIDs...)
+				req.RestartInboundIDs = append(req.RestartInboundIDs, guard.RestartInbound...)
+				guardApplied[removeVersion] = true
+			}
 		}
 	}
 	for tag, token := range deleteTokens {
@@ -767,9 +782,6 @@ func compactCoreApplyParts(tasks []coreApplyTask, fallbackVersion uint64) []core
 		if token > req.InboundDeleteIntentTokens[tag] {
 			req.InboundDeleteIntentTokens[tag] = token
 		}
-	}
-	for id, v := range restartInboundIDs {
-		part(v).RestartInboundIDs = append(part(v).RestartInboundIDs, id)
 	}
 	for id, v := range outboundUpsertIDs {
 		part(v).OutboundUpsertIDs = append(part(v).OutboundUpsertIDs, id)

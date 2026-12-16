@@ -37,84 +37,99 @@ func databaseOperationLockPath() string {
 // directory or lock file, non-private modes) are rejected instead of chmodded.
 // The kernel releases the flock when the owning process exits.
 func acquireDatabaseOperationFileLock() (func(), error) {
+	return acquireDatabaseLockFile(databaseOperationLockFileName, "database maintenance lock", ErrDatabaseOperationInProgress)
+}
+
+func acquireRuntimeOfflineFileLock() (func(), error) {
+	return acquireDatabaseLockFile(databaseRuntimeOfflineLockFileName, "database runtime/offline lock", ErrDatabaseRuntimeActive)
+}
+
+// acquireDatabaseLockFile takes one non-blocking inter-process flock in the
+// installation-private .s-ui-locks directory. The same validation and lock
+// lifetime rules are reused by the maintenance lock (.database-operation.lock)
+// and the running-panel/offline-restore lock (.runtime-offline.lock).
+func acquireDatabaseLockFile(fileName, lockLabel string, busyErr error) (func(), error) {
+	unavailable := func() error {
+		return errors.New("unable to acquire " + lockLabel)
+	}
 	parent := config.GetDBFolderPath()
 	parentInfo, err := os.Lstat(parent)
 	if os.IsNotExist(err) {
 		if err := os.MkdirAll(parent, 0o700); err != nil {
-			logger.Warning("unable to prepare database operation lock parent: ", err)
-			return nil, errors.New("unable to acquire database maintenance lock")
+			logger.Warning("unable to prepare database lock parent: ", err)
+			return nil, unavailable()
 		}
 	} else if err != nil {
-		logger.Warning("unable to inspect database operation lock parent: ", err)
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("unable to inspect database lock parent: ", err)
+		return nil, unavailable()
 	} else if !parentInfo.IsDir() {
-		logger.Warning("database operation lock parent is not a directory")
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("database lock parent is not a directory")
+		return nil, unavailable()
 	}
 
 	lockDir := databaseOperationLockDir()
 	dirInfo, err := os.Lstat(lockDir)
 	if os.IsNotExist(err) {
 		if mkErr := os.Mkdir(lockDir, 0o700); mkErr != nil && !os.IsExist(mkErr) {
-			logger.Warning("unable to create database operation lock directory: ", mkErr)
-			return nil, errors.New("unable to acquire database maintenance lock")
+			logger.Warning("unable to create database lock directory: ", mkErr)
+			return nil, unavailable()
 		}
 		dirInfo, err = os.Lstat(lockDir)
 	}
 	if err != nil {
-		logger.Warning("unable to inspect database operation lock directory: ", err)
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("unable to inspect database lock directory: ", err)
+		return nil, unavailable()
 	}
 	if !dirInfo.IsDir() {
-		logger.Warning("database operation lock directory is not a regular directory")
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("database lock directory is not a regular directory")
+		return nil, unavailable()
 	}
 	dirPerm := dirInfo.Mode().Perm()
 	if dirPerm&0o077 != 0 || dirPerm&0o200 == 0 {
-		logger.Warning("database operation lock directory has unsafe permissions")
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("database lock directory has unsafe permissions")
+		return nil, unavailable()
 	}
 	if !fileOwnedByCurrentUser(dirInfo) {
-		logger.Warning("database operation lock directory is owned by another user")
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("database lock directory is owned by another user")
+		return nil, unavailable()
 	}
 
-	path := filepath.Join(lockDir, databaseOperationLockFileName)
+	path := filepath.Join(lockDir, fileName)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		logger.Warning("unable to open database operation lock file: ", err)
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("unable to open database lock file: ", err)
+		return nil, unavailable()
 	}
 	fileInfo, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		logger.Warning("unable to inspect database operation lock file: ", err)
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("unable to inspect database lock file: ", err)
+		return nil, unavailable()
 	}
 	if !fileInfo.Mode().IsRegular() {
 		_ = f.Close()
-		logger.Warning("database operation lock file is not a regular file")
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("database lock file is not a regular file")
+		return nil, unavailable()
 	}
 	filePerm := fileInfo.Mode().Perm()
 	if filePerm&0o077 != 0 || filePerm&0o600 != 0o600 {
 		_ = f.Close()
-		logger.Warning("database operation lock file has unsafe permissions")
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("database lock file has unsafe permissions")
+		return nil, unavailable()
 	}
 	if !fileOwnedByCurrentUser(fileInfo) {
 		_ = f.Close()
-		logger.Warning("database operation lock file is owned by another user")
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("database lock file is owned by another user")
+		return nil, unavailable()
 	}
 
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, ErrDatabaseOperationInProgress
+			return nil, busyErr
 		}
-		logger.Warning("unable to lock database operation file: ", err)
-		return nil, errors.New("unable to acquire database maintenance lock")
+		logger.Warning("unable to lock database lock file: ", err)
+		return nil, unavailable()
 	}
 	return func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)

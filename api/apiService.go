@@ -526,27 +526,50 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 		return
 	}
 	defer file.Close()
-	if err := precheckImportDBFile(file); err != nil {
-		jsonMsg(c, "", err)
-		return
-	}
 	outcomeUncertain := false
 	committedPostFailure := false
+	committedRestartFailed := false
+	authRefreshFailed := false
+	var ordinaryErr error
 	err = service.WithDatabaseOperation(func() error {
-		if importErr := database.ImportDB(file); importErr != nil {
-			// database.ImportDB has no stage signal: even a failure after the
-			// file replacement/rollback is indistinguishable from a certified
-			// pre-write failure here, so isolate the panel conservatively.
-			outcomeUncertain = true
-			quarantineDatabaseSwitch(importOutcomeUncertainMessage)
-			return common.NewError(importOutcomeUncertainMessage)
+		importErr := importDatabaseFile(file)
+		if importErr != nil {
+			stage, ok := database.ImportDBErrorStage(importErr)
+			if !ok {
+				stage = database.ImportDBStageUnknown
+			}
+			switch stage {
+			case database.ImportDBStageBeforeWrite, database.ImportDBStageRolledBack:
+				ordinaryErr = importErr
+				return importErr
+			case database.ImportDBStageCommitted:
+				committedRestartFailed = true
+				invalidateAfterDatabaseSwitch()
+				abandonDatabaseSwitchAuth(c)
+				quarantineDatabaseSwitchAfterCleanup(importCommittedRestartFailedMessage)
+				return common.NewError(importCommittedRestartFailedMessage)
+			default:
+				outcomeUncertain = true
+				invalidateAfterDatabaseSwitch()
+				abandonDatabaseSwitchAuth(c)
+				quarantineDatabaseSwitchAfterCleanup(importOutcomeUncertainMessage)
+				return common.NewError(importOutcomeUncertainMessage)
+			}
 		}
 		// ImportDB returned nil, so the SQLite file was definitely replaced.
-		// Invalidate old selections/previews even if the post-import step fails.
+		// Invalidate old selections/previews and refresh administrator auth even
+		// if a subsequent step fails.
 		invalidateAfterDatabaseSwitch()
+		if refreshErr := refreshDatabaseSwitchAuth(c); refreshErr != nil {
+			authRefreshFailed = true
+			abandonDatabaseSwitchAuth(c)
+			quarantineDatabaseSwitchAfterCleanup(importAuthRefreshFailedMessage)
+			return common.NewError(importAuthRefreshFailedMessage)
+		}
 		if ensureErr := ensureSubscriptionShortCodesAfterImport(); ensureErr != nil {
 			committedPostFailure = true
-			quarantineDatabaseSwitch(importPostFailureMessage)
+			abandonDatabaseSwitchAuth(c)
+			quarantineDatabaseSwitchAfterCleanup(importPostFailureMessage)
 			return common.NewError(importPostFailureMessage)
 		}
 		return nil
@@ -555,8 +578,20 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 		writeDatabaseSwitchFailure(c, importOutcomeUncertainMessage)
 		return
 	}
+	if committedRestartFailed {
+		writeDatabaseSwitchFailure(c, importCommittedRestartFailedMessage)
+		return
+	}
+	if authRefreshFailed {
+		writeDatabaseSwitchFailure(c, importAuthRefreshFailedMessage)
+		return
+	}
 	if committedPostFailure {
 		writeDatabaseSwitchFailure(c, importPostFailureMessage)
+		return
+	}
+	if ordinaryErr != nil {
+		jsonMsg(c, "", ordinaryErr)
 		return
 	}
 	jsonMsg(c, "", err)

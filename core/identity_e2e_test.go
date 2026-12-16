@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -324,6 +325,46 @@ func startVlessMultiplexClient(t *testing.T, serverPort int, uuid string) int {
 	return socksPort
 }
 
+type clientRuntimeWant struct {
+	clientID uint64
+	up, down int64
+}
+
+func waitClientRuntimeTotals(t *testing.T, tracker *SessionTracker, wants ...clientRuntimeWant) ClientRuntimeSnapshot {
+	t.Helper()
+	ids := make([]uint64, len(wants))
+	for i, want := range wants {
+		ids[i] = want.clientID
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		snapshot := tracker.ClientRuntimeSummarySnapshot(ids)
+		if !snapshot.Running || len(snapshot.Clients) != len(wants) {
+			t.Fatalf("client runtime snapshot not ready: %+v wants=%+v", snapshot, wants)
+		}
+		allEqual := true
+		for i, want := range wants {
+			got := snapshot.Clients[i]
+			if got.ClientID != want.clientID {
+				t.Fatalf("client runtime snapshot id = %d, want %d (snapshot %+v)", got.ClientID, want.clientID, snapshot)
+			}
+			if got.Up > want.up || got.Down > want.down {
+				t.Fatalf("client runtime counter exceeded id=%d got=%d/%d want=%d/%d (snapshot %+v wants=%+v)", want.clientID, got.Up, got.Down, want.up, want.down, snapshot, wants)
+			}
+			if got.Up != want.up || got.Down != want.down {
+				allEqual = false
+			}
+		}
+		if allEqual {
+			return snapshot
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("client runtime counter wait timeout snapshot=%+v wants=%+v", snapshot, wants)
+		}
+		runtime.Gosched()
+	}
+}
+
 // TestStableIdentityRealVlessMultiplexKeepsCarrierAuth verifies that streams
 // opened later on an existing multiplex carrier keep the identity captured when
 // the carrier authenticated, even after rename/recreate updates the auth table.
@@ -346,7 +387,23 @@ func TestStableIdentityRealVlessMultiplexKeepsCarrierAuth(t *testing.T) {
 	conn1 := openSocksEcho(t, clientPort1, echoAddr)
 	echoPayload(t, conn1, "a")
 	waitForSessionIdentity(t, server, "alice", 42)
-	mustReadAndAckBatch(t, tracker)
+	firstReady := waitClientRuntimeTotals(t, tracker, clientRuntimeWant{clientID: 42, up: 1, down: 1})
+	firstBatch := mustReadAndAckBatch(t, tracker)
+	if firstBatch.Instance != firstReady.Instance {
+		t.Fatalf("first batch instance = %q, want %q", firstBatch.Instance, firstReady.Instance)
+	}
+	if len(firstBatch.Unmanaged) != 0 {
+		t.Fatalf("first batch unmanaged = %+v, want none", firstBatch.Unmanaged)
+	}
+	if len(firstBatch.Users) != 1 {
+		t.Fatalf("first batch users = %+v, want only 42/alice 1/1", firstBatch.Users)
+	}
+	if entry := firstBatch.Users[0]; entry.ClientID != 42 || entry.Name != "alice" || entry.Up != 1 || entry.Down != 1 {
+		t.Fatalf("first batch user = %+v, want 42/alice 1/1", entry)
+	}
+	if pending, ok := tracker.PendingTrafficBatch(); ok {
+		t.Fatalf("first batch still pending after ACK: %+v", pending)
+	}
 
 	// Rename and recreate authorization entries while the carrier stays open.
 	server.SetClientIdentities(map[string]uint64{"alice2": 42})
@@ -368,8 +425,18 @@ func TestStableIdentityRealVlessMultiplexKeepsCarrierAuth(t *testing.T) {
 	waitForSessionIdentity(t, server, "alice2", 99)
 	echoPayload(t, conn1, "d")
 	echoPayload(t, conn3, "e")
+	lastReady := waitClientRuntimeTotals(t, tracker,
+		clientRuntimeWant{clientID: 42, up: 3, down: 3},
+		clientRuntimeWant{clientID: 99, up: 2, down: 2},
+	)
 
 	batch := mustReadAndAckBatch(t, tracker)
+	if batch.Instance != firstBatch.Instance || batch.Instance != lastReady.Instance {
+		t.Fatalf("batch instance changed: first=%q lastReady=%q batch=%q", firstBatch.Instance, lastReady.Instance, batch.Instance)
+	}
+	if firstBatch.ID == 0 || batch.ID == 0 || firstBatch.ID == batch.ID {
+		t.Fatalf("batch ACK ids = %d, %d", firstBatch.ID, batch.ID)
+	}
 	if up, down := sumClient(batch, 42); up != 2 || down != 2 {
 		t.Fatalf("old carrier client 42 = %d/%d, want 2/2 (b+d)", up, down)
 	}
@@ -382,5 +449,20 @@ func TestStableIdentityRealVlessMultiplexKeepsCarrierAuth(t *testing.T) {
 	}
 	if entry := users[99]["alice2"]; entry.Up != 2 || entry.Down != 2 {
 		t.Fatalf("new carrier identity: %+v", entry)
+	}
+	if len(batch.Users) != 2 {
+		t.Fatalf("last batch users = %+v, want only 42/alice 2/2 and 99/alice2 2/2", batch.Users)
+	}
+	for _, entry := range batch.Users {
+		if !(entry.ClientID == 42 && entry.Name == "alice" && entry.Up == 2 && entry.Down == 2) &&
+			!(entry.ClientID == 99 && entry.Name == "alice2" && entry.Up == 2 && entry.Down == 2) {
+			t.Fatalf("last batch unexpected user attribution: %+v (all users %+v)", entry, batch.Users)
+		}
+	}
+	if len(batch.Unmanaged) != 0 {
+		t.Fatalf("last batch unmanaged = %+v, want none", batch.Unmanaged)
+	}
+	if pending, ok := tracker.PendingTrafficBatch(); ok {
+		t.Fatalf("last batch still pending after ACK: %+v", pending)
 	}
 }

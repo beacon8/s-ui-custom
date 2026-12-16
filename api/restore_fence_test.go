@@ -304,25 +304,29 @@ func TestRestoreFenceBlocksSwitchWhileNormalWriteInFlight(t *testing.T) {
 		fenceReset(t)
 		fenceSwapRestart(t, func() error { return nil })
 		srv, token, _ := clientResourceServer(t)
-		panel := loginClientResource(t, srv)
-		cookie, tokenAuth := fenceAuthPair(srv, panel, token)
 		db := database.GetDB()
 		iv6SeedBase(t, db)
 
 		scenarios := []struct {
-			name     string
-			mode     string
-			writer   fenceAuth
-			switcher fenceAuth
+			name string
+			mode string
 		}{
-			{name: "patch-via-token-blocks-cookie-restore", mode: "patch", writer: tokenAuth, switcher: cookie},
-			{name: "batch-via-cookie-blocks-token-restore", mode: "batch", writer: cookie, switcher: tokenAuth},
+			{name: "patch-via-token-blocks-cookie-restore", mode: "patch"},
+			{name: "batch-via-cookie-blocks-token-restore", mode: "batch"},
 		}
 		for _, sc := range scenarios {
 			t.Run(sc.name, func(t *testing.T) {
+				// Re-login for each scenario: a successful previous switch
+				// invalidates old panel cookies by contract.
+				panel := loginClientResource(t, srv)
+				cookie, tokenAuth := fenceAuthPair(srv, panel, token)
+				writer, switcher := tokenAuth, cookie
+				if sc.mode == "batch" {
+					writer, switcher = cookie, tokenAuth
+				}
 				id := fenceCreateClient(t, srv, cookie, "fence-inflight-"+sc.mode, "fenceinflight", []uint{})
 				backup := buildCurrentBackupForConfirmTest(t)
-				preview := fencePreview(t, srv, sc.switcher, "inflight.suibak", backup)
+				preview := fencePreview(t, srv, switcher, "inflight.suibak", backup)
 
 				entered := make(chan struct{})
 				release := make(chan struct{})
@@ -348,23 +352,23 @@ func TestRestoreFenceBlocksSwitchWhileNormalWriteInFlight(t *testing.T) {
 				writerCh := make(chan fenceResult, 1)
 				go func() {
 					if sc.mode == "patch" {
-						writerCh <- fenceDoAuth(sc.writer, srv, http.MethodPatch, fmt.Sprintf("/clients/%d", id), "", `{"remark":"in-flight-write"}`)
+						writerCh <- fenceDoAuth(writer, srv, http.MethodPatch, fmt.Sprintf("/clients/%d", id), "", `{"remark":"in-flight-write"}`)
 						return
 					}
 					body := fmt.Sprintf(`{"target":{"ids":[%d]},"action":"patch","params":{"remark":"in-flight-batch"}}`, id)
-					writerCh <- fenceDoAuth(sc.writer, srv, http.MethodPost, "/clients/batch", "fence-inflight-batch", body)
+					writerCh <- fenceDoAuth(writer, srv, http.MethodPost, "/clients/batch", "fence-inflight-batch", body)
 				}()
 
 				fenceWaitSignal(t, entered, sc.mode+" request to reach in-flight seam")
 
 				// Normal reads still run in parallel while a normal write is in flight.
-				status, msg, raw := fenceReq(t, srv, sc.switcher, http.MethodGet, "/clients/page?limit=1", "", "")
+				status, msg, raw := fenceReq(t, srv, switcher, http.MethodGet, "/clients/page?limit=1", "", "")
 				if status != http.StatusOK || !msg.Success {
 					t.Fatalf("parallel normal read failed while write in flight: status=%d body=%s", status, raw)
 				}
 
 				// Switch must fail non-blocking and leave the preview unconsumed.
-				status, busyMsg, busyRaw := fenceConfirm(t, srv, sc.switcher, preview.uploadID)
+				status, busyMsg, busyRaw := fenceConfirm(t, srv, switcher, preview.uploadID)
 				fenceAssertBusy(t, status, busyMsg, busyRaw)
 				pendingRestoreMu.Lock()
 				_, stillPending := pendingRestores[preview.uploadID]
@@ -383,7 +387,7 @@ func TestRestoreFenceBlocksSwitchWhileNormalWriteInFlight(t *testing.T) {
 				}
 				restoreHook()
 
-				status, confirmMsg, confirmRaw := fenceConfirm(t, srv, sc.switcher, preview.uploadID)
+				status, confirmMsg, confirmRaw := fenceConfirm(t, srv, switcher, preview.uploadID)
 				if status != http.StatusOK || !confirmMsg.Success {
 					t.Fatalf("restore after writer finished failed: status=%d body=%s", status, confirmRaw)
 				}
@@ -472,6 +476,13 @@ func TestRestoreFenceExclusiveSectionRejectsOldAndNewAPI(t *testing.T) {
 		if status != http.StatusOK || oldPreviewMsg.Success {
 			t.Fatalf("old preview confirm after switch status=%d body=%s", status, oldPreviewRaw)
 		}
+
+		// Old panel cookie is rejected immediately; re-login the same identity
+		// before continuing normal API assertions.
+		if status, _, raw := fenceReq(t, srv, cookie, http.MethodGet, "/clients/page?limit=1", "", ""); status != http.StatusUnauthorized {
+			t.Fatalf("old cookie survived exclusive restore: status=%d body=%s", status, raw)
+		}
+		cookie.client = loginClientResource(t, srv)
 
 		// Normal API resumes after the exclusive section ends.
 		for _, a := range []fenceAuth{cookie, tokenAuth} {
@@ -562,6 +573,13 @@ func TestRestoreInvalidatesSelectionsContinuationsBatchAndPreviews(t *testing.T)
 			t.Fatalf("stale preview remained usable after restore: status=%d body=%s", status, oldPreviewRaw)
 		}
 
+		// Old panel cookie is rejected by the switch; re-login same identity and
+		// then assert the concrete selection/cursor/batch/preview rejections.
+		if status, _, raw := fenceReq(t, srv, cookie, http.MethodGet, "/clients/page?limit=1", "", ""); status != http.StatusUnauthorized {
+			t.Fatalf("old cookie survived successful restore: status=%d body=%s", status, raw)
+		}
+		cookie.client = loginClientResource(t, srv)
+
 		// Old selection and both kinds of continuation are invalid for both route groups.
 		for _, a := range []fenceAuth{cookie, tokenAuth} {
 			status, msg, raw = fenceExport(t, srv, a, map[string]any{"selectionId": selectionID}, 1)
@@ -639,17 +657,16 @@ func TestRestoreUncertainCommitQuarantinesUntilManualVerification(t *testing.T) 
 			atomic.AddInt32(&restartCalls, 1)
 			return nil
 		})
-		srv, token, _ := clientResourceServer(t)
+		srv, token, apiv2 := clientResourceServer(t)
 		panel := loginClientResource(t, srv)
 		cookie, tokenAuth := fenceAuthPair(srv, panel, token)
+		auths := []fenceAuth{cookie, tokenAuth}
 		db := database.GetDB()
 		iv6SeedBase(t, db)
 
-		for i, restorer := range []fenceAuth{cookie, tokenAuth} {
-			other := tokenAuth
-			if restorer.name == "token" {
-				other = cookie
-			}
+		for i := range auths {
+			restorer := auths[i]
+			other := auths[1-i]
 			service.InvalidateClientSelections()
 			clearPendingRestores()
 			resetDatabaseSwitchFenceForTest()
@@ -709,8 +726,20 @@ func TestRestoreUncertainCommitQuarantinesUntilManualVerification(t *testing.T) 
 			status, msg, raw = fenceReq(t, srv, tokenAuth, http.MethodGet, "/status", "", "")
 			fenceAssertQuarantined(t, status, msg, raw)
 
-			// Test-only reset simulates verified recovery/restart; old selection must be gone.
+			// Test-only reset simulates verified recovery/restart. Old credentials
+			// from both route groups must already be rejected; then re-authenticate
+			// (real cookie login / real LoadTokens reload) before business checks.
 			resetDatabaseSwitchFenceForTest()
+			for _, a := range auths {
+				status, _, raw = fenceReq(t, srv, a, http.MethodGet, "/clients/page?limit=1", "", "")
+				if status != http.StatusUnauthorized {
+					t.Fatalf("old %s credential survived uncertain switch after reset: status=%d body=%s", a.name, status, raw)
+				}
+			}
+			auths[0].client = loginClientResource(t, srv)
+			apiv2.ReloadTokens()
+			restorer = auths[i]
+			other = auths[1-i]
 			status, msg, raw = fenceExport(t, srv, restorer, map[string]any{"selectionId": oldSelection}, 1)
 			if status != http.StatusOK || msg.Success {
 				t.Fatalf("old selection survived uncertain switch: status=%d body=%s", status, raw)
@@ -805,7 +834,7 @@ func TestRestoreRestartScheduleFailureQuarantines(t *testing.T) {
 			atomic.AddInt32(&restartCalls, 1)
 			return errors.New("injected restart sentinel")
 		})
-		srv, token, _ := clientResourceServer(t)
+		srv, token, apiv2 := clientResourceServer(t)
 		panel := loginClientResource(t, srv)
 		cookie, tokenAuth := fenceAuthPair(srv, panel, token)
 		db := database.GetDB()
@@ -854,6 +883,14 @@ func TestRestoreRestartScheduleFailureQuarantines(t *testing.T) {
 		fenceAssertQuarantined(t, status, msg, raw)
 
 		resetDatabaseSwitchFenceForTest()
+		if status, _, raw := fenceReq(t, srv, cookie, http.MethodGet, "/clients/page?limit=1", "", ""); status != http.StatusUnauthorized {
+			t.Fatalf("old cookie survived committed restart failure: status=%d body=%s", status, raw)
+		}
+		if status, _, raw := fenceReq(t, srv, tokenAuth, http.MethodGet, "/clients/page?limit=1", "", ""); status != http.StatusUnauthorized {
+			t.Fatalf("old token cache survived committed restart failure: status=%d body=%s", status, raw)
+		}
+		cookie.client = loginClientResource(t, srv)
+		apiv2.ReloadTokens()
 		status, msg, raw = fenceExport(t, srv, tokenAuth, map[string]any{"selectionId": oldSelection}, 1)
 		if status != http.StatusOK || msg.Success {
 			t.Fatalf("old selection survived committed restart failure: status=%d body=%s", status, raw)
@@ -867,15 +904,15 @@ func TestRestoreRestartScheduleFailureQuarantines(t *testing.T) {
 	})
 }
 
-func fenceStartSQLiteServer(t *testing.T) (*httptest.Server, string, *http.Client) {
+func fenceStartSQLiteServer(t *testing.T) (*httptest.Server, string, *APIv2Handler, *http.Client) {
 	t.Helper()
 	t.Setenv("SUI_DB_TYPE", "")
 	t.Setenv("SUI_DB_DSN", "")
 	t.Setenv("SUI_DB_ENV_FILE", filepath.Join(t.TempDir(), "absent.env"))
 	t.Setenv("SUI_DB_FOLDER", t.TempDir())
-	srv, token, _ := clientResourceServer(t)
+	srv, token, apiv2 := clientResourceServer(t)
 	panel := loginClientResource(t, srv)
-	return srv, token, panel
+	return srv, token, apiv2, panel
 }
 
 func fenceSQLiteSnapshot(t *testing.T) []byte {
@@ -901,7 +938,7 @@ func TestImportDBSwitchInvalidatesSelectionsAndPreviews(t *testing.T) {
 		t.Run(entry, func(t *testing.T) {
 			fenceReset(t)
 			fenceSwapRestart(t, func() error { return nil })
-			srv, token, panel := fenceStartSQLiteServer(t)
+			srv, token, _, panel := fenceStartSQLiteServer(t)
 			cookie, tokenAuth := fenceAuthPair(srv, panel, token)
 			importer, other := cookie, tokenAuth
 			if entry == "token" {
@@ -943,6 +980,18 @@ func TestImportDBSwitchInvalidatesSelectionsAndPreviews(t *testing.T) {
 			}
 			if _, err := os.Stat(preview.path); !os.IsNotExist(err) {
 				t.Fatalf("importdb left stale preview file: %v", err)
+			}
+			// Old panel cookie is rejected after importdb; re-login same identity
+			// before asserting old preview/selection business rejections.
+			if status, _, raw := fenceReq(t, srv, cookie, http.MethodGet, "/clients/page?limit=1", "", ""); status != http.StatusUnauthorized {
+				t.Fatalf("old cookie survived importdb via %s: status=%d body=%s", entry, status, raw)
+			}
+			freshPanel := loginClientResource(t, srv)
+			cookie.client = freshPanel
+			if entry == "cookie" {
+				importer.client = freshPanel
+			} else {
+				other.client = freshPanel
 			}
 			status, staleMsg, staleRaw := fenceConfirm(t, srv, other, preview.uploadID)
 			if status != http.StatusOK || staleMsg.Success {
@@ -986,7 +1035,7 @@ func TestImportDBPostCommitEnsureFailureQuarantines(t *testing.T) {
 				atomic.AddInt32(&restartCalls, 1)
 				return nil
 			})
-			srv, token, panel := fenceStartSQLiteServer(t)
+			srv, token, apiv2, panel := fenceStartSQLiteServer(t)
 			cookie, tokenAuth := fenceAuthPair(srv, panel, token)
 			importer, other := cookie, tokenAuth
 			if entry == "token" {
@@ -1039,6 +1088,20 @@ func TestImportDBPostCommitEnsureFailureQuarantines(t *testing.T) {
 			fenceAssertQuarantined(t, status, msg, raw)
 
 			resetDatabaseSwitchFenceForTest()
+			for _, a := range []fenceAuth{cookie, tokenAuth} {
+				status, _, raw = fenceReq(t, srv, a, http.MethodGet, "/clients/page?limit=1", "", "")
+				if status != http.StatusUnauthorized {
+					t.Fatalf("old %s credential survived post-import failure: status=%d body=%s", a.name, status, raw)
+				}
+			}
+			freshPanel := loginClientResource(t, srv)
+			cookie.client = freshPanel
+			apiv2.ReloadTokens()
+			if entry == "cookie" {
+				importer.client = freshPanel
+			} else {
+				other.client = freshPanel
+			}
 			status, oldMsg, oldRaw := fenceExport(t, srv, other, map[string]any{"selectionId": oldSelection}, 1)
 			if status != http.StatusOK || oldMsg.Success {
 				t.Fatalf("old selection survived import post-failure: status=%d body=%s", status, oldRaw)
@@ -1061,7 +1124,7 @@ func TestImportDBDefinitePreWriteValidationKeepsSelectionsAndPreviews(t *testing
 	t.Run("sqlite", func(t *testing.T) {
 		fenceReset(t)
 		fenceSwapRestart(t, func() error { return nil })
-		srv, token, panel := fenceStartSQLiteServer(t)
+		srv, token, _, panel := fenceStartSQLiteServer(t)
 		cookie, tokenAuth := fenceAuthPair(srv, panel, token)
 		db := database.GetDB()
 		source := &model.Client{Name: "import-precheck", Enable: true, Group: "importprecheck", Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}

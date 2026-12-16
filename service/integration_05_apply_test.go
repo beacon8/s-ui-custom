@@ -17,20 +17,6 @@ import (
 	"gorm.io/gorm"
 )
 
-// v7ClearLeakedStartCooldown clears a process-global watchdog cooldown left by
-// earlier service tests in a full-package run (some legacy binding tests start
-// a fixed-port core and do not stop it before the next subtest fails to bind).
-// The new integration tests still start their own production core and assert
-// it is running; this only prevents unrelated test-order pollution.
-func v7ClearLeakedStartCooldown(t *testing.T) {
-	t.Helper()
-	failMu.Lock()
-	if !lastStartFailTime.IsZero() {
-		lastStartFailTime = time.Time{}
-	}
-	failMu.Unlock()
-}
-
 func v7ReloadClient(t *testing.T, db *gorm.DB, id uint) model.Client {
 	t.Helper()
 	var row model.Client
@@ -97,7 +83,6 @@ func v7IdentitySnapshot() map[string]uint64 {
 // rollback on missing target and injected commit failure.
 func TestIntegrationV605LegacyEditBulkPartialApplyLifecycle(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		v7ClearLeakedStartCooldown(t)
 		db, inbound1, port1 := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
 		inbound2, _ := addProductionInboundWithOptions(t, "apply-in-2", map[string]any{"multiplex": map[string]any{"enabled": true}})
 		echoPort := iv306aStartEcho(t)
@@ -355,6 +340,10 @@ func TestIntegrationV605LegacyEditBulkPartialApplyLifecycle(t *testing.T) {
 		// roll back; LastUpdate/core version/audit/authorization stay unchanged.
 		atomic.StoreInt64(&LastUpdate, 123)
 		beforeCommitFailAlice := v7ReloadClient(t, db, alice.Id)
+		beforeCommitFailUsage, err := database.LoadClientUsage(db, []uint{alice.Id, bob.Id})
+		if err != nil {
+			t.Fatal(err)
+		}
 		stateBeforeCommitFail, _ := latestCoreApplyState(t)
 		changesBeforeCommitFail := v7ChangesCount(t, db)
 		identityBeforeCommitFail := v7IdentitySnapshot()
@@ -379,6 +368,13 @@ func TestIntegrationV605LegacyEditBulkPartialApplyLifecycle(t *testing.T) {
 		if gotRel := fmt.Sprint(v7RelationIDs(t, db, alice.Id)); gotRel != fmt.Sprint([]uint{inbound2.Id, inbound1.Id}) {
 			t.Fatalf("commit failure changed relations: %v", gotRel)
 		}
+		afterCommitFailUsage, err := database.LoadClientUsage(db, []uint{alice.Id, bob.Id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(beforeCommitFailUsage[alice.Id], afterCommitFailUsage[alice.Id]) || !reflect.DeepEqual(beforeCommitFailUsage[bob.Id], afterCommitFailUsage[bob.Id]) {
+			t.Fatalf("commit failure changed usage: before=%+v after=%+v", beforeCommitFailUsage, afterCommitFailUsage)
+		}
 		stateAfterCommitFail, _ := latestCoreApplyState(t)
 		if stateAfterCommitFail.Version != stateBeforeCommitFail.Version || len(stateAfterCommitFail.Pending) != 0 || v7ChangesCount(t, db) != changesBeforeCommitFail {
 			t.Fatalf("commit failure changed state/audit: state=%+v changes=%d before=%d", stateAfterCommitFail, v7ChangesCount(t, db), changesBeforeCommitFail)
@@ -400,7 +396,6 @@ func TestIntegrationV605LegacyEditBulkPartialApplyLifecycle(t *testing.T) {
 // timeout, and no sleep or synthetic atomic access stands in for production.
 func TestIntegrationV605LastUpdateRaceNewAndLegacyWrites(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		v7ClearLeakedStartCooldown(t)
 		db, inbound, _ := setupProductionApplyCore(t, nil)
 		const (
 			uuidNew = "e7150505-0505-4050-8050-050505050511"
@@ -418,6 +413,8 @@ func TestIntegrationV605LastUpdateRaceNewAndLegacyWrites(t *testing.T) {
 		}
 
 		const rounds = 4
+		overallDeadline := time.NewTimer(30 * time.Second)
+		defer overallDeadline.Stop()
 		for round := 0; round < rounds; round++ {
 			rowOld := v7ReloadClient(t, db, oldClient.Id)
 			oldPayload := clientEditPayload(t, rowOld, func(p map[string]any) {
@@ -461,15 +458,21 @@ func TestIntegrationV605LastUpdateRaceNewAndLegacyWrites(t *testing.T) {
 			}()
 			ready.Wait()
 			close(start)
-			for i := 0; i < 3; i++ {
+			var firstErr error
+			received := 0
+			for received < 3 {
 				select {
 				case err := <-results:
-					if err != nil {
-						t.Fatalf("LastUpdate race round %d: %v", round, err)
+					received++
+					if err != nil && firstErr == nil {
+						firstErr = err
 					}
-				case <-time.After(20 * time.Second):
-					t.Fatalf("LastUpdate race round %d timed out", round)
+				case <-overallDeadline.C:
+					t.Fatalf("LastUpdate race timed out in round %d after %d/3 results (first error: %v)", round, received, firstErr)
 				}
+			}
+			if firstErr != nil {
+				t.Fatalf("LastUpdate race round %d: %v", round, firstErr)
 			}
 		}
 
