@@ -511,13 +511,6 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 	if err != nil {
 		return nil, newStorageReadError(err)
 	}
-	users := make([]string, 0, len(rawUsers))
-	for _, raw := range rawUsers {
-		if !raw.Valid {
-			return nil, common.NewError("inbound user configuration is NULL")
-		}
-		users = append(users, raw.String)
-	}
 	stripVision := false
 	if inboundType == "vless" {
 		transportType := ""
@@ -529,7 +522,11 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 	method, _ := inbound["method"].(string)
 
 	var usersJson []json.RawMessage
-	for _, user := range users {
+	for _, raw := range rawUsers {
+		if !raw.Valid {
+			return nil, common.NewError("inbound user configuration is NULL")
+		}
+		user := raw.String
 		if method != "" && util.IsShadowsocks2022(method) {
 			var fields map[string]interface{}
 			if json.Unmarshal([]byte(user), &fields) == nil {
