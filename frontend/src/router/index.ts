@@ -86,31 +86,50 @@ const router = createRouter({
 })
 
 let intervalId: ReturnType<typeof setInterval> | undefined
-let pollMode: 'none' | 'clients' | 'outbounds' | 'full' = 'none'
+let pollMode: 'none' | 'home' | 'clients' | 'outbounds' | 'full' = 'none'
+let pollPausedForHidden = false
 
-// Migrated routes use bounded polls: clients has its own bootstrap revision;
+const isDocumentHidden = (): boolean =>
+  typeof document !== 'undefined'
+  && (document.visibilityState === 'hidden' || document.hidden === true)
+
+// Migrated routes use bounded polls: home and clients share the bounded
+// clients/bootstrap poll (revision, maintenance and small globals only);
 // outbounds owns its bounded page and page-id online polls inside the view, so
 // the router starts no full poll there. Other (not yet migrated) routes keep
 // the full api/load poll for compatibility; switching routes replaces the one
 // interval rather than stacking a second timer.
 const pollOnce = () => {
-  if (pollMode === 'clients') {
+  if (pollMode === 'home') {
+    void Data().loadClientsBootstrap()
+    void Data().loadOnlineSummary(true)
+  } else if (pollMode === 'clients') {
     void Data().loadClientsBootstrap()
   } else if (pollMode === 'full') {
     void Data().loadData()
   }
 }
 
-const stopDataInterval = () => {
+const startPollingInterval = () => {
+  if (intervalId) return
+  intervalId = setInterval(pollOnce, 10000)
+}
+
+const stopPollingInterval = () => {
   if (intervalId) {
     clearInterval(intervalId)
     intervalId = undefined
   }
-  if (pollMode !== 'none') Data().invalidatePendingLoads()
-  pollMode = 'none'
 }
 
-const startDataInterval = (mode: 'clients' | 'outbounds' | 'full') => {
+const stopDataInterval = () => {
+  stopPollingInterval()
+  if (pollMode !== 'none') Data().invalidatePendingLoads()
+  pollMode = 'none'
+  pollPausedForHidden = false
+}
+
+const startDataInterval = (mode: 'home' | 'clients' | 'outbounds' | 'full') => {
   if (pollMode === mode && (mode === 'outbounds' || intervalId)) return
   const previous = pollMode
   stopDataInterval()
@@ -121,8 +140,31 @@ const startDataInterval = (mode: 'clients' | 'outbounds' | 'full') => {
   // The outbounds view polls its own bounded server page and page-id online
   // query; the router adds no full api/load or api/onlines poll.
   if (mode === 'outbounds') return
+  if (isDocumentHidden()) {
+    pollPausedForHidden = true
+    return
+  }
   pollOnce()
-  intervalId = setInterval(pollOnce, 10000)
+  startPollingInterval()
+}
+
+const onRouterVisibilityChange = () => {
+  if (pollMode === 'none' || pollMode === 'outbounds') return
+  if (isDocumentHidden()) {
+    if (pollPausedForHidden) return
+    pollPausedForHidden = true
+    stopPollingInterval()
+    Data().invalidatePendingLoads()
+    return
+  }
+  if (!pollPausedForHidden) return
+  pollPausedForHidden = false
+  pollOnce()
+  startPollingInterval()
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', onRouterVisibilityChange)
 }
 
 // Navigation guard to check authentication state
@@ -144,6 +186,10 @@ router.beforeEach((to) => {
   const path = to.path.length > 1 ? to.path.replace(/\/+$/, '') : to.path
   if (path === '/login') {
     stopDataInterval()
+  } else if (path === '/') {
+    // Login redirect and direct `/` reuse the bounded clients/bootstrap poll
+    // and the bounded onlineSummary poll; never the full api/load poll.
+    startDataInterval('home')
   } else if (path === '/clients') {
     startDataInterval('clients')
   } else if (path === '/outbounds') {

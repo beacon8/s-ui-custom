@@ -68,6 +68,8 @@ export default {
   },
   main: {
     tiles: "Tiles",
+    onlineUnavailable: "Online summary unavailable",
+    onlinePreviewOnly: "Preview only: showing first {shown} of {count}; full lists require a bounded query",
     gauges: "Gauges",
     charts: "Charts",
     infos: "Information",

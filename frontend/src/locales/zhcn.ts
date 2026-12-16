@@ -68,6 +68,8 @@ export default {
   },
   main: {
     tiles: "信息卡",
+    onlineUnavailable: "在线摘要暂不可用",
+    onlinePreviewOnly: "仅预览前 {shown} 项，共 {count} 项；完整标签请使用有界查询",
     gauges: "仪表板",
     charts: "图表",
     infos: "信息",

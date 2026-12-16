@@ -346,57 +346,51 @@
                   </a-col>
                   <a-col :span="16">
                     <template v-if="tilesData.sbd?.running">
-                      <a-tooltip
-                        v-if="Data().onlines.user"
-                        placement="top"
+                      <template v-if="onlineSummary">
+                        <a-tooltip
+                          :title="onlinePreviewTitle('pages.clients', onlineSummary.user)"
+                          placement="top"
+                        >
+                          <a-tag
+                            color="blue"
+                            :title="onlinePreviewTitle('pages.clients', onlineSummary.user)"
+                          >
+                            {{ onlineSummary.user.count }}
+                          </a-tag>
+                        </a-tooltip>
+                        <a-tooltip
+                          :title="onlinePreviewTitle('pages.inbounds', onlineSummary.inbound)"
+                          placement="top"
+                        >
+                          <a-tag
+                            color="green"
+                            :title="onlinePreviewTitle('pages.inbounds', onlineSummary.inbound)"
+                          >
+                            {{ onlineSummary.inbound.count }}
+                          </a-tag>
+                        </a-tooltip>
+                        <a-tooltip
+                          :title="onlinePreviewTitle('pages.outbounds', onlineSummary.outbound)"
+                          placement="top"
+                        >
+                          <a-tag
+                            color="processing"
+                            :title="onlinePreviewTitle('pages.outbounds', onlineSummary.outbound)"
+                          >
+                            {{ onlineSummary.outbound.count }}
+                          </a-tag>
+                        </a-tooltip>
+                      </template>
+                      <a-tag
+                        v-else-if="onlineSummaryUnavailable"
+                        color="red"
+                        :title="$t('main.onlineUnavailable')"
                       >
-                        <template #title>
-                          <div style="max-height: 200px; overflow-y: auto;">
-                            <strong>{{ $t('pages.clients') }}</strong><br>
-                            <span
-                              v-for="user in Data().onlines.user"
-                              :key="user"
-                            >{{ user }}<br></span>
-                          </div>
-                        </template>
-                        <a-tag color="blue">
-                          {{ Data().onlines.user?.length }}
-                        </a-tag>
-                      </a-tooltip>
-                      <a-tooltip
-                        v-if="Data().onlines.inbound"
-                        placement="top"
-                      >
-                        <template #title>
-                          <div style="max-height: 200px; overflow-y: auto;">
-                            <strong>{{ $t('pages.inbounds') }}</strong><br>
-                            <span
-                              v-for="tag in Data().onlines.inbound"
-                              :key="tag"
-                            >{{ tag }}<br></span>
-                          </div>
-                        </template>
-                        <a-tag color="green">
-                          {{ Data().onlines.inbound?.length }}
-                        </a-tag>
-                      </a-tooltip>
-                      <a-tooltip
-                        v-if="Data().onlines.outbound"
-                        placement="top"
-                      >
-                        <template #title>
-                          <div style="max-height: 200px; overflow-y: auto;">
-                            <strong>{{ $t('pages.outbounds') }}</strong><br>
-                            <span
-                              v-for="o in Data().onlines.outbound"
-                              :key="o"
-                            >{{ o }}<br></span>
-                          </div>
-                        </template>
-                        <a-tag color="processing">
-                          {{ Data().onlines.outbound?.length }}
-                        </a-tag>
-                      </a-tooltip>
+                        {{ $t('main.onlineUnavailable') }}
+                      </a-tag>
+                      <a-tag v-else>
+                        -
+                      </a-tag>
                     </template>
                   </a-col>
                 </a-row>
@@ -413,6 +407,7 @@
 import HttpUtils from '@/plugins/httputil'
 import { HumanReadable } from '@/plugins/utils'
 import Data from '@/store/modules/data'
+import type { OnlineSummaryEntry } from '@/store/modules/data'
 import Gauge from '@/components/tiles/Gauge.vue'
 import History from '@/components/tiles/History.vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
@@ -502,6 +497,21 @@ interface TilesData {
 
 const tilesData = ref(<TilesData>{})
 
+const onlineSummary = computed(() => Data().onlineSummary)
+const onlineSummaryUnavailable = computed(() =>
+  Data().onlineSummary === null && Data().onlineSummaryStatus === 'unavailable')
+
+const onlinePreviewTitle = (labelKey: string, entry: OnlineSummaryEntry): string => {
+  const lines = [i18n.global.t(labelKey), ...entry.items.slice(0, 20)]
+  if (entry.count > entry.items.length) {
+    lines.push(i18n.global.t('main.onlinePreviewOnly', {
+      shown: entry.items.length,
+      count: entry.count,
+    }))
+  }
+  return lines.join('\n')
+}
+
 const reloadItems = computed({
   get() { return Data().reloadItems },
   set(v:string[]) {
@@ -540,9 +550,9 @@ const reloadSys = async () => {
   }
 }
 
-// The next poll is scheduled only once the previous one has answered. A fixed
-// interval fired again while a slow api/status was still in flight, and the
-// duplicate cancelled it. The generation stops a poll that was in flight
+// The next status poll is scheduled only once the previous one has answered.
+// A fixed interval fired again while a slow api/status was still in flight, and
+// the duplicate cancelled it. The generation stops a poll that was in flight
 // across stopTimer/startTimer from starting a second chain.
 let timerId: ReturnType<typeof setTimeout> | null = null
 let pollGen = 0
@@ -566,28 +576,67 @@ const stopTimer = () => {
   }
 }
 
+const isDocumentHidden = (): boolean =>
+  typeof document !== 'undefined'
+  && (document.visibilityState === 'hidden' || document.hidden === true)
+
+let summaryTimerId: ReturnType<typeof setInterval> | null = null
+let mainUnmounted = false
+
+const pollOnlineSummary = () => {
+  if (mainUnmounted || isDocumentHidden()) return
+  void Data().loadOnlineSummary(true)
+}
+
+const startSummaryTimer = () => {
+  if (summaryTimerId !== null || mainUnmounted || isDocumentHidden()) return
+  summaryTimerId = setInterval(pollOnlineSummary, 10000)
+}
+
+const stopSummaryTimer = () => {
+  if (summaryTimerId !== null) {
+    clearInterval(summaryTimerId)
+    summaryTimerId = null
+  }
+}
+
+const startSummaryPolling = () => {
+  if (summaryTimerId !== null || mainUnmounted || isDocumentHidden()) return
+  pollOnlineSummary()
+  startSummaryTimer()
+}
+
 // A background tab keeps the dashboard but has no reason to poll the server
-// every two seconds; the clients page already does the same.
+// every two seconds or fetch the online summary; the clients page already does
+// the same.
 const onVisibility = () => {
-  if (document.hidden) {
+  if (isDocumentHidden()) {
     stopTimer()
-  } else if (!timerId && Data().reloadItems.length != 0) {
-    startTimer()
+    stopSummaryTimer()
+    Data().invalidateOnlineSummary()
+  } else {
+    if (!timerId && Data().reloadItems.length != 0) startTimer()
+    startSummaryPolling()
   }
 }
 
 onMounted(async () => {
+  mainUnmounted = false
   loading.value = true
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+  startSummaryPolling()
   if (Data().reloadItems.length != 0) {
     await reloadData()
-    startTimer()
+    if (!mainUnmounted && !isDocumentHidden()) startTimer()
   }
-  loading.value = false
-  document.addEventListener('visibilitychange', onVisibility)
+  if (!mainUnmounted) loading.value = false
 })
 
 onBeforeUnmount(() => {
+  mainUnmounted = true
   stopTimer()
+  stopSummaryTimer()
+  Data().invalidateOnlineSummary()
   document.removeEventListener('visibilitychange', onVisibility)
 })
 

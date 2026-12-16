@@ -19,6 +19,41 @@ export interface Onlines {
   user?: string[]
 }
 
+export interface OnlineSummaryEntry {
+  count: number
+  items: string[]
+}
+
+export interface OnlineSummary {
+  user: OnlineSummaryEntry
+  inbound: OnlineSummaryEntry
+  outbound: OnlineSummaryEntry
+}
+
+export type OnlineSummaryStatus = 'idle' | 'loading' | 'ready' | 'unavailable'
+
+function normalizeOnlineSummaryEntry(raw: unknown): OnlineSummaryEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const entry = raw as Record<string, unknown>
+  const count = entry.count
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return null
+  if (!Array.isArray(entry.items)) return null
+  const items = entry.items.slice(0, 20)
+  if (!items.every(item => typeof item === 'string')) return null
+  if (items.length > count) return null
+  return { count, items: items as string[] }
+}
+
+function normalizeOnlineSummary(raw: unknown): OnlineSummary | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  const user = normalizeOnlineSummaryEntry(record.user)
+  const inbound = normalizeOnlineSummaryEntry(record.inbound)
+  const outbound = normalizeOnlineSummaryEntry(record.outbound)
+  if (!user || !inbound || !outbound) return null
+  return { user, inbound, outbound }
+}
+
 // Everything the panel keeps in sync with api/load. Only `onlines`,
 // `maintenance` and sometimes `lastLog` ride on every poll; the rest is sent
 // only when something actually changed since the last one, which is why every
@@ -62,6 +97,7 @@ type Tagged = Inbound | Outbound | Srv | Endpoint
 
 let clientBootstrapSeq = 0
 let loadDataSeq = 0
+let onlineSummarySeq = 0
 
 const Data = defineStore('Data', {
   state: () => ({ 
@@ -82,6 +118,9 @@ const Data = defineStore('Data', {
     update: <UpdateInfo | null>null,
     updateVisible: false,
     onlines: <Onlines>{inbound: [], outbound: [], user: []},
+    onlineSummary: <OnlineSummary | null>null,
+    onlineSummaryStatus: <OnlineSummaryStatus>'idle',
+    onlineSummaryLastStarted: -1,
     connections: <Record<string, number>>{},
     ipCounts: <Record<string, number>>{},
     config: <Config>{},
@@ -98,6 +137,37 @@ const Data = defineStore('Data', {
     invalidatePendingLoads() {
       clientBootstrapSeq++
       loadDataSeq++
+      onlineSummarySeq++
+      this.onlineSummary = null
+      this.onlineSummaryStatus = 'idle'
+      this.onlineSummaryLastStarted = -1
+    },
+    invalidateOnlineSummary() {
+      onlineSummarySeq++
+      this.onlineSummaryLastStarted = -1
+    },
+    // Bounded homepage online summary. Does not touch legacy Data.onlines or
+    // fall back to api/onlines/api/load; older responses are discarded by seq.
+    async loadOnlineSummary(dedupe = false) {
+      const now = Date.now()
+      const elapsed = now - this.onlineSummaryLastStarted
+      // The route poll and the home component both use this action with
+      // dedupe=true; coalesce same-tick callers while allowing a fresh request
+      // after 10s. Direct callers without dedupe always issue their request.
+      if (dedupe && this.onlineSummaryLastStarted >= 0 && elapsed >= 0 && elapsed < 2000) return
+      this.onlineSummaryLastStarted = now
+      const seq = ++onlineSummarySeq
+      this.onlineSummaryStatus = 'loading'
+      const msg = await HttpUtils.get<unknown>('api/onlineSummary')
+      if (seq !== onlineSummarySeq) return
+      const summary = msg.success ? normalizeOnlineSummary(msg.obj) : null
+      if (!summary) {
+        this.onlineSummary = null
+        this.onlineSummaryStatus = 'unavailable'
+        return
+      }
+      this.onlineSummary = summary
+      this.onlineSummaryStatus = 'ready'
     },
     // Lightweight client-route poll: only revision/maintenance/small globals.
     // Never fetches clients, inbounds, outbounds, config, online or IP maps.

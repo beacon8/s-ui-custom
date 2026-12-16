@@ -68,6 +68,8 @@ export default {
   },
   main: {
     tiles: "資訊卡",
+    onlineUnavailable: "線上摘要暫時無法使用",
+    onlinePreviewOnly: "僅預覽前 {shown} 項，共 {count} 項；完整標籤請使用有界查詢",
     gauges: "儀表板",
     charts: "圖表",
     infos: "資訊",
