@@ -796,3 +796,43 @@ func RetryCoreApply() (CoreApplyResult, error)
   - `service/client.go` 的 `removeClientRoutes` 最终仍按 tag 删除；本轮通过在删绑定前持旧路由 outbound 行锁并重核 tag/ID，阻止等锁期间已存在候选行被改名/删除后重建的旧快照删除；若某旧路由 tag 初始并不存在、在锁后重核完成至 `removeClientRoutes` 删除之间被另一未受行锁约束的新建路径插入，仍非索引级空洞保护，需后续统一客户路由/新出站写者协议收敛。
   - SQLite 无行级 `FOR UPDATE`，依赖事务立即写与单写锁；本轮 SQLite 只做正常语义双库回归，不证明 SQLite 并发行等待；PG 锁顺序只在私有 PG17 Unix socket 验证。
   - 未改 `coreCommitMu` 边界、05 版本状态协议、`lifecycleMu` 非阻塞守卫语义、Import/06B/09/其他协议；未跑固定端口 02A、全包/容量/P99/真实外网或真实 UDP 测试；临时 PG17 用后停止。
+
+---
+
+# 第十三轮补充：旧路由删除收敛到稳定 ID 计划、条件更新 config 与 ReplaceServers 坏 options 防护
+
+## 起点与提交
+
+- 起点：`28e3a5bf5523c950fecf0fe13cc264fa92014f36`（上轮文档收尾）。本轮保留原任务约束，仅额外开放 `service/client.go` 的 `DeleteClients`/`removeClientRoutes` 相关窄段；未合并、未改 API/Import/model/core/其他写者。
+- 本轮提交：
+  - `65b511b3482cdb9f35b045bc4d34f63b450f0a2f` `fix(core-apply): close legacy route deletion gaps and harden replace options`
+  - 本文件所在文档提交。
+- 写区：`service/client.go`（`DeleteClients` 调用改接统一资源清理并移除重复 `removeClientRoutes`）、`service/egress_bindings.go`、`service/outbounds.go`、新增 `service/core_apply_route_outbound_round14_test.go`、`docs/100k-apply.md`。
+
+## 统一删除计划与配置条件更新
+
+- **去掉两套解析**：删除 `legacyClientRouteOutboundTagsTx`、`sameStringSet`、`deleteBindingsForClients` 与 `client.go` 的 `removeClientRoutes`；改为 `planClientRouteRemoval` + `deleteClientResources`，直接复用 `DeleteClients` 已加载的 `names`，不再为姓名重查客户。手工 config 写者路径未改。
+- **只按稳定 ID 删除**：
+  - `planClientRouteRemoval` 一次解析存储 config，按原判定移除简单顶层 `auth_user` 全删除规则（logical/invert/含未删除用户规则保留）；保留规则的 outbound 引用和 `route.final` 通过 `collectOutboundTags` 递归计算（覆盖嵌套规则），先从候选 tag 中排除。
+  - 加载绑定 outbound ID 与**当时已存在**的候选旧路由 outbound ID，去重后经既有 `lockOutboundRowsByIDsTx` 全局升序分块 `ORDER BY id ASC FOR UPDATE`（SQLite 不加锁子句）。
+  - 锁后重核客户绑定集合一致；对每个初始已存在的旧路由候选核对锁内行仍为同一稳定 ID 且 tag 一致，否则 `outbound %q changed during client deletion` 整笔回滚。初始缺失的 tag 不进入删除计划：等锁期间新插入的同 tag 行不会被删除。绑定清理仅包含实际锁住的行 ID，防止重复清理同一出站。
+  - 删除绑定后才写 config：`UPDATE settings SET value=? WHERE id=? AND key='config' AND value=<原值>`，要求 `RowsAffected == 1`，否则 `stored route config changed during client deletion` 整笔回滚，不覆盖并发写入内容。
+  - 旧路由与绑定共用 `cleanupDeletedOutboundIDs`：按去重稳定 ID 分块读取行、一次分组统计剩余绑定、递归读取当前存储 config 引用、跳过 direct/block，然后按 ID 分块删除；不再按 tag 逐个 SELECT/DELETE。`changed` 保持 `removedRule || len(removedBindings)>0` 语义。
+- **锁序**：`ConfigService.Save` 现有客户行锁 → `deleteClientResources` 全局升序出站行锁 → 必要 route guard（`tryAcquireCoreRouteWriteGuard`，提交后释放）→ 05 版本/audit 最后；配置条件更新在出站锁持有期间，无事务内阻塞等待 `lifecycleMu`/`coreCommitMu`。
+
+## ReplaceServers 收敛
+
+- **坏 options 安全拒绝**：新增严格 `outboundStoredOptionsMap`，空字节仍按旧空 options 处理（保留旧空字段语义），但空/纯空白 `null`/数组/字符串/数字/损坏 JSON/尾随内容均返回 `invalid options`，不会生成 nil map 后 panic，也不静默把 `null` 当 `{}`。校验在写入/审计/05 注册前完成，整批无残留。
+- **保留合法行为**：合法 socks/http options 继续用 `json.RawMessage` map 精确处理，既有精度/布尔/嵌套 metadata 与空 `username`/`password` 删除语义保留。
+- **移除 `structuralErr` map**：`ReplaceServers` 只在遍历时记录首个结构错误和其前有效前缀；先按原顺序锁并验证前缀目标（保留先前逐项错误优先级），前缀无非结构错误后再返回首个结构错误，行为与旧逐项顺序一致且无整张 map。
+
+## 新增测试与红绿证据
+
+- `TestDeleteClientsLegacyMissingTagInsertedWhileWaiting`（PG17）：独立事务锁住客户绑定 outbound，真实 `ConfigService.Save clients del` 等待在有序 `SELECT ... outbounds ... FOR UPDATE`；等锁期间独立连接插入被删旧规则目标同 tag 新行；释放后删除成功，客户/绑定/原 outbound/旧规则清理，新行 ID/options 原样保留，审计/版本/pending 推进。
+- `TestDeleteClientsConfigChangeDuringRouteUpdateRolledBack`（PG17）：测试内 GORM `Before(gorm:update)` 回调在设置行更新前暂停（无生产 hook），独立 raw SQL 连接写入并发 config 改动并提交；释放后删除因条件更新 `RowsAffected!=1` 返回 `stored route config changed during client deletion` 整笔回滚，并发 config、客户、绑定、outbound、审计、coreApplyState 均保持。
+- `TestDeleteClientsUnifiedLegacyCleanupBothBackends`（SQLite+PG17）：同一删除集合覆盖正常未绑定旧路由目标、绑定与旧规则重复目标（删除一次）、另一客户已绑定目标（保留且绑定不丢）、嵌套逻辑规则引用目标、route.final、direct/block、无变化的客户/绑定；验证配置仅移简单 alice 规则并保留嵌套/final。
+- `TestReplaceServersRejectsNullAndCorruptStoredOptionsBothBackends`（SQLite+PG17）：真实入口批量中合法目标在前后、坏 options 目标为 `null`/数组/字符串/损坏 JSON/数字，全部安全拒绝且合法目标与坏行、审计、coreApplyState 不变；合法 metadata 与空认证字段删除语义仍通过。
+- 日志（`tmp/05-apply/`，不提交）：
+  - 红灯：`round14-red/round14_red_base.log`（`28e3a5b` 隔离归档仅复制新测试，PG17 实跑 4 个顶层 / 4 个子项失败：初始缺失 tag 被误报/未提交、并发 config 被覆盖、已绑定目标级联丢失 bob 绑定、null options panic）；另有 `round14_red_base.log` 中间原红。
+  - 绿灯：`round14_target_race_dual.log`（SQLite+私有 PG17 UTF8 socket 禁 TCP `-race -v -count=1`：24 个顶层 PASS、21 个子测试 PASS、0 DATA RACE，覆盖本轮 4 项、上轮行锁/替换/删除全部与既有删除/替换契约）；`round14_green_new.log`、`round14_semantic_initial.log` 为中间绿灯；`round14_build.log`、`round14_vet.log`、`round14_gofmt.txt`、`round14_diff_check.txt` 通过。
+- **边界**：本轮仅验证旧客户删除/旧路由清理与 ReplaceServers；未改或联合验证 API/Import 跨写者、06B/09/其他协议；SQLite 仅回归语义，行锁并发证据仅 PG17；未引入生产测试 hook（GORM 暂停回调仅测试内注册并清理）；未跑全包/容量/固定端口/外网。无删除规则时不写 config（不会覆盖并发 config 内容），cleanup 使用当时最新存储 config 引用集合，但未额外对无写 config 情况加 config 行锁；“初始缺失 tag 后插入”路径已验证新行保留，其他并发 config 最末瞬间竞争仍按后续统一协议处理。
