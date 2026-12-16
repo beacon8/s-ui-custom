@@ -3,6 +3,7 @@ package model
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -85,14 +86,32 @@ func (i *Inbound) UnmarshalJSON(data []byte) error {
 // omit those two verified keys. Runtime output retains raw dynamic values;
 // detail output retains the standard Go JSON value types.
 func (i Inbound) optionsForMarshal(rawValues bool) (map[string]any, error) {
-	if i.Options == nil {
+	options, err := decodeInboundOptions(&i.Type, &i.Tag, i.Options, rawValues)
+	if err != nil {
+		return nil, fmt.Errorf("inbound %d: %w", i.Id, err)
+	}
+	return options, nil
+}
+
+// ValidateInboundOptions applies the wire-rendering identity check to stored
+// input. A nil fixed-field pointer denotes SQL NULL and cannot match any
+// explicit option. SQL NULL and JSON null Options are absent; a non-nil empty
+// byte slice is invalid JSON. Errors include field names but no stored values.
+func ValidateInboundOptions(inboundType, tag *string, options []byte) error {
+	_, err := decodeInboundOptions(inboundType, tag, options, true)
+	return err
+}
+
+var errInvalidInboundOptions = errors.New("invalid options object")
+
+func decodeInboundOptions(inboundType, tag *string, rawOptions []byte, rawValues bool) (map[string]any, error) {
+	if rawOptions == nil {
 		return nil, nil
 	}
-	invalid := func() error { return fmt.Errorf("inbound %d: invalid options object", i.Id) }
-	decoder := json.NewDecoder(bytes.NewReader(i.Options))
+	decoder := json.NewDecoder(bytes.NewReader(rawOptions))
 	start, err := decoder.Token()
 	if err != nil || (start != nil && start != json.Delim('{')) {
-		return nil, invalid()
+		return nil, errInvalidInboundOptions
 	}
 	var options map[string]any
 	if start != nil {
@@ -101,38 +120,38 @@ func (i Inbound) optionsForMarshal(rawValues bool) (map[string]any, error) {
 			key, err := decoder.Token()
 			name, ok := key.(string)
 			if err != nil || !ok {
-				return nil, invalid()
+				return nil, errInvalidInboundOptions
 			}
 			switch name {
 			case "type", "tag":
-				want := i.Type
+				want := inboundType
 				if name == "tag" {
-					want = i.Tag
+					want = tag
 				}
 				var value *string
-				if err := decoder.Decode(&value); err != nil || value == nil || *value != want {
-					return nil, fmt.Errorf("inbound %d: option %q must be a string matching the stored field", i.Id, name)
+				if err := decoder.Decode(&value); err != nil || value == nil || want == nil || *value != *want {
+					return nil, fmt.Errorf("option %q must be a string matching the stored field", name)
 				}
 			default:
 				var value any
 				if rawValues {
 					var raw json.RawMessage
 					if err := decoder.Decode(&raw); err != nil {
-						return nil, invalid()
+						return nil, errInvalidInboundOptions
 					}
 					value = raw
 				} else if err := decoder.Decode(&value); err != nil {
-					return nil, invalid()
+					return nil, errInvalidInboundOptions
 				}
 				options[name] = value
 			}
 		}
 		if close, err := decoder.Token(); err != nil || close != json.Delim('}') {
-			return nil, invalid()
+			return nil, errInvalidInboundOptions
 		}
 	}
 	if _, err := decoder.Token(); err != io.EOF {
-		return nil, invalid()
+		return nil, errInvalidInboundOptions
 	}
 	return options, nil
 }
