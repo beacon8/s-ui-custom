@@ -77,7 +77,9 @@ func (a *TrafficAccounting) RunTrafficCycle(tracker *core.SessionTracker, db *go
 			}
 		}
 	}
-	trafficAccountingResetMu.Lock()
+	if err := trafficAccountingResetMu.LockContext(trafficAccountingDBContext(db)); err != nil {
+		return result, err
+	}
 	defer trafficAccountingResetMu.Unlock()
 
 	outcome, err := a.runTrafficBoundaryLocked(tracker, db, opts, observe)
@@ -220,7 +222,9 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 		return result, errors.New("traffic final settlement tracker has no instance id")
 	}
 
-	trafficAccountingResetMu.Lock()
+	if err := trafficAccountingResetMu.LockContext(ctx); err != nil {
+		return result, err
+	}
 	defer trafficAccountingResetMu.Unlock()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return result, ctxErr
