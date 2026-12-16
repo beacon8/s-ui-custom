@@ -54,20 +54,14 @@
             :label="$t('objects.outbound')"
             style="margin-bottom: 0;"
           >
-            <a-select
+            <ReferenceSelect
               v-model:value="detour"
+              kind="outbound"
+              :active="visible"
               allow-clear
               style="width: 100%;"
               @clear="detour = ''"
-            >
-              <a-select-option
-                v-for="tag in outTags"
-                :key="tag"
-                :value="tag"
-              >
-                {{ tag }}
-              </a-select-option>
-            </a-select>
+            />
           </a-form-item>
         </a-col>
         <a-col
@@ -112,20 +106,14 @@
             :label="$t('ruleset.routeTo')"
             style="margin-bottom: 0;"
           >
-            <a-select
+            <ReferenceSelect
               v-model:value="routeTo"
+              kind="outbound"
+              :active="visible && addRoute"
               allow-clear
               style="width: 100%;"
               @clear="routeTo = ''"
-            >
-              <a-select-option
-                v-for="tag in outTags"
-                :key="tag"
-                :value="tag"
-              >
-                {{ tag }}
-              </a-select-option>
-            </a-select>
+            />
           </a-form-item>
         </a-col>
       </a-row>
@@ -178,6 +166,7 @@
       <a-button
         type="primary"
         :disabled="newCount === 0 && !(addRoute && routeTo && preview.length > 0)"
+        :loading="lookupLoading"
         @click="save"
       >
         {{ $t('actions.save') }}
@@ -187,7 +176,8 @@
 </template>
 
 <script lang="ts">
-import { downloadHttpClient } from '@/plugins/httpClient'
+import ReferenceSelect from '@/rules/ReferenceSelect.vue'
+import { rulesetDownloadClient, useRuleLookup } from '@/rules/lookups'
 import { CatalogRuleset, geoCatalog, geoList } from '@/plugins/rulesetCatalog'
 import { ruleset } from '@/types/rules'
 import type { PropType } from 'vue'
@@ -196,9 +186,12 @@ import type { PropType } from 'vue'
 type PresetItem = CatalogRuleset & { exists: boolean }
 
 export default {
+  components: { ReferenceSelect },
+  setup(props) {
+    return useRuleLookup(() => props.visible)
+  },
   props: {
     visible: { type: Boolean, required: true },
-    outTags: { type: Array as PropType<string[]>, required: true },
     rsTags: { type: Array as PropType<string[]>, required: true },
   },
   emits: ['save', 'close'],
@@ -249,19 +242,23 @@ export default {
       return { style: record.exists ? { opacity: 0.4 } : {} }
     },
     save() {
-      const toAdd = this.preview.filter(i => !i.exists).map(item => {
-        const rs: ruleset = { type: 'remote', tag: item.tag, format: item.format, url: item.url }
-        const httpClient = downloadHttpClient(this.detour)
-        if (httpClient) rs.http_client = httpClient
-        if (this.interval > 0) rs.update_interval = this.interval + 'd'
-        return rs
+      if (this.lookupLoading) return
+      const { preview, detour, interval, addRoute, routeTo } = this
+      const newItems = preview.filter(item => !item.exists)
+      return this.runLookup(current => rulesetDownloadClient(newItems.length ? detour : undefined, current), httpClient => {
+        if (this.preview !== preview || this.detour !== detour || this.interval !== interval || this.addRoute !== addRoute || this.routeTo !== routeTo) return
+        const toAdd = newItems.map(item => {
+          const rs: ruleset = { type: 'remote', tag: item.tag, format: item.format, url: item.url }
+          if (httpClient) rs.http_client = httpClient
+          if (interval > 0) rs.update_interval = interval + 'd'
+          return rs
+        })
+        // The routing rule may include rule-sets that already exist.
+        const rule = addRoute && routeTo && preview.length > 0
+          ? { rule_set: preview.map(i => i.tag), action: 'route', outbound: routeTo }
+          : null
+        this.$emit('save', toAdd, rule)
       })
-      // Optionally create one routing rule sending the selected rule-sets
-      // (including already existing ones) to the chosen outbound.
-      const rule = this.addRoute && this.routeTo && this.preview.length > 0
-        ? { rule_set: this.preview.map(i => i.tag), action: 'route', outbound: this.routeTo }
-        : null
-      this.$emit('save', toAdd, rule)
     },
   },
 }
