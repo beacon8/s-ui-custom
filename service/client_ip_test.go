@@ -406,7 +406,9 @@ func TestClientIPPageConcurrentCreateCloseDualBackend(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(20 * time.Second):
-			t.Fatal("concurrent IP page test did not finish within bounded wait")
+			t.Error("concurrent IP page test did not finish within bounded wait")
+			<-done
+			return
 		}
 		select {
 		case msg := <-errCh:

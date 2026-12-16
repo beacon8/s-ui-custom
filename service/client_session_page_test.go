@@ -553,7 +553,9 @@ func TestClientSessionPageConcurrentCreateDeleteDualBackend(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(20 * time.Second):
-			t.Fatal("concurrent session page test did not finish within bounded wait")
+			t.Error("concurrent session page test did not finish within bounded wait")
+			<-done
+			return
 		}
 		select {
 		case msg := <-errCh:

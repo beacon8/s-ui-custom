@@ -249,7 +249,9 @@ func TestClientSessionCloseByRefDualBackend(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(10 * time.Second):
-			t.Fatal("concurrent close did not finish within bounded wait")
+			t.Error("concurrent close did not finish within bounded wait")
+			<-done
+			return
 		}
 		close(results)
 		successes, stales := 0, 0
