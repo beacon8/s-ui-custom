@@ -350,26 +350,231 @@ func validateBindingsAgainstManualRules(db *gorm.DB, data json.RawMessage) error
 	return nil
 }
 
+func loadClientBindingsTx(tx *gorm.DB, clientIDs []uint) ([]model.ClientEgressBinding, error) {
+	ids := normalizeUintList(clientIDs)
+	var rows []model.ClientEgressBinding
+	for _, chunk := range chunkUintIDs(ids) {
+		var batch []model.ClientEgressBinding
+		if err := tx.Where("client_id IN ?", chunk).Order("client_id ASC").Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		rows = append(rows, batch...)
+	}
+	return rows, nil
+}
+
+func sameClientBindingSet(a, b []model.ClientEgressBinding) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	byClient := make(map[uint]uint, len(a))
+	for _, row := range a {
+		byClient[row.ClientId] = row.OutboundId
+	}
+	for _, row := range b {
+		if outboundID, ok := byClient[row.ClientId]; !ok || outboundID != row.OutboundId {
+			return false
+		}
+	}
+	return true
+}
+
+func legacyClientRouteOutboundTagsTx(tx *gorm.DB, names map[string]bool) ([]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	var row model.Setting
+	if err := tx.Where("key = ?", "config").Limit(1).Find(&row).Error; err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(row.Value) == "" {
+		return nil, nil
+	}
+	var cfg SingBoxConfig
+	if err := json.Unmarshal([]byte(row.Value), &cfg); err != nil {
+		return nil, common.NewError("cannot read the stored route config: ", err)
+	}
+	route := map[string]json.RawMessage{}
+	if len(cfg.Route) > 0 {
+		if err := json.Unmarshal(cfg.Route, &route); err != nil {
+			return nil, common.NewError("cannot read route: ", err)
+		}
+	}
+	var rules []json.RawMessage
+	if raw, ok := route["rules"]; ok && len(raw) > 0 {
+		if err := json.Unmarshal(raw, &rules); err != nil {
+			return nil, common.NewError("cannot read route rules: ", err)
+		}
+	}
+	removedTags := make(map[string]bool)
+	kept := make([]json.RawMessage, 0, len(rules))
+	for _, rule := range rules {
+		var probe struct {
+			AuthUser json.RawMessage `json:"auth_user"`
+			Action   string          `json:"action"`
+			Outbound string          `json:"outbound"`
+			Type     string          `json:"type"`
+			Invert   bool            `json:"invert"`
+		}
+		if err := json.Unmarshal(rule, &probe); err != nil {
+			kept = append(kept, rule)
+			continue
+		}
+		users := authUserNames(probe.AuthUser)
+		if len(users) == 0 || probe.Type == "logical" || probe.Invert {
+			kept = append(kept, rule)
+			continue
+		}
+		allDeleted := true
+		for _, user := range users {
+			if !names[user] {
+				allDeleted = false
+				break
+			}
+		}
+		if !allDeleted {
+			kept = append(kept, rule)
+			continue
+		}
+		if probe.Outbound != "" {
+			removedTags[probe.Outbound] = true
+		}
+	}
+	if len(removedTags) == 0 {
+		return nil, nil
+	}
+	referenced := make(map[string]bool)
+	for _, rule := range kept {
+		var probe struct {
+			Outbound string `json:"outbound"`
+		}
+		if json.Unmarshal(rule, &probe) == nil && probe.Outbound != "" {
+			referenced[probe.Outbound] = true
+		}
+	}
+	referenced[routeFinal(route)] = true
+	for tag := range removedTags {
+		if referenced[tag] {
+			delete(removedTags, tag)
+		}
+	}
+	tags := make([]string, 0, len(removedTags))
+	for tag := range removedTags {
+		tags = append(tags, tag)
+	}
+	return normalizeStringList(tags), nil
+}
+
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]bool, len(a))
+	for _, value := range a {
+		seen[value] = true
+	}
+	for _, value := range b {
+		if !seen[value] {
+			return false
+		}
+	}
+	return true
+}
+
 func deleteBindingsForClients(tx *gorm.DB, clientIDs []uint) ([]model.ClientEgressBinding, error) {
 	if len(clientIDs) == 0 {
 		return nil, nil
 	}
-	var removed []model.ClientEgressBinding
-	for start := 0; start < len(clientIDs); start += dataQueryChunk {
-		end := start + dataQueryChunk
-		if end > len(clientIDs) {
-			end = len(clientIDs)
-		}
-		var chunk []model.ClientEgressBinding
-		if err := tx.Where("client_id IN ?", clientIDs[start:end]).Find(&chunk).Error; err != nil {
+	ids := normalizeUintList(clientIDs)
+	removed, err := loadClientBindingsTx(tx, ids)
+	if err != nil {
+		return nil, err
+	}
+	// Collect every related outbound ID before deleting bindings: bound
+	// outbounds plus legacy generated-route outbounds that removeClientRoutes
+	// will delete by tag. Lock them globally in ascending stable-ID order, then
+	// re-check the client bindings before removing anything.
+	names := make(map[string]bool)
+	for _, chunk := range chunkUintIDs(ids) {
+		var clients []model.Client
+		if err := tx.Select("id", "name").Where("id IN ?", chunk).Find(&clients).Error; err != nil {
 			return nil, err
 		}
-		removed = append(removed, chunk...)
-		if err := tx.Where("client_id IN ?", clientIDs[start:end]).Delete(&model.ClientEgressBinding{}).Error; err != nil {
+		for _, client := range clients {
+			if client.Name != "" {
+				names[client.Name] = true
+			}
+		}
+	}
+	legacyTags, err := legacyClientRouteOutboundTagsTx(tx, names)
+	if err != nil {
+		return nil, err
+	}
+	outboundIDs := make([]uint, 0, len(removed)+len(legacyTags))
+	for _, binding := range removed {
+		outboundIDs = append(outboundIDs, binding.OutboundId)
+	}
+	legacyIDsByTag := make(map[string]uint, len(legacyTags))
+	if len(legacyTags) > 0 {
+		legacyOutbounds, err := loadOutboundsByTagsTx(tx, legacyTags)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range legacyOutbounds {
+			legacyIDsByTag[row.Tag] = row.Id
+			outboundIDs = append(outboundIDs, row.Id)
+		}
+	}
+	lockedOutbounds, err := lockOutboundRowsByIDsTx(tx, outboundIDs)
+	if err != nil {
+		return nil, err
+	}
+	current, err := loadClientBindingsTx(tx, ids)
+	if err != nil {
+		return nil, err
+	}
+	if !sameClientBindingSet(removed, current) {
+		return nil, common.NewError("client egress bindings changed during client deletion")
+	}
+	if len(legacyTags) > 0 {
+		// removeClientRoutes later deletes legacy route outbounds by tag. Recheck
+		// the route candidates and the locked rows after waiting so a stale or
+		// recreated same-tag row can never be deleted by tag.
+		freshTags, err := legacyClientRouteOutboundTagsTx(tx, names)
+		if err != nil {
+			return nil, err
+		}
+		if !sameStringSet(legacyTags, freshTags) {
+			return nil, common.NewError("legacy route outbounds changed during client deletion")
+		}
+		freshRows, err := loadOutboundsByTagsTx(tx, freshTags)
+		if err != nil {
+			return nil, err
+		}
+		for _, tag := range freshTags {
+			expectedID, hadRow := legacyIDsByTag[tag]
+			row, stillExists := freshRows[tag]
+			if !hadRow {
+				if stillExists {
+					return nil, common.NewErrorf("outbound %q changed during client deletion", tag)
+				}
+				continue
+			}
+			if !stillExists || row.Id != expectedID {
+				return nil, common.NewErrorf("outbound %q changed during client deletion", tag)
+			}
+			lockedRow, ok := lockedOutbounds[expectedID]
+			if !ok || lockedRow.Tag != tag {
+				return nil, common.NewErrorf("outbound %q changed during client deletion", tag)
+			}
+		}
+	}
+	for _, chunk := range chunkUintIDs(ids) {
+		if err := tx.Where("client_id IN ?", chunk).Delete(&model.ClientEgressBinding{}).Error; err != nil {
 			return nil, err
 		}
 	}
-	return removed, nil
+	return current, nil
 }
 
 func deleteBindingForOutboundTx(tx *gorm.DB, outboundID uint) error {
