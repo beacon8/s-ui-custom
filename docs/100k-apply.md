@@ -1111,3 +1111,39 @@ func RetryCoreApply() (CoreApplyResult, error)
 - 日志（`tmp/05-apply/`，不提交）：红灯 `round21_red_conflation.log`（修复前全配置资源读/局部 render/ConfigService.Save/损坏 JSON/真实读错误报 CONFIG_INVALID 或返回配置拒绝）；中间绿 `round21_green_conflation.log`、`round21_registration_all_green.log`；最终定向双库 `-race -count=1 -v`：`round21_target_race_dual.log`（21 顶层 PASS、34 子测试 PASS、0 FAIL、0 DATA RACE，覆盖全部 `TestCoreApplyRegistration*` 及上述旧回归/凭据 BLOB 测试）；`round21_build.log`、`round21_vet.log`、`round21_gofmt.txt`、`round21_diff_check.txt` 通过。
 - 环境：SQLite 077 临时目录 WAL/默认持久性；PG17 UTF8 私有 077 Unix socket 禁 TCP，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`；已停止临时 PG17。无现场/2095/真实凭据/公网/完整面板/其他树/新增智能体/版本/main/推送发布。
 - **未覆盖边界**：`Import` 的 `prospectiveConfig` 等独立入口未修改（沿用原行为/文案，现有 Import 回归通过）；非注册直接调用 `GetConfig` 等仍保留原错误文本语义（`storageReadError` 透传）；损坏存储 JSON 在 SQL JSON 函数层的查询错误只表示查询失败，不能断言底层存储故障或可重试；仅受影响定向测试，未跑整包、容量、真实面板、5万/10万或外网；SQLite 仅语义回归，PG 证据来自私有 PG17；跨写者 API/Import 联合、其他协议/手工 auth_user 与最终规模验证仍未覆盖，不能据此宣称可发布。
+
+---
+
+# 第十一轮收口：PG 状态锁/写错误安全边界、Recorder 实证与 fetchUsers 精简
+
+## 起点、提交与写区
+
+- 起点：`84180804c095b3caccc624c5ed75707a2f64d1d5`（干净，不合并其他提交）。
+- 分项提交：
+  - `f69046c25a8d8daa2c2310cb09ecec6f2f5fa07e` `test(core-apply): cover PG state lock, state writes and real tx SQL evidence`
+  - `c2a8e901dc9ef828f3dd507ef93351581c4814db` `fix(core-apply): sanitize state lock/write failures and trim fetchUsers copy`
+  - 本文件所在文档提交。
+- 生产写区仅 `service/core_apply.go`（登记/状态锁读写错误边界与类型）与 `service/inbounds.go:fetchUsers`；`service/client_resource_apply.go` 现有 `errors.As` 分类无需修改；未改 SQL、调用次数、锁序、事务、重试、运行时诊断、API、Import、其他模块或原业务断言。
+
+## 状态锁/读/写错误边界与统一安全处理
+
+- **遗漏根因与修复**：`lockCoreApplyStateTx` 的 PG `SELECT pg_advisory_xact_lock(1414089025, 5)` Exec 错误原先原样返回，经 `loadCoreApplyStateTx(lock=true)` → `RegisterCoreApplyTx` → `ConfigService.Save` 暴露到 API/日志；现 `lockCoreApplyStateTx` 在 Exec 出错时包裹 `storageOperationError`（Error() 透传原文供其他调用者，Unwrap 保留链），`RegisterCoreApplyTx` 通过单一 `coreApplyStorageFailureOf` 统一把 `storageReadError` 映射固定 `coreApplyStorageReadFailure`（`core apply database read failed`）、把 `storageOperationError` 映射固定中性 `coreApplyStorageOperationFailure`（`core apply database operation failed`）；两类均保留 `Unwrap` 使 `errors.Is` 可跟踪原始错误。
+- **状态写语义区分**：`saveCoreApplyStateTx` 的初始状态读取查询仍为原有读错误链（保留现有读错测试固定文案）；Create/Update 写失败改用 `storageOperationError` → 中性“database operation failed”，不再误称 database read failed。`loadCoreApplyStateTx` 普通查询读取保持读错误链；锁失败走操作错误；锁后状态行内容错误（duplicate/invalid JSON）保持原内容错误不误报 DB。
+- **登记处边界**：`RegisterCoreApplyTx` 对 preValidate、状态锁、状态读写统一安全处理；`ConfigService.Save` 直接返回固定安全错误（不携带原始 DB 文本/SQL/DSN/sentinel），`clientDBError` 日志仅见固定安全文案，客户端/Import 既有 `DB_ERROR`/`CONFIG_INVALID` 响应码与文案契约不变；非登记调用者（如直接 load/save 状态）仍收到原 Error 文本（仅类型包装可 Unwrap），版本/配置拒绝原有契约未改。登记预验其他直接 DB 读取（load*ByIDsTx、配置/资源/绑定/fetchUsers）继续沿用上一轮读取错误链。
+- **PG 锁原红与绿证**：`TestCoreApplyRegistrationPGStateLockFault` 在真实旧 `ConfigService.Save` config edit 登记阶段用 GORM `Raw().Before("gorm:raw")` 只按精确 key5 SQL 命中注入伪装 sentinel（不保存/打印 SQL 或错误原文；其他 Raw 经计数确认未拦截，含路由锁），红线见 `round22_red_lock.log`（旧实现返回原始 sentinel 文本）；修复后返回固定 `core apply database operation failed`，`errors.Is(saveErr, sentinel)` 为真，快照/配置/审计/state/LastUpdate 回滚无残留且 guard 释放。
+- **状态写错误文案测试**：`TestCoreApplyRegistrationStateWriteOperationMessageBothBackends` 双库覆盖 cold state Create（经 `ConfigService.Save`）与既有 state Update（直接 `RegisterCoreApplyTx`）注入伪装 sentinel，均验证固定中性安全文案、非 read 文案、`errors.Is` 保留、无残留/无后续写 SQL。
+
+## Recorder/SQL 证据修正与 fetchUsers 去重
+
+- **fetchUsers**：保留既有 SQL 投影与条件不变、使用 `[]sql.NullString` 单次 GORM Scan 接收 NULL；删除中间 `[]string` 整表切片，直接在原构造 `usersJson` 的循环中检查 `!raw.Valid`（返回内容拒绝错误）后取 `raw.String`；非 NULL 的 Shadowsocks 还原/协议构造错误仍原样走配置拒绝；空结果保持原 `var usersJson []json.RawMessage` nil 语义与协议行为。
+- **Recorder 修正**：原测试在 `tx := db.Begin()` 后才替换 `db.Logger`，GORM Session 已复制 Config，导致 recorder 未真正看到 tx SQL、`writes==0/afterErr==0` 为空证；现所有相关测试在 Begin 前将 logger 装到将执行事务的 db/Session（Save 直接路径同样先装 logger），并新增分类阶段 `lock.advisory`（明确认知 PG advisory lock）与 `unknown` 计数。
+- **故障注入与正证据**：查询/表扫描故障改在 `After("gorm:query"/"gorm:row")` 注入并关闭扫描行，使实际 SQL 构建/执行且 GORM Trace 记录命中错误；每条资源读取/局部 render/保存边界/对比故障均断言 `statements>0`、`errorTraces>0`（适用处）、`unknown==0`、`hits>0`、`writesAfterErr==0`，不再依赖零值或忽略未知分类；TLS 嵌套 preload 允许至多一个外层错误 Trace 且要求 `afterNormal==0`，明确不把该外层 Trace 当成额外 SQL 执行；回调/记录器只保存阶段分类与计数，不保存或打印原 SQL/错误/凭据。
+- **双库对照**：正式测试继续覆盖合法配置、缺 mixed、显式 null、损坏存储 JSON（SQL JSON 函数查询错误 DB_ERROR）、真实 Raw 读错、全配置各资源读取、局部 render、ConfigService.Save 边界、真坏配置/版本冲突/登记最后 SQL 与 Import 回归；凭据/BLOB 回归（`TestAddUsersReadsJSONBLookalikeInbounds`、`TestEnabledClientNamesReadsJSONBLookalikeInbounds`、Shadowsocks/统一凭据相关 4 项）全部通过。
+
+## 验证日志与环境边界
+
+- 红灯：`tmp/05-apply/round22_red_lock.log`（PG key5 锁旧实现返回sentinel原文；状态 Create/Update 旧实现仍返回 read failed 文案；其余已修读错与对照测试通过）；`tmp/05-apply/round21_mixed_probe.log` 保留。
+- 中间绿：`tmp/05-apply/round22_green_lock.log`（4 顶层/9 子测试 PASS）。
+- 最终定向双库 `-race -count=1 -v`：`tmp/05-apply/round22_target_race_dual.log`（58 顶层 PASS、87 子测试 PASS、1 helper 顶层 SKIP、0 FAIL、0 DATA RACE；覆盖全部 `TestCoreApplyRegistration*`（含 PG 锁/状态写/recorder 正证据/读错/NULL/坏 JSON/最后 SQL）、全部 `TestImport*`、既有单客/批量/版本/计划控制及凭据 BLOB 测试）。
+- 检查：`round22_build.log`、`round22_vet.log`、`round22_gofmt.txt`、`round22_diff_check.txt` 通过；SQLite 077 临时 WAL/默认持久性，PG17 UTF8 私有 077 Unix socket 禁用 TCP，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`，用后停止。无现场/2095/真实凭据/公网/完整面板/其他树/新增智能体/版本/main/推送发布。
+- **边界**：只做定向测试，不跑整包/容量/5万/10万/真实面板/外网；SQLite 仅语义回归，PG 锁/记录证据来自私有 PG17；PG advisory lock 故障按登记读/写错误统一固定安全文案，底层错误仅经 Unwrap 保留；其他模块/直接非登记调用者仍保持原文语义；跨写者 API/Import 联合、手工 auth_user/其他协议与最终规模仍不在本轮验证范围，不能据此宣称可发布。
