@@ -584,6 +584,9 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 	authRefreshFailed := false
 	var ordinaryErr error
 	err = service.WithDatabaseOperation(func() error {
+		if err := service.CheckLegacyStatsBeforeDatabaseSwitch(); err != nil {
+			return err
+		}
 		importErr := importDatabaseFile(file)
 		if importErr != nil {
 			stage, ok := database.ImportDBErrorStage(importErr)
