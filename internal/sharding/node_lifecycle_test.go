@@ -492,12 +492,15 @@ func TestCountingConnWireQuotaReservation(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name      string
-		remaining int64
-		wantLeft  int64
+		name        string
+		remaining   int64
+		readBufSize int
+		wantLeft    int64
 	}{
-		{"balance 32", 32, 7},
-		{"balance 64", 64, 39},
+		{"balance 32 buf 64", 32, 64, 7},
+		{"balance 64 buf 64", 64, 64, 39},
+		{"balance 32 buf 31", 32, 31, 7},
+		{"balance 4097 buf 4096", 4097, 4096, 4072},
 	} {
 		t.Run("blocked read leaves room "+tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -518,7 +521,7 @@ func TestCountingConnWireQuotaReservation(t *testing.T) {
 			readErrCh := make(chan error, 1)
 			go func() {
 				got := make([]byte, 0, 20)
-				buf := make([]byte, 64)
+				buf := make([]byte, tc.readBufSize)
 				for len(got) < 20 {
 					n, err := conn.Read(buf)
 					if n > 0 {

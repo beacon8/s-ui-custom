@@ -733,22 +733,23 @@ func (n *Node) reserveQuotaBounded(clientID ClientID, generation uint64, want, c
 	if limit > capBytes {
 		limit = capBytes
 	}
-	if limit >= remaining {
-		if remaining > 1 {
-			// Fair-share the finite balance so a blocked operation cannot
-			// monopolize the entire budget for the other direction.
-			limit = remaining / 2
-			if limit < 1 {
-				limit = 1
-			}
-			st.grant.RemainingQuota = remaining - limit
-			return limit, false
+	if remaining > 1 {
+		// Fair-share the finite balance so a blocked operation cannot
+		// monopolize the entire budget for the other direction, even when the
+		// requested slice is smaller than all remaining bytes (e.g. 31 of 32).
+		fair := remaining / 2
+		if fair < 1 {
+			fair = 1
 		}
-		st.grant.RemainingQuota = 0
-		return 1, true
+		if limit > fair {
+			limit = fair
+		}
+		st.grant.RemainingQuota = remaining - limit
+		return limit, false
 	}
-	st.grant.RemainingQuota = remaining - limit
-	return limit, false
+	// One byte left: reserve it; the caller cannot know EOF before reading.
+	st.grant.RemainingQuota = 0
+	return 1, true
 }
 
 func (n *Node) refundQuota(clientID ClientID, generation uint64, amount int64) {
