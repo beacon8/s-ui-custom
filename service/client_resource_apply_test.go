@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -84,6 +85,74 @@ func clientApplyTableCount(t *testing.T, tx *gorm.DB, label string) int64 {
 		t.Fatalf("count %s: %v", label, err)
 	}
 	return n
+}
+
+type clientApplyFixtureSnapshot struct {
+	Clients   []string
+	Relations []string
+	Usage     []string
+	Bindings  []string
+	Outbounds []string
+	Changes   []string
+}
+
+func clientApplySnapshot(t *testing.T, db *gorm.DB) clientApplyFixtureSnapshot {
+	t.Helper()
+	var snap clientApplyFixtureSnapshot
+	var clients []struct {
+		Id     uint
+		Name   string
+		Enable bool
+	}
+	if err := db.Model(&model.Client{}).Select("id, name, enable").Order("id ASC").Find(&clients).Error; err != nil {
+		t.Fatalf("snapshot clients: %v", err)
+	}
+	for _, c := range clients {
+		snap.Clients = append(snap.Clients, fmt.Sprintf("%d:%s:%t", c.Id, c.Name, c.Enable))
+	}
+	var relations []model.ClientInbound
+	if err := db.Order("client_id ASC, inbound_id ASC").Find(&relations).Error; err != nil {
+		t.Fatalf("snapshot client_inbounds: %v", err)
+	}
+	for _, r := range relations {
+		snap.Relations = append(snap.Relations, fmt.Sprintf("%d:%d:%d", r.ClientId, r.InboundId, r.Position))
+	}
+	var usages []model.ClientUsage
+	if err := db.Order("client_id ASC").Find(&usages).Error; err != nil {
+		t.Fatalf("snapshot client_usage: %v", err)
+	}
+	for _, u := range usages {
+		snap.Usage = append(snap.Usage, fmt.Sprintf("%d:%d:%d:%d:%d:%d:%d", u.ClientId, u.TotalUp, u.TotalDown, u.BaseUp, u.BaseDown, u.OnlineAt, u.Cycle))
+	}
+	var bindings []model.ClientEgressBinding
+	if err := db.Order("client_id ASC, outbound_id ASC").Find(&bindings).Error; err != nil {
+		t.Fatalf("snapshot client_egress_bindings: %v", err)
+	}
+	for _, b := range bindings {
+		snap.Bindings = append(snap.Bindings, fmt.Sprintf("%d:%d", b.ClientId, b.OutboundId))
+	}
+	var outbounds []model.Outbound
+	if err := db.Select("id", "tag").Order("id ASC").Find(&outbounds).Error; err != nil {
+		t.Fatalf("snapshot outbounds: %v", err)
+	}
+	for _, o := range outbounds {
+		snap.Outbounds = append(snap.Outbounds, fmt.Sprintf("%d:%s", o.Id, o.Tag))
+	}
+	var changes []model.Changes
+	if err := db.Select("id", "key", "action").Order("id ASC").Find(&changes).Error; err != nil {
+		t.Fatalf("snapshot changes: %v", err)
+	}
+	for _, c := range changes {
+		snap.Changes = append(snap.Changes, fmt.Sprintf("%d:%s:%s", c.Id, c.Key, c.Action))
+	}
+	return snap
+}
+
+func clientApplySnapshotEqual(t *testing.T, before, after clientApplyFixtureSnapshot, label string) {
+	t.Helper()
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("%s fixture tables changed: before=%+v after=%+v", label, before, after)
+	}
 }
 
 func clientApplyStoredRoute(t *testing.T, db *gorm.DB) string {
@@ -582,9 +651,7 @@ func TestClientResourceApplyCrudRunningCore(t *testing.T) {
 		}
 		bobLong.exchange(t, "bob-after-delete")
 		// Legacy query confirms subscription/usage cleanup remains in the same committed path.
-		var remains int64
-		db.Model(&model.ClientUsage{}).Where("client_id = ?", alice.ID).Count(&remains)
-		if remains != 0 {
+		if remains := clientApplyTableCount(t, db.Model(&model.ClientUsage{}).Where("client_id = ?", alice.ID), "deleted client usage"); remains != 0 {
 			t.Fatalf("deleted client usage rows = %d", remains)
 		}
 
@@ -677,10 +744,8 @@ func TestClientResourceApplyRouteGuardMaintenanceAndStopped(t *testing.T) {
 		if atomic.LoadInt64(&LastUpdate) != 100 || clientApplyAuditCount(t, db, "create", "") != auditBeforeBusy {
 			t.Fatal("lifecycle-busy rejection wrote LastUpdate/audit")
 		}
-		var busyRows int64
-		db.Model(&model.Client{}).Where("name = ?", "route-lifecycle-busy").Count(&busyRows)
-		if busyRows != 0 {
-			t.Fatal("lifecycle-busy rejection left a client row")
+		if busyRows := clientApplyTableCount(t, db.Model(&model.Client{}).Where("name = ?", "route-lifecycle-busy"), "lifecycle-busy client"); busyRows != 0 {
+			t.Fatalf("lifecycle-busy rejection left a client row: %d", busyRows)
 		}
 
 		// Commit seam failure on a stopped route write must roll back the client,
@@ -703,11 +768,11 @@ func TestClientResourceApplyRouteGuardMaintenanceAndStopped(t *testing.T) {
 		if atomic.LoadInt64(&LastUpdate) != 100 || clientApplyAuditCount(t, db, "create", "") != auditBeforeRouteCommit {
 			t.Fatal("route commit failure changed LastUpdate/audit")
 		}
-		var routeCommitRows int64
-		db.Model(&model.Client{}).Where("name = ?", "route-commit-fail").Count(&routeCommitRows)
-		db.Model(&model.ClientEgressBinding{}).Count(&routeCommitRows)
-		if routeCommitRows != 0 {
-			t.Fatal("route commit failure left client/binding rows")
+		if n := clientApplyTableCount(t, db.Model(&model.Client{}).Where("name = ?", "route-commit-fail"), "route commit-fail client"); n != 0 {
+			t.Fatalf("route commit failure left client rows: %d", n)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.ClientEgressBinding{}), "route commit-fail bindings"); n != 0 {
+			t.Fatalf("route commit failure left binding rows: %d", n)
 		}
 
 		// Stopped route write: persistent ReloadConfig pending version; no core
@@ -881,9 +946,7 @@ func TestClientResourceApplyRouteGuardMaintenanceAndStopped(t *testing.T) {
 		if fmt.Sprint(v7IdentitySnapshot()) != fmt.Sprint(identityBefore) {
 			t.Fatalf("rejected running route writes changed identities: before=%v after=%v", identityBefore, v7IdentitySnapshot())
 		}
-		var newBoundRows int64
-		db.Model(&model.Client{}).Where("name IN ?", []string{"route-new-bound", "route-bound-renamed"}).Count(&newBoundRows)
-		if newBoundRows != 0 {
+		if newBoundRows := clientApplyTableCount(t, db.Model(&model.Client{}).Where("name IN ?", []string{"route-new-bound", "route-bound-renamed"}), "rejected route new client rows"); newBoundRows != 0 {
 			t.Fatalf("rejected route writes created rows = %d", newBoundRows)
 		}
 		if got := clientApplyRawLine(t, boundLong, "bound-long-after-rejects"); got != "EXIT-A" {
@@ -1008,9 +1071,7 @@ func TestClientResourceApplyRouteGuardMaintenanceAndStopped(t *testing.T) {
 		if err := db.Where("client_id = ?", bound.ID).First(&bindingGone).Error; !errors.Is(err, gorm.ErrRecordNotFound) {
 			t.Fatalf("stopped delete left binding: %+v err=%v", bindingGone, err)
 		}
-		var outBLive int64
-		db.Model(&model.Outbound{}).Where("id = ?", outB).Count(&outBLive)
-		if outBLive != 0 {
+		if outBLive := clientApplyTableCount(t, db.Model(&model.Outbound{}).Where("id = ?", outB), "kept/removed outbound B rows"); outBLive != 0 {
 			t.Fatalf("stopped delete left unbound exclusive outbound B rows=%d", outBLive)
 		}
 		if clientApplyAuditCount(t, db, "delete", "route-bound-renamed") != auditDeleteBefore+1 {
@@ -1071,6 +1132,7 @@ func TestClientResourceApplyPrevalidationAndCommitFailureRollback(t *testing.T) 
 		if err := db.Model(&model.Inbound{}).Where("id = ?", inbound.Id).Update("type", "not-a-protocol").Error; err != nil {
 			t.Fatal(err)
 		}
+		snapBeforePre := clientApplySnapshot(t, db)
 		stateBeforePre, _ := clientApplyStateParts(t, db)
 		atomic.StoreInt64(&LastUpdate, 100)
 		auditBeforePre := clientApplyAuditCount(t, db, "create", "")
@@ -1082,6 +1144,7 @@ func TestClientResourceApplyPrevalidationAndCommitFailureRollback(t *testing.T) 
 		if preRes != nil || ce == nil || ce.Code != "CONFIG_INVALID" {
 			t.Fatalf("prevalidation failure = res:%+v ce:%+v, want CONFIG_INVALID", preRes, ce)
 		}
+		clientApplySnapshotEqual(t, snapBeforePre, clientApplySnapshot(t, db), "prevalidation failure")
 		stateAfterPre, _ := clientApplyStateParts(t, db)
 		if stateAfterPre.Version != stateBeforePre.Version || len(stateAfterPre.Pending) != 0 {
 			t.Fatalf("prevalidation failure changed core state: before=%+v after=%+v", stateBeforePre, stateAfterPre)
@@ -1092,11 +1155,14 @@ func TestClientResourceApplyPrevalidationAndCommitFailureRollback(t *testing.T) 
 		if fmt.Sprint(v7IdentitySnapshot()) != fmt.Sprint(identityBeforePre) {
 			t.Fatalf("prevalidation failure changed identities: before=%v after=%v", identityBeforePre, v7IdentitySnapshot())
 		}
-		var rowCount int64
-		db.Model(&model.Client{}).Where("name = ?", "apply-prevalidate").Count(&rowCount)
-		db.Model(&model.ClientUsage{}).Where("client_id IN (SELECT id FROM clients WHERE name = ?)", "apply-prevalidate").Count(&rowCount)
-		if rowCount != 0 {
-			t.Fatalf("prevalidation failure left rows: %d", rowCount)
+		if n := clientApplyTableCount(t, db.Model(&model.Client{}).Where("name = ?", "apply-prevalidate"), "prevalidation client rows"); n != 0 {
+			t.Fatalf("prevalidation failure left client rows: %d", n)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.ClientInbound{}).Where("client_id NOT IN (SELECT id FROM clients)"), "orphan client_inbounds after prevalidation"); n != 0 {
+			t.Fatalf("prevalidation failure left orphan relation rows: %d", n)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.ClientUsage{}).Where("client_id NOT IN (SELECT id FROM clients)"), "orphan client_usage after prevalidation"); n != 0 {
+			t.Fatalf("prevalidation failure left orphan usage rows: %d", n)
 		}
 		bobLong.exchange(t, "bob-after-prevalidation-failure")
 		if corePtr.GetInstance() != boxBefore {
@@ -1115,6 +1181,7 @@ func TestClientResourceApplyPrevalidationAndCommitFailureRollback(t *testing.T) 
 		previousCommit := clientResourceCommit
 		defer func() { clientResourceCommit = previousCommit }()
 		clientResourceCommit = func(tx *gorm.DB) error { return errors.New("injected client resource commit failure") }
+		snapBeforeCommit := clientApplySnapshot(t, db)
 		stateBeforeCommit, _ := clientApplyStateParts(t, db)
 		atomic.StoreInt64(&LastUpdate, 100)
 		auditCreateBeforeCommit := clientApplyAuditCount(t, db, "create", "")
@@ -1134,6 +1201,7 @@ func TestClientResourceApplyPrevalidationAndCommitFailureRollback(t *testing.T) 
 		}
 		clientResourceCommit = previousCommit
 
+		clientApplySnapshotEqual(t, snapBeforeCommit, clientApplySnapshot(t, db), "commit failure rollback")
 		stateAfterCommit, _ := clientApplyStateParts(t, db)
 		if stateAfterCommit.Version != stateBeforeCommit.Version || len(stateAfterCommit.Pending) != 0 {
 			t.Fatalf("commit failure changed core state: before=%+v after=%+v", stateBeforeCommit, stateAfterCommit)
@@ -1151,10 +1219,8 @@ func TestClientResourceApplyPrevalidationAndCommitFailureRollback(t *testing.T) 
 		if afterBob.Enable != beforeBob.Enable || afterBob.Remark != beforeBob.Remark {
 			t.Fatalf("commit failure changed bob: before=%+v after=%+v", beforeBob, afterBob)
 		}
-		var commitFailRows int64
-		db.Model(&model.Client{}).Where("name = ?", "apply-commit-fail").Count(&commitFailRows)
-		if commitFailRows != 0 {
-			t.Fatal("commit failure left created client")
+		if commitFailRows := clientApplyTableCount(t, db.Model(&model.Client{}).Where("name = ?", "apply-commit-fail"), "commit-fail created client"); commitFailRows != 0 {
+			t.Fatalf("commit failure left created client rows: %d", commitFailRows)
 		}
 		bobLong.exchange(t, "bob-after-commit-failures")
 		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidBob), echoPort); !ok {
@@ -1220,14 +1286,11 @@ func TestClientResourceApplyDeleteLegacyRouteCleanupGuard(t *testing.T) {
 		if res, ce := svc.DeleteClient(legacy.ID, "admin"); res != nil || ce == nil || ce.Code != "DEPENDENCY_UNAVAILABLE" {
 			t.Fatalf("running legacy route delete = res:%+v ce:%+v", res, ce)
 		}
-		var rowCount int64
-		db.Model(&model.Client{}).Where("id = ?", legacy.ID).Count(&rowCount)
-		if rowCount != 1 {
-			t.Fatalf("running legacy route delete removed client rows=%d", rowCount)
+		if n := clientApplyTableCount(t, db.Model(&model.Client{}).Where("id = ?", legacy.ID), "legacy route client after reject"); n != 1 {
+			t.Fatalf("running legacy route delete removed client rows=%d", n)
 		}
-		db.Model(&model.Outbound{}).Where("id = ?", outbound.Id).Count(&rowCount)
-		if rowCount != 1 {
-			t.Fatalf("running legacy route delete removed outbound rows=%d", rowCount)
+		if n := clientApplyTableCount(t, db.Model(&model.Outbound{}).Where("id = ?", outbound.Id), "legacy route outbound after reject"); n != 1 {
+			t.Fatalf("running legacy route delete removed outbound rows=%d", n)
 		}
 		if !strings.Contains(clientApplyStoredRoute(t, db), "out-legacy-route-client") {
 			t.Fatal("running legacy route delete removed stored route rule")
@@ -1257,9 +1320,8 @@ func TestClientResourceApplyDeleteLegacyRouteCleanupGuard(t *testing.T) {
 		if strings.Contains(clientApplyStoredRoute(t, db), "out-legacy-route-client") {
 			t.Fatal("stopped legacy route delete kept stored route rule")
 		}
-		db.Model(&model.Outbound{}).Where("id = ?", outbound.Id).Count(&rowCount)
-		if rowCount != 0 {
-			t.Fatalf("stopped legacy route delete kept outbound rows=%d", rowCount)
+		if n := clientApplyTableCount(t, db.Model(&model.Outbound{}).Where("id = ?", outbound.Id), "legacy route outbound after stopped delete"); n != 0 {
+			t.Fatalf("stopped legacy route delete kept outbound rows=%d", n)
 		}
 		if err := (&ConfigService{}).StartCore(); err != nil {
 			t.Fatalf("start after legacy route delete: %v", err)
