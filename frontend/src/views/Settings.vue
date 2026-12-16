@@ -656,7 +656,12 @@ const setData = (data: PanelSettings) => {
 
 const save = async () => {
   loading.value = true
-  const msg = await HttpUtils.post<{ settings: PanelSettings }>('api/save', { object: 'settings', action: 'set', data: JSON.stringify(settings.value) })
+  const msg = await HttpUtils.post<{ settings: PanelSettings }>('api/save', {
+    object: 'settings',
+    action: 'set',
+    data: JSON.stringify(settings.value),
+    response: 'settings',
+  })
   if (msg.success) {
     push.success({
       title: i18n.global.t('success'),

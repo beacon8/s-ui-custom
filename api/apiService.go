@@ -438,9 +438,7 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 	act := c.Request.FormValue("action")
 	data := c.Request.FormValue("data")
 	initUsers := c.Request.FormValue("initUsers")
-	// The outbound page may explicitly opt into a small acknowledgement that
-	// only confirms the database save. Legacy requests (empty response) keep
-	// the full partial-data response contract unchanged.
+	// Opt-in response modes leave the default partial-data contract intact.
 	response := c.Request.FormValue("response")
 	switch response {
 	case "":
@@ -457,6 +455,11 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 			jsonMsg(c, "save", common.NewError("initUsers is not supported with saved response"))
 			return
 		}
+	case "settings":
+		if obj != "settings" || act != "set" || initUsers != "" {
+			jsonMsg(c, "save", common.NewError("settings response requires object=settings, action=set and no initUsers"))
+			return
+		}
 	default:
 		jsonMsg(c, "save", common.NewError("unsupported response mode"))
 		return
@@ -471,6 +474,9 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 		// nothing about runtime application and carries no outbound payload.
 		jsonObj(c, map[string]bool{"saved": true}, nil)
 		return
+	}
+	if response == "settings" {
+		objs = []string{"settings"}
 	}
 	err = a.LoadPartialData(c, objs)
 	if err != nil {
