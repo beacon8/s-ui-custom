@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 	_ "time/tzdata"
 
 	"github.com/alireza0/s-ui/app"
@@ -12,11 +14,13 @@ import (
 	"github.com/alireza0/s-ui/service"
 )
 
+var runtimeLifecycleWaitBudget = 30 * time.Second
+
 type runtimeApplication interface {
 	Init() error
 	Start() error
-	RestartApp()
-	Stop()
+	RestartApp(ctx context.Context) error
+	Stop(ctx context.Context) error
 }
 
 // newRuntimeApp is a test seam for exercising the real runApp lock lifetime
@@ -50,16 +54,29 @@ func runApp() {
 	}
 
 	sigCh := make(chan os.Signal, 1)
-	// Trap shutdown signals
+	// Trap shutdown signals. Dispatch is serial: a failed restart/stop keeps
+	// the runtime lock and current lifecycle state, logs the error, and lets a
+	// later signal retry with a fresh bounded wait budget.
 	signal.Notify(sigCh, syscall.SIGHUP, syscall.SIGTERM)
 	for {
 		sig := <-sigCh
 
 		switch sig {
 		case syscall.SIGHUP:
-			application.RestartApp()
+			ctx, cancel := context.WithTimeout(context.Background(), runtimeLifecycleWaitBudget)
+			err := application.RestartApp(ctx)
+			cancel()
+			if err != nil {
+				log.Printf("restart failed: %v; runtime retained for next signal retry", err)
+			}
 		default:
-			application.Stop()
+			ctx, cancel := context.WithTimeout(context.Background(), runtimeLifecycleWaitBudget)
+			err := application.Stop(ctx)
+			cancel()
+			if err != nil {
+				log.Printf("stop failed: %v; runtime retained for next signal retry", err)
+				continue
+			}
 			return
 		}
 	}

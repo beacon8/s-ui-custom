@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,8 +33,8 @@ func (v6b2b1IntentFakeApp) Start() error {
 	return nil
 }
 
-func (v6b2b1IntentFakeApp) RestartApp() {}
-func (v6b2b1IntentFakeApp) Stop()       {}
+func (v6b2b1IntentFakeApp) RestartApp(ctx context.Context) error { return nil }
+func (v6b2b1IntentFakeApp) Stop(ctx context.Context) error       { return nil }
 
 func TestV6B2b1MainHelperProcess(t *testing.T) {
 	mode := os.Getenv("SUI_V6B2B1_MAIN_MODE")
