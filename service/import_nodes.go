@@ -926,7 +926,12 @@ func (s *ImportService) reapplyThroughStoppedColdStart(batchID, actor, hostname 
 		return &res, nil
 	}
 	cfg := &ConfigService{}
-	if cfg.inMaintenance() {
+	maintenance, maintenanceErr := (&SettingService{}).GetMaintenance()
+	if maintenanceErr != nil {
+		releaseGuard()
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to read the core maintenance setting; the batch was not started", BatchID: batchID}
+	}
+	if maintenance {
 		releaseGuard()
 		core := ImportCoreStatus{Status: "skipped", Reason: "core is stopped for maintenance", ApplyVersion: version, At: nowUnix()}
 		if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {

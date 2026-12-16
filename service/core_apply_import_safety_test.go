@@ -1,10 +1,13 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1252,29 +1255,6 @@ func TestImportReapplyColdStartAndBlockedStatesBothBackends(t *testing.T) {
 			if err := (&SettingService{}).SetMaintenance(false); err != nil {
 				t.Fatalf("clear maintenance setting: %v", err)
 			}
-			failMu.Lock()
-			prevFailTime := lastStartFailTime
-			lastStartFailTime = time.Now()
-			failMu.Unlock()
-			t.Cleanup(func() {
-				failMu.Lock()
-				lastStartFailTime = prevFailTime
-				failMu.Unlock()
-			})
-			got, replayErr = (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
-			if replayErr != nil || got == nil || got.Core.Status != "skipped" || !strings.Contains(strings.ToLower(got.Core.Reason), "cool") {
-				t.Fatalf("cooldown Reapply = %+v / %+v, want skipped cooldown", got, replayErr)
-			}
-			if corePtr.IsRunning() {
-				t.Fatal("cooldown Reapply started core")
-			}
-			stateAfter, err = loadCoreApplyStateTx(db, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if stateAfter.Pending[0].Attempts != 1 || stateAfter.Pending[1].Attempts != 2 || stateAfter.Pending[1].LastError != "unrelated failure" {
-				t.Fatalf("cooldown Reapply reset retry budget: %+v", stateAfter.Pending)
-			}
 			// Uninitialized core feedback (guard allowed with nil core and after lifecycle free).
 			prevCore := corePtr
 			corePtr = nil
@@ -1862,5 +1842,193 @@ func TestImportReapplyEmptyResultDoesNotColdStartBothBackends(t *testing.T) {
 				importSafetyAssertGuardFree(t, "empty corrupt result Reapply")
 			})
 		})
+	}
+}
+
+func TestImportReapplyMaintenanceReadErrorBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		importSafetySetLastUpdate(t)
+		db, inbound, _ := importSafetyStoppedSetup(t)
+		res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "MERR", "127.0.0.1:1080:u:p"), "admin", "maint-read-error", "panel.example")
+		if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+			t.Fatalf("fixture import = %+v / %+v", res, ierr)
+		}
+		const badValue = "not-a-bool-sentinel"
+		upd := db.Model(&model.Setting{}).Where("key = ?", "maintenance").Update("value", badValue)
+		if upd.Error != nil {
+			t.Fatal(upd.Error)
+		}
+		if upd.RowsAffected == 0 {
+			if err := db.Create(&model.Setting{Key: "maintenance", Value: badValue}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		var hookCalls atomic.Int32
+		prevHook := coreApplyApplyHook
+		coreApplyApplyHook = func(version uint64, kind, target string) error { hookCalls.Add(1); return nil }
+		t.Cleanup(func() { coreApplyApplyHook = prevHook })
+		before := importSafetySnapshotNow(t, db)
+		got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+		if got != nil || replayErr == nil || replayErr.Code != "DB_ERROR" || !strings.Contains(replayErr.Message, "unable to read the core maintenance setting") || strings.Contains(replayErr.Message, badValue) || strings.Contains(replayErr.Message, "strconv") {
+			t.Fatalf("maintenance read error Reapply = %+v / %+v, want fixed sanitized DB_ERROR", got, replayErr)
+		}
+		if corePtr.IsRunning() || corePtr.GetInstance() != nil || hookCalls.Load() != 0 {
+			t.Fatal("maintenance read error triggered core start/apply")
+		}
+		importSafetyAssertUnchanged(t, "maintenance read error Reapply", before, importSafetySnapshotNow(t, db))
+		importSafetyAssertGuardFree(t, "maintenance read error Reapply")
+	})
+}
+
+func TestImportReapplyColdStartCooldownHelperProcess(t *testing.T) {
+	backend := os.Getenv("SUI_IMPORT_COOLDOWN_BACKEND")
+	if os.Getenv("SUI_IMPORT_COOLDOWN_HELPER") != "1" || backend == "" {
+		t.Skip("subprocess helper")
+	}
+	t.Run(backend, func(t *testing.T) {
+		switch backend {
+		case "sqlite":
+			t.Setenv("SUI_DB_TYPE", "")
+			t.Setenv("SUI_DB_DSN", "")
+			t.Setenv("SUI_DB_FOLDER", t.TempDir())
+		case "postgres":
+			dsn := newTestPostgres(t)
+			t.Setenv("SUI_DB_TYPE", config.DBPostgres)
+			t.Setenv("SUI_DB_DSN", dsn)
+		default:
+			t.Fatalf("unknown cooldown helper backend %q", backend)
+		}
+		importSafetySetLastUpdate(t)
+		prevApply := applyImportCore
+		applyImportCore = nil
+		t.Cleanup(func() { applyImportCore = prevApply })
+		db, inbound, inboundPort := setupProductionApplyCore(t, nil)
+		cfg := &ConfigService{}
+		importSafetyStopCore(t, cfg)
+		res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "COOLDN", "127.0.0.1:1080:u:p"), "admin", "cooldown-helper-key", "panel.example")
+		if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+			t.Fatalf("fixture import = %+v / %+v", res, ierr)
+		}
+		version := res.Core.ApplyVersion
+		state, err := loadCoreApplyStateTx(db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range state.Pending {
+			if state.Pending[i].Version == version {
+				state.Pending[i].Attempts = 1
+				state.Pending[i].LastError = "our failure"
+			}
+		}
+		unrelatedVersion := version + 1
+		state.Version = unrelatedVersion
+		state.Pending = append(state.Pending, coreApplyTask{
+			Version:  unrelatedVersion,
+			Req:      CoreApplyRequest{ReloadConfig: true},
+			Attempts: 2, LastError: "unrelated failure",
+		})
+		setCoreApplyOutcome(&state, version, "failed", 1, "our failure")
+		setCoreApplyOutcome(&state, unrelatedVersion, "failed", 2, "unrelated failure")
+		if err := saveCoreApplyStateTx(db, state); err != nil {
+			t.Fatal(err)
+		}
+		var batch model.ImportBatch
+		if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
+			t.Fatal(err)
+		}
+		stored := *res
+		stored.BatchStatus = "apply_failed"
+		stored.Core = ImportCoreStatus{Status: "failed", Error: "our failure", ApplyVersion: version}
+		encoded, _ := json.Marshal(stored)
+		if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).
+			Updates(map[string]any{"status": "apply_failed", "error": "our failure", "result": string(encoded)}).Error; err != nil {
+			t.Fatal(err)
+		}
+		conflict, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", inboundPort))
+		if err != nil {
+			t.Fatalf("occupy inbound port %d: %v", inboundPort, err)
+		}
+		conflictOpen := true
+		t.Cleanup(func() {
+			if conflictOpen {
+				_ = conflict.Close()
+			}
+		})
+		firstRes, firstErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+		if firstRes != nil || firstErr == nil || firstErr.Code != "CORE_APPLY_FAILED" || strings.Contains(strings.ToLower(firstErr.Message), "address already in use") || strings.Contains(strings.ToLower(firstErr.Message), "bind") {
+			t.Fatalf("first Reapply with real port conflict = %+v / %+v, want sanitized CORE_APPLY_FAILED", firstRes, firstErr)
+		}
+		if corePtr.IsRunning() {
+			t.Fatal("first Reapply left core running despite port conflict")
+		}
+		importSafetyAssertGuardFree(t, "first port-conflict Reapply")
+		stateAfterFail, err := loadCoreApplyStateTx(db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stateAfterFail.Pending[0].Attempts != 1 || stateAfterFail.Pending[0].LastError != "our failure" || stateAfterFail.Pending[1].Attempts != 2 || stateAfterFail.Pending[1].LastError != "unrelated failure" {
+			t.Fatalf("real start failure reset retry budget: %+v", stateAfterFail.Pending)
+		}
+		var batchAfterFail model.ImportBatch
+		if err := db.Where("batch_id = ?", res.BatchID).First(&batchAfterFail).Error; err != nil {
+			t.Fatal(err)
+		}
+		if batchAfterFail.Status == "applied" {
+			t.Fatalf("port-conflict Reapply reported batch applied: %+v", batchAfterFail)
+		}
+		if err := conflict.Close(); err != nil {
+			t.Fatalf("release occupied port: %v", err)
+		}
+		conflictOpen = false
+		// Immediate retry after releasing the port must remain in real cooldown.
+		secondRes, secondErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+		if secondErr != nil || secondRes == nil || secondRes.Core.Status != "skipped" || !strings.Contains(strings.ToLower(secondRes.Core.Reason), "cool") {
+			t.Fatalf("immediate cooldown Reapply = %+v / %+v, want skipped cooldown", secondRes, secondErr)
+		}
+		if corePtr.IsRunning() {
+			t.Fatal("cooldown Reapply started core")
+		}
+		stateAfterCooldown, err := loadCoreApplyStateTx(db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stateAfterCooldown.Pending[0].Attempts != 1 || stateAfterCooldown.Pending[1].Attempts != 2 || stateAfterCooldown.Pending[1].LastError != "unrelated failure" {
+			t.Fatalf("cooldown Reapply reset retry budget: %+v", stateAfterCooldown.Pending)
+		}
+		importSafetyAssertGuardFree(t, "cooldown Reapply")
+		fmt.Fprintf(os.Stderr, "IMPORT_COOLDOWN_BACKEND_MARKER=%s\n", backend)
+	})
+}
+
+func TestImportReapplyColdStartCooldownSubprocessBothBackends(t *testing.T) {
+	if os.Getenv("SUI_IMPORT_COOLDOWN_HELPER") == "1" {
+		t.Skip("inside cooldown helper")
+	}
+	if os.Getenv("SUI_TEST_PG_DSN") == "" {
+		t.Skip("SUI_TEST_PG_DSN required")
+	}
+	for _, backend := range []string{"sqlite", "postgres"} {
+		backend := backend
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestImportReapplyColdStartCooldownHelperProcess$", "-test.v")
+		cmd.Env = append(os.Environ(), "SUI_IMPORT_COOLDOWN_HELPER=1", "SUI_IMPORT_COOLDOWN_BACKEND="+backend)
+		cmd.WaitDelay = 5 * time.Second
+		rawBytes, err := cmd.CombinedOutput()
+		cancel()
+		raw := string(rawBytes)
+		if ctx.Err() == context.DeadlineExceeded {
+			t.Fatalf("cooldown helper subprocess %s timed out/killed\n%s", backend, raw)
+		}
+		if err != nil {
+			t.Fatalf("cooldown helper subprocess %s failed: %v\n%s", backend, err, raw)
+		}
+		marker := "IMPORT_COOLDOWN_BACKEND_MARKER=" + backend
+		passMarker := "--- PASS: TestImportReapplyColdStartCooldownHelperProcess/" + backend
+		if !strings.Contains(raw, marker) || !strings.Contains(raw, passMarker) {
+			t.Fatalf("cooldown helper %s output missing marker %q / %q\n%s", backend, marker, passMarker, raw)
+		}
+		for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
+			t.Log(line)
+		}
 	}
 }
