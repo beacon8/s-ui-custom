@@ -6,6 +6,7 @@ import ru from './ru'
 import vi from './vi'
 import zhcn from './zhcn'
 import zhtw from './zhtw'
+import { i18n } from './index'
 
 // Vue I18n treats @, {, } and | as message syntax. A literal '@' in a
 // placeholder (a proxy URL, for example) makes the message fail to compile at
@@ -25,6 +26,16 @@ function strings(value: unknown, path: string, out: [string, string][]) {
 }
 
 describe('locale messages', () => {
+  it.each([
+    ['en', en], ['zhHans', zhcn], ['zhHant', zhtw], ['fa', fa], ['vi', vi], ['ru', ru],
+  ] as const)('resolves the inbound export preview in %s without fallback', (locale, messages) => {
+    const key = 'in.exportPreview'
+    const title = messages.in.exportPreview
+    expect(title.trim()).not.toBe('')
+    expect(i18n.global.te(key, locale)).toBe(true)
+    expect(i18n.global.t(key, {}, { locale })).toBe(title)
+  })
+
   it('all compile', () => {
     const failures: string[] = []
     for (const [locale, messages] of Object.entries(locales)) {

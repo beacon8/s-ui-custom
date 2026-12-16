@@ -986,6 +986,7 @@ export default {
     disableAddrTls: "移除該線路 TLS 覆寫",
     enableAddrTls: "新增該線路 TLS 覆寫",
     exportTitle: "節點匯出位址",
+    exportPreview: "匯出位址預覽",
     exportHint: "填寫客戶端實際連線的 IP 或網域名稱和連接埠。每行對應一條線路，可新增多個中轉入口。",
     exportAddr: "匯出位址",
     exportPort: "匯出連接埠",

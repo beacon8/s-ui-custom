@@ -988,6 +988,7 @@ export default {
     disableAddrTls: "移除该线路 TLS 覆盖",
     enableAddrTls: "添加该线路 TLS 覆盖",
     exportTitle: "节点导出地址",
+    exportPreview: "导出地址预览",
     exportHint: "填写客户端实际连接的 IP 或域名和端口。每行对应一条线路，可添加多个中转入口。",
     exportAddr: "导出地址",
     exportPort: "导出端口",

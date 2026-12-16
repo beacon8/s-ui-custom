@@ -718,6 +718,7 @@ export default {
     remark: "Ghi chú",
     mdOption: "Tùy chọn xuất",
     exportTitle: "Địa chỉ xuất nút",
+    exportPreview: "Xem trước địa chỉ xuất",
     exportHint: "Nhập IP hoặc tên miền và cổng mà ứng dụng khách thực tế kết nối. Mỗi dòng là một tuyến, có thể thêm nhiều điểm trung chuyển.",
     exportAddr: "Địa chỉ xuất",
     exportPort: "Cổng xuất",
