@@ -1229,3 +1229,29 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 - 本修复仅让 reset 边界与 per-accounting op 两把锁在等待时响应 context；`Sample`/`Settle`/对账/清理入口保持原先无上下文阻塞与持久化语义；Unix flock 仍是非阻塞单次尝试（冲突即 `ErrTrafficSpoolLocked`，不重试/不可取消）；文件系统 IO、核心停止、数据库事务本身不宣称硬 deadline，DB commit 未知仍可能保留 pending 由重试证明，绝不改成未写错误；未解决 UDP 末计数，不改生产消费者/调度接线。
 - 取消与锁释放同时到达时由 LockContext 取得 token 后释放并返回 ctx 错误；调用方取得锁后的紧邻 DB/调用 ctx 检查仍保留（final 显式检查、runBoundary 在 op 锁后检查 DB ctx），避免锁后到采样/DB 之间的窗口继续操作。合法 `context.Context` 应满足 Done 关闭时 Err 非 nil；异常 context 会保守返回 `context.Canceled`。
 - 真实验证只覆盖上述定向双库场景；未做全包/容量/前端/Linux/跨进程锁竞争或进程强杀；旧测试虽保持未改仍通过，但未重跑所有历史 06C2/06B 测试；PG17 私有集群已停止，证据日志在 ignored `tmp/06c2-lock/logs`（含原红、编译失败日志、最终绿、构建/diff/停止日志）。
+
+## 28. 06C2 锁等待取消复核收尾：父进程脱敏与后端口径逐项核验
+
+### 28.1 起点与写区
+
+- 起点：`de18fd41b8e8a1d54cec97c218dfba3faa5f071a`（干净工作树，分支 `beacon8/sui100k-accounting`），无合并/其他 SHA。仅改 `service/traffic_accounting.go`（`LockContext` 内部）、`service/traffic_accounting_cycle.go`（过期等待注释）、`service/traffic_accounting_lock_test.go`、本文件；未改旧测试/旧断言、其他模块、生产消费者、schema、spool/DB 语义。旧红 `tmp/06c2-lock/logs/red-final-wait.log`、旧最终日志 `final-lock-wait.log`、编译失败日志等全部保留未改。
+
+### 28.2 生产收口
+
+- `trafficMutex.LockContext` 去掉两处 `Err()==nil` 时凭空推断 `context.Canceled` 的 fallback：`ctx.Done()` 已关闭时标准 `context.Context` 保证 `Err()` 非 nil，直接返回真实 `ctx.Err()`（Canceled 或 DeadlineExceeded）。`ctx==nil` 分支复用 `m.Lock()`，拿 token 与取消同时到达后通过 `m.Unlock()` 释放已得 token（复用原方法，不直接操作释放细节），仍保持取得 token 后的 Done 复核；无 goroutine、轮询、sleep、新依赖或并行锁。
+- `RunTrafficFinalSettlement` 的过期注释更新：reset 边界与 per-accounting op 互斥等待现经 `LockContext` 响应 ctx；spool flock 仍是 **非阻塞 `LOCK_NB`**（冲突立即返回 `ErrTrafficSpoolLocked`，不等待、不重试）；DB 操作使用 `db.WithContext(ctx)`，但不宣称文件系统 IO/不可取消数据库工作有硬 deadline。原 Sample/Settle/对账无上下文阻塞语义、DB commit 未知 `ErrTrafficCommitUncertain`、旧 Err 屏障含义及锁序均未改。
+
+### 28.3 父进程失败输出脱敏、逐场景后端标记与受控核验
+
+- `trafficLockRunIsolated` 不再把 `CombinedOutput`/`out`/原始 `waitErr` 打印到 `t.Fatalf`，也不把子进程完整输出写入任何文件；失败仅输出安全摘要：`test` 名、`timeout` 布尔、安全提取的 `exit_code`（`*exec.ExitError.ExitCode()`，其它错误为 -1）、`output_bytes`、受控 marker 及每 marker 的 `{sqlite,postgres,unexpected}` 计数（不包含原始输出/原错误/未识别 backend token/SQL/DSN）。
+- 成功也不再只数总数：`trafficLockVerifyChildOutput` 逐个期望 marker 校验每个场景在 SQLite 与 PostgreSQL 各有且恰有一次成功标记（PG DSN 配置时 `postgres=1`；未配置时仅要求 `sqlite=1` 且 `postgres=0`），并拒绝重复同后端、缺失 marker、任意 `unexpected>0` 及未知 `TRAFFIC_LOCK_* backend=` 标记行；父进程成功日志只保留安全字段与每 marker 逐后端计数（`marker_counts=[...{sqlite=1,postgres=1,unexpected=0}]`）。
+- 受控自检（在 `TestTrafficAccountingLockWaitCancelFinalDualBackend` 父进程 `controlled_output_checks` 子测试中，无需大型夹具/DB）：合格双后端样本通过、仅 sqlite 样本在非 PG 模式通过；缺失 postgres、重复 sqlite 冒充双后端、缺失 marker、未知 backend（附带敏感 sentinel 字符串）全部被拒绝且错误/摘要不回显 sentinel 或 SQL；超时/失败摘要仅含固定计数与 `exit_code=-1` 等安全字段，回显敏感 sentinel 检查通过。子进程硬超时（120s `CommandContext`）与清理不齐 `os.Exit(9)` 语义保持不变。
+- 测试 context 去重：原 `trafficLockControlledContext` 与 `trafficLockDoneBarrierContext` 合并为单一 `trafficLockControlledContext`（`barrierAt` 为 0 时供 final 受控注入 Canceled/DeadlineExceeded，1/3 时在 cycle/reset boundary 的 `LockContext` `Done()` 边界阻塞同步），复用同一 cancel/Err/Deadline/Value/done 状态，不新增抽象类型；final/cycle/reset 原红与业务断言、锁状态/无副作用/重试守恒检查均不变。
+
+### 28.4 单次定点验证与边界
+
+- 唯一正式命令（`umask 077`；私有 PG17 17.10 UTF8/C ignored `tmp/07b-pg17` 仅 Unix socket、`listen_addresses=''` 禁 TCP，预检 `fsync=on|synchronous_commit=on|full_page_writes=on`，跑后已 `pg_ctl stop`；无现场/2095/公网/面板/真实凭据/其他树/其他智能体/main/版本/推送发布）：
+  `go test -race -count=1 -v ./service -run '^(TestTrafficAccountingLockWaitCancel(Final|Operations)DualBackend|TestTrafficAccountingTrafficMutex|TestTrafficAccountingFinalSettlementCancelWhile(ResetLockWait|OpMuWait)BothBackends|TestTrafficAccountingFinalSettlementDBCancelRetryBothBackends)$' -timeout 180s`
+  → 全部 PASS，`ok github.com/alireza0/s-ui/service 14.954s`，无 DATA RACE（`tmp/06c2-lock/logs/final-lock-wait-r2.log`）。覆盖：两个新 LockWait 子进程测试（final reset/op 与 cycle/reset boundary reset/op）、`TestTrafficAccountingTrafficMutex`、受控父输出校验、旧 `TestTrafficAccountingFinalSettlementCancelWhileResetLockWaitBothBackends`/`CancelWhileOpMuWaitBothBackends`、`TestTrafficAccountingFinalSettlementDBCancelRetryBothBackends`。
+- 安全日志证据：`TRAFFIC_LOCK_OUTPUT_CHECKS good_both_pass=true ... duplicate_sqlite_rejected=true missing_marker_rejected=true unexpected_backend_rejected=true sentinel_not_echoed=true timeout_summary_safe=true`；`TRAFFIC_LOCK_SUBPROCESS ... marker_counts=[TRAFFIC_LOCK_FINAL_RESET{sqlite=1,postgres=1,unexpected=0},TRAFFIC_LOCK_FINAL_OP{sqlite=1,postgres=1,unexpected=0}] exit_success=true`；operations 四个 marker 均 `sqlite=1,postgres=1,unexpected=0`；旧两条 final CancelWhile 双库 PASS、DBCancelRetry 双库仍 `before_commit_uncertain=true pending_preserved=true usage=3/4 history=3/4 ... no_retire=true`。`go build ./...` rc=0（既有 ld warning）、`git diff --check` rc=0（`final-build-r2.log`、`final-diff-check-r2.log`）；PG 停止日志 `pg-stop-r2.log`。
+- 边界：本轮仅收口测试输出脱敏/后端口径核验、LockContext fallback 清理与过期注释；不重跑整包/容量/其他模块/07B；旧子进程 helper（final CancelWhile 既有测试）仍保留其原有日志行为，不阻断本轮所述新 `trafficLockRunIsolated` 脱敏；`LockContext` 依赖合法 context 在 Done 关闭时 Err 非 nil 的标准契约；flock 仍非阻塞 `LOCK_NB`，不宣称文件系统/不可取消 DB 工作硬 deadline；原红日志与旧断言保留。
