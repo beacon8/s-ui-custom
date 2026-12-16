@@ -230,7 +230,7 @@ describe('/basics bounded reads', () => {
     wrapper = undefined
     replies[5](dns(['late-after-unmount']))
     await flushPromises()
-    expect(child.basicsResolverOptions.options.map((item: { value: string }) => item.value)).toEqual(['old-dns'])
+    expect(child.resolverOptions.options.map((item: { value: string }) => item.value)).toEqual(['old-dns'])
     noFullReads()
   })
 })
