@@ -148,6 +148,8 @@ export default {
     edit: "Edit",
     del: "Delete",
     clone: "Clone",
+    moveUp: "Move up",
+    moveDown: "Move down",
     test: "Test",
     testAll: "Test all",
     save: "Save",
