@@ -84,10 +84,10 @@ func (s *ConfigService) GetConfig(data string) (*[]byte, error) {
 		return nil, tx.Error
 	}
 	defer finishSnapshotRead(tx)
-	return s.getConfigFromDB(tx, data)
+	return s.getConfigFromDB(tx, data, nil)
 }
 
-func (s *ConfigService) getConfigFromDB(db *gorm.DB, data string) (*[]byte, error) {
+func (s *ConfigService) getConfigFromDB(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner) (*[]byte, error) {
 	var err error
 	if len(data) == 0 {
 		data, err = readBaseConfigFromDB(db)
@@ -101,7 +101,7 @@ func (s *ConfigService) getConfigFromDB(db *gorm.DB, data string) (*[]byte, erro
 		return nil, err
 	}
 
-	singboxConfig.Inbounds, err = s.InboundService.GetAllConfig(db)
+	singboxConfig.Inbounds, err = s.InboundService.getAllConfig(db, owners)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +293,7 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	}
 	clearCoreApplyReceipts()
 	publishStartSnapshot(snapshot)
-	if err = corePtr.Start(snapshot.RawConfig); err != nil {
+	if err = corePtr.StartWithProxyAuthOwners(snapshot.RawConfig, snapshot.ProxyAuthOwners); err != nil {
 		failMu.Lock()
 		lastStartFailTime = time.Now()
 		failMu.Unlock()
@@ -390,7 +390,7 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 		clearCoreApplyReceipts()
 	}
 	publishStartSnapshot(snapshot)
-	if err := corePtr.Start(snapshot.RawConfig); err != nil {
+	if err := corePtr.StartWithProxyAuthOwners(snapshot.RawConfig, snapshot.ProxyAuthOwners); err != nil {
 		logger.Error("restart sing-box err (start):", err.Error())
 		return err
 	}

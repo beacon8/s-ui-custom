@@ -1395,14 +1395,15 @@ func loadIPOptionsTx(tx *gorm.DB) (int, int, bool) {
 }
 
 type preparedInbound struct {
-	ID         uint
-	Tag        string
-	Enabled    bool
-	Config     []byte
-	KeepNames  map[string]struct{}
-	Upsert     bool
-	Restart    bool
-	NeedsUsers bool
+	ID              uint
+	Tag             string
+	Enabled         bool
+	Config          []byte
+	KeepNames       map[string]struct{}
+	Upsert          bool
+	Restart         bool
+	NeedsUsers      bool
+	ProxyAuthOwners []core.ProxyAuthOwner
 }
 
 type preparedResource struct {
@@ -1419,6 +1420,7 @@ type corePreparedApply struct {
 	DeleteIntentVersions map[string]uint64
 	UpsertEntityIDByTag  map[string]uint
 	Identities           map[string]uint64
+	ProxyAuthOwners      map[string][]core.ProxyAuthOwner
 	Inbounds             []preparedInbound
 	Outbounds            []preparedResource
 	Endpoints            []preparedResource
@@ -1487,7 +1489,8 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 		}
 	}
 	if req.ReloadConfig {
-		raw, err := (&ConfigService{}).getConfigFromDB(tx, "")
+		prepared.ProxyAuthOwners = make(map[string][]core.ProxyAuthOwner)
+		raw, err := (&ConfigService{}).getConfigFromDB(tx, "", prepared.ProxyAuthOwners)
 		if err != nil {
 			return prepared, err
 		}
@@ -1537,7 +1540,7 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 			item.Restart = restartSet[id]
 			item.NeedsUsers = userSet[id]
 			if row.Enable {
-				rendered, err := (&InboundService{}).renderInboundConfig(tx, row)
+				rendered, err := (&InboundService{}).renderInboundConfig(tx, row, &item.ProxyAuthOwners)
 				if err != nil {
 					return prepared, err
 				}
@@ -1647,7 +1650,7 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 	}
 	vc := validationCore()
 	if req.ReloadConfig {
-		raw, err := (&ConfigService{}).getConfigFromDB(tx, "")
+		raw, err := (&ConfigService{}).getConfigFromDB(tx, "", nil)
 		if err != nil {
 			if storageFailure := coreApplyStorageFailureOf(err); storageFailure != nil {
 				return storageFailure
@@ -1671,7 +1674,7 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 			if !row.Enable {
 				continue
 			}
-			config, err := (&InboundService{}).renderInboundConfig(tx, row)
+			config, err := (&InboundService{}).renderInboundConfig(tx, row, nil)
 			if err != nil {
 				if storageFailure := coreApplyStorageFailureOf(err); storageFailure != nil {
 					return storageFailure
@@ -2393,7 +2396,7 @@ func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uin
 				errs = append(errs, err)
 				continue
 			}
-			if err := corePtr.AddInbound(item.Config); err != nil {
+			if err := corePtr.AddInboundWithProxyAuthOwners(item.Config, item.ProxyAuthOwners); err != nil {
 				errs = append(errs, err)
 				continue
 			}
@@ -2456,7 +2459,7 @@ func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uin
 				errs = append(errs, err)
 				continue
 			}
-			if err := corePtr.AddInbound(item.Config); err != nil {
+			if err := corePtr.AddInboundWithProxyAuthOwners(item.Config, item.ProxyAuthOwners); err != nil {
 				errs = append(errs, err)
 				continue
 			}
@@ -2481,7 +2484,7 @@ func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uin
 			errs = append(errs, err)
 			continue
 		}
-		if err := corePtr.AddInbound(item.Config); err != nil {
+		if err := corePtr.AddInboundWithProxyAuthOwners(item.Config, item.ProxyAuthOwners); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -2521,7 +2524,7 @@ func applyDeferredFreshInboundAddsLocked(version uint64, deferred []preparedInbo
 			errs = append(errs, err)
 			continue
 		}
-		if err := corePtr.AddInbound(item.Config); err != nil {
+		if err := corePtr.AddInboundWithProxyAuthOwners(item.Config, item.ProxyAuthOwners); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -2734,7 +2737,7 @@ func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, 
 		if addFault := coreApplyFault(version, "inbound_add", item.Tag); addFault != nil {
 			return addFault
 		}
-		if addErr := corePtr.AddInbound(item.Config); addErr != nil {
+		if addErr := corePtr.AddInboundWithProxyAuthOwners(item.Config, item.ProxyAuthOwners); addErr != nil {
 			return fmt.Errorf("inbound %s rebuild failed: %w", item.Tag, addErr)
 		}
 		closeStaleInboundUsers(item.Tag, item.KeepNames)
@@ -2764,7 +2767,7 @@ func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, 
 	if addFault := coreApplyFault(version, "inbound_add", item.Tag); addFault != nil {
 		return addFault
 	}
-	if addErr := corePtr.AddInbound(item.Config); addErr != nil {
+	if addErr := corePtr.AddInboundWithProxyAuthOwners(item.Config, item.ProxyAuthOwners); addErr != nil {
 		// Keep the listener down: revoked/old credentials must not silently
 		// keep working while the task is marked failed for retry.
 		if box != nil && box.SessionTracker() != nil {
@@ -2808,7 +2811,7 @@ func restartCoreFromPrepared(prepared *corePreparedApply) error {
 	corePtr.SetUserIPLimits(prepared.IPLimits)
 	corePtr.SetIPOptions(prepared.IPv4Prefix, prepared.IPv6Prefix, prepared.DryRun)
 	corePtr.SetProxyProtocolPolicies(prepared.Policies)
-	if err := corePtr.Start(prepared.FullConfig); err != nil {
+	if err := corePtr.StartWithProxyAuthOwners(prepared.FullConfig, prepared.ProxyAuthOwners); err != nil {
 		return err
 	}
 	return nil
@@ -2961,16 +2964,17 @@ func recordCoreApplyFailureWithReconcile(version uint64, summary string, reconci
 // returned version is used to mark committed pending applies as satisfied
 // after a successful start/restart.
 type coreStartSnapshot struct {
-	Version    uint64
-	RawConfig  []byte
-	Identities map[string]uint64
-	Limits     map[string]int
-	Rates      map[string]core.UserRate
-	IPLimits   map[string]int
-	IPv4Prefix int
-	IPv6Prefix int
-	DryRun     bool
-	Policies   map[uint16]core.ProxyProtocolConfig
+	Version         uint64
+	RawConfig       []byte
+	Identities      map[string]uint64
+	ProxyAuthOwners map[string][]core.ProxyAuthOwner
+	Limits          map[string]int
+	Rates           map[string]core.UserRate
+	IPLimits        map[string]int
+	IPv4Prefix      int
+	IPv6Prefix      int
+	DryRun          bool
+	Policies        map[uint16]core.ProxyProtocolConfig
 }
 
 func loadStartSnapshot(baseOverride string) (*coreStartSnapshot, error) {
@@ -2987,7 +2991,8 @@ func loadStartSnapshot(baseOverride string) (*coreStartSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := (&ConfigService{}).getConfigFromDB(tx, baseOverride)
+	owners := make(map[string][]core.ProxyAuthOwner)
+	raw, err := (&ConfigService{}).getConfigFromDB(tx, baseOverride, owners)
 	if err != nil {
 		return nil, err
 	}
@@ -3013,16 +3018,17 @@ func loadStartSnapshot(baseOverride string) (*coreStartSnapshot, error) {
 		return nil, err
 	}
 	return &coreStartSnapshot{
-		Version:    state.Version,
-		RawConfig:  append([]byte(nil), (*raw)...),
-		Identities: identities,
-		Limits:     limits,
-		Rates:      rates,
-		IPLimits:   ipLimits,
-		IPv4Prefix: ipv4,
-		IPv6Prefix: ipv6,
-		DryRun:     dry,
-		Policies:   policies,
+		Version:         state.Version,
+		RawConfig:       append([]byte(nil), (*raw)...),
+		Identities:      identities,
+		ProxyAuthOwners: owners,
+		Limits:          limits,
+		Rates:           rates,
+		IPLimits:        ipLimits,
+		IPv4Prefix:      ipv4,
+		IPv6Prefix:      ipv6,
+		DryRun:          dry,
+		Policies:        policies,
 	}, nil
 }
 

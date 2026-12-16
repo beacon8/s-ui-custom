@@ -71,6 +71,7 @@ type Options struct {
 	Context                    context.Context
 	PlatformLogWriter          log.PlatformWriter
 	NetworkNamespaceHolderArgs []string
+	proxyAuthOwners            map[string][]ProxyAuthOwner
 }
 
 func Context(
@@ -330,7 +331,7 @@ func NewBox(options Options) (*Box, error) {
 		}
 		err = inboundManager.Create(
 			ctx,
-			router,
+			proxyAuthConstructorRouter(router, inboundOptions.Type, options.proxyAuthOwners[tag]),
 			logFactory.NewLogger(F.ToString("inbound/", inboundOptions.Type, "[", tag, "]")),
 			tag,
 			inboundOptions.Type,
