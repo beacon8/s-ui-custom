@@ -2165,6 +2165,32 @@ BEGIN SELECT RAISE(ABORT, 'injected later chunk failure'); END`, action, markerN
 	return func() { _ = db.Exec(`DROP TRIGGER IF EXISTS client_txn_fail_later`).Error }
 }
 
+func clientTxnInstallUsageUpdateSkipTrigger(t *testing.T, db *gorm.DB, clientID uint) func() {
+	t.Helper()
+	if db.Dialector.Name() == "postgres" {
+		if err := db.Exec(fmt.Sprintf(`CREATE OR REPLACE FUNCTION client_txn_usage_skip_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.client_id = %d THEN
+    RETURN NULL;
+  END IF;
+  RETURN NEW;
+END $$`, clientID)).Error; err != nil {
+			t.Fatalf("create usage skip function failed")
+		}
+		if err := db.Exec(`CREATE TRIGGER client_txn_usage_skip BEFORE UPDATE ON client_usage FOR EACH ROW EXECUTE FUNCTION client_txn_usage_skip_fn()`).Error; err != nil {
+			t.Fatalf("create usage skip trigger failed")
+		}
+		return func() {
+			_ = db.Exec(`DROP TRIGGER IF EXISTS client_txn_usage_skip ON client_usage`).Error
+			_ = db.Exec(`DROP FUNCTION IF EXISTS client_txn_usage_skip_fn()`).Error
+		}
+	}
+	if err := db.Exec(fmt.Sprintf(`CREATE TRIGGER client_txn_usage_skip BEFORE UPDATE ON client_usage WHEN OLD.client_id = %d BEGIN SELECT RAISE(IGNORE); END`, clientID)).Error; err != nil {
+		t.Fatalf("create sqlite usage skip trigger failed")
+	}
+	return func() { _ = db.Exec(`DROP TRIGGER IF EXISTS client_txn_usage_skip`).Error }
+}
+
 func clientTxnAssertAuditBatchBounds(t *testing.T, events []clientTxnSQLEvent, expectedEvents, expectedRows int) {
 	t.Helper()
 	auditEvents := 0
@@ -2474,9 +2500,84 @@ func clientTxnRunScaleFailure(t *testing.T, db *gorm.DB, failAction string) {
 	}
 }
 
+func clientTxnRunScaleUsageResetLaterChunk(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	const count = 501
+	prevLast := LastUpdate
+	t.Cleanup(func() { LastUpdate = prevLast })
+	fixture := clientTxnSeedScaleFixture(t, db, count, "", -1)
+	cleanupTrigger := clientTxnInstallUsageUpdateSkipTrigger(t, db, fixture.clientIDs[450])
+	defer cleanupTrigger()
+	rec, err := installClientTxnSQLRecorder(db)
+	if err != nil {
+		t.Fatalf("install sql recorder failed")
+	}
+	defer rec.remove()
+	LastUpdate = 0
+	ids, err := (&ClientService{}).DepleteClients()
+	if err == nil {
+		t.Errorf("later client_usage chunk skip was not returned")
+	} else {
+		var ce *ClientResourceError
+		if !errors.As(err, &ce) || ce.Code != "DB_ERROR" {
+			t.Errorf("later client_usage chunk skip expected safe DB_ERROR")
+		}
+		if strings.Contains(err.Error(), "SELECT") || strings.Contains(err.Error(), "UPDATE") || strings.Contains(err.Error(), "postgres://") || strings.Contains(err.Error(), "RAISE") {
+			t.Errorf("later client_usage chunk skip leaked raw internal text")
+		}
+	}
+	if len(ids) != 0 {
+		t.Errorf("later client_usage chunk skip returned inbound ids=%d", len(ids))
+	}
+	if LastUpdate != 0 {
+		t.Errorf("later client_usage chunk skip published LastUpdate")
+	}
+	events := rec.snapshot()
+	sawFirstChunk := false
+	sawShortSecondChunk := false
+	for _, ev := range events {
+		if ev.Kind != "client_usage" || ev.Op != "update" {
+			continue
+		}
+		if ev.RowsAffected == 400 {
+			sawFirstChunk = true
+		}
+		if ev.RowsAffected == 100 {
+			sawShortSecondChunk = true
+		}
+	}
+	if !sawFirstChunk || !sawShortSecondChunk {
+		t.Errorf("expected local first chunk 400 and short second chunk 100 usage updates first=%v second=%v", sawFirstChunk, sawShortSecondChunk)
+	}
+	var clientCount int64
+	if err := db.Model(&model.Client{}).Where("id IN ? AND (enable = ? OR next_reset <> ?)", fixture.clientIDs, true, fixture.dt-1000).Count(&clientCount).Error; err != nil {
+		t.Fatalf("count rolled back clients failed")
+	}
+	if clientCount != 0 {
+		t.Errorf("later client_usage chunk skip left %d clients changed", clientCount)
+	}
+	usageRows, err := database.LoadClientUsage(db, fixture.clientIDs)
+	if err != nil {
+		t.Fatalf("reload rolled back usage failed")
+	}
+	for _, id := range fixture.clientIDs {
+		u := usageRows[id]
+		if u.Cycle != 0 || u.BaseUp != 0 || u.BaseDown != 0 {
+			t.Errorf("later client_usage chunk skip left usage changed cycle=%d", u.Cycle)
+			break
+		}
+	}
+	if audits := clientTxnAudits(t, db, "reset"); len(audits) != 0 {
+		t.Errorf("later client_usage chunk skip left reset audits=%d", len(audits))
+	}
+	if audits := clientTxnAudits(t, db, "disable"); len(audits) != 0 {
+		t.Errorf("later client_usage chunk skip left disable audits=%d", len(audits))
+	}
+}
+
 func TestClientDepletionBatchFailureRollbackDualBackend(t *testing.T) {
 	runClientTxnIsolated(t, "TestClientDepletionBatchFailureRollbackDualBackend", false,
-		clientTxnDualExpectations("reset_audit_later_chunk", "disable_audit_later_chunk"), nil,
+		clientTxnDualExpectations("reset_audit_later_chunk", "disable_audit_later_chunk", "usage_reset_later_chunk"), nil,
 		func(t *testing.T) {
 			t.Run("reset_audit_later_chunk", func(t *testing.T) {
 				withClientTxnDualDB(t, "reset_audit_later_chunk", func(t *testing.T, db *gorm.DB) {
@@ -2486,6 +2587,11 @@ func TestClientDepletionBatchFailureRollbackDualBackend(t *testing.T) {
 			t.Run("disable_audit_later_chunk", func(t *testing.T) {
 				withClientTxnDualDB(t, "disable_audit_later_chunk", func(t *testing.T, db *gorm.DB) {
 					clientTxnRunScaleFailure(t, db, "disable")
+				})
+			})
+			t.Run("usage_reset_later_chunk", func(t *testing.T) {
+				withClientTxnDualDB(t, "usage_reset_later_chunk", func(t *testing.T, db *gorm.DB) {
+					clientTxnRunScaleUsageResetLaterChunk(t, db)
 				})
 			})
 		})
@@ -2606,6 +2712,147 @@ func TestClientDepletionSQLiteSilentWriteGuards(t *testing.T) {
 			t.Run("deplete_audit_insert_raise_ignore", func(t *testing.T) {
 				clientTxnRunBackendScenario(t, "deplete_audit_insert_raise_ignore", config.DBSQLite, func(t *testing.T) {
 					clientTxnRunSilentWriteCase(t, "deplete", "audit_insert")
+				})
+			})
+		})
+}
+
+func clientTxnAssertSafeUsageResetError(t *testing.T, err error, label string) {
+	t.Helper()
+	if err == nil {
+		t.Errorf("%s was accepted without error", label)
+		return
+	}
+	var ce *ClientResourceError
+	if !errors.As(err, &ce) || ce.Code != "DB_ERROR" {
+		t.Errorf("%s expected safe DB_ERROR", label)
+	}
+	if strings.Contains(err.Error(), "SELECT") || strings.Contains(err.Error(), "UPDATE") || strings.Contains(err.Error(), "postgres://") || strings.Contains(err.Error(), "RAISE") {
+		t.Errorf("%s leaked raw internal text", label)
+	}
+}
+
+func TestClientDepletionUsageResetAffectedDualBackend(t *testing.T) {
+	scenarios := []string{"reset_usage_skip_rejected", "deplete_usage_skip_rejected", "reset_missing_usage_backfilled"}
+	runClientTxnIsolated(t, "TestClientDepletionUsageResetAffectedDualBackend", false,
+		clientTxnDualExpectations(scenarios...), nil, func(t *testing.T) {
+			t.Run("reset_usage_skip_rejected", func(t *testing.T) {
+				withClientTxnDualDB(t, "reset_usage_skip_rejected", func(t *testing.T, db *gorm.DB) {
+					prevLast := LastUpdate
+					t.Cleanup(func() { LastUpdate = prevLast })
+					const dt = int64(1_700_000_000)
+					clientTxnSeedInbound(t, db, 7)
+					c := clientTxnSeedClient(t, db, &model.Client{
+						Name: "usage-skip-reset", Enable: false, AutoReset: true, ResetDays: 5,
+						NextReset: dt - 10, Inbounds: json.RawMessage(`[7]`),
+					})
+					if err := db.Create(&model.ClientInbound{ClientId: c.Id, InboundId: 7, Position: 0}).Error; err != nil {
+						t.Fatalf("seed inbound relation failed")
+					}
+					if err := db.Create(&model.ClientUsage{ClientId: c.Id, TotalUp: 300, TotalDown: 200, BaseUp: 0, BaseDown: 0, Cycle: 0}).Error; err != nil {
+						t.Fatalf("seed usage failed")
+					}
+					cleanupTrigger := clientTxnInstallUsageUpdateSkipTrigger(t, db, c.Id)
+					defer cleanupTrigger()
+					LastUpdate = 0
+					ids, err := (&ClientService{}).ResetClients(db, dt)
+					clientTxnAssertSafeUsageResetError(t, err, "ResetClients skipped client_usage update")
+					if len(ids) != 0 {
+						t.Errorf("ResetClients skipped usage returned inbound ids=%d", len(ids))
+					}
+					if LastUpdate != 0 {
+						t.Errorf("ResetClients skipped usage published LastUpdate")
+					}
+					got := clientTxnReload(t, db, c.Id)
+					if got.Enable || got.NextReset != dt-10 {
+						t.Errorf("ResetClients skipped usage left client committed")
+					}
+					if u := clientTxnUsage(t, db, c.Id); u.Cycle != 0 || u.BaseUp != 0 || u.BaseDown != 0 {
+						t.Errorf("ResetClients skipped usage left usage changed cycle=%d", u.Cycle)
+					}
+					if audits := clientTxnAudits(t, db, "reset"); len(audits) != 0 {
+						t.Errorf("ResetClients skipped usage left reset audits=%d", len(audits))
+					}
+				})
+			})
+			t.Run("deplete_usage_skip_rejected", func(t *testing.T) {
+				withClientTxnDualDB(t, "deplete_usage_skip_rejected", func(t *testing.T, db *gorm.DB) {
+					prevLast := LastUpdate
+					t.Cleanup(func() { LastUpdate = prevLast })
+					dt := time.Now().Unix()
+					clientTxnSeedInbound(t, db, 7)
+					c := clientTxnSeedClient(t, db, &model.Client{
+						Name: "usage-skip-deplete", Enable: false, AutoReset: true, ResetDays: 5,
+						NextReset: dt - 10, Expiry: 1, Inbounds: json.RawMessage(`[7]`),
+					})
+					if err := db.Create(&model.ClientInbound{ClientId: c.Id, InboundId: 7, Position: 0}).Error; err != nil {
+						t.Fatalf("seed deplete inbound failed")
+					}
+					if err := db.Create(&model.ClientUsage{ClientId: c.Id, TotalUp: 300, TotalDown: 200, BaseUp: 0, BaseDown: 0, Cycle: 0}).Error; err != nil {
+						t.Fatalf("seed deplete usage failed")
+					}
+					cleanupTrigger := clientTxnInstallUsageUpdateSkipTrigger(t, db, c.Id)
+					defer cleanupTrigger()
+					LastUpdate = 0
+					ids, err := (&ClientService{}).DepleteClients()
+					clientTxnAssertSafeUsageResetError(t, err, "DepleteClients skipped client_usage update")
+					if len(ids) != 0 {
+						t.Errorf("DepleteClients skipped usage returned inbound ids=%d", len(ids))
+					}
+					if LastUpdate != 0 {
+						t.Errorf("DepleteClients skipped usage published LastUpdate")
+					}
+					got := clientTxnReload(t, db, c.Id)
+					if got.Enable || got.NextReset != dt-10 || got.Expiry != 1 {
+						t.Errorf("DepleteClients skipped usage left client committed")
+					}
+					if u := clientTxnUsage(t, db, c.Id); u.Cycle != 0 || u.BaseUp != 0 || u.BaseDown != 0 {
+						t.Errorf("DepleteClients skipped usage left usage changed cycle=%d", u.Cycle)
+					}
+					if audits := clientTxnAudits(t, db, "reset"); len(audits) != 0 {
+						t.Errorf("DepleteClients skipped usage left reset audits=%d", len(audits))
+					}
+					if audits := clientTxnAudits(t, db, "disable"); len(audits) != 0 {
+						t.Errorf("DepleteClients skipped usage left disable audits=%d", len(audits))
+					}
+				})
+			})
+			t.Run("reset_missing_usage_backfilled", func(t *testing.T) {
+				withClientTxnDualDB(t, "reset_missing_usage_backfilled", func(t *testing.T, db *gorm.DB) {
+					prevLast := LastUpdate
+					t.Cleanup(func() { LastUpdate = prevLast })
+					const dt = int64(1_700_000_000)
+					clientTxnSeedInbound(t, db, 7)
+					c := clientTxnSeedClient(t, db, &model.Client{
+						Name: "missing-usage-reset", Enable: false, AutoReset: true, ResetDays: 5,
+						NextReset: dt - 10, Inbounds: json.RawMessage(`[7]`),
+						Up: 30, Down: 40, TotalUp: 70, TotalDown: 80, OnlineAt: 1700000000,
+					})
+					if err := db.Create(&model.ClientInbound{ClientId: c.Id, InboundId: 7, Position: 0}).Error; err != nil {
+						t.Fatalf("seed missing usage inbound failed")
+					}
+					LastUpdate = 0
+					ids, err := (&ClientService{}).ResetClients(db, dt)
+					if err != nil {
+						t.Errorf("ResetClients missing usage backfill failed")
+					}
+					if LastUpdate != dt {
+						t.Errorf("ResetClients missing usage LastUpdate=%d want %d", LastUpdate, dt)
+					}
+					if len(ids) != 1 || ids[0] != 7 {
+						t.Errorf("ResetClients missing usage inbound ids=%d want 1", len(ids))
+					}
+					got := clientTxnReload(t, db, c.Id)
+					if !got.Enable || got.NextReset != dt+5*86400 {
+						t.Errorf("ResetClients missing usage client not reset")
+					}
+					u := clientTxnUsage(t, db, c.Id)
+					if u.TotalUp != 100 || u.TotalDown != 120 || u.BaseUp != 100 || u.BaseDown != 120 || u.Cycle != 1 || u.OnlineAt != 1700000000 {
+						t.Errorf("ResetClients missing usage backfill wrong total/base/cycle/online")
+					}
+					if audits := clientTxnAudits(t, db, "reset"); len(audits) != 1 {
+						t.Errorf("ResetClients missing usage audits=%d want 1", len(audits))
+					}
 				})
 			})
 		})
