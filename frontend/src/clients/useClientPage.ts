@@ -310,9 +310,17 @@ export function useClientPage() {
         counts.expiring = data.counts?.expiring ?? 0
         counts.quota = data.counts?.quota ?? 0
         sampledAt.value = data.sampledAt ?? 0
+        // A page carries its own snapshot time; never let a previous page's
+        // runtime sampledAt label this page's rows.
+        runtimeSampledAt.value = data.sampledAt ?? 0
         nextCursor.value = data.nextCursor ?? ''
         error.value = ''
         errorCode.value = ''
+        // Invalidate any runtime request belonging to the previous page so
+        // its late success/failure cannot apply here. The in-flight slot is
+        // owned by the real request and released only in its finally; a new
+        // poll starts on the next regular tick after that request settles.
+        runtimeSeq++
         dataVersion++
         return { ok: true, data }
       }
@@ -330,50 +338,95 @@ export function useClientPage() {
     return loadPage()
   }
 
+  function runtimeUnavailableDetail(): ClientErrorDetail {
+    // Fixed local safe code/message only; never forward server error text,
+    // request/response details or credentials.
+    return {
+      code: 'RUNTIME_UNAVAILABLE',
+      message: i18n.global.t('client.runtimeUnavailable'),
+      ids: [],
+      fields: [],
+      raw: null,
+    }
+  }
+
+  function isCurrentRuntimeRequest(seq: number, version: number): boolean {
+    return !destroyed && seq === runtimeSeq && version === dataVersion
+  }
+
+  function markRuntimeUnavailable(): void {
+    // Keep rows, usage, timestamps, selection/edits/filters untouched; only
+    // the authoritative per-page runtime becomes unavailable.
+    items.value = items.value.map(row => ({ ...row, runtime: null }))
+    runtimeSampledAt.value = 0
+  }
+
   async function refreshRuntime(): Promise<ClientPageResult> {
     if (destroyed || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
       return { ok: true, stale: true }
     }
     const ids = items.value.map(row => row.id).slice(0, 100)
     if (!ids.length) return { ok: true }
+    // Single-flight occupancy belongs to the real POST until its finally. A
+    // stale page/hidden transition only disables write-back.
     if (runtimeInFlight) return { ok: true, stale: true }
     const seq = ++runtimeSeq
     const version = dataVersion
     runtimeInFlight = true
     try {
       const msg = await clientApi.runtime(ids)
-      if (destroyed || seq !== runtimeSeq || version !== dataVersion) return { ok: false, stale: true }
-      if (!msg.success || !msg.obj) {
-        const detail = clientError(msg, 'runtime')
-        error.value = detail.message
-        errorCode.value = detail.code
-        return { ok: false, msg, detail }
+      if (!isCurrentRuntimeRequest(seq, version)) {
+        return { ok: false, stale: true }
       }
-      const byId = new Map<number, NonNullable<typeof msg.obj.items>[number]>()
-      for (const item of msg.obj.items ?? []) byId.set(Number(item.id), item)
+      if (!msg.success || !msg.obj) {
+        markRuntimeUnavailable()
+        return { ok: false, detail: runtimeUnavailableDetail() }
+      }
+      // null marks an ambiguous duplicate ID; later repetitions stay null and
+      // can never restore an item (no last-writer-wins).
+      const byId = new Map<number, NonNullable<typeof msg.obj.items>[number] | null>()
+      for (const item of Array.isArray(msg.obj.items) ? msg.obj.items : []) {
+        if (!item) continue
+        // Data contract: IDs are JSON numbers; reject true, [1], "1", floats
+        // and other coercions instead of letting Number() map them to a row.
+        const id = item.id
+        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) continue
+        if (byId.has(id)) {
+          byId.set(id, null)
+          continue
+        }
+        byId.set(id, item)
+      }
       items.value = items.value.map(row => {
         const item = byId.get(row.id)
-        if (!item) return row
-        return {
-          ...row,
-          runtime: item.runtime ?? null,
-          up: item.up,
-          down: item.down,
-          totalUp: item.totalUp,
-          totalDown: item.totalDown,
-          onlineAt: item.onlineAt,
-        }
+        // Missing ID and ambiguous duplicate both make only this row's
+        // runtime unavailable without touching its usage fields.
+        if (!item) return { ...row, runtime: null }
+        const next: ClientPageRow = { ...row, runtime: item.runtime ?? null }
+        if (Object.hasOwn(item, 'up')) next.up = item.up
+        if (Object.hasOwn(item, 'down')) next.down = item.down
+        if (Object.hasOwn(item, 'totalUp')) next.totalUp = item.totalUp
+        if (Object.hasOwn(item, 'totalDown')) next.totalDown = item.totalDown
+        if (Object.hasOwn(item, 'onlineAt')) next.onlineAt = item.onlineAt
+        return next
       })
       runtimeSampledAt.value = msg.obj.sampledAt ?? 0
       return { ok: true, data: msg.obj }
-    } catch (e) {
-      return { ok: false, detail: { code: '', message: String(e), ids: [], fields: [], raw: null } }
+    } catch {
+      if (!isCurrentRuntimeRequest(seq, version)) {
+        return { ok: false, stale: true }
+      }
+      markRuntimeUnavailable()
+      return { ok: false, detail: runtimeUnavailableDetail() }
     } finally {
-      if (runtimeSeq === seq) runtimeInFlight = false
+      // Sole executor releases the single-flight slot, even when its page
+      // generation became stale. No other path clears runtimeInFlight.
+      runtimeInFlight = false
     }
   }
 
   function startRuntimePolling(): void {
+    if (destroyed || !running) return
     if (runtimeTimer !== null) return
     void refreshRuntime()
     runtimeTimer = setInterval(() => { void refreshRuntime() }, 2000)
@@ -385,7 +438,6 @@ export function useClientPage() {
       runtimeTimer = null
     }
     runtimeSeq++
-    runtimeInFlight = false
   }
 
   function onVisibilityChange(): void {
@@ -413,7 +465,11 @@ export function useClientPage() {
       })
     }
     const result = await loadPage()
-    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') startRuntimePolling()
+    // stop()/unmount may happen while loadPage is awaiting; never rebuild an
+    // interval or issue a runtime poll for a disposed page.
+    if (!destroyed && running && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
+      startRuntimePolling()
+    }
     return result
   }
 

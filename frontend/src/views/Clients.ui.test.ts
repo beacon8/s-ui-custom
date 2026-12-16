@@ -183,3 +183,82 @@ describe('Clients.vue real UI through the HTTP transport', () => {
     expect(wrapper.text()).toContain('Selected all filtered (2)')
   })
 })
+
+
+describe('Clients.vue runtime unavailable, null-vs-zero and speed units', () => {
+  it('uses unavailable for runtime:null and missing entries, and distinguishes null rates from reliable 0/0', async () => {
+    const rows = [
+      baseRow(20, { name: 'user-20', runtime: null }),
+      baseRow(21, { name: 'user-21', runtime: { online: false, connections: 0, ips: 0, upBps: null, downBps: null } }),
+      baseRow(22, { name: 'user-22', runtime: { online: false, connections: 0, ips: 0, upBps: 0, downBps: 0 } }),
+      baseRow(23, { name: 'user-23', runtime: { online: false, connections: 0, ips: 0, upBps: 1000, downBps: 2000 } }),
+    ]
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') return ok(pageResponse(rows, { total: 4, sampledAt: 1000 }))
+      if (req.url === 'api/clients/runtime') {
+        return ok({
+          sampledAt: 2000,
+          items: rows.map(r => ({
+            id: r.id, runtime: r.runtime, up: 0, down: 0, totalUp: 0, totalDown: 0, onlineAt: 0,
+          })),
+        })
+      }
+      if (req.url === 'api/clients/options') return ok({ items: [], nextCursor: '' })
+      return ok({})
+    })
+    wrapper = mount(Clients, {
+      global: {
+        plugins: [antd, i18n],
+        stubs: {
+          ClientModal: true, ClientAddBulk: true, ClientImportNodes: true, SubscriptionsModal: true,
+          ClientEditBulk: true, ClientNodesExport: true, QrCode: true, Stats: true, Sessions: true, UserIps: true,
+        },
+      },
+    })
+    await settle()
+    expect(transport.find('POST', 'api/clients/runtime')).toHaveLength(1)
+    expect(transport.find('POST', 'api/clients/runtime')[0].data).toEqual({ ids: [20, 21, 22, 23] })
+    const rowText = (id: number) => wrapper!.find(`tr[data-row-key="${id}"]`).text()
+    expect(rowText(20)).toContain('Runtime unavailable')
+    expect(rowText(20)).not.toContain('0 / ∞')
+    expect(rowText(20)).not.toContain('0 kbps')
+    expect(rowText(21)).toContain('0 / ∞')
+    expect(rowText(21)).toContain('—')
+    expect(rowText(21)).not.toContain('Runtime unavailable')
+    expect(rowText(21)).not.toContain('0 kbps')
+    expect(rowText(22)).toContain('↓ 0 kbps / ↑ 0 kbps')
+    // 2000/1000 bytes/s -> 16/8 kbps (multiplied by 8 exactly once).
+    expect(rowText(23)).toContain('↓ 16.00 kbps / ↑ 8.00 kbps')
+  })
+
+  it('a runtime poll failure makes the current page unavailable instead of keeping stale online counters', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') {
+        return ok(pageResponse([
+          baseRow(10, { runtime: { online: true, connections: 2, ips: 1, upBps: 1000, downBps: 2000 } }),
+          baseRow(11, { runtime: null }),
+        ], { total: 2, sampledAt: 1000 }))
+      }
+      if (req.url === 'api/clients/runtime') {
+        return { status: 503, data: { success: false, msg: 'Authorization: Bearer secret /api', obj: { code: 'UPSTREAM' } } }
+      }
+      if (req.url === 'api/clients/options') return ok({ items: [], nextCursor: '' })
+      return ok({})
+    })
+    wrapper = mount(Clients, {
+      global: {
+        plugins: [antd, i18n],
+        stubs: {
+          ClientModal: true, ClientAddBulk: true, ClientImportNodes: true, SubscriptionsModal: true,
+          ClientEditBulk: true, ClientNodesExport: true, QrCode: true, Stats: true, Sessions: true, UserIps: true,
+        },
+      },
+    })
+    await settle()
+    const text = wrapper.text()
+    expect(text).not.toContain('2 / ∞')
+    expect(text).toContain('Runtime unavailable')
+    expect(text).not.toContain('secret')
+    expect(text).not.toContain('Authorization')
+  })
+})
