@@ -71,6 +71,42 @@ func LockClientName(tx *gorm.DB, _ string) error {
 	return tx.Exec("SELECT pg_advisory_xact_lock(?)", clientNameWriteLockKey).Error
 }
 
+// lockClientResourceRows locks the given stable client rows in ascending ID
+// order on PostgreSQL before any name lock is taken, so rename/delete/write
+// paths cannot deadlock or validate against stale rows. SQLite serializes
+// writers at BEGIN, so this is a no-op there.
+func lockClientResourceRows(tx *gorm.DB, ids []uint) error {
+	if tx == nil || len(ids) == 0 || tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	unique := make([]uint, 0, len(ids))
+	seen := make(map[uint]bool, len(ids))
+	for _, id := range ids {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	sort.Slice(unique, func(i, j int) bool { return unique[i] < unique[j] })
+	for start := 0; start < len(unique); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(unique) {
+			end = len(unique)
+		}
+		var found []uint
+		if err := tx.Model(&model.Client{}).
+			Select("id").
+			Where("id IN ?", unique[start:end]).
+			Order("id ASC").
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Pluck("id", &found).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func lockClientResourceRow(tx *gorm.DB, id uint, columns ...string) (*model.Client, error) {
 	var client model.Client
 	q := tx.Where("id = ?", id)

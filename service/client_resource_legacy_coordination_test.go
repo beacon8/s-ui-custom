@@ -16,7 +16,6 @@ import (
 func coordClearHooks() {
 	clientLegacySaveBeforeNameLockHook = nil
 	clientLegacySaveAfterNameCheckHook = nil
-	clientLegacyEditBeforeRowLockHook = nil
 	clientSingleAfterNameCheckHook = nil
 	clientSingleBeforeNameLockHook = nil
 	clientSingleBeforeRowLockHook = nil
@@ -76,6 +75,26 @@ func coordRowLocked(t *testing.T, db *gorm.DB, id uint) bool {
 	var got uint
 	err := tx.Raw("SELECT id FROM clients WHERE id = ? FOR UPDATE NOWAIT", id).Scan(&got).Error
 	return err != nil
+}
+
+func coordNameLockSQL() string {
+	return fmt.Sprintf("pg_advisory_xact_lock(%d)", clientNameWriteLockKey)
+}
+
+func coordWaitPGBlockedRowLock(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var n int64
+		err := db.Raw(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND wait_event_type = 'Lock' AND query ILIKE '%FROM \"clients\"%FOR UPDATE%'`).Scan(&n).Error
+		if err == nil && n > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for legacy edit to block on the client row lock (err=%v last=%d)", err, n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func coordClientPayload(t *testing.T, id uint, name string) json.RawMessage {
@@ -397,36 +416,22 @@ func TestLegacySaveRenameDeleteAndRollbackCoordination(t *testing.T) {
 			delTx.Rollback()
 			t.Fatal(err)
 		}
-		editEntered := make(chan struct{})
-		editRelease := make(chan struct{})
-		var editReleaseOnce sync.Once
-		unblockEdit := func() { editReleaseOnce.Do(func() { close(editRelease) }) }
-		defer unblockEdit()
+		t.Cleanup(func() { delTx.Rollback() })
 		resurrectDone := make(chan error, 1)
 		resurrectStarted := make(chan struct{})
-		if isPG {
-			var editHookOnce sync.Once
-			clientLegacyEditBeforeRowLockHook = func() {
-				editHookOnce.Do(func() {
-					close(editEntered)
-					<-editRelease
-				})
-			}
-		}
 		go func() {
 			close(resurrectStarted)
 			_, err := (&ConfigService{}).Save("clients", "edit", json.RawMessage(fmt.Sprintf(`{"id":%d,"name":"coord-deleted","enable":true,"up":1,"down":2,"config":{"mixed":{"username":"coord-deleted","password":"pw"}},"inbounds":[],"links":[]}`, c.Id)), "", "admin", "panel.example")
 			resurrectDone <- err
 		}()
 		if isPG {
-			coordWaitSignal(t, editEntered, "legacy edit before row lock")
+			coordWaitPGBlockedRowLock(t, db)
 		} else {
 			coordWaitSignal(t, resurrectStarted, "legacy edit goroutine start")
 		}
 		if err := delTx.Commit().Error; err != nil {
 			t.Fatal(err)
 		}
-		unblockEdit()
 		if err := coordWaitResult(t, resurrectDone, "legacy edit after delete"); err == nil {
 			t.Fatal("legacy edit on concurrently deleted client succeeded")
 		}
@@ -685,7 +690,7 @@ func TestLegacyBulkNameCoordinationAndLockOrder(t *testing.T) {
 			t.Fatalf("partial editbulk: %v", err)
 		}
 		db.Logger = prevLogger
-		if strings.Contains(rec.all(), "pg_advisory_xact_lock") {
+		if strings.Contains(rec.all(), coordNameLockSQL()) {
 			t.Fatalf("field-only editbulk took the name lock:\n%s", rec.all())
 		}
 		if got := reload(t, db, row.Id); got.MaxConns != 7 {
@@ -710,11 +715,11 @@ func TestLegacyBulkNameCoordinationAndLockOrder(t *testing.T) {
 				t.Fatalf("lock order editbulk: %v", err)
 			}
 			all := rec.all()
-			if n := strings.Count(all, "pg_advisory_xact_lock"); n != 1 {
+			if n := strings.Count(all, coordNameLockSQL()); n != 1 {
 				t.Fatalf("full editbulk advisory locks = %d, want 1:\n%s", n, all)
 			}
 			lockIdx := strings.Index(all, "FOR UPDATE")
-			nameIdx := strings.Index(all, "pg_advisory_xact_lock")
+			nameIdx := strings.Index(all, coordNameLockSQL())
 			if lockIdx < 0 || nameIdx < 0 || lockIdx > nameIdx {
 				t.Fatalf("row lock must precede name lock: lock=%d name=%d:\n%s", lockIdx, nameIdx, all)
 			}
@@ -735,10 +740,10 @@ func TestLegacyBulkNameCoordinationAndLockOrder(t *testing.T) {
 				t.Fatalf("single edit lock order: %v", err)
 			}
 			all = rec.all()
-			if n := strings.Count(all, "pg_advisory_xact_lock"); n != 1 {
+			if n := strings.Count(all, coordNameLockSQL()); n != 1 {
 				t.Fatalf("single edit advisory locks = %d, want 1:\n%s", n, all)
 			}
-			if strings.Index(all, "FOR UPDATE") < 0 || strings.Index(all, "FOR UPDATE") > strings.Index(all, "pg_advisory_xact_lock") {
+			if strings.Index(all, "FOR UPDATE") < 0 || strings.Index(all, "FOR UPDATE") > strings.Index(all, coordNameLockSQL()) {
 				t.Fatalf("single edit row lock/name lock order wrong:\n%s", all)
 			}
 		}
@@ -996,7 +1001,7 @@ func TestImportNameCoordinationAndIdempotentRetry(t *testing.T) {
 			db.Logger = prev
 			t.Fatalf("dry-run import = %+v %+v", res, ierr)
 		}
-		if hookCalled || (isPG && strings.Contains(rec.all(), "pg_advisory_xact_lock")) {
+		if hookCalled || (isPG && strings.Contains(rec.all(), coordNameLockSQL())) {
 			db.Logger = prev
 			t.Fatalf("dry-run import took coordination locks/hooks: hook=%v sql=%s", hookCalled, rec.all())
 		}
@@ -1009,7 +1014,7 @@ func TestImportNameCoordinationAndIdempotentRetry(t *testing.T) {
 			t.Fatalf("real import = %+v %+v", res, ierr)
 		}
 		if isPG {
-			if n := strings.Count(rec.all(), "pg_advisory_xact_lock"); n != 1 {
+			if n := strings.Count(rec.all(), coordNameLockSQL()); n != 1 {
 				db.Logger = prev
 				t.Fatalf("real import advisory locks = %d, want 1:\n%s", n, rec.all())
 			}
@@ -1023,7 +1028,7 @@ func TestImportNameCoordinationAndIdempotentRetry(t *testing.T) {
 		if ierr != nil || replay == nil || !replay.Replayed {
 			t.Fatalf("import replay = %+v %+v", replay, ierr)
 		}
-		if replayCalled || (isPG && strings.Contains(rec.all(), "pg_advisory_xact_lock")) {
+		if replayCalled || (isPG && strings.Contains(rec.all(), coordNameLockSQL())) {
 			t.Fatalf("replay import took coordination locks/hooks: hook=%v sql=%s", replayCalled, rec.all())
 		}
 		coordClearHooks()
