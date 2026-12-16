@@ -132,6 +132,17 @@ func configSectionVersion(raw json.RawMessage) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func configSectionSnapshot(root map[string]json.RawMessage, section string) ConfigSectionResponse {
+	if _, present := root[section]; section == configSectionProviders && !present {
+		// Project the missing list as empty for editing. Hash an empty input,
+		// which the stored JSON version path never hashes, for its baseline.
+		missing := sha256.Sum256(nil)
+		return ConfigSectionResponse{Section: section, Value: json.RawMessage("[]"), Version: hex.EncodeToString(missing[:])}
+	}
+	value := configSectionRaw(root, section)
+	return ConfigSectionResponse{Section: section, Value: value, Version: configSectionVersion(value)}
+}
+
 func validateConfigSectionValue(section string, value json.RawMessage) error {
 	trimmed := bytes.TrimSpace(value)
 	switch section {
@@ -216,9 +227,9 @@ func (w *configSectionWrite) recordStoredConfig(stripped json.RawMessage) error 
 	if err != nil {
 		return err
 	}
-	value := configSectionRaw(root, w.Section)
-	w.SavedValue = value
-	w.SavedVersion = configSectionVersion(value)
+	snapshot := configSectionSnapshot(root, w.Section)
+	w.SavedValue = snapshot.Value
+	w.SavedVersion = snapshot.Version
 	return nil
 }
 
@@ -242,18 +253,8 @@ func (s *ConfigService) GetConfigSection(section string) (*ConfigSectionResponse
 	if err != nil {
 		return nil, err
 	}
-	value := configSectionRaw(root, sec)
-	version := configSectionVersion(value)
-	if _, present := root[sec]; sec == configSectionProviders && !present {
-		// An omitted provider list is editable as empty, but its version must
-		// describe the stored baseline used by the write transaction.
-		value = json.RawMessage("[]")
-	}
-	return &ConfigSectionResponse{
-		Section: sec,
-		Value:   value,
-		Version: version,
-	}, nil
+	snapshot := configSectionSnapshot(root, sec)
+	return &snapshot, nil
 }
 
 // mergeConfigSectionTx reads the latest stored base config under the route
@@ -269,9 +270,7 @@ func mergeConfigSectionTx(tx *gorm.DB, write *configSectionWrite) (json.RawMessa
 	if err != nil {
 		return nil, err
 	}
-	currentValue := configSectionRaw(root, write.Section)
-	currentVersion := configSectionVersion(currentValue)
-	if write.Version != currentVersion {
+	if write.Version != configSectionSnapshot(root, write.Section).Version {
 		return nil, configSectionErr("CONFIG_SECTION_CONFLICT", "version", "config section "+write.Section+" changed since it was loaded; reload the section and retry")
 	}
 	switch write.Section {

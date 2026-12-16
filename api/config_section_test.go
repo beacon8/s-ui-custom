@@ -265,6 +265,15 @@ func TestConfigSectionHTTPFirstProviderDualBackend(t *testing.T) {
 		if saved.Version == "" || saved.Version == baseline.Version || !strings.Contains(string(saved.Value), `"tag":"first"`) {
 			t.Fatalf("first POST provider response = %s", raw)
 		}
+		status, _, msg, raw = iv6Req(t, panel, http.MethodGet, endpoint, "", "", "", true)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("GET after first POST providers status=%d body=%s", status, raw)
+		}
+		var current service.ConfigSectionResponse
+		iv5DecodeObj(t, msg, &current)
+		if current.Version != saved.Version || !bytes.Equal(current.Value, saved.Value) {
+			t.Fatalf("GET after first POST does not match save response: %s", raw)
+		}
 		stored := configSectionAPIStored(t)
 		var root map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(stored), &root); err != nil {
@@ -279,6 +288,26 @@ func TestConfigSectionHTTPFirstProviderDualBackend(t *testing.T) {
 		code, field := configSectionAPIErrorCode(t, msg)
 		if status != http.StatusOK || msg.Success || code != "CONFIG_SECTION_CONFLICT" || field != "version" || configSectionAPIStored(t) != stored {
 			t.Fatalf("stale POST with missing providers baseline status=%d body=%s", status, raw)
+		}
+
+		// The whole-config writer can persist a literal null after the earlier GET.
+		const explicitNull = `{"log":{"level":"info"},"route":{"final":"direct"},"certificate_providers":null}`
+		if _, err := (&service.ConfigService{}).Save("config", "set", json.RawMessage(explicitNull), "", "other-admin", "panel.example"); err != nil {
+			t.Fatalf("whole-config save: %v", err)
+		}
+		stored = configSectionAPIStored(t)
+		status, _, msg, raw = iv6Req(t, panel, http.MethodGet, endpoint, "", "", "", true)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("GET explicit null providers status=%d body=%s", status, raw)
+		}
+		iv5DecodeObj(t, msg, &current)
+		if string(current.Value) != "null" || current.Version == "" {
+			t.Fatalf("GET explicit null providers = %s", raw)
+		}
+		status, _, msg, raw = iv6Req(t, panel, http.MethodPost, endpoint, "", "", body, true)
+		code, field = configSectionAPIErrorCode(t, msg)
+		if status != http.StatusOK || msg.Success || code != "CONFIG_SECTION_CONFLICT" || field != "version" || configSectionAPIStored(t) != stored {
+			t.Fatalf("stale POST after explicit null status=%d body=%s", status, raw)
 		}
 	})
 }

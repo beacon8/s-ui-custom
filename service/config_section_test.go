@@ -513,7 +513,7 @@ func TestConfigSectionProvidersMissingBaselineDualBackend(t *testing.T) {
 		for _, tc := range []struct {
 			name, stored, value, baseline string
 		}{
-			{"missing", `{}`, `[]`, `null`},
+			{"missing", `{}`, `[]`, ``},
 			{"explicit null", `{"certificate_providers":null}`, `null`, `null`},
 			{"wrong shape", `{"certificate_providers":{}}`, `{}`, `{}`},
 			{"invalid entry", `{"certificate_providers":[null]}`, `[null]`, `[null]`},
@@ -525,11 +525,58 @@ func TestConfigSectionProvidersMissingBaselineDualBackend(t *testing.T) {
 				if err != nil || got == nil {
 					t.Fatalf("GET: response=%+v error=%v", got, err)
 				}
-				if got.Section != configSectionProviders || string(got.Value) != tc.value || got.Version != configSectionVersion(json.RawMessage(tc.baseline)) {
-					t.Fatalf("GET section=%s value=%s version=%s, want providers value=%s with stored baseline %s", got.Section, got.Value, got.Version, tc.value, tc.baseline)
+				if got.Section != configSectionProviders || string(got.Value) != tc.value || got.Version == "" {
+					t.Fatalf("GET section=%s value=%s version=%s, want providers value=%s and a version", got.Section, got.Value, got.Version, tc.value)
+				}
+				if tc.baseline != "" && got.Version != configSectionVersion(json.RawMessage(tc.baseline)) {
+					t.Fatalf("stored baseline version changed: %s", got.Version)
+				}
+				if tc.baseline == "" && got.Version == configSectionVersion(got.Value) {
+					t.Fatal("missing providers share a version with a stored empty array")
 				}
 				if configSectionStored(t, db) != tc.stored {
 					t.Fatal("GET changed stored config")
+				}
+			})
+		}
+		const missing = `{"route":{"final":"direct"}}`
+		const explicitNull = `{"route":{"final":"direct"},"certificate_providers":null}`
+		for _, tc := range []struct{ name, before, after, value string }{
+			{"missing to null", missing, explicitNull, "null"},
+			{"null to missing", explicitNull, missing, "[]"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				configSectionSetStored(t, db, tc.before)
+				baseline, err := svc.GetConfigSection(configSectionProviders)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := svc.Save("config", "set", json.RawMessage(tc.after), "", "other-admin", "panel.example"); err != nil {
+					t.Fatalf("whole-config save: %v", err)
+				}
+				current, err := svc.GetConfigSection(configSectionProviders)
+				if err != nil || string(current.Value) != tc.value {
+					t.Fatalf("GET after whole-config save: response=%+v error=%v", current, err)
+				}
+				if current.Version == baseline.Version {
+					t.Error("provider baseline version did not change")
+				}
+				stored := configSectionStored(t, db)
+				audit := configSectionAuditCount(t, db, "section")
+				pending, version, applied, err := CoreApplyPending()
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := svc.SaveConfigSection(configSectionProviders, baseline.Version, json.RawMessage(`[]`), "admin", "panel.example")
+				var sectionErr *ConfigSectionError
+				if result != nil || !errors.As(err, &sectionErr) || sectionErr.Code != "CONFIG_SECTION_CONFLICT" || sectionErr.Field != "version" {
+					t.Errorf("stale provider save: got response=%+v error=%v, want version conflict", result, err)
+				}
+				if configSectionStored(t, db) != stored || configSectionAuditCount(t, db, "section") != audit {
+					t.Error("stale provider save changed storage or audit")
+				}
+				if p, v, a, err := CoreApplyPending(); err != nil || p != pending || v != version || a != applied {
+					t.Errorf("stale provider save changed core apply state: pending=%d version=%d applied=%d error=%v", p, v, a, err)
 				}
 			})
 		}
