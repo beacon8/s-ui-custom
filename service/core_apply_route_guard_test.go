@@ -68,10 +68,7 @@ func routeGuardSetup(t *testing.T) *routeGuardEnv {
 		fmt.Sprintf("127.0.0.1:%d:rg-user-a:rg-pass-a", exitAPort),
 		fmt.Sprintf("127.0.0.1:%d:rg-user-b:rg-pass-b", exitBPort),
 	)
-	res, ierr := (&ImportService{}).Import(req, "admin", "route-guard-import", "panel.example")
-	if ierr != nil {
-		t.Fatalf("import managed clients: %+v", ierr)
-	}
+	res := importStoppedCoreStartReapply(t, &ConfigService{}, req, "route-guard-import", "panel.example")
 	if res == nil || !res.Valid || res.Count != 2 || res.Core.Status != "applied" {
 		t.Fatalf("unexpected import result: %+v", res)
 	}

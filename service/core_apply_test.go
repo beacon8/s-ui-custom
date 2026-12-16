@@ -987,6 +987,62 @@ func TestCoreApplyRetryCapAndManualRetry(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) { caseCoreApplyRetryCapAndManualRetry(t) })
 }
 
+func importStoppedCoreStartReapply(t *testing.T, cfg *ConfigService, req *ImportRequest, idemKey, hostname string) *ImportResult {
+	t.Helper()
+	if cfg == nil {
+		cfg = &ConfigService{}
+	}
+	if err := cfg.StopCore(); err != nil {
+		t.Fatalf("StopCore before import: %v", err)
+	}
+	if corePtr != nil && corePtr.IsRunning() {
+		t.Fatal("core still running before import")
+	}
+	res, ierr := (&ImportService{}).Import(req, "admin", idemKey, hostname)
+	if ierr != nil {
+		t.Fatalf("import managed clients: %+v", ierr)
+	}
+	if res == nil || !res.Valid || res.Count == 0 || res.Core.Status != "pending" || res.Core.ApplyVersion == 0 {
+		t.Fatalf("unexpected stopped import result: %+v", res)
+	}
+	version := res.Core.ApplyVersion
+	if err := cfg.StartCore(); err != nil {
+		t.Fatalf("StartCore after import: %v", err)
+	}
+	if corePtr == nil || !corePtr.IsRunning() || corePtr.GetInstance() == nil {
+		t.Fatal("core not running after non-maintenance start")
+	}
+	if got := CoreApplyResultOf(version); got.State != "applied" || got.Version != version || got.AppliedVersion < version {
+		t.Fatalf("version %d state after StartCore = %+v", version, got)
+	}
+	state, err := loadCoreApplyStateTx(database.GetDB(), false)
+	if err != nil {
+		t.Fatalf("load core apply state after start: %v", err)
+	}
+	if state.Applied < version || len(state.Pending) != 0 {
+		t.Fatalf("core apply watermark/pending after start = version %d applied %d pending %d", state.Version, state.Applied, len(state.Pending))
+	}
+	boxBefore := corePtr.GetInstance()
+	applied, reErr := (&ImportService{}).Reapply(res.BatchID, "admin", hostname)
+	if reErr != nil {
+		t.Fatalf("Reapply after import start: %+v", reErr)
+	}
+	if applied == nil || applied.Core.Status != "applied" || applied.Core.ApplyVersion != version {
+		t.Fatalf("Reapply result after start = %+v", applied)
+	}
+	if corePtr.GetInstance() != boxBefore {
+		t.Fatal("Reapply replaced the running core Box")
+	}
+	afterState, err := loadCoreApplyStateTx(database.GetDB(), false)
+	if err != nil {
+		t.Fatalf("load core apply state after Reapply: %v", err)
+	}
+	if afterState.Version != state.Version || afterState.Applied != state.Applied || len(afterState.Pending) != len(state.Pending) {
+		t.Fatalf("Reapply changed core apply state: before=%+v after=%+v", state, afterState)
+	}
+	return applied
+}
+
 func TestCoreApplyImportWiresIdentities(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) { caseCoreApplyImportWiresIdentities(t) })
 }
@@ -994,10 +1050,7 @@ func TestCoreApplyImportWiresIdentities(t *testing.T) {
 func caseCoreApplyImportWiresIdentities(t *testing.T) {
 	db, inbound, _ := setupProductionApplyCore(t, nil)
 	req := iv2ImportRequest(inbound.Id, "IMP", "127.0.0.1:41080:imp-user:imp-pass")
-	res, ierr := (&ImportService{}).Import(req, "admin", "apply-import-1", "panel.example")
-	if ierr != nil {
-		t.Fatalf("import: %+v", ierr)
-	}
+	res := importStoppedCoreStartReapply(t, &ConfigService{}, req, "apply-import-1", "panel.example")
 	if res.Core.Status != "applied" {
 		t.Fatalf("import core status = %+v", res.Core)
 	}
