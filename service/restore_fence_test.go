@@ -97,3 +97,55 @@ func TestDatabaseSwitchFenceCountsAfterPanic(t *testing.T) {
 	}
 	DatabaseSwitchFence.EndNormal()
 }
+
+func TestDatabaseSwitchFenceGenerationBindsAndRejectsOldTasks(t *testing.T) {
+	restoreFenceResetForTest(t)
+
+	generation, ok, reason := DatabaseSwitchFence.CaptureGeneration()
+	if !ok || reason != "" || generation != 0 {
+		t.Fatalf("initial capture: generation=%d ok=%v reason=%q", generation, ok, reason)
+	}
+	if ok, reason := DatabaseSwitchFence.TryEnterNormalForGeneration(generation); !ok || reason != "" {
+		t.Fatalf("current generation normal entry: ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := DatabaseSwitchFence.TryEnterSwitch(); ok || reason != DatabaseSwitchBusyMessage {
+		t.Fatalf("switch with generation task active: ok=%v reason=%q", ok, reason)
+	}
+	DatabaseSwitchFence.EndNormal()
+
+	if ok, reason := DatabaseSwitchFence.TryEnterSwitch(); !ok || reason != "" {
+		t.Fatalf("switch before generation change: ok=%v reason=%q", ok, reason)
+	}
+	DatabaseSwitchFence.InvalidateGeneration()
+	if _, ok, reason := DatabaseSwitchFence.CaptureGeneration(); ok || reason != DatabaseSwitchBusyMessage {
+		t.Fatalf("capture during exclusive switch: ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := DatabaseSwitchFence.TryEnterNormalForGeneration(generation); ok || reason != DatabaseSwitchBusyMessage {
+		t.Fatalf("old generation entry during switch: ok=%v reason=%q", ok, reason)
+	}
+	DatabaseSwitchFence.EndSwitch()
+
+	next, ok, reason := DatabaseSwitchFence.CaptureGeneration()
+	if !ok || reason != "" || next != generation+1 {
+		t.Fatalf("capture after switch: generation=%d ok=%v reason=%q", next, ok, reason)
+	}
+	if ok, reason := DatabaseSwitchFence.TryEnterNormalForGeneration(generation); ok || reason != DatabaseSwitchStaleGenerationMessage {
+		t.Fatalf("stale generation normal entry: ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := DatabaseSwitchFence.TryEnterNormalForGeneration(next); !ok || reason != "" {
+		t.Fatalf("new generation normal entry: ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := DatabaseSwitchFence.TryEnterNormal(); !ok || reason != "" {
+		t.Fatalf("unguarded normal entry after switch: ok=%v reason=%q", ok, reason)
+	}
+	DatabaseSwitchFence.EndNormal()
+	DatabaseSwitchFence.EndNormal()
+
+	DatabaseSwitchFence.Block("manual verification required")
+	if _, ok, reason := DatabaseSwitchFence.CaptureGeneration(); ok || reason != "manual verification required" {
+		t.Fatalf("capture while blocked: ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := DatabaseSwitchFence.TryEnterNormalForGeneration(next); ok || reason != "manual verification required" {
+		t.Fatalf("generation entry while blocked: ok=%v reason=%q", ok, reason)
+	}
+}
