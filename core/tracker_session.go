@@ -2277,6 +2277,7 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 		ipCount     int
 		rawIPs      []rawUserIP
 		traffic     UserTraffic
+		online      bool
 	}
 	entries := make([]rawEntry, 0, len(unique))
 	snapshot := ClientRuntimeSnapshot{
@@ -2293,6 +2294,19 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 			entry.connections = len(index.live)
 		}
 		entry.traffic = t.identityTrafficByIDLocked(id)
+		entry.online = entry.connections > 0
+		if !t.batchMode {
+			if t.trafficCycleObserved {
+				if _, ok := t.recentTrafficIDs[id]; ok {
+					entry.online = true
+				}
+			} else if entry.traffic.Up > 0 || entry.traffic.Down > 0 {
+				// Before the first normal cycle the counters hold the pending
+				// period; test each direction so MaxInt64+MaxInt64 cannot
+				// overflow into a false offline.
+				entry.online = true
+			}
+		}
 		if ips := t.clientIPs[id]; includeIPs {
 			entry.ipCount = len(ips)
 			if len(ips) > 0 {
@@ -2315,18 +2329,6 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 			ipCount = summary.Count
 			ips = summary.IPs
 		}
-		entryOnline := entry.connections > 0
-		if !t.batchMode {
-			if t.trafficCycleObserved {
-				if _, ok := t.recentTrafficIDs[entry.id]; ok {
-					entryOnline = true
-				}
-			} else if entry.traffic.Up+entry.traffic.Down > 0 {
-				// Before the first normal cycle, traffic counters contain the
-				// pending period; this is still a read-only stable-id view.
-				entryOnline = true
-			}
-		}
 		snapshot.Clients = append(snapshot.Clients, ClientRuntime{
 			ClientID:    entry.id,
 			Connections: entry.connections,
@@ -2334,7 +2336,7 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, includeIPs bo
 			IPs:         ips,
 			Up:          entry.traffic.Up,
 			Down:        entry.traffic.Down,
-			Online:      entryOnline,
+			Online:      entry.online,
 		})
 	}
 	return snapshot
