@@ -1,7 +1,11 @@
 package service
 
 import (
+	"errors"
+	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -257,10 +261,148 @@ func mergeStats(rows []model.Stats) []model.Stats {
 	return merged
 }
 
-func (s *StatsService) GetStats(resource string, tag string, limit int, start int64, end int64) (any, error) {
-	var err error
-	var result []model.Stats
+const statsWindowMaxBuckets = int64(360)
 
+var (
+	errStatsWindowOverflow     = errors.New("traffic stats range overflow")
+	errStatsInvalidAggregation = errors.New("invalid traffic stats aggregate result")
+	errStatsAggregateType      = errors.New("unexpected traffic stats aggregate integer type")
+)
+
+type statsWindowReadError struct {
+	msg   string
+	cause error
+}
+
+func (e *statsWindowReadError) Error() string { return e.msg }
+func (e *statsWindowReadError) Unwrap() error { return e.cause }
+
+type statsWindowExactInt int64
+
+func (v *statsWindowExactInt) Scan(src any) error {
+	switch x := src.(type) {
+	case int64:
+		*v = statsWindowExactInt(x)
+		return nil
+	case []byte:
+		return v.parse(string(x))
+	case string:
+		return v.parse(x)
+	default:
+		return fmt.Errorf("%w: %T", errStatsAggregateType, src)
+	}
+}
+
+func (v *statsWindowExactInt) parse(raw string) error {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return err
+	}
+	*v = statsWindowExactInt(n)
+	return nil
+}
+
+type statsWindowBucketRow struct {
+	Bucket  *statsWindowExactInt `gorm:"column:bucket"`
+	Up      *statsWindowExactInt `gorm:"column:up_traffic"`
+	Down    *statsWindowExactInt `gorm:"column:down_traffic"`
+	Invalid *statsWindowExactInt `gorm:"column:invalid_rows"`
+}
+
+func statsWindowCheckedMul(a, b int64) (int64, error) {
+	if a == 0 || b == 0 {
+		return 0, nil
+	}
+	if (a == math.MinInt64 && b == -1) || (b == math.MinInt64 && a == -1) {
+		return 0, errStatsWindowOverflow
+	}
+	p := a * b
+	if p/b != a {
+		return 0, errStatsWindowOverflow
+	}
+	return p, nil
+}
+
+func statsWindowCheckedSub(a, b int64) (int64, error) {
+	if b > 0 && a < math.MinInt64+b {
+		return 0, errStatsWindowOverflow
+	}
+	if b < 0 && a > math.MaxInt64+b {
+		return 0, errStatsWindowOverflow
+	}
+	return a - b, nil
+}
+
+func statsWindowAggregateError(err error) error {
+	var numErr *strconv.NumError
+	if errors.As(err, &numErr) {
+		if errors.Is(numErr.Err, strconv.ErrRange) {
+			return &statsWindowReadError{msg: "traffic stats aggregate overflow", cause: err}
+		}
+		if errors.Is(numErr.Err, strconv.ErrSyntax) {
+			return &statsWindowReadError{msg: "invalid traffic stats aggregate result", cause: err}
+		}
+	}
+	if errors.Is(err, strconv.ErrRange) {
+		return &statsWindowReadError{msg: "traffic stats aggregate overflow", cause: err}
+	}
+	if errors.Is(err, strconv.ErrSyntax) || errors.Is(err, errStatsAggregateType) {
+		return &statsWindowReadError{msg: "invalid traffic stats aggregate result", cause: err}
+	}
+	return &statsWindowReadError{msg: "traffic stats query failed", cause: err}
+}
+
+const statsWindowAggregateSQLSQLite = `SELECT bucket,
+       SUM(CASE WHEN invalid_flag = 0 AND direction = 1 THEN traffic ELSE 0 END) AS up_traffic,
+       SUM(CASE WHEN invalid_flag = 0 AND direction = 0 THEN traffic ELSE 0 END) AS down_traffic,
+       SUM(CASE WHEN invalid_flag = 1 THEN 1 ELSE 0 END) AS invalid_rows
+FROM (
+    SELECT CASE
+             WHEN typeof(date_time) <> 'integer' THEN 0
+             WHEN date_time - ? >= ? THEN ?
+             ELSE (date_time - ?) / ?
+           END AS bucket,
+           CASE
+             WHEN typeof(date_time) <> 'integer'
+               OR typeof(direction) <> 'integer'
+               OR direction NOT IN (0, 1)
+               OR typeof(traffic) <> 'integer'
+             THEN 1 ELSE 0
+           END AS invalid_flag,
+           direction,
+           traffic
+    FROM stats
+    WHERE resource IN ? AND tag = ? AND date_time > ? AND date_time <= ?
+) AS stats_bucket_rows
+GROUP BY bucket
+ORDER BY bucket`
+
+const statsWindowAggregateSQLPostgres = `SELECT bucket,
+       SUM(CASE WHEN invalid_flag = 0 AND direction THEN traffic ELSE 0 END) AS up_traffic,
+       SUM(CASE WHEN invalid_flag = 0 AND NOT direction THEN traffic ELSE 0 END) AS down_traffic,
+       SUM(CASE WHEN invalid_flag = 1 THEN 1 ELSE 0 END) AS invalid_rows
+FROM (
+    SELECT CASE
+             WHEN date_time - ? >= ? THEN ?
+             ELSE (date_time - ?) / ?
+           END AS bucket,
+           CASE WHEN direction IS NULL OR traffic IS NULL THEN 1 ELSE 0 END AS invalid_flag,
+           direction,
+           traffic
+    FROM stats
+    WHERE resource IN ? AND tag = ? AND date_time > ? AND date_time <= ?
+) AS stats_bucket_rows
+GROUP BY bucket
+ORDER BY bucket`
+
+func statsWindowAggregateSQL(sqliteGuard bool) string {
+	if sqliteGuard {
+		return statsWindowAggregateSQLSQLite
+	}
+	return statsWindowAggregateSQLPostgres
+}
+
+func (s *StatsService) GetStats(resource string, tag string, limit int, start int64, end int64) (any, error) {
 	// Custom range when both start and end are provided, otherwise the last
 	// `limit` hours up to now.
 	var startTime, endTime int64
@@ -268,60 +410,80 @@ func (s *StatsService) GetStats(resource string, tag string, limit int, start in
 		startTime, endTime = start, end
 	} else {
 		endTime = time.Now().Unix()
-		startTime = endTime - (int64(limit) * 3600)
+		limitSpan, err := statsWindowCheckedMul(int64(limit), 3600)
+		if err != nil {
+			return nil, errStatsWindowOverflow
+		}
+		startTime, err = statsWindowCheckedSub(endTime, limitSpan)
+		if err != nil {
+			return nil, errStatsWindowOverflow
+		}
 	}
-
-	db := database.GetDB()
-	resources := []string{resource}
-	if resource == "endpoint" {
-		resources = []string{"inbound", "outbound"}
-	}
-	err = db.Model(model.Stats{}).Where("resource in ? AND tag = ? AND date_time > ? AND date_time <= ?", resources, tag, startTime, endTime).Order("date_time ASC").Scan(&result).Error
+	window, err := statsWindowCheckedSub(endTime, startTime)
 	if err != nil {
-		return nil, err
+		return nil, errStatsWindowOverflow
 	}
 
-	bucketSeconds, _ := (&SettingService{}).GetStatsBucketSeconds()
+	bucketSeconds, err := (&SettingService{}).GetStatsBucketSeconds()
+	if err != nil {
+		return nil, &statsWindowReadError{msg: "unable to read traffic stats bucket setting", cause: err}
+	}
 	if bucketSeconds < 1 {
 		bucketSeconds = 1
 	}
-	numBuckets := 360
-	if maxBuckets := (endTime - startTime) / bucketSeconds; maxBuckets < int64(numBuckets) {
-		numBuckets = int(maxBuckets)
+	numBuckets := statsWindowMaxBuckets
+	if maxBuckets := window / bucketSeconds; maxBuckets < numBuckets {
+		numBuckets = maxBuckets
 	}
 	if numBuckets < 1 {
 		numBuckets = 1
 	}
-
-	return s.downsampleStats(result, startTime, endTime, numBuckets), nil
-}
-
-func (s *StatsService) downsampleStats(stats []model.Stats, startTime, endTime int64, numBuckets int) any {
-	result := make(map[int64][]int64)
-	bucketSpan := (endTime - startTime) / int64(numBuckets)
+	bucketSpan := window / numBuckets
 	if bucketSpan == 0 {
 		bucketSpan = 1
 	}
-
-	for _, r := range stats {
-		bucket := (r.DateTime - startTime) / bucketSpan
-		if bucket < 0 {
-			bucket = 0
-		}
-		if bucket >= int64(numBuckets) {
-			bucket = int64(numBuckets) - 1
-		}
-		if _, ok := result[bucket]; !ok {
-			result[bucket] = []int64{0, 0}
-		}
-		if r.Direction {
-			result[bucket][0] += r.Traffic
-		} else {
-			result[bucket][1] += r.Traffic
-		}
+	threshold, err := statsWindowCheckedMul(numBuckets, bucketSpan)
+	if err != nil {
+		return nil, errStatsWindowOverflow
 	}
 
-	return map[string]any{"stats": result, "startTime": startTime, "bucketSpan": bucketSpan, "numBuckets": numBuckets}
+	resources := []string{resource}
+	if resource == "endpoint" {
+		resources = []string{"inbound", "outbound"}
+	}
+	args := []any{startTime, threshold, numBuckets - 1, startTime, bucketSpan, resources, tag, startTime, endTime}
+	db := database.GetDB()
+	query := statsWindowAggregateSQL(db.Dialector != nil && db.Dialector.Name() == "sqlite")
+	var rows []statsWindowBucketRow
+	if err := db.Raw(query, args...).Scan(&rows).Error; err != nil {
+		return nil, statsWindowAggregateError(err)
+	}
+	if len(rows) > int(numBuckets) {
+		return nil, errStatsInvalidAggregation
+	}
+	result := make(map[int64][]int64, len(rows))
+	for _, row := range rows {
+		if row.Bucket == nil || row.Up == nil || row.Down == nil || row.Invalid == nil {
+			return nil, errStatsInvalidAggregation
+		}
+		if *row.Invalid != 0 {
+			return nil, errStatsInvalidAggregation
+		}
+		bucket := int64(*row.Bucket)
+		if bucket < 0 || bucket >= numBuckets {
+			return nil, errStatsInvalidAggregation
+		}
+		if _, exists := result[bucket]; exists {
+			return nil, errStatsInvalidAggregation
+		}
+		result[bucket] = []int64{int64(*row.Up), int64(*row.Down)}
+	}
+	return map[string]any{
+		"stats":      result,
+		"startTime":  startTime,
+		"bucketSpan": bucketSpan,
+		"numBuckets": int(numBuckets),
+	}, nil
 }
 
 func (s *StatsService) GetOnlines() (onlines, error) {

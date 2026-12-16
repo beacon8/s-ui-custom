@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/alireza0/s-ui/database/model"
@@ -61,7 +60,6 @@ func readStoredRoute(db *gorm.DB) (*storedRoute, error) {
 	}
 	if rawFinal, ok := out.Route["final"]; ok {
 		_ = json.Unmarshal(rawFinal, &out.Final)
-		out.Final = strings.TrimSpace(out.Final)
 	}
 	return out, nil
 }

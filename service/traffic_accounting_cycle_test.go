@@ -285,6 +285,12 @@ func TestTrafficAccountingCycleInterleaveHelper(t *testing.T) {
 		runTrafficAccountingCycleResetInterleaveBothBackends(t)
 	case "failure_recovery":
 		runTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends(t)
+	case "final_wait_cancel_retry":
+		runFinalIsolatedBothBackends(t, runFinalWaitCancelRetryScenario)
+	case "final_reset_lock_cancel":
+		runFinalIsolatedBothBackends(t, runFinalCancelWhileResetLockWaitScenario)
+	case "final_opmu_wait_cancel":
+		runFinalIsolatedBothBackends(t, runFinalCancelWhileOpMuWaitScenario)
 	case "timeout_probe":
 		<-make(chan struct{})
 	default:
