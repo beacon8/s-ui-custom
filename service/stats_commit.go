@@ -53,7 +53,7 @@ func (r *statsCommitReceipt) Rollback() error {
 	return err
 }
 
-func finishStatsCommit(tx *gorm.DB, batch statsCommitBatch, online *onlines, restorePending func()) error {
+func finishStatsCommit(tx *gorm.DB, batch statsCommitBatch, online *onlines, restorePending func()) (commitErr error) {
 	pool := tx.Statement.ConnPool
 	committer, ok := pool.(gorm.TxCommitter)
 	if !ok {
@@ -63,8 +63,19 @@ func finishStatsCommit(tx *gorm.DB, batch statsCommitBatch, online *onlines, res
 	}
 	receipt := &statsCommitReceipt{ConnPool: pool, TxCommitter: committer}
 	tx.Statement.ConnPool = receipt
-	commitErr := statsCommit(tx)
-	tx.Statement.ConnPool = pool
+	defer func() {
+		tx.Statement.ConnPool = pool
+		if original := recover(); original != nil {
+			// Preserve the original panic even if cleanup also panics.
+			defer func() { panic(original) }()
+			commitErr = errors.New("stats commit panicked before returning")
+		}
+		commitErr = resolveStatsCommit(receipt, batch, online, restorePending, commitErr)
+	}()
+	return statsCommit(tx)
+}
+
+func resolveStatsCommit(receipt *statsCommitReceipt, batch statsCommitBatch, online *onlines, restorePending func(), commitErr error) (result error) {
 	if receipt.committed {
 		publishOnlineResources(online)
 		return commitErr
@@ -76,17 +87,22 @@ func finishStatsCommit(tx *gorm.DB, batch statsCommitBatch, online *onlines, res
 		restorePending()
 		return commitErr
 	}
-	rollbackErr := receipt.Rollback()
+	rollbackErr := errors.New("stats rollback did not return")
+	defer func() {
+		if rollbackErr == nil {
+			return
+		}
+		// ErrTxDone, connection errors and panics do not determine whether
+		// the transaction committed. Keep this batch out of the retry queue.
+		batch.err = fmt.Errorf("%w: %w; rollback: %w", errStatsCommitUnknown, commitErr, rollbackErr)
+		statsMu.Lock()
+		uncertainStatsCommit = &batch
+		statsMu.Unlock()
+		result = batch.err
+	}()
+	rollbackErr = receipt.Rollback()
 	if rollbackErr == nil {
 		restorePending()
-		return commitErr
 	}
-
-	// ErrTxDone and connection errors say nothing about whether the write
-	// committed. Keep the exact batch out of the automatic retry queue.
-	batch.err = fmt.Errorf("%w: %w; rollback: %w", errStatsCommitUnknown, commitErr, rollbackErr)
-	statsMu.Lock()
-	uncertainStatsCommit = &batch
-	statsMu.Unlock()
-	return batch.err
+	return commitErr
 }
