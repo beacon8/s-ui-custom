@@ -499,7 +499,10 @@ func lockCoreApplyStateTx(tx *gorm.DB) error {
 		return nil
 	}
 	// Two-int4 form: namespace 1414089025 ("SUI!"), key 5 (05 core apply).
-	return tx.Exec("SELECT pg_advisory_xact_lock(1414089025, 5)").Error
+	if err := tx.Exec("SELECT pg_advisory_xact_lock(1414089025, 5)").Error; err != nil {
+		return newStorageOperationError(err)
+	}
+	return nil
 }
 
 func loadCoreApplyStateTx(tx *gorm.DB, lock bool) (coreApplyState, error) {
@@ -514,7 +517,7 @@ func loadCoreApplyStateTx(tx *gorm.DB, lock bool) (coreApplyState, error) {
 		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
 	}
 	if err := query.Order("id ASC").Limit(2).Find(&rows).Error; err != nil {
-		return coreApplyState{}, err
+		return coreApplyState{}, newStorageReadError(err)
 	}
 	if len(rows) > 1 {
 		return coreApplyState{}, common.NewError("duplicate core apply state rows")
@@ -542,17 +545,20 @@ func saveCoreApplyStateTx(tx *gorm.DB, state coreApplyState) error {
 	// update and the create.
 	var rows []model.Setting
 	if err := tx.Where("key = ?", coreApplyStateKey).Order("id ASC").Limit(2).Find(&rows).Error; err != nil {
-		return err
+		return newStorageReadError(err)
 	}
 	if len(rows) > 1 {
 		return common.NewError("duplicate core apply state rows")
 	}
 	if len(rows) == 0 {
-		return tx.Create(&model.Setting{Key: coreApplyStateKey, Value: string(encoded)}).Error
+		if err := tx.Create(&model.Setting{Key: coreApplyStateKey, Value: string(encoded)}).Error; err != nil {
+			return newStorageOperationError(err)
+		}
+		return nil
 	}
 	res := tx.Model(model.Setting{}).Where("id = ?", rows[0].Id).Update("value", string(encoded))
 	if res.Error != nil {
-		return res.Error
+		return newStorageOperationError(res.Error)
 	}
 	if res.RowsAffected != 1 {
 		return common.NewErrorf("core apply state update affected %d rows", res.RowsAffected)
@@ -860,6 +866,97 @@ func compactPendingLocked(state *coreApplyState, version uint64) {
 	setCoreApplyOutcome(state, version, "pending", 0, "")
 }
 
+// Minimal decidable domain errors keep registration callers from guessing
+// rejection classes from an error string. They embed the original error so
+// Error()/Unwrap() keep the existing text and error chain unchanged.
+type coreApplyVersionConflictError struct {
+	error
+}
+
+func (e *coreApplyVersionConflictError) Unwrap() error { return e.error }
+
+type coreApplyConfigRejectedError struct {
+	error
+}
+
+func (e *coreApplyConfigRejectedError) Unwrap() error { return e.error }
+
+// storageReadError marks errors produced by a storage read, while Error()
+// continues to forward the original text for existing callers.
+type storageReadError struct {
+	error
+}
+
+func (e *storageReadError) Unwrap() error { return e.error }
+
+// coreApplyStorageReadFailure is the fixed, safe registration error returned
+// for storage read failures; Unwrap keeps the underlying cause inspectable.
+type coreApplyStorageReadFailure struct {
+	error
+}
+
+func (e *coreApplyStorageReadFailure) Error() string { return "core apply database read failed" }
+func (e *coreApplyStorageReadFailure) Unwrap() error { return e.error }
+
+// storageOperationError marks a state lock/write SQL failure while forwarding
+// its original text to non-registration callers.
+type storageOperationError struct {
+	error
+}
+
+func (e *storageOperationError) Unwrap() error { return e.error }
+
+// coreApplyStorageOperationFailure is the neutral fixed-safe registration
+// error for state lock/write SQL failures.
+type coreApplyStorageOperationFailure struct {
+	error
+}
+
+func (e *coreApplyStorageOperationFailure) Error() string {
+	return "core apply database operation failed"
+}
+func (e *coreApplyStorageOperationFailure) Unwrap() error { return e.error }
+
+func newCoreApplyVersionConflictError(expected, current uint64) error {
+	return &coreApplyVersionConflictError{error: common.NewErrorf("core apply version conflict: expected %d, current %d", expected, current)}
+}
+
+func newCoreApplyConfigRejectedError(message string) error {
+	return &coreApplyConfigRejectedError{error: common.NewError(message)}
+}
+
+func newCoreApplyConfigRejectedErrorf(format string, args ...interface{}) error {
+	return &coreApplyConfigRejectedError{error: common.NewErrorf(format, args...)}
+}
+
+func newStorageReadError(err error) error {
+	return &storageReadError{error: err}
+}
+
+func newCoreApplyStorageReadFailure(err error) error {
+	return &coreApplyStorageReadFailure{error: err}
+}
+
+func newStorageOperationError(err error) error {
+	return &storageOperationError{error: err}
+}
+
+func newCoreApplyStorageOperationFailure(err error) error {
+	return &coreApplyStorageOperationFailure{error: err}
+}
+
+func coreApplyStorageFailureOf(err error) error {
+	var readErr *storageReadError
+	if errors.As(err, &readErr) {
+		return newCoreApplyStorageReadFailure(err)
+	}
+	var opErr *storageOperationError
+	if errors.As(err, &opErr) {
+		return newCoreApplyStorageOperationFailure(err)
+	}
+	return nil
+}
+
 // RegisterCoreApplyTx registers the post-commit core apply for changes already
 // written in tx. It must be the last database operation before tx.Commit so
 // the locked version row (or SQLite's writer lock) orders versions by commit.
@@ -876,10 +973,13 @@ func RegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHandle, er
 	}
 	state, err := loadCoreApplyStateTx(tx, true)
 	if err != nil {
+		if storageFailure := coreApplyStorageFailureOf(err); storageFailure != nil {
+			return CoreApplyHandle{}, storageFailure
+		}
 		return CoreApplyHandle{}, err
 	}
 	if req.ExpectedVersion != nil && *req.ExpectedVersion != state.Version {
-		return CoreApplyHandle{}, common.NewErrorf("core apply version conflict: expected %d, current %d", *req.ExpectedVersion, state.Version)
+		return CoreApplyHandle{}, newCoreApplyVersionConflictError(*req.ExpectedVersion, state.Version)
 	}
 	if covered, ok := coreApplySnapshotReceiptFor(); ok {
 		reconcileCoveredPendingState(&state, covered)
@@ -909,6 +1009,9 @@ func RegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHandle, er
 		setCoreApplyOutcome(&state, next, "pending", 0, "")
 	}
 	if err := saveCoreApplyStateTx(tx, state); err != nil {
+		if storageFailure := coreApplyStorageFailureOf(err); storageFailure != nil {
+			return CoreApplyHandle{}, storageFailure
+		}
 		return CoreApplyHandle{}, err
 	}
 	resetCoreApplyPrepareFailures()
@@ -1165,7 +1268,7 @@ func readSettingValueTx(tx *gorm.DB, key string) (string, bool, error) {
 func readBaseConfigFromDB(db *gorm.DB) (string, error) {
 	value, found, err := readSettingValueTx(db, "config")
 	if err != nil {
-		return "", err
+		return "", newStorageReadError(err)
 	}
 	if !found {
 		return defaultConfig, nil
@@ -1539,10 +1642,13 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 	if req.ReloadConfig {
 		raw, err := (&ConfigService{}).getConfigFromDB(tx, "")
 		if err != nil {
-			return common.NewError("configuration rejected: invalid core config")
+			if storageFailure := coreApplyStorageFailureOf(err); storageFailure != nil {
+				return storageFailure
+			}
+			return newCoreApplyConfigRejectedError("configuration rejected: invalid core config")
 		}
 		if err := vc.ValidateConfig(*raw); err != nil {
-			return common.NewError("configuration rejected: invalid core config")
+			return newCoreApplyConfigRejectedError("configuration rejected: invalid core config")
 		}
 		// Full config validation already covers inbounds/outbounds/endpoints/
 		// services; do not query/render them a second time.
@@ -1552,7 +1658,7 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 	if len(inboundIDs) > 0 {
 		rows, err := loadInboundsByIDsTx(tx, inboundIDs)
 		if err != nil {
-			return err
+			return newCoreApplyStorageReadFailure(err)
 		}
 		for _, row := range rows {
 			if !row.Enable {
@@ -1560,17 +1666,20 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 			}
 			config, err := (&InboundService{}).renderInboundConfig(tx, row)
 			if err != nil {
-				return common.NewErrorf("invalid inbound %q: configuration rejected", row.Tag)
+				if storageFailure := coreApplyStorageFailureOf(err); storageFailure != nil {
+					return storageFailure
+				}
+				return newCoreApplyConfigRejectedErrorf("invalid inbound %q: configuration rejected", row.Tag)
 			}
 			if err := vc.ValidateInboundConfig(config); err != nil {
-				return common.NewErrorf("invalid inbound %q: configuration rejected", row.Tag)
+				return newCoreApplyConfigRejectedErrorf("invalid inbound %q: configuration rejected", row.Tag)
 			}
 		}
 	}
 	if len(req.OutboundUpsertIDs) > 0 {
 		rows, err := loadOutboundsByIDsTx(tx, req.OutboundUpsertIDs)
 		if err != nil {
-			return err
+			return newCoreApplyStorageReadFailure(err)
 		}
 		for _, row := range rows {
 			encoded, err := row.MarshalJSON()
@@ -1578,14 +1687,14 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 				return err
 			}
 			if err := vc.ValidateOutbound(encoded); err != nil {
-				return common.NewErrorf("invalid outbound %q: configuration rejected", row.Tag)
+				return newCoreApplyConfigRejectedErrorf("invalid outbound %q: configuration rejected", row.Tag)
 			}
 		}
 	}
 	if len(req.EndpointUpsertIDs) > 0 {
 		rows, err := loadEndpointsByIDsTx(tx, req.EndpointUpsertIDs)
 		if err != nil {
-			return err
+			return newCoreApplyStorageReadFailure(err)
 		}
 		for _, row := range rows {
 			encoded, err := row.MarshalJSON()
@@ -1593,7 +1702,7 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 				return err
 			}
 			if err := vc.ValidateEndpointConfig(encoded); err != nil {
-				return common.NewErrorf("invalid endpoint %q: configuration rejected", row.Tag)
+				return newCoreApplyConfigRejectedErrorf("invalid endpoint %q: configuration rejected", row.Tag)
 			}
 		}
 	}
@@ -1601,7 +1710,7 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 	if len(serviceIDs) > 0 {
 		rows, err := loadServicesByIDsTx(tx, serviceIDs)
 		if err != nil {
-			return err
+			return newCoreApplyStorageReadFailure(err)
 		}
 		for _, row := range rows {
 			encoded, err := row.MarshalJSON()
@@ -1609,7 +1718,7 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 				return err
 			}
 			if err := vc.ValidateServiceConfig(encoded); err != nil {
-				return common.NewErrorf("invalid service %q: configuration rejected", row.Tag)
+				return newCoreApplyConfigRejectedErrorf("invalid service %q: configuration rejected", row.Tag)
 			}
 		}
 	}

@@ -51,7 +51,7 @@ func (o *OutboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 	var outbounds []*model.Outbound
 	err := db.Model(model.Outbound{}).Order("id ASC").Scan(&outbounds).Error
 	if err != nil {
-		return nil, err
+		return nil, newStorageReadError(err)
 	}
 	for _, outbound := range outbounds {
 		outboundJson, err := outbound.MarshalJSON()
