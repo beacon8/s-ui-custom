@@ -43,12 +43,6 @@ func resetSettingLocked() {
 	}
 }
 
-func updateSetting(port int, path string, subPort int, subPath string) {
-	if err := runMaintenanceGuardedVoid(func() { updateSettingLocked(port, path, subPort, subPath) }); err != nil {
-		settingGuardFailed(err)
-	}
-}
-
 func updateSettingLocked(port int, path string, subPort int, subPath string) {
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {

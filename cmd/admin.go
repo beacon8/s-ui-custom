@@ -102,12 +102,6 @@ func resetAdminLocked() {
 	fmt.Println("Change them now: s-ui admin -username <user> -password <pass>")
 }
 
-func updateAdmin(username string, password string) {
-	if err := runMaintenanceGuardedVoid(func() { updateAdminLocked(username, password) }); err != nil {
-		adminGuardFailed(err)
-	}
-}
-
 func updateAdminLocked(username string, password string) {
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {

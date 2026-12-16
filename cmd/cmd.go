@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -112,6 +113,12 @@ func ParseCmd() {
 		}
 
 	case "uri":
+		if proceed, code := parseNoFlagCommand("uri", uriCommandUsage, os.Args[2:]); !proceed {
+			if code != 0 {
+				os.Exit(code)
+			}
+			return
+		}
 		getPanelURI()
 
 	case "dbtype":
@@ -123,6 +130,12 @@ func ParseCmd() {
 		fmt.Println(dbType)
 
 	case "healthcheck":
+		if proceed, code := parseNoFlagCommand("healthcheck", healthcheckCommandUsage, os.Args[2:]); !proceed {
+			if code != 0 {
+				os.Exit(code)
+			}
+			return
+		}
 		healthCheck()
 
 	case "dbmigrate":
@@ -132,6 +145,12 @@ func ParseCmd() {
 		}
 
 	case "migrate":
+		if proceed, code := parseNoFlagCommand("migrate", migrateCommandUsage, os.Args[2:]); !proceed {
+			if code != 0 {
+				os.Exit(code)
+			}
+			return
+		}
 		if err := migrateCommand(); err != nil {
 			fmt.Println("Migration failed:", err)
 			os.Exit(1)
@@ -227,4 +246,31 @@ func migrateCommand() error {
 		}
 		return migration.MigrateDb()
 	})
+}
+
+const (
+	uriCommandUsage         = "Usage: s-ui uri\n\nShow the panel URI."
+	migrateCommandUsage     = "Usage: s-ui migrate\n\nMigrate the database from an older version."
+	healthcheckCommandUsage = "Usage: s-ui healthcheck\n\nExit 0 when the panel is listening on its configured port."
+)
+
+// parseNoFlagCommand validates arguments for the three no-option commands
+// before any lock, intent, database, network, or public-IP work. It uses a
+// standard FlagSet with no business flags, keeps help/parse errors free of
+// arbitrary positional/flag text, and preserves normal no-argument behavior.
+func parseNoFlagCommand(name, usage string, args []string) (proceed bool, exitCode int) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	err := fs.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, usage)
+		return false, 0
+	}
+	if err != nil || fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "s-ui %s: invalid arguments\n", name)
+		fmt.Fprintln(os.Stderr, usage)
+		return false, 2
+	}
+	return true, 0
 }
