@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { installTransport, ok, fail, type TestTransport, type TransportReply } from './testTransport'
 import { useClientPage } from './useClientPage'
+import api from '@/plugins/api'
 import { buildClientFilter, IdempotencyGuard, clientError } from './api'
 import Data from '@/store/modules/data'
 import type { ClientPageRow, ClientPageResponse, ClientSelection } from '@/types/clients'
@@ -634,21 +635,28 @@ describe('runtime snapshot ownership and failure semantics', () => {
       return ok({})
     })
     const page = useClientPage()
-    await page.start()
-    await vi.waitFor(() => expect(deferred).toHaveLength(1))
-    visibility = 'hidden'
-    document.dispatchEvent(new Event('visibilitychange'))
-    deferred[0](ok({ sampledAt: 250, items: [{ id: 1, runtime: live(false, 0, 0, 0, 0), up: 0, down: 0, totalUp: 0, totalDown: 0, onlineAt: 0 }] }))
-    await vi.waitFor(() => expect(page.items.value[0].runtime?.connections).toBe(4))
-    expect(page.runtimeSampledAt.value).toBe(100)
-    visibility = 'visible'
-    document.dispatchEvent(new Event('visibilitychange'))
-    await vi.waitFor(() => expect(page.items.value[0].runtime?.connections).toBe(7))
-    expect(page.runtimeSampledAt.value).toBe(300)
-    expect(runtimeCalls).toBe(2)
-    page.stop()
-    if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor)
-    else Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' })
+    try {
+      await page.start()
+      await vi.waitFor(() => expect(deferred).toHaveLength(1))
+      visibility = 'hidden'
+      document.dispatchEvent(new Event('visibilitychange'))
+      deferred[0](ok({ sampledAt: 250, items: [{ id: 1, runtime: live(false, 0, 0, 0, 0), up: 0, down: 0, totalUp: 0, totalDown: 0, onlineAt: 0 }] }))
+      await vi.waitFor(() => expect(page.items.value[0].runtime?.connections).toBe(4))
+      expect(page.runtimeSampledAt.value).toBe(100)
+      // Let the stale request's finally release the single-flight slot before
+      // re-showing; visible polling then starts one fresh request immediately.
+      await new Promise(resolve => setTimeout(resolve, 0))
+      await Promise.resolve()
+      visibility = 'visible'
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.waitFor(() => expect(page.items.value[0].runtime?.connections).toBe(7))
+      expect(page.runtimeSampledAt.value).toBe(300)
+      expect(runtimeCalls).toBe(2)
+    } finally {
+      page.stop()
+      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor)
+      else Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' })
+    }
 
     // Unmount/stop while pending: late answer must not write state.
     let lateResolve: ((value: TransportReply) => void) | null = null
@@ -693,6 +701,323 @@ describe('runtime snapshot ownership and failure semantics', () => {
     await first
     await page.refreshRuntime()
     expect(transport.find('POST', 'api/clients/runtime')).toHaveLength(2)
+    page.stop()
+  })
+})
+
+
+describe('runtime strict identity, duplicate handling and safe failure codes', () => {
+  const live = (connections = 2) => ({ online: true, connections, ips: 1, upBps: 100, downBps: 200 })
+  const usageRow = (id: number, extra: Partial<ClientPageRow> = {}): ClientPageRow => row(id, {
+    up: 10,
+    down: 20,
+    totalUp: 100,
+    totalDown: 200,
+    onlineAt: 55,
+    runtime: live(4),
+    ...extra,
+  })
+
+  it('accepts only JSON number safe positive IDs, ignores duplicates with ambiguity, and preserves missing vs zero usage fields', async () => {
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') {
+        return ok(pageResponse([
+          usageRow(1),
+          usageRow(2),
+          usageRow(3),
+          usageRow(4),
+        ], { sampledAt: 100 }))
+      }
+      if (req.url === 'api/clients/runtime') {
+        return ok({
+          sampledAt: 200,
+          items: [
+            // Invalid non-number IDs must not coerce to client 1.
+            { id: true, runtime: live(9), up: 900, down: 900, totalUp: 900, totalDown: 900, onlineAt: 900 },
+            { id: [1], runtime: live(9), up: 900, down: 900, totalUp: 900, totalDown: 900, onlineAt: 900 },
+            { id: '1', runtime: live(9), up: 900, down: 900, totalUp: 900, totalDown: 900, onlineAt: 900 },
+            { id: 1.5, runtime: live(9), up: 900, down: 900, totalUp: 900, totalDown: 900, onlineAt: 900 },
+            // Normal item with explicit 0 usage values and missing optional fields.
+            { id: 2, runtime: live(6), up: 0, down: 0 },
+            // Duplicate ID 3: ambiguous, must not use the last item or write usage.
+            { id: 3, runtime: live(7), up: 70, down: 70, totalUp: 700, totalDown: 700, onlineAt: 70 },
+            { id: 3, runtime: live(8), up: 80, down: 80, totalUp: 800, totalDown: 800, onlineAt: 80 },
+            // Explicit zero fields are written when present.
+            { id: 4, runtime: live(0), up: 0, down: 0, totalUp: 0, totalDown: 0, onlineAt: 0 },
+          ],
+        })
+      }
+      return ok({})
+    })
+    const page = useClientPage()
+    await page.loadPage()
+    const result = await page.refreshRuntime()
+    expect(result.ok).toBe(true)
+    expect(page.items.value.map(r => r.id)).toEqual([1, 2, 3, 4])
+    // Row 1: only invalid lookalikes were returned -> missing ID becomes unavailable.
+    expect(page.items.value[0].runtime).toBeNull()
+    // Row 2: present with 0 fields, missing total/onlineAt remain previous values.
+    expect(page.items.value[1].runtime?.connections).toBe(6)
+    expect(page.items.value[1].up).toBe(0)
+    expect(page.items.value[1].down).toBe(0)
+    expect(page.items.value[1].totalUp).toBe(100)
+    expect(page.items.value[1].totalDown).toBe(200)
+    expect(page.items.value[1].onlineAt).toBe(55)
+    // Row 3: duplicate ambiguous -> runtime null and usage untouched.
+    expect(page.items.value[2].runtime).toBeNull()
+    expect(page.items.value[2].up).toBe(10)
+    expect(page.items.value[2].down).toBe(20)
+    expect(page.items.value[2].totalUp).toBe(100)
+    expect(page.items.value[2].totalDown).toBe(200)
+    expect(page.items.value[2].onlineAt).toBe(55)
+    // Row 4: explicit zero usage and runtime 0 connections are reliable zeros.
+    expect(page.items.value[3].runtime).toEqual({ online: true, connections: 0, ips: 1, upBps: 100, downBps: 200 })
+    expect(page.items.value[3].up).toBe(0)
+    expect(page.items.value[3].totalUp).toBe(0)
+    expect(page.items.value[3].onlineAt).toBe(0)
+    page.stop()
+  })
+
+  it('uses a fixed local safe code and sanitized message even when server returns sensitive code/message; auth failure path still logs out', async () => {
+    const sensitive = 'SECRET_CODE_Bearer token=secret /api/clients/runtime?authorization=x'
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') return ok(pageResponse([usageRow(1)], { sampledAt: 100 }))
+      if (req.url === 'api/clients/runtime') {
+        return fail(sensitive, { code: sensitive, message: sensitive, raw: { response: sensitive } }, 503)
+      }
+      return ok({})
+    })
+    const page = useClientPage()
+    await page.loadPage()
+    const failed = await page.refreshRuntime()
+    expect(failed.ok).toBe(false)
+    expect(failed.detail?.code).toBe('RUNTIME_UNAVAILABLE')
+    expect(failed.detail?.message).toBe('Runtime unavailable')
+    expect(failed.detail?.raw).toBeNull()
+    expect(JSON.stringify(failed)).not.toContain('SECRET_CODE')
+    expect(JSON.stringify(failed)).not.toContain('token=secret')
+    expect(page.items.value[0].runtime).toBeNull()
+    page.stop()
+
+    // 401 keeps the existing HttpUtils logout flow and never leaks the raw body/code.
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') return ok(pageResponse([usageRow(1)], { sampledAt: 100 }))
+      if (req.url === 'api/clients/runtime') {
+        return fail(sensitive, { code: sensitive, message: sensitive }, 401)
+      }
+      return ok({})
+    })
+    const page2 = useClientPage()
+    await page2.loadPage()
+    const authFailed = await page2.refreshRuntime()
+    expect(authFailed.ok).toBe(false)
+    expect(authFailed.detail?.code).toBe('RUNTIME_UNAVAILABLE')
+    expect(JSON.stringify(authFailed)).not.toContain('SECRET_CODE')
+    await vi.waitFor(() => expect(transport.requests.some(r => r.url === 'api/logout')).toBe(true), { timeout: 1000 })
+    page2.stop()
+  })
+})
+
+describe('runtime single in-flight, timeout, hidden/visible and unmount start races', () => {
+  const live = (connections = 1) => ({ online: true, connections, ips: 1, upBps: 100, downBps: 200 })
+  const flushMicro = async (times = 12) => {
+    for (let i = 0; i < times; i++) await Promise.resolve()
+  }
+
+  it('keeps exactly one real runtime POST while page changes/hide-show/timers fire, then resumes on the next regular tick', async () => {
+    vi.useFakeTimers()
+    let visibility: 'visible' | 'hidden' = 'visible'
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility })
+    let active = 0
+    let maxActive = 0
+    const runtimeDeferred: Array<{ resolve: (reply: TransportReply) => void, ids: number[] }> = []
+    let pageCalls = 0
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') {
+        pageCalls++
+        return ok(pageResponse([row(pageCalls, { runtime: live(pageCalls + 10) })], { sampledAt: 1000 + pageCalls }))
+      }
+      if (req.url === 'api/clients/runtime') {
+        active++
+        maxActive = Math.max(maxActive, active)
+        const ids = [...((req.data as { ids?: number[] }).ids ?? [])]
+        return new Promise(resolve => {
+          runtimeDeferred.push({
+            ids,
+            resolve: (reply) => { active--; resolve(reply) },
+          })
+        })
+      }
+      return ok({})
+    })
+    const page = useClientPage()
+    try {
+      const started = page.start()
+      await started
+      await flushMicro()
+      expect(runtimeDeferred).toHaveLength(1)
+      expect(runtimeDeferred[0].ids).toEqual([1])
+      expect(page.items.value[0].runtime?.connections).toBe(11)
+
+      // Repeated page changes while the first POST is still pending.
+      await page.loadPage()
+      await flushMicro()
+      expect(page.items.value[0].id).toBe(2)
+      const staleOnPage2 = await page.refreshRuntime()
+      expect(staleOnPage2.stale).toBe(true)
+      expect(runtimeDeferred).toHaveLength(1)
+
+      // Hide then show while still pending, plus timer ticks.
+      visibility = 'hidden'
+      document.dispatchEvent(new Event('visibilitychange'))
+      visibility = 'visible'
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushMicro()
+      expect(runtimeDeferred).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(2000)
+      await flushMicro()
+      expect(runtimeDeferred).toHaveLength(1)
+      // Another page change while pending still must not create a second POST.
+      await page.loadPage()
+      await flushMicro()
+      const staleOnPage3 = await page.refreshRuntime()
+      expect(staleOnPage3.stale).toBe(true)
+      expect(runtimeDeferred).toHaveLength(1)
+      expect(maxActive).toBe(1)
+      expect(page.items.value[0].id).toBe(3)
+      expect(page.items.value[0].runtime?.connections).toBe(13)
+      expect(page.runtimeSampledAt.value).toBe(1003)
+
+      // Old request completes after invalidation: no write, no time change; its finally releases the slot.
+      runtimeDeferred[0].resolve(ok({
+        sampledAt: 9999,
+        items: [{ id: 1, runtime: live(99), up: 99, down: 99, totalUp: 99, totalDown: 99, onlineAt: 99 }],
+      }))
+      await flushMicro()
+      expect(active).toBe(0)
+      expect(page.items.value[0].id).toBe(3)
+      expect(page.items.value[0].runtime?.connections).toBe(13)
+      expect(page.runtimeSampledAt.value).toBe(1003)
+
+      // Next regular 2-second tick resumes with current page IDs only.
+      await vi.advanceTimersByTimeAsync(2000)
+      await flushMicro()
+      expect(runtimeDeferred).toHaveLength(2)
+      expect(runtimeDeferred[1].ids).toEqual([3])
+      expect(maxActive).toBe(1)
+      runtimeDeferred[1].resolve(ok({
+        sampledAt: 5555,
+        items: [{ id: 3, runtime: live(33), up: 3, down: 4, totalUp: 5, totalDown: 6, onlineAt: 7 }],
+      }))
+      await flushMicro()
+      expect(page.items.value[0].runtime?.connections).toBe(33)
+      expect(page.items.value[0].up).toBe(3)
+      expect(page.runtimeSampledAt.value).toBe(5555)
+      expect(active).toBe(0)
+      expect(maxActive).toBe(1)
+    } finally {
+      page.stop()
+      while (runtimeDeferred.length && active > 0) {
+        runtimeDeferred[runtimeDeferred.length - 1].resolve(ok({ sampledAt: 1, items: [] }))
+        await flushMicro()
+      }
+      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor)
+      else Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' })
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not rebuild an interval/request when stop happens before start awaits loadPage', async () => {
+    vi.useFakeTimers()
+    let resolvePage: ((reply: TransportReply) => void) | null = null
+    let runtimeCalls = 0
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') return new Promise(resolve => { resolvePage = resolve })
+      if (req.url === 'api/clients/runtime') { runtimeCalls++; return ok({ sampledAt: 1, items: [] }) }
+      return ok({})
+    })
+    const page = useClientPage()
+    try {
+      const starting = page.start()
+      await flushMicro()
+      expect(resolvePage).not.toBeNull()
+      page.stop()
+      const timersAfterStop = vi.getTimerCount()
+      resolvePage!(ok(pageResponse([row(1)], { sampledAt: 100 })))
+      await starting
+      await flushMicro()
+      expect(vi.getTimerCount()).toBe(timersAfterStop)
+      expect(runtimeCalls).toBe(0)
+      await vi.advanceTimersByTimeAsync(10000)
+      await flushMicro()
+      expect(runtimeCalls).toBe(0)
+      expect(vi.getTimerCount()).toBe(timersAfterStop)
+    } finally {
+      page.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('sets a finite timeout only on the clients/runtime POST', async () => {
+    let runtimeTimeout: number | undefined
+    const requestTimeouts: Record<string, number | undefined> = {}
+    const baseAdapter = api.defaults.adapter as unknown as ((config: any) => Promise<any>) | undefined
+    api.defaults.adapter = (async (config: any) => {
+      const url = String(config.url)
+      requestTimeouts[url] = config.timeout
+      if (url.includes('api/clients/runtime')) runtimeTimeout = config.timeout
+      return baseAdapter!(config)
+    }) as typeof api.defaults.adapter
+    try {
+      transport.setHandler((req) => {
+        if (req.url === 'api/clients/page') return ok(pageResponse([row(1, { runtime: live(1) })], { sampledAt: 100 }))
+        if (req.url === 'api/clients/runtime') {
+          return ok({ sampledAt: 200, items: [{ id: 1, runtime: live(2), up: 1, down: 1, totalUp: 1, totalDown: 1, onlineAt: 1 }] })
+        }
+        return ok({})
+      })
+      const page = useClientPage()
+      await page.loadPage()
+      await page.refreshRuntime()
+      expect(runtimeTimeout).toBe(10000)
+      expect(requestTimeouts['api/clients/page'] ?? 0).toBe(0)
+      page.stop()
+    } finally {
+      api.defaults.adapter = baseAdapter as typeof api.defaults.adapter
+    }
+  })
+
+  it('late stale network exception after page change cannot clear the new page runtime or time; next refresh recovers', async () => {
+    const deferred: Array<(reply: TransportReply) => void> = []
+    let runtimeCalls = 0
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') {
+        const pageNo = transport.requests.filter(r => r.url === 'api/clients/page').length
+        return ok(pageResponse([row(pageNo, { runtime: live(pageNo) })], { sampledAt: 1000 + pageNo }))
+      }
+      if (req.url === 'api/clients/runtime') {
+        runtimeCalls++
+        if (runtimeCalls === 1) return new Promise(resolve => { deferred.push(resolve) })
+        return ok({ sampledAt: 6000, items: [{ id: 2, runtime: live(22), up: 1, down: 2, totalUp: 3, totalDown: 4, onlineAt: 5 }] })
+      }
+      return ok({})
+    })
+    const page = useClientPage()
+    await page.loadPage() // page 1
+    const oldRequest = page.refreshRuntime()
+    await vi.waitFor(() => expect(deferred).toHaveLength(1))
+    await page.loadPage() // page 2
+    expect(page.items.value[0].id).toBe(2)
+    expect(page.runtimeSampledAt.value).toBe(1002)
+    deferred[0]({ data: { success: false, msg: 'secret exception text', obj: { code: 'SECRET' } }, networkError: true, message: 'secret exception text' })
+    await oldRequest
+    expect(page.items.value[0].runtime?.connections).toBe(2)
+    expect(page.runtimeSampledAt.value).toBe(1002)
+    expect(page.error.value).toBe('')
+    await page.refreshRuntime()
+    expect(page.items.value[0].runtime?.connections).toBe(22)
+    expect(page.runtimeSampledAt.value).toBe(6000)
     page.stop()
   })
 })

@@ -204,7 +204,12 @@ const clientApi = {
     return HttpUtils.get<ClientPageResponse>('api/clients/page', buildClientPageParams(query))
   },
   runtime(ids: number[]): Promise<Msg<ClientRuntimeResponse>> {
-    return HttpUtils.post<ClientRuntimeResponse>('api/clients/runtime', { ids }, { headers: JSON_HEADERS }, true)
+    return HttpUtils.post<ClientRuntimeResponse>('api/clients/runtime', { ids }, {
+      headers: JSON_HEADERS,
+      // Bounded per-request timeout: this POST has no global default and a
+      // single stuck poll must release the single-flight slot.
+      timeout: 10_000,
+    }, true)
   },
   options(kind: 'inbound' | 'outbound' | 'group', q = '', ids: (number | string)[] = [], cursor = '', limit = 50): Promise<Msg<ClientOptionsResponse>> {
     return HttpUtils.get<ClientOptionsResponse>('api/clients/options', optionsQuery(kind, q, ids, cursor, limit))
