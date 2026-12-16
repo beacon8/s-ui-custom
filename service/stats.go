@@ -27,6 +27,10 @@ type onlines struct {
 	// with the snapshot so bounded page lookups never scan Outbound. It is
 	// unexported so JSON payloads stay unchanged.
 	outboundIndex map[string]struct{}
+	// summary is the immutable, precomputed bounded preview used by the home
+	// online summary endpoint; it is built before publication so readers never
+	// copy or scan the full tag lists.
+	summary *onlineSummarySnapshot
 }
 
 // afterStatsDrainHook is a test seam for the interval between draining the
@@ -241,6 +245,7 @@ func publishOnlineResources(online *onlines) {
 		User:          online.User,
 		Outbound:      online.Outbound,
 		outboundIndex: newOnlineOutboundIndex(online),
+		summary:       buildOnlineSummarySnapshot(online),
 	}
 	statsMu.Lock()
 	onlineResources = snapshot
