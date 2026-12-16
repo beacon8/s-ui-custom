@@ -308,6 +308,10 @@ type SessionInfo struct {
 type userIPState struct {
 	sessions int
 	since    time.Time
+	// order is the tracker-local first-created generation for this prefix;
+	// orderElem is its position in clientIPOrder (clients only).
+	order     uint64
+	orderElem *list.Element
 }
 
 // UserIPInfo is one entry of the per-user IP list.
@@ -422,6 +426,8 @@ type SessionTracker struct {
 	userIPLimits  map[string]int
 	userIPs       map[string]map[netip.Prefix]*userIPState
 	clientIPs     map[uint64]map[netip.Prefix]*userIPState
+	clientIPOrder map[uint64]*list.List
+	nextIPOrder   uint64
 	ipv4PrefixLen int
 	ipv6PrefixLen int
 	ipLimitDryRun bool
@@ -478,6 +484,7 @@ func NewSessionTracker() *SessionTracker {
 		userIPLimits:         make(map[string]int),
 		userIPs:              make(map[string]map[netip.Prefix]*userIPState),
 		clientIPs:            make(map[uint64]map[netip.Prefix]*userIPState),
+		clientIPOrder:        make(map[uint64]*list.List),
 		ipv4PrefixLen:        32,
 		ipv6PrefixLen:        64,
 		instanceID:           fmt.Sprintf("%d-%d", time.Now().UnixNano(), trackerInstanceSeq.Add(1)),
@@ -1076,12 +1083,7 @@ func (t *SessionTracker) trackIPLocked(session *Session) {
 		trackIPEntry(ips, session.ipKey)
 	}
 	if session.ClientID > 0 {
-		ips := t.clientIPs[session.ClientID]
-		if ips == nil {
-			ips = make(map[netip.Prefix]*userIPState)
-			t.clientIPs[session.ClientID] = ips
-		}
-		trackIPEntry(ips, session.ipKey)
+		t.trackClientIPLocked(session.ClientID, session.ipKey)
 	}
 }
 
@@ -1098,12 +1100,7 @@ func (t *SessionTracker) releaseIPLocked(session *Session) {
 		}
 	}
 	if session.ClientID > 0 {
-		if ips := t.clientIPs[session.ClientID]; ips != nil {
-			releaseIPEntry(ips, session.ipKey)
-			if len(ips) == 0 {
-				delete(t.clientIPs, session.ClientID)
-			}
-		}
+		t.releaseClientIPLocked(session.ClientID, session.ipKey)
 	}
 }
 
