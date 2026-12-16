@@ -329,6 +329,13 @@ func wrapTrafficDBError(err error) error {
 	return fmt.Errorf("%w: %w", ErrTrafficDatabaseUnavailable, err)
 }
 
+func trafficAccountingDBContextErr(db *gorm.DB) error {
+	if db == nil || db.Statement == nil || db.Statement.Context == nil {
+		return nil
+	}
+	return db.Statement.Context.Err()
+}
+
 func checkTrafficLedgerAnchor(db *gorm.DB, ledger *trafficSpoolLedger) error {
 	if ledger == nil || ledger.LastBatchID == 0 {
 		return nil
@@ -631,6 +638,9 @@ func (a *TrafficAccounting) Sample(tracker *core.SessionTracker, db *gorm.DB, op
 
 func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions) (TrafficAccountingSampleResult, error) {
 	var result TrafficAccountingSampleResult
+	if err := trafficAccountingDBContextErr(db); err != nil {
+		return result, err
+	}
 	ledger, err := a.spool.loadLedger()
 	if err != nil {
 		return result, err
@@ -961,6 +971,9 @@ func (a *TrafficAccounting) runTrafficBoundaryLocked(tracker *core.SessionTracke
 		return outcome, err
 	}
 	defer unlock()
+	if err := trafficAccountingDBContextErr(db); err != nil {
+		return outcome, err
+	}
 
 	settleAll := func() error {
 		ledger, err := a.spool.loadLedger()

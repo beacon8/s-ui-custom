@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -54,7 +55,7 @@ func (v6b2aFakeRuntimeApp) Start() error {
 	return nil
 }
 
-func (v6b2aFakeRuntimeApp) RestartApp() {
+func (v6b2aFakeRuntimeApp) RestartApp(ctx context.Context) error {
 	fmt.Println("RESTART_ENTERED")
 	if err := v6b2aLockHeldByPanel(); err != nil {
 		fmt.Println("LOCK_LOST_RESTART", err)
@@ -63,9 +64,10 @@ func (v6b2aFakeRuntimeApp) RestartApp() {
 	}
 	_, _ = v6b2aLifecycleInput.ReadString('\n')
 	fmt.Println("RESTART_DONE")
+	return nil
 }
 
-func (v6b2aFakeRuntimeApp) Stop() {
+func (v6b2aFakeRuntimeApp) Stop(ctx context.Context) error {
 	fmt.Println("STOP_ENTERED")
 	if err := v6b2aLockHeldByPanel(); err != nil {
 		fmt.Println("LOCK_LOST_STOP", err)
@@ -74,6 +76,7 @@ func (v6b2aFakeRuntimeApp) Stop() {
 	}
 	_, _ = v6b2aLifecycleInput.ReadString('\n')
 	fmt.Println("STOP_DONE")
+	return nil
 }
 
 func TestV6B2aLifecycleHelperProcess(t *testing.T) {
