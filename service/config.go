@@ -290,19 +290,27 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 		return err
 	}
 	// A successful start from the committed snapshot satisfies every pending
-	// apply task at or below that snapshot version.
-	if err = markCoreApplyApplied(snapshot.Version); err != nil {
-		logger.Warning("unable to record core apply after start: ", err)
+	// apply task at or below that snapshot version. Record the box-bound
+	// snapshot receipt first so a registration write failure is retried as a
+	// non-destructive record-only operation instead of replaying delete intents.
+	recordCoreApplySnapshotReceipt(snapshot.Version)
+	markErr := markCoreApplyAppliedObserved(snapshot.Version)
+	if markErr != nil {
+		logger.Warning("unable to record core apply after start: ", markErr)
 	}
 	// A save may have committed while this start was in progress; apply its
 	// task under the lifecycle lock before returning.
-	if err = applyPendingCoreLocked(); err != nil {
-		logger.Warning("unable to apply pending core tasks after start: ", err)
+	drainErr := applyPendingCoreLocked()
+	if drainErr != nil {
+		logger.Warning("unable to apply pending core tasks after start: ", drainErr)
 	}
 	// Cleared on success, or one failure arms the cooldown forever.
 	failMu.Lock()
 	lastStartFailTime = time.Time{}
 	failMu.Unlock()
+	if markErr != nil && drainErr != nil {
+		return drainErr
+	}
 	logger.Info("sing-box started")
 	return nil
 }
@@ -359,8 +367,10 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 		logger.Error("restart sing-box err (start):", err.Error())
 		return err
 	}
-	if err := markCoreApplyApplied(snapshot.Version); err != nil {
+	recordCoreApplySnapshotReceipt(snapshot.Version)
+	if err := markCoreApplyAppliedObserved(snapshot.Version); err != nil {
 		logger.Warning("unable to record core apply after restart: ", err)
+		return err
 	}
 	logger.Info("sing-box restarted with new config")
 	return nil

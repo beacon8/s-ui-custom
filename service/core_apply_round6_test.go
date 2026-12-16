@@ -299,3 +299,296 @@ func TestCoreApplyStartSnapshotMarkFailureDoesNotReplayDelete(t *testing.T) {
 		newAliceExtra.exchange(t, "new-alice-extra-after-startup-recovered")
 	})
 }
+
+func TestCoreApplyPartialReceiptThenNewDeleteIntentSameTag(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		_, inboundA, portA := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
+		addProductionInboundWithOptions(t, "apply-in-b", map[string]any{"multiplex": map[string]any{"enabled": true}})
+		echoPort := iv306aStartEcho(t)
+		const uuidAlice = "53535353-5353-4353-8353-535353535011"
+		var bRow model.Inbound
+		if err := database.GetDB().Where("tag = ?", "apply-in-b").First(&bRow).Error; err != nil {
+			t.Fatal(err)
+		}
+		var bOpts map[string]any
+		_ = json.Unmarshal(bRow.Options, &bOpts)
+		portB := int(bOpts["listen_port"].(float64))
+		alice := saveVLESSClientMany(t, "alice-newintent", uuidAlice, []uint{inboundA.Id, bRow.Id})
+		oldAPort := startApplySmuxClient(t, portA, uuidAlice)
+		oldBPort := startApplySmuxClient(t, portB, uuidAlice)
+		oldAConn := iv306aOpenSocks(t, oldAPort, echoPort)
+		oldBConn := iv306aOpenSocks(t, oldBPort, echoPort)
+		oldAConn.exchange(t, "old-a-init")
+		oldBConn.exchange(t, "old-b-init")
+		iv306aWaitSession(t, corePtr, "alice-newintent", uint64(alice.Id))
+
+		coreApplySkipPublishHook = func(handle CoreApplyHandle) bool { return true }
+		for _, tag := range []string{inboundA.Tag, "apply-in-b"} {
+			tagJSON, _ := json.Marshal(tag)
+			if _, err := (&ConfigService{}).Save("inbounds", "del", json.RawMessage(tagJSON), "", "admin", "panel.example"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		createReplacementInbound(t, inboundA.Tag, portA, fmt.Sprint(alice.Id))
+		createReplacementInbound(t, "apply-in-b", portB, fmt.Sprint(alice.Id))
+		coreApplySkipPublishHook = nil
+		coreApplyApplyHook = func(version uint64, kind, target string) error {
+			if kind == "inbound_add" && target == "apply-in-b" {
+				return fmt.Errorf("injected B add failure")
+			}
+			return nil
+		}
+		state, _ := loadCoreApplyStateTx(database.GetDB(), false)
+		if res := PublishCoreApply(CoreApplyHandle{Version: state.Version}); res.State != "failed" {
+			t.Fatalf("first partial replacement = %+v", res)
+		}
+		exchangeOrClosed(t, oldAConn, true, "initial-old-a")
+		exchangeOrClosed(t, oldBConn, true, "initial-old-b")
+		firstNewPort := startApplySmuxClient(t, portA, uuidAlice)
+		firstNewConn := iv306aOpenSocks(t, firstNewPort, echoPort)
+		firstNewConn.exchange(t, "first-new-entity-before-new-delete")
+		// A newer delete+recreate intent for tag A commits while old partial
+		// tasks are pending; it must win over the old receipt and delete the
+		// first replacement entity.
+		coreApplySkipPublishHook = func(handle CoreApplyHandle) bool { return true }
+		tagJSON, _ := json.Marshal(inboundA.Tag)
+		if _, err := (&ConfigService{}).Save("inbounds", "del", json.RawMessage(tagJSON), "", "admin", "panel.example"); err != nil {
+			t.Fatal(err)
+		}
+		secondNew := createReplacementInbound(t, inboundA.Tag, portA, fmt.Sprint(alice.Id))
+		coreApplySkipPublishHook = nil
+		coreApplyApplyHook = nil
+		retried, err := RetryCoreApply()
+		if err != nil || retried.State != "applied" {
+			t.Fatalf("retry newer delete intent = %+v err=%v", retried, err)
+		}
+		// First replacement entity must be gone/cut; newest entity and B work.
+		exchangeOrClosed(t, firstNewConn, true, "first-new-entity-after-new-delete")
+		secondNewPort := startApplySmuxClient(t, portA, uuidAlice)
+		secondNewConn := iv306aOpenSocks(t, secondNewPort, echoPort)
+		secondNewConn.exchange(t, "second-new-entity")
+		newBPort := startApplySmuxClient(t, portB, uuidAlice)
+		newBConn := iv306aOpenSocks(t, newBPort, echoPort)
+		newBConn.exchange(t, "new-b-entity")
+		_ = secondNew
+	})
+}
+
+func TestCoreApplyPartialReceiptThenCompatibleRotation(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db, inboundA, portA := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
+		addProductionInboundWithOptions(t, "apply-in-b", map[string]any{"multiplex": map[string]any{"enabled": true}})
+		var bRow model.Inbound
+		if err := db.Where("tag = ?", "apply-in-b").First(&bRow).Error; err != nil {
+			t.Fatal(err)
+		}
+		var bOpts map[string]any
+		_ = json.Unmarshal(bRow.Options, &bOpts)
+		portB := int(bOpts["listen_port"].(float64))
+		echoPort := iv306aStartEcho(t)
+		const (
+			uuidA1 = "54545454-5454-4454-8454-545454545011"
+			uuidB1 = "54545454-5454-4454-8454-545454545012"
+			uuidB2 = "54545454-5454-4454-8454-545454545013"
+		)
+		alice := saveVLESSClientMany(t, "alice-compatrot", uuidA1, []uint{inboundA.Id, bRow.Id})
+		bob := saveVLESSClientMany(t, "bob-compatrot", uuidB1, []uint{inboundA.Id, bRow.Id})
+		// Partial delete+recreate of A/B, fail B Add so A replacement gets a
+		// replacement receipt while B stays pending.
+		coreApplySkipPublishHook = func(handle CoreApplyHandle) bool { return true }
+		for _, tag := range []string{inboundA.Tag, "apply-in-b"} {
+			tagJSON, _ := json.Marshal(tag)
+			if _, err := (&ConfigService{}).Save("inbounds", "del", json.RawMessage(tagJSON), "", "admin", "panel.example"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		initUsers := fmt.Sprintf("%d,%d", alice.Id, bob.Id)
+		createReplacementInbound(t, inboundA.Tag, portA, initUsers)
+		createReplacementInbound(t, "apply-in-b", portB, initUsers)
+		coreApplySkipPublishHook = nil
+		coreApplyApplyHook = func(version uint64, kind, target string) error {
+			if kind == "inbound_add" && target == "apply-in-b" {
+				return fmt.Errorf("injected B add failure")
+			}
+			return nil
+		}
+		state, _ := loadCoreApplyStateTx(db, false)
+		if res := PublishCoreApply(CoreApplyHandle{Version: state.Version}); res.State != "failed" {
+			t.Fatalf("first partial replacement = %+v", res)
+		}
+		// New A entity has fresh carriers for alice and bob.
+		newAPort := startApplySmuxClient(t, portA, uuidA1)
+		newABobPort := startApplySmuxClient(t, portA, uuidB1)
+		aliceConn := iv306aOpenSocks(t, newAPort, echoPort)
+		bobConn := iv306aOpenSocks(t, newABobPort, echoPort)
+		aliceConn.exchange(t, "alice-new-entity-before-rotation")
+		bobConn.exchange(t, "bob-new-entity-before-rotation")
+
+		// While old partial tasks remain pending, rotate bob credential on the
+		// receipt-covered new A entity. Compatible update must run (not delete
+		// the entity), revoke old bob carrier, preserve unchanged alice carrier.
+		var bobRow model.Client
+		if err := db.First(&bobRow, bob.Id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := saveClientEdit(t, bobRow, func(p map[string]any) {
+			p["uuid"] = uuidB2
+			p["config"] = map[string]any{"vless": map[string]any{"name": "bob-compatrot", "uuid": uuidB2, "flow": ""}}
+		}); err != nil {
+			t.Fatalf("bob rotation while partial pending: %v", err)
+		}
+		state, result := latestCoreApplyState(t)
+		if result.State != "failed" || len(state.Pending) == 0 {
+			t.Fatalf("state after rotation with B still failing = %+v pending=%d", result, len(state.Pending))
+		}
+		exchangeOrClosed(t, bobConn, true, "bob-old-carrier-after-compatible-rotation")
+		if ok, _ := tryOpenSocks(t, newABobPort, echoPort); ok {
+			t.Fatal("old bob mux opened new stream after compatible rotation")
+		}
+		aliceConn.exchange(t, "alice-unchanged-after-bob-rotation")
+		aliceExtra := iv306aOpenSocks(t, newAPort, echoPort)
+		aliceExtra.exchange(t, "alice-extra-after-bob-rotation")
+		newBobPort := startApplySmuxClient(t, portA, uuidB2)
+		newBobConn := iv306aOpenSocks(t, newBobPort, echoPort)
+		newBobConn.exchange(t, "bob-new-credential")
+
+		// Clear B Add failure and retry: receipt-covered A must stay as a
+		// compatible update (alice/bob carriers survive), and B gets built.
+		coreApplyApplyHook = nil
+		retried, err := RetryCoreApply()
+		if err != nil || retried.State != "applied" {
+			t.Fatalf("retry after compatible rotation = %+v err=%v", retried, err)
+		}
+		aliceConn.exchange(t, "alice-after-final-retry")
+		aliceExtra.exchange(t, "alice-extra-after-final-retry")
+		newBobConn.exchange(t, "bob-new-after-final-retry")
+		newBAlicePort := startApplySmuxClient(t, portB, uuidA1)
+		newBAliceConn := iv306aOpenSocks(t, newBAlicePort, echoPort)
+		newBAliceConn.exchange(t, "b-alice-new")
+		newBBobPort := startApplySmuxClient(t, portB, uuidB2)
+		newBBobConn := iv306aOpenSocks(t, newBBobPort, echoPort)
+		newBBobConn.exchange(t, "b-bob-new")
+	})
+}
+
+func TestCoreApplyReloadSnapshotMarkFailureDoesNotReplayDelete(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db, inbound, port := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
+		echoPort := iv306aStartEcho(t)
+		const uuidAlice = "55555555-5555-4555-8555-555555555011"
+		alice := saveVLESSClientMany(t, "alice-reloadmark", uuidAlice, []uint{inbound.Id})
+		oldPort := startApplySmuxClient(t, port, uuidAlice)
+		oldConn := iv306aOpenSocks(t, oldPort, echoPort)
+		oldConn.exchange(t, "old-alice-reload-init")
+
+		baseCfg, err := (&SettingService{}).GetConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		coreApplySkipPublishHook = func(handle CoreApplyHandle) bool { return true }
+		tagJSON, _ := json.Marshal(inbound.Tag)
+		if _, err := (&ConfigService{}).Save("inbounds", "del", json.RawMessage(tagJSON), "", "admin", "panel.example"); err != nil {
+			t.Fatal(err)
+		}
+		createReplacementInbound(t, inbound.Tag, port, fmt.Sprint(alice.Id))
+		if _, err := (&ConfigService{}).Save("config", "edit", json.RawMessage(baseCfg), "", "admin", "panel.example"); err != nil {
+			t.Fatalf("config reload save: %v", err)
+		}
+		coreApplySkipPublishHook = nil
+		// Add another compatible client task? Not needed; reload config combined
+		// with delete/recreate tasks in one pending round.
+		state, _ := loadCoreApplyStateTx(db, false)
+		if len(state.Pending) < 2 {
+			t.Fatalf("expected merged reload+delete/recreate pending, got %+v", state.Pending)
+		}
+		var markCalls int32
+		var failMark int32 = 1
+		coreApplyMarkAppliedHook = func(tx *gorm.DB) error {
+			atomic.AddInt32(&markCalls, 1)
+			if atomic.LoadInt32(&failMark) == 1 {
+				return fmt.Errorf("injected reload mark failure")
+			}
+			return nil
+		}
+		first := PublishCoreApply(CoreApplyHandle{Version: state.Version})
+		if first.State != "failed" || first.Error == "" {
+			t.Errorf("reload mark failure not visible failed: %+v", first)
+		}
+		if !corePtr.IsRunning() {
+			t.Fatal("core not running after reload")
+		}
+		exchangeOrClosed(t, oldConn, true, "old-after-reload")
+		newAPort := startApplySmuxClient(t, port, uuidAlice)
+		newConn := iv306aOpenSocks(t, newAPort, echoPort)
+		newConn.exchange(t, "new-alice-after-reload-mark-failure")
+		for i := 0; i < maxCoreApplyTries+2; i++ {
+			_ = applyPendingCore()
+		}
+		newConn.exchange(t, "new-alice-survives-reload-mark-retries")
+		if calls := atomic.LoadInt32(&markCalls); calls > maxCoreApplyTries {
+			t.Errorf("reload mark retries not bounded: %d", calls)
+		}
+		atomic.StoreInt32(&failMark, 0)
+		retried, err := RetryCoreApply()
+		if err != nil || retried.State != "applied" {
+			t.Errorf("retry after reload mark failure = %+v err=%v", retried, err)
+		}
+		stateAfter, resultAfter := latestCoreApplyState(t)
+		if resultAfter.State != "applied" || len(stateAfter.Pending) != 0 {
+			t.Fatalf("state after reload mark recovery = %+v pending=%d", resultAfter, len(stateAfter.Pending))
+		}
+		newConn.exchange(t, "new-alice-after-reload-recovered")
+	})
+}
+
+func TestCoreApplyPendingCompactionPreservesDeleteIntentTokens(t *testing.T) {
+	state := coreApplyState{Version: 60}
+	state.Pending = append(state.Pending, coreApplyTask{
+		Version: 11,
+		Req:     CoreApplyRequest{InboundDeleteTags: []string{"tag-a"}, InboundDeleteIntentTokens: map[string]uint64{"tag-a": 11}},
+	})
+	for i := 1; i <= maxCoreApplyPending; i++ {
+		state.Pending = append(state.Pending, coreApplyTask{
+			Version: uint64(20 + i),
+			Req:     CoreApplyRequest{IdentityChanged: true},
+		})
+	}
+	state.Pending = append(state.Pending, coreApplyTask{
+		Version: 55,
+		Req: CoreApplyRequest{
+			InboundDeleteTags:         []string{"tag-a", "tag-b"},
+			InboundDeleteIntentTokens: map[string]uint64{"tag-a": 55, "tag-b": 55},
+		},
+	})
+	// Also a legacy pending delete task without explicit token: compaction must
+	// infer and preserve its original version token.
+	state.Pending = append(state.Pending, coreApplyTask{
+		Version: 12,
+		Req:     CoreApplyRequest{InboundRemovals: []string{"legacy-a"}, InboundDeleteTags: []string{"legacy-a"}},
+	})
+	compactPendingLocked(&state, 61)
+	if len(state.Pending) != 1 || state.Pending[0].Version != 61 {
+		t.Fatalf("compacted pending = %+v", state.Pending)
+	}
+	req := state.Pending[0].Req
+	if req.InboundDeleteIntentTokens["tag-a"] != 55 || req.InboundDeleteIntentTokens["tag-b"] != 55 {
+		t.Fatalf("compaction changed newer delete tokens: %+v", req.InboundDeleteIntentTokens)
+	}
+	if req.InboundDeleteIntentTokens["legacy-a"] != 12 {
+		t.Fatalf("compaction lost legacy delete token: %+v", req.InboundDeleteIntentTokens)
+	}
+	// An older consumed delete intent token survives compaction unchanged when
+	// no newer delete for that tag exists.
+	state2 := coreApplyState{Version: 70}
+	state2.Pending = append(state2.Pending, coreApplyTask{
+		Version: 5,
+		Req:     CoreApplyRequest{InboundDeleteTags: []string{"old-consumed"}, InboundDeleteIntentTokens: map[string]uint64{"old-consumed": 5}},
+	})
+	for i := 1; i <= maxCoreApplyPending; i++ {
+		state2.Pending = append(state2.Pending, coreApplyTask{Version: uint64(20 + i), Req: CoreApplyRequest{IdentityChanged: true}})
+	}
+	compactPendingLocked(&state2, 71)
+	if got := state2.Pending[0].Req.InboundDeleteIntentTokens["old-consumed"]; got != 5 {
+		t.Fatalf("old consumed delete token after compaction = %d, want 5", got)
+	}
+}

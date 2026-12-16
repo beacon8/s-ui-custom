@@ -76,6 +76,10 @@ type CoreApplyRequest struct {
 	// edit's oldTag in InboundRemovals: a delete followed by creating a new
 	// entity under the same tag must not inherit the old entity's credentials.
 	InboundDeleteTags []string `json:"inboundDeleteTags,omitempty"`
+	// InboundDeleteIntentTokens binds each explicit delete intent to the version
+	// that created it, so pending compaction/merge preserves intent identity
+	// instead of mistaking an older consumed intent for a newer delete.
+	InboundDeleteIntentTokens map[string]uint64 `json:"inboundDeleteIntentTokens,omitempty"`
 	// RestartInboundIDs are inbounds that must be rebuilt (TLS changes).
 	RestartInboundIDs []uint `json:"restartInboundIds,omitempty"`
 
@@ -332,27 +336,58 @@ func normalizeStringList(in []string) []string {
 }
 
 func normalizeCoreApplyRequest(req CoreApplyRequest) CoreApplyRequest {
-	identityChanged := req.IdentityChanged || len(req.InboundIDs) > 0 || len(req.InboundUpsertIDs) > 0 || len(req.RestartInboundIDs) > 0 || len(req.InboundDeleteTags) > 0 || req.ReloadConfig
-	deleteTags := normalizeStringList(req.InboundDeleteTags)
+	deleteSet := make(map[string]bool)
+	for _, tag := range req.InboundDeleteTags {
+		if trimmed := strings.TrimSpace(tag); trimmed != "" {
+			deleteSet[trimmed] = true
+		}
+	}
+	for tag, token := range req.InboundDeleteIntentTokens {
+		if token == 0 {
+			continue
+		}
+		if trimmed := strings.TrimSpace(tag); trimmed != "" {
+			deleteSet[trimmed] = true
+		}
+	}
+	deleteTags := make([]string, 0, len(deleteSet))
+	for tag := range deleteSet {
+		deleteTags = append(deleteTags, tag)
+	}
+	deleteTags = normalizeStringList(deleteTags)
+	var tokens map[string]uint64
+	if len(deleteSet) > 0 {
+		tokens = make(map[string]uint64, len(deleteSet))
+		for tag := range deleteSet {
+			if token := req.InboundDeleteIntentTokens[tag]; token > 0 {
+				tokens[tag] = token
+			}
+		}
+		if len(tokens) == 0 {
+			tokens = nil
+		}
+	}
+	identityChanged := req.IdentityChanged || len(req.InboundIDs) > 0 || len(req.InboundUpsertIDs) > 0 || len(req.RestartInboundIDs) > 0 || len(deleteTags) > 0 || req.ReloadConfig
 	removals := normalizeStringList(append(append([]string{}, req.InboundRemovals...), deleteTags...))
 	return CoreApplyRequest{
-		InboundIDs:        normalizeUintList(req.InboundIDs),
-		InboundUpsertIDs:  normalizeUintList(req.InboundUpsertIDs),
-		InboundRemovals:   removals,
-		InboundDeleteTags: deleteTags,
-		RestartInboundIDs: normalizeUintList(req.RestartInboundIDs),
-		OutboundUpsertIDs: normalizeUintList(req.OutboundUpsertIDs),
-		OutboundRemovals:  normalizeStringList(req.OutboundRemovals),
-		EndpointUpsertIDs: normalizeUintList(req.EndpointUpsertIDs),
-		EndpointRemovals:  normalizeStringList(req.EndpointRemovals),
-		ServiceUpsertIDs:  normalizeUintList(req.ServiceUpsertIDs),
-		ServiceRemovals:   normalizeStringList(req.ServiceRemovals),
-		RestartServiceIDs: normalizeUintList(req.RestartServiceIDs),
-		RevokeClientIDs:   normalizeUint64List(req.RevokeClientIDs),
-		SyncLimits:        req.SyncLimits,
-		SyncProxyPolicies: req.SyncProxyPolicies,
-		ReloadConfig:      req.ReloadConfig,
-		IdentityChanged:   identityChanged,
+		InboundIDs:                normalizeUintList(req.InboundIDs),
+		InboundUpsertIDs:          normalizeUintList(req.InboundUpsertIDs),
+		InboundRemovals:           removals,
+		InboundDeleteTags:         deleteTags,
+		InboundDeleteIntentTokens: tokens,
+		RestartInboundIDs:         normalizeUintList(req.RestartInboundIDs),
+		OutboundUpsertIDs:         normalizeUintList(req.OutboundUpsertIDs),
+		OutboundRemovals:          normalizeStringList(req.OutboundRemovals),
+		EndpointUpsertIDs:         normalizeUintList(req.EndpointUpsertIDs),
+		EndpointRemovals:          normalizeStringList(req.EndpointRemovals),
+		ServiceUpsertIDs:          normalizeUintList(req.ServiceUpsertIDs),
+		ServiceRemovals:           normalizeStringList(req.ServiceRemovals),
+		RestartServiceIDs:         normalizeUintList(req.RestartServiceIDs),
+		RevokeClientIDs:           normalizeUint64List(req.RevokeClientIDs),
+		SyncLimits:                req.SyncLimits,
+		SyncProxyPolicies:         req.SyncProxyPolicies,
+		ReloadConfig:              req.ReloadConfig,
+		IdentityChanged:           identityChanged,
 	}
 }
 
@@ -372,6 +407,16 @@ func unionCoreApplyRequest(into *CoreApplyRequest, add CoreApplyRequest) {
 	into.InboundUpsertIDs = append(into.InboundUpsertIDs, add.InboundUpsertIDs...)
 	into.InboundRemovals = append(into.InboundRemovals, add.InboundRemovals...)
 	into.InboundDeleteTags = append(into.InboundDeleteTags, add.InboundDeleteTags...)
+	if len(add.InboundDeleteIntentTokens) > 0 {
+		if into.InboundDeleteIntentTokens == nil {
+			into.InboundDeleteIntentTokens = make(map[string]uint64, len(add.InboundDeleteIntentTokens))
+		}
+		for tag, token := range add.InboundDeleteIntentTokens {
+			if token > into.InboundDeleteIntentTokens[tag] {
+				into.InboundDeleteIntentTokens[tag] = token
+			}
+		}
+	}
 	into.RestartInboundIDs = append(into.RestartInboundIDs, add.RestartInboundIDs...)
 	into.OutboundUpsertIDs = append(into.OutboundUpsertIDs, add.OutboundUpsertIDs...)
 	into.OutboundRemovals = append(into.OutboundRemovals, add.OutboundRemovals...)
@@ -387,10 +432,40 @@ func unionCoreApplyRequest(into *CoreApplyRequest, add CoreApplyRequest) {
 	into.IdentityChanged = into.IdentityChanged || add.IdentityChanged
 }
 
+func normalizePendingTaskRequest(task coreApplyTask) CoreApplyRequest {
+	req := normalizeCoreApplyRequest(task.Req)
+	taskDelete := make(map[string]bool)
+	for _, tag := range req.InboundDeleteTags {
+		taskDelete[tag] = true
+	}
+	// Backward compatibility for pending tasks written before explicit
+	// delete-intent tagging: an old delete task had removals and no upsert or
+	// restart id in the same task. An edit's oldTag always accompanied its
+	// upsert/restart id and is not a delete intent.
+	if len(req.InboundUpsertIDs) == 0 && len(req.RestartInboundIDs) == 0 {
+		for _, tag := range req.InboundRemovals {
+			taskDelete[tag] = true
+		}
+	}
+	if len(taskDelete) > 0 {
+		if req.InboundDeleteIntentTokens == nil {
+			req.InboundDeleteIntentTokens = make(map[string]uint64, len(taskDelete))
+		}
+		for tag := range taskDelete {
+			req.InboundDeleteTags = append(req.InboundDeleteTags, tag)
+			if req.InboundDeleteIntentTokens[tag] == 0 {
+				req.InboundDeleteIntentTokens[tag] = task.Version
+			}
+		}
+		req = normalizeCoreApplyRequest(req)
+	}
+	return req
+}
+
 func unionPendingRequest(tasks []coreApplyTask) CoreApplyRequest {
 	var merged CoreApplyRequest
 	for _, task := range tasks {
-		unionCoreApplyRequest(&merged, task.Req)
+		unionCoreApplyRequest(&merged, normalizePendingTaskRequest(task))
 	}
 	return normalizeCoreApplyRequest(merged)
 }
@@ -526,6 +601,16 @@ func RegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHandle, er
 		return CoreApplyHandle{}, common.NewErrorf("core apply version conflict: expected %d, current %d", *req.ExpectedVersion, state.Version)
 	}
 	next := state.Version + 1
+	if len(normalized.InboundDeleteTags) > 0 {
+		if normalized.InboundDeleteIntentTokens == nil {
+			normalized.InboundDeleteIntentTokens = make(map[string]uint64, len(normalized.InboundDeleteTags))
+		}
+		for _, tag := range normalized.InboundDeleteTags {
+			if normalized.InboundDeleteIntentTokens[tag] == 0 {
+				normalized.InboundDeleteIntentTokens[tag] = next
+			}
+		}
+	}
 	handle := CoreApplyHandle{Version: next, Noop: !normalized.needsApply()}
 	if handle.Noop {
 		state.Version = next
@@ -923,22 +1008,24 @@ type preparedResource struct {
 }
 
 type corePreparedApply struct {
-	State             coreApplyState
-	Request           CoreApplyRequest
-	DeleteInboundTags map[string]bool
-	Identities        map[string]uint64
-	Inbounds          []preparedInbound
-	Outbounds         []preparedResource
-	Endpoints         []preparedResource
-	Services          []preparedResource
-	FullConfig        []byte
-	Limits            map[string]int
-	Rates             map[string]core.UserRate
-	IPLimits          map[string]int
-	IPv4Prefix        int
-	IPv6Prefix        int
-	DryRun            bool
-	Policies          map[uint16]core.ProxyProtocolConfig
+	State                coreApplyState
+	Request              CoreApplyRequest
+	DeleteInboundTags    map[string]bool
+	DeleteIntentVersions map[string]uint64
+	UpsertEntityIDByTag  map[string]uint
+	Identities           map[string]uint64
+	Inbounds             []preparedInbound
+	Outbounds            []preparedResource
+	Endpoints            []preparedResource
+	Services             []preparedResource
+	FullConfig           []byte
+	Limits               map[string]int
+	Rates                map[string]core.UserRate
+	IPLimits             map[string]int
+	IPv4Prefix           int
+	IPv6Prefix           int
+	DryRun               bool
+	Policies             map[uint16]core.ProxyProtocolConfig
 }
 
 func loadPreparedCoreApply() (*corePreparedApply, error) {
@@ -959,27 +1046,26 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 	if len(state.Pending) == 0 {
 		return prepared, nil
 	}
+	if coreApplySnapshotCoversPending(state.Pending) {
+		return prepared, nil
+	}
 	if coreApplyPendingCapped(state.Pending) {
 		return prepared, nil
 	}
 	prepared.Request = unionPendingRequest(state.Pending)
 	deleteTags := make(map[string]bool)
+	deleteVersions := make(map[string]uint64)
 	for _, task := range state.Pending {
-		taskReq := normalizeCoreApplyRequest(task.Req)
+		taskReq := normalizePendingTaskRequest(task)
 		for _, tag := range taskReq.InboundDeleteTags {
 			deleteTags[tag] = true
-		}
-		// Backward compatibility for pending tasks written before explicit
-		// delete-intent tagging: an old delete task had removals and no upsert
-		// or restart id in the same task. An edit's oldTag always accompanied
-		// its upsert/restart id and is not a delete intent.
-		if len(taskReq.InboundUpsertIDs) == 0 && len(taskReq.RestartInboundIDs) == 0 {
-			for _, tag := range taskReq.InboundRemovals {
-				deleteTags[tag] = true
+			if token := taskReq.InboundDeleteIntentTokens[tag]; token > deleteVersions[tag] {
+				deleteVersions[tag] = token
 			}
 		}
 	}
 	prepared.DeleteInboundTags = deleteTags
+	prepared.DeleteIntentVersions = deleteVersions
 	req := prepared.Request
 	// Only identity-affecting work loads the complete name->id snapshot.
 	if req.IdentityChanged || req.ReloadConfig {
@@ -1051,6 +1137,14 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 				item.KeepNames = keep
 			}
 			prepared.Inbounds = append(prepared.Inbounds, item)
+		}
+	}
+	if len(prepared.Inbounds) > 0 {
+		prepared.UpsertEntityIDByTag = make(map[string]uint)
+		for _, item := range prepared.Inbounds {
+			if item.Upsert && item.Enabled {
+				prepared.UpsertEntityIDByTag[item.Tag] = item.ID
+			}
 		}
 	}
 	if !req.ReloadConfig {
@@ -1373,6 +1467,162 @@ func applyPendingCore() error {
 	return applyPendingCoreLocked()
 }
 
+type coreApplyReplacementReceipt struct {
+	EntityID uint
+	Version  uint64
+}
+
+var (
+	coreApplyReceiptMu              sync.Mutex
+	coreApplyReceiptBox             *core.Box
+	coreApplyReceiptSnapshotVersion uint64
+	coreApplyReceiptReplacements    map[string]coreApplyReplacementReceipt
+)
+
+func currentCoreApplyReceiptBox() *core.Box {
+	if corePtr == nil || !corePtr.IsRunning() {
+		return nil
+	}
+	return corePtr.GetInstance()
+}
+
+func ensureCoreApplyReceiptBoxLocked(box *core.Box) {
+	if coreApplyReceiptBox != box {
+		coreApplyReceiptBox = box
+		coreApplyReceiptSnapshotVersion = 0
+		coreApplyReceiptReplacements = make(map[string]coreApplyReplacementReceipt)
+	}
+}
+
+// recordCoreApplyReplacementReceipt remembers a bounded, box-scoped
+// completion credential for a fresh replacement entity installed for an
+// explicit delete intent. It is reset when the running Box changes and cleared
+// when a full snapshot receipt is recorded, so it cannot accumulate across
+// restarts or global apply rounds.
+func recordCoreApplyReplacementReceipt(tag string, entityID uint, version uint64) {
+	box := currentCoreApplyReceiptBox()
+	if box == nil || tag == "" || entityID == 0 || version == 0 {
+		return
+	}
+	coreApplyReceiptMu.Lock()
+	defer coreApplyReceiptMu.Unlock()
+	ensureCoreApplyReceiptBoxLocked(box)
+	if coreApplyReceiptReplacements == nil {
+		coreApplyReceiptReplacements = make(map[string]coreApplyReplacementReceipt)
+	}
+	coreApplyReceiptReplacements[tag] = coreApplyReplacementReceipt{EntityID: entityID, Version: version}
+}
+
+func coreApplyReplacementReceiptFor(tag string) (coreApplyReplacementReceipt, bool) {
+	box := currentCoreApplyReceiptBox()
+	if box == nil || tag == "" {
+		return coreApplyReplacementReceipt{}, false
+	}
+	coreApplyReceiptMu.Lock()
+	defer coreApplyReceiptMu.Unlock()
+	if coreApplyReceiptBox != box {
+		return coreApplyReplacementReceipt{}, false
+	}
+	receipt, ok := coreApplyReceiptReplacements[tag]
+	return receipt, ok
+}
+
+// recordCoreApplySnapshotReceipt records that the current Box has fully
+// applied the committed snapshot at version (successful full Start/Restart or a
+// complete applyPreparedLocked round). It supersedes per-tag receipts.
+func recordCoreApplySnapshotReceipt(version uint64) {
+	box := currentCoreApplyReceiptBox()
+	if box == nil || version == 0 {
+		return
+	}
+	coreApplyReceiptMu.Lock()
+	defer coreApplyReceiptMu.Unlock()
+	ensureCoreApplyReceiptBoxLocked(box)
+	if version > coreApplyReceiptSnapshotVersion {
+		coreApplyReceiptSnapshotVersion = version
+	}
+	coreApplyReceiptReplacements = make(map[string]coreApplyReplacementReceipt)
+}
+
+func coreApplySnapshotReceiptFor() (uint64, bool) {
+	box := currentCoreApplyReceiptBox()
+	if box == nil {
+		return 0, false
+	}
+	coreApplyReceiptMu.Lock()
+	defer coreApplyReceiptMu.Unlock()
+	if coreApplyReceiptBox != box || coreApplyReceiptSnapshotVersion == 0 {
+		return 0, false
+	}
+	return coreApplyReceiptSnapshotVersion, true
+}
+
+func maxPendingTaskVersion(tasks []coreApplyTask) uint64 {
+	var max uint64
+	for _, task := range tasks {
+		if task.Version > max {
+			max = task.Version
+		}
+	}
+	return max
+}
+
+func coreApplySnapshotCoversPending(tasks []coreApplyTask) bool {
+	snapshotVersion, ok := coreApplySnapshotReceiptFor()
+	if !ok {
+		return false
+	}
+	maxVersion := maxPendingTaskVersion(tasks)
+	return maxVersion > 0 && maxVersion <= snapshotVersion
+}
+
+// effectiveDeleteInboundTags drops delete intents already satisfied by a
+// box-scoped replacement receipt (the matching fresh entity is running) or by
+// a full snapshot receipt. Newer pending delete intents or a different target
+// entity keep the destructive delete behavior.
+func effectiveDeleteInboundTags(prepared *corePreparedApply) map[string]bool {
+	effective := make(map[string]bool)
+	snapshotVersion, snapshotOK := coreApplySnapshotReceiptFor()
+	for tag := range prepared.DeleteInboundTags {
+		maxIntent := prepared.DeleteIntentVersions[tag]
+		covered := false
+		if snapshotOK && maxIntent > 0 && maxIntent <= snapshotVersion {
+			covered = true
+		}
+		if !covered && maxIntent > 0 {
+			if receipt, ok := coreApplyReplacementReceiptFor(tag); ok && maxIntent <= receipt.Version {
+				if entityID, ok := prepared.UpsertEntityIDByTag[tag]; ok && entityID == receipt.EntityID {
+					covered = true
+				}
+			}
+		}
+		if !covered {
+			effective[tag] = true
+		}
+	}
+	return effective
+}
+
+func markCoreApplyAppliedObserved(version uint64) error {
+	if err := markCoreApplyApplied(version); err != nil {
+		summary := "core apply state write failed"
+		var pending []coreApplyTask
+		if db := database.GetDB(); db != nil {
+			if state, loadErr := loadCoreApplyStateTx(db, false); loadErr == nil {
+				pending = state.Pending
+			}
+		}
+		rememberCoreApplyFailure(pending, version, summary)
+		if recErr := recordCoreApplyFailure(version, summary); recErr != nil {
+			logger.Warning("unable to persist core apply failure state: ", coreApplyErrorSummary(recErr))
+			return fmt.Errorf("%s; failure state not persisted", summary)
+		}
+		return errors.New(summary)
+	}
+	clearCoreApplyMemFailures(version)
+	return nil
+}
+
 func applyPendingCoreLocked() error {
 	if corePtr == nil {
 		return nil
@@ -1420,6 +1670,9 @@ func applyPendingCoreLocked() error {
 		if coreApplyPendingCapped(prepared.State.Pending) {
 			return nil
 		}
+		if coreApplySnapshotCoversPending(prepared.State.Pending) {
+			return markCoreApplyAppliedObserved(prepared.State.Version)
+		}
 		maxVersion := prepared.State.Version
 		if err := applyPreparedLocked(prepared, maxVersion); err != nil {
 			summary := coreApplyErrorSummary(err)
@@ -1430,7 +1683,12 @@ func applyPendingCoreLocked() error {
 			}
 			return errors.New(summary)
 		}
-		if err := markCoreApplyApplied(maxVersion); err != nil {
+		// All pending operations at or below this snapshot succeeded before
+		// markCoreApplyApplied; record a box-bound snapshot receipt so a failed
+		// state write/retry records the applied version without replaying
+		// destructive operations.
+		recordCoreApplySnapshotReceipt(maxVersion)
+		if err := markCoreApplyAppliedObserved(maxVersion); err != nil {
 			return err
 		}
 		clearCoreApplyMemFailures(maxVersion)
@@ -1485,9 +1743,8 @@ func closeRevokedClientSessions(version uint64, revokedIDs map[uint64]struct{}) 
 // retire the old generations first. Explicit delete followed by creating a new
 // entity under the same tag is deferred to a fresh AddInbound after all other
 // operations succeed so a retry never mistakes the new entity for the old one.
-func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uint64, revokedIDs map[uint64]struct{}) ([]error, []preparedInbound) {
+func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uint64, revokedIDs map[uint64]struct{}, deleteTags map[string]bool) ([]error, []preparedInbound) {
 	req := prepared.Request
-	deleteTags := prepared.DeleteInboundTags
 	var errs []error
 	enabledTags := make(map[string]bool)
 	for _, item := range prepared.Inbounds {
@@ -1683,12 +1940,14 @@ func applyDeferredFreshInboundAddsLocked(version uint64, deferred []preparedInbo
 			errs = append(errs, err)
 			continue
 		}
+		recordCoreApplyReplacementReceipt(item.Tag, item.ID, version)
 	}
 	return errs
 }
 
 func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 	req := prepared.Request
+	deleteTags := effectiveDeleteInboundTags(prepared)
 	var errs []error
 	revokedIDs := make(map[uint64]struct{})
 	for _, id := range req.RevokeClientIDs {
@@ -1725,13 +1984,13 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 		// stable-id closes. If Stop succeeded and Start failed, the core is
 		// down (no old credentials served) and fallback is unnecessary.
 		if corePtr != nil && corePtr.IsRunning() {
-			phaseErrs, _ := applyInboundRevocationPhasesLocked(prepared, version, revokedIDs)
+			phaseErrs, _ := applyInboundRevocationPhasesLocked(prepared, version, revokedIDs, deleteTags)
 			errs = append(errs, phaseErrs...)
 		}
 		return errors.Join(errs...)
 	}
 
-	phaseErrs, deferredInbounds := applyInboundRevocationPhasesLocked(prepared, version, revokedIDs)
+	phaseErrs, deferredInbounds := applyInboundRevocationPhasesLocked(prepared, version, revokedIDs, deleteTags)
 	errs = append(errs, phaseErrs...)
 
 	// --- outbounds / endpoints / services: independent operations; one
