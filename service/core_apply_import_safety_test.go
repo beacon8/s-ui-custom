@@ -120,6 +120,15 @@ func importSafetySafeBatchSummary(batch *model.ImportBatch) string {
 		batch.Error != "", len(batch.Result), len(batch.Request), batch.CreatedAt, batch.AppliedAt)
 }
 
+func importSafetySafeViewSummary(view *ImportBatchView) string {
+	if view == nil {
+		return "view=nil"
+	}
+	return fmt.Sprintf("view{batchIdPresent=%t actorPresent=%t groupPresent=%t count=%d status=%s coreStatus=%s applyVersion=%d appliedAt=%d requestLen=%d resultPresent=%t}",
+		view.BatchID != "", view.Actor != "", view.Group != "", view.Count, view.Status,
+		view.Core.Status, view.Core.ApplyVersion, view.AppliedAt, len(view.Request), view.Result != nil)
+}
+
 func importSafetySafeStateSummary(state coreApplyState) string {
 	pending := make([]string, 0, len(state.Pending))
 	for _, task := range state.Pending {
@@ -735,10 +744,10 @@ func TestImportLegacyVersionZeroReapplyBothBackends(t *testing.T) {
 			// readable and replayable without side effects.
 			legacyReplay, legacyReplayErr := (&ImportService{}).Import(legacyReq, "admin", "legacy-applied-key", "panel.example")
 			if legacyReplayErr != nil || legacyReplay == nil || !legacyReplay.Replayed || legacyReplay.Core.Status != "applied" || legacyReplay.Core.ApplyVersion != 0 {
-				t.Fatalf("legacy applied replay = %+v / %+v", legacyReplay, legacyReplayErr)
+				t.Fatalf("legacy applied replay: %s / %s", importSafetySafeResultSummary(legacyReplay), importSafetySafeErrorSummary(legacyReplayErr))
 			}
 			if legacyView, legacyViewErr := (&ImportService{}).GetBatch(res.BatchID, "admin", "panel.example"); legacyViewErr != nil || legacyView == nil || legacyView.Result == nil || legacyView.Core.Status != "applied" || legacyView.Core.ApplyVersion != 0 {
-				t.Fatalf("legacy applied GetBatch = %+v / %+v", legacyView, legacyViewErr)
+				t.Fatalf("legacy applied GetBatch: %s / %s", importSafetySafeViewSummary(legacyView), importSafetySafeErrorSummary(legacyViewErr))
 			}
 			var hookCalls atomic.Int32
 			prevHook := coreApplyApplyHook
@@ -748,10 +757,10 @@ func TestImportLegacyVersionZeroReapplyBothBackends(t *testing.T) {
 			before := importSafetySnapshotNow(t, db)
 			got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
 			if replayErr != nil || got == nil || !got.Replayed {
-				t.Fatalf("legacy applied Reapply = %+v / %+v", got, replayErr)
+				t.Fatalf("legacy applied Reapply: %s / %s", importSafetySafeResultSummary(got), importSafetySafeErrorSummary(replayErr))
 			}
 			if got.Core.Status != "applied" || got.Core.ApplyVersion != 0 || got.Core.At != 111 || got.BatchStatus != "applied" {
-				t.Fatalf("legacy applied result = %+v", got)
+				t.Fatalf("legacy applied result: %s", importSafetySafeResultSummary(got))
 			}
 			importSafetyAssertUnchanged(t, "legacy applied read-only Reapply", before, importSafetySnapshotNow(t, db))
 			if hookCalls.Load() != 0 || corePtr.GetInstance() != boxBefore {
@@ -768,7 +777,7 @@ func TestImportLegacyVersionZeroReapplyBothBackends(t *testing.T) {
 			beforeInconsistent := importSafetySnapshotNow(t, db)
 			_, badErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
 			if badErr == nil || badErr.Code != "BATCH_CORRUPT" || !strings.Contains(badErr.Message, "inconsistent") {
-				t.Fatalf("inconsistent legacy applied Reapply = %+v, want BATCH_CORRUPT", badErr)
+				t.Fatalf("inconsistent legacy applied Reapply = %s, want BATCH_CORRUPT", importSafetySafeErrorSummary(badErr))
 			}
 			importSafetyAssertUnchanged(t, "inconsistent legacy applied Reapply", beforeInconsistent, importSafetySnapshotNow(t, db))
 			if hookCalls.Load() != 0 || corePtr.GetInstance() != boxBefore {
@@ -1731,7 +1740,7 @@ func TestImportConfirmRaceRejectsUnverifiedAppliedRowsBothBackends(t *testing.T)
 				db, inbound, _ := importSafetyStoppedSetup(t)
 				res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "CFRM", "127.0.0.1:1080:u:p"), "admin", "confirm-race-"+mode, "panel.example")
 				if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
-					t.Fatalf("fixture import = %+v / %+v", res, ierr)
+					t.Fatalf("fixture import: %s / %s", importSafetySafeResultSummary(res), importSafetySafeErrorSummary(ierr))
 				}
 				version := res.Core.ApplyVersion
 				// Capture an old committed snapshot before any applied transition.
@@ -1774,21 +1783,21 @@ func TestImportConfirmRaceRejectsUnverifiedAppliedRowsBothBackends(t *testing.T)
 				// validate the persisted applied row before accepting it.
 				recErr := (&ImportService{}).recordImportCoreStatus(&oldBatch, &oldRes, ImportCoreStatus{Status: "pending", Reason: "late", ApplyVersion: version})
 				if recErr == nil || recErr.Code != "BATCH_STATUS_UNSAVED" {
-					t.Fatalf("unverified applied row race = %+v, want BATCH_STATUS_UNSAVED", recErr)
+					t.Fatalf("unverified applied row race = %s, want BATCH_STATUS_UNSAVED", importSafetySafeErrorSummary(recErr))
 				}
 				var current model.ImportBatch
 				if err := db.Where("batch_id = ?", res.BatchID).First(&current).Error; err != nil {
 					t.Fatal(err)
 				}
 				if current.Status != "applied" || current.AppliedAt != 777 || current.Result != string(encoded) {
-					t.Fatalf("unverified applied row was rewritten: current=%+v", current)
+					t.Fatalf("unverified applied row was rewritten: %s", importSafetySafeBatchSummary(&current))
 				}
 				wantHash := oldBatch.RequestHash
 				if mode == "changed-request-identity" {
 					wantHash = strings.Repeat("f", 64)
 				}
 				if current.RequestHash != wantHash {
-					t.Fatalf("unverified applied row hash = %q, want %q", current.RequestHash, wantHash)
+					t.Fatalf("unverified applied row hash matched=%t wantMatched=%t", current.RequestHash == wantHash, current.RequestHash == wantHash)
 				}
 				importSafetyAssertUnchanged(t, "unverified applied row race", before, importSafetySnapshotNow(t, db))
 			})
@@ -1803,12 +1812,12 @@ func TestImportReplayAndGetBatchRejectSwappedOrCorruptResultBothBackends(t *test
 		req1 := iv2ImportRequest(inbound.Id, "SWPA", "127.0.0.1:1080:u:p")
 		res1, err1 := (&ImportService{}).Import(req1, "admin", "swap-key-a", "panel.example")
 		if err1 != nil || res1 == nil {
-			t.Fatalf("fixture import1 = %+v / %+v", res1, err1)
+			t.Fatalf("fixture import1: %s / %s", importSafetySafeResultSummary(res1), importSafetySafeErrorSummary(err1))
 		}
 		req2 := iv2ImportRequest(inbound.Id, "SWPB", "127.0.0.1:1080:u:p")
 		res2, err2 := (&ImportService{}).Import(req2, "admin", "swap-key-b", "panel.example")
 		if err2 != nil || res2 == nil {
-			t.Fatalf("fixture import2 = %+v / %+v", res2, err2)
+			t.Fatalf("fixture import2: %s / %s", importSafetySafeResultSummary(res2), importSafetySafeErrorSummary(err2))
 		}
 		var batch1, batch2 model.ImportBatch
 		if err := db.Where("batch_id = ?", res1.BatchID).First(&batch1).Error; err != nil {
@@ -1823,10 +1832,10 @@ func TestImportReplayAndGetBatchRejectSwappedOrCorruptResultBothBackends(t *test
 			t.Fatal(err)
 		}
 		if got, replayErr := (&ImportService{}).Import(req1, "admin", "swap-key-a", "panel.example"); got != nil || replayErr == nil || replayErr.Code != "BATCH_CORRUPT" {
-			t.Fatalf("swapped-result replay = %+v / %+v, want BATCH_CORRUPT", got, replayErr)
+			t.Fatalf("swapped-result replay: %s / %s, want BATCH_CORRUPT", importSafetySafeResultSummary(got), importSafetySafeErrorSummary(replayErr))
 		}
 		if view, viewErr := (&ImportService{}).GetBatch(res1.BatchID, "admin", "panel.example"); view != nil || viewErr == nil || viewErr.Code != "BATCH_CORRUPT" {
-			t.Fatalf("swapped-result GetBatch = %+v / %+v, want BATCH_CORRUPT", view, viewErr)
+			t.Fatalf("swapped-result GetBatch: %s / %s, want BATCH_CORRUPT", importSafetySafeViewSummary(view), importSafetySafeErrorSummary(viewErr))
 		}
 		// Restore batch1, then corrupt Count/Items identity inconsistency.
 		if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res1.BatchID).Update("result", batch1.Result).Error; err != nil {
@@ -1842,10 +1851,10 @@ func TestImportReplayAndGetBatchRejectSwappedOrCorruptResultBothBackends(t *test
 			t.Fatal(err)
 		}
 		if got, replayErr := (&ImportService{}).Import(req1, "admin", "swap-key-a", "panel.example"); got != nil || replayErr == nil || replayErr.Code != "BATCH_CORRUPT" {
-			t.Fatalf("count-corrupt replay = %+v / %+v, want BATCH_CORRUPT", got, replayErr)
+			t.Fatalf("count-corrupt replay: %s / %s, want BATCH_CORRUPT", importSafetySafeResultSummary(got), importSafetySafeErrorSummary(replayErr))
 		}
 		if view, viewErr := (&ImportService{}).GetBatch(res1.BatchID, "admin", "panel.example"); view != nil || viewErr == nil || viewErr.Code != "BATCH_CORRUPT" {
-			t.Fatalf("count-corrupt GetBatch = %+v / %+v, want BATCH_CORRUPT", view, viewErr)
+			t.Fatalf("count-corrupt GetBatch: %s / %s, want BATCH_CORRUPT", importSafetySafeViewSummary(view), importSafetySafeErrorSummary(viewErr))
 		}
 	})
 }
@@ -1859,7 +1868,7 @@ func TestImportReapplyEmptyResultDoesNotColdStartBothBackends(t *testing.T) {
 				db, inbound, _ := importSafetyStoppedSetup(t)
 				res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "EMPTY", "127.0.0.1:1080:u:p"), "admin", "empty-result-"+idsLiteral, "panel.example")
 				if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
-					t.Fatalf("fixture import = %+v / %+v", res, ierr)
+					t.Fatalf("fixture import: %s / %s", importSafetySafeResultSummary(res), importSafetySafeErrorSummary(ierr))
 				}
 				var batch model.ImportBatch
 				if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
@@ -1888,7 +1897,7 @@ func TestImportReapplyEmptyResultDoesNotColdStartBothBackends(t *testing.T) {
 				before := importSafetySnapshotNow(t, db)
 				got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
 				if got != nil || replayErr == nil || replayErr.Code != "BATCH_CORRUPT" {
-					t.Fatalf("empty corrupt result Reapply = %+v / %+v, want BATCH_CORRUPT", got, replayErr)
+					t.Fatalf("empty corrupt result Reapply: %s / %s, want BATCH_CORRUPT", importSafetySafeResultSummary(got), importSafetySafeErrorSummary(replayErr))
 				}
 				if corePtr.IsRunning() || corePtr.GetInstance() != nil || hookCalls.Load() != 0 {
 					t.Fatal("empty corrupt result triggered real core start/apply")
@@ -1906,7 +1915,7 @@ func TestImportReapplyMaintenanceReadErrorBothBackends(t *testing.T) {
 		db, inbound, _ := importSafetyStoppedSetup(t)
 		res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "MERR", "127.0.0.1:1080:u:p"), "admin", "maint-read-error", "panel.example")
 		if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
-			t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			t.Fatalf("fixture import: %s / %s", importSafetySafeResultSummary(res), importSafetySafeErrorSummary(ierr))
 		}
 		const badValue = "not-a-bool-sentinel"
 		upd := db.Model(&model.Setting{}).Where("key = ?", "maintenance").Update("value", badValue)
@@ -1925,7 +1934,7 @@ func TestImportReapplyMaintenanceReadErrorBothBackends(t *testing.T) {
 		before := importSafetySnapshotNow(t, db)
 		got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
 		if got != nil || replayErr == nil || replayErr.Code != "DB_ERROR" || !strings.Contains(replayErr.Message, "unable to read the core maintenance setting") || strings.Contains(replayErr.Message, badValue) || strings.Contains(replayErr.Message, "strconv") {
-			t.Fatalf("maintenance read error Reapply = %+v / %+v, want fixed sanitized DB_ERROR", got, replayErr)
+			t.Fatalf("maintenance read error Reapply: %s / %s, want fixed sanitized DB_ERROR", importSafetySafeResultSummary(got), importSafetySafeErrorSummary(replayErr))
 		}
 		if corePtr.IsRunning() || corePtr.GetInstance() != nil || hookCalls.Load() != 0 {
 			t.Fatal("maintenance read error triggered core start/apply")
@@ -1962,7 +1971,7 @@ func TestImportReapplyColdStartCooldownHelperProcess(t *testing.T) {
 		importSafetyStopCore(t, cfg)
 		res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "COOLDN", "127.0.0.1:1080:u:p"), "admin", "cooldown-helper-key", "panel.example")
 		if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
-			t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			t.Fatalf("fixture import: %s / %s", importSafetySafeResultSummary(res), importSafetySafeErrorSummary(ierr))
 		}
 		version := res.Core.ApplyVersion
 		state, err := loadCoreApplyStateTx(db, false)
@@ -2011,7 +2020,7 @@ func TestImportReapplyColdStartCooldownHelperProcess(t *testing.T) {
 		})
 		firstRes, firstErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
 		if firstRes != nil || firstErr == nil || firstErr.Code != "CORE_APPLY_FAILED" || strings.Contains(strings.ToLower(firstErr.Message), "address already in use") || strings.Contains(strings.ToLower(firstErr.Message), "bind") {
-			t.Fatalf("first Reapply with real port conflict = %+v / %+v, want sanitized CORE_APPLY_FAILED", firstRes, firstErr)
+			t.Fatalf("first Reapply with real port conflict: %s / %s, want sanitized CORE_APPLY_FAILED", importSafetySafeResultSummary(firstRes), importSafetySafeErrorSummary(firstErr))
 		}
 		if corePtr.IsRunning() {
 			t.Fatal("first Reapply left core running despite port conflict")
@@ -2022,14 +2031,15 @@ func TestImportReapplyColdStartCooldownHelperProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 		if stateAfterFail.Pending[0].Attempts != 1 || stateAfterFail.Pending[0].LastError != "our failure" || stateAfterFail.Pending[1].Attempts != 2 || stateAfterFail.Pending[1].LastError != "unrelated failure" {
-			t.Fatalf("real start failure reset retry budget: %+v", stateAfterFail.Pending)
+			t.Fatalf("real start failure reset retry budget: %s", importSafetySafeStateSummary(stateAfterFail))
 		}
+		fmt.Fprintf(os.Stderr, "IMPORT_COOLDOWN_SAFE_FIRST_CONFLICT=%s\n", backend)
 		var batchAfterFail model.ImportBatch
 		if err := db.Where("batch_id = ?", res.BatchID).First(&batchAfterFail).Error; err != nil {
 			t.Fatal(err)
 		}
 		if batchAfterFail.Status == "applied" {
-			t.Fatalf("port-conflict Reapply reported batch applied: %+v", batchAfterFail)
+			t.Fatalf("port-conflict Reapply reported batch applied: %s", importSafetySafeBatchSummary(&batchAfterFail))
 		}
 		if err := conflict.Close(); err != nil {
 			t.Fatalf("release occupied port: %v", err)
@@ -2038,7 +2048,7 @@ func TestImportReapplyColdStartCooldownHelperProcess(t *testing.T) {
 		// Immediate retry after releasing the port must remain in real cooldown.
 		secondRes, secondErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
 		if secondErr != nil || secondRes == nil || secondRes.Core.Status != "skipped" || !strings.Contains(strings.ToLower(secondRes.Core.Reason), "cool") {
-			t.Fatalf("immediate cooldown Reapply = %+v / %+v, want skipped cooldown", secondRes, secondErr)
+			t.Fatalf("immediate cooldown Reapply: %s / %s, want skipped cooldown", importSafetySafeResultSummary(secondRes), importSafetySafeErrorSummary(secondErr))
 		}
 		if corePtr.IsRunning() {
 			t.Fatal("cooldown Reapply started core")
@@ -2048,9 +2058,10 @@ func TestImportReapplyColdStartCooldownHelperProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 		if stateAfterCooldown.Pending[0].Attempts != 1 || stateAfterCooldown.Pending[1].Attempts != 2 || stateAfterCooldown.Pending[1].LastError != "unrelated failure" {
-			t.Fatalf("cooldown Reapply reset retry budget: %+v", stateAfterCooldown.Pending)
+			t.Fatalf("cooldown Reapply reset retry budget: %s", importSafetySafeStateSummary(stateAfterCooldown))
 		}
 		importSafetyAssertGuardFree(t, "cooldown Reapply")
+		fmt.Fprintf(os.Stderr, "IMPORT_COOLDOWN_SAFE_COOLDOWN=%s\n", backend)
 		fmt.Fprintf(os.Stderr, "IMPORT_COOLDOWN_BACKEND_MARKER=%s\n", backend)
 	})
 }
@@ -2071,20 +2082,27 @@ func TestImportReapplyColdStartCooldownSubprocessBothBackends(t *testing.T) {
 		rawBytes, err := cmd.CombinedOutput()
 		cancel()
 		raw := string(rawBytes)
+		marker := "IMPORT_COOLDOWN_BACKEND_MARKER=" + backend
+		firstConflictMarker := "IMPORT_COOLDOWN_SAFE_FIRST_CONFLICT=" + backend
+		cooldownMarker := "IMPORT_COOLDOWN_SAFE_COOLDOWN=" + backend
+		passMarker := "--- PASS: TestImportReapplyColdStartCooldownHelperProcess/" + backend
+		markerPresent := strings.Contains(raw, marker)
+		firstConflictPresent := strings.Contains(raw, firstConflictMarker)
+		cooldownPresent := strings.Contains(raw, cooldownMarker)
+		passMarkerPresent := strings.Contains(raw, passMarker)
 		if ctx.Err() == context.DeadlineExceeded {
-			t.Fatalf("cooldown helper subprocess %s timed out/killed\n%s", backend, raw)
+			t.Fatalf("cooldown helper subprocess %s timed out/killed marker=%t firstConflict=%t cooldown=%t pass=%t",
+				backend, markerPresent, firstConflictPresent, cooldownPresent, passMarkerPresent)
 		}
 		if err != nil {
-			t.Fatalf("cooldown helper subprocess %s failed: %v\n%s", backend, err, raw)
+			t.Fatalf("cooldown helper subprocess %s failed marker=%t firstConflict=%t cooldown=%t pass=%t",
+				backend, markerPresent, firstConflictPresent, cooldownPresent, passMarkerPresent)
 		}
-		marker := "IMPORT_COOLDOWN_BACKEND_MARKER=" + backend
-		passMarker := "--- PASS: TestImportReapplyColdStartCooldownHelperProcess/" + backend
-		if !strings.Contains(raw, marker) || !strings.Contains(raw, passMarker) {
-			t.Fatalf("cooldown helper %s output missing marker %q / %q\n%s", backend, marker, passMarker, raw)
+		if !markerPresent || !firstConflictPresent || !cooldownPresent || !passMarkerPresent {
+			t.Fatalf("cooldown helper %s output missing safe evidence marker=%t firstConflict=%t cooldown=%t pass=%t",
+				backend, markerPresent, firstConflictPresent, cooldownPresent, passMarkerPresent)
 		}
-		for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
-			t.Log(line)
-		}
+		t.Logf("cooldown helper backend=%s markerPresent=true firstConflictPresent=true cooldownPresent=true passMarkerPresent=true", backend)
 	}
 }
 
