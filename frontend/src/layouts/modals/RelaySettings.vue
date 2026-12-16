@@ -6,6 +6,13 @@
     @cancel="close"
   >
     <a-spin :spinning="loading">
+      <a-alert v-if="loadError || optionsError" type="error" show-icon :message="$t('failed')">
+        <template #action>
+          <a-button size="small" @click="loadError ? openGroup() : loadOptions()">
+            {{ $t('ui.dbAdmin.refresh') }}
+          </a-button>
+        </template>
+      </a-alert>
       <div class="relay-layout">
         <a-card
           class="relay-card"
@@ -17,12 +24,25 @@
               <a-select
                 v-model:value="defaultInboundId"
                 :options="inboundOptions"
-                :field-names="{ label: 'label', value: 'value' }"
+                :filter-option="false"
+                :loading="optionsLoading || defaultLoading"
+                :disabled="!ready || saving"
+                show-search
                 style="width:100%"
+                @search="searchInbounds"
+                @popup-scroll="moreInbounds"
+                @dropdown-visible-change="resetInboundSearch"
                 @change="loadDefaultInbound"
               />
             </a-form-item>
           </a-form>
+          <a-alert v-if="defaultError" type="error" show-icon :message="$t('failed')">
+            <template #action>
+              <a-button size="small" @click="loadDefaultInbound">
+                {{ $t('ui.dbAdmin.refresh') }}
+              </a-button>
+            </template>
+          </a-alert>
 
           <div class="relay-table-head">
             <span>{{ $t('relay.lineName') }}</span>
@@ -80,7 +100,7 @@
             </a-space>
           </div>
           <div
-            v-if="defaultRows.length === 0"
+            v-if="ready && defaultInboundId && !defaultLoading && !defaultError && defaultRows.length === 0"
             class="relay-empty"
           >
             {{ $t('relay.inheritDefaultHint') }}
@@ -96,6 +116,7 @@
             type="dashed"
             block
             class="relay-add"
+            :disabled="!ready || saving || defaultLoading || defaultError || !defaultInboundId"
             @click="addDefaultRow"
           >
             <template #icon>
@@ -107,7 +128,7 @@
           <div class="relay-actions">
             <a-button
               :loading="saving"
-              :disabled="!defaultRowsValid"
+              :disabled="!ready || defaultLoading || defaultError || !defaultRowsValid"
               @click="saveAsPlan"
             >
               {{ $t('relay.savePlanOnly') }}
@@ -115,7 +136,7 @@
             <a-button
               type="primary"
               :loading="saving"
-              :disabled="!defaultRowsValid || !defaultInboundId"
+              :disabled="!ready || defaultLoading || defaultError || !defaultRowsValid || !defaultInboundId"
               @click="saveInboundDefault"
             >
               {{ $t('relay.saveInboundDefault') }}
@@ -143,9 +164,15 @@
               <a-select
                 v-model:value="applyInboundId"
                 :options="inboundOptions"
-                :field-names="{ label: 'label', value: 'value' }"
+                :filter-option="false"
+                :loading="optionsLoading || applyLoading"
+                :disabled="!ready || saving"
+                show-search
                 style="width:100%"
-                @change="syncSelectedPlan"
+                @search="searchInbounds"
+                @popup-scroll="moreInbounds"
+                @dropdown-visible-change="resetInboundSearch"
+                @change="chooseApplyInbound"
               />
             </a-form-item>
             <a-form-item :label="$t('relay.plan')">
@@ -156,6 +183,7 @@
                 <a-select
                   v-model:value="applyPlanId"
                   :options="planOptions"
+                  :disabled="!ready || saving"
                   :field-names="{ label: 'label', value: 'value' }"
                   style="flex:1 1 auto;min-width:0"
                 />
@@ -183,14 +211,31 @@
               <code>{{ formatEndpoint(entry.server, entry.server_port) }}</code>
             </div>
             <div
-              v-if="previewEntries.length === 0"
+              v-if="applyInboundId && !applyLoading && !applyError && previewEntries.length === 0"
               class="relay-empty"
             >
               {{ $t('relay.emptyPlan') }}
             </div>
           </div>
-          <div class="relay-hint preview-members">
-            {{ previewMembers || $t('relay.noBoundMembers') }} {{ $t('relay.sharePreview') }}
+          <a-alert v-if="applyError" type="error" show-icon :message="$t('failed')">
+            <template #action>
+              <a-button size="small" @click="loadApplyInbound">
+                {{ $t('ui.dbAdmin.refresh') }}
+              </a-button>
+            </template>
+          </a-alert>
+          <div v-if="applyInboundId && !applyLoading && !applyError" class="relay-hint preview-members">
+            {{ previewMemberNames.join('、') || $t('relay.noBoundMembers') }} {{ $t('relay.sharePreview') }}
+            <a-button
+              v-if="nextMemberAfter"
+              size="small"
+              type="link"
+              :loading="previewMoreLoading"
+              @click="loadMorePreviewMembers"
+            >
+              {{ $t('relay.loadMoreMembers') }}
+            </a-button>
+            <div v-if="previewMoreError" class="relay-error" role="alert">{{ $t('failed') }}</div>
           </div>
           <div
             v-if="applyPlanId > 0 && selectedPlanUses.length"
@@ -218,6 +263,7 @@
             <a-button
               v-if="currentBinding"
               :loading="saving"
+              :disabled="!ready || applyLoading || applyError"
               @click="unbind"
             >
               {{ $t('relay.unbind') }}
@@ -349,11 +395,10 @@
 </template>
 
 <script lang="ts" setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { i18n } from '@/locales'
 import { push } from 'notivue'
 import HttpUtils from '@/plugins/httputil'
-import Data from '@/store/modules/data'
 import AppIcon from '@/components/AppIcon.vue'
 
 interface RelayEntry {
@@ -390,6 +435,16 @@ interface MemberProp {
   clientId: number
   clientName: string
 }
+interface InboundOption {
+  id: number
+  tag: string
+}
+interface InboundOptionsReply {
+  items: InboundOption[]
+  nextAfter?: number
+  memberNames?: string[]
+  nextMemberAfter?: number
+}
 
 const props = defineProps<{
   visible: boolean
@@ -401,13 +456,35 @@ const emit = defineEmits(['close'])
 
 const loading = ref(false)
 const saving = ref(false)
+const ready = ref(false)
+const loadError = ref(false)
+const defaultLoading = ref(false)
+const defaultError = ref(false)
+const applyLoading = ref(false)
+const applyError = ref(false)
 const plans = ref<RelayPlan[]>([])
 const bindings = ref<RelayBinding[]>([])
-const inbounds = ref<{ id: number; tag: string; addrs?: AddrRow[] }[]>([])
+const optionRows = ref<InboundOption[]>([])
+const optionQuery = ref('')
+const nextAfter = ref(0)
+const optionsLoading = ref(false)
+const optionsError = ref(false)
+const defaultOption = ref<InboundOption>()
+const applyOption = ref<InboundOption>()
 const defaultInboundId = ref(0)
 const applyInboundId = ref(0)
 const defaultRows = ref<AddrRow[]>([])
 const applyPlanId = ref(0)
+const previewMemberNames = ref<string[]>([])
+const nextMemberAfter = ref(0)
+const previewMoreLoading = ref(false)
+const previewMoreError = ref(false)
+let groupEpoch = 0
+let optionsSeq = 0
+let defaultSeq = 0
+let applySeq = 0
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+const inboundReads = new Map<number, Promise<AddrRow[] | null>>()
 
 const planEditorVisible = ref(false)
 const planEditorId = ref(0)
@@ -415,25 +492,14 @@ const planEditorName = ref('')
 const planEditorRows = ref<RelayEntry[]>([])
 const planEditorUses = ref<RelayUsage[]>([])
 
-const members = computed(() => props.members ?? [])
-const memberNames = computed(() => members.value.map(m => m.clientName).join('、'))
-const memberClientIds = computed(() => new Set(members.value.map(m => m.clientId)))
-const groupClients = computed(() => (Data().clients ?? []).filter(c => memberClientIds.value.has(Number(c.id))))
-const boundInboundIds = computed(() => {
-  const ids = new Set<number>()
-  for (const client of groupClients.value) {
-    const raw = client.inbounds
-    const list = Array.isArray(raw) ? raw : []
-    for (const id of list) ids.add(Number(id))
+const memberNames = computed(() => (props.members ?? []).map(m => m.clientName).join('、'))
+const inboundOptions = computed(() => {
+  const rows = new Map(optionRows.value.map(row => [row.id, row]))
+  for (const selected of [defaultOption.value, applyOption.value]) {
+    if (selected && !rows.has(selected.id)) rows.set(selected.id, selected)
   }
-  return ids
+  return [...rows.values()].map(row => ({ label: row.tag, value: row.id }))
 })
-const availableInbounds = computed(() => {
-  const all = (Data().inbounds ?? []) as unknown as { id: number, tag: string, addrs?: AddrRow[] }[]
-  if (boundInboundIds.value.size === 0) return all
-  return all.filter(inb => boundInboundIds.value.has(inb.id))
-})
-const inboundOptions = computed(() => availableInbounds.value.map(inb => ({ label: inb.tag, value: inb.id })))
 const planOptions = computed(() => [
   { label: i18n.global.t('relay.inheritInbound'), value: 0 },
   ...plans.value.map(plan => ({ label: plan.name, value: plan.id })),
@@ -449,13 +515,9 @@ const previewEntries = computed<RelayEntry[]>(() => {
     server_port: Number(row.server_port),
   }))
 })
-const previewMembers = computed(() => {
-  const names = groupClients.value
-    .filter(client => Array.isArray(client.inbounds) && client.inbounds.map(Number).includes(applyInboundId.value))
-    .map(client => client.name)
-  return names.join('、')
-})
-const canApply = computed(() => previewEntries.value.length > 0 && previewEntries.value.every(entry => !lineError(entry)))
+const canApply = computed(() => ready.value && !applyLoading.value && !applyError.value &&
+  (applyPlanId.value > 0 || applyInboundId.value !== defaultInboundId.value || (!defaultLoading.value && !defaultError.value)) &&
+  previewEntries.value.length > 0 && previewEntries.value.every(entry => !lineError(entry)))
 const defaultRowsValid = computed(() => defaultRows.value.every(row => !lineError(row)))
 
 // The right-hand preview must show the selected plan, or the inbound default
@@ -494,67 +556,225 @@ function move<T>(rows: T[], index: number, delta: number) {
   ;[rows[index], rows[target]] = [rows[target], rows[index]]
 }
 
-watch(() => props.visible, async (open) => {
-  if (!open) return
-  loading.value = true
+function active(epoch: number) {
+  return epoch === groupEpoch && props.visible
+}
+
+async function openGroup() {
+  const epoch = ++groupEpoch
+  clearTimeout(searchTimer)
+  ready.value = false
+  loadError.value = false
+  loading.value = props.visible && props.groupId > 0
+  saving.value = false
+  plans.value = []
+  bindings.value = []
+  optionRows.value = []
+  optionQuery.value = ''
+  nextAfter.value = 0
+  optionsLoading.value = false
+  optionsError.value = false
+  defaultOption.value = undefined
+  applyOption.value = undefined
+  defaultInboundId.value = 0
+  applyInboundId.value = 0
+  defaultRows.value = []
+  defaultRowsByInbound.value = {}
+  inboundReads.clear()
+  defaultLoading.value = false
+  defaultError.value = false
+  applyLoading.value = false
+  applyError.value = false
+  applyPlanId.value = 0
+  resetMemberPreview()
+  planEditorVisible.value = false
+  if (!loading.value) return
   try {
-    await Promise.all([loadPlans(), loadBindings()])
-    await ensureInboundData()
-    const first = availableInbounds.value[0]?.id ?? 0
-    defaultInboundId.value = first
-    applyInboundId.value = first
-    await loadDefaultInbound()
-    await loadApplyInbound()
+    const results = await Promise.all([loadPlans(epoch), loadBindings(epoch), loadOptions()])
+    if (!active(epoch)) return
+    if (results.some(ok => !ok)) {
+      loadError.value = true
+      return
+    }
+    const first = optionRows.value[0]
+    ready.value = true
+    if (!first) return
+    defaultInboundId.value = first.id
+    applyInboundId.value = first.id
+    await Promise.all([loadDefaultInbound(), chooseApplyInbound()])
   } finally {
-    loading.value = false
+    if (active(epoch)) loading.value = false
   }
-})
+}
 
-watch(applyInboundId, () => { void loadApplyInbound() })
-
-async function loadPlans() {
+async function loadPlans(epoch: number) {
   const msg = await HttpUtils.get<RelayPlan[]>('api/relayPlans')
-  if (msg.success) plans.value = msg.obj ?? []
+  if (!active(epoch) || !msg.success) return false
+  plans.value = msg.obj ?? []
+  return true
 }
-async function loadBindings() {
-  if (!props.groupId) return
+
+async function loadBindings(epoch: number) {
   const msg = await HttpUtils.get<RelayBinding[]>('api/relayBindings', { groupId: props.groupId })
-  if (msg.success) bindings.value = msg.obj ?? []
+  if (!active(epoch) || !msg.success) return false
+  bindings.value = msg.obj ?? []
+  return true
 }
-async function ensureInboundData() {
-  // Data().inbounds is the cheap list; per-inbound reads carry addrs.
-  if (!(Data().inbounds ?? []).length) await Data().loadData()
-  inbounds.value = (Data().inbounds ?? []) as unknown as { id: number, tag: string, addrs?: AddrRow[] }[]
-}
-async function loadInbound(id: number): Promise<{ id: number, tag: string, addrs?: AddrRow[] } | null> {
-  if (!id) return null
-  const loaded = await Data().loadInbounds([id])
-  const inbound = loaded[0] as unknown as { id: number, tag: string, addrs?: AddrRow[] } | undefined
-  if (!inbound) return null
-  inbound.addrs = (inbound.addrs ?? []).map((row, index) => ({
-    ...row,
-    name: String(row.remark ?? row.name ?? '').trim().replace(/^-/, '') || `${i18n.global.t('relay.lineName')} ${index + 1}`,
-    remark: String(row.remark ?? row.name ?? '').trim().replace(/^-/, '') || `${i18n.global.t('relay.lineName')} ${index + 1}`,
-    server_port: Number(row.server_port),
-  }))
-  return inbound
-}
-async function loadDefaultInbound() {
-  const inbound = await loadInbound(defaultInboundId.value)
-  defaultRows.value = inbound?.addrs?.map(row => ({ ...row })) ?? []
-  if (inbound) defaultRowsByInbound.value[defaultInboundId.value] = defaultRows.value.map(row => ({ ...row }))
-}
-async function loadApplyInbound() {
-  if (applyInboundId.value !== defaultInboundId.value && !defaultRowsByInbound.value[applyInboundId.value]) {
-    const inbound = await loadInbound(applyInboundId.value)
-    defaultRowsByInbound.value[applyInboundId.value] = inbound?.addrs?.map(row => ({ ...row })) ?? []
+
+async function loadOptions(after = 0) {
+  const epoch = groupEpoch
+  const seq = ++optionsSeq
+  optionsLoading.value = true
+  optionsError.value = false
+  const msg = await HttpUtils.get<InboundOptionsReply>('api/relayInboundOptions', {
+    groupId: props.groupId,
+    q: optionQuery.value,
+    after,
+  })
+  if (!active(epoch) || seq !== optionsSeq) return false
+  optionsLoading.value = false
+  if (!msg.success || !Array.isArray(msg.obj?.items)) {
+    optionsError.value = true
+    return false
   }
-  syncSelectedPlan()
+  optionRows.value = after ? [...optionRows.value, ...msg.obj.items] : msg.obj.items
+  nextAfter.value = msg.obj.nextAfter ?? 0
+  return true
 }
-function syncSelectedPlan() {
-  const binding = bindings.value.find(b => b.inboundId === applyInboundId.value)
-  applyPlanId.value = binding?.planId ?? 0
+
+function searchInbounds(q: string) {
+  const query = q.trim()
+  if (!ready.value || query === optionQuery.value) return
+  clearTimeout(searchTimer)
+  optionsSeq++
+  optionQuery.value = query
+  optionRows.value = []
+  nextAfter.value = 0
+  optionsLoading.value = true
+  optionsError.value = false
+  searchTimer = setTimeout(() => { void loadOptions() }, 180)
 }
+
+function resetInboundSearch(open: boolean) {
+  if (open) searchInbounds('')
+}
+
+function moreInbounds(event: Event) {
+  const el = event.target as HTMLElement | null
+  if (!el || optionsLoading.value || !nextAfter.value) return
+  if (el.scrollHeight - el.scrollTop - el.clientHeight <= 24) void loadOptions(nextAfter.value)
+}
+
+function loadInbound(id: number) {
+  const pending = inboundReads.get(id)
+  if (pending) return pending
+  const request = fetchInbound(id).finally(() => {
+    if (inboundReads.get(id) === request) inboundReads.delete(id)
+  })
+  inboundReads.set(id, request)
+  return request
+}
+
+async function fetchInbound(id: number): Promise<AddrRow[] | null> {
+  const msg = await HttpUtils.get<{ inbounds: { id: number; addrs?: AddrRow[] }[] }>('api/inbounds', { id })
+  const inbound = msg.success ? msg.obj?.inbounds?.find(row => row.id === id) : undefined
+  if (!inbound) return null
+  return (inbound.addrs ?? []).map((row, index) => {
+    const name = String(row.remark ?? row.name ?? '').trim().replace(/^-/, '') || `${i18n.global.t('relay.lineName')} ${index + 1}`
+    return { ...row, name, remark: name, server_port: Number(row.server_port) }
+  })
+}
+
+async function loadDefaultInbound() {
+  const epoch = groupEpoch
+  const seq = ++defaultSeq
+  const id = defaultInboundId.value
+  defaultOption.value = optionRows.value.find(row => row.id === id) ?? defaultOption.value
+  defaultLoading.value = true
+  defaultError.value = false
+  defaultRows.value = []
+  const rows = await loadInbound(id)
+  if (!active(epoch) || defaultSeq !== seq) return
+  defaultLoading.value = false
+  if (!rows) {
+    defaultError.value = true
+    return
+  }
+  defaultRows.value = rows
+  defaultRowsByInbound.value[id] = rows.map(row => ({ ...row }))
+}
+
+function chooseApplyInbound() {
+  applyPlanId.value = currentBinding.value?.planId ?? 0
+  return loadApplyInbound()
+}
+
+function resetMemberPreview() {
+  previewMemberNames.value = []
+  nextMemberAfter.value = 0
+  previewMoreLoading.value = false
+  previewMoreError.value = false
+}
+
+async function readMemberPreview(inboundId: number, memberAfter?: number) {
+  const msg = await HttpUtils.get<InboundOptionsReply>('api/relayInboundOptions', {
+    groupId: props.groupId,
+    inboundId,
+    memberAfter,
+  })
+  const option = msg.success ? msg.obj?.items?.find(row => row.id === inboundId) : undefined
+  if (!option) return null
+  return { option, names: msg.obj.memberNames ?? [], nextAfter: msg.obj.nextMemberAfter ?? 0 }
+}
+
+async function loadApplyInbound() {
+  const epoch = groupEpoch
+  const seq = ++applySeq
+  const id = applyInboundId.value
+  applyOption.value = optionRows.value.find(row => row.id === id) ?? applyOption.value
+  applyLoading.value = true
+  applyError.value = false
+  resetMemberPreview()
+  const needsDetails = !defaultRowsByInbound.value[id]
+  const [page, rows] = await Promise.all([
+    readMemberPreview(id),
+    needsDetails ? loadInbound(id) : Promise.resolve(null),
+  ])
+  if (!active(epoch) || applySeq !== seq) return
+  applyLoading.value = false
+  if (!page || (needsDetails && !rows)) {
+    applyError.value = true
+    return
+  }
+  applyOption.value = page.option
+  if (rows) defaultRowsByInbound.value[id] = rows
+  previewMemberNames.value = page.names
+  nextMemberAfter.value = page.nextAfter
+}
+
+async function loadMorePreviewMembers() {
+  const after = nextMemberAfter.value
+  if (!after || previewMoreLoading.value) return
+  const epoch = groupEpoch
+  const seq = applySeq
+  previewMoreLoading.value = true
+  previewMoreError.value = false
+  const page = await readMemberPreview(applyInboundId.value, after)
+  if (!active(epoch) || applySeq !== seq) return
+  previewMoreLoading.value = false
+  if (!page) {
+    previewMoreError.value = true
+    return
+  }
+  previewMemberNames.value.push(...page.names)
+  nextMemberAfter.value = page.nextAfter
+}
+
+watch(() => [props.visible, props.groupId] as const, openGroup, { immediate: true, flush: 'sync' })
+onBeforeUnmount(() => {
+  groupEpoch++
+  clearTimeout(searchTimer)
+})
 function addDefaultRow() {
   defaultRows.value.push({
     name: '',
@@ -567,47 +787,49 @@ function addDefaultRow() {
 function addPlanRow() {
   planEditorRows.value.push({ name: '', server: '', server_port: 20001 })
 }
-async function saveInboundDefault() {
-  if (!defaultInboundId.value || !defaultRowsValid.value) return
+async function withSaving(action: (epoch: number) => Promise<void>) {
+  if (!ready.value || saving.value) return
+  const epoch = groupEpoch
   saving.value = true
   try {
+    await action(epoch)
+  } finally {
+    if (active(epoch)) saving.value = false
+  }
+}
+
+function saveInboundDefault() {
+  const id = defaultInboundId.value
+  if (!id || defaultLoading.value || defaultError.value || !defaultRowsValid.value) return
+  return withSaving(async (epoch) => {
     const addrs = defaultRows.value.map(row => ({
       ...row,
       name: undefined,
       remark: String(row.name ?? row.remark ?? '').trim(),
     }))
-    const msg = await HttpUtils.post('api/saveInboundRelay', {
-      inboundId: defaultInboundId.value,
-      addrs: JSON.stringify(addrs),
-    })
-    if (msg.success) {
-      push.success({ title: i18n.global.t('success'), message: i18n.global.t('relay.defaultSaved') })
-      defaultRowsByInbound.value[defaultInboundId.value] = defaultRows.value.map(row => ({ ...row }))
-    }
-  } finally {
-    saving.value = false
-  }
+    const msg = await HttpUtils.post('api/saveInboundRelay', { inboundId: id, addrs: JSON.stringify(addrs) })
+    if (!active(epoch) || !msg.success) return
+    push.success({ title: i18n.global.t('success'), message: i18n.global.t('relay.defaultSaved') })
+    defaultRowsByInbound.value[id] = defaultRows.value.map(row => ({ ...row }))
+  })
 }
-async function saveAsPlan() {
-  if (!defaultRowsValid.value) return
+
+function saveAsPlan() {
+  if (!ready.value || saving.value || defaultLoading.value || defaultError.value || !defaultRowsValid.value) return
   const name = window.prompt(i18n.global.t('relay.planNamePrompt'), i18n.global.t('relay.planNameExample'))
   if (!name?.trim()) return
   const entries = planEntries(defaultRows.value)
-  saving.value = true
-  try {
+  return withSaving(async (epoch) => {
     const msg = await HttpUtils.post<RelayPlan>('api/saveRelayPlan', {
       name: name.trim(),
       entries: JSON.stringify(entries),
     })
-    if (msg.success) {
-      push.success({ title: i18n.global.t('success'), message: i18n.global.t('relay.planSaved') })
-      await loadPlans()
-      if (msg.obj?.id) applyPlanId.value = msg.obj.id
-    }
-  } finally {
-    saving.value = false
-  }
+    if (!active(epoch) || !msg.success) return
+    push.success({ title: i18n.global.t('success'), message: i18n.global.t('relay.planSaved') })
+    if (await loadPlans(epoch) && msg.obj?.id) applyPlanId.value = msg.obj.id
+  })
 }
+
 function planEntries(rows: (RelayEntry | AddrRow)[]): RelayEntry[] {
   return rows.map(row => ({
     name: String((row as AddrRow).remark ?? row.name ?? '').trim(),
@@ -615,40 +837,31 @@ function planEntries(rows: (RelayEntry | AddrRow)[]): RelayEntry[] {
     server_port: Number(row.server_port),
   }))
 }
-async function applyToGroup() {
+
+function applyToGroup() {
   if (!canApply.value) return
-  saving.value = true
-  try {
+  return assignPlan(applyPlanId.value, 'relay.applied')
+}
+
+function unbind() {
+  if (!currentBinding.value || applyLoading.value || applyError.value) return
+  return assignPlan(0, 'relay.unbound')
+}
+
+function assignPlan(planId: number, notice: string) {
+  return withSaving(async (epoch) => {
     const msg = await HttpUtils.post('api/assignRelayPlan', {
       groupId: props.groupId,
       inboundId: applyInboundId.value,
-      planId: applyPlanId.value,
+      planId,
     })
-    if (msg.success) {
-      push.success({ title: i18n.global.t('success'), message: i18n.global.t('relay.applied') })
-      await loadBindings()
-    }
-  } finally {
-    saving.value = false
-  }
+    if (!active(epoch) || !msg.success) return
+    push.success({ title: i18n.global.t('success'), message: i18n.global.t(notice) })
+    applyPlanId.value = planId
+    await loadBindings(epoch)
+  })
 }
-async function unbind() {
-  saving.value = true
-  try {
-    const msg = await HttpUtils.post('api/assignRelayPlan', {
-      groupId: props.groupId,
-      inboundId: applyInboundId.value,
-      planId: 0,
-    })
-    if (msg.success) {
-      push.success({ title: i18n.global.t('success'), message: i18n.global.t('relay.unbound') })
-      applyPlanId.value = 0
-      await loadBindings()
-    }
-  } finally {
-    saving.value = false
-  }
-}
+
 function openPlanEditor(id: number) {
   const plan = plans.value.find(p => p.id === id)
   if (!plan) return
@@ -658,38 +871,32 @@ function openPlanEditor(id: number) {
   planEditorUses.value = plan.usedBy ?? []
   planEditorVisible.value = true
 }
-async function savePlan() {
+
+function savePlan() {
   if (!planEditorValid.value) return
-  saving.value = true
-  try {
+  return withSaving(async (epoch) => {
     const msg = await HttpUtils.post<RelayPlan>('api/saveRelayPlan', {
       planId: planEditorId.value,
       name: planEditorName.value,
       entries: JSON.stringify(planEditorRows.value),
     })
-    if (msg.success) {
-      push.success({ title: i18n.global.t('success'), message: i18n.global.t('relay.planUpdated') })
-      planEditorVisible.value = false
-      await loadPlans()
-    }
-  } finally {
-    saving.value = false
-  }
+    if (!active(epoch) || !msg.success) return
+    push.success({ title: i18n.global.t('success'), message: i18n.global.t('relay.planUpdated') })
+    planEditorVisible.value = false
+    await loadPlans(epoch)
+  })
 }
-async function removePlan() {
+
+function removePlan() {
   if (!planEditorId.value || planEditorUses.value.length > 0) return
-  saving.value = true
-  try {
+  return withSaving(async (epoch) => {
     const msg = await HttpUtils.post('api/deleteRelayPlan', { planId: planEditorId.value })
-    if (msg.success) {
-      push.success({ title: i18n.global.t('success'), message: i18n.global.t('relay.planDeleted') })
-      planEditorVisible.value = false
-      applyPlanId.value = 0
-      await loadPlans()
-    }
-  } finally {
-    saving.value = false
-  }
+    if (!active(epoch) || !msg.success) return
+    push.success({ title: i18n.global.t('success'), message: i18n.global.t('relay.planDeleted') })
+    planEditorVisible.value = false
+    applyPlanId.value = 0
+    await loadPlans(epoch)
+  })
 }
 const planEditorValid = computed(() =>
   planEditorName.value.trim() !== '' &&

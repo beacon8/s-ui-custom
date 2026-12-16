@@ -1412,6 +1412,7 @@ export default {
   "preview": "生效预览",
   "emptyPlan": "没有可用入口",
   "noBoundMembers": "暂无绑定该入站的成员",
+  "loadMoreMembers": "加载更多成员",
   "sharePreview": "共用以上入口",
   "usedBy": "受影响的组与入站",
   "applyToGroup": "应用到{name}",

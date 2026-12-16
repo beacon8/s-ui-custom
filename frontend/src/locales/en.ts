@@ -1414,6 +1414,7 @@ export default {
   "preview": "Effective preview",
   "emptyPlan": "No usable entries",
   "noBoundMembers": "No members bound to this inbound",
+  "loadMoreMembers": "Load more members",
   "sharePreview": "share the entries above",
   "usedBy": "Affected groups and inbounds",
   "applyToGroup": "Apply to {name}",

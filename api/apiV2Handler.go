@@ -201,6 +201,8 @@ func (a *APIv2Handler) getHandler(c *gin.Context) {
 		a.ApiService.GetRelayPlans(c)
 	case "relayBindings":
 		a.ApiService.GetRelayBindings(c)
+	case "relayInboundOptions":
+		a.ApiService.GetRelayInboundOptions(c)
 	default:
 		jsonMsg(c, "failed", common.NewError("unknown action: ", action))
 	}
