@@ -1,0 +1,685 @@
+# 100k accounting 分支执行记录（06B 持久结算第一轮）
+
+## 状态、起点与提交
+
+- 分支：`beacon8/sui100k-accounting`，独立工作树 `/Users/yuzai/orca/workspaces/s-ui-custom/sui100k-accounting`
+- 起点：`8cbc94db02a09fec542667677f42e8f3c1c87ed8`（已验 V5），干净工作树，保留原 06A 与 V3 计费契约。
+- 本轮只在本地提交，未合任何其他分支、未改 `main`、未推送/打标签/发布/改版本。
+- 提交：
+  1. 模型提交 `43cdc6d2b1add83d46edb1b42935d180a9ca75ae` — `feat(accounting): add traffic_checkpoints progress model`
+     - 只含 `database/model/traffic_checkpoint.go` 与 `database/traffic_checkpoint_test.go`，无任何业务代码。
+     - **data 后续只承接该模型提交**：把 `model.TrafficCheckpoint` 注册到生产 schema、备份布局、旧布局 16–20→新布局升级与恢复校验；本轮未改 `database/schema.go`、`suibak.go`、迁移、`cmd/`、`cronjob/`、`api/`、`sub/`、`core/`、`service/stats.go`、`service/client.go` 或任何原测试。
+  2. 实现提交 `a619205ead0d999c162da8b9202b576332c0e5c1` — `feat(accounting): durable traffic settlement with replay and bounded usage SQL`
+     - `database/usage_batch.go`、`database/usage_batch_checkpoint.go`、`database/usage_batch_test.go`
+     - `service/traffic_accounting.go`、`service/traffic_accounting_spool.go`、`service/traffic_accounting_fs_unix.go`、`service/traffic_accounting_fs_other.go`
+     - `service/traffic_accounting_test.go`、`service/traffic_accounting_integration_test.go`、`service/traffic_accounting_scale_test.go`
+  3. 本文件（文档提交；最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+
+### 未改动的生产消费路径
+
+- `service/stats.go` 未改：旧 `SaveStats`/`GetStats` 仍按原路径消费，`aggregateOnlineFromStats`、`upsertStats`、`mergeStats`、`statsMu`/`onlineResources` 由新代码在同 package 内直接复用。
+- 未改 `cronjob/`、`service/client.go`、`core/`、`api/`、`sub/`、`database/schema.go`、`suibak`、迁移、dbadmin/前端/版本。
+- 生产尚未注册 `traffic_checkpoints`，也未把新结算挂到生产 cron；测试只在隔离临时库显式 `AutoMigrate(&model.TrafficCheckpoint{})`（单表），业务事务从不临时建表。
+- 旧 `TestIntegrationV306ALegacySaveStatsIndependentTracker` 未改并实测双库通过（见验证）。
+
+## 1. 持久进度模型（`traffic_checkpoints`）
+
+`database/model/traffic_checkpoint.go`：
+
+```go
+type TrafficCheckpoint struct {
+    Id          uint   // 普通数值自增主键
+    Instance    string // 稳定实例键，唯一索引 idx_traffic_checkpoints_instance（varchar(128)）
+    LastBatchID uint64 // 最后确认的连续批次 ID（column last_batch_id）
+    LastDigest  string // 该批次载荷摘要（64 位小写 hex，column last_digest）
+    Status      string // active / retired（默认 active）
+    UpdatedAt   int64  // 秒
+}
+```
+
+- 每实例最多一行，确认下一批时原地推进 `last_batch_id/last_digest/updated_at`，10 秒周期不会永久追加行。
+- 约束（SQLite/PG 均由模型 check tag 创建并在测试验证）：实例唯一；`status` 仅 `active`/`retired`；`(last_batch_id=0 AND last_digest='') OR (last_batch_id>0 AND length(last_digest)=64)`。
+- 不复用 `ImportBatch`、`client_idempotencies`、`settings`。
+- 退役与旧重放边界：
+  - `active` 实例只接受紧接上一条的 `LastBatchID+1`（首批从 0 起）；`LastBatchID/LastDigest` 同时是丢失 ACK 后的已提交证明。
+  - `retired` 实例原地保留最后水位（`RetireTrafficCheckpoint`）：拒绝任何新增量/更旧/跳号批次；只有与最后已确认 `(BatchID,Digest)` 完全一致的重复重放可被证明“已提交”而无副作用；其余批次隔离报错。实例密钥不复用、不重置。
+  - 创建/推进/退役均在业务事务或显式运维边界内使用 compare-and-set：`CreateTrafficCheckpoint`、`InitializeTrafficCheckpoint`、`AdvanceTrafficCheckpoint`、`RetireTrafficCheckpoint`；推进 `RowsAffected != 1` 即冲突。
+
+## 2. 导出接口签名
+
+### `service`（06B 独立结算入口）
+
+```go
+type TrafficAccountingSampleOptions struct { EnableTraffic bool; BucketSeconds int64 }
+
+type TrafficAccountingSampleResult struct {
+    Instance, Digest string
+    BatchID uint64
+    Persisted, ReusedExisting, AlreadyCommitted, ACKed, DBUnavailable bool
+    Target string
+    CyclesKnown, PreviousKnown bool
+    PreviousBatchID uint64
+    PreviousDigest string
+}
+
+type TrafficAccountingSettlementResult struct {
+    Instance string
+    BatchID uint64
+    BatchDigest string
+    AlreadyCommitted bool
+    ACKed bool
+    RemovedEntry bool
+    Usage database.UsageBatchResult
+    HistoryRows int
+    HistoryBucket int64
+    EnableTraffic bool
+}
+
+func NewTrafficAccounting(spoolDir string) (*TrafficAccounting, error)
+func (a *TrafficAccounting) Sample(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions) (TrafficAccountingSampleResult, error)
+func (a *TrafficAccounting) Settle(tracker *core.SessionTracker, db *gorm.DB) ([]TrafficAccountingSettlementResult, error)
+func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions, reset func() error) error
+func (a *TrafficAccounting) ReconciliationStatus() (TrafficReconciliationState, error)
+func (a *TrafficAccounting) ClearTrafficReconciliation(note string) error
+
+const (
+    TrafficAccountingMaxLedgerBytes    = 1 << 20
+    TrafficAccountingLedgerRecentLimit = 16
+)
+```
+
+- 第二轮新增/变更错误：`ErrTrafficNeedsReconciliation`（隔离/损坏/归属不明后持久阻断，直到人工复核清除）、`ErrTrafficLedgerFull`（安全裁剪后仍超过 1 MiB 时明确拒绝写入）；`*TrafficReconciliationState`/`ClearTrafficReconciliation(note)` 为可执行人工恢复边界（非空 note 必填，不删除 quarantine 证据）。
+- `database.EnsureZeroTrafficCheckpoint(db, instance, now)`：首次可达 `Sample` 为实例建立 active 零水位 checkpoint 凭据（已有行不改写）。
+
+- 限额常量：`TrafficAccountingMaxPendingEntries = 8`、`TrafficAccountingMaxEntryBytes = 32 MiB`、`TrafficAccountingMaxPendingBytes = 64 MiB`。
+- 哨兵错误：`ErrTrafficSpoolLocked/Full/Unsafe`、`ErrTrafficTargetMismatch`、`ErrTrafficRestoredSnapshot`、`ErrTrafficInstanceRetired`、`ErrTrafficBatchConflict`、`ErrTrafficBatchOrder`、`ErrTrafficDatabaseUnavailable`、`ErrTrafficCommitUncertain`、`ErrTrafficEntryCorrupt`、`ErrTrafficSpoolReplayRequired`、`ErrTrafficCheckpointConflict`。
+- 隔离错误：`*TrafficQuarantineError{Reason, File, QuarantinePath, Err}`，`Unwrap` 支持 `errors.Is`。
+
+### `database`
+
+```go
+const UsageBatchChunk = 150
+const MaxStableClientID = uint64(1<<32 - 1)
+
+type UsageBatchDelta struct { ClientID uint64; Name string; Up, Down int64 }
+type UsageBatchOptions struct {
+    SampledAtMillis int64
+    CyclesKnown bool
+    SampleCycles map[uint64]int64
+}
+type UsageBatchResult struct {
+    InputEntries, MergedClients, ChangedClients, UnchangedClients, UnassignedClients int
+    UnassignedUp, UnassignedDown, AssignedUp, AssignedDown int64
+    OldCycleClients int
+    OldCycleUp, OldCycleDown int64
+    InitializedRows, Chunks int
+}
+type UsageBatchValidationError struct { Reason string; ClientID uint64 }
+
+func ApplyUsageBatch(tx *gorm.DB, deltas []UsageBatchDelta, opts UsageBatchOptions) (UsageBatchResult, error)
+
+type TrafficCheckpointState struct { Exists bool; Instance string; LastBatchID uint64; LastDigest, Status string; UpdatedAt int64 }
+func LoadTrafficCheckpoint(tx *gorm.DB, instance string, forUpdate bool) (TrafficCheckpointState, error)
+func CreateTrafficCheckpoint(tx *gorm.DB, instance string, batchID uint64, digest string, now int64) error
+func InitializeTrafficCheckpoint(tx *gorm.DB, instance string, batchID uint64, digest string, now int64) (bool, error)
+func AdvanceTrafficCheckpoint(tx *gorm.DB, instance string, prevBatchID uint64, prevDigest string, batchID uint64, digest string, now int64) (bool, error)
+func RetireTrafficCheckpoint(db *gorm.DB, instance string, now int64) (bool, error)
+func UsageBatchTargetIdentity(db *gorm.DB) (string, error) // 不返回 DSN/凭据
+```
+
+## 3. 单消费者、提交与 ACK 契约
+
+`Sample` 流程（从不越过 tracker 全局锁做 DB/磁盘 I/O；只在 `PendingTrafficBatch/ReadTrafficBatch` 短锁内取快照）：
+
+1. 持重置边界与进程/文件锁，检查 spool 私有目录/安装 ID/ledger/现有条目与限额。
+2. 已有 matching pending `(Instance,ID,Digest)`：原样复用原 spool 条目（首次 `SampledAt`、`EnableTraffic`、`BucketSeconds` 均不重写），不重复落盘。
+3. 没有 pending 但 spool 非空：返回 `ErrTrafficSpoolReplayRequired`，拒绝继续消费新窗口，必须先重放旧条目。
+4. 无 pending：调用 `tracker.ReadTrafficBatch()` 生成唯一 pending；若当前 tracker pending 已由 durable ledger 证明是最后已提交 `(Instance,ID,Digest)`（ACK 丢失场景），直接 `AckTrafficBatch` 而不生成新批次。
+5. 捕获目标库身份、`traffic_checkpoints` 前驱（若 DB 可达）、批内用户 `client_usage.cycle` 快照；DB 不可用时仍持久化条目并标记 `PreviousKnown/CyclesKnown=false`。
+6. 原子写入不可变 spool 条目并 fsync 文件与目录后才返回。写盘失败/队列满/目录不安全返回错误，**不 ACK、不清 pending、不写 DB**；`ReadTrafficBatch` 已创建的 pending 仍在 tracker 内存中等待下次重试（不丢已采样窗口），若进程随后崩溃则该窗口丢失（见“窗口与拒绝继续消费”）。
+
+`Settle` 流程：
+
+- 在单事务中执行：`ApplyUsageBatch` + （首次选项 `EnableTraffic=true` 时）历史 `stats` upsert + 同实例 `traffic_checkpoints` 创建/推进。任一步失败回滚，spool 条目保留；永久冲突/损坏/归属不符移入 quarantine 并报错。
+- 提交结果明确成功，或 checkpoint 已存在且 `LastBatchID == BatchID && LastDigest == Digest`（持久 ID+摘要证明曾提交），才更新 ledger、删除 spool 条目并 ACK 当前 tracker：且仅当 tracker 当前 pending 的 `Instance/ID` 与条目一致、载荷摘要一致才调用 `AckTrafficBatch(ID)`；跨实例或同号不同载荷绝不 ACK。
+- 目标/前驱匹配：
+  - 已提交证明：cp 为 `(BatchID,Digest)` → `AlreadyCommitted` 无副作用补账，仍更新 ledger/删条目/按同实例 ACK。
+  - 新实例首批：DB 可达时 `Sample` 先建立 active 零水位行（`last_batch_id=0,last_digest=''`），`PreviousKnown=true` 的条目要求 `cp.Exists` 且水位为 0（恢复到零水位行之前会以 `previous_missing` 隔离）；DB 不可用采样且无前驱证明时按前驱 0 处理并仍受目标/锚点校验约束。
+  - 连续批次：DB cp 必须等于条目记录的 `PreviousBatchID/PreviousDigest`（若 DB 不可用时采样，则使用 durable ledger 对同实例的最后确认水位并校验）；并且 `BatchID == prev+1`。跳号/迟到/前驱不符隔离报错。
+  - 同号不同摘要：隔离 `same_id_digest_conflict`，不覆盖旧 pending，不写用量。
+  - DB checkpoint 与 ledger（含 ledger anchor）不一致：判定恢复老快照/篡改，隔离 `restored_snapshot`/`checkpoint_mismatch`/`previous_*`。
+  - 实例已退役：除已提交证明外隔离 `instance_retired`。
+- 并发调用：同进程 `opMu` + spool flock（跨进程非阻塞），`Settle` 的 compare-and-set 与 `traffic_checkpoints` 唯一键保证不重复记账；未确认/永久错误不无限循环（条目在每次 `Settle` 至多处理一轮，批量处理受条目上限约束，隔离后移出 pending）。
+
+## 4. 持久 spool 设计（进程退出后可重放）
+
+目录布局（`NewTrafficAccounting(spoolDir)` 严格控制，已有 0755 等不修改权限直接拒绝）：
+
+- 根目录 `0700`、`pending/` `0700`、`quarantine/` `0700`，均要求真实目录、非 symlink、当前用户所有、权限恰为 `0700`；文件 `0600`，用 `O_NOFOLLOW` 打开并校验类型/权限/属主。
+- `installation`：首次生成 32 hex 安装身份（0600、临时文件 + link + fsync 目录），后续跨进程绑定。
+- `ledger.json`：仅含安装身份、目标身份（SQLite 规范化绝对路径 + 文件 `dev:ino` 身份 / PostgreSQL `system_identifier/db_oid/schema`，**不含 DSN/凭据**）、每实例最后确认水位与 `LastInstance/LastBatchID/LastDigest` 锚点、以及隔离后的 `BlockedReason/BlockedInstance/BlockedBatchID/BlockedDigest/BlockedFile/BlockedAt`；带 SHA256 校验，损坏拒绝而不是静默重置。写入遵守 1 MiB 上限并只保留锚点、未决条目引用实例与最近 16 个实例（无法安全裁剪则 `ErrTrafficLedgerFull` 且不覆盖旧 ledger）；被裁剪的旧实例的退役/旧重放边界仍由数据库 `traffic_checkpoints` 行保留。锚点用于在实例更新后发现数据库被恢复成旧快照。
+- `lock`：`0600` + 非阻塞 flock；第二个进程/实例共用同一 spool 目录立即 `ErrTrafficSpoolLocked`，进程崩溃内核自动释放。
+- `pending/entry-<sha256(instance\\0batchID)[:32]>.entry.json`：不可变条目；内容含版本、安装 ID、目标身份、`(Instance,BatchID)`、载荷摘要、前驱已知/前驱行存在标志（`previousKnown/previousExists`）与水位、周期快照、首次历史选项、规范化 `core.TrafficBatch`、落盘时间与条目 SHA256。读取时额外校验原始字节必须等于结构体规范化 JSON（拒绝被忽略的未知字段/字节篡改）；文件名由 `(instance,batchID)` 确定，已存在只允许完全一致内容复用；不同内容返回 `ErrTrafficBatchConflict`，不覆盖旧 pending。JSON 大小超过条目/队列上限返回 `ErrTrafficSpoolFull`。
+- 落盘：同目录临时文件（0600）→ 写 → `fsync` → `os.Link` 原子创建立即不可覆盖 → 删临时文件 → `fsync` 目录；ledger 用同目录临时文件+fsync+rename+目录 fsync。启动/加锁时清理遗留 `.traffic-tmp-*`。
+- 校验与隔离：条目按 `O_NOFOLLOW`/0600/大小/JSON/校验和/载荷摘要/载荷合法性（负数、溢出、ClientID 范围）验证；损坏、重复、目标变化、无法证明目标归属、恢复旧快照、同号不同摘要、跳号/迟到、退役等情况先验证源为当前用户私有的真实普通文件并计算完整 SHA256，**先把隔离阻断（含计划证据路径）持久化到 ledger，成功后再移动/删除证据**到 `quarantine/<原文件名>.<原因>.<完整SHA256>.quarantine` 并 fsync 两侧目录，返回 `*TrafficQuarantineError`；同名隔离证据必须验证为目标私有普通文件且完整摘要一致才允许清理源，否则保留源与旧证据并报错；不跟随 symlink/非普通文件，不覆盖旧 pending，不盲投新库。
+- 目标绑定：首次 DB 可达的 `Sample` / `Settle` 绑定 ledger 目标身份；若采样时 DB 不可用且安装从未绑定目标，条目会落盘但在结算时因 `target_unproven` 隔离报错，不会投到后来出现的任意库；绑定后目标切换（包括 SQLite 同路径换成另一文件/空进度库：`dev:ino` 不同）一律 `target_mismatch` 隔离；同一 SQLite 文件原地恢复到零水位行之前会因 `previous_missing` 隔离，零水位行之后且无已确认进度丢失的恢复可用该行继续。
+- 不依赖 Go 全局变量恢复：所有恢复状态来自磁盘条目/ledger 与重新打开的 DB；子进程测试验证。
+
+### 窗口与拒绝继续消费语义
+
+- 落盘前窗口：最后一次成功 ACK 之后到达并停留 tracker 内存的字节；以及 `ReadTrafficBatch` 生成 pending 到 spool 条目 fsync 完成之间的极小窗口。两者都未确认；若进程崩溃，该窗口丢失（不宣称零丢失）。正常运行时此窗口 ≤ 一个采样周期（生产 10 秒）。
+- spool 写入失败/队列满/目录不安全：`Sample` 返回错误；不 ACK、不改 DB、不把 pending 当新批次推进。tracker 内存 pending 保留，下一次可重试同一 `(Instance,ID,payload)`；在错误解决前调用方必须停止继续采集新窗口（当前没有伪造生产阻断，见接线范围）。
+- 已在 spool 持久化的未确认批次：进程崩溃/重启后由 `NewTrafficAccounting` + `Settle` 重放；DB 暂不可用时保持 pending 重试（无自动无限循环，由调用方周期重试）；提交明确成功/已证明提交后才删除并 ACK。
+
+## 5. 双库集合 SQL 与用量/周期语义
+
+`database.ApplyUsageBatch`（必须在含 checkpoint 的结算事务内调用）：
+
+- 按稳定 `ClientID` 合并同一 ID 多个历史名字（旧/新捕获名），名字不参与计费；校验负数、合并加法溢出、`ClientID` 非 0 且 `<= MaxStableClientID (2^32-1)`，在 32 位 Linux 目标上不做 `uint64→uint` 静默截断。
+- 每 150 个去重 ID 一块：1 条 `SELECT id FROM clients WHERE id IN (...)`（判定已删除/不存在）、1 条有界 `client_usage` 读取（PG 加 `FOR UPDATE`；SQLite 走 `_txlock=immediate`）、缺失的既有客户行用既有 `EnsureClientUsageForClients` 按旧 `clients.total_up/up` 语义初始化、1 条 `UPDATE client_usage ... CASE client_id WHEN ...` 批量更新（只包含实际变化行；一次 UPDATE/块，无逐客户 SELECT/Save、不扫描全部身份）。不存在的 ID 计入 `UnassignedClients/UnassignedUp/UnassignedDown`，不产生孤儿行、不转给同名新 ID。
+- 周期语义：读取采样时记录的 `SampleCycles` 与当前行 `cycle` 比较（不按结算时最新周期猜）；对应行按 PG 行锁/ SQLite 写事务原子。若采样周期 `<` 当前周期（一次或多次重置后），增量只推进 `total_up/down` 同时等额推进 `base_up/down`，当前周期 `total-base` 不变；若采样周期 `>` 当前周期（疑似恢复旧库），返回 `*UsageBatchValidationError` 整批回滚，不猜归属。
+- `SampledAt` 为 Unix 毫秒；`online_at = CASE WHEN sampledAt/1000 > online_at THEN sampledAt/1000 ELSE online_at END`（秒，不回退）；原始 `base/cycle` 与累计在正常周期内保持原语义。
+- `ApplyUsageBatch` 在调用方事务内执行；测试验证用量与 checkpoint 同事务回滚。
+
+## 6. 重置/采样串行边界
+
+- 全局窄锁 `trafficAccountingResetMu`：`Sample` 在“读取 tracker pending + 捕获目标/前驱/周期快照 + 写 spool”期间持有。`Settle` 仅当待处理条目含 `CyclesKnown=false`（DB 不可用时采样）才取该锁；已知周期条目靠存储的采样周期与事务内 cycle 比较，不需要持锁。
+- **第二轮修正（以采样为界，而非只锁 reset 回调）**：`RunTrafficResetBoundary(tracker, db, opts, resetFn)` 在持锁期间：① 先结算所有已持久 pending（含失败重放/ACK 丢失验证）；② 若 tracker 非空，对当前未采样尾量做**恰好一次**明确切点的 `Sample`（使用调用方真实 `EnableTraffic/BucketSeconds`）并结算该快照，不循环追到零；③ 再在仍持锁状态下执行 resetFn。采样之后到达的流量保持未采样，归下一周期；reset 回调失败不推进基线、已结清流量不重复记；DB 不可用/写盘失败/磁盘满留下 pending 时拒绝 reset，只在恢复后重试。空 tracker 允许结算持久条目后 reset；空批仍推进序号/水位。已删除不安全的 `WithTrafficAccountingResetBoundary` 捷径。
+- 本轮不直接改现有重置调用方；后续统一接线点：
+  - `service/client.go`：`ClientService.Save` 显式重置分支（当前 `database.ResetClientUsage` 调用处，约 line 439）；`ClientService.ResetClients`（由 `DepleteClients`/周期自动重置调用）；`ClientService.ResetAllClientsTraffic`（全局批量重置）。
+  - `cronjob/resetTrafficJob.go:66` 调用 `ResetAllClientsTraffic` 的定时全局重置。
+  - `api/apiService.go:496` 的全局重置入口（与上面共用 `ResetAllClientsTraffic`）。
+  - 接线方式：在持有对应 `TrafficAccounting` 实例与当前 tracker/db 时，用 `RunTrafficResetBoundary(tracker, db, opts, resetFn)` 包裹实际重置事务（`opts` 传真实历史开关/桶宽）；不在本包装内做无界重试。
+- 实测交错：真实 VLESS 回环流量 + 阻塞 reset 回调 + 并发 `Sample`，证明 `Sample` 等待边界、捕获重置后的 `cycle=1`，旧/新周期归属正确；另覆盖 DB 不可用未知周期条目在重置前结清、连续两次重置、结算失败中止重置边界。
+
+## 7. 历史统计、在线聚合与 Unmanaged
+
+- 历史行投影（`buildTrafficHistoryRows`）沿用原 `model.Stats` 口径：`inbound`/`outbound` 按 Tag，`user` 按展示名（`Users[].Name` 与 `Unmanaged[].Tag` 均进同一历史流并按 `(resource,tag,direction)` 合并）。`Unmanaged` 可进独立历史展示但绝不进入 `client_usage`；已删除稳定 ID 也不产生 `client_usage` 孤儿（历史按捕获名记录）。历史条目仅由首次采样记录的 `EnableTraffic` 开关控制，**不是用量开关**：`EnableTraffic=false` 时仍正常结算用量、checkpoint 与 ACK，只是不写 `stats`。
+- 桶口径：沿用原 `bucketSeconds`（`<1` 归一为 1），时间取首次采样 `SampledAt/1000` 向下对齐，不取重放时钟；`upsertStats` 同事务写 `stats`，与用量/checkpoint 同提交/回滚。
+- 在线聚合：复用 `aggregateOnlineFromStats`，仅在所有落库步骤成功后更新 `onlineResources`（与旧 `SaveStats` 的 `statsMu` 语义一致），读取接口未扩写。
+- 07 历史聚合与保留策略另单，本轮不改 `GetStats` 读接口。
+
+## 8. 验证命令与证据
+
+环境：Apple M5 Pro，darwin/arm64，Go 1.27.3；SQLite 临时文件（`t.TempDir()`）；本树私有 PostgreSQL 17.10 集群（`tmp/pg17/`，`listen_addresses=''`、Unix socket `tmp/pg17/sock`、端口 55467、`--encoding=UTF8 --locale=C`、禁 TCP，`LC_ALL=C LANG=C`、`umask 077`、隔离 `SUI_DB_ENV_FILE`）；真实 VLESS 回环复用本 package V3 夹具（`iv306aSetupDB/iv306aCreateVLESSClient/iv306aStartEcho/iv306aStartClientCore/iv306aOpenSocks/iv306aWaitSession`），仅 127.0.0.1，无公网/真实凭据。原始日志均在忽略目录 `tmp/06b-logs/`。
+
+通用环境变量（命令均在仓根执行）：
+
+```bash
+export LC_ALL=C LANG=C
+export SUI_DB_ENV_FILE="$PWD/tmp/absent.env"
+export SUI_TEST_PG_DSN="postgres://yuzai@localhost:55467/postgres?host=$PWD/tmp/pg17/sock&sslmode=disable"
+umask 077
+```
+
+1. 模型/数据库双库定向：`go test ./database -run 'TestTrafficCheckpointSchemaConstraintsBothBackends|TestUsageBatch' -count=1 -v` → PASS（SQLite + PG）；日志 `tmp/06b-logs/final-database.log`。覆盖：数值主键、唯一实例、状态/摘要/水位 check 约束、原地推进、退役状态、回滚、并发唯一；用量集合 SQL 合并名字/删除未归属/旧周期基线/未回填初值/online_at 不回退/负数溢出/386 超界/310 客户 3 块/checkpoint helper 与事务原子性。
+2. 服务双库定向：`go test ./service -run 'TestTrafficAccounting|TestIntegrationV306ALegacySaveStatsIndependentTracker' -count=1 -v` → PASS；日志 `tmp/06b-logs/final-service.log`。覆盖：
+   - 真实 VLESS 回环 `ReadTrafficBatch→Sample(持久化 spool)→事务落库/checkpoint/stats→Settle/ACK`；未确认前 DB 0 用量/0 历史/仅零水位 checkpoint（`last_batch_id=0,last_digest=''`）；改选项重采样复用首次条目/时间；提交成功 ACK 丢失后 `AlreadyCommitted` 补课不双计；改名同 ID 多名字合并；删除后同名重建不继承、旧 ID 报未归属、无孤儿；Unmanaged 不按同名客户计费但进历史；全空批推进序号/水位；DB 不可用采样持久化 + 重试期间新流量下一批；写盘失败保留 pending 并重试；跨实例条目绝不 ACK 其他 tracker pending。
+   - 故障与重放：提交前失败（apply hook）、提交错误不确定（before-commit rollback hook）、提交后响应丢失/崩溃（after-commit hook）、重复最后批已提交证明、同号不同内容、跳号、迟到旧批、退役实例、目标库变化、目标未证明、恢复旧快照（DB 水位回退/ledger 锚点）、spool 损坏/队列上限/权限拒绝、独立子进程 `sample-only` 与 `commit-then-die` 后重开 DB/spool 恢复。
+   - 周期/重置：采样周期 0 后两次重置→旧周期增量只进 total+base 不占新周期；当前周期正常计入；DB 不可用未知周期条目经 `RunTrafficResetBoundary` 重置前结清；重复重置；真实 VLESS 采样与阻塞 reset 交错；`EnableTraffic=false` 不写历史但仍记用量。
+3. 定向竞态：`go test -race ./database -run 'TestTrafficCheckpointSchemaConstraintsBothBackends|TestUsageBatch' -count=1` 与 `go test -race ./service -run 'TestTrafficAccounting(RealVless|ResetSampling|Concurrent|Durable|Spool|Target|Cycle|SubprocessRecovery)' -count=1` → PASS；日志 `tmp/06b-logs/final-database-race.log`、`tmp/06b-logs/final-service-race.log`。并发守恒用例 4 发送者×20 次真实 VLESS 回环 + 2 并发 Sample/Settle worker，最终逐字节累计与历史总量均精确等于输入。
+4. 既有旧路径回归：`TestIntegrationV306ALegacySaveStatsIndependentTracker` 双库 PASS（含在 final-service 日志）；未改原测试/断言。
+5. 整包回归：`go test ./database ./service -count=1` 双库 PASS；日志 `tmp/06b-logs/final-full-database-service.log`。
+6. 构建/静态：`go build ./...`、`go vet ./...`、`git diff --check`、`GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...`、`GOOS=linux GOARCH=386 CGO_ENABLED=0 go build ./...` → 全部 PASS；日志 `tmp/06b-logs/final-build-vet.log`。
+7. 1k/10k 合成双向活跃实表（失败注入→重放，SQLite+PG；日志 `tmp/06b-logs/final-scale.log`；单次观测非 P95，非真实连接容量）：
+
+| 后端 | N | 分块(150/块) | 持久化 spool | 失败回滚耗时 | 重放结算耗时 | SQL 条数 | 历史行 | 已归属 up/down | 未归属 ID/up/down | 失败后总量(保持) | 重放后总量 | WAL 前→后（增量） |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SQLite | 1,000 | 7 | 8.98ms | 15.38ms | 51.66ms | 29 | 2,010 | 12,997/22,000 | 2 / 63/83 | 2,997/4,995 | 15,994/26,995 | 848,752→1,071,232 (+222,480) |
+| PG17 | 1,000 | 7 | 9.01ms | 16.29ms | 41.21ms | 31 | 2,010 | 12,997/22,000 | 2 / 63/83 | 2,997/4,995 | 15,994/26,995 | LSN 累计字节差 +1,425,408 |
+| SQLite | 10,000 | 67 | 19.96ms | 137.51ms | 174.61ms | 227 | 20,010 | 129,994/220,000 | 2 / 63/83 | 29,994/49,995 | 159,988/269,995 | 1,627,432→3,543,232 (+1,915,800) |
+| PG17 | 10,000 | 67 | 17.00ms | 133.72ms | 267.53ms | 229 | 20,010 | 129,994/220,000 | 2 / 63/83 | 29,994/49,995 | 159,988/269,995 | LSN 累计字节差 +14,241,352 |
+
+- 断言覆盖：每客户端首/中/末与全表 SUM 总量 = 初始 + 已归属增量；失败回滚前后总量/历史/checkpoint 完全不变；未归属 2 个已删除 ID 的 63/83 字节仅出现在报告中且无孤儿；历史 `user` 总流量 = 已归属 + 未归属历史 + Unmanaged；SQL 数上界 ≤ `4*chunks + ceil(historyRows/1000) + 30`；`traffic_checkpoints` 仅 1 行且水位/摘要正确。
+- 50k/100k 本轮未实测（不与 API 规模矩阵争资源）；可复跑门控：
+
+```bash
+SUI_TRAFFIC_SCALE_N=50000 go test ./service -run '^TestTrafficAccountingScaleSyntheticGated$' -count=1 -v
+SUI_TRAFFIC_SCALE_N=100000 go test ./service -run '^TestTrafficAccountingScaleSyntheticGated$' -count=1 -v
+```
+
+  需先按上面通用环境变量启动私有 PG17 集群；未设 `SUI_TRAFFIC_SCALE_N` 时该用例明确 SKIP（日志 `tmp/06b-logs/final-scale.log` 末尾）。
+
+## 9. 后续接线说明（本轮未启用生产路径）
+
+1. **data**：承接模型提交 `43cdc6d2b1add83d46edb1b42935d180a9ca75ae`（仅 `database/model/traffic_checkpoint.go` + 测试），把 `traffic_checkpoints` 注册进 `database/schema.go`、`suibak` 白名单/布局与 16–20 旧布局升级/恢复；完成前生产不得启用新结算（测试表只由测试显式 AutoMigrate）。
+2. **06B 生产入口（后续独占 `service/stats.go` 写入与计费/统计 cron）**：
+   - 单一消费者：同一 tracker 只能二选一；切换前保留旧 `SaveStats/GetStats`，不得双消费者。新 `cronjob/statsJob.go` 应创建/持有单例 `TrafficAccounting`（私有 spool 目录），每次 tick 调 `Sample`（按当前设置传入历史开关/桶秒）再 `Settle`，不得再用 `StatsService.SaveStats` 消费同一 tracker；旧 `SaveStats` 路径不能同开。
+   - `service/config.go`/`inbounds.go` 的 05 身份快照接线仍必须先完成（`Core.SetClientIdentities` + `UpdateInboundsUsers`），否则流量保持 Unmanaged，不能按名补账。
+   - 重启/核心替换时：新 tracker 实例重放旧 spool 条目后再采样；优雅停止前可 `RetireTrafficCheckpoint` 旧实例；不要复用/重置实例键。
+3. **重置调用方统一接线**：`service/client.go`（Save 显式重置、`ResetClients`、`ResetAllClientsTraffic`）、`cronjob/resetTrafficJob.go`、`api/apiService.go` 全局重置入口，都需通过 `RunTrafficResetBoundary`（或等价持锁边界）串行化采样/结算；本轮未改这些文件。
+4. **后续需要 05 限流停核的调用点（本轮不伪造生产阻断）**：
+   - `cronjob/statsJob.go:StatsJob.Run`：`Sample`/`Settle` 返回 spool unsafe/full/写盘失败、`*TrafficQuarantineError`（target/restore/conflict/validation）、`ErrTrafficSpoolReplayRequired` 等不可自动恢复错误时，记录结构化错误并置“记账阻塞”状态；不得跳过/无界重试。
+   - `service/stats.go:SaveStats` 替换点（06B 后续接线）：把上述阻塞状态回传调用方；旧路径不得继续 drain。
+   - `service/config.go` 核心启动/重载（`RestartCore`/`syncUserLimits` 等）与 `service/inbounds.go:UpdateInboundsUsers`（05 写区）：检测到记账阻塞/未确认 spool 无法持久化时，拒绝应用新配置或主动停核/保持核心停止，避免继续计费不可恢复流量。
+   - `core/tracker_session.go:newSessionWithContext`（新会话准入）与 `core/main.go` 生命周期（05/core 写区）：需要时在记账阻塞状态拒绝新会话/限流或停止核心；由 05 后续统一实现，本轮仅在 service 层提供可判定的错误与结果。
+5. **07 历史聚合**：本分支只把历史写入同事务接到 `stats` 原表与原桶口径；分级聚合/保留策略/读接口优化由 07 单独承接，不改 `GetStats`。
+
+## 10. 未测项与边界
+
+- 50k/100k 本轮未实测，仅提供门控命令；10k 规模为合成单批实表测试，不是持续多周期在线容量，也不含真实 10 万连接、磁盘满/断电内核故障（仅确定性故障 hook/子进程/回滚与队列/权限测试覆盖逻辑路径）。
+- 真实 PostgreSQL 仅私有 Unix socket 单机 PG17；未验证 PG 复制/故障切换/高可用、网络库、Windows 文件锁（`_other.go` 仅进程内互斥，非发行平台）。
+- 05 生产身份下发、cron 接线、重置调用方包装、`traffic_checkpoints` 生产 schema/备份升级均按分工留给后续/其他分支；当前启用生产 cron 会在未注册表/未接身份时失败，故意未接。
+- 多周期持续 10 万吞吐、SQLite WAL checkpoint 行为与 PG WAL 容量在不同负载下的长期表现未测。
+
+
+---
+
+## 11. 第二轮规划复审修复（从 2724b25 续作）
+
+### 11.1 提交与边界
+
+- 起点：`2724b2549550bc306f04bbab6601bd9dbaa16c4e`（干净），未合其他 SHA。
+- 本地分项提交：
+  1. `177cb93f4d4089f4acf4eeb789d0604e493492f8` — `fix(accounting): cut and settle pre-reset tracker tail inside reset boundary`
+  2. `db6e436cfba4968c0dc46c5a9aeb509d7fd58a85` — `fix(accounting): verify target file identity, committed ACK proof and quarantine reconciliation`
+  3. `d676ddf27b40a0c4a1c90a55e132dc1bad1191a7` — `fix(accounting): bound ledger pruning, dedupe quarantine evidence and lock PG client rows`
+  4. 文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+- 只改 `service/traffic_accounting*.go`、`database/usage_batch*.go`、本线专属测试与 `docs/100k-accounting.md`；模型提交 `43cdc6d2b1add83d46edb1b42935d180a9ca75ae` 未改，schema/备份/迁移/生产调用方/旧 `SaveStats/GetStats`/cron/core/API/他人测试均未改。
+
+### 11.2 失败契约原日志与红绿证据
+
+- 原错误断言通过的旧日志保留：`tmp/06b-logs/final-service.log`（第一轮将 reset 前 3/4 计入新周期时曾 PASS）。
+- 01 重置红/绿：`tmp/06b-logs/round2-01-reset-red.log`（旧实现 reset 后 `TotalUp/TotalDown=0，Base=0`，红）、`tmp/06b-logs/round2-01-reset-green.log`（新契约双库 PASS）。
+- 02 目标/ACK/隔离红/绿：`tmp/06b-logs/round2-02-target-ack-red.log`、`tmp/06b-logs/round2-02-target-ack-green.log`、`tmp/06b-logs/round2-02-all-check.log`。
+- 03 有界性/隔离/PG 并发红/绿：`tmp/06b-logs/round2-03-bounded-red.log`、`tmp/06b-logs/round2-03-bounded-green.log`、`tmp/06b-logs/round2-03-pg-concurrency-green.log`。
+- 第二轮最终原始日志：`tmp/06b-logs/round2-final-database.log`、`round2-final-service.log`、`round2-final-database-race.log`、`round2-final-service-race.log`、`round2-final-scale.log`、`round2-final-full.log`、`round2-final-build-vet.log`。
+
+### 11.3 重置契约与采样切点（提交 177cb93）
+
+- 新签名 `RunTrafficResetBoundary(tracker, db, opts, reset)`；删除 `WithTrafficAccountingResetBoundary`。持锁顺序统一为 boundary → `opMu` → spool flock，边界内单次 tail 采样/结算复用内部 `sampleOpLocked`/`settleEntriesLocked`，无递归持锁。
+- 实测（`TestTrafficAccountingResetSamplingInterleavingRealVlessBothBackends`，双库真实 VLESS）：
+  - 重置前已完整交换并同步确认 3/4 → 旧 pending 3/4 + 新尾量 3/4 在 reset 回调前结清（DB `total=6/8, base=0, cycle=0`，spool 空，pending 空）；
+  - 重置期间新流量（3/4）不进入旧周期：阻塞 reset 回调时该流量只进 tracker，采样被边界挡住；reset 后采样周期=1，结清后 `total=9/12, base=6/8, current=3/4, cycle=1`；
+  - 旧 6/8 在 reset 后严格为 `total=base=6/8, current=0, cycle=1`；reset 后独立增量只进新周期；
+  - 重复周期、无新流量空批（推进序号/水位、`EnableTraffic=false` 不写历史）、按调用方 `BucketSeconds=30` 对齐历史桶均通过。
+- 失败/重试（`TestTrafficAccountingResetBoundaryFailureRetryAndPendingBothBackends`，双库）：
+  - reset 回调报错：tail 已结清一次，`base=0/cycle=0` 不推进，重试 reset 后 `total=base=3/4 cycle=1`，不重复记量；
+  - spool 写盘注入失败：放宽 reset 不执行，tracker pending 保留（3/4），恢复后重试结清并 reset；
+  - DB 关闭（断库）：边界持久化条目但无法结算时返回 `ErrTrafficDatabaseUnavailable`，reset 不执行、spool/pending 保留；重开 DB 后重试结清 3/4 恰好一次再 reset (`total=base=9/12 cycle=3`)。
+  - 原 150ms 等待替换为可控通道同步（`resetEntered/allowResetFinish` + `sync.Once`/`defer` 防重复 close）、有界超时与确定性周期/水位结果断言。
+- 原有合成未知周期/无 tracker/重复重置测试更新为新签名并保持通过。
+
+### 11.4 目标身份、已提交 ACK 证明与隔离恢复（提交 db6e436）
+
+- SQLite 目标身份改为 `sqlite:<canonical path>#<dev>:<ino>`（`database/usage_batch_fs_unix.go`；非 Unix 降级 `noid` 不是发行平台）；同路径换库（关闭/替换为空进度同 ID 库/重开）因文件身份不同返回 `ErrTrafficTargetMismatch` 并隔离，不写新库。测试 `TestTrafficAccountingSQLiteTargetIdentityRejectsSamePathReplacement`、`TestUsageBatchTargetIdentitySQLiteFileIdentityStableAcrossReopenAndReplacement`；同文件重开身份稳定。
+- PostgreSQL 身份仍为 `postgres:<cluster system_identifier>/<database oid>/<current schema>`，不按序列名/路径/DSN 猜；新增数据库测试校验与 `pg_control_system()/pg_database.oid/public` 一致。
+- 零水位凭据：首次 DB 可达 `Sample` 调用 `database.EnsureZeroTrafficCheckpoint` 创建 active `last_batch_id=0,last_digest=''` 行（复用现有模型，不改 schema）；条目记录 `previousExists=true`。同一文件原地恢复到零水位行之前的旧快照（行消失）→ `previous_missing` 隔离；恢复到零水位行之后且未丢已确认进度可继续。测试 `TestTrafficAccountingZeroWatermarkCreatedAndRestoreBlockedBothBackends`（双库）验证创建、行删除后拒绝且 pending 保留、无新 checkpoint；条目原始字节必须等于规范 JSON，未知字段/字节篡改按损坏隔离。
+- ACK 证明：`Sample` 的 ledger 已提交分支与 `settleEntriesLocked` 尾部统一改为 `verifyPendingCommittedLocked` + `reconcileAckLostPendingLocked`，必须同时验证：目标身份/ledger 绑定、ledger 锚点（允许 DB 领先 ledger 的崩溃窗口，拒绝 DB 落后/缺失）、DB checkpoint 的 `(Instance,ID,Digest)` 精确匹配；本地 ledger 单独不再 ACK。覆盖双库测试：
+  - `ACKLostDBDownRequiresVerificationBothBackends`：ledger 已写/pending 文件已移除/pending 仍在，DB 断开时 `Sample`/`Settle` 均拒绝 ACK 且 pending 保留；重开 DB 后验证 ACK 恰好一次；
+  - `ACKLostWrongTargetRequiresVerificationBothBackends`：换目标库拒绝 ACK，回正确目标后恰好一次；
+  - `ACKLostRollbackRequiresVerificationBothBackends`：回退/删除 checkpoint 后拒绝 ACK，恢复快照后恰好一次；
+  - `RealVlessACKLostVerificationRecoveryBothBackends`：真实 VLESS 3/4 通过 `trafficAccountingBeforeACKHook` 模拟提交后 ACK 丢失，再经历断库/回退快照拒绝，正确目标恢复后 ACK 一次（仍 3/4，无重复），下一批 3/4 得 6/8。
+- 锚点不回退与落后恢复：
+  - `checkTrafficLedgerAnchor` 允许 DB checkpoint 领先 ledger（崩溃在提交后/ledger 写前），拒绝 DB 落后/缺失/同号不同摘要；`confirmTrafficLedgerInstance` 仅在 `forceAnchor`（正常新提交）或同实例前进时移动全局锚点，跨实例 non-forced 不移动。
+  - 测试 `LedgerAnchorAheadRecoveryBothBackends`（DB 已提交 8102、ledger 仍 8101、pending 文件已移除，恢复 8103 必须成功并总量 6/6、锚点 8103）与 `LedgerAnchorNoRegressionBothBackends`（重复重放旧实例已提交批次不回退 新实例锚点）双库通过。
+- 持久隔离阻断与人工恢复边界：ledger 记 `BlockedReason/Instance/BatchID/Digest/File/At`；`loadEntries` 损坏/重复与 `settleOne` 所有 quarantine 路径（target_unproven/target_mismatch/retired/previous/restore/conflict/gap/late/validation）写入阻断；阻断期间 `Sample`/`Settle`/`RunTrafficResetBoundary` 返回 `ErrTrafficNeedsReconciliation`，不会把仍存活 pending 重新当作首批绑定新库或继续 reset。`ReconciliationStatus()` 只读检查，`ClearTrafficReconciliation(note)` 需非空人工说明后清除阻断，不删除 quarantine 证据。测试 `QuarantineBlocksLivePendingRebindAndResetBothBackends`（含空 note 拒绝、clear 后显式恢复 Sample/Settle/ACK 且证据保留）、`CorruptEntryBlocksLivePendingRebindBothBackends` 双库通过。
+
+### 11.5 有界性、隔离目录与 PG 行锁（提交 d676ddf）
+
+- Ledger 上限：`loadLedger` 与 `saveLedger` 统一 1 MiB；`saveLedgerKeep` 保留锚点、调用方 pending 条目引用实例、最近 16 个实例，超过上限时逐步丢弃最近实例；仍超限返回 `ErrTrafficLedgerFull` 且不覆盖原 ledger。被裁剪旧实例的退役/旧重放保护仍由 DB checkpoint 行承担（测试中 retired-old 行未入 ledger 时重放仍被 `ErrTrafficInstanceRetired` 隔离）。
+  - 测试 `LedgerBoundedPrunePreservesAnchorAndRetiredReplay` 双库：15000 个历史实例保存后文件 <1 MiB、可被 load 读回、锚点保留、实例数受限、最新实例与 pending 引用实例保留；强制 15000 个 mandatory 实例触发 `ErrTrafficLedgerFull` 且旧 ledger 仍可读；retired 重放仍被隔离。
+- 隔离目录幂等：隔离目标名使用 `<entry>.<reason>.<完整SHA256>.quarantine`；同一内容重复隔离复用同一证据文件（不无限增殖），不同内容保留为不同证据。第三轮进一步改为先持久化阻断再移动证据并全量校验源/目标内容（见 12.2）。测试 `QuarantineRepeatedFailureIdempotent` 验证重复返回同一路径/1 个文件/原内容未丢、不同内容得独立文件。
+- PG `ApplyUsageBatch` 在客户存在性查询前按稳定 ID 排序加客户端行锁（`ORDER BY id ASC FOR UPDATE`），usage 行读取按 `client_id ASC FOR UPDATE`；并发删除要么先提交使这些 ID 计入 `Unassigned`，要么等待本批提交后再级联删除，不会插入孤儿或把归属算给同名新 ID。`TestUsageBatchPGConcurrentDeleteMissingUsageInterleaving`（PG17）分别覆盖 usage 行原来不存在/已存在两种交错：Apply 在客户端锁上等待（有界 `pg_stat_activity` 锁等待确认），删除提交后 Apply 返回 `UnassignedClients=1, UnassignedUp/Down=5/6, Changed=0`，无 usage 行、全表孤儿=0；`round2-final-database-race.log` 通过。
+
+### 11.6 第二轮验证结果
+
+- 双库定向：`go test ./database -run 'TestTrafficCheckpointSchemaConstraintsBothBackends|TestUsageBatch' -count=1 -v` → PASS（`round2-final-database.log`）；`go test ./service -run 'TestTrafficAccounting|TestIntegrationV306ALegacySaveStatsIndependentTracker' -count=1 -v` → PASS（`round2-final-service.log`，含旧 `TestIntegrationV306ALegacySaveStatsIndependentTracker` 双库）。
+- 定向 `-race`：`go test -race ./database -run 'TestTrafficCheckpointSchemaConstraintsBothBackends|TestUsageBatch' -count=1` 与 `go test -race ./service -run 'TestTrafficAccounting(...)' -count=1` → PASS（`round2-final-database-race.log`、`round2-final-service-race.log`）。
+- 整包回归：`go test ./service ./database -count=1` 双库 PASS（`round2-final-full.log`）。
+- 构建/静态：`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` → PASS（`round2-final-build-vet.log`）。
+- 1k/10k 合成双向活跃单次失败重放（未重复 50k/100k 大矩阵；`round2-final-scale.log`）：SQLite 1k 分块7/SQL29/失败15.38→重放32.46ms/WAL +222,480；PG17 1k 分块7/SQL31/16.87→40.27ms/WAL +1,138,688；SQLite 10k 分块67/SQL227/134.78→176.88ms/WAL +1,915,800；PG17 10k 分块67/SQL229/167.08→339.78ms/WAL +24,563,160；失败后总量保持不变（1k 2,997/4,995；10k 29,994/49,995），重放后总量 15,994/26,995 与 159,988/269,995 精确一致；50k/100k 门控用例仍 SKIP。规划第一轮复核记录的 50k/100k 单次合成结果（100k SQLite 1.537s、PG 2.606s）来自 `backups/s-ui-custom-accounting-review-2724b25/`，本轮未重复运行，也不代表持续 P99 或实测生产采集。
+- 未测/边界：持续多周期 10 万在线吞吐与长时 P99 另排；真实断电/磁盘满内核行为仍由确定性故障 hook/队列上限/权限拒绝/子进程覆盖；Windows 文件锁/文件身份非发行平台未适配；生产接线（data schema/备份/升级、06B cron 单消费者切换、重置调用方包装、05 身份快照与记账阻塞时限流停核调用点）仍按第 9 节待集成，未启用。
+
+
+---
+
+## 12. 第三轮复审修复（从 9a241fb 续作）
+
+### 12.1 提交与边界
+
+- 起点：`9a241fb55ff72ceb364e7b86a34aae048e3c22ad`（干净），未合其他 SHA；只改 `service/traffic_accounting*.go`、本线专属测试与 `docs/100k-accounting.md`，未改模型/schema/备份/生产调用方/旧 `SaveStats/GetStats`/cron/core/API/他人测试。
+- 本地分项提交：
+  1. `ebfef1998f33a5aff2d518c04a0fb8ac78afb5af` — `fix(accounting): finish entry-time pending before reset tail cut and verify boundary DB`
+  2. `d0d4b45c8ba18424ee569f03b47e139c998ed98b` — `fix(accounting): persist quarantine block before moving evidence and verify content safety`
+  3. 文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+
+### 12.2 重置入口旧 pending 与新尾量（提交 ebfef19）
+
+- 根因：`RunTrafficResetBoundary` 的 `settleAll` 在无磁盘条目时直接跳过，且随后唯一一次 `sampleOpLocked` 遇到 tracker 既有 pending 只重用/补 ACK，不会读取 pending 之后已收到的尾量。补修后边界内顺序：
+  1. 结算磁盘条目；**即使磁盘条目为空**也调用 `settleEntriesLocked`，由 `reconcileAckLostPendingLocked` 对 ACK 丢失的已提交 pending 做目标/锚点/DB checkpoint 验证并 ACK；
+  2. 若边界入口仍有未解决的 tracker pending（仅内存、上次写盘失败等），用 `sampleOpLocked` 持久化该旧 pending 并结算一次，不把重试旧批当新切点，不循环追零；
+  3. 再对仍未采样的尾量做**恰好一次**新的切点 `sampleOpLocked` + 结算；无旧 pending 的普通路径只有这一次新切点，不每次调用做两次新采样；
+  4. 最后在仍持边界锁下验证目标身份/ledger 锚点（`verifyTrafficBoundaryDB`），再执行 reset 回调。无磁盘条目且 DB 断开或锚点回退时返回 `ErrTrafficDatabaseUnavailable`/`ErrTrafficRestoredSnapshot` 且不执行 reset。
+- 真实 VLESS 双库新测试（`service/traffic_accounting_round3_test.go`）红/绿日志 `tmp/06b-logs/round3-01-reset-pending-red.log`、`round3-01-reset-pending-green.log`：
+  - `TestTrafficAccountingResetBoundaryMemoryPendingTailBothBackends`：A=3/4 首次写盘注入失败只留 tracker pending；B=3/4 在边界前到达；带故障的边界调用不执行 reset 且保留 pending；恢复可写后边界得到 `total=base=6/8, current=0, cycle=1`，历史 A+B 合计 14 恰好一次；只有切点之后的 C=3/4 进入新周期（`total=9/12, base=6/8, current=3/4`，历史 21）。
+  - `TestTrafficAccountingResetBoundaryACKLostPendingTailBothBackends`：A=3/4 已入库/ledger 记录/spool 已删但 `BeforeACKHook` 失败；B=3/4 在边界前到达；边界验证 ACK A 后对 B 做新切点并结算，得到 `total=base=6/8, current=0`，A/B 各一次；C 之后 `current=3/4`。
+  - `TestTrafficAccountingResetBoundaryNoEntriesDBAndAnchorChecksBothBackends`：无磁盘条目、无 tracker 时关闭 DB 返回 `ErrTrafficDatabaseUnavailable`，回退 checkpoint 锚点返回 `ErrTrafficRestoredSnapshot`，均不执行 reset；恢复后允许恰好一次。
+  - 原有 `ResetBoundaryFailureRetryAndPending`、`ResetSamplingInterleaving`、`CycleAttribution`（含无 tracker/回调失败/空批/重复周期/未知周期）同步回归通过。
+
+### 12.3 隔离顺序、崩溃窗与证据内容校验（提交 d0d4b45）
+
+- 先持久化阻断再动证据：新增 `quarantineTarget`（校验源为当前用户私有 0600 真实普通文件、`O_NOFOLLOW`+`os.SameFile`、完整 SHA256，绝不以路径/大小降级）、`completeQuarantine`（源/目标完整摘要必须匹配；已有同名目标必须是私有普通文件且摘要与源一致才允许删除源，目标为目录/symlink 时拒绝且不跟随/不删源）、`quarantineWithBlock`（①②③ 顺序）与 `quarantineFile`（仅证据移动原语，不含阻断写入，测试/内部复用）。`settleOneLocked.quarantine`、`loadEntriesWithLedger` 的 corrupt/duplicate、以及 `writeEntry` 复查与并发复查 corrupt 分支统一走同一条“先写 ledger 阻断、再移动证据”路径；原 `recordQuarantineBlock` 重复分支删除。阻断记录写入失败时 pending 源文件保持原字节且不生成 quarantine 证据；证据移动/同步失败时阻断已持久化。失败重试幂等（同内容同目标路径复用；不同内容分别保留）。
+- 故障点验证（双库、真实重开）：`TestTrafficAccountingQuarantineBlockWriteFailureKeepsPendingBothBackends` 注入 ledger 阻断写入失败：源文件原字节保留、无 quarantine 文件、ledger 未阻断、旧 tracker pending 不被 ACK/用量 0；清除故障并重开 spool 后重试才隔离并阻断，旧 tracker pending 仍未 ACK，新 tracker 的 `Sample`/`Settle`/reset 均返回 `ErrTrafficNeedsReconciliation` 且不投递。
+  `TestTrafficAccountingQuarantineCrashAfterBlockReopenBothBackends` 通过独立子进程在“阻断已持久化、证据未移动”处 `os.Exit(0)` 模拟崩溃：父进程重开 DB/spool 看到 `BlockedReason=corrupt`、计划目标路径存在且尚未创建、原 pending 损坏字节仍在、用量 0；新 tracker 的 Sample/Settle/reset 全部被阻断且不误 ACK/不丢证据；人工 clear 后重试把同一份证据移动到同一目标路径一次，阻断再次建立且状态路径一致；复核后再次 clear，旧 quarantine 证据不再永久阻断，新 tracker 可正常空批采样/结算且旧证据内容保持不变。
+  `TestTrafficAccountingWriteEntryCorruptRecheckUsesBlockBeforeEvidence` 覆盖 writeEntry 复查分支同样先阻断后移动。
+  `TestTrafficAccountingQuarantineEvidenceContentAndFileSafety` 覆盖：同名已存在目标被篡改为不同内容时拒绝删除源且双方保留；目录源拒绝；symlink 源不被跟随/移动且 decoy 不变；已存在目录/symlink 目标不被跟随且源保留；不可读/非私有源拒绝且源保留。原 `QuarantineRepeatedFailureIdempotent` 继续通过。
+- 文档同步修正：§4/§11.5 隔离文件名更新为完整 SHA256 确定性命名并说明先阻断后移动；§3/§11.4/§11 的“真实第一批无 checkpoint/随机隔离文件名”过期描述已改为零水位行与当前隔离语义。
+
+### 12.4 第三轮验证与未测
+
+- 原始红绿日志：`tmp/06b-logs/round3-01-reset-pending-red.log`、`round3-01-reset-pending-green.log`、`round3-02-quarantine-order-red.log`、`round3-02-quarantine-order-green.log`；全量本轮服务检查 `round3-02-all-check.log`；最终双库定向/整包/`-race`/bundle 构建日志见 `round3-final-*.log`。
+- 定向 `-race`、双库 SQLite+私有 PG17 Unix socket、真实 VLESS 回环与独立子进程重开、既有 `TestIntegrationV306ALegacySaveStatsIndependentTracker` 均要求通过；`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` 要求通过（见最终日志）。
+- 未测/边界：本轮未重复 50k/100k 大矩阵与持续多周期 P99（仍按 §11.6 门控命令/历史复核记录，不代表生产采集）；真实断电内核行为由确定性故障 hook/子进程/重开覆盖；非 Unix 文件锁/文件身份仍非发行平台未适配；生产接线仍按 §9 待集成，未启用。
+
+
+---
+
+## 13. 第四轮：合入 data schema、非普通 spool 文件收尾与 06B 首轮全计数链容量试跑
+
+### 13.1 合并 data 与提交边界
+
+- 起点：`ec80c187dd60b1b725648789ee2310392553835b`（干净）。
+- 仅按授权执行 `git merge --no-ff --no-edit 5bf5912c38859410f0da162c86b5ee95cb79ae29`，合并提交 `60d2bb96b1748cdc0d3dd8d064c23165a110b3a5`，双亲 `ec80c187dd60b1b725648789ee2310392553835b` + `5bf5912c38859410f0da162c86b5ee95cb79ae29`；`git merge-base --all` 唯一为 `43cdc6d2b1add83d46edb1b42935d180a9ca75ae`。
+- 核对：合并带入对方自 `43cdc6d` 独有 23 个文件（V5.1 确认绑定、`traffic_checkpoints` 注册为 `s-ui-21` 21 表、权威布局标记修复及对应测试/文档），合并后这些文件与 `5bf5912` 的 blob 逐一一致；我方自 `43cdc6d` 独有的 17 个文件在 merge 后相对我方父提交零改动；未合其他 SHA。
+- 生产 schema 现由 `database.InitDB` 建立 21 张表（含 `traffic_checkpoints`）；本线 `setupTrafficAccountingDB` 已移除重复 `AutoMigrate(&model.TrafficCheckpoint{})`，改为显式断言生产建表存在且表计数=21（SQLite/PG）。独立的 `database/traffic_checkpoint_test.go` 单表 AutoMigrate 约束测试保持原样未改。新容量/恢复小样均只复用生产 `database.InitDB`。
+
+### 13.2 项 1：非普通 spool 文件不阻塞、不当作空队列（提交 `9cf7862a900d5f7b46bcd15e306be9e3bfd06023`）
+
+- `traffic_accounting_fs_unix.go`：共用打开助手 `trafficOpenNoFollow` 增加 `O_NONBLOCK`（Unix），因此 `readEntryFile` / `readInstallation` / `loadLedger` / lock 等对无写端 FIFO 不再卡在 open；打开后 `f.Stat` 立即按非普通文件拒绝；不 chmod、不跟随 symlink。`readInstallation`/`loadLedger`/`readEntryFile` 已知大小读取改为 `io.ReadFull`。
+- `loadEntriesWithLedger` 对所有带 `*.entry.json` 后缀的目录项（包括目录/链接）都进入条目校验，不再用 `item.IsDir()` 跳过；`checkQueueCapacity` 同样按实际后缀 Lstat 并拒绝目录/symlink/非普通项，防止把坏类型视为空队列让 reset/ACK 越过；证据原样保留。
+- 红绿证据：`tmp/06b-logs/round4-01-nonregular-red.log`（旧实现 installation/ledger/pending FIFO 子进程均 4s 超时被有界杀死，同后缀目录 reset 被放行、ACK 越过）、`round4-01-nonregular-green.log`（FIFO 入口不挂、返回错误且 FIFO 原权限 0600/类型不变、无 quarantine 移动；同后缀目录双库 reset/verified ACK 均拒绝且目录证据保留）。原始安全/重开隔离回归见 `round4-final-targeted-service.log`、`round4-final-full.log`。
+
+### 13.3 项 2：显式门控全计数链容量试跑（提交 `18ee27b09c2fe6d20bf2e239b94c493990d689d1`）
+
+- 新增 `service/traffic_accounting_capacity_test.go`，原 `TestTrafficAccountingScaleSyntheticGated` 保留未改。门控变量：
+  - `SUI_TRAFFIC_CAPACITY_N` ∈ `{1000,50000,100000}`（未设时 SKIP，最大 100000 硬上限）；
+  - `SUI_TRAFFIC_CAPACITY_BACKEND` ∈ `sqlite|postgres|空`（空=依次跑两库）；
+  - `SUI_TRAFFIC_CAPACITY_ACTIVE_CYCLES` ∈ `3..5`（默认 3；总轮数=1 次预热+active 轮活跃完整周期）；
+  - `SUI_TRAFFIC_CAPACITY_MAX_CYCLE_MS` 默认 120000（安全上限 ≤300000），任一轮超界即诊断并停止，不跑下一轮。
+- 真实计数入口：`core.NewSessionTracker()` + `identity.WithPrincipal(ClientID=1..N, Name=cap-%06d)` + `RoutedConnection(ctx, capacityMemConn, metadata{RouteOutbound=cap-out-%06d, Inbound=cap-in}, nil, nil)`；`capacityMemConn` 为纯内存 `net.Conn` 替身，无 socket/网络、无每用户 goroutine、不直接捏 `TrafficBatch`、不改 core；N 个稳定 ID/N 个独立出站 tag，每周期所有用户上下行非零且金额按 `(ID,cycle)` 变化；历史 `EnableTraffic=true`、真实采样时刻、`BucketSeconds=60` 实际桶对齐。每周期完整走生产 `Sample`（tracker Read+周期 SQL+序列化+fsync 落盘）→ 真实本地 spool → `Settle`（事务内用量集合 SQL+历史 upsert+checkpoint+删 spool+ACK）→ SQLite/PG 生产 21 表；预热 1 轮 + 活跃 3 轮；活跃第 1 轮确定性注入 `trafficAccountingAfterApplyHook` 事务内失败（回滚），故障前后全量分块流式逐客户核对摘要一致（账差 0），清除注入后重放恰好一次并拒绝重复 ACK。
+- 数据一致性/观测断言：每周期结果 `UnassignedClients=0`、`ChangedClients=N`、`Unassigned 字节 0`、`HistoryRows=4N+2`、`Chunks=ceil(N/150)`；tracker pending 在 Settle 前为同一 `(Instance,ID,payload)`、ACK 后清空且重复 `AckTrafficBatch` 返回 false；spool pending 深度峰值=1、健康/恢复后=0；每周期 batch ID 为 UnixNano 级（首 ID > 1<<60）且严格 +1 连续，checkpoint 仅 1 行且 `LastBatchID/LastDigest` 与批次一致；每次成功后按 keyset `LIMIT 1000` 流式核对全部客户端累计/基线 0/周期 0/当期/online_at/归属名（无逐用户 SQL），并查 `client_usage` 行数=N、全表孤儿=0；历史按 `GROUP BY resource,tag,direction` 流式核对入站/用户/出口每 tag 双向精确等于公式累计、distinct 入站 1/用户 N/出口 N、总流量=3×(up+down)，原始行数=每桶行数×实际桶数；`status` 中 `same_bucket_cycles/cross_bucket_cycles` 记录同桶冲突更新与跨桶插入，均实观测到。
+- 运行命令（四组分开顺序执行，未并发；临时 SQLite + 本树 PG17 私有 socket 禁 TCP、`LC_ALL=C LANG=C`、`umask 077`、`SUI_DB_ENV_FILE` 指向不存在路径；硬件 Apple M5 Pro darwin/arm64，Go 1.27.3，PostgreSQL 17.10）：
+
+```bash
+export LC_ALL=C LANG=C
+export SUI_DB_ENV_FILE="$PWD/tmp/absent.env"
+export SUI_TEST_PG_DSN="postgres://yuzai@localhost:55467/postgres?host=$PWD/tmp/pg17/sock&sslmode=disable"
+umask 077
+SUI_TRAFFIC_CAPACITY_N=1000 go test ./service -run '^TestTrafficAccountingCapacityGated$' -count=1 -timeout 180s -v
+SUI_TRAFFIC_CAPACITY_N=50000  SUI_TRAFFIC_CAPACITY_BACKEND=sqlite   go test ./service -run '^TestTrafficAccountingCapacityGated$' -count=1 -timeout 420s -v
+SUI_TRAFFIC_CAPACITY_N=50000  SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./service -run '^TestTrafficAccountingCapacityGated$' -count=1 -timeout 420s -v
+SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=sqlite   go test ./service -run '^TestTrafficAccountingCapacityGated$' -count=1 -timeout 480s -v
+SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./service -run '^TestTrafficAccountingCapacityGated$' -count=1 -timeout 600s -v
+```
+
+- 五组均 PASS（每档两库各一次预热 + 3 个完整活跃周期；活跃第 1 轮含故障回滚+重放一次）。观察值（单次连续 4 轮峰值，3 个活跃周期不是可靠 P99；原始逐轮行见 `tmp/06b-logs/round4-capacity-{1k,50k-sqlite,50k-postgres,100k-sqlite,100k-postgres}.log`）：
+
+| 后端 | N | max Sample ms | max Settle ms | max 成功轮 ms | max 含故障轮 ms | 失败 Settle ms | max Sample SQL | max Settle SQL | 分块 | 每轮历史行 | 最大 entry 字节 | 32MiB 余量 | seed/inject/verify ms | WAL 增量 | DB 增量 | RSS raw 后 | CPU user/sys s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SQLite | 1,000 | 18.86 | 43.64 | 54.51 | 78.56 | 24.05 | 9 | 32 | 7 | 4,002 | 110,689 | 33,443,743 | 7.1 / 6.7 / 13.8 | 1,009,400 | 1,009,400 | 55,820,288 | 0.183 / 0.030 |
+| PG17 | 1,000 | 19.55 | 66.79 | 80.10 | 92.65 | 17.35 | 11 | 34 | 7 | 4,002 | 110,586 | 33,443,846 | 32.7 / 5.0 / 11.6 | 10,166,272 | 2,564,096 | 60,407,808 | 0.187 / 0.035 |
+| SQLite | 50,000 | 145.11 | 1,095.42 | 1,221.83 | 1,911.78 | 689.95 | 131 | 1,209 | 334 | 200,002 | 5,678,693 | 27,875,739 | 303.6 / 267.7 / 614.3 | 66,669,840 | 66,800,912 | 257,982,464 | 8.232 / 0.411 |
+| PG17 | 50,000 | 149.52 | 2,582.51 | 2,722.96 | 3,374.87 | 651.90 | 133 | 1,211 | 334 | 200,002 | 5,678,591 | 27,875,841 | 1,281.4 / 266.4 / 1,466.2 | 471,002,192 | 120,332,288 | 273,498,112 | 8.414 / 0.556 |
+| SQLite | 100,000 | 275.39 | 2,121.31 | 2,380.09 | 3,763.00 | 1,382.91 | 256 | 2,408 | 667 | 400,002 | 11,378,697 | 22,175,735 | 598.6 / 563.7 / 1,068.7 | 95,052,520 | 95,249,128 | 457,424,896 | 17.248 / 0.669 |
+| PG17 | 100,000 | 293.01 | 4,980.56 | 5,266.49 | 6,618.98 | 1,352.49 | 258 | 2,410 | 667 | 400,002 | 11,378,594 | 22,175,838 | 2,325.9 / 545.4 / 4,814.8 | 926,991,456 | 286,810,112 | 460,750,848 | 18.592 / 0.980 |
+
+  说明：`max 成功轮 ms` = Sample + 成功 Settle；`max 含故障轮 ms` 额外含一次注入失败 Settle（回滚）。每成功轮显式事务 1 次 commit；失败轮额外 1 次显式 begin+rollback；Sample 无显式事务（只读/单语句）。逐轮 WAL/磁盘/RSS 记录见 summary 行（SQLite `wal_delta` 为实际 `-wal` 字节增长，PG 为 `pg_wal_lsn_diff` 区间增量，PG WAL 受共享集群其他活动影响仅作量级参考，`db_delta` 为 `pg_database_size` 精确增量）；`maxrss_raw` 为 Darwin `getrusage` 原始字节单位（进程含测试夹具，非纯 accounting RSS）。目标“每 10s 周期全链 ≤5s”：50k 两库与 100k SQLite 的成功轮均 ≤5s；100k PG 的最大成功轮采样 `5,266.49ms` 略高于 5s 目标（+266ms，仍远低于 10s 节拍与 120s 安全上限），记录为观察到的目标差距，未调上限、未关历史或放宽断言。
+- 历史总量/唯一数（最终流式核对；入站 1 个公共 tag、用户 N 个、出口 N 个）：
+
+| 后端 | N | 入站 up/down | 用户 up/down (distinct) | 出口 up/down (distinct) | 桶数/原始 stats 行 | 同桶更新/跨桶插入轮数 |
+|---|---:|---:|---:|---:|---:|---:|
+| SQLite | 1,000 | 665,980 / 1,075,144 | 同值 (1,000) | 同值 (1,000) | 1 / 4,002 | 3 / 1（两者均发生） |
+| PG17 | 1,000 | 665,980 / 1,075,144 | 同值 (1,000) | 同值 (1,000) | 1 / 4,002 | 3 / 1 |
+| SQLite | 50,000 | 33,495,320 / 53,897,444 | 同值 (50,000) | 同值 (50,000) | 2 / 400,004 | 2 / 2 |
+| PG17 | 50,000 | 33,495,320 / 53,897,444 | 同值 (50,000) | 同值 (50,000) | 1 / 200,002 | 3 / 1 |
+| SQLite | 100,000 | 66,998,740 / 107,796,184 | 同值 (100,000) | 同值 (100,000) | 1 / 400,002 | 3 / 1 |
+| PG17 | 100,000 | 66,998,740 / 107,796,184 | 同值 (100,000) | 同值 (100,000) | 2 / 800,004 | 2 / 2 |
+
+  （最终核对额外断言 `raw_rows == 4N+2 × buckets`、三个资源总量精确相等、`client_usage` 全表逐客户累计/基线0/当期/周期0/归属无误、`Unassigned=0`、孤儿=0、重复 ACK 拒绝、故障前后全量使用摘要一致；锁等待未测 `lock_wait=not_measured`，单消费者顺序运行无并发锁争用观测。）
+- 1k 双库小样日志：`tmp/06b-logs/round4-capacity-1k.log`；另 `round4-final-capacity-1k-race.log` 双库 `-race` 通过。
+
+### 13.4 真实确认恢复小样（`18ee27b`）
+
+- `TestTrafficAccountingRestoreBackupConfirmedRejectsStaleLedgerBothBackends` 双库 PASS（日志 `round4-final-backup-restore.log`）：生产 `InitDB` 21 表下，批1提交（usage 5/6、checkpoint 9501）→ 真实 `database.BuildBackup` 生成 `.suibak`（`schemaLayout=s-ui-21`）并用 `InspectBackup` 取得确认 manifest → 随后提交批2（12/14、ledger anchor 9502）→ 将批3（9/10）采样落入真实 spool → `database.RestoreBackupConfirmed` 恢复旧备份回到批1水位（DB usage 5/6、checkpoint 9501，ledger anchor 仍 9502）。此后 `Settle` 拒绝盲投批3（`ErrTrafficRestoredSnapshot`/目标不匹配隔离，批3证据进入 quarantine，DB 仍 5/6，checkpoint 仍 9501，spool pending 清空），`RunTrafficResetBoundary` 亦拒绝且不执行 reset 回调、不改水位。未改任何生产恢复入口，非删除 checkpoint 模拟。
+
+### 13.5 第四轮验证与未测
+
+- 红绿：`tmp/06b-logs/round4-01-nonregular-red.log`、`round4-01-nonregular-green.log`；容量原始日志 5 份 `round4-capacity-*.log`；恢复小样 `round4-final-backup-restore.log`。
+- 回归：`round4-final-targeted-service.log`、`round4-final-race.log`、`round4-final-capacity-1k-race.log`、`round4-final-full.log`（`go test ./service ./database -count=1` 双库 PASS）、`round4-final-build-vet.log`（`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` PASS）。
+- 未测/边界：容量测试为合成稳定标签/内存计数器替身 + 真实双库/本地 spool，不包含真实认证握手、真实协议路由、并发会话/公网 IP、独立公网出口或生产 cron；仅 1 次预热+3 个活跃周期，不是持续 4h/24h 或可靠 P99；总进程 RSS/CPU 含测试夹具且 Darwin raw 单位，非纯 accounting 子进程指标；锁等待未测；100k PG 最大成功轮 5.27s 略超 5s 目标；未触发 32 MiB 上限（最大 entry 11.38MB，余量 22.18MB）；未重复原手工批重放 50k/100k 矩阵及 Linux 系统服务/安装；生产写入接线仍留给后续 06B 集成，未启用。
+
+
+---
+
+## 14. 第五轮：测量口径修正、PG 历史主耗时窄改与同口径复测
+
+### 14.1 提交、范围与基线
+
+- 起点：`7ea490f3cc4292a47c9346a238e29b6f1ffbaf23`（干净），未合任何 SHA。
+- 本地提交：
+  1. `4584212a9269bcc6ca5dc4f99a49d997c9289dbd` — `test(accounting): separate production-same timing from diagnostics and fix bucket/observed accounting`
+  2. `bda811588dd35ed343de92fdfad82dc1e1ebbf5a` — `test(accounting): count history distinct tags across buckets`
+  3. `2101fad5649c28793e587160790b7f0126ea92d6` — `perf(accounting): use bounded PG set-update path for existing history buckets`（生产改动，仅 `service/traffic_accounting.go`）
+  4. `f43640fe60c18978017bd85190fe754e4f700700` — `test(accounting): cover PG partial history bucket and deterministic bucket boundary`
+  5. `eb2411ed2f2f90c06f0e21ff1ffba5d3be3dce2b` — `perf(accounting): bound PG history chunk at 64MiB for single 100k update`
+  6. 本文件所在文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+- 未改模型、schema、旧 `SaveStats/GetStats`（`upsertStats` 原路径/`service/stats.go` 未改）、旧消费者、cron、API、core、接线；未加依赖、未改共享实例设置。
+
+### 14.2 测量口径修正（提交 4584212、bda8115）
+
+- 旧 §13 的 `CAPACITY_SUMMARY` 首次样本口径存在偏差，本节数据取代 §13 的容量判断：`first_batch_id` 改为真正记录 cycle0 的 batch ID 并单独记录 `last_batch_id`、`first_big_id_ok`；以实际采样时间的 `BucketSeconds=60` 桶区分 `first_write`（首次初始化桶）、`same_bucket_update`（同桶冲突更新）、`cross_bucket_insert`（真正跨桶插入），并分别计数（旧实现把首个空桶误记为 cross_bucket，且 `first_batch_id` 实为最后值）；同桶/跨桶通过与 Settle 前该桶已有行数和前后实际桶日期双重断言。
+- 逐桶核账：`capacityVerifyHistory` 不再只按 `(resource,tag,direction)` 跨桶相加；现在流式读取 `stats` 原始行 `(date_time,resource,tag,direction,traffic)`，用实际采样落入该 `date_time` 的周期集合逐桶计算期望金额，逐桶逐 tag 双向精确核对，同时校验每桶行数=`4N+2`、桶内所有用户/出口方向掩码齐全、全局 distinct 数（按跨桶 union 计算，修复 bda8115 初版把每桶 distinct 相加为 2N 的测试缺陷）、资源方向总量一致、原始行数=`每桶行数×桶数`。小样 `TestTrafficAccountingCapacityDeterministicBucketBoundaryBothBackends`（`round5-final-buckets-partial.log`）以真实 Sample 时间 + 合法 `BucketSeconds` 选项（首轮 `1<<40` 强制桶 0、第二轮真实 `BucketSeconds=60`）确定性产生两桶，验证每桶入站/用户/出口各向金额与 2 桶 12 行，不手造 batch、不改 Sample 时间、不用 sleep。
+- 预期/实测分离：每轮日志区分 `expected_cycle_up/down` 与从 DB 聚合观察的 `observed_total/cycle_up/down`、`observed_usage_rows`、`expected/observed_bucket_traffic`；故障前后逐客户全量流式摘要与观察总量一致；总结中的 `observed_usage_rows/orphans/total_up/down/history_*_distinct/unassigned/ack_observed_cycles/duplicate_ack_rejected_all/fault_*` 均来自实际观测返回值，不再写死事务次数、distinct 或输入金额。事务/commit/rollback 由测试专用 `gorm.ConnPool` 包装器观测：发现 Sample 第 0 轮 GORM 默认 Create 事务 begin+commit 1 次、后续 Sample 0 次、每轮 Settle 显式 begin+commit 1 次、故障尝试 begin+rollback 1 次（日志 `tx_*` 分列）。
+- 日志口径分离：生产口径端到端设置 `db.Logger=gormlogger.Discard`（与 `database/db.go` 非 debug 相同），`trafficSQLCounter.Trace` 不再调用 GORM `fc()` 渲染 SQL 参数（只计数）；诊断模式由 `SUI_TRAFFIC_CAPACITY_DIAGNOSTIC=1` 打开测试专用包装器，记录事务、SQL 条数、分类耗时、ACK（现有 `BeforeACKHook` 测 ackLiveTracker）、spool 重读校验（单独 `lockOp`+`loadEntriesWithLedger` 计时，不进入 Sample/Settle 计时）并输出单独 `CAPACITY_DIAGNOSTIC_CYCLE/SUMMARY` 行；生产口径与诊断结果分列，互不混用。
+- SQLite WAL 说明：生产 `database/db.go` 的 SQLite DSN 为 `_journal_mode=WAL&_busy_timeout=10000&_cache_size=-200&_txlock=immediate`，未设置 `wal_autocheckpoint`，沿用 SQLite 默认 1000 页（约 4MiB）自动检查点；容量测试中的 `PRAGMA wal_autocheckpoint=0` 仅用于观测本次运行的 WAL 增长，不代表生产配置，因此测试 `wal_delta` 是未触发自动检查点时的量级参考，不是生产稳态 WAL 大小。
+- 最小时延诊断（100k PG，诊断口径，`round5-measure-100k-pg-diag.log` 改前）：Sample SQL≤260/131ms；Settle SQL≤2412，其中同桶历史冲突更新平均约 `2,613ms`（首写约 `1,280ms`）、usage SQL 4 轮合计 `2,316ms`（约 0.58s/轮）、ACK 4 轮合计 `244ms`（~61ms/轮）、checkpoint SQL 合计 `2.6ms`、commit 合计 `0.35ms`、spool 重读校验合计 `720ms`（~180ms/轮）、失败回滚使用 SQL 仅 usage 约 `731ms`；`pg_stat_activity` 采样锁等待最大 0。证据表明主要耗时为 PG 同桶历史 `INSERT ... ON CONFLICT DO UPDATE`（40 万行冲突更新与重复唯一索引检查），其次为 usage 集合 SQL，ACK/checkpoint/commit 很小。
+
+### 14.3 最小生产窄改（提交 2101fad、eb2411e；已在第六轮整段移除，见 §15）
+
+- 仅 `service/traffic_accounting.go` 的 06B 历史写入调用改为 `upsertTrafficHistory`；SQLite 路径仍直接调用原 `upsertStats`（未改 `service/stats.go` 与旧 `SaveStats`/旧测试）。
+- PG 路径按桶是否存在选择：
+  - 桶不存在（首次/新跨桶）：保持原 `upsertStats` 的 `INSERT ... ON CONFLICT` 路径（保留重复键/并发冲突语义）。
+  - 桶已存在（同桶更新）：每批有界 `jsonb_to_recordset`（上限 500,000 行/64MiB）执行 `UPDATE stats AS s SET traffic = s.traffic + v.traffic FROM jsonb_to_recordset(...) WHERE s.date_time=? AND s.resource=v.resource AND s.tag=v.tag AND s.direction=v.direction`，单条集合 UPDATE 处理 100k 的 400,002 行；若 `RowsAffected < len(rows)`（桶中仅部分 tag 存在的真实边界），再对该批剩余键执行 `INSERT ... WHERE NOT EXISTS ... ON CONFLICT DO UPDATE traffic=stats.traffic+EXCLUDED.traffic` 仅补缺失键且保持累加语义。历史粒度、`(resource,tag,date_time,direction)` 冲突键、双向明细、同事务计费/历史/checkpoint、迟到/重放/未归属/溢出/32MiB spool 上限全部不变。
+- 回归测试 `TestTrafficAccountingHistoryPartialBucketAndRepeatedUpdateBothBackends`：同桶首批部分键、第二批新增用户/出口/Unmanaged 且旧键累加、第三批全旧键重复累加，双库核对每 tag 双向精确金额、14 行无重复、客户端用量精确；`round5-final-buckets-partial.log` PASS。旧 `upsertStats`/旧 SaveStats 双库整包回归通过。
+
+### 14.4 同口径前后对照与最终观测（硬件 Apple M5 Pro darwin/arm64、Go 1.27.3、私有 PG17.10 socket 禁 TCP、临时 SQLite、077）
+
+- 100k PG 生产口径（`db.Logger=Discard`，无 SQL 参数渲染；每轮真实 Sample 时间，1 预热 + 3 活跃周期，cycle1 在 `trafficAccountingAfterApplyHook` 注入失败后同周期重放恢复；该 hook 位于 `ApplyUsageBatch` 用量 SQL 之后、历史 upsert/checkpoint/commit 之前，失败走事务 rollback，不是历史写入后回滚；原始日志）：
+  - 改前（代码 4584212，`round5-measure-100k-pg-prod.log`）：warmup 成功轮 `2,912.84ms`；健康活跃最大 `3,838.95ms`；故障恢复成功轮 `5,019.11ms`；含失败尝试完整轮 `6,361.95ms`；max Sample `356.29ms`、max Settle `4,662.83ms`。
+  - 改后观测 A（32MiB 分块代码 2101fad，`round5-final-100k-pg-prod.log`）：warmup `2,893.72ms`；健康活跃最大 `3,693.37ms`；故障恢复成功轮 `4,538.78ms`；含失败完整轮 `5,744.62ms`（failed settle `1,205.85ms`）；max Sample `269.70ms`、max Settle `4,269.08ms`。
+  - 改后最终代码观测 B（64MiB 单块代码 eb2411e，`round5-final-100k-pg-prod2.log`）：warmup `3,398.49ms`；健康活跃最大 `4,238.92ms`；故障恢复成功轮 `4,768.04ms`；含失败完整轮 `5,896.65ms`（failed settle `1,128.61ms`）；max Sample `294.68ms`、max Settle `4,483.25ms`。
+  - 100k PG 最终诊断口径（`round5-opt4-100k-pg-diag.log`）：同桶历史平均约 `2,906ms`（单轮 3.6/2.8/2.3s，受共享主机负载波动）、usage 4 轮合计 `2,767ms`、ACK 合计 `216ms`、spool 重读校验合计 `696ms`、Sample SQL 合计 `138ms`、失败 SQL 合计 `722ms`、checkpoint `27ms`、commit `0.31ms`；诊断包装器运行本身出现一次成功轮 `5,040.86ms`，与生产口径结果分列，不作生产时延结论。
+  - 纠正与边界：A 为 32MiB 分块（2101fad），B 才是最终 64MiB 代码（eb2411e）；B 的正常最大成功轮 `4,238.92ms` 高于改前 `3,838.95ms`（也高于 A 的 `3,693.37ms`），说明该优化收益不可重复，且两者都只有 1 预热+3 活跃样本，**均不是 P99**。本节只做了 100k PG 前后对照和 50k SQLite 回归；上一轮 §13 的 PG50k、SQLite100k 是旧日志/旧测量口径（`trafficSQLCounter.Trace` 仍渲染参数、bucket 分类未修正），**不能当成本轮生产日志口径通过**，本轮未用新口径重跑它们。本节旧结论不再作为放行依据；该 PG 快路径随后因并发正确性缺陷在第六轮整体移除（见 §15）。含注入失败完整轮只是失败点（afterApply 早于历史写）下 usage SQL 作废+重放额外约 1.1–1.2s，非历史写后回滚；生产诊断与实际结果分列。
+- 50k SQLite 受影响回归（`round5-final-50k-sqlite.log`，生产口径）：warmup `1,152.69ms`、健康活跃最大 `1,173.64ms`、故障恢复 `1,147.93ms`、含失败轮 `1,819.69ms`；observed buckets=2、`first_write=1/same_bucket_update=2/cross_bucket_insert=1`、`observed_history_raw_rows=400,004`、每桶金额/总量/逐客户核对全通过（SQLite 路径未改）。
+- 1k 双库小样（`round5-final-1k-prod.log`、`round5-final-1k-diag.log`）：SQLite/PG 生产口径最大成功轮 `56.51ms/81.48ms`（Sample 19.36/26.68、Settle 40.45/54.80），warmup/健康/故障恢复分列，fault diff zero、单次 ACK、观测用量/历史/桶金额/归属全通过；`round5-final-capacity-1k-race.log` 双库 `-race` PASS。确定性跨桶/部分桶测试双库 PASS（`round5-final-buckets-partial.log`）。
+- 最终校验：`round5-final-race.log`（新部分桶/确定性跨桶/旧 V3 回归 `-race` PASS）、`round5-final-capacity-1k-race.log`、`round5-final-full.log`（`go test ./service ./database -count=1` 双库整包 PASS）、`round5-final-build-vet.log`（`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` PASS）。
+- 未测/边界：容量仍为合成标签/内存 net.Conn 计数器 + 真实双库/本地 spool，不含真实认证/协议握手/同一账号并发会话/独立公网 IP/生产 cron；每档仅 1 预热+3 活跃轮，不是 P99；进程 RSS/CPU 含测试夹具且 Darwin raw；锁等待仅 PG 周期末 `pg_stat_activity` 采样最大 0，SQLite 未测；PG WAL 增量受私有集群其他测试活动影响仅量级参考；SQLite 测试关闭自动检查点以观察 WAL，生产默认 1000 页检查点；未重复整套 50k/100k 双库矩阵（仅 100k PG 前后对照、1k 双库、50k SQLite 回归），生产接线仍未启用。
+
+
+---
+
+## 15. 第六轮：移除并发不安全 PG 历史快路径并恢复原子 upsert 回归
+
+### 15.1 起点、提交与生产文件边界
+
+- 起点：`7bee0150df7eea2bf02ab7cb877d4d804f3a9a08`（干净），未合任何 SHA。
+- 完整父链与提交（`7bee0150df7eea2bf02ab7cb877d4d804f3a9a08` 之后）：
+  1. `f782ecbe0431a6e61a000ebbc5dc862b75e270c4` — `fix(accounting): restore atomic history upsert to prevent concurrent silent loss`（仅 `service/traffic_accounting.go`）
+  2. `c79b207628edf45a21f9330ed85dd0e25851b96c` — `test(accounting): reproduce PG history overlap and verify rollback replay ACK`
+  3. `bad5a5e14f9f75e781ab5a3c6c1979c2967d13ce` — `docs(accounting): record removal of unsafe PG history path and atomic upsert evidence`
+  4. `ecd90eb5cb362e5b2631712e713a476f8d793cec` — `test(accounting): drive PG overlap regression through production Settle and clean up failures`（仅测试夹具；未改生产）
+  5. `037f927150d64d6e2991a578bfe975b78ecd634e` — `docs(accounting): record PG overlap fixture cleanup and archive proof`
+  6. `d74f55b1fff0fd936d4e88ba273c54e46a9bc6a8` — `docs(accounting): fix early-error evidence wording`
+  7. `b4c5c77e6903e9725198cc5ae126805ca3ca7067` — `test(accounting): bound PG overlap SQL contexts and order rollback hook cleanup`（仅测试夹具；未改生产）
+  8. 本文件所在文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+- 生产恢复结果：`git diff 7ea490f3cc4292a47c9346a238e29b6f1ffbaf23 -- service/traffic_accounting.go` 为 0 行，即 06B 历史写入完全回到既有原子 `upsertStats`（`INSERT ... ON CONFLICT DO UPDATE traffic=stats.traffic+EXCLUDED.traffic`）路径；第五轮的 `upsertTrafficHistory`/JSONB `UPDATE` + `NOT EXISTS` 补插及 `trafficPGStats*` JSON 分块估算代码全部删除，未保留不安全快路径，因此不存在按估算切分/JSON 转义漏算路径；spool 32MiB 上限未扩大。未改 `service/stats.go`、模型、schema、旧消费者、cron、API、接线、依赖或共享实例设置；无新增表、无全表锁、无重试循环。
+
+### 15.2 并发缺陷红灯/绿灯与真实交错证据
+
+- 缺陷机理（双会话历史 SQL，不宣称单消费者客户用量已丢）：已有同桶 `outbound/a/up=100`；事务 A 写 `a+=5,b+=7` 时旧快路径先 `UPDATE` 命中 a、未命中 b；事务 B 在 A 的 UPDATE 之后提交 `b=20`；A 第二条 `INSERT ... WHERE NOT EXISTS` 的新快照看到 b 已存在遂跳过 A 的 b+=7，双方成功但最终 `a=105,b=20`（应为 `b=27`），随后会推进 checkpoint 造成静默漏记历史。
+- 真实 PG17 独立连接确定性回归 `TestTrafficAccountingPGHistoryConcurrentInsertAtomicBothDirections`（`round6-01-pg-overlap-red.log` 红、`round6-01-pg-overlap-green.log` 绿）：
+  - 屏障：独立连接 `txL` 用 `SELECT id FROM stats ... WHERE tag='a' AND direction=true FOR UPDATE` 锁住已有 a 行；连接 A 调生产历史写入；以有界（5s）`pg_stat_activity wait_event_type='Lock'` 轮询确认 A 实际进入目标锁等待交错（`lock_wait_observed=true`，无 sleep）；连接 B 用生产历史写入插入 `b=20` 并提交；释放 `txL`；有界等待 A 完成。日志明确打印 `PG_HISTORY_OVERLAP ... traffic_a=... traffic_b=... lock_wait_observed=...`。
+  - 红灯（旧快路径）：`traffic_a=105 traffic_b=20 lock_wait_observed=true`，`b=27` 断言失败，真实进入目标交错。
+  - 绿灯（恢复原子 upsertStats）：`traffic_a=105 traffic_b=27 lock_wait_observed=true`；随后回滚/重放场景：同样交错下 A 回滚后 `a=100,b=20`（B 的 20 保留、A 的 5/7 全撤销），新事务重放 A 后 `a=105,b=27`（双方各累加一次）。
+- 同测试套件 `TestTrafficAccountingPGHistoryRollbackReplayACK` 验证完整结算链路的回滚/重放/ACK：真实 tracker 采样生成待结算批次（history 开启）后，在 `trafficAccountingBeforeCommitHook`（历史/用量/checkpoint 已写入事务但提交前，hook 内 `tx.Rollback()`）注入提交前失败，Settle 返回 `ErrTrafficCommitUncertain`；断言历史行=0、客户端用量=0、spool pending 仍为 1、tracker pending 未 ACK；清除 hook 后重放 Settle 成功，`stats_rows=6, history_total=900, usage=100/200`，ACK 一次且重复 `AckTrafficBatch` 返回 false（`PG_HISTORY_SETTLE ... ack_once=true`）。
+- 现有 `TestTrafficAccountingHistoryPartialBucketAndRepeatedUpdateBothBackends`、`TestTrafficAccountingCapacityDeterministicBucketBoundaryBothBackends` 在新原子路径下双库继续通过（`round6-02-targeted.log`）。
+
+### 15.3 第六轮最终验证与实测界限
+
+- 1k 双库生产口径（`round6-final-1k-prod.log`，1 预热+3 活跃，cycle1 afterApply 失败重放）：SQLite 最大成功轮 `144.79ms`、健康最大 `90.71ms`、故障恢复 `51.77ms`、含失败轮 `67.75ms`；PG 最大成功轮 `212.66ms`、健康最大 `129.94ms`、故障恢复 `212.66ms`、含失败轮 `264.28ms`（共享主机当时存在短时负载波动，仅客观记录本次观测）；两库均 `first_write=1/same_bucket_update=3/cross=0`、`observed_usage_rows=1000`、`orphans=0`、`unassigned=0`、`observed_total_up/down=665,980/1,075,144`、`ack_observed_cycles=4`、`duplicate_ack_rejected_all=true`、`fault_diff_zero=true`、`fault_recovery_verified=true`、历史每桶逐 tag 精确核对通过。
+- 最终唯一一组 100k PG 生产日志口径 1+3（`round6-final-100k-pg-prod.log`，未再调参或重跑矩阵）：warmup 成功轮 `3,889.81ms`；健康活跃最大成功轮 `4,750.91ms`；故障恢复成功轮 `3,931.95ms`；含注入失败完整轮 `4,979.08ms`（failed settle `1,047.13ms`，afterApply 位于 usage SQL 后、历史写前）；max Sample `291.46ms`、max Settle `4,459.46ms`；`first_write=1/same_bucket_update=3/cross_bucket_insert=0`（实际 1 桶，真实同桶冲突更新发生）、`buckets=1/raw_rows=400,002`；`observed_usage_rows=100,000`、`orphans=0`、`unassigned=0`、`observed_total_up/down=66,998,740/107,796,184`、历史入站/用户/出口每向总量相同、distinct `1/100,000/100,000`、故障前后总量一致、`ack_observed_cycles=4/duplicate_ack_rejected_all=true`、PG 锁等待周期末采样 `0`；本次单组样本全部 ≤5s，但仅 4 个周期观测，**不是可靠 P99，也不代表后续运行必然≤5s**。
+- 诊断口径可复用边界：最终生产代码与 7ea490f 完全一致，故 `round5-measure-100k-pg-diag.log`（同代码、诊断 profiler）仍可参考其阶段拆分：同桶历史冲突更新约 2.6s/轮、usage 约 0.58s/轮、ACK 约 61ms/轮、spool 重读校验约 180ms/轮、checkpoint/commit 极小；诊断包装器与生产 `Discard` 口径分开，不作为生产时延结论；未对最终代码新增 100k 诊断跑，避免按任务要求额外重跑矩阵。
+- 回归/竞态/构建：`round6-02-targeted.log`（新并发/回滚重放 ACK/部分桶/确定性跨桶/真实恢复/V3 旧路径 PASS）、`round6-final-race.log`（同组测试含 1k 容量 `-race` 双库 PASS）、`round6-final-full.log`（`go test ./service ./database -count=1` 双库整包 PASS）、`round6-final-build-vet.log`（`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` PASS）。
+- 未测/边界：本轮只测 1k 双库、受影响回归/race/整包/构建与最终一组 100k PG 生产口径；未重复 50k/100k 双库或 SQLite100k/PG50k 大矩阵，未把前轮旧口径结果当本轮通过；并发回归针对双会话历史 SQL 交错，不宣称单消费者 client_usage 已丢或已有生产多消费者；无真实认证/协议/并发会话/公网 IP/cron；RSS/CPU 含夹具且 Darwin raw，SQLite 锁等待未测，PG WAL 增量受共享私有集群活动影响；生产接线仍未启用。
+
+
+### 15.4 并发回归夹具修正与经 Settle 的真实选择证明（提交 ecd90eb）
+
+- 仅修改 `service/traffic_accounting_round6_pg_concurrency_test.go` 与本节文档；`bad5a5e` 之后生产代码零改动（`service/traffic_accounting.go` 仍与 `7ea490f` 一致），未跑容量矩阵/整包/发行构建，仅跑本组定向与 `-race`、`git diff --check`。
+- 夹具可靠性与早退收尾：
+  - 合并提交/回滚两个场景的重复逻辑到 `runPGSettleOverlap`；事务 A 只用单个缓冲结果 channel `aDone`（`pgSettleOutcome`），不再有 `upsertDone/finishDone/decision` 多通道在 Begin/upsert 失败时漏发导致等待 `finishDone` 死锁或 T.Fatal 留下等待 `decision` 的 goroutine。
+  - 所有失败路径均先 `txL.Rollback()` 释放 `FOR UPDATE` 行锁，再在 5s 有界超时内从 `aDone` 回收 A 协程，并返回原始操作错误（B 错误/等待错误/L 回滚错误分别保留，不用 `t.Fatal` 留下事务或等待协程）；`BeforeCommit/AfterApply` hook 的恢复顺序已由 §15.5 统一收口为 A/B 确认结束后才复位。
+  - A 目标等待判定不再查库内任意 lock：A/B 使用独立 gorm 连接并设置 DSN `application_name`（`cap_settle_a`/`cap_settle_b`），用 `pg_stat_activity.application_name=? AND wait_event_type='Lock' AND ? = ANY(pg_blocking_pids(pid))` 精确确认 A 的会话等待在 L（`SELECT pg_backend_pid()`）持有的行锁上，日志输出 `lock_wait_observed=true`；等待循环同时非阻塞检查 `aDone`，A 在进入锁等待前出错时立即走早退清理路径。
+  - 故障小样 `TestTrafficAccountingPGHistoryOverlapEarlyErrorCleanup`：在 `trafficAccountingAfterApplyHook` 注入 A 早期错误（位于历史写入/锁等待之前，且未启动 B）；结果 `PG_OVERLAP_EARLY_ERROR original_error_preserved=true elapsed_ms=79.29 early_cleanup_ms=2.63 lock_released=true pending_retained=true b_started=false`（race 日志为 2.46ms），`errors.Is(err, sentinel)` 保留原错误，L 锁由随后 `SELECT ... FOR UPDATE NOWAIT` 验证已释放，A pending/spool 仍保留、未误 ACK，无 sleep、无 goroutine 残留。
+- 并发提交场景改为真正经过生产 `TrafficAccounting.Settle` 选择历史写入：使用真实 `core.NewSessionTracker` + 纯内存 `capacityMemConn`/`RoutedConnection` 注入 `inbound=pg-in-a/pg-in-b` 与 `outbound=a(5)/b(7)`、`b(20)` 流量，经 `Sample`（`BucketSeconds=1<<40` 仅作为合法桶选项使 A/B 同桶 0，真实采样时间不变）落 spool；A/B 两个 `TrafficAccounting` 实例使用独立 PG 连接与各自 pending/checkpoint 同时调用 `Settle`。测试不再直接调用 `upsertStats`，因此被测实现若切回旧 `UPDATE + NOT EXISTS` 快路径，该用例会实际走旧路径并失败。
+  - 当前 HEAD（原子 `upsertStats`）绿日志 `tmp/06b-logs/round7-current-green.log`：commit 场景 `PG_SETTLE_OVERLAP mode=commit traffic_a=105 traffic_b=27 lock_wait_observed=true a_ack=true b_ack=true pending_a=false pending_b=false spool_a=0 spool_b=0 duplicate_ack_rejected_a=true duplicate_ack_rejected_b=true`；rollback 场景 A 在 `BeforeCommitHook` 注入 rollback 后 `traffic_a=100 traffic_b=20`、pending_after_rollback=true/spool_after_rollback=1、replay 后 `105/27`、pending/spool 清空、A/B 重复 ACK 均拒绝；`TestTrafficAccountingPGHistoryRollbackReplayACK` 保持事务前失败路径 `stats_rows=6 history_total=900 usage=100/200 ack_once=true`。
+  - 私有归档旧实现证明（不切分支、不改历史、不动生产）：用 `git archive 7bee0150df7eea2bf02ab7cb877d4d804f3a9a08 | tar -x -C <mktemp私有目录>`，仅复制同一份 `service/traffic_accounting_round6_pg_concurrency_test.go` 到归档的 `service/`，在相同 PG17 私有 socket 环境执行该并发用例；日志 `tmp/06b-logs/round7-archive-7bee015-red.log` 显示**编译成功**并实际进入目标交错后失败：`PG_SETTLE_OVERLAP mode=commit traffic_a=105 traffic_b=20 lock_wait_observed=true ...`、`concurrent additive traffic = a:105 b:20, want a:105 b:27 (silent loss of new-key increment)`（rc=1，非编译错误）。证明同一测试会拒绝旧路径而不是依赖手动指定函数。
+- 定向 `-race`：`round7-current-race.log` 中上述并发/回滚/早退收尾/事务前失败四类用例全部 PASS（并发 `a=105/b=27`、回滚 `100/20→105/27`、早退 2.46ms 清理、ACK 一次）；`git diff --check` 无输出。本轮未重跑容量矩阵、整包或 Linux 发行构建，未改任何旧测试断言/统计路径/生产接线。
+
+
+### 15.5 PG 夹具 SQL 有界取消、统一清理与 B 超时小样（提交 b4c5c77）
+
+- 范围：仅 `service/traffic_accounting_round6_pg_concurrency_test.go` 与本 §15 文档；生产代码仍与 `7ea490f` 逐字一致，未改旧业务断言/其他文件/版本/推送/发布/接线；按本轮指令未重跑旧树 `7bee015`、容量矩阵、整包或发行构建，仅定向与 `-race`、`git diff --check`（077、私有 PG17 无 TCP Unix socket）。上轮归档红证 `round7-archive-7bee015-red.log` 仍留作旧路径真实交错证据，本轮未再重跑归档树。
+- SQL 有界与统一清理（`runPGSettleOverlap`）：
+  - A、B 的 `Settle` 分别通过 `dbA.WithContext(ctxA)` / `dbB.WithContext(ctxB)` 注入有界上下文（SQL 默认 8s；B 小样 600ms），使阻塞 SQL/事务在本地 deadline 或取消时终止；`defer cancelA()`/`defer cancelB()` 在函数返回时先于清理执行，A 的结果等待超时不再只是 5s `select` 而会真正取消 SQL 并回收协程；等待观测 `pg_stat_activity` 查询也带 5s 上下文，L 建锁 `SET LOCAL lock_timeout='2s'`，seed/读取/回放均带上下文。B 在独立协程中执行并经有界结果 channel 回收（用于等待观测，不丢弃）；无裸 goroutine 泄漏。
+  - 单一 defer 清理统一处理 L 释放、A/B 有界回收（各 5s）、成功后恢复 hook；清理错误用 `errors.Join` 与原错误合并（原错误保持 `errors.Is` 可识别且清理失败可见），删除原先各分支重复清理与丢弃 `collectErr` 的逻辑；若 A/B 未能确认结束则不复位全局 hook 并报告清理失败。去掉未使用的 `seedHistoryRow`/`readOutboundTraffic` 包装，选项集中为 `pgOverlapOptions{rollbackA,earlyErr,lockB,bTimeout}`。
+  - Hook 顺序：回滚注入在启动 A 前固定，通过 A 上下文私有 marker（`pgOverlapHookContextKey`）与 `atomic.Bool` 单次触发只作用于 A 首次事务，B 的并发事务不受影响；A/B 全部确认结束后才恢复全局 `BeforeCommit/AfterApply` hook，不再于 A 活跃期间（原 line 385）改写全局 hook。早退 `afterApply` 注入同样在启动 A 前设置，由统一 cleanup 在 A 回收后恢复。
+- 新增 B 等锁超时小样 `TestTrafficAccountingPGHistoryBTimeoutCleanupThenNormal`（`lockB=true, bTimeout=600ms`）：
+  - L 同时 `FOR UPDATE` 锁住已有 `a=100` 与 `b=0` 两行；A 在行 a 上等 L，B 用独立生产 `Settle` 写 b 并在行 b 上等 L，`pg_stat_activity`/`pg_blocking_pids` 分别确认 A、B 都等待在 L 的锁上（`waited_a=true waited_b=true`）。B 到达本地 600ms 上界后返回原错误 `traffic accounting database unavailable: timeout: context deadline exceeded`（`ErrTrafficDatabaseUnavailable` 与 `context deadline exceeded` 均可识别），B 事务回滚、pending/spool 保留；随后释放 L、A 提交并被收回（`a=105,b=7`、ACK 一次、pending/spool 清空）。实测 `PG_OVERLAP_B_TIMEOUT err="traffic accounting database unavailable: timeout: context deadline exceeded" waited_a=true waited_b=true a_err=<nil> b_err=... hooks_restored=true pending_a=false pending_b=true spool_a=0 spool_b=1 traffic=105/7`，`hooks_restored=true` 且断言两全局 hook 均回到空；`FOR UPDATE NOWAIT` 复核 a/b 行锁均已释放。
+  - 同用例紧接着运行正常并发提交场景（`PG_OVERLAP_B_TIMEOUT_THEN_NORMAL original_error_preserved=true a_collected=true lock_released=true hooks_restored=true normal_traffic=105/27 normal_ack=true`），正常场景仍保持 `a=105,b=27`、双方 ACK 一次、重复 ACK 拒绝、pending/spool 清空，证明超时清理后测试/DB/hook 状态可继续使用；全程无 `time.Sleep`，不依赖 `go test` 全局超时。
+- 保留原场景与证据（日志 `tmp/06b-logs/round8-targeted-green.log`，命令 `go test ./service -run 'TestTrafficAccountingPGHistory(ConcurrentInsertAtomicBothDirections|OverlapEarlyErrorCleanup|BTimeoutCleanupThenNormal|RollbackReplayACK)' -count=1 -v`）：
+  - commit/rollback 实际交错：`traffic_a=105 traffic_b=27` 与回滚 `100/20→重放 105/27`、pending/spool/重复 ACK 断言全保持；A rollback 仅由 A 首次事务上下文 marker 注入，B 正常 ACK。
+  - 早退收尾：`PG_OVERLAP_EARLY_ERROR original_error_preserved=true elapsed_ms=83.12 early_cleanup_ms=2.46 lock_released=true hooks_restored=true pending_retained=true b_started=false`。
+  - 事务前失败路径：`PG_HISTORY_SETTLE rollback_then_replay stats_rows=6 history_total=900 usage=100/200 ack_once=true`。
+- 竞态验证 `tmp/06b-logs/round8-race.log`（`go test -race ./service -run 'TestTrafficAccountingPGHistory(ConcurrentInsertAtomicBothDirections|OverlapEarlyErrorCleanup|BTimeoutCleanupThenNormal|RollbackReplayACK)' -count=2 -v`）：4 项 ×2 轮全部 PASS（commit `105/27`、rollback `100/20→105/27`、早退 2.44/2.31ms 清理 hook/锁、B 超时 `105/7` 后正常 `105/27`、ACK 一次）；`git diff --check` 无输出。边界：本轮未重跑旧树归档、容量、整包、发行构建或生产接线；B 超时为本机隔离上下文 deadline 600ms 小样，不代表生产耗时或持续并发分布；未人为注入 driver 不响应取消的极端故障。
+
+
+## 16. 06C1：持久计费周期与启动核对入口（合入 V7.1 集成后）
+
+### 16.1 起点、授权合并与提交边界
+
+- 起点：`b9014224bc785587726e75d9fb78cda822fdd7aa`（干净工作树 `beacon8/sui100k-accounting`）。
+- 授权合并：仅合入精确 `fb1fbfdbbbea9fc134c53bcaef2e356c19c76866`。合并前核对 `git merge-base --all` 唯一等于起点；双方非合并提交文件集本侧 0、目标 164，去重后无交集（本侧为 0）；`git merge --no-ff --no-edit fb1fbfdbbbea9fc134c53bcaef2e356c19c76866` 成功，无冲突。
+  - 合并提交：`fb945bd2c774f048fd72973957a135413c67ad79`，双亲 `b9014224bc785587726e75d9fb78cda822fdd7aa` + `fb1fbfdbbbea9fc134c53bcaef2e356c19c76866`。
+  - 合并树：`1934ac2e7a19137bd81164f704c01c64f5761d11`（等于目标树）；未合其他 SHA、未修改 `main`、未切分支或重写历史。
+- 本轮自身改动仅：
+  1. `57724bd4570d765ddd96691b09ce6c0a442954a3` — `feat(accounting): add single durable billing cycle entry`：`service/traffic_accounting.go`、新增 `service/traffic_accounting_cycle.go`、极窄 `service/stats.go` 旧在线投影发布助手 `publishOnlineResources`（不改旧 `SaveStats` 消费路径）。
+  2. `4025a30a1a1f490c720e60c725617229a872a32f` — `test(accounting): cover durable cycle, reconcile and online projection`：新增 `service/traffic_accounting_cycle_test.go`，未修改任何既有测试。
+  3. `0abe46d53974e23426002224a58788dc376f9995` — `test(accounting): prove reset interleave mutex ownership and cleanup`：复核返修测试提交（仅测试文件）。
+  4. `7e2bc13a735a2ad74a7b7c745b0e83d712488b5b` — `perf(accounting): scope cycle online labels to the active tracker instance`：复核返修优化提交（仅 `service/traffic_accounting.go`、`service/traffic_accounting_cycle.go`）。
+  5. `eb80f1635add924d29785876d3a0d27f7881b49c` — `docs(accounting): record 06C1 review hardening and projection scoping`。
+  6. `628c205c122f11a6de3a4991ea9ca1044fd2c897` — `test(accounting): hard-isolate fault-sensitive interleave cases in bounded child processes`（仅 `service/traffic_accounting_cycle_test.go`；本阶段未改生产）。
+  7. 本文件所在文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+- 未改 `cronjob/`、`core/`、`api/`、`config`、生产 `SaveStats`/`GetStats`、旧重置调用方、schema/备份布局、spool 32 MiB/64 MiB 上限、ledger 1 MiB 策略或外部 `Sample`/`Settle`/`RunTrafficResetBoundary` 签名；本轮没有启用生产 cron、没有切消费者。
+
+### 16.2 单次计费周期入口与共用私有流程
+
+- 新增导出入口（可由后续 `StatsJob` 直接调用，`tracker == nil` 用于启动/停核无 tracker 核对）：
+  ```go
+  type TrafficAccountingCycleResult struct {
+      Succeeded, Sampled, OnlineUpdated bool
+      Sample      TrafficAccountingSampleResult
+      Settlements []TrafficAccountingSettlementResult
+  }
+  func (a *TrafficAccounting) RunTrafficCycle(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions) (TrafficAccountingCycleResult, error)
+  ```
+  - `Succeeded` 仅在整个周期无错误完成时为 true；失败时返回非 nil `error`（保留 `ErrTrafficSpoolLocked/Full/Unsafe`、`ErrTrafficDatabaseUnavailable`、`ErrTrafficCommitUncertain`、`ErrTrafficTargetMismatch`、`ErrTrafficRestoredSnapshot`、`ErrTrafficNeedsReconciliation`、`*TrafficQuarantineError` 等原哨兵/类型），`Settlements` 可能包含失败前已提交项，调用方不得当作完整周期。错误不退回 `GetStats`、不按显示名投递、不把无法证明的 pending/checkpoint 当成功。
+  - `runTrafficBoundaryLocked` 为 `RunTrafficCycle` 与 `RunTrafficResetBoundary` 共用私有管线（不把 cron 包成伪 reset，不重复完整校验）：持有 `trafficAccountingResetMu` 后在内部按 `lockOp`（`a.opMu` → spool flock）执行 ① 结算 ledger 中已落盘所有 pending（含已验证 ACK 丢失；校验目标/锚点/阻断）；② tracker 非空时先处理入口仅内存 pending（落盘→结算→ACK 并确认清空）；③ 对当前未采样尾量只做**一次**新采样落盘→结算→ACK（切点后新量留给下一周期，不循环追零）；④ 只做一次 ledger `verifyTrafficBoundaryDB`（目标 + 锚点）。`RunTrafficResetBoundary` 复用该私有管线后在仍持边界时执行 reset 回调，`opMu` 在回调前已释放，保持原互斥与回调失败不推进基线语义。
+  - `tracker == nil`：无新采样、无 reset 回调、不更新在线投影；仍读取 ledger 校验持久阻断、重放旧已落盘条目（不 ACK 任何 tracker）、最终校验 ledger 目标与锚点；空库无 target/anchor 时是空核对成功，目标不符/旧快照/阻断返回明确错误。新增 `TestTrafficAccountingCycleReconcileNoTrackerReopenBothBackends` 双库验证关闭核心+关闭重开 DB 后原 tracker 未 ACK、旧 spool 条目重放成功、第二次无条目仍核对 ledger、在线投影哨兵不被改动；`OldTargetRejected` 验证阻断后 nil tracker 也返回 `ErrTrafficNeedsReconciliation`。
+  - 数据库 context 透传：周期及共用管线使用传入的 `db` 不变，不重新取 `database.GetDB()` 或换 `Background` 上下文；GORM `db.Begin()` 继承 `db.Statement.Context`，所有 SQL/事务随调用方 `db.WithContext(ctx)` 取消。`wrapTrafficDBError` 与提交不确定错误改为多 `%w` 保留底层错误链（错误文本不变），仍可 `errors.Is(ErrTrafficDatabaseUnavailable)`/`errors.Is(ErrTrafficCommitUncertain)` 同时识别 `context.Canceled`/`DeadlineExceeded`。`TestTrafficAccountingCycleContextCancelBothBackends` 在事务提交前取消 context，得到 `traffic accounting commit result is uncertain; pending entry retained: context canceled`（`errors.Is` 同时匹配 `ErrTrafficCommitUncertain` 与 `context.Canceled`），回滚无 usage/stats/checkpoint 推进、pending/spool 保留；正常 context 重试先结清 pending A 再结清空 tail，用量 3/4 只计一次。
+
+### 16.3 旧 GetOnlines 流量活跃标签兼容与稳定 ID 计费隔离
+
+- 删除 `settleOneLocked` 中按每个条目直接覆盖 `onlineResources` 的旧逻辑（原 `finishAlreadyCommitted`/提交路径），改为只有 `RunTrafficCycle` 在**当前活跃 tracker + 整周期成功 + ledger 验证通过**后调用 narrowly scoped `publishOnlineResources` 一次；无 tracker 启动/停核核对、旧实例重放、失败周期（含目标/恢复/隔离/提交不确定/context 取消）均不更新在线投影。
+- 在线投影来源为**当前活跃 tracker 实例在本成功周期内已结算的条目**（含当前实例落盘 pending、仅内存 pending 结算后、已验证 ACK 丢失当前实例 pending、以及当前尾量）；复核返修后仅 `RunTrafficCycle` 为传入 tracker 构造单个 `trafficOnlineAccumulator` 并发布其直接持有的 `onlines`（无 `byInstance` map、无额外切片拷贝），`RunTrafficResetBoundary` 与 nil tracker 传入 nil observer 不构造投影；周期先用已核验不扫表的 `tracker.UserRuntimeSnapshot(nil).Instance` 取本次 tracker 实例 ID，observer 只对 `instance == currentInstance` 的已结算批次收集显示标签，旧实例条目不收集、不伪造当前在线。不重扫 tracker 会话、不按名字查/映射 client id、不生成 runtime；显式 tracker 的活跃归属仍由后续生命周期调用者保证（不能假定传入任意退休 tracker 代表当前 Box），本轮未接 cron/core。
+- 历史开关只决定是否写 `stats`，不影响在线标签：`EnableTraffic=false` 的周期仍从当前实例已结算批次发布标签（`TestTrafficAccountingCycleProductionVlessBothBackends` cycle4 核验 usage 9/12、history 仍 6/8、标签仍活跃）。空活跃窗口（当前实例无流量批次）按旧语义发布空标签清掉流量标签；`GetOnlines` 仍合并实时空闲会话 user，`Test...Production...` cycle3/6 核验 `onlineResources` 清空而 `GetOnlines().User` 仍包含在线空闲会话用户。改名场景同一 tracker 实例的旧 pending 旧显示标签与新 tail 新显示标签都保留在流量活跃标签中，但计费始终用同一稳定 ClientID 且历史分别记旧/新名（不据此生成新 runtime）。
+- 旧 `SaveStats`/`GetStats` 与生产 `cronjob` 未改；`StatsJob` 后续切换时仍必须保证同一 tracker 只走一个消费者（不得新旧并跑）。
+
+### 16.4 双库真实 VLESS/故障/恢复验证（SQLite + 私有 PG17 socket 禁 TCP，077）
+
+所有新增集成测试使用真实 05 `ConfigService.Save` 发布身份（`setupProductionApplyCore`）、正式 `database.InitDB` 21 表、同 Box `box.SessionTracker()`、真实本机 VLESS 非对称 TCP 回环（3/4 字节），不手造 batch、不关闭持久性；私有临时 SQLite/PG17、无 sleep（等待用 `runtime.Gosched`/有界 channel/timeout）、有界收尾。命令/日志：
+
+- 复核返修后定向（新项 + V306A/V706B/PGHistory/关键 reset）：`tmp/06b-logs/06c1-review-family-targeted.log`（`go test ./service -run '<family>' -count=1 -v`，`ok service 23.391s`）；优化前同组 3 项验证留存 `tmp/06b-logs/06c1-review-preopt-tests.log`。
+- 复核返修后双库同组竞态 `-count=2`：`tmp/06b-logs/06c1-review-family-race-count2.log`（`go test -race ... -count=2 -v`，`ok service 50.152s`，交错/失败收尾两轮 SQLite+PG 均 PASS 无 data race）。
+- 构建/静态：`tmp/06b-logs/06c1-review-build-vet-diff.log`（`go build ./...` rc=0、`go vet ./...` rc=0、`git diff --check` rc=0）。
+- 前一轮（a087986）日志 `06c1-family-targeted.log`、`06c1-family-race.log`、`06c1-full-service-database.log`、`06c1-build-vet-diff.log` 仍保留作历史证据；本次复核按指令不重跑整包或容量矩阵，未跑门控大档/发行构建。
+
+覆盖场景与关键观测（同组双库均 PASS）：
+
+- `TestTrafficAccountingCycleProductionVlessBothBackends`：真实两轮正常周期（batch 1→2，usage 3/4→6/8，history 旧名 6/8，checkpoint/摘要/ACK 连续，spool/pending 清空，重复 ACK 拒绝）；空窗口周期只推进空 checkpoint、usage/history 不重计、在线流量标签清空且 `GetOnlines` 仍合并实时空闲 user；`EnableTraffic=false` 周期 usage 到 9/12、history 不动、标签更新；改名后旧 pending 旧名批次与新 tail 新名批次在同一周期经 `Settle` 各结算一次（usage 15/20、历史旧名 9/12/新名 3/4、同稳定 ID、同 Box 未换、checkpoint 最终为新 tail、在线标签旧+新显示标签、无新 runtime）；成功后再次空周期不重计并再次清空标签。
+- `TestTrafficAccountingCyclePendingAAndNewBRecoveryBothBackends`：真实流量 A 的第一次周期在 `trafficAccountingAfterApplyHook` 注入失败并回滚（usage/history 0、spool1、pending A 3/4、checkpoint 未推进、在线投影不变）；新增真实流量 B 后成功周期先结清 A 再结清新 tail B（每人各一次，usage/history 6/8、两批 ACK、最终 checkpoint B、spool/pending 清空、在线来自当前实例批次）。
+- `TestTrafficAccountingCyclePostCommitACKLossBothBackends`：`trafficAccountingAfterCommitHook` 在真实提交成功后报错（失败周期不更新在线投影、usage/history/checkpoint 已提交、spool/pending 保留）；重试先证明 checkpoint 并 ACK 旧批次（`AlreadyCommitted=true`、不重计 usage/history），再结清空 tail（新 checkpoint、在线从已结算旧批次恢复显示标签）；额外第三次空周期只推进空 checkpoint、不重计、在线清空。
+- `TestTrafficAccountingCycleContextCancelBothBackends`：见 §16.2；取消的 cycle 无提交/无 ACK/无在线更新，重试结清 pending A 与空 tail 后 usage/history 3/4 一次。
+- `TestTrafficAccountingCycleResetInterleaveBothBackends`（复核返修）：双向交错均不再用 250ms 观察窗推断已等待。reset 回调持边界时，测试直接对真实 `trafficAccountingResetMu.TryLock()` 断言取不到（意外取到立即释放并失败），cycle 对向调用在调用点前发 launch 信号，再用 TryLock 证明持有者仍持边界；回调期间到达的真实流量 B 留到 reset 后 cycle，最终 total6/8/base3/4/cycle1/current3/4。反向 cycle 在 settlement hook 持边界时同样 TryLock 取不到且有 reset 对向 launch 信号；释放后 cycle 提交 C、reset 再执行空 tail 与回调，最终 total=base=9/12、cycle2/current0、spool/pending 清空、cycle 批次与 reset 空 tail 批次连续；无重复 ACK、无死锁。日志只记录 `reset_holder_trylock_held=true cycle_holder_trylock_held=true competitor_launch_signaled=true`，不声称证明 goroutine 已进入内核等待；所有路径 defer 先释放双方屏障、10s 有界回收已启动执行者、合并不吞首错，最后才恢复全局 hook（测试失败也先回收再恢复；无 sleep）。
+- `TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends`（复核返修新项）：在 reset 对向调用已 launch、cycle 持边界于 settlement hook 时，释放 hook 并注入首错 sentinel 让 cycle 提交前失败（`Err` 保持 sentinel、结果失败且不改在线）；reset 等待后接管边界、先结清失败周期留下的已落盘 A 再执行空 tail 与 reset 回调。所有执行者回收后才恢复全局 hook；断言 usage total=base=3/4 cycle1 current0、history 3/4、checkpoint 推进、spool/pending 清空、在线仍为空；随后同进程同一后端真流量 B 的下一成功 cycle 通过（total6/8 base3/4 cycle1 current3/4、history6/8、checkpoint/摘要、在线标签、ACK 拒绝），日志 `CYCLE_INTERLEAVE_FAILURE_RECOVERY first_error_preserved=true joined_both=true hook_restored=true reset_recovered=true next_cycle_success=true usage=6/8 base=3/4 cycle=1`。
+- `TestTrafficAccountingCycleOldInstanceSuccessIsolationBothBackends`（复核返修新项）：旧生产核心/tracker1 真实流量采样并落盘旧实例非空批次后停启生产核心得到新 Box/tracker2，生产 Save 新客户端并产生真实新实例非空尾量；同一成功周期实际结算旧实例落盘批次与新实例尾量，结果 2 条 settlements：旧批次 `AlreadyCommitted=false/RemovedEntry=true/ACKed=false`（旧 tracker 不误 ACK、旧 tracker pending 保留），新尾量 ACKed=true。旧新两客户端 usage 各 3/4、历史旧名 3/4/新名 3/4、最终 checkpoint 为新实例尾量、spool 清空、在线投影仅新标签（旧标签不在内部投影/当前 GetOnlines 中），直接排除成功轮误投旧在线。
+- `TestTrafficAccountingCycleReconcileNoTrackerReopenBothBackends`：真实采样落盘后停核心、关闭并 `InitDB` 重开数据库，新 `TrafficAccounting` 以 nil tracker 周期重放旧条目（`Sampled=false`、`OnlineUpdated=false`、ACK 未发给旧 tracker、旧 tracker pending 保留、在线哨兵不变、ledger 目标/锚点匹配、quarantine=0）；再次 nil tracker 核对无条目成功且不改任何状态。
+- `TestTrafficAccountingCycleOldInstanceDoesNotForgeOnlineBothBackends`：旧 Box/tracker1 真实采样条目 + 停止/重启生产核心得到新 Box/tracker2；新 tracker 空 tail 写入失败周期先结清旧实例条目但失败后在线哨兵保持原值（旧实例不能伪造在线）；随后生产 Save 新客户端 + 真实流量 B，新 tracker 周期先处理其仅内存 pending 再结清新 tail，最终在线只含新实例当前活跃标签、旧实例/旧 tracker pending 未被 ACK、两客户端 usage/history 各 3/4。
+- `TestTrafficAccountingCycleOldTargetRejectedBothBackends`：真实 spool 条目绑定原 DB 后切到另一正式 21 表目标，活跃 tracker 周期返回 `ErrTrafficTargetMismatch`+`TrafficQuarantineError(reason=target_mismatch)`、持久 Blocked、quarantine=1、pending=0、源/新目标 usage/stats/checkpoint 均未被改动、在线哨兵不变；随后 nil tracker 周期被 `ErrTrafficNeedsReconciliation` 拒绝且不动目标。
+- `TestTrafficAccountingCycleSafetyBasicsBothBackends`：nil DB / spool flock 被另一实例持有时均明确拒绝（`ErrTrafficDatabaseUnavailable`/`ErrTrafficSpoolLocked`）、不采样不改在线；空正式库首次空批与第二次空批各推进 checkpoint/ACK，usage/stats 行仍 0，在线哨兵被空窗口清空。
+- `TestTrafficAccountingCycleMemoryPendingAndNewBRecoveryBothBackends`：首次 spool 写失败留下真实仅内存 pending A（spool0），新流量 B 后成功周期先落盘结算 A 再结算 B，usage/history 6/8、两批 ACK、最终 checkpoint B、在线来自当前实例 tail。
+- `TestTrafficAccountingCycleOldBackupRestoreRejectedBothBackends`：正式 21 表下真实 `database.BuildBackup`/`InspectBackup` 生成 `s-ui-21` .suibak，提交更新周期 B 后采样真实待处理 C，再实际 `RestoreBackupConfirmed` 回到 A 水位（ledger anchor 仍 B）；cycle 返回 `restored_snapshot` quarantine/阻断（源/恢复 DB 保持 A 的 usage 3/4、history 3/4、checkpoint A、pending C 保留、spool0、quarantine1、在线哨兵不变）；随后 nil tracker cycle 被 `ErrTrafficNeedsReconciliation` 拒绝。
+- 既有回归同组通过：`TestIntegrationV306ALegacySaveStatsIndependentTracker`（旧 SaveStats 独立 tracker 未被新路径污染）、`TestIntegrationV706BProductionTrackerSampleRenameSettle`、`TestTrafficAccountingPGHistory*` 四项（105/20→105/27、回滚 100/20、重放 105/27、早退/B 超时 hook/锁释放）及关键 reset（SamplingInterleaving、FailureRetryAndPending、MemoryPendingTail、ACKLostPendingTail、NoEntriesDBAndAnchorChecks）双库/竞态通过；整包 service/database 通过。
+
+### 16.5 未测/边界
+
+- 本轮未改/未启用生产 `cronjob`、`app`/进程入口、`core`、`API`、`config`、`SaveStats`、旧重置调用方；生产尚未切换到 `RunTrafficCycle`，`Old SaveStats/GetStats` 仍原路径。
+- 未跑 50k/100k 容量矩阵、门控规模、Linux 发行交叉构建或真实外网；真实 VLESS 仅本机回环 TCP 非对称 echo，不等同生产多协议/UDP/并发公网会话/持续 P99。
+- 数据库 context 取消的测试在事务提交前取消（`context.Canceled` 贯穿到 `ErrTrafficCommitUncertain`）；未测数据库驱动不响应取消的极端故障、锁/文件 IO 被取消（`trafficAccountingResetMu`、`opMu`、spool flock、本地 fsync 不接收 context，无法由调用方 DB context 打断等待）。
+- 仅测试单消费者接缝与周期入口；旧实例重放/旧目标/旧备份恢复证明按目标/锚点/阻断拒绝与隔离，不宣称跨主机高可用或在线恢复自动结清。
+
+### 16.6 只读审计：后续生产切换的锁序与停核/恢复缺口（未改这些文件）
+
+以下只是只读核对结论，本轮没有修改 `cronjob/`、`core/`、`api/`、`config`、`service/client.go`/`service/config.go` 等调用方。
+
+- **当前记账锁序（新代码 + 既有入口）**：
+  - 统一顺序：`trafficAccountingResetMu`（进程内全局采样/重置/周期边界）→ `TrafficAccounting.opMu`（每实例）→ spool `flock`（跨进程文件锁）。`Sample`、`RunTrafficCycle`、`RunTrafficResetBoundary` 均先取边界；`RunTrafficResetBoundary` 在调用 reset 回调前已由共用管线释放 `opMu`（仅继续持边界），回调内不得再同步调用 `Sample`/`RunTrafficCycle`/`RunTrafficResetBoundary`（会自锁边界）；回调持有自己的 DB 事务。
+  - 既有 `Settle` 保留外部契约：当磁盘条目全部 `CyclesKnown=true` 时只走 `opMu→flock` 不取边界；若需要边界（有未知周期条目）会先释放 `opMu` 再取 `trafficAccountingResetMu`；后续接线不要在外层持 `opMu` 时调用需边界的入口，避免锁序反转。`ReconciliationStatus`/`ClearTrafficReconciliation` 只走 `lockOp`。
+  - 后续生产切换建议统一外层串行门（如 `service.lifecycleMu` / 维护锁 / 恢复开关）→ 记账边界 → `opMu` → flock → DB 事务；先确保没有旧 `SaveStats` 与新周期在同一 tracker 并发，再扩展停核/恢复编排。DB 取消只取消 SQL/事务，`resetMu`/`opMu`/flock/本地文件 IO 的等待不接收 DB context，停核外层的超时/取消需要独立有界锁或进程分离设计。
+- **`Core.Stop` → `Box.Close` 返回是否保证无迟到计数**：不能保证仅凭返回即无迟到计数。
+  - `core/main.go:294-310`：`Core.Stop` 在 `c.mu` 下把 `c.instance=nil`、`isRunning=false`，随后退役 VLESS 认证代际（`retireInboundAuthForBox`）并返回 `instance.Close()`；实例字段早已 detach，并发 `GetInstance()` 看不到旧 Box。
+  - `core/box.go:670-672`：`Box.Close()` 只是 `s.scope.Close()`；sing-box `adapter.Scope.Close`（模块 `adapter/lifecycle.go:128-142`）取消 scope context 后逆序同步调用已注册 cleanup，没有对所有连接处理/copy goroutine 的全局 join。`core/tracker_session.go:1714-1760` 的 `RoutedConnection`/`RoutedPacketConnection` 在每连接上包 `bufio.NewInt64CounterConn`/`Int64CounterPacketConn`，counter 在底层 Read/Write 返回后原子累加；`sessionConn.Close`/`sessionPacketConn.Close`（`core/tracker_session.go:2505/2535`）只 cancel+leave+关底层，不等待并发 Read/Write 在 Close 返回前完成其后续 counter Add。因此 `Box.Close` 返回后仍可能有旧连接 copy/迟到关闭路径在旧 Box 的 tracker 上落最后几次计数；旧 Box 的 tracker `instanceID` 是新 Box 不会复用的（`core/box.go:475` 每 Box 新建 `NewSessionTracker`，`core/tracker_session.go:396-413` 实例键含时间/序号），若此时已对旧 tracker 完成最后采样/退役，这些迟到字节不会进入新 Box tracker，也不能靠之后的无 tracker 重放找回。
+  - 生产停核尾量还需要 core/tracker 写区的明确变更：停止新准入/捕获旧 tracker 后，等待/封存旧连接 copy 与计数器，确认旧 tracker 无迟到更新，再以旧 tracker 做最后 `RunTrafficCycle`（或明确接受丢弃边界的业务裁决）并退役旧实例；仅等待 `Core.Stop()` 返回不够。另 `Core.Stop` 自身只取 `Core.mu`，调用方的 `lifecycleMu`/`coreCommitMu` 互斥与 cron/API 并发需统一门控（`ConfigService.SetMaintenance`/`StopCore` 持 `lifecycleMu`，但 `Core.Stop` 不知道记账周期）。
+- **`CronJob.Stop` 是否等待**：不等待。`cronjob/cronJob.go:69-73` 的 `CronJob.Stop` 调用 `c.cron.Stop()` 后丢弃返回值；robfig/cron v3 `Cron.Stop()`（`cron.go:323-336`）停止新调度并返回一个在运行中 job 全部结束后才 cancel 的 `context.Context`（内部另起 goroutine `jobWaiter.Wait`）。当前 `Stop` 立即返回，已在跑的 `StatsJob`/`ResetTrafficJob`/`ScheduledBackupJob` 等可继续执行并访问 DB/核心/spool；`SkipIfStillRunning` 只防同 job 重入，不取消运行。后续停核/恢复必须等待返回的 context（有界超时并处理超期任务）或把 cron/StatsJob 纳入统一停机屏障；旧 `StatsJob` 还调用 `SaveStats` 且不会自动切到周期入口。
+- **旧 reset 入口事务归属**：
+  - `ConfigService.Save`（`service/config.go:488` 起，`coreCommitMu` 在 500，`tx=db.Begin()` 507，提交 687）：`ClientService.Save` 编辑客户端请求重置时在**同一 tx 内**调用 `database.ResetClientUsage(tx, ...)`（`service/client.go:446`），属于 `ConfigService.Save` 的事务，且与 `coreCommitMu`/提交后 apply 计划耦合；未被 `RunTrafficResetBoundary` 包裹。
+  - `ClientService.DepleteClients`（`service/client.go:1003`）自己 `db.Begin()`，在同一事务内调用 `ResetClients(tx, dt)`（1029）；`ResetClients(tx, dt)`（1077）使用调用方事务并对周期重置调用 `database.ResetClientUsage(tx, ...)`（1160）；由 `cronjob/depleteJob.go` 的 `DepleteJob.Run` 调用，返回 inbounds 后 job 在事务外 `UpdateInboundsUsers`。重置 `ResetClients` 不自行 commit。
+  - `ClientService.ResetAllClientsTraffic`（`service/client.go:1188`）内部自己 `db.Transaction` 包住 `EnsureAllClientUsage`/启用字段更新/`database.ResetAllClientUsage`/changes 并在此方法内提交（1217 区域）；调用方是 `cronjob/resetTrafficJob.go:66`（之后事务外 `UpdateInboundsUsers`，再单独推进 global reset setting 87 附近）和 `api/apiService.go:496`（事务外 `UpdateInboundsUsers`）。两处目前都未接采样/结算边界；未来接线应使其在 `RunTrafficResetBoundary` 的 callback 内完成重置 DB 事务，并明确 `UpdateInboundsUsers`/计划时间更新与结算边界的顺序，避免重置回调已释放 `opMu` 后与周期交错。
+- **离线/在线恢复的阻断点与缺口**：
+  - 离线 CLI restore：`cmd/restore.go:98-118` 在 `service.WithDatabaseOperation`（`service/database_admin.go:193-233`，进程内 TryLock + 安装目录 flock）内 `InitDB`→`RestoreBackupConfirmed`；它在持有 maintenance 锁时防并发离线备份/恢复/迁移，但**不自停面板进程/core/cron**，依赖文档要求的人工“stop panel and all writes”；普通 `ConfigService.Save`、旧 `SaveStats`、重置任务当前并不取该 maintenance 锁，故同机面板若未真正停机仍可能与替换发生写入。启动后无 tracker 周期/正常周期会通过 ledger 目标/锚点/checkpoint 校验发现回退/错目标并拒绝或隔离阻断（§16.4 `restore`/`old target` 小样证明结果安全），但这是替换后的反应式拒绝，不是替换前的计价结清。
+  - 在线 API restore/import：`api/restore.go:249-335`（`RestoreConfirm`）和 `api/apiService.go:519` 起的 `ImportDb` 取 `WithDatabaseOperation` 维护锁及 `databaseSwitchFenceMiddleware`；fence 仅阻断/排空 API HTTP 请求（`api/restore_fence.go:116-154`），不停止运行中的核心、不等待 `CronJob`/旧 `StatsJob`/其它后台任务，也不先做一次记账周期或持久阻断；`RestoreConfirm` 是恢复成功后再 `triggerRestart()`。因此在替换窗口内 core/tracker/cron 仍可能抽样/记账，若信任旧 ledger/checkpoint 的拒绝保护可以避免误应用到错误快照，但缺少恢复前“停新会话+收尾旧 tracker+等待任务+阻断记账”的统一屏障；`ImportDb` 同样只 fence API。
+  - 维护模式/重启：`ConfigService.SetMaintenance`（`service/config.go:443-459`）在 `lifecycleMu` 下只写 setting 并 `stopCoreLocked`/`startCoreLocked`，不执行最后周期/退役/启动前无 tracker 重放核对；`StartCore` 的启动快照流程不检查未确认 spool/ledger block；`StatsJob` 若换成 `RunTrafficCycle` 需自行决定 core 未运行期间是否以 nil tracker 做核对、如何把阻断态回传维护/恢复路径。旧 `SaveStats` 当前在 core 未运行时直接返回 nil，不处理 spool/block。
+  - 恢复阻断结论：06B 服务层已有可复用的明确拒绝/阻断（目标不符、旧快照、隔离、`ErrTrafficNeedsReconciliation`、持久 Blocked 需人工 `ClearTrafficReconciliation`），但生产切换还需要把 (a) 停 core 尾量验证、(b) 等待 cron/StatsJob 当前 tick 完成、(c) 恢复/导入/切换前先持久阻断并结清/核对、(d) 离线/在线恢复与 `ConfigService.Save`/旧重置入口的串行门做成统一的 05/集成层接线；这些均未在本轮修改。
+
+
+### 16.7 06C1 复核返修（测试 0abe46d、优化 7e2bc13）
+
+- 起点 `a08798637ae4adc1f3dd25f5fae481514a2ee5b8` 干净续作，未合其他 SHA；只改允许文件：测试提交 `0abe46d53974e23426002224a58788dc376f9995` 仅 `service/traffic_accounting_cycle_test.go`，优化提交 `7e2bc13a735a2ad74a7b7c745b0e83d712488b5b` 仅 `service/traffic_accounting.go`/`service/traffic_accounting_cycle.go`，文档为本文件提交；测试与优化分开提交。
+- 测试收尾：`TestTrafficAccountingCycleResetInterleaveBothBackends` 移除 250ms 猜测与 `waited=true` 日志，改为真实 `trafficAccountingResetMu.TryLock` 直接证明持有者持锁（意外取到立即释放并失败）、对向调用 launch 信号、非阻塞检查未绕过；所有错误路径（如 `cycleExchangeErr`/tracker 非致命确认失败）先释放双方屏障、回收已启动执行者、把清理错误与原错 `errors.Join`，最后才恢复全局 hook/在线/夹具；`TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends` 证明可控中途失败后同进程下一组真实成功。无 sleep、未改生产锁或加生产测试钩子；初版 10s 超时回收在本机均成功；最终收尾改为两个故障敏感场景有界子进程硬隔离，见 §16.8。
+- 优化：共享管线 `runTrafficBoundaryLocked` 增加可选 `observe` 仅周期传入，reset 与 nil tracker 传 nil 不构造投影；`RunTrafficCycle` 用 `tracker.UserRuntimeSnapshot(nil).Instance` 取本次显式 tracker 实例 ID（已核对空用户参数只取 `instanceID`、`copyUserIPsLocked(nil)` 空循环、无表扫描；未使用 `UserSpeedSnapshot(nil)`），observer 仅对 `instance==currentInstance` 的已结算批次调用 `trafficOnlineAccumulator.add`；删除 `trafficOnlineCollector`/`byInstance` map 与 `snapshot` 冗余拷贝，accumulator 直接持有 `onlines` 并在成功后由 `publishOnlineResources` 发布指针；删除错贴在 `trafficBoundaryOutcome` 上的重复 reset 注释，保留正常累计/重放/历史关闭/空窗口语义。显式 tracker 是否活跃仍由后续生命周期调用者保证，本轮未接 cron/core。
+- 验证日志：`tmp/06b-logs/06c1-review-preopt-tests.log`（优化前 3 项双库定向 PASS）、`06c1-review-cycle-targeted.log`（优化后完整新周期族双库定向 PASS，含 `CYCLE_OLD_INSTANCE_SUCCESS old_not_acked=true new_acked=true old_usage=3/4 new_usage=3/4 online_old_absent=true`）、`06c1-review-family-targeted.log`（新项+原 V306A/V706B/PGHistory/关键 reset 双库定向 `ok service 23.391s`）、`06c1-review-family-race-count2.log`（同组 `-race -count=2` 两轮 `ok service 50.152s`，交错与失败收尾两轮双库均 PASS 无 data race）、`06c1-review-build-vet-diff.log`（`go build ./...`、`go vet ./...`、`git diff --check` 均 rc=0）。按本轮指令未重跑整包或容量矩阵/门控大档/发行构建；私有 PG17 UTF8 Unix socket 禁 TCP、隔离 SQLite、077、无 sleep，未碰现场/2095/真实凭据/其他树/智能体/main/版本/推送发布；未测边界同 §16.5（驱动不响应取消极端故障、跨主机恢复、生产接线/停核尾量仍待集成）。
+
+
+### 16.8 交错故障夹具最后收尾：有界子进程硬隔离（提交 628c205）
+
+- 范围：起点干净 `eb80f1635add924d29785876d3a0d27f7881b49c`；本阶段仅改 `service/traffic_accounting_cycle_test.go`（`628c205c122f11a6de3a4991ea9ca1044fd2c897`）与本文件；生产 `service/traffic_accounting.go`/`service/traffic_accounting_cycle.go`、业务锁、注入 hook、原业务断言、原 06C1 投影逻辑均未改。未扩展矩阵、未跑容量/整包/发行构建，未接生产 cron/core。
+- 最小隔离机制：仅把 `TestTrafficAccountingCycleResetInterleaveBothBackends` 与 `TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends` 两个故障敏感场景放入独立子进程（同一测试二进制 `os.Args[0]`，因此在 `go test -race` 下子进程同样是 race 检测二进制）。
+  - 父进程测试只做薄调度：`exec.CommandContext` + `Start`/`Wait`，子进程硬上限 45s；捕获子进程完整输出，要求真实业务标记在双库下均出现（PG 未配置时按 sqlite 1 份，配置时为 sqlite+postgres 2 份），并在父日志完整输出子进程业务结果。辅助入口 `TestTrafficAccountingCycleInterleaveHelper` 正常运行时 Skip、不计业务；没有按 SQLite/PostgreSQL 子项再嵌套子进程，一个子进程内通过既有 `forEachBackend` 跑双库。
+  - 子进程清理：三个场景（reset 回调持锁、cycle hook 持锁、失败注入恢复）重复的释放/收齐逻辑复用极窄测试助手 `cycleExecutorSet`。`cleanup()` 先释放阻塞屏障，再对每个已启动 executor 用无内部超时的阻塞 channel receive 真正 join；不把执行者错误用 `_ = val` 丢掉，未收齐时用 executor verdict 汇总（故意注入的首错按原 `expectedCycleErr=sentinel` 判定为预期，其它错误用 `cycleJoinFirstError` 与原首错 `errors.Join`）。全局 hook 仅在所有执行者已 join 后恢复；调用函数的 `defer restoreOnline`、测试 `t.Cleanup` 夹具清理只会在内层 cleanup 返回后执行。如果 join 真的不返回，子进程会停在 cleanup 中，不会恢复 hook/在线/DB/核心或跑下一项，父进程 45s 硬上限杀死子进程。所有事件等待仍有 10s 上限，超时走上述释放+阻塞 join；子进程内不使用 `os.Exit`，不伪造成功。
+  - 超时硬隔离路径验证：新增 `TestTrafficAccountingCycleInterleaveHelperTimeoutIsolation`，以 500ms 上限启动 `timeout_probe` 子进程（helper 内仅永久阻塞，不建任何 DB/端口/夹具），父进程 `CommandContext` 到点杀死并 `Wait` 返回；日志实测 `CYCLE_SUBPROCESS_TIMEOUT mode=timeout_probe hard_timeout=500ms context_deadline=true killed=true wait_error=signal: killed output_bytes=53`，证明超时由独立子进程隔离而非在同进程继续/伪造成功。
+- 验证日志（双库、077、私有 PG17 UTF8 Unix socket 禁 TCP、临时 SQLite、随机本机回环，无 sleep；未跑整包矩阵/容量）：
+  - 定向回归：`tmp/06b-logs/06c1-last-family-targeted.log`（`go test ./service -run '<06C1/reset/PGHistory/V306A/V706B family>' -count=1 -v`，`ok service 24.670s`）；父日志含 `CYCLE_SUBPROCESS mode=reset_interleave hard_timeout=45s parent_context_wait_ok=true business_marker_count=2`、`CYCLE_SUBPROCESS mode=failure_recovery ... business_marker_count=2`，子进程输出完整 `CYCLE_RESET_INTERLEAVE ... reset_holder_trylock_held=true cycle_holder_trylock_held=true competitor_launch_signaled=true`（SQLite/PG 各一）与 `CYCLE_INTERLEAVE_FAILURE_RECOVERY ... first_error_preserved=true joined_both=true hook_restored=true reset_recovered=true next_cycle_success=true`（SQLite/PG 各一），以及 `CYCLE_OLD_INSTANCE_SUCCESS` 等既有新项业务日志。
+  - 同组双库 `-race -count=2`：`tmp/06b-logs/06c1-last-family-race-count2.log`（`ok service 55.787s`）；两轮均跑通两个子进程硬隔离场景（每轮 SQLite/PG 业务标记 count=2、无 data race）、超时 probe 均 killed，既有新项/原 reset/PGHistory/V306A/V706B 全 PASS。
+  - 构建/静态：`tmp/06b-logs/06c1-last-build-vet-diff.log`（`go build ./...`、`go vet ./...`、`git diff --check` 均 rc=0）；首次隔离验证日志 `tmp/06b-logs/06c1-last-isolation-try.log` 保留。
+- 边界：本轮只验证测试夹具隔离与既有业务回归，不宣称新增业务覆盖；`timeout_probe` 证明父进程对子进程的硬上限杀死/回收，未人为让真实业务子进程 join 挂死（同一 CommandContext 机制适用）；子进程正常路径依赖既有 `t.TempDir`/DB/core cleanup 正常退出无资源残留；未跑容量/整包/发行构建或生产接线，未改其他模块/现场/凭据/其他树/main/版本/发布。

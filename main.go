@@ -9,18 +9,43 @@ import (
 
 	"github.com/alireza0/s-ui/app"
 	"github.com/alireza0/s-ui/cmd"
+	"github.com/alireza0/s-ui/service"
 )
 
-func runApp() {
-	app := app.NewApp()
+type runtimeApplication interface {
+	Init() error
+	Start() error
+	RestartApp()
+	Stop()
+}
 
-	err := app.Init()
+// newRuntimeApp is a test seam for exercising the real runApp lock lifetime
+// without starting network listeners or the core; production always returns
+// app.NewApp().
+var newRuntimeApp = func() runtimeApplication {
+	return app.NewApp()
+}
+
+func runApp() {
+	runtimeRelease, err := service.AcquireDatabaseRuntimeLock()
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer runtimeRelease()
 
-	err = app.Start()
-	if err != nil {
+	// A crash between a CLI restore commit and session-generation/finalization
+	// leaves a durable restore intent. Fail closed before app.Init/InitDB (or
+	// any listener) so the operator verifies through the managed procedure.
+	if err := service.CheckPendingRestoreIntent(); err != nil {
+		log.Fatal(err)
+	}
+
+	application := newRuntimeApp()
+	if err := application.Init(); err != nil {
+		log.Fatal(err)
+	}
+
+	if err := application.Start(); err != nil {
 		log.Fatal(err)
 	}
 
@@ -32,9 +57,9 @@ func runApp() {
 
 		switch sig {
 		case syscall.SIGHUP:
-			app.RestartApp()
+			application.RestartApp()
 		default:
-			app.Stop()
+			application.Stop()
 			return
 		}
 	}

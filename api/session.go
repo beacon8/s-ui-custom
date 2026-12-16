@@ -4,6 +4,7 @@ import (
 	"encoding/gob"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/alireza0/s-ui/database/model"
@@ -13,7 +14,8 @@ import (
 )
 
 const (
-	loginUser = "LOGIN_USER"
+	loginUser       = "LOGIN_USER"
+	loginGeneration = "LOGIN_GENERATION"
 )
 
 func init() {
@@ -72,8 +74,13 @@ func requestIsHTTPS(c *gin.Context) bool {
 }
 
 func SetLoginUser(c *gin.Context, userName string, maxAge int) error {
+	generation, err := currentPanelSessionGeneration()
+	if err != nil {
+		return err
+	}
 	s := sessions.Default(c)
 	s.Set(loginUser, userName)
+	s.Set(loginGeneration, strconv.FormatUint(generation, 10))
 	s.Options(sessionOptions(c, maxAge))
 	return s.Save()
 }
@@ -85,13 +92,25 @@ func SetMaxAge(c *gin.Context) error {
 }
 
 func GetLoginUser(c *gin.Context) string {
+	generation, err := currentPanelSessionGeneration()
+	if err != nil {
+		return ""
+	}
 	s := sessions.Default(c)
 	obj := s.Get(loginUser)
 	if obj == nil {
 		return ""
 	}
 	objStr, ok := obj.(string)
-	if !ok {
+	if !ok || objStr == "" {
+		return ""
+	}
+	rawGeneration, ok := s.Get(loginGeneration).(string)
+	if !ok || rawGeneration == "" {
+		return ""
+	}
+	cookieGeneration, err := strconv.ParseUint(rawGeneration, 10, 64)
+	if err != nil || cookieGeneration != generation {
 		return ""
 	}
 	return objStr

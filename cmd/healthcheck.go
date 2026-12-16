@@ -28,6 +28,15 @@ const healthCheckTimeout = 2 * time.Second
 // depending on whether a certificate is configured, and a check that assumed
 // one of them would fail on the other.
 func healthCheck() {
+	// Fail closed before OpenDB can create SQLite directories/files/WAL or
+	// dial PostgreSQL, while deliberately not taking the maintenance lock:
+	// a normal long-running backup/migration preview must not make the online
+	// container health check fail. The check-to-open window is a known
+	// remaining boundary until a safe truly read-only path is available.
+	if err := service.CheckPendingRestoreIntent(); err != nil {
+		fmt.Println("healthcheck:", err)
+		os.Exit(1)
+	}
 	// OpenDB, not InitDB: this runs every 30 seconds beside the live panel, and
 	// InitDB migrates and writes, so it waited on the panel's write lock for up
 	// to the busy timeout and the container went unhealthy (#1274). Under WAL a
