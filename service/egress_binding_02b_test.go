@@ -30,12 +30,33 @@ func setupBindingTest(t *testing.T) (*model.Inbound, *gorm.DB) {
 	if _, err := (&SettingService{}).GetAllSetting(); err != nil {
 		t.Fatalf("settings: %v", err)
 	}
-	inbound := &model.Inbound{Type: "mixed", Tag: "mixed-in", Enable: true, Options: json.RawMessage(`{"listen":"127.0.0.1","listen_port":21080}`), Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"server":"panel.example"}`)}
+	prevApplyImportCore := applyImportCore
+	applyImportCore = nil
+	t.Cleanup(func() { applyImportCore = prevApplyImportCore })
+	port := iv2FreePort(t)
+	inbound := &model.Inbound{Type: "mixed", Tag: "mixed-in", Enable: true, Options: json.RawMessage(fmt.Sprintf(`{"listen":"127.0.0.1","listen_port":%d}`, port)), Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"server":"panel.example"}`)}
 	if err := database.GetDB().Create(inbound).Error; err != nil {
 		t.Fatalf("inbound: %v", err)
 	}
-	applyImportCore = nil
 	return inbound, database.GetDB()
+}
+
+// ownBindingTestCore installs a test-owned core for one subtest. Cleanup runs
+// after setupBindingTest's cleanups were registered, so it stops only this
+// instance (checking the error), restores the original global corePtr, then
+// lets the import hook restore and DB close run in that order.
+func ownBindingTestCore(t *testing.T) *core.Core {
+	t.Helper()
+	prevCore := corePtr
+	owned := core.NewCore()
+	corePtr = owned
+	t.Cleanup(func() {
+		if err := owned.Stop(); err != nil {
+			t.Errorf("stop owned binding test core: %v", err)
+		}
+		corePtr = prevCore
+	})
+	return owned
 }
 
 func TestImportBindingsDryRunReplayAndApplyFailure(t *testing.T) {
@@ -201,10 +222,8 @@ func TestImportBindingConflictRollsBackWholeTransaction(t *testing.T) {
 
 func TestBindingRenameReplaceDeleteAndManualPreservation(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		prevCore := corePtr
-		corePtr = core.NewCore()
-		defer func() { corePtr = prevCore }()
 		inbound, db := setupBindingTest(t)
+		ownBindingTestCore(t)
 		applyImportCore = func() error { return nil }
 		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.10:1080:u:p", "203.0.2.11:1080:u:p"), "admin", "rename-key", "panel.example")
 		if ierr != nil {
@@ -381,10 +400,8 @@ func TestBindingRenameReplaceDeleteAndManualPreservation(t *testing.T) {
 
 func TestExplicitOutboundDeleteAndRecreateDoesNotInheritBinding(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		prevCore := corePtr
-		corePtr = core.NewCore()
-		defer func() { corePtr = prevCore }()
 		inbound, db := setupBindingTest(t)
+		ownBindingTestCore(t)
 		applyImportCore = func() error { return nil }
 		// Ensure a default/final outbound is available so falling through is a
 		// real security outcome rather than an error.
@@ -572,10 +589,8 @@ func TestBindingAddressBatchIsBoundedAndIndependentOfRuleCount(t *testing.T) {
 
 func TestBindingSurvivesOutboundTagRename(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		prevCore := corePtr
-		corePtr = core.NewCore()
-		defer func() { corePtr = prevCore }()
 		inbound, db := setupBindingTest(t)
+		ownBindingTestCore(t)
 		applyImportCore = func() error { return nil }
 		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.40:1080:u:p"), "admin", "tag-rename", "panel.example")
 		if ierr != nil {
@@ -757,10 +772,8 @@ func TestConfigSaveRejectsManagedRuleChangesAndSharedOutbound(t *testing.T) {
 
 func TestManagedOutboundEditAndNewSafety(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		prevCore := corePtr
-		corePtr = core.NewCore()
-		defer func() { corePtr = prevCore }()
 		inbound, db := setupBindingTest(t)
+		ownBindingTestCore(t)
 		applyImportCore = func() error { return nil }
 		res, ierr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.60:1080:u:p"), "admin", "outbound-safety", "panel.example")
 		if ierr != nil {
@@ -962,10 +975,8 @@ func TestImportRejectedWhenImplicitDefaultWouldBeBound(t *testing.T) {
 
 func TestDeletingUnboundDefaultCannotMakeBoundOutboundImplicitDefault(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		prevCore := corePtr
-		corePtr = core.NewCore()
-		defer func() { corePtr = prevCore }()
 		inbound, db := setupBindingTest(t)
+		ownBindingTestCore(t)
 		applyImportCore = func() error { return nil }
 		// Default config from GetAllSetting has no route.final; InitDB's direct
 		// outbound is the first unbound outbound.

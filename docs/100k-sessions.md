@@ -866,3 +866,195 @@ func (c *Core) RetireInboundAuthGenerations(tag string) (InboundAuthRevokeResult
 - `TestRebuildPlanConcurrentAdoptAndRetire` 已增强为真实并发：不同目标（T1/T2 bob 不同凭据）的 Replan 与旧目标 adopt 并发，验证线性化后 T1 bob token 退役、alice token 保持、新目标 adopt 干净；adopt 与 RetireAll 并发，验证返回快照的所有 token 在 RetireAll 后均退役、退役后 adopt 必失败，不再先 `wg.Wait` 后串行调用。
 - 回归命令：`go test ./core/... ./core/identity ./core/usersession -count=1`（`full-core.log`）、`go test ./core -count=1 -race`（`core-full-race.log`）、`go test ./core/protocol/vless -count=1 -race`（`vless-race.log`）、`go test ./service -count=1`（`service-full.log`）、`go build ./...` / `go vet ./core/... ./service` / `git diff --check`（`build-vet-diff.log`）均通过。
 - 未测边界：仍无真实 UDP、50k/100k 真实并发/落库；05 尚未接新错误重试契约和 `RetireInboundAuthGenerations` 显式路径；其他协议/非 VLESS 目标/旧 legacy RemoveInbound 路径保持原边界；`Core.Start` 不经 `Stop` 覆盖运行中实例仍沿用现有 Stop/Start 契约。
+
+---
+
+# 第十二轮：QUIC 精确载体身份、连接生命周期绑定与 source 复用隔离
+
+## 起点与提交
+
+- 起点：`ec66f824220714e0c8a75623fa3d9c7745e5ff7a`（干净；未合其他 SHA）。
+- 独立提交：
+  - `fc4edc4551d701972551e95ad95ba4a32d903ede` `feat(usersession): add exact carrier key registration and invalidation seam`
+  - `43961c4e538a0db75c20031ec954d97968af3ef3` `feat(quicgrace): bind exact per-connection carrier tokens and lifecycle cleanup`
+  - `a7fe0917cc315eb23dced2ef2f7515fa67193ef7` `feat(quic): track TCP stream carriers by exact connection token`
+  - 本文件所在文档提交。
+- 本轮仅改 `core/quicgrace/`、`core/usersession/`、`core/protocol/{tuic,hysteria,hysteria2}/` 窄接缝、新增测试与文档；未改 VLESS、其他协议、05/service、数据库、计费、API、依赖或原测试。
+
+## 1. 上游关联能力调查与裁决范围（A）
+
+审计上游 `sing-quic v0.7.2-0.20261020082049-7e0a5869a5f4`、`quic-go v0.61.0-sing-box-mod.12` 后确认：
+
+- **TCP 流可精确关联**：TUIC/Hysteria/Hysteria2 的 `handleStream` 将 `owner/serverConn`（嵌入 `*quic.Stream`；TUIC 区块读取用 `*bufio.CachedConn` 包装）交给 `Handler.NewConnectionEx`，其 `Context()` 继承 `quic.Transport.ConnContext` 返回的上下文。`quicgrace.transport` 现在设置 `Transport.ConnContext` 为每个握手申请一个进程内递增、不可复用的 carrier token（`Carrier`），不编码凭据/名称/地址；流 handler 从 `conn.Context()` 或经有界透明 `Upstream()`（≤16 层）解包后取得同一 `*Carrier`，不按 source、名称或前缀推断。
+- **UDP 数据报不可精确关联（明确未支持精确路径）**：三协议 `handleUDPMessage` 构造 `udpPacketConn`/`canceler.NewPacketConn` 时使用 `auth.ContextWithUser(s.ctx, s.authUser)`，其中 `s.ctx` 是共享 `ServiceOptions.Context`（inbound/box 上下文），不是 ConnContext；`NewPacketConnectionEx` 得到的 `N.PacketConn` 经 `Upstream()` 只能到未导出 `udpPacketConn`（无 `Context()`/`Upstream()`），其 `LocalAddr()` 又是共享 listener 地址，无法证明属于哪个 `*quic.Conn`。按裁决不使用唯一同地址/最新名称/IP 前缀冒充，UDP 包路径保留原 legacy source-based 行为继续可用。
+- **不可注入 ConnContext 的 inner listener 不可精确关联**：当 `quicgrace.Wrap` 检测到内层 TLS 实现 `qtls.ServerConfig` 时走 `inner.Listen/ListenEarly`，无法设置 `quic.Transport.ConnContext`，流 `Context()` 无 carrier token；协议 handler 检测 `carrier == nil` 时保留 legacy 路径（普通使用不禁用），但明确不提供精确代际/连接撤权。当前三协议使用 `tls.NewServer` 返回的 `*STDServerConfig`（不实现 `qtls.ServerConfig`），走可注入的 transport 路径。
+- **载体身份与认证代际区分**：carrier token 是连接生命周期身份，不兼容/替代 `identity.AuthGeneration`；QUIC 协议仍未接认证代际撤旧，`TrackCarrier` 只校验 Principal 自带的 auth generation 若存在。**首次流之前撤权不声称支持**：`usersession.Registry` 在第一条已认证 TCP 流到达时才把 principal 绑定到 carrier；在此之前用户/ClientID 撤权在 registry 中无条目可定位该连接（握手失败由 ConnContext 上下文取消清理；listener Close 关闭连接）。
+
+## 2. 实现与生命周期语义
+
+- `core/quicgrace/quicgrace.go`：
+  - `Options.Sessions != nil` 时在 `transport.ConnContext` 中创建 `Carrier`（进程全局递增 token，key 形如 `\x00quic-carrier:<seq>`，永不复用），用 `context.AfterFunc(ctx, carrier.onContextDone)` 关联握手失败/未接收连接关闭（第十三轮起，Accept 成功时停止该预接收回调，由连接 watcher 作为唯一 context-exit 清理入口）；`listener.Accept` 在把 `*quic.Conn` 交给 sing-quic 之前 `bind` carrier，连接 watcher 等待 `conn.Context().Done()` 后清理 Sessions 连接/载体并注销 registry；`listener.Close` 发 `CONNECTION_CLOSE` 后等待 watcher 完成，保证关闭返回时 Sessions/registry 引用回收。
+  - `CarrierFromConn(conn any) *Carrier`：有界解包 `Upstream()` 与 `Context()` 查找 ConnContext 携带的 `*Carrier`；对无 carrier 的 UDP/特殊 listener 返回 nil；不持任何全局锁。
+  - `Carrier.EnsureTracked(registry, principal) (token uint64, ok bool)`：第一流派生唯一 key 调用 `Registry.TrackCarrier(..., valid)` 注册一次；后续同载体多流复用同一 token；carrier 已 `InvalidateExactCarrier/legacyClosing/closed` 时拒绝（迟到流不能复活）；实际连接退出时由 `onContextDone` 注销 registry，而不是子流关闭时注销。
+  - `Carrier.InvalidateExactCarrier()`（`Carrier.Invalidate()` 为精确载体兼容别名）仅做原子失效；`Carrier.Close()`（实现 `io.Closer`）在锁外关闭精确绑定的 `*quic.Conn`（`CloseWithError(0, "")`）、注销自身条目并移除 Sessions 索引，幂等且返回 nil（不触发地址 block）；`Sessions.Closer(source)` 的 legacy 按地址 closer 与首次精确登记通过 carrier 互斥认领（见第十三轮），精确已登记则跳过，源地址迁移不影响 carrier token（连接迁移测试验证）。
+  - 保留原有 `Sessions.Closer(source)` 对非精确连接的行为与全部既有测试；新增只读诊断 `Sessions.LiveConnections()` / `Sessions.LiveCarriers()` 供残留检查。
+- `core/usersession/registry.go`：
+  - 新增 `TrackCarrier(principal, key, closer, valid func() bool) uint64` 与 `UnregisterCarrier(key, token)`：精确条目以不可复用 carrier key 存在 `sources`，复用既有 `byUser`/`byClient`/`byAuthGen` 索引，不扫描全体；`valid` 在 registry 锁内校验，配合 `InvalidateExactCarrier` 与仅限 exact 条目的锁内显式失效回调保证撤销后迟到流无法重新登记；条目 `exact=true`，`CloseUsers`/`KickUserSessions`/`CloseClients`/`CloseAuthGenerations` 均可精确命中并按既有语义在锁外执行 closer；`ErrNotClosed` 对 exact 条目不写地址 block，避免旧回调污染复用地址。
+  - legacy `TrackIdentity`/`Bind`/`Unregister`/`Allowed` 键与行为保持；显式 `UnregisterCarrier` 只删 exact key，与 legacy source 键（地址字符串）天然不冲突。
+- 三协议 `core/protocol/{tuic,hysteria,hysteria2}/inbound.go`：
+  - `NewConnectionEx`（TCP 流）先取 `carrier := quicgrace.CarrierFromConn(conn)`；有精确 carrier 时**跳过** legacy `Allowed(source)` 地址 block 检查，认证后调用 `carrier.EnsureTracked(h.sessions, principal)`，失败/被撤则 `usersession.Reject`；成功则由 carrier 统一注册/注销。
+  - `carrier == nil`（UDP 包连接或不可注入 inner listener）保持原 `Allowed(source)` + `TrackIdentity(principal, source, h.quic.Closer(source))` 历史路径；`NewPacketConnectionEx` 未改，继续可用但明确不具精确关联。
+  - 混合流/包同入口：legacy source 条目使用地址键，独立于 exact carrier key，不覆盖/不注销 exact carrier；legacy source closer 跳过 `ExactTracked` 连接，不会误关精确载体；精确新流忽略 legacy 地址 block，旧地址 block 不继承给新连接。
+
+## 3. 支持表与剩余限制
+
+| 场景 | 精确连接载体生命周期/撤权 | 验证 |
+|---|---|---|
+| Hysteria TCP 流（标准 `*STDServerConfig` transport 路径） | 支持 | 真实本机 QUIC+TLS+Hysteria 握手回环（多流同 token、子流关闭、自然退出、主动踢、禁用新连接、旧回调/源复用隔离、混合 legacy 包路径） |
+| TUIC TCP 流（标准 transport） | 支持 | 真实本机 QUIC+TLS+TUIC 握手回环（第十四轮：认证、多流同载体、关闭子流、按 ID 踢、无关客户、同源重新拨号新载体、退出清理）；原共享 quicgrace 载体测试保留 |
+| Hysteria2 TCP 流（标准 transport） | 支持 | 真实本机 QUIC+TLS+Hysteria2 HTTP/3 认证握手回环（第十四轮同项）；原共享 quicgrace 载体测试保留 |
+| 三协议 UDP 包连接 | 否（legacy source 路径保持可用） | Hysteria 合成包 handler 验证 legacy 仍登记且不误关同 source 精确流；真实 UDP/迁移未测 |
+| 不可注入 ConnContext 的 inner `qtls.ServerConfig` listener | 否（legacy 路径可用） | 代码路径确认；未测自定义 inner listener 协议握手 |
+| 首次流前的用户/ID 撤权 | 否（未声称支持） | 仅 carrier 首流注册后进入 registry；后续需上游在认证时暴露连接身份/认证代际或协议级绑定 |
+| 载体身份 vs 认证代际 | 分离 | carrier key 独立于 `identity.AuthGeneration`；三 QUIC 协议认证代际未接（后续工作） |
+
+- 其他剩余边界：legacy UDP/特殊 listener 条目仍无连接退出回调（受上游无关联限制，后续需上游/协议认证链路补齐）；精确路径仅覆盖 TCP 流，不用地址/名称/ID 伪推；TUIC/Hysteria2 真实 TCP 握手见第十四轮，仍未做真实 UDP 回环、其他协议真实握手或 5 万/10 万真实并发/吞吐结论。
+
+## 4. 验证与日志
+
+- 红灯（`tmp/06a-quic/red-before.log`，修改前真实 QUIC 回环）：`TestQuicLegacyExitLeavesStaleRegistryEntryTmp` 复现真实 QUIC 连接退出后 registry 仍残留可踢条目（`kicked=1`）；`TestQuicSourceCloserOldClosesReusedSourceNewTmp` 复现旧 source closer 关闭同源复用后的新连接（`Application error 0x0 (remote)`）。
+- 绿灯（新增测试文件，未改任何原测试）：
+  - `core/quicgrace/carrier_lifecycle_test.go`（`-race`）：`TestCarrierTokenBindsSameConnectionMultipleStreams`（多流同 token、CachedConn 解包、子流关闭不注销）、`TestCarrierRevocationClosesExactConnAndReusedSourceIsolation`（撤销精确 conn、旧延迟 Close/Unregister/legacy source closer 不影响同源新载体、legacy bob 条目不被串改、同源新连接真实 QUIC 可用）、`TestCarrierHandshakeFailureAndListenerCloseReclaimIndexes`（错误 ALPN 握手失败 carrier 回收、listener Close 后 sessions/carrier/registry 归零）、`TestCarrierConcurrentRevokeCloseAndRepeatedLifecycleNoResidual`（并发 Close/Kick/重复 12 轮建销后零残留、并发撤销+迟到 Ensure 不复活）、`TestCarrierSurvivesClientPathSwitchWithoutSourceBinding`（真实客户端 QUIC path add/probe/switch 迁移后同 token、旧源 closer 不关闭、撤销仍精确）、`TestCarrierIdleBoundConnectionStillRevocable`（无活动子流的空闲连接仍可撤销）。
+  - `core/usersession/carrier_test.go`（`-race`）：exact key 隔离/重复键/legacy 混用、AuthGen/CloseUsers/Kick 索引、锁内 Invalidate 后迟到注册拒绝、ErrNotClosed 不 block 地址、blocking closer 屏障验证。
+  - `core/protocol/hysteria/carrier_e2e_test.go`（`-race`）：真实 Hysteria 协议握手 + 固定本地 UDP 源复用：同一连接多流共享 carrier token、子流关闭、混合 legacy 包 handler 对同 source Bob 的踢不误关精确 Alice 载体且新流忽略旧地址 block、主动踢关闭 carrier 并允许新认证/新客户端重连获得新 token。
+- 回归与静态：`tmp/06a-quic/affected-race.log`、`core-all-race.log`、`full-core.log`、`core-race.log`、`service-full.log`（`go test ./service -count=1`）、`build-vet-diff.log`（`go build ./...`、`go vet ./core/... ./service`、`git diff --check`）全部通过；原 quicgrace/协议/核心/服务测试保持通过。
+
+
+---
+
+# 第十三轮：QUIC 精确登记与旧 source 关闭互斥、清理完成与 listener.Close 时序
+
+## 起点与提交
+
+- 起点：`4a19acf19da12aaf7ca8babdba8df33fbd66f8e1`（干净；未合其他 SHA）。
+- 独立提交：
+  - `1b1aea1` `fix(usersession): restrict exact carrier invalidation to exact entries`
+  - `6e4a958` `fix(quicgrace): order legacy close against exact registration and cleanup`
+  - 本文件所在文档提交。
+- 本轮仅改 `core/quicgrace/`、`core/usersession/`、新增测试与文档；未改协议、service/05、数据库/API/前端、依赖或原有用例断言。
+
+## 1. 窗口一：旧 source closer 与首次精确登记严格互斥
+
+- 旧实现：`sessionCloser.Close` 在 `sessions.mu` 内读 `ExactTracked()` 并选连接，解锁后调用 `CloseWithError`；`EnsureTracked` 不持 `sessions.mu`，且 `registry.TrackCarrier` 发布条目后才 `exactTracked.Store(true)`。若旧 closer 已选中未登记的连接并暂停，另一用户同地址连接可完成 `EnsureTracked` 并开始服务，旧 closer 恢复后仍会关闭这个已精确登记的新载体；仅“解锁前再读一次 bool”不能封住该窗口。
+- 修复：`sessionCloser.Close` 在 `sessions.mu` 内仅对同 source 连接调用 `carrier.claimLegacyClose()`；`claimLegacyClose` 在 `carrier.mu` 内原子判定：若已 `cleaned/invalidated/exactTracked/registry != nil` 返回 false（跳过后该连接保持存活，若最终无匹配返回 `ErrNotClosed`，不写地址 block）；否则置 `legacyClosing=true` 且 `invalidated` 原子为 true 并返回 true（旧关停取得不可逆处置权）。
+- `EnsureTracked` 全程持 `carrier.mu`：先检查 `invalidated/cleaned/legacyClosing`，再调用 `registry.TrackCarrier`，仅成功后才在同一临界区写入 `registry/token` 并置 `exactTracked=true`。因此顺序严格二选一：
+  - 精确登记先提交：`exactTracked/registry` 已可见，旧 source closer 的 `claimLegacyClose` 返回 false 并跳过，不关闭该连接。
+  - 旧关停先认领：`legacyClosing/invalidated` 已置位，迟到 `EnsureTracked` 返回 `(0, false)` 且不会调用 `TrackCarrier`、不发布 registry 或 session 残留。
+- `CloseWithError` 仍在 `sessions.mu` 释放后执行；所有判定/失效只涉及内存状态，不在锁内做网络关闭或慢 I/O。
+- `usersession.Registry` 的锁内失效回调收敛为显式 `ExactCarrierInvalidator` 接口（方法 `InvalidateExactCarrier()`），仅对 `entry.exact` 条目调用，实现仅允许原子失效；legacy 条目的 closer 即使实现同名方法也绝不会在 registry 锁内被调用。`Carrier.Invalidate()` 保留为精确载体兼容别名，内部同样只做原子 store。
+
+## 2. 窗口二：first-detach 暂停、并发清理与 listener.Close 完成语义
+
+- 旧实现：各清理入口先在自己路径内置 `cleaned=true` 并返回 detach 结果，再在锁外注销/移除。若拥有首次 detach 的路径暂停在 detach 之后，另一条清理路径看到 `cleaned` 只做部分移除；`listener.Close` 只等待 accepted watcher，而 watcher 不等待首次 owner 真正注销 registry，导致 `listener.Close` 提前返回但 registry/session 索引仍有残留，只能靠后续调度最终一致。
+- 修复：`Carrier.cleanup()` 使用 `sync.Once` 作为唯一索引清理入口：锁 `carrier.mu` 取出 `conn/registry/token` 并置 `cleaned/preAcceptStop=nil`，锁外执行 `Registry.UnregisterCarrier`、`Sessions.removeCarrier`、`Sessions.remove(conn)`，最后记录 `cleanupConn`；其他并发清理路径在 `sync.Once` 内等待首次 owner 完成真实索引释放后才返回。`Cleanup` 不调用 `CloseWithError`；`Carrier.Close()` 仅在自身为 cleanup owner 且 `cleanup` 已完成后于锁外关闭 `*quic.Conn`，context 回调从不做网络关闭也不等待 `Carrier.Close`，避免 `CloseWithError` 与 Context 回调互等。
+- 减少重复清理入口：`ConnContext` 的 `context.AfterFunc` 仅负责未 Accept/握手失败连接；`listener.Accept` 在 `l.mu` 内 `bind` 成功后调用 `stopPreAcceptCleanup` 停止预接收回调（若回调已经启动则等待其 cleanup 并丢弃该连接），随后登记 accepted wg、加入 Sessions 并启动 watcher；accepted 连接仅由 watcher 在 `conn.Context().Done()` 时同步执行 `cleanup`（等待 owner 完成索引释放），再 `l.accepted.Done()`。`listener.Close` 等待 accepted watcher 完成后再关闭 acceptor/transport，因此其返回时对应的 registry/session/carrier 索引已经释放，不依赖超时等待最终一致。
+- `listener.Close` 仍只对已 Accept 的连接负责；未 Accept 的握手失败连接继续由 ConnContext 的 AfterFunc 清理（与上一轮边界一致）；UDP 包与不可注入 inner listener 的 legacy 路径不受影响。
+
+## 3. 测试与验证
+
+- 红灯（`tmp/06a-quic2/red.log`，修改前的真实 QUIC 回环 + 测试屏障）：
+  - `TestLegacySourceCloserSelectionAndExactRegistrationAreMutuallyExclusive/legacy-first...` 复现旧 closer 暂停后迟到精确登记仍成功并发布 registry 条目（`exact registration succeeded after legacy disposition: token=1 ok=true`）。
+  - `TestCarrierCleanupOwnerWaitsBeforeListenerCloseReportsCleanup` 复现 `Carrier.Close` 首次 detach 暂停时 `listener.Close` 提前返回（`listener.Close returned before first cleanup finished: <nil>`）。
+- 绿灯（全部启用 `-race`）：
+  - `core/quicgrace/lifetime_race_test.go`：`TestLegacySourceCloserSelectionAndExactRegistrationAreMutuallyExclusive`（legacy-first 拒绝迟到精确登记且零残留；exact-first 存活并可由精确撤权关闭）、`TestCarrierCleanupOwnerWaitsBeforeListenerCloseReportsCleanup`（`Carrier.Close` owner 暂停，watcher/listener.Close 阻塞；释放后立即 sessions/carriers 归零且 `KickUserSessions` 为 0）、`TestCarrierCleanupFirstDetachByWatcherBlocksListenerClose`（客户端关闭后 watcher 拥有 first detach 并暂停，`listener.Close` 阻塞至释放，返回时索引已释放）。
+  - `core/usersession/carrier_test.go`：新增 `TestLegacyEntryNeverCallsExactCarrierInvalidator` 验证 legacy 条目 closer 即使实现 `InvalidateExactCarrier` 也不会在锁内被调用，仅执行锁外 `Close`；原 exact key/AuthGen/Kick/blocking closer 用例保持通过。
+  - 真实 QUIC 测试屏障通过测试专用 `atomic.Pointer` 测试钩子（生产 nil）与通道/3 秒有界等待实现；无 `sleep`，200ms 仅为断言“尚未返回”的有界 select 超时，不用于等待最终一致。
+- 回归与静态：
+  - `tmp/06a-quic2/targeted-race.log`：`go test ./core/quicgrace ./core/usersession -count=1 -race` 通过。
+  - `tmp/06a-quic2/affected-race.log`：`go test ./core/protocol/hysteria ./core/protocol/tuic ./core/protocol/hysteria2 -count=1 -race` 通过（TUIC/Hysteria2 无测试文件，完成编译）。
+  - `tmp/06a-quic2/build-vet-diff.log`：`go build ./...`、`go vet ./core/... ./service`、`git diff --check` 通过。
+- 未测/边界：未新增真实 TUIC/Hysteria2 握手、真实 UDP 回环或 5 万/10 万并发/吞吐结论；首次认证流前撤权与 UDP 包精确关联仍不声称支持；模式仍不用名称/地址猜测，也不禁用 legacy UDP/inner listener；不修改协议行为与 05 接线。
+
+
+---
+
+# 第十四轮：TUIC/Hysteria2 真实握手载体证据与 cleanup owner 收尾
+
+## 起点与提交
+
+- 起点：`930d6e5c283fcb26d96e143fa52a3421a77d2a75`（干净；未合其他 SHA）。
+- 独立提交：
+  - `0f769a6` `refactor(quicgrace): keep cleanup conn local to owner closure`
+  - `790ebd6` `test(tuic): exercise real handshake and exact carrier lifecycle`
+  - `480ff59` `test(hysteria2): exercise real handshake and exact carrier lifecycle`
+  - 本文件所在文档提交。
+- 本轮仅改 `core/quicgrace/quicgrace.go` 窄收尾、新增 `core/protocol/{tuic,hysteria2}/carrier_e2e_test.go` 与文档；未改任何协议生产代码、原测试断言、Hysteria/QUIC/legacy 用例、05/数据库/依赖或版本。
+
+## 1. cleanup owner 局部 conn 收尾
+
+- `Carrier` 结构体移除 `cleanupConn *quic.Conn` 缓存字段；`Carrier.cleanup(closeConn bool)` 在 `sync.Once.Do` 闭包内使用该次调用局部变量 `conn` 完成 detach 与 `Sessions.remove` 清理，不再为每个已退役 carrier 强持有连接，也去掉 `sync.Once` 之后的二次 `c.mu` 取锁与公共缓存读取。
+- `Carrier.Close()` 只以 `cleanup(true)` 调用：若本调用是 `Once` owner，则在 `sync.Once` 返回后于所有锁外调用 `conn.CloseWithError(0, "")`；非 owner 调用不持有/关闭 conn（若清理已由连接 context 退出完成，连接已由 context 关闭）。`onContextDone()` 调用 `cleanup(false)`，不进行网络关闭。并发清理仍在 `sync.Once` 内等待首次 owner 完成实际 `UnregisterCarrier`/Sessions 索引释放后才返回，保留上一轮“等待实际注销、网络关闭锁外、Context 回调与 Close 不互等”的全部语义。
+- 回归：`tmp/06a-quic3/cleanup-refactor-race.log` 通过 `go test ./core/quicgrace ./core/usersession ./core/protocol/hysteria -count=1 -race`，覆盖真实 QUIC 清理/first-detach 与 watcher/listener.Close 交错、精确/legacy 互斥、Hysteria 真实回环及原断言。
+
+## 2. TUIC 真实握手与精确载体证据
+
+- `core/protocol/tuic/carrier_e2e_test.go` 真实启动生产入口 `NewInbound` + `Inbound.Start`（临时 ECDSA 证书、本机 `127.0.0.1` 临时 UDP 端口、TLS ALPN `h3`），使用上游真实 `sing-quic/tuic.Client.DialConn` 完成 TLS/QUIC 握手、UUID/password 认证与 TCP 流；身份注册表 `alice=42`、`bob=99` 经 `identity.ContextWithRegistry` 注入生产入站。
+- 断言：
+  - 路由回调收到的真实 TUIC 连接（可能经 `CachedConn` 包装）通过 `quicgrace.CarrierFromConn(conn)` 解析到非空 carrier，且与 `route1.carrier`/`EnsureTracked` token 一致；`inbound.quic.LiveConnections()==1 && LiveCarriers()==1`。
+  - 同 `tuic.Client` 第二次 `DialConn` 复用原 QUIC 连接：`route2.carrier == route1.carrier`、同 token，连接/载体数保持 1。
+  - 关闭第一个子流并等待路由端 `done` 后，第二条流仍可回显，第三条子流仍解析同一 carrier，连接/载体索引不丢；`bob` 使用独立凭据/独立 carrier 且长连接全程存活。
+  - 无关 ID `CloseClientSessions([]uint64{999}) == 0`；`KickClientSessions(42) == 1`（按捕获的稳定 ClientID 只切断 alice 的旧 carrier/全部旧流），旧流读写失败、旧 carrier `EnsureTracked` 返回 false、live 连接/载体只剩 bob 的 1 个，bob 长连接继续回显。
+  - 关闭旧客户端后以同一 alice 有效凭据、同一固定本地 UDP 源端口重新拨号（显式新客户端/新连接，不复用旧连接）获得与旧 carrier 指针/token 均不同的全新 carrier 并成功回显；证明不是按同地址/固定名称/固定端口推断，且旧 carrier 无法重开。
+  - 关闭所有客户端后等待 `LiveConnections/LiveCarriers == 0`、`KickClientSessions(42/99) == 0`；显式 `scope.Close()` 后索引仍为 0。
+- 首次真实握手用例运行即通过（生产代码已按上一轮接好精确 carrier，本轮只补真实验证，无伪造认证或绕过握手；未制造人为红灯）：`tmp/06a-quic3/tuic-first.log`、`protocol-race.log`、`protocol-race3.log`、`affected-race.log`。
+
+## 3. Hysteria2 真实握手与精确载体证据
+
+- `core/protocol/hysteria2/carrier_e2e_test.go` 真实启动生产入口 `NewInbound` + `Inbound.Start`（临时 ECDSA 证书、本机 `127.0.0.1` 临时 UDP 端口、ALPN `h3`），使用上游真实 `sing-quic/hysteria2.Client.DialConn` 完成 QUIC/TLS、HTTP/3 密码认证与 TCP 流；同样注入 `alice=42`、`bob=99` 稳定身份。
+- 断言与 TUIC 对齐：
+  - 路由真实 `*hysteria2.serverConn` 经 `CarrierFromConn` 解析非空 carrier，经 `EnsureTracked` 返回真实认证登记的 alice token；`LiveConnections/LiveCarriers == 1`。
+  - 同客户端多流复用同一 carrier/token；关闭子流后其余流与第三条流仍工作且同一 carrier；bob 独立 carrier 长连接存活；无关 ID 关闭为 0。
+  - `KickClientSessions(42) == 1` 关闭 alice 旧 carrier 及旧流，旧 carrier `EnsureTracked` false、旧流不可用，bob 长连接保持；关闭旧客户端后以同有效凭据、同固定本地 UDP 源端口重新拨号得到全新 carrier/token 且可用。
+  - 自然退出后 `LiveConnections/LiveCarriers == 0`、ID 42/99 无残留；显式 `scope.Close()` 后索引为 0。
+- 证据：`tmp/06a-quic3/hy2-first.log`、`protocol-race.log`、`protocol-race3.log`、`affected-race.log`。
+
+## 4. 回归、静态检查与未测边界
+
+- 受影响定向 race：`tmp/06a-quic3/affected-race.log` 通过 `go test ./core/quicgrace ./core/usersession ./core/protocol/hysteria ./core/protocol/tuic ./core/protocol/hysteria2 -count=1 -race`；`protocol-race3.log` 通过 TUIC/Hysteria2 真实握手用例 `-count=3 -race`；原 Hysteria 真实回环、原 QUIC 清理/交错/迁移/并发撤权及全部 legacy 断言未修改且通过。
+- 静态：`tmp/06a-quic3/build-vet-diff.log` 记录 `go build ./...`、`go vet ./core/... ./service`、`git diff --check` 与最终 HEAD 干净状态。
+- 未测/边界：本轮新增真实握手仅覆盖 TUIC/Hysteria2 TCP 流；UDP 包路径、特殊 inner listener 和首次认证流前撤权仍不宣称精确支持（legacy 路径保持可用）；未改协议认证代际/结构交接、05/service 接线、数据库/API/前端；无公网/现场/2095/其他工作树操作、无真实 UDP 回环或 5 万/10 万真实并发/吞吐结论。
+
+
+---
+
+# 第十五轮：TUIC/Hysteria2 路由身份与自动精确登记最终证据
+
+## 起点与提交
+
+- 起点：`bb04493e2c2c5a5c2db064f138b4e14a0b61183d`（干净；未合其他 SHA）。
+- 独立提交：
+  - `79b65e6` `test(quic): verify routed principal and exact tracking from production`
+  - `17c332e` `test(quic): assert routed conn carrier identity per stream`
+  - 本文件所在文档提交。
+- 本轮只改 `core/protocol/tuic/carrier_e2e_test.go`、`core/protocol/hysteria2/carrier_e2e_test.go` 与文档；未改任何生产代码、原断言、依赖或版本。
+
+## 1. 路由回调捕获与正向登记证明
+
+- 两份测试的 router 回调现在直接从 `ctx` 读取 `identity.PrincipalFromContext`，并在首次路由回调时同时捕获：
+  - 认证上下文中的 `identity.Principal`（稳定 ClientID 与认证时 Name）及是否成功取得；
+  - 被路由真实 `conn` 解析出的 `quicgrace.Carrier` 及回调当时的 `carrier.ExactTracked()`；
+  - 协议入站上报的真实 `metadata.Source`。
+- 测试先断言 alice（42）、bob（99）、同载体第二/第三条流以及重连后的新 Alice 均已从生产路径自动得到正确 ID/Name、routed conn 精确解析到 carrier、回调时 `ExactTracked()` 为 true，然后才做后续检查；不再手工构造 `identity.Principal` 作为正向注册来源。若保留同 token 断言，只使用已核实的路由 principal，并在此前已证明生产自动精确登记之后调用 `EnsureTracked` 读取既有 token。
+- 实际 source 也被核对：alice 第一条流及同载体后续流、重连后的全新 alice 连接均实际复用同一个固定本地 UDP source 端口，bob 使用另一个固定真实 source 端口；既证明同源复用不是按地址推断 carrier（新连接仍获得不同 carrier/token），也确认测试所声称的端口复用确实发生。
+
+## 2. 旧载体退出证据与非 timeout 关闭检查
+
+- `expectTUICClosed` / `expectHY2Closed` 改为只读旧流并显式拒绝本地 deadline/timeout：若旧流只等到本地读 deadline 或仍可读，测试直接失败；接受的是非 timeout 的关闭/EOF 错误，不把本地超时当作断开证明。
+- `KickClientSessions(42)` 后同时验证：旧流非 timeout 关闭、旧路由服务端流在有限时间内结束时通知（`waitTUICClosedRoutes`/`waitHY2ClosedRoutes`）、旧 carrier `EnsureTracked` 为 false、`KickClientSessions(42)==0`（重连前旧精确条目已注销）、`LiveConnections/LiveCarriers` 只剩 bob 的 1 个载体、bob 长连接继续回显；之后有效凭据的全新 alice 客户端以同一真实 source 端口重新认证并获得新 carrier/token，最终自然退出与 `scope.Close()` 后索引归零。
+- 负对照使用私有 `git archive` 副本（不改正式树、不复制上游、不改依赖）：在副本 `core/protocol/tuic/inbound.go` 临时绕过唯一的自动 `carrier.EnsureTracked` 调用后，TUIC 真实握手用例在首次回调断言即红：`routed alice carrier not exact-tracked by production before test assertion`；正式源未受影响，日志 `tmp/06a-quic4/negative-tuic-registration.log` 不含凭据。
+
+## 3. 验证与边界
+
+- `tmp/06a-quic4/tuic-strict-first.log`、`tmp/06a-quic4/hy2-strict-first.log`：两条真实协议握手用例 `-race` 单次详细通过；`tmp/06a-quic4/strict-race3.log`：TUIC/Hysteria2 `-count=3 -race` 通过。
+- `tmp/06a-quic4/targeted-race.log`：最终两份协议测试 `go test ./core/protocol/tuic ./core/protocol/hysteria2 -count=1 -race` 通过；`tmp/06a-quic4/diff.log`：`git diff --check` 与最终干净 HEAD 记录。
+- 本轮未改生产语义，不重跑大档或其他测试；UDP 包、特殊 listener、首次认证流前撤权仍不宣称精确支持，未改 AnyTLS 或其他协议实现。

@@ -13,6 +13,10 @@ export interface Msg<T = unknown> {
   success: boolean
   msg: string
   obj: T
+  // HTTP status when the request was answered with a rejection body. Old
+  // callers ignore it; newer client-resource callers use it to tell auth and
+  // business conflicts apart.
+  status?: number
 }
 
 // What a rejected request carries. A request can fail before it ever reaches
@@ -21,14 +25,18 @@ interface RequestError {
   response?: {
     status?: number
     data?: {
+      success?: boolean
       msg?: string
+      obj?: unknown
     }
   }
 }
 
 // An answer that carries no object, for the cases that never produced one.
-function _objectlessMsg<T>(success: boolean, msg: string): Msg<T> {
-  return { success: success, msg: msg, obj: null as unknown as T }
+function _objectlessMsg<T>(success: boolean, msg: string, status?: number): Msg<T> {
+  const msgObject: Msg<T> = { success: success, msg: msg, obj: null as unknown as T }
+  if (status !== undefined) msgObject.status = status
+  return msgObject
 }
 
 // sessionExpired reports whether a failed request means the session is gone.
@@ -79,13 +87,15 @@ export const logout = async () => {
   }
 }
 
-function _respToMsg<T>(resp: { data: unknown }): Msg<T> {
+function _respToMsg<T>(resp: { data: unknown, status?: number }): Msg<T> {
   const data = resp.data
   if (data == null) {
     return _objectlessMsg<T>(true, "")
   } else if (isMsg(data)) {
     if (Object.hasOwn(data, 'success')) {
-        return { success: data.success, msg: data.msg, obj: (data.obj || null) as T }
+        const msg: Msg<T> = { success: data.success, msg: data.msg, obj: (data.obj || null) as T }
+        if (resp.status !== undefined) msg.status = resp.status
+        return msg
     } else {
         return data as Msg<T>
     }
@@ -95,53 +105,86 @@ function _respToMsg<T>(resp: { data: unknown }): Msg<T> {
 }
 
 function isMsg(obj: unknown): obj is Msg {
-  return Object.hasOwn(obj as object,'success') && Object.hasOwn(obj as object,'msg') && Object.hasOwn(obj as object, 'obj')
+  return obj !== null && typeof obj === 'object'
+    && Object.hasOwn(obj as object,'success')
+    && Object.hasOwn(obj as object,'msg')
+    && Object.hasOwn(obj as object, 'obj')
+}
+
+// Business failures (conflicts, unsupported dependencies, expired selections)
+// still answer with the {success,msg,obj} envelope, often on a non-2xx status.
+// Keep that envelope instead of collapsing it to "AxiosError", so the caller
+// can show obj.code and bounded failure details. Old callers only ever saw a
+// false result and still do.
+function _errorToMsg<T>(e: unknown): Msg<T> | null {
+  if (axios.isCancel(e)) {
+    return _objectlessMsg<T>(false, "")
+  }
+  const err = e as RequestError
+  const status = err?.response?.status
+  if (_sessionExpired(status, err?.response?.data?.msg)) {
+    push.error({ title: i18n.global.t('invalidLogin') })
+    logout()
+    return _objectlessMsg<T>(false, "Invalid login", status)
+  }
+  const body = err?.response?.data
+  if (body && typeof body === 'object' && isMsg(body)) {
+    const msg: Msg<T> = { success: body.success ?? false, msg: body.msg ?? '', obj: (body.obj || null) as T }
+    if (status !== undefined) msg.status = status
+    return msg
+  }
+  if (body && typeof body === 'object' && typeof body.msg === 'string') {
+    return _objectlessMsg<T>(false, body.msg, status)
+  }
+  return _objectlessMsg<T>(false, String(e), status)
+}
+
+// Shared request path for get/post/patch/delete. It deliberately keeps the
+// old get/post options/silent arguments untouched.
+async function request<T>(
+  method: 'get' | 'post' | 'patch' | 'delete',
+  url: string,
+  data: object | null | undefined,
+  options: AxiosRequestConfig | undefined,
+  silent: boolean,
+): Promise<Msg<T>> {
+  let msg: Msg<T>
+  try {
+    let resp
+    if (method === 'get') {
+      resp = await api.get(url, { params: data ?? {}, ...(options ?? {}) })
+    } else if (method === 'delete') {
+      resp = await api.delete(url, options)
+    } else {
+      resp = await api.request({ method, url, data: data ?? undefined, ...(options ?? {}) })
+    }
+    msg = _respToMsg<T>(resp)
+  } catch (e: unknown) {
+    const failed = _errorToMsg<T>(e)
+    if (!failed) {
+      msg = _objectlessMsg<T>(false, "")
+    } else {
+      msg = failed
+    }
+  }
+  if (!silent) _handleMsg(msg)
+  return msg
 }
 
 const HttpUtils = {
   async get<T = unknown>(url: string, data: object = {}, options: object = {}): Promise<Msg<T>> {
-    let msg: Msg<T>
-    try {
-        const resp = await api.get(url, { params: data, ...options })
-        msg = _respToMsg<T>(resp)
-    } catch (e: unknown) {
-        // Superseded by a newer identical request (see api.ts). Nothing went
-        // wrong, so there is nothing to tell the user.
-        if (axios.isCancel(e)) {
-            return _objectlessMsg<T>(false, "")
-        }
-        const err = e as RequestError
-        if (_sessionExpired(err?.response?.status, err?.response?.data?.msg)) {
-            push.error({ title: i18n.global.t('invalidLogin') })
-            logout()
-            return _objectlessMsg<T>(false, "Invalid login")
-        }
-        msg = _objectlessMsg<T>(false, String(e))
-    }
-    _handleMsg(msg)
-    return msg
+    return request<T>('get', url, data, options as AxiosRequestConfig, false)
   },
   // `silent` keeps the per-request success toast out of bulk loops; the
   // caller shows one summary instead of N identical notifications.
   async post<T = unknown>(url: string, data: object | null, options: AxiosRequestConfig | undefined = undefined, silent = false): Promise<Msg<T>> {
-    let msg: Msg<T>
-    try {
-        const resp = await api.post(url, data, options)
-        msg = _respToMsg<T>(resp)
-    } catch (e: unknown) {
-        if (axios.isCancel(e)) {
-            return _objectlessMsg<T>(false, "")
-        }
-        const err = e as RequestError
-        if (_sessionExpired(err?.response?.status, err?.response?.data?.msg)) {
-            push.error({ title: i18n.global.t('invalidLogin') })
-            logout()
-            return _objectlessMsg<T>(false, "Invalid login")
-        }
-        msg = _objectlessMsg<T>(false, String(e))
-    }
-    if (!silent) _handleMsg(msg)
-    return msg
+    return request<T>('post', url, data, options, silent)
+  },
+  async patch<T = unknown>(url: string, data: object | null, options: AxiosRequestConfig | undefined = undefined, silent = false): Promise<Msg<T>> {
+    return request<T>('patch', url, data, options, silent)
+  },
+  async delete<T = unknown>(url: string, options: AxiosRequestConfig | undefined = undefined, silent = false): Promise<Msg<T>> {
+    return request<T>('delete', url, null, options, silent)
   },
 }
 

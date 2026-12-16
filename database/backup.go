@@ -2,6 +2,7 @@ package database
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -102,34 +103,90 @@ func GetDb(exclude string) ([]byte, error) {
 	return os.ReadFile(dbPath)
 }
 
+// ImportDBStage classifies how far database.ImportDB got before returning an
+// error. API callers must not guess whether the live database was touched from
+// error text: BeforeWrite is a proven pre-write rejection, RolledBack is a
+// proven restoration of the old database, Committed means the target database
+// was replaced and InitDB succeeded, and Unknown means live files were touched
+// but safe restoration could not be proven.
+type ImportDBStage int
+
+const (
+	ImportDBStageBeforeWrite ImportDBStage = iota
+	ImportDBStageRolledBack
+	ImportDBStageCommitted
+	ImportDBStageUnknown
+)
+
+// ImportDBError preserves the original ImportDB error message while attaching
+// the stage needed for restore/import outcome classification.
+type ImportDBError struct {
+	Stage ImportDBStage
+	Err   error
+}
+
+func (e *ImportDBError) Error() string {
+	if e == nil || e.Err == nil {
+		return "database import failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *ImportDBError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func importDBStageError(stage ImportDBStage, err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *ImportDBError
+	if errors.As(err, &existing) {
+		return err
+	}
+	return &ImportDBError{Stage: stage, Err: err}
+}
+
+// ImportDBErrorStage extracts the stage from an ImportDB error.
+func ImportDBErrorStage(err error) (ImportDBStage, bool) {
+	var target *ImportDBError
+	if !errors.As(err, &target) {
+		return 0, false
+	}
+	return target.Stage, true
+}
+
 func ImportDB(file multipart.File) error {
 	// Refuse before anything on disk or in the live pool is touched.
 	dbType, err := config.GetDBType()
 	if err != nil {
-		return err
+		return importDBStageError(ImportDBStageBeforeWrite, err)
 	}
 	if dbType == config.DBPostgres {
-		return common.NewError(PostgresImportHint)
+		return importDBStageError(ImportDBStageBeforeWrite, common.NewError(PostgresImportHint))
 	}
 
 	// Check if the file is a SQLite database
 	isValidDb, err := IsSQLiteDB(file)
 	if err != nil {
-		return common.NewErrorf("Error checking db file format: %v", err)
+		return importDBStageError(ImportDBStageBeforeWrite, common.NewErrorf("Error checking db file format: %v", err))
 	}
 	if !isValidDb {
-		return common.NewError("Invalid db file format")
+		return importDBStageError(ImportDBStageBeforeWrite, common.NewError("Invalid db file format"))
 	}
 
 	// Reset the file reader to the beginning
 	if _, err = file.Seek(0, 0); err != nil {
-		return common.NewErrorf("Error resetting file reader: %v", err)
+		return importDBStageError(ImportDBStageBeforeWrite, common.NewErrorf("Error resetting file reader: %v", err))
 	}
 
 	dbPath := config.GetDBPath()
 	tempPath := fmt.Sprintf("%s.temp", dbPath)
 	if err = os.RemoveAll(tempPath); err != nil {
-		return common.NewErrorf("Error removing existing temporary db file: %v", err)
+		return importDBStageError(ImportDBStageBeforeWrite, common.NewErrorf("Error removing existing temporary db file: %v", err))
 	}
 
 	// Everything up to the rename works on the upload alone, and the live pool
@@ -137,13 +194,13 @@ func ImportDB(file multipart.File) error {
 	// query with "sql: database is closed" until someone restarts the service.
 	tempFile, err := os.Create(tempPath)
 	if err != nil {
-		return common.NewErrorf("Error creating temporary db file: %v", err)
+		return importDBStageError(ImportDBStageBeforeWrite, common.NewErrorf("Error creating temporary db file: %v", err))
 	}
 	_, err = io.Copy(tempFile, file)
 	tempFile.Close()
 	if err != nil {
 		os.Remove(tempPath)
-		return common.NewErrorf("Error saving db: %v", err)
+		return importDBStageError(ImportDBStageBeforeWrite, common.NewErrorf("Error saving db: %v", err))
 	}
 	defer os.Remove(tempPath)
 
@@ -151,7 +208,7 @@ func ImportDB(file multipart.File) error {
 	// browser profile. Importing one of those replaces the live database and
 	// then crashes the migration, into a systemd restart loop.
 	if err = validateImport(tempPath); err != nil {
-		return err
+		return importDBStageError(ImportDBStageBeforeWrite, err)
 	}
 
 	// Renaming out from under a -wal/-shm pair leaves those sidecars beside the
@@ -165,32 +222,44 @@ func ImportDB(file multipart.File) error {
 	// Keep the pre-import database, timestamped, so a bad import is recoverable.
 	fallbackPath := fmt.Sprintf("%s.backup-%s", dbPath, time.Now().Format("20060102-150405"))
 	if err = os.Rename(dbPath, fallbackPath); err != nil {
-		reopen(dbPath)
-		return common.NewErrorf("Error backing up current db file: %v", err)
+		stage := ImportDBStageUnknown
+		if reopenErr := reopen(dbPath); reopenErr == nil {
+			stage = ImportDBStageRolledBack
+		}
+		return importDBStageError(stage, common.NewErrorf("Error backing up current db file: %v", err))
 	}
 
 	if err = os.Rename(tempPath, dbPath); err != nil {
 		if errRename := os.Rename(fallbackPath, dbPath); errRename != nil {
-			return common.NewErrorf("Error moving db file and restoring fallback: %v", errRename)
+			return importDBStageError(ImportDBStageUnknown, common.NewErrorf("Error moving db file and restoring fallback: %v", errRename))
 		}
-		reopen(dbPath)
-		return common.NewErrorf("Error moving db file: %v", err)
+		stage := ImportDBStageUnknown
+		if reopenErr := reopen(dbPath); reopenErr == nil {
+			stage = ImportDBStageRolledBack
+		}
+		return importDBStageError(stage, common.NewErrorf("Error moving db file: %v", err))
 	}
 
 	if err = migration.MigrateDb(); err != nil {
-		restoreFallback(dbPath, fallbackPath)
-		return common.NewErrorf("Error migrating db: %v", err)
+		stage := ImportDBStageUnknown
+		if restoreFallback(dbPath, fallbackPath) {
+			stage = ImportDBStageRolledBack
+		}
+		return importDBStageError(stage, common.NewErrorf("Error migrating db: %v", err))
 	}
 	if err = InitDB(dbPath); err != nil {
-		restoreFallback(dbPath, fallbackPath)
-		return common.NewErrorf("Error initialising imported db: %v", err)
+		stage := ImportDBStageUnknown
+		if restoreFallback(dbPath, fallbackPath) {
+			stage = ImportDBStageRolledBack
+		}
+		return importDBStageError(stage, common.NewErrorf("Error initialising imported db: %v", err))
 	}
 
 	logger.Info("database imported; previous database kept at ", fallbackPath)
 
 	// Restart app
 	if err = SendSighup(); err != nil {
-		return common.NewErrorf("Error restarting app: %v", err)
+		return importDBStageError(ImportDBStageCommitted, common.NewErrorf("Error restarting app: %v", err))
 	}
 
 	return nil
@@ -241,20 +310,24 @@ func removeSidecars(path string) {
 	}
 }
 
-// reopen restores the connection pool after an import gave up.
-func reopen(path string) {
+// reopen restores the connection pool after an import gave up. It reports
+// whether the old database could be reopened so ImportDB can distinguish an
+// explicit rollback from an unknown live state.
+func reopen(path string) error {
 	if err := InitDB(path); err != nil {
 		logger.Error("unable to reopen the database after a failed import: ", err)
+		return err
 	}
+	return nil
 }
 
-func restoreFallback(dbPath, fallbackPath string) {
+func restoreFallback(dbPath, fallbackPath string) bool {
 	removeSidecars(dbPath)
 	if err := os.Rename(fallbackPath, dbPath); err != nil {
 		logger.Error("unable to restore the database after a failed import: ", err)
-		return
+		return false
 	}
-	reopen(dbPath)
+	return reopen(dbPath) == nil
 }
 
 func IsSQLiteDB(file io.Reader) (bool, error) {
