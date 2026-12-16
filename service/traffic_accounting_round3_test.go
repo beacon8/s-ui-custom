@@ -35,12 +35,12 @@ func resetClientUsageTx(db *gorm.DB, clientID uint) func() error {
 	}
 }
 
-func historyUserTotal(t *testing.T, db *gorm.DB, tag string) int64 {
+func historyUserTotal(t *testing.T, db *gorm.DB, clientID uint) int64 {
 	t.Helper()
 	var total struct {
 		Total int64 `gorm:"column:total"`
 	}
-	if err := db.Raw("SELECT COALESCE(SUM(traffic),0) AS total FROM stats WHERE resource = ? AND tag = ?", "user", tag).Scan(&total).Error; err != nil {
+	if err := db.Raw("SELECT COALESCE(SUM(traffic),0) AS total FROM stats WHERE resource = ? AND tag = ?", statsClientResource, statsClientTag(uint64(clientID))).Scan(&total).Error; err != nil {
 		t.Fatal(err)
 	}
 	return total.Total
@@ -108,7 +108,7 @@ func TestTrafficAccountingResetBoundaryMemoryPendingTailBothBackends(t *testing.
 		if u.TotalUp != 6 || u.TotalDown != 8 || u.BaseUp != 6 || u.BaseDown != 8 || u.Cycle != 1 || (u.TotalUp-u.BaseUp) != 0 || (u.TotalDown-u.BaseDown) != 0 {
 			t.Fatalf("after reset usage = %+v, want total=base=6/8 cycle 1 current 0 (A+B once)", u)
 		}
-		if total := historyUserTotal(t, db, "memreset"); total != 14 {
+		if total := historyUserTotal(t, db, client.Id); total != 14 {
 			t.Fatalf("history before C = %d, want A+B=14 once", total)
 		}
 		if spoolEntryCount(t, acc) != 0 {
@@ -132,7 +132,7 @@ func TestTrafficAccountingResetBoundaryMemoryPendingTailBothBackends(t *testing.
 		if u.TotalUp != 9 || u.TotalDown != 12 || u.BaseUp != 6 || u.BaseDown != 8 || u.Cycle != 1 || (u.TotalUp-u.BaseUp) != 3 || (u.TotalDown-u.BaseDown) != 4 {
 			t.Fatalf("after C usage = %+v, want current 3/4 cycle 1", u)
 		}
-		if total := historyUserTotal(t, db, "memreset"); total != 21 {
+		if total := historyUserTotal(t, db, client.Id); total != 21 {
 			t.Fatalf("history after C = %d, want A+B+C=21 once", total)
 		}
 	})
@@ -178,7 +178,7 @@ func TestTrafficAccountingResetBoundaryACKLostPendingTailBothBackends(t *testing
 		if u.TotalUp != 6 || u.TotalDown != 8 || u.BaseUp != 6 || u.BaseDown != 8 || u.Cycle != 1 || (u.TotalUp-u.BaseUp) != 0 || (u.TotalDown-u.BaseDown) != 0 {
 			t.Fatalf("after reset usage = %+v, want total=base=6/8 cycle 1 current 0 (A+B once)", u)
 		}
-		if total := historyUserTotal(t, db, "ackreset"); total != 14 {
+		if total := historyUserTotal(t, db, client.Id); total != 14 {
 			t.Fatalf("history before C = %d, want A+B=14 once", total)
 		}
 		if spoolEntryCount(t, acc) != 0 {

@@ -673,13 +673,14 @@ func capacityVerifyHistory(t *testing.T, db *gorm.DB, backend string, n int, cyc
 				expected = expectedInboundDown[dateTime]
 				bucketInDown[dateTime] += traffic
 			}
-		case "user":
-			var idx int
-			if _, err := fmt.Sscanf(tag, "cap-%06d", &idx); err != nil || idx < 0 || idx >= n || fmt.Sprintf("cap-%06d", idx) != tag {
-				t.Fatalf("bucket %d unexpected user history tag %q", dateTime, tag)
+		case statsClientResource:
+			clientID, parseErr := ParseStatsClientTag(tag)
+			if parseErr != nil || clientID < 1 || clientID > uint64(n) {
+				t.Fatalf("bucket %d unexpected client history tag %q: %v", dateTime, tag, parseErr)
 			}
+			idx := int(clientID - 1)
 			if userMasks[dateTime][idx]&bit != 0 {
-				t.Fatalf("bucket %d duplicate user direction tag=%s dir=%v", dateTime, tag, direction)
+				t.Fatalf("bucket %d duplicate client direction tag=%s dir=%v", dateTime, tag, direction)
 			}
 			userMasks[dateTime][idx] |= bit
 			for _, cycle := range cycles {
