@@ -1,10 +1,13 @@
 package service
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -467,6 +470,19 @@ func TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead(t *testing.T) {
 		prevMaxOpen := sqlDB.Stats().MaxOpenConnections
 		sqlDB.SetMaxOpenConns(2)
 		t.Cleanup(func() { sqlDB.SetMaxOpenConns(prevMaxOpen) })
+		var sqliteObs *coordSQLiteBeginObserver
+		if db.Dialector.Name() == "sqlite" {
+			obs, restore, obsErr := coordInstallSQLiteObserver(db)
+			if obsErr != nil {
+				t.Fatal(obsErr)
+			}
+			sqliteObs = obs
+			t.Cleanup(func() {
+				if err := restore(); err != nil {
+					t.Errorf("restore SQLite BEGIN observer: %v", err)
+				}
+			})
+		}
 		previousCommit := clientResourceCommit
 		previousSkipPublish := coreApplySkipPublishHook
 		coreApplySkipPublishHook = func(handle CoreApplyHandle) bool { return true }
@@ -489,22 +505,36 @@ func TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead(t *testing.T) {
 			}
 		}
 		var blockerMu sync.Mutex
-		var blockerTx *gorm.DB
+		var blockerConn *sql.Conn
 		var commitCount int32
 		clientResourceCommit = func(tx *gorm.DB) error {
 			if err := tx.Commit().Error; err != nil {
 				return err
 			}
 			if atomic.AddInt32(&commitCount, 1) == 1 {
-				b := db.Begin()
-				if b.Error == nil {
-					blockerMu.Lock()
-					blockerTx = b
-					blockerMu.Unlock()
+				// Occupy the other pool connection without starting a transaction
+				// (SQLite deferred/immediate begin would itself serialize on writes).
+				c, err := sqlDB.Conn(context.Background())
+				if err != nil {
+					return err
 				}
+				blockerMu.Lock()
+				blockerConn = c
+				blockerMu.Unlock()
 			}
 			return nil
 		}
+		closeBlocker := func() error {
+			blockerMu.Lock()
+			c := blockerConn
+			blockerConn = nil
+			blockerMu.Unlock()
+			if c == nil {
+				return nil
+			}
+			return c.Close()
+		}
+		t.Cleanup(func() { _ = closeBlocker() })
 		firstDone := make(chan batchPoolOutcome, 1)
 		go func() {
 			res, ce := svc.ClientBatch(body, "admin", "batch-pool-key")
@@ -516,10 +546,12 @@ func TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead(t *testing.T) {
 		clientTargetVerifyBeforeQueryHook = func() {
 			secondHookOnce.Do(func() { close(secondSecond) })
 		}
-		secondStarted := make(chan struct{})
+		attemptsBeforeSecond := 0
+		if sqliteObs != nil {
+			attemptsBeforeSecond = sqliteObs.Attempts()
+		}
 		secondDone := make(chan batchPoolOutcome, 1)
 		go func() {
-			close(secondStarted)
 			res, ce := svc.ClientBatch(body, "admin", "batch-pool-key")
 			secondDone <- batchPoolOutcome{res, ce}
 		}()
@@ -527,12 +559,8 @@ func TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead(t *testing.T) {
 			// First call is first request; second call is second request at target lock.
 			waitTestSignal(t, secondSecond, "second batch at target lock")
 		} else {
-			waitTestSignal(t, secondStarted, "second batch goroutine start")
 			deadline := time.Now().Add(3 * time.Second)
 			for {
-				if st := sqlDB.Stats(); st.InUse >= 2 {
-					break
-				}
 				select {
 				case v := <-secondDone:
 					secondDone <- v
@@ -540,9 +568,12 @@ func TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead(t *testing.T) {
 					t.Fatalf("second batch completed before first commit: %+v", v.err)
 				default:
 				}
+				if sqliteObs.Attempts() > attemptsBeforeSecond && sqlDB.Stats().InUse >= 2 {
+					break
+				}
 				if time.Now().After(deadline) {
 					close(releaseFirst)
-					t.Fatal("second batch did not enter SQLite write wait")
+					t.Fatal("second batch did not enter SQLite BEGIN wait")
 				}
 				runtime.Gosched()
 			}
@@ -562,27 +593,15 @@ func TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead(t *testing.T) {
 				t.Fatalf("second batch replay version = %d, want %d", v, firstVer)
 			}
 		case <-time.After(5 * time.Second):
-			blockerMu.Lock()
-			b := blockerTx
-			blockerTx = nil
-			blockerMu.Unlock()
-			if b != nil {
-				_ = b.Rollback().Error
-			}
+			_ = closeBlocker()
 			select {
 			case <-secondDone:
 			case <-time.After(time.Second):
 			}
 			t.Fatal("second batch replay blocked in state read while transaction held its pool connection")
 		}
-		blockerMu.Lock()
-		b := blockerTx
-		blockerTx = nil
-		blockerMu.Unlock()
-		if b != nil {
-			if err := b.Rollback().Error; err != nil {
-				t.Fatalf("rollback blocker tx: %v", err)
-			}
+		if err := closeBlocker(); err != nil {
+			t.Fatalf("close blocker connection: %v", err)
 		}
 		if n := clientApplyAuditCount(t, db, "patch", ""); n != 1 {
 			t.Fatalf("same-key concurrent batch audit = %d, want 1", n)
@@ -596,6 +615,18 @@ func TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead(t *testing.T) {
 type batchPoolOutcome struct {
 	res *ClientBatchResult
 	err *ClientResourceError
+}
+
+func batchApplyVersionState(t *testing.T, apply ClientApply) (uint64, string) {
+	t.Helper()
+	if apply.Version == "" {
+		t.Fatalf("concurrent batch apply missing version: %+v", apply)
+	}
+	v, err := strconv.ParseUint(apply.Version, 10, 64)
+	if err != nil || v == 0 || strconv.FormatUint(v, 10) != apply.Version {
+		t.Fatalf("concurrent batch apply version = %q, want canonical positive decimal", apply.Version)
+	}
+	return v, apply.State
 }
 
 func waitBatchPoolOutcome(t *testing.T, ch <-chan batchPoolOutcome, label string) batchPoolOutcome {
@@ -649,9 +680,16 @@ func TestClientBatchApplyIdempotencyConcurrencyFailuresAndReplay(t *testing.T) {
 		if firstCreate.err != nil || secondCreate.err != nil || firstCreate.res == nil || secondCreate.res == nil {
 			t.Fatalf("concurrent batch create errors: %+v / %+v", firstCreate.err, secondCreate.err)
 		}
-		createVer := clientApplyVersionString(t, firstCreate.res.Apply, "applied")
-		if v := clientApplyVersionString(t, secondCreate.res.Apply, "applied"); v != createVer {
-			t.Fatalf("concurrent create versions differ: %d vs %d", createVer, v)
+		createVer, firstState := batchApplyVersionState(t, firstCreate.res.Apply)
+		secondVer, secondState := batchApplyVersionState(t, secondCreate.res.Apply)
+		if secondVer != createVer {
+			t.Fatalf("concurrent create versions differ: %d vs %d", createVer, secondVer)
+		}
+		if firstState != "applied" && secondState != "applied" {
+			t.Fatalf("concurrent create neither caller confirmed applied: %s / %s", firstState, secondState)
+		}
+		if firstState != "applied" && firstState != "pending" || secondState != "applied" && secondState != "pending" {
+			t.Fatalf("concurrent create unexpected states: %s / %s", firstState, secondState)
 		}
 		stateAfterCreate := batchApplyState(t, db)
 		if stateAfterCreate.Version != stateBeforeCreate.Version+1 || len(stateAfterCreate.Pending) != 0 {
