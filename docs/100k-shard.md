@@ -12,7 +12,7 @@
 - **节点 `Node`**：独立入口 HTTP 监听和签名的控制 HTTP 监听，只持有本节点控制密钥与自己范围内的最小授权 `Grant`（稳定 client ID、凭据 SHA-256、绑定出口、代次、租约、剩余配额）。节点没有数据库句柄、DSN 或管理员凭据。
 - **控制通道 `HTTPControlClient`**：标准库 `HMAC-SHA256` 覆盖方法、路径、目标节点、时间戳、随机 nonce 和请求体哈希；节点检查时间窗、常量时间签名及 nonce 防重放。
 - **节点入口转发**：客户端 `Authorization: Bearer <token>` 按凭据哈希定位唯一稳定 client ID，只转发到独占绑定的 `Egress`；客户端 `Authorization` 不转发给出口；无默认/共享/回退出口；`CheckRedirect=ErrUseLastResponse` 不自动跟随 3xx。
-- **在途排空与冻结快照**：节点按 `(client, generation)` 记录 `inflight`。`OpIsolate` 立即拒新，但只在 `inflight == 0` 且无歧义时冻结 `finalUsage` 与 `finalRemainingQuota` 并 `Settled=true`。请求体同步读完（小样上限 1 MiB）；请求体读失败、连出站失败、响应复制失败、客户端取消/超时均标记该代次 `Ambiguous`，永久阻断切换直到真实对账，不伪造已结清。
+- **在途排空与冻结快照**：节点按 `(client, generation)` 记录 `inflight`。`OpIsolate` 立即拒新，但只在 `inflight == 0` 且无歧义时冻结 `finalUsage` 与 `finalRemainingQuota` 并 `Settled=true`。请求体同步读完（小样上限 1 MiB）；请求体读失败、连出站失败、响应复制失败、客户端取消/超时均标记该代次 `Ambiguous`，永久阻断切换直到真实对账，不伪造已结清。线上模式 `countingConn.Close` 先停止新读写，再关闭底层并等待已有 Read/Write 退出和计数完成才标记连接关闭；关闭错误或等待超时按 `wire_close_failed`/`wire_lifecycle_unsettled` 阻断确认。有限额度客户同一时刻只准入一个计费请求（并发第二个返回 `quota_busy`），失败/断联导致计量歧义后该配额拒绝继续服务（`quota_exhausted`）；单次已准入请求若响应字节未知仍可能超过剩余额度并由 0 截断，此边界未改为预留制。
 - **中心结算适配 `AccountingUsageConfirmer`**：只接受 `CommittedSettlementProof`，逐项核对客户、节点、代次、上下行用量、数据库目标地址、已提交批次/摘要、traffic_checkpoints 与历史行；同键重试返回同一真实批次派生回执，同键不同用量返回 `settlement_conflict`，缺失/不匹配返回 `settlement_proof_invalid`。`SettlementProofSource` 必须幂等，不得用模拟 ID 或显示名推断身份。
 - **稳定回环入口 `StableEntry`**：固定回环地址先按凭据哈希认证稳定 client ID，再每次经 `EntryResolver` 解析当前归属节点入口，不跟随 3xx；不是生产订阅/入口实现。
 - **边界接口**：`UsageConfirmer`/`SettlementProofSource` 为中心计费边界（测试用真实 `TrafficAccounting` 桥接）；`EntryResolver` 为入口边界；剩余配额仍是 `Grant` 本地快照，节点转发后扣减，非中心配额预留。
@@ -39,6 +39,7 @@ SUI_TEST_PG_DSN="postgres://postgres@localhost:5432/postgres?host=<private-socke
 git diff --check
 ```
 
+- `node_lifecycle_test.go`：确定性阻塞连接证明旧 `countingConn.Close` 竞态已修（Close 返回但活跃 Read/Write 未退出时 meter 不关闭、计数为 0；释放后先计数 5/3 再关闭，关闭错误保留）；小配额 15 并发仅第一个准入、第二个 `quota_busy` 不触达出口、顺序消耗后 0 拒绝继续；断联歧义后有限配额拒绝继续服务。
 - 小样主用例 `TestSampleTwoNodeOwnershipForwardAndMigrate`：两用户、两节点、三个不同回环出口，真实经节点入口转发到出口并核对 marker、隔离旧节点、换节点、跨租户不串出口。
 - 排空/取消/上传失败/独占出口/稳定入口/重复迁移/延迟与丢失确认等原 15 项仍通过；新增 `quota_validation_test.go`：配额取严表、已消耗与排空中最后字节扣减后迁移、目标上限更严、旧耗尽 0 不因目标 `-1` 复活、目标上限 0 生效、冻结快照重试不变、迁移激活指令重放被拒且配额不被重置、超限请求 429 且不触达出口；ACK/Status 逐项篡改（客户/节点/代次/指令/序号/操作/冻结标志/额度/负用量/歧义）均阻断确认与目标激活。
 - `settlement_test.go`：中心适配器逐项拒绝未提交/身份/用量/数据库目标/批次摘要/checkpoint/历史不完整，幂等重试、冲突拒绝、并发单飞和缺失来源拒绝。
@@ -49,7 +50,7 @@ git diff --check
 
 - **节点/代次绑定缺口**：06 的 `TrafficBatch`、`traffic_checkpoints`、spool 与 `stats` 只持久化 tracker `Instance`/批次/摘要/稳定 client ID/字节/目标 DB，不保存 shard `NodeID`、`Generation` 或请求次数。适配器要求证明携带这些字段，缺失即拒绝（有测试）；双库测试在采样时用进程内显式 `shardTrackerBinding` 绑定该单客户 tracker 到 `(node-a,gen1)`，生产必须新增持久化绑定记录/日志（不改 schema 现状下未接通）。
 - **真实节点流量接入边界**：小样通过可选 `SetEgressDialer` 把节点实际线上字节绕经真实 tracker 再连回环出口，并等待连接生命周期关闭后才冻结；双库测试证明同一请求内容/线上字节只计一次且 tracker/节点/数据库增量一致。生产仍需由真实旧节点连接/核心 tracker 消费者直接采样，不能靠测试侧桥接；跨进程持久证明（重启后仍能把 node/generation 绑定到 tracker 批次）仍缺 schema，仅进程内显式绑定被验证，绑定缺失按失败关闭。
-- 请求次数 `Usage.Requests` 仅用于排空观察，现有 tracker/批次不持久化请求数，适配器回执只绑定已结算线上字节，不把请求数写入计费回执。历史关闭/零流量只在显式可靠回执下允许，否则拒绝迁移；未新增 schema 持久化该模式或节点/代次绑定。
+- 请求次数 `Usage.Requests` 仅用于排空观察，现有 tracker/批次不持久化请求数，适配器回执只绑定已结算线上字节，不把请求数写入计费回执。历史关闭/零流量只在显式可靠回执下允许，否则拒绝迁移；未新增 schema 持久化该模式或节点/代次绑定。配额仍是完成/失败后扣减的本地计数，未做准入预留：单次已准入请求的响应字节可能超出剩余额度（随后截断 0），生产需中心预留/结算；本次仅修复并发准入与小配额断联后继续超额服务。
 - 本小样仍是单进程内存控制面/节点状态，无持久化、选主或高可用；`Ambiguous` 代次不能自动清除。排空按 HTTP 请求计数，非完整连接/会话协议层 drain；请求体为 1 MiB 内存副本；本地配额扣减非并发预留。
 - 未做真实公网出口、Linux 安装包兼容性、容量/性能验证；未改生产入口、订阅、cron 或默认计费消费者。
 - 回退：新增代码位于独立 `internal/sharding/`、新增测试 `service/shard_settlement_test.go` 与本文档；未接入生产路径，不接入即无运行时影响。

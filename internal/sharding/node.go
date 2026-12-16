@@ -51,6 +51,8 @@ type nodeClient struct {
 	isolated            bool
 	settled             bool
 	ambiguous           string
+	quotaBusy           bool
+	quotaBlocked        bool
 	inflight            int
 	usage               Usage
 	finalUsage          Usage
@@ -719,10 +721,18 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 		denyEntry(w, http.StatusBadGateway, CodeInvalidEgress)
 		return
 	}
-	if st.grant.RemainingQuota == 0 {
+	if st.grant.RemainingQuota == 0 || st.quotaBlocked {
 		n.mu.Unlock()
 		denyEntry(w, http.StatusTooManyRequests, "quota_exhausted")
 		return
+	}
+	if st.grant.RemainingQuota > 0 {
+		if st.quotaBusy {
+			n.mu.Unlock()
+			denyEntry(w, http.StatusTooManyRequests, "quota_busy")
+			return
+		}
+		st.quotaBusy = true
 	}
 	gen := st.grant.Generation
 	wireAccounting := n.wireAccounting
@@ -821,6 +831,10 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 			ambiguity = "wire_lifecycle_unsettled"
 			return
 		}
+		if closeErr := meter.closeResult(); closeErr != nil {
+			ambiguity = "wire_close_failed"
+			return
+		}
 		upBytes = meter.writeBytes.Load()
 		downBytes = meter.readBytes.Load()
 	} else {
@@ -836,6 +850,7 @@ type wireMeter struct {
 	conn       *countingConn
 	closed     chan struct{}
 	closeOnce  sync.Once
+	closeErr   error
 	readBytes  atomic.Int64
 	writeBytes atomic.Int64
 }
@@ -850,8 +865,19 @@ func (m *wireMeter) attach(conn *countingConn) {
 	m.mu.Unlock()
 }
 
-func (m *wireMeter) markClosed() {
-	m.closeOnce.Do(func() { close(m.closed) })
+func (m *wireMeter) markClosed(err error) {
+	m.closeOnce.Do(func() {
+		m.mu.Lock()
+		m.closeErr = err
+		m.mu.Unlock()
+		close(m.closed)
+	})
+}
+
+func (m *wireMeter) closeResult() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closeErr
 }
 
 func (m *wireMeter) waitClosed(timeout time.Duration) bool {
@@ -872,7 +898,7 @@ func (m *wireMeter) forceClose() {
 	if conn != nil {
 		_ = conn.Close()
 	} else {
-		m.markClosed()
+		m.markClosed(nil)
 	}
 }
 
@@ -881,35 +907,94 @@ func (m *wireMeter) cleanupOnError() {
 	attached := m.conn != nil
 	m.mu.Unlock()
 	if !attached {
-		m.markClosed()
+		m.markClosed(nil)
 		return
 	}
-	if !m.waitClosed(time.Second) {
+	if !m.waitClosed(200 * time.Millisecond) {
 		m.forceClose()
-		_ = m.waitClosed(time.Second)
+		_ = m.waitClosed(200 * time.Millisecond)
 	}
 }
 
 type countingConn struct {
 	net.Conn
 	meter *wireMeter
+
+	mu           sync.Mutex
+	active       int
+	closing      bool
+	closeStarted bool
+	closeDone    bool
+	closeErr     error
+}
+
+func (c *countingConn) beginOp() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing || c.closeStarted {
+		return false
+	}
+	c.active++
+	return true
+}
+
+func (c *countingConn) finishOp(read bool, n int) {
+	if n > 0 {
+		if read {
+			c.meter.readBytes.Add(int64(n))
+		} else {
+			c.meter.writeBytes.Add(int64(n))
+		}
+	}
+	c.mu.Lock()
+	c.active--
+	notify := c.closing && c.closeDone && c.active == 0
+	err := c.closeErr
+	c.mu.Unlock()
+	if notify {
+		c.meter.markClosed(err)
+	}
 }
 
 func (c *countingConn) Read(p []byte) (int, error) {
+	if !c.beginOp() {
+		return 0, net.ErrClosed
+	}
 	n, err := c.Conn.Read(p)
-	c.meter.readBytes.Add(int64(n))
+	c.finishOp(true, n)
 	return n, err
 }
 
 func (c *countingConn) Write(p []byte) (int, error) {
+	if !c.beginOp() {
+		return 0, net.ErrClosed
+	}
 	n, err := c.Conn.Write(p)
-	c.meter.writeBytes.Add(int64(n))
+	c.finishOp(false, n)
 	return n, err
 }
 
 func (c *countingConn) Close() error {
+	c.mu.Lock()
+	if c.closeStarted {
+		err := c.closeErr
+		c.mu.Unlock()
+		return err
+	}
+	c.closeStarted = true
+	c.closing = true
+	c.mu.Unlock()
+
 	err := c.Conn.Close()
-	c.meter.markClosed()
+
+	c.mu.Lock()
+	c.closeErr = err
+	c.closeDone = true
+	notify := c.active == 0
+	c.mu.Unlock()
+	if notify {
+		c.meter.markClosed(err)
+	}
 	return err
 }
 
@@ -946,6 +1031,7 @@ func (n *Node) finishEntry(clientID ClientID, generation uint64, ok bool, upByte
 	if st.inflight > 0 {
 		st.inflight--
 	}
+	st.quotaBusy = false
 	if ok && ambiguity == "" {
 		st.usage.Requests++
 		st.usage.BytesUp += upBytes
@@ -962,6 +1048,10 @@ func (n *Node) finishEntry(clientID ClientID, generation uint64, ok bool, upByte
 		}
 		if st.ambiguous == "" {
 			st.ambiguous = ambiguity
+		}
+		if st.grant.RemainingQuota >= 0 {
+			// Uncertain usage on a finite quota cannot keep serving: fail closed.
+			st.quotaBlocked = true
 		}
 	}
 	st.finalizeIfDrainedLocked()
