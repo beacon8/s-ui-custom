@@ -172,7 +172,6 @@ export default {
     cancel: "取消",
     apply: "套用",
     restartApp: "重新啟動面板",
-    stopCore: "停止核心",
     startCore: "啟動核心",
     restartSb: "重新啟動 Sing-Box",
     closeSessions: "中斷此用戶連線",
@@ -396,8 +395,6 @@ export default {
   setting: {
     maintenance: "維護模式",
     maintenanceOnHint: "核心已停止：在重新啟動前，用戶端無法連線",
-    maintenanceConfirm: "要停止核心嗎？所有用戶端都會斷線，並且在您重新啟動前無法連線。",
-    maintenanceOn: "核心已停止",
     maintenanceOff: "核心已啟動",
     interface: "介面",
     sub: "訂閱",
