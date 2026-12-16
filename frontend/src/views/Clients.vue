@@ -61,12 +61,8 @@
     :visible="sessions.visible"
     resource="user"
     :tag="sessions.tag"
+    :client-id="sessions.clientId"
     @close="closeSessions"
-  />
-  <UserIps
-    :visible="ipUser !== null"
-    :user="ipUser ?? ''"
-    @close="ipUser = null"
   />
   <a-modal
     v-model:open="resetTrafficModal"
@@ -762,7 +758,7 @@
               <a-tag
                 color="green"
                 style="cursor: pointer;"
-                @click="showSessions(record.name)"
+                @click="showSessions(record)"
               >
                 {{ $t('online') }}
               </a-tag>
@@ -784,7 +780,7 @@
               <a-tag
                 :color="connColor(record)"
                 style="cursor: pointer; font-variant-numeric: tabular-nums;"
-                @click="showSessions(record.name)"
+                @click="showSessions(record)"
               >
                 {{ activeConns(record) }} / {{ connLimitText(record) }}
               </a-tag>
@@ -798,12 +794,13 @@
             >{{ $t('client.runtimeUnavailable') }}</span>
             <a-tooltip
               v-else
-              :title="ipHint(record)"
+              :title="`${ipHint(record)} · ${$t('client.runtimeUnavailable')}`"
             >
               <a-tag
                 :color="ipColor(record)"
-                style="cursor: pointer; font-variant-numeric: tabular-nums;"
-                @click="ipUser = record.name"
+                aria-disabled="true"
+                :title="$t('client.runtimeUnavailable')"
+                style="font-variant-numeric: tabular-nums;"
               >
                 {{ activeIPs(record) }} / {{ ipLimitText(record) }}
               </a-tag>
@@ -986,7 +983,6 @@ import QrCode from '@/layouts/modals/QrCode.vue'
 import ClientNodesExport from '@/layouts/modals/ClientNodesExport.vue'
 import Stats from '@/layouts/modals/Stats.vue'
 import Sessions from '@/layouts/modals/Sessions.vue'
-import UserIps from '@/layouts/modals/UserIps.vue'
 import type { ClientApply, ClientFilter, ClientSortKey, ClientSortOrder, ClientPageRow } from '@/types/clients'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { HumanReadable } from '@/plugins/utils'
@@ -1564,14 +1560,12 @@ const showStats = (tag: string) => {
 }
 const closeStats = () => { stats.value.visible = false }
 
-const sessions = ref({ visible: false, tag: '' })
-const showSessions = (tag: string) => {
-  sessions.value.tag = tag
-  sessions.value.visible = true
+const sessions = ref<{ visible: boolean; tag: string; clientId?: number }>({ visible: false, tag: '' })
+const showSessions = (row: ClientRow) => {
+  // Stable ID identifies the client; the name is only the modal title text.
+  sessions.value = { visible: true, tag: row.name, clientId: row.id }
 }
 const closeSessions = () => { sessions.value.visible = false }
-
-const ipUser = ref<string | null>(null)
 
 const doFilter = async () => {
   const mode = filterSettings.value.groupMode

@@ -46,7 +46,13 @@
 
     <div style="max-height: 65vh; overflow-y: auto;">
       <a-alert
-        v-if="!loading && sessions.length == 0"
+        v-if="stableUnavailable"
+        :message="$t('client.runtimeUnavailable')"
+        type="error"
+        show-icon
+      />
+      <a-alert
+        v-else-if="showEmpty"
         :message="$t('sessions.empty')"
         type="info"
         show-icon
@@ -56,7 +62,7 @@
         :data-source="sessions"
         :columns="headers"
         :loading="loading"
-        :pagination="sessions.length > 10 ? { pageSize: 10, showSizeChanger: false } : false"
+        :pagination="tablePagination"
         size="small"
         row-key="id"
         :scroll="{ x: 'max-content' }"
@@ -123,12 +129,55 @@
           </template>
         </template>
       </a-table>
+      <div
+        v-if="stablePaginationVisible"
+        class="session-pagination"
+      >
+        <span>{{ $t('client.totalItems', { total: stableTotal }) }}</span>
+        <a-space>
+          <a-button
+            size="small"
+            :disabled="loading || stablePageNumber <= 1"
+            @click="loadPreviousStable"
+          >
+            {{ $t('client.exportPrevPage') }}
+          </a-button>
+          <a-button
+            size="small"
+            :disabled="loading || stableNextCursor === ''"
+            @click="loadNextStable"
+          >
+            {{ $t('client.exportNextPage') }}
+          </a-button>
+        </a-space>
+      </div>
     </div>
 
     <template v-if="resource == 'user'">
       <a-divider style="margin: 12px 0;" />
-      <a-flex justify="start">
+      <a-flex
+        justify="start"
+        align="center"
+        gap="small"
+      >
+        <template v-if="isStableMode">
+          <a-tooltip :title="$t('client.runtimeUnavailable')">
+            <span :title="$t('client.runtimeUnavailable')">
+              <a-button
+                danger
+                disabled
+                :aria-label="$t('client.runtimeUnavailable')"
+              >
+                <template #icon>
+                  <AppIcon name="close-network" />
+                </template>
+                {{ $t('sessions.closeAll') }}
+              </a-button>
+            </span>
+          </a-tooltip>
+        </template>
         <a-button
+          v-else
           danger
           :loading="closing"
           :disabled="sessions.length == 0"
@@ -146,34 +195,41 @@
 
 <script lang="ts" setup>
 import HttpUtils from '@/plugins/httputil'
+import clientApi from '@/clients/api'
 import { HumanReadable } from '@/plugins/utils'
 import { i18n } from '@/locales'
-import { computed, ref, watch } from 'vue'
+import type { ClientSessionInfo, ClientSessionsPage } from '@/types/clients'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-// One live connection as api/sessions reports it, mirroring the core's
-// SessionInfo snapshot. Everything but the id and the counters is omitted by
-// the backend when empty.
-interface Session {
+// One live connection as api/sessions or clients/:id/sessions reports it.
+interface Session extends ClientSessionInfo {
   id: string
-  inbound?: string
-  user?: string
-  outbound?: string
-  network?: string
-  source?: string
-  // Verified client address from a trusted relay; equal to source for direct
-  // clients.
-  client?: string
-  // Omitted by the backend only when empty, which a live session never is.
   destination: string
-  domain?: string
-  rule?: string
   createdAt: number
   up: number
   down: number
 }
 
-const props = defineProps<{ visible: boolean, resource: string, tag: string }>()
+const SESSION_PAGE_LIMIT = 50
+const OPTIONAL_STRING_FIELDS = [
+  'inbound', 'user', 'outbound', 'network', 'source', 'client', 'domain', 'rule',
+] as const
+
+const props = defineProps<{
+  visible: boolean
+  resource: string
+  tag: string
+  // Present only for the client list's stable-ID session mode. Old entries
+  // (inbound/outbound/endpoint or callers without clientId) stay legacy.
+  clientId?: number | null
+}>()
 defineEmits(['close'])
+
+const isStableMode = computed(() => props.clientId !== undefined)
+const stableClientId = computed((): number | null => {
+  const id = props.clientId
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : null
+})
 
 const loading = ref(false)
 const closing = ref(false)
@@ -181,9 +237,78 @@ const sessions = ref(<Session[]>[])
 const autoRefresh = ref(localStorage.getItem('sessionsAutoRefresh') === 'true')
 let intervalId: ReturnType<typeof setInterval> | 0 = 0
 
+// Stable-ID mode state. Only the current page is kept; cursor strings form a
+// small history stack for previous/next, never a full all-pages cache.
+type StableState = 'idle' | 'loading' | 'ready' | 'unavailable'
+const stableState = ref<StableState>('idle')
+const stableTotal = ref(0)
+const stableNextCursor = ref('')
+const stablePageCursors = ref<Array<string | undefined>>([undefined])
+const stablePageNumber = computed(() => stablePageCursors.value.length)
+const stableUnavailable = computed(() => isStableMode.value && stableState.value === 'unavailable')
+const stablePaginationVisible = computed(() => isStableMode.value && stableState.value === 'ready')
+const showEmpty = computed(() => {
+  if (isStableMode.value) return stableState.value === 'ready' && sessions.value.length === 0
+  return !loading.value && sessions.value.length === 0
+})
+const tablePagination = computed(() => {
+  if (isStableMode.value) return false as const
+  return sessions.value.length > 10 ? { pageSize: 10, showSizeChanger: false } : false as const
+})
+
+interface StableIntent {
+  clientId: number
+  cursor?: string
+  pageCursors: Array<string | undefined>
+}
+
+let stableUnmounted = false
+let stableGeneration = 0
+let stableInFlight = false
+let stablePending: StableIntent | null = null
+let stableRequestToken = 0
+
+const stableDocumentHidden = (): boolean =>
+  typeof document !== 'undefined' && document.visibilityState === 'hidden'
+
+const isPositiveSafeInteger = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+
+// Strict response validation: exact requested clientId on the envelope and on
+// every item, decimal string session IDs preserved as strings (no Number()
+// conversion), valid display field types, and no duplicate session identities.
+const isValidStableSessionsPage = (page: unknown, expectedClientId: number): page is ClientSessionsPage => {
+  if (!page || typeof page !== 'object' || Array.isArray(page)) return false
+  const record = page as Record<string, unknown>
+  if (!isPositiveSafeInteger(record.clientId) || record.clientId !== expectedClientId) return false
+  if (!Array.isArray(record.items)) return false
+  if (typeof record.total !== 'number' || !Number.isSafeInteger(record.total) || record.total < 0) return false
+  if (record.items.length > record.total) return false
+  if (typeof record.nextCursor !== 'string') return false
+  if (typeof record.sampledAt !== 'number' || !Number.isFinite(record.sampledAt)) return false
+  const seenIds = new Set<string>()
+  for (const raw of record.items) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+    const item = raw as Record<string, unknown>
+    if (!isPositiveSafeInteger(item.clientId) || item.clientId !== expectedClientId) return false
+    if (typeof item.id !== 'string' || !/^[0-9]+$/.test(item.id)) return false
+    if (seenIds.has(item.id)) return false
+    seenIds.add(item.id)
+    if (typeof item.destination !== 'string') return false
+    if (typeof item.createdAt !== 'number' || !Number.isFinite(item.createdAt)) return false
+    if (typeof item.up !== 'number' || !Number.isFinite(item.up) || item.up < 0) return false
+    if (typeof item.down !== 'number' || !Number.isFinite(item.down) || item.down < 0) return false
+    for (const field of OPTIONAL_STRING_FIELDS) {
+      if (Object.hasOwn(item, field) && item[field] !== undefined && typeof item[field] !== 'string') return false
+    }
+  }
+  return true
+}
+
 const headers = computed(() => {
   // The resource the list was opened from is already in the subtitle, so its
-  // column is dropped and the client takes that place.
+  // column is dropped and the client takes that place. Stable-ID pages are
+  // server-paginated and are never advertised as globally sortable locally.
   const columns = [
     { title: i18n.global.t('sessions.source'), dataIndex: 'source', key: 'source' },
     { title: i18n.global.t('sessions.destination'), dataIndex: 'destination', key: 'destination' },
@@ -192,7 +317,9 @@ const headers = computed(() => {
       dataIndex: 'up',
       key: 'up',
       width: 90,
-      sorter: (a: Session, b: Session) => (a.up + a.down) - (b.up + b.down),
+      ...(isStableMode.value
+        ? {}
+        : { sorter: (a: Session, b: Session) => (a.up + a.down) - (b.up + b.down) }),
     },
   ]
   const inbound = { title: i18n.global.t('objects.inbound'), dataIndex: 'inbound', key: 'inbound' }
@@ -212,14 +339,168 @@ const headers = computed(() => {
   }
 })
 
-const loadData = async () => {
+const legacyLoadData = async () => {
   loading.value = true
   const msg = await HttpUtils.get<Session[]>('api/sessions', { resource: props.resource, tag: props.tag })
   sessions.value = msg.success ? (msg.obj ?? []) : []
   loading.value = false
 }
 
+const failStable = () => {
+  sessions.value = []
+  stableTotal.value = 0
+  stableNextCursor.value = ''
+  stablePageCursors.value = [undefined]
+  stableState.value = 'unavailable'
+  loading.value = false
+  stablePending = null
+  stopAutoRefresh()
+}
+
+const applyStablePage = (intent: StableIntent, page: ClientSessionsPage) => {
+  sessions.value = page.items as Session[]
+  stableTotal.value = page.total
+  stableNextCursor.value = page.nextCursor
+  stablePageCursors.value = intent.pageCursors
+  stableState.value = 'ready'
+  loading.value = false
+  if (autoRefresh.value && props.visible && !stableUnmounted && !stableDocumentHidden()) startAutoRefresh()
+}
+
+const isCurrentStableRequest = (token: number, generation: number, clientId: number): boolean =>
+  !stableUnmounted
+  && props.visible
+  && isStableMode.value
+  && !stableDocumentHidden()
+  && token === stableRequestToken
+  && generation === stableGeneration
+  && stableClientId.value === clientId
+
+const pumpStable = async (): Promise<void> => {
+  if (stableInFlight || !stablePending) return
+  if (stableUnmounted || !props.visible || !isStableMode.value) return
+  const intent = stablePending
+  stablePending = null
+  const clientId = stableClientId.value
+  if (clientId === null || intent.clientId !== clientId) {
+    finishStaleLoading()
+    return
+  }
+  stableInFlight = true
+  const generation = stableGeneration
+  const token = ++stableRequestToken
+  loading.value = true
+  stableState.value = 'loading'
+  try {
+    const msg = await clientApi.clientSessions(intent.clientId, {
+      limit: SESSION_PAGE_LIMIT,
+      ...(intent.cursor !== undefined ? { cursor: intent.cursor } : {}),
+    })
+    if (!isCurrentStableRequest(token, generation, intent.clientId)) return
+    if (!msg.success || !isValidStableSessionsPage(msg.obj, intent.clientId)) {
+      failStable()
+      return
+    }
+    applyStablePage(intent, msg.obj)
+  } catch {
+    if (!isCurrentStableRequest(token, generation, intent.clientId)) return
+    failStable()
+  } finally {
+    stableInFlight = false
+    if (stablePending && props.visible && isStableMode.value && !stableUnmounted && !stableDocumentHidden()) {
+      void pumpStable()
+    } else if (token === stableRequestToken) {
+      loading.value = false
+      if (isStableMode.value && stableState.value === 'loading') {
+        if (stableUnmounted || !props.visible) stableState.value = 'idle'
+        else {
+          stableState.value = 'unavailable'
+          stopAutoRefresh()
+        }
+      }
+    }
+  }
+}
+function finishStaleLoading(): void {
+  loading.value = false
+  if (isStableMode.value && stableState.value === 'loading') {
+    stableState.value = stableUnmounted || !props.visible ? 'idle' : 'unavailable'
+  }
+}
+
+const requestStableFirstPage = (clearNow: boolean): void => {
+  if (!props.visible || stableUnmounted) return
+  stableGeneration++
+  stablePending = null
+  const clientId = stableClientId.value
+  if (clientId === null) {
+    sessions.value = []
+    stableTotal.value = 0
+    stableNextCursor.value = ''
+    stablePageCursors.value = [undefined]
+    stableState.value = 'unavailable'
+    loading.value = false
+    stopAutoRefresh()
+    return
+  }
+  if (clearNow) {
+    sessions.value = []
+    stableTotal.value = 0
+    stableNextCursor.value = ''
+    stablePageCursors.value = [undefined]
+  }
+  loading.value = true
+  stableState.value = 'loading'
+  stablePending = { clientId, cursor: undefined, pageCursors: [undefined] }
+  void pumpStable()
+}
+
+const loadNextStable = (): void => {
+  if (!isStableMode.value || stableUnmounted || stableInFlight || loading.value) return
+  if (stableState.value !== 'ready' || stableNextCursor.value === '') return
+  const clientId = stableClientId.value
+  if (clientId === null) return
+  const cursor = stableNextCursor.value
+  stableGeneration++
+  stablePending = {
+    clientId,
+    cursor,
+    pageCursors: [...stablePageCursors.value, cursor],
+  }
+  loading.value = true
+  stableState.value = 'loading'
+  void pumpStable()
+}
+
+const loadPreviousStable = (): void => {
+  if (!isStableMode.value || stableUnmounted || stableInFlight || loading.value) return
+  if (stableState.value !== 'ready' || stablePageCursors.value.length <= 1) return
+  const clientId = stableClientId.value
+  if (clientId === null) return
+  const targetCursors = stablePageCursors.value.slice(0, -1)
+  const cursor = targetCursors[targetCursors.length - 1]
+  stableGeneration++
+  stablePending = {
+    clientId,
+    ...(cursor !== undefined ? { cursor } : {}),
+    pageCursors: targetCursors,
+  }
+  loading.value = true
+  stableState.value = 'loading'
+  void pumpStable()
+}
+
+const loadData = async () => {
+  if (isStableMode.value) {
+    requestStableFirstPage(false)
+    return
+  }
+  await legacyLoadData()
+}
+
 const closeSessions = async () => {
+  // Stable-ID mode never falls back to the name-based close endpoint.
+  if (isStableMode.value) return
   closing.value = true
   const msg = await HttpUtils.post('api/closeSessions', { u: props.tag })
   // Empty the list now rather than waiting for the next poll, so it matches
@@ -237,8 +518,21 @@ const duration = (createdAt: number) => {
   return i18n.global.n(Math.floor(seconds / 3600)) + i18n.global.t('date.h')
 }
 
+const autoRefreshTick = () => {
+  if (!props.visible || stableUnmounted) return
+  if (!isStableMode.value) {
+    void legacyLoadData()
+    return
+  }
+  if (stableDocumentHidden() || stableState.value !== 'ready') return
+  // Deep pages are never auto-refreshed by cursor (no drift/jump back to page 1).
+  if (stablePageCursors.value.length !== 1) return
+  if (stableInFlight || loading.value) return
+  requestStableFirstPage(false)
+}
+
 const startAutoRefresh = () => {
-  if (!intervalId) intervalId = setInterval(() => { loadData() }, 5000)
+  if (!intervalId) intervalId = setInterval(autoRefreshTick, 5000)
 }
 const stopAutoRefresh = () => {
   if (intervalId) {
@@ -247,13 +541,64 @@ const stopAutoRefresh = () => {
   }
 }
 
-watch(() => props.visible, (v) => {
-  if (v) {
-    loadData()
-    if (autoRefresh.value) startAutoRefresh()
-  } else {
-    sessions.value = []
+const openStable = () => {
+  stableGeneration++
+  stablePending = null
+  stopAutoRefresh()
+  sessions.value = []
+  stableTotal.value = 0
+  stableNextCursor.value = ''
+  stablePageCursors.value = [undefined]
+  stableState.value = 'idle'
+  loading.value = false
+  requestStableFirstPage(true)
+  if (autoRefresh.value) startAutoRefresh()
+}
+
+const closeStable = () => {
+  stableGeneration++
+  stablePending = null
+  stopAutoRefresh()
+  sessions.value = []
+  stableTotal.value = 0
+  stableNextCursor.value = ''
+  stablePageCursors.value = [undefined]
+  stableState.value = 'idle'
+  loading.value = false
+}
+
+const openLegacy = () => {
+  void legacyLoadData()
+  if (autoRefresh.value) startAutoRefresh()
+}
+
+const closeLegacy = () => {
+  sessions.value = []
+  stopAutoRefresh()
+}
+
+const onDocumentVisibilityChange = () => {
+  if (stableUnmounted || !isStableMode.value) return
+  if (stableDocumentHidden()) {
     stopAutoRefresh()
+    stableGeneration++
+    stablePending = null
+  } else if (props.visible) {
+    if (autoRefresh.value && stableState.value === 'ready' && stablePageCursors.value.length === 1) {
+      startAutoRefresh()
+    }
+  }
+}
+
+watch([() => props.visible, () => props.clientId], ([visible, clientId], [prevVisible, prevClientId]) => {
+  if (isStableMode.value) {
+    if (visible && (!prevVisible || clientId !== prevClientId)) openStable()
+    else if (!visible && prevVisible) closeStable()
+    return
+  }
+  if (visible !== prevVisible) {
+    if (visible) openLegacy()
+    else closeLegacy()
   }
 })
 
@@ -261,6 +606,18 @@ watch(autoRefresh, (v) => {
   localStorage.setItem('sessionsAutoRefresh', v ? 'true' : 'false')
   if (v && props.visible) startAutoRefresh()
   else stopAutoRefresh()
+})
+
+onMounted(() => {
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onDocumentVisibilityChange)
+})
+
+onBeforeUnmount(() => {
+  stableUnmounted = true
+  stableGeneration++
+  stablePending = null
+  if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onDocumentVisibilityChange)
+  stopAutoRefresh()
 })
 </script>
 
@@ -291,5 +648,14 @@ watch(autoRefresh, (v) => {
   font-size: 11px;
   line-height: 1.2;
   opacity: 0.65;
+}
+.session-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  color: rgba(0, 0, 0, 0.65);
+  font-size: 12px;
 }
 </style>

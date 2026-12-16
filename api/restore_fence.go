@@ -3,7 +3,6 @@ package api
 import (
 	"net/http"
 	"strings"
-	"sync"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/logger"
@@ -13,8 +12,6 @@ import (
 )
 
 const (
-	databaseSwitchBusyMessage = "another database operation is in progress"
-
 	restoreOutcomeUncertainMessage      = "database restore outcome is uncertain: the database may have been changed; manual verification is required before retrying or resuming API operations (do not retry)"
 	importOutcomeUncertainMessage       = "database import outcome is uncertain: the database may have been exchanged; manual verification is required before retrying or resuming API operations (do not retry)"
 	restoreRestartFailedMessage         = "database was restored, but the panel restart could not be scheduled; manual verification and a manual panel restart are required (do not retry the restore)"
@@ -33,105 +30,43 @@ var ensureSubscriptionShortCodesAfterImport = service.EnsureSubscriptionShortCod
 // error path; production always calls database.ImportDB.
 var importDatabaseFile = database.ImportDB
 
-// databaseSwitchFenceState is the minimal in-process API request fence shared
-// by the /api and /apiv2 route groups. Normal requests hold a shared slot from
-// before auth/principal parsing until the handler returns. The two live
-// database replacement actions (restoreConfirm and raw importdb) require an
-// exclusive slot: they fail non-blocking while any normal request is in flight,
-// reject new requests while switching, and never wait or queue an old request
-// across a database exchange. After an uncertain/committed-failure outcome the
-// fence stays blocked until manual verification (or process restart); there is
-// deliberately no automatic re-enable path.
-type databaseSwitchFenceState struct {
-	mu             sync.Mutex
-	active         int
-	switching      bool
-	blocked        bool
-	blockedMessage string
-}
-
-var databaseSwitchFence = &databaseSwitchFenceState{}
-
-func (f *databaseSwitchFenceState) tryEnterNormal() (bool, string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.blocked {
-		return false, f.blockedMessage
-	}
-	if f.switching {
-		return false, databaseSwitchBusyMessage
-	}
-	f.active++
-	return true, ""
-}
-
-func (f *databaseSwitchFenceState) endNormal() {
-	f.mu.Lock()
-	if f.active > 0 {
-		f.active--
-	}
-	f.mu.Unlock()
-}
-
-func (f *databaseSwitchFenceState) tryEnterSwitch() (bool, string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.blocked {
-		return false, f.blockedMessage
-	}
-	if f.switching || f.active > 0 {
-		return false, databaseSwitchBusyMessage
-	}
-	f.switching = true
-	return true, ""
-}
-
-func (f *databaseSwitchFenceState) endSwitch() {
-	f.mu.Lock()
-	f.switching = false
-	f.mu.Unlock()
-}
-
-func (f *databaseSwitchFenceState) block(message string) {
-	f.mu.Lock()
-	f.blocked = true
-	if message != "" {
-		f.blockedMessage = message
-	}
-	f.mu.Unlock()
-}
+// The /api and /apiv2 route groups reuse service.DatabaseSwitchFence so
+// subscription routes observe the same read/write admission. Normal requests
+// hold a shared slot from before auth/principal parsing until the handler
+// returns. The two live database replacement actions (restoreConfirm and raw
+// importdb) require the exclusive slot: they fail non-blocking while any
+// normal request is in flight, reject new requests while switching, and never
+// wait or queue an old request across a database exchange. After an
+// uncertain/committed-failure outcome the fence stays blocked until manual
+// verification (or process restart); there is deliberately no automatic
+// re-enable path.
 
 // resetDatabaseSwitchFenceForTest clears process-local test state only. It is
 // never called by production request paths; production recovery is an explicit
 // operator verification/restart, not an API call.
 func resetDatabaseSwitchFenceForTest() {
-	databaseSwitchFence.mu.Lock()
-	databaseSwitchFence.active = 0
-	databaseSwitchFence.switching = false
-	databaseSwitchFence.blocked = false
-	databaseSwitchFence.blockedMessage = ""
-	databaseSwitchFence.mu.Unlock()
+	service.DatabaseSwitchFence.ResetForTest()
 }
 
 func databaseSwitchFenceMiddleware(basePath string) gin.HandlerFunc {
 	switchRoute := strings.TrimSuffix(basePath, "/") + "/:postAction"
 	return func(c *gin.Context) {
 		if isDatabaseSwitchRequest(c, switchRoute) {
-			ok, reason := databaseSwitchFence.tryEnterSwitch()
+			ok, reason := service.DatabaseSwitchFence.TryEnterSwitch()
 			if !ok {
 				c.AbortWithStatusJSON(http.StatusOK, Msg{Success: false, Msg: reason})
 				return
 			}
-			defer databaseSwitchFence.endSwitch()
+			defer service.DatabaseSwitchFence.EndSwitch()
 			c.Next()
 			return
 		}
-		ok, reason := databaseSwitchFence.tryEnterNormal()
+		ok, reason := service.DatabaseSwitchFence.TryEnterNormal()
 		if !ok {
 			c.AbortWithStatusJSON(http.StatusOK, Msg{Success: false, Msg: reason})
 			return
 		}
-		defer databaseSwitchFence.endNormal()
+		defer service.DatabaseSwitchFence.EndNormal()
 		c.Next()
 	}
 }
@@ -154,13 +89,18 @@ func isDatabaseSwitchRequest(c *gin.Context, switchRoute string) bool {
 }
 
 func invalidateAfterDatabaseSwitch() {
+	// This runs inside the exclusive switch section after the live database
+	// was replaced (or may have been replaced). Advancing the generation makes
+	// every cron task bound to the previous database reject before touching the
+	// new one, even though SIGHUP restarts the app asynchronously.
+	service.DatabaseSwitchFence.InvalidateGeneration()
 	service.InvalidateClientSelections()
 	clearPendingRestores()
 	service.InvalidateMigrationPreviewsAfterDatabaseSwitch()
 }
 
 func quarantineDatabaseSwitchAfterCleanup(message string) {
-	databaseSwitchFence.block(message)
+	service.DatabaseSwitchFence.Block(message)
 	logger.Warning("database switch outcome requires manual verification; API requests quarantined")
 }
 
