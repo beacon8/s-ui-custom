@@ -201,6 +201,54 @@ func snapshotStatsProtectedRows(t *testing.T, raw *gorm.DB) []string {
 	return out
 }
 
+func createRawCustomStatsDB(t *testing.T, tableDDL string, inserts ...string) (string, string) {
+	t.Helper()
+	_, path := statsSQLiteEnv(t)
+	raw := openRawStatsSQLite(t, path)
+	if err := raw.Exec(tableDDL).Error; err != nil {
+		t.Fatalf("create custom stats table: %v", err)
+	}
+	for _, stmt := range inserts {
+		if err := raw.Exec(stmt).Error; err != nil {
+			t.Fatalf("insert custom stats row %q: %v", stmt, err)
+		}
+	}
+	closeGormTest(raw)
+	return filepath.Dir(path), path
+}
+
+func snapshotUserSchemaObjects(t *testing.T, raw *gorm.DB) []string {
+	t.Helper()
+	var rows []struct{ V string }
+	if err := raw.Raw(`SELECT type||'|'||name||'|'||tbl_name||'|'||COALESCE(sql,'') AS v FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`).Scan(&rows).Error; err != nil {
+		t.Fatalf("snapshot sqlite schema: %v", err)
+	}
+	out := make([]string, len(rows))
+	for i := range rows {
+		out[i] = rows[i].V
+	}
+	return out
+}
+
+func assertIndexKeyCollationsBinary(t *testing.T, raw *gorm.DB, indexName string) {
+	t.Helper()
+	var rows []struct {
+		Name string
+		Coll string
+	}
+	if err := raw.Raw(`SELECT name, coll FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno`, indexName).Scan(&rows).Error; err != nil {
+		t.Fatalf("index_xinfo %s: %v", indexName, err)
+	}
+	if len(rows) != 4 {
+		t.Fatalf("index %s key columns = %+v", indexName, rows)
+	}
+	for _, row := range rows {
+		if !strings.EqualFold(row.Coll, "BINARY") {
+			t.Fatalf("index %s column %s collation=%q, want BINARY", indexName, row.Name, row.Coll)
+		}
+	}
+}
+
 func TestStatsStartupSkipsFullDedupAfterMigrationAndOnValidIndex(t *testing.T) {
 	_, path := prepareStatsMigrationDB(t)
 	raw := openRawStatsSQLite(t, path)
@@ -951,4 +999,374 @@ func TestStatsStartupScaleMetrics(t *testing.T) {
 		t.Logf("PG-VALID measured_ms cold=%d warm1=%d warm2=%d sqlite_stats_sql_calls=0", durations[0].Milliseconds(), durations[1].Milliseconds(), durations[2].Milliseconds())
 		closeGlobalIfOpen()
 	})
+}
+
+func TestStatsMigrationRejectsDangerousColumnCollations(t *testing.T) {
+	cases := []struct {
+		name      string
+		ddl       string
+		inserts   []string
+		wantTerms []string
+	}{
+		{
+			name: "tag-nocase",
+			ddl:  "CREATE TABLE stats (id INTEGER PRIMARY KEY AUTOINCREMENT, resource TEXT, tag TEXT COLLATE NOCASE, date_time INTEGER, direction NUMERIC, traffic INTEGER)",
+			inserts: []string{
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (1,'user','Alice',100,1,20)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (2,'user','Alice',100,1,30)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (3,'user','alice',100,1,40)",
+			},
+			wantTerms: []string{"collation", "nocase"},
+		},
+		{
+			name: "resource-nocase",
+			ddl:  "CREATE TABLE stats (id INTEGER PRIMARY KEY AUTOINCREMENT, resource TEXT COLLATE NOCASE, tag TEXT, date_time INTEGER, direction NUMERIC, traffic INTEGER)",
+			inserts: []string{
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (1,'user','Alice',100,1,20)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (2,'User','Alice',100,1,30)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (3,'USER','Alice',100,1,40)",
+			},
+			wantTerms: []string{"collation", "nocase"},
+		},
+		{
+			name: "tag-rtrim",
+			ddl:  "CREATE TABLE stats (id INTEGER PRIMARY KEY AUTOINCREMENT, resource TEXT, tag TEXT COLLATE RTRIM, date_time INTEGER, direction NUMERIC, traffic INTEGER)",
+			inserts: []string{
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (1,'user','Alice',100,1,20)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (2,'user','Alice ',100,1,30)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (3,'user','Alice  ',100,1,40)",
+			},
+			wantTerms: []string{"collation", "rtrim"},
+		},
+		{
+			name: "resource-rtrim",
+			ddl:  "CREATE TABLE stats (id INTEGER PRIMARY KEY AUTOINCREMENT, resource TEXT COLLATE RTRIM, tag TEXT, date_time INTEGER, direction NUMERIC, traffic INTEGER)",
+			inserts: []string{
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (1,'user','Alice',100,1,20)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (2,'user ','Alice',100,1,30)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (3,'user  ','Alice',100,1,40)",
+			},
+			wantTerms: []string{"collation", "rtrim"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, path := createRawCustomStatsDB(t, tc.ddl, tc.inserts...)
+			raw := openRawStatsSQLite(t, path)
+			beforeRows := statsRowsSnapshot(t, raw)
+			beforeSchema := snapshotUserSchemaObjects(t, raw)
+			closeGormTest(raw)
+			queries, err := captureInitDBQueries(t, path)
+			if err == nil {
+				t.Fatalf("%s dangerous collation was accepted; queries=%v", tc.name, queries)
+			}
+			lowerErr := strings.ToLower(err.Error())
+			for _, term := range tc.wantTerms {
+				if !strings.Contains(lowerErr, term) {
+					t.Fatalf("%s error = %v, want term %q", tc.name, err, term)
+				}
+			}
+			for _, query := range queries {
+				lower := strings.ToLower(query)
+				if strings.Contains(lower, "delete from stats") || strings.Contains(lower, "insert into stats") {
+					t.Fatalf("%s rewrote stats before rejecting collation: %v", tc.name, queries)
+				}
+			}
+			raw = openRawStatsSQLite(t, path)
+			if got := statsRowsSnapshot(t, raw); strings.Join(got, "\n") != strings.Join(beforeRows, "\n") {
+				t.Fatalf("%s changed rows:\nbefore=%v\nafter=%v", tc.name, beforeRows, got)
+			}
+			if got := snapshotUserSchemaObjects(t, raw); strings.Join(got, "\n") != strings.Join(beforeSchema, "\n") {
+				t.Fatalf("%s changed user schema:\nbefore=%v\nafter=%v", tc.name, beforeSchema, got)
+			}
+			closeGormTest(raw)
+		})
+	}
+
+	t.Run("binary-control-and-future-upsert", func(t *testing.T) {
+		ddl := "CREATE TABLE stats (id INTEGER PRIMARY KEY AUTOINCREMENT, resource TEXT, tag TEXT, date_time INTEGER, direction NUMERIC, traffic INTEGER)"
+		_, path := createRawCustomStatsDB(t, ddl,
+			"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (1,'user','Alice',100,1,20)",
+			"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (2,'user','Alice',100,1,30)",
+			"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (3,'user','alice',100,1,40)",
+		)
+		if _, err := captureInitDBQueries(t, path); err != nil {
+			t.Fatalf("normal BINARY old stats migration: %v", err)
+		}
+		raw := openRawStatsSQLite(t, path)
+		assertStatsIndexValid(t, raw)
+		assertIndexKeyCollationsBinary(t, raw, "idx_stats_bucket")
+		if got := statsRowsSnapshot(t, raw); strings.Join(got, "\n") != strings.Join([]string{
+			"1|'user'|'Alice'|100|1|50",
+			"3|'user'|'alice'|100|1|40",
+		}, "\n") {
+			t.Fatalf("BINARY migration rows = %v", got)
+		}
+		if err := raw.Exec(`INSERT INTO stats (resource,tag,date_time,direction,traffic) VALUES ('user','alice',100,1,7)
+			ON CONFLICT(resource,tag,date_time,direction) DO UPDATE SET traffic=stats.traffic+excluded.traffic`).Error; err != nil {
+			t.Fatalf("future BINARY upsert failed: %v", err)
+		}
+		if got := statsRowsSnapshot(t, raw); strings.Join(got, "\n") != strings.Join([]string{
+			"1|'user'|'Alice'|100|1|50",
+			"3|'user'|'alice'|100|1|47",
+		}, "\n") {
+			t.Fatalf("future BINARY upsert mixed case buckets: %v", got)
+		}
+		closeGormTest(raw)
+	})
+}
+
+func TestStatsMigrationIdentifierConflictsCaseInsensitive(t *testing.T) {
+	t.Run("uppercase-fake-same-name-on-stats", func(t *testing.T) {
+		_, path := prepareStatsMigrationDB(t)
+		raw := openRawStatsSQLite(t, path)
+		if err := raw.Exec("DROP INDEX idx_stats_bucket").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Exec("DELETE FROM stats").Error; err != nil {
+			t.Fatal(err)
+		}
+		insertStatsRaw(t, raw,
+			model.Stats{Id: 1, Resource: "user", Tag: "Alice", DateTime: 100, Direction: true, Traffic: 20},
+			model.Stats{Id: 2, Resource: "user", Tag: "Alice", DateTime: 100, Direction: true, Traffic: 30},
+			model.Stats{Id: 3, Resource: "user", Tag: "alice", DateTime: 100, Direction: true, Traffic: 40},
+		)
+		if err := raw.Exec("CREATE INDEX IDX_STATS_BUCKET ON stats(tag)").Error; err != nil {
+			t.Fatal(err)
+		}
+		beforeRows := statsRowsSnapshot(t, raw)
+		beforeSchema := snapshotUserSchemaObjects(t, raw)
+		closeGormTest(raw)
+		queries, err := captureInitDBQueries(t, path)
+		if err == nil || !strings.Contains(err.Error(), "stats migration") {
+			t.Fatalf("uppercase fake index InitDB err=%v queries=%v", err, queries)
+		}
+		for _, query := range queries {
+			lower := strings.ToLower(query)
+			if strings.Contains(lower, "delete from stats") || strings.Contains(lower, "insert into stats") {
+				t.Fatalf("uppercase fake index rewrote stats before error: %v", queries)
+			}
+		}
+		raw = openRawStatsSQLite(t, path)
+		if got := statsRowsSnapshot(t, raw); strings.Join(got, "\n") != strings.Join(beforeRows, "\n") {
+			t.Fatalf("uppercase fake index changed rows:\nbefore=%v\nafter=%v", beforeRows, got)
+		}
+		if got := snapshotUserSchemaObjects(t, raw); strings.Join(got, "\n") != strings.Join(beforeSchema, "\n") {
+			t.Fatalf("uppercase fake index changed schema:\nbefore=%v\nafter=%v", beforeSchema, got)
+		}
+		if err := raw.Exec("DROP INDEX IDX_STATS_BUCKET").Error; err != nil {
+			t.Fatal(err)
+		}
+		closeGormTest(raw)
+		if _, err := captureInitDBQueries(t, path); err != nil {
+			t.Fatalf("retry after dropping uppercase fake index: %v", err)
+		}
+		raw = openRawStatsSQLite(t, path)
+		assertStatsIndexValid(t, raw)
+		if got := statsRowsSnapshot(t, raw); strings.Join(got, "\n") != strings.Join([]string{
+			"1|'user'|'Alice'|100|1|50",
+			"3|'user'|'alice'|100|1|40",
+		}, "\n") {
+			t.Fatalf("retry rows = %v", got)
+		}
+		closeGormTest(raw)
+	})
+
+	t.Run("uppercase-other-table-conflict-with-equivalent-index", func(t *testing.T) {
+		_, path := prepareStatsMigrationDB(t)
+		raw := openRawStatsSQLite(t, path)
+		if err := raw.Exec("DROP INDEX idx_stats_bucket").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Exec("DELETE FROM stats").Error; err != nil {
+			t.Fatal(err)
+		}
+		insertStatsRaw(t, raw,
+			model.Stats{Id: 1, Resource: "user", Tag: "Alice", DateTime: 100, Direction: true, Traffic: 20},
+			model.Stats{Id: 3, Resource: "user", Tag: "alice", DateTime: 100, Direction: true, Traffic: 40},
+		)
+		if err := raw.Exec("CREATE UNIQUE INDEX custom_stats_bucket ON stats(resource, tag, date_time, direction)").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Exec("CREATE TABLE other_table (id INTEGER PRIMARY KEY)").Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Exec("CREATE UNIQUE INDEX IDX_STATS_BUCKET ON other_table(id)").Error; err != nil {
+			t.Fatal(err)
+		}
+		beforeRows := statsRowsSnapshot(t, raw)
+		beforeSchema := snapshotUserSchemaObjects(t, raw)
+		closeGormTest(raw)
+		_, err := captureInitDBQueries(t, path)
+		if err == nil || !strings.Contains(err.Error(), "stats migration") {
+			t.Fatalf("uppercase other-table conflict err=%v", err)
+		}
+		raw = openRawStatsSQLite(t, path)
+		if got := statsRowsSnapshot(t, raw); strings.Join(got, "\n") != strings.Join(beforeRows, "\n") {
+			t.Fatalf("uppercase other-table conflict changed rows")
+		}
+		if got := snapshotUserSchemaObjects(t, raw); strings.Join(got, "\n") != strings.Join(beforeSchema, "\n") {
+			t.Fatalf("uppercase other-table conflict changed schema:\nbefore=%v\nafter=%v", beforeSchema, got)
+		}
+		closeGormTest(raw)
+	})
+
+	t.Run("case-variant-stats-table-name", func(t *testing.T) {
+		ddl := `CREATE TABLE "Stats" (id INTEGER PRIMARY KEY AUTOINCREMENT, resource TEXT, tag TEXT, date_time INTEGER, direction NUMERIC, traffic INTEGER)`
+		_, path := createRawCustomStatsDB(t, ddl,
+			"INSERT INTO Stats (id,resource,tag,date_time,direction,traffic) VALUES (1,'user','Alice',100,1,20)",
+			"INSERT INTO Stats (id,resource,tag,date_time,direction,traffic) VALUES (2,'user','Alice',100,1,30)",
+			"INSERT INTO Stats (id,resource,tag,date_time,direction,traffic) VALUES (3,'user','alice',100,1,40)",
+		)
+		raw := openRawStatsSQLite(t, path)
+		beforeRows := statsRowsSnapshot(t, raw)
+		beforeSchema := snapshotUserSchemaObjects(t, raw)
+		closeGormTest(raw)
+		_, err := captureInitDBQueries(t, path)
+		if err == nil || !strings.Contains(err.Error(), "stats migration") {
+			t.Fatalf("case-variant stats table InitDB err=%v", err)
+		}
+		raw = openRawStatsSQLite(t, path)
+		if got := statsRowsSnapshot(t, raw); strings.Join(got, "\n") != strings.Join(beforeRows, "\n") {
+			t.Fatalf("case-variant stats table changed rows")
+		}
+		if got := snapshotUserSchemaObjects(t, raw); strings.Join(got, "\n") != strings.Join(beforeSchema, "\n") {
+			t.Fatalf("case-variant stats table changed schema:\nbefore=%v\nafter=%v", beforeSchema, got)
+		}
+		closeGormTest(raw)
+	})
+}
+
+func TestStatsMigrationRejectsNonRowidAndGeneratedColumns(t *testing.T) {
+	cases := []struct {
+		name     string
+		ddl      string
+		inserts  []string
+		wantTerm string
+	}{
+		{
+			name: "int-declared-type-not-integer",
+			ddl:  "CREATE TABLE stats (id INT PRIMARY KEY, resource TEXT, tag TEXT, date_time INTEGER, direction NUMERIC, traffic INTEGER)",
+			inserts: []string{
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (1,'user','dup',100,1,20)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (2,'user','dup',100,1,30)",
+			},
+			wantTerm: "integer primary key",
+		},
+		{
+			name: "composite-primary-key",
+			ddl:  "CREATE TABLE stats (id INTEGER, resource TEXT, tag TEXT, date_time INTEGER, direction NUMERIC, traffic INTEGER, PRIMARY KEY(id, tag))",
+			inserts: []string{
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (1,'user','dup',100,1,20)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (2,'user','dup',100,1,30)",
+			},
+			wantTerm: "integer primary key",
+		},
+		{
+			name: "generated-hidden-column",
+			ddl:  "CREATE TABLE stats (id INTEGER PRIMARY KEY AUTOINCREMENT, resource TEXT, tag TEXT, date_time INTEGER, direction NUMERIC, traffic INTEGER, gen TEXT GENERATED ALWAYS AS (tag || 'x') VIRTUAL)",
+			inserts: []string{
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (1,'user','dup',100,1,20)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (2,'user','dup',100,1,30)",
+			},
+			wantTerm: "generated",
+		},
+		{
+			name: "without-rowid",
+			ddl:  "CREATE TABLE stats (id INTEGER PRIMARY KEY, resource TEXT, tag TEXT, date_time INTEGER, direction NUMERIC, traffic INTEGER) WITHOUT ROWID",
+			inserts: []string{
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (1,'user','dup',100,1,20)",
+				"INSERT INTO stats (id,resource,tag,date_time,direction,traffic) VALUES (2,'user','dup',100,1,30)",
+			},
+			wantTerm: "rowid",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, path := createRawCustomStatsDB(t, tc.ddl, tc.inserts...)
+			raw := openRawStatsSQLite(t, path)
+			beforeRows := statsRowsSnapshot(t, raw)
+			beforeSchema := snapshotUserSchemaObjects(t, raw)
+			closeGormTest(raw)
+			queries, err := captureInitDBQueries(t, path)
+			if err == nil {
+				t.Fatalf("%s was accepted; queries=%v", tc.name, queries)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), tc.wantTerm) {
+				t.Fatalf("%s error=%v, want term %q", tc.name, err, tc.wantTerm)
+			}
+			for _, query := range queries {
+				lower := strings.ToLower(query)
+				if strings.Contains(lower, "delete from stats") || strings.Contains(lower, "insert into stats") {
+					t.Fatalf("%s rewrote stats before rejecting structure: %v", tc.name, queries)
+				}
+			}
+			raw = openRawStatsSQLite(t, path)
+			if got := statsRowsSnapshot(t, raw); strings.Join(got, "\n") != strings.Join(beforeRows, "\n") {
+				t.Fatalf("%s changed rows:\nbefore=%v\nafter=%v", tc.name, beforeRows, got)
+			}
+			if got := snapshotUserSchemaObjects(t, raw); strings.Join(got, "\n") != strings.Join(beforeSchema, "\n") {
+				t.Fatalf("%s changed schema:\nbefore=%v\nafter=%v", tc.name, beforeSchema, got)
+			}
+			closeGormTest(raw)
+		})
+	}
+}
+
+func TestStatsMigrationAtomicIndexFailureRollsBack(t *testing.T) {
+	_, path := prepareStatsMigrationDB(t)
+	raw := openRawStatsSQLite(t, path)
+	if err := raw.Exec("DROP INDEX idx_stats_bucket").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Exec("DELETE FROM stats").Error; err != nil {
+		t.Fatal(err)
+	}
+	insertStatsRaw(t, raw,
+		model.Stats{Id: 10, Resource: "user", Tag: "tx", DateTime: 1, Direction: true, Traffic: 5},
+		model.Stats{Id: 20, Resource: "user", Tag: "tx", DateTime: 1, Direction: true, Traffic: 7},
+	)
+	if err := raw.Exec(`CREATE TRIGGER duplicate_on_insert AFTER INSERT ON stats WHEN NEW.tag='tx'
+		BEGIN INSERT INTO stats(id,resource,tag,date_time,direction,traffic) VALUES(999,'user','tx',1,1,99); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	beforeRows := statsRowsSnapshot(t, raw)
+	var seqBefore int64
+	raw.Raw("SELECT seq FROM sqlite_sequence WHERE name='stats'").Scan(&seqBefore)
+	beforeSchema := snapshotUserSchemaObjects(t, raw)
+	closeGormTest(raw)
+	queries, err := captureInitDBQueries(t, path)
+	if err == nil {
+		t.Fatalf("duplicate-trigger index creation unexpectedly succeeded; queries=%v", queries)
+	}
+	raw = openRawStatsSQLite(t, path)
+	if got := statsRowsSnapshot(t, raw); strings.Join(got, "\n") != strings.Join(beforeRows, "\n") {
+		t.Fatalf("failed atomic migration did not roll back rows:\nbefore=%v\nafter=%v", beforeRows, got)
+	}
+	var seqAfter int64
+	raw.Raw("SELECT seq FROM sqlite_sequence WHERE name='stats'").Scan(&seqAfter)
+	if seqAfter != seqBefore {
+		t.Fatalf("failed atomic migration changed sequence: before=%d after=%d", seqBefore, seqAfter)
+	}
+	if got := snapshotUserSchemaObjects(t, raw); strings.Join(got, "\n") != strings.Join(beforeSchema, "\n") {
+		t.Fatalf("failed atomic migration changed user schema:\nbefore=%v\nafter=%v", beforeSchema, got)
+	}
+	var indexCount int
+	raw.Raw("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND lower(name)='idx_stats_bucket'").Scan(&indexCount)
+	if indexCount != 0 {
+		t.Fatal("failed atomic migration left stats index behind")
+	}
+	if err := raw.Exec("DROP TRIGGER duplicate_on_insert").Error; err != nil {
+		t.Fatal(err)
+	}
+	closeGormTest(raw)
+	if _, err := captureInitDBQueries(t, path); err != nil {
+		t.Fatalf("retry after dropping duplicate trigger: %v", err)
+	}
+	raw = openRawStatsSQLite(t, path)
+	assertStatsIndexValid(t, raw)
+	if got := rawStatsBuckets(t, raw); got["user|tx|1|true"].ID != 10 || got["user|tx|1|true"].Traffic != 12 {
+		t.Fatalf("retry atomic migration result = %+v", got)
+	}
+	closeGormTest(raw)
 }
