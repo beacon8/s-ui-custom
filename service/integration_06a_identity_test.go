@@ -412,7 +412,7 @@ func TestIntegrationV306AIdentityBatchAccounting(t *testing.T) {
 			"alice": uint64(alice.Id),
 			"bob":   uint64(bob.Id),
 		})
-		if err := server.Start(cfgBytes); err != nil {
+		if err := server.StartWithInboundOrigins(cfgBytes, nil, nil); err != nil {
 			t.Fatalf("start VLESS loopback server: %v", err)
 		}
 		t.Cleanup(func() {
@@ -749,10 +749,11 @@ func TestIntegrationV306ALegacySaveStatsIndependentTracker(t *testing.T) {
 		client := iv306aCreateVLESSClient(t, db, "legacy-save", uuidLegacy, inbound.Id)
 
 		cfgBytes, _ := iv306aEffectiveConfig(t)
+		origins := iv306aUsageOrigins(t, db)
 		prevCore := corePtr
 		legacyServer := core.NewCore()
 		legacyServer.SetClientIdentities(map[string]uint64{"legacy-save": uint64(client.Id)})
-		if err := legacyServer.Start(cfgBytes); err != nil {
+		if err := legacyServer.StartWithInboundOrigins(cfgBytes, nil, origins); err != nil {
 			t.Fatalf("start independent legacy tracker core: %v", err)
 		}
 		statsMu.Lock()

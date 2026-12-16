@@ -30,7 +30,8 @@ func TestTrafficAccountingRestoreBackupConfirmedRejectsStaleLedgerBothBackends(t
 		instance := "restore-ledger-instance"
 		batch1 := core.TrafficBatch{
 			Instance: instance, ID: 9501, SampledAt: 1700000000000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 5, Down: 6}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 5, Down: 6}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 5, Down: 6}}},
 		}
 		entry1 := persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 9501, EnableTraffic: false, BucketSeconds: 60,
@@ -69,7 +70,8 @@ func TestTrafficAccountingRestoreBackupConfirmedRejectsStaleLedgerBothBackends(t
 		// Submit newer batch2 after the backup (DB + ledger move to 12/14).
 		batch2 := core.TrafficBatch{
 			Instance: instance, ID: 9502, SampledAt: 1700000001000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 7, Down: 8}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 7, Down: 8}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 7, Down: 8}}},
 		}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 9502, EnableTraffic: false, BucketSeconds: 60,
@@ -86,7 +88,8 @@ func TestTrafficAccountingRestoreBackupConfirmedRejectsStaleLedgerBothBackends(t
 		// still describe batch2/batch3.
 		batch3 := core.TrafficBatch{
 			Instance: instance, ID: 9503, SampledAt: 1700000002000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 9, Down: 10}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 9, Down: 10}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 9, Down: 10}}},
 		}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 9503, EnableTraffic: false, BucketSeconds: 60,

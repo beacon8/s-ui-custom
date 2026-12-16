@@ -39,10 +39,11 @@ func TestTrafficAccountingHistoryPartialBucketAndRepeatedUpdateBothBackends(t *t
 		const sampledAt = int64(1700000000123)
 		batch1 := core.TrafficBatch{
 			Instance: instance, ID: 9601, SampledAt: sampledAt,
-			Inbound:   []core.TagTraffic{{Tag: "hist-in", Up: 10, Down: 20}},
-			Outbound:  []core.TagTraffic{{Tag: "hist-out-a", Up: 10, Down: 20}},
-			Users:     []core.UserTrafficDelta{{ClientID: uint64(cA.Id), Name: cA.Name, Up: 10, Down: 20}},
-			Unmanaged: []core.TagTraffic{{Tag: "hist-unmanaged-1", Up: 1, Down: 2}},
+			Inbound:     []core.TagTraffic{{Tag: "hist-in", Up: 10, Down: 20}},
+			Outbound:    []core.TagTraffic{{Tag: "hist-out-a", Up: 10, Down: 20}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(cA.Id), Name: cA.Name, Up: 10, Down: 20}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(cA.Id), Name: cA.Name, Up: 10, Down: 20}}},
+			Unmanaged:   []core.TagTraffic{{Tag: "hist-unmanaged-1", Up: 1, Down: 2}},
 		}
 		entry1 := persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 9601, EnableTraffic: true, BucketSeconds: 60,
@@ -62,6 +63,10 @@ func TestTrafficAccountingHistoryPartialBucketAndRepeatedUpdateBothBackends(t *t
 				{ClientID: uint64(cA.Id), Name: cA.Name, Up: 5, Down: 6},
 				{ClientID: uint64(cB.Id), Name: cB.Name, Up: 7, Down: 8},
 			},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{
+				{ClientID: uint64(cA.Id), Name: cA.Name, Up: 5, Down: 6},
+				{ClientID: uint64(cB.Id), Name: cB.Name, Up: 7, Down: 8},
+			}},
 			Unmanaged: []core.TagTraffic{{Tag: "hist-unmanaged-2", Up: 3, Down: 4}},
 		}
 		entry2 := persistSyntheticEntry(t, acc, trafficSpoolEntry{
@@ -82,6 +87,10 @@ func TestTrafficAccountingHistoryPartialBucketAndRepeatedUpdateBothBackends(t *t
 				{ClientID: uint64(cA.Id), Name: cA.Name, Up: 2, Down: 2},
 				{ClientID: uint64(cB.Id), Name: cB.Name, Up: 3, Down: 3},
 			},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{
+				{ClientID: uint64(cA.Id), Name: cA.Name, Up: 2, Down: 2},
+				{ClientID: uint64(cB.Id), Name: cB.Name, Up: 3, Down: 3},
+			}},
 			Unmanaged: []core.TagTraffic{{Tag: "hist-unmanaged-1", Up: 1, Down: 1}, {Tag: "hist-unmanaged-2", Up: 2, Down: 2}},
 		}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{

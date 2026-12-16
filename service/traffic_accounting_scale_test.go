@@ -173,13 +173,14 @@ func runTrafficAccountingScaleScenario(t *testing.T, n int) trafficScaleMetrics 
 	batchID := uint64(8000)
 	instance := fmt.Sprintf("scale-%s-%d", backend, n)
 	batch := core.TrafficBatch{
-		Instance:  instance,
-		ID:        batchID,
-		SampledAt: 1700000000123,
-		Inbound:   []core.TagTraffic{{Tag: "scale-in", Up: sumUp, Down: sumDown}},
-		Outbound:  []core.TagTraffic{{Tag: "scale-out", Up: sumUp, Down: sumDown}},
-		Users:     users,
-		Unmanaged: []core.TagTraffic{{Tag: "scale-unmanaged", Up: 5, Down: 6}},
+		Instance:    instance,
+		ID:          batchID,
+		SampledAt:   1700000000123,
+		Inbound:     []core.TagTraffic{{Tag: "scale-in", Up: sumUp, Down: sumDown}},
+		Outbound:    []core.TagTraffic{{Tag: "scale-out", Up: sumUp, Down: sumDown}},
+		Users:       users,
+		UserSources: &core.TrafficBatchUserSources{Confirmed: users},
+		Unmanaged:   []core.TagTraffic{{Tag: "scale-unmanaged", Up: 5, Down: 6}},
 	}
 
 	acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))

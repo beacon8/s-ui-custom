@@ -630,7 +630,7 @@ func TestImportReapplyOwnershipVersionAndOnlinePendingBothBackends(t *testing.T)
 			}
 			clearCoreApplyReceipts()
 			publishStartSnapshot(snapshot)
-			if err := corePtr.Start(snapshot.RawConfig); err != nil {
+			if err := corePtr.StartWithInboundOrigins(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.VLESSOrigins); err != nil {
 				t.Fatalf("manual core start: %v", err)
 			}
 			t.Cleanup(func() { _ = corePtr.Stop() })
@@ -1444,7 +1444,7 @@ func TestImportReapplyOnlineRejectedPreservesBoxAndLongStreamBothBackends(t *tes
 		}
 		clearCoreApplyReceipts()
 		publishStartSnapshot(snapshot)
-		if err := corePtr.Start(snapshot.RawConfig); err != nil {
+		if err := corePtr.StartWithInboundOrigins(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.VLESSOrigins); err != nil {
 			t.Fatalf("manual core start: %v", err)
 		}
 		t.Cleanup(func() { _ = corePtr.Stop() })

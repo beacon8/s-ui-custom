@@ -177,6 +177,7 @@ func statsJobInjectTraffic(t *testing.T, tracker *core.SessionTracker, clientID 
 		Destination:   M.ParseSocksaddr("example.com:443"),
 	}
 	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: clientID, Name: name})
+	ctx = core.WithTrafficOrigin(ctx, core.TrafficOriginPanel, clientID)
 	tracked := tracker.RoutedConnection(ctx, conn, metadata, nil, nil)
 	readBuf := make([]byte, 64)
 	remaining := up

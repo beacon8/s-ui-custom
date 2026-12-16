@@ -1,20 +1,94 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/service"
+	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
 )
+
+func legacySwitchTCP(t *testing.T, c *core.Core, principal identity.Principal, up, down string) {
+	t.Helper()
+	legacySwitchTCPWithContext(t, c, identity.WithPrincipal(context.Background(), principal), principal.Name, up, down)
+}
+
+func legacySwitchPanelTCP(t *testing.T, c *core.Core, principal identity.Principal, up, down string) {
+	t.Helper()
+	ctx := identity.WithPrincipal(context.Background(), principal)
+	ctx = core.WithTrafficOrigin(ctx, core.TrafficOriginPanel, principal.ClientID)
+	legacySwitchTCPWithContext(t, c, ctx, principal.Name, up, down)
+}
+
+func legacySwitchTCPWithContext(t *testing.T, c *core.Core, ctx context.Context, name, up, down string) {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	done := make(chan error, 1)
+	go func() {
+		peer, err := listener.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer peer.Close()
+		_ = peer.SetDeadline(time.Now().Add(3 * time.Second))
+		payload := make([]byte, len(up))
+		if _, err := io.ReadFull(peer, payload); err != nil {
+			done <- err
+			return
+		}
+		if string(payload) != up {
+			done <- errors.New("legacy switch fixture upload differs")
+			return
+		}
+		_, err = io.WriteString(peer, down)
+		done <- err
+	}()
+	client, server := crpHTTPRateTCPPair(t)
+	defer client.Close()
+	defer server.Close()
+	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+	closed := make(chan struct{}, 1)
+	c.GetInstance().Router().RouteConnectionEx(ctx, server, adapter.InboundContext{
+		Inbound: "switch-240", InboundType: "vless", User: name, Source: M.ParseSocksaddr("127.0.0.1:12345"),
+		Destination: M.ParseSocksaddr(listener.Addr().String()), Network: "tcp", RouteOutbound: "direct",
+	}, func(error) { closed <- struct{}{} })
+	if _, err := io.WriteString(client, up); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, len(down))
+	if _, err := io.ReadFull(client, payload); err != nil || string(payload) != down {
+		t.Fatalf("legacy switch fixture download: %q %v", payload, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("legacy switch route did not finish")
+	}
+}
 
 func TestDatabaseSwitchRejectsLegacyPending(t *testing.T) {
 	clientResourceForEachBackend(t, func(t *testing.T) {
@@ -42,11 +116,10 @@ func TestDatabaseSwitchRejectsLegacyPending(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, tracker := restoreTrafficCore(t)
-		principal := &identity.Principal{ClientID: uint64(client.Id), Name: client.Name}
-		conn := crpSessionHTTPOpen(t, tracker, uint64(client.Id), client.Name, "127.0.0.1:40000", principal, "")
-		crpHTTPRateExchangeTraffic(t, conn.client, conn.tracked, 3, 4)
-		conn.close()
+		coreInstance, tracker := restoreTrafficCore(t)
+		coreInstance.SetClientIdentities(map[string]uint64{client.Name: uint64(client.Id)})
+		principal := identity.Principal{ClientID: uint64(client.Id), Name: client.Name}
+		legacySwitchPanelTCP(t, coreInstance, principal, "abc", "defg")
 		runStats := func() error {
 			t.Helper()
 			generation, ok, reason := service.DatabaseSwitchFence.CaptureGeneration()
@@ -141,6 +214,33 @@ func TestDatabaseSwitchRejectsLegacyPending(t *testing.T) {
 		}
 		if row := usage(); owner.Name != client.Name || row.TotalUp != 3 || row.TotalDown != 4 {
 			t.Fatalf("retry wrote the wrong owner or amount: owner=%q usage=%+v", owner.Name, row)
+		}
+		status, msg, raw = fenceConfirm(t, srv, cookie, preview.uploadID)
+		if status != http.StatusOK || msg.Success || !strings.Contains(msg.Msg, "old tracker can still hold traffic") || restarts.Load() != 0 || fencePendingCount() != 1 {
+			t.Fatalf("settled tick with running tracker bypassed switch gate: %d %s", status, raw)
+		}
+		generation, ok, reason = service.DatabaseSwitchFence.CaptureGeneration()
+		if !ok {
+			t.Fatalf("capture maintenance generation: %s", reason)
+		}
+		retire := service.BindResetStatsScheduler(db, generation, true, true, 60)
+		t.Cleanup(retire)
+		maintenance := fenceDoAuth(cookie, srv, http.MethodPost, "/maintenance?enable=true", "", "")
+		if maintenance.err != nil || maintenance.status != http.StatusOK || maintenance.msg.Success || !strings.Contains(maintenance.msg.Msg, "recovery-only") || restarts.Load() != 0 || !coreInstance.IsRunning() || coreInstance.GetInstance().SessionTracker() != tracker {
+			t.Fatalf("maintenance enable=true was not rejected as recovery-only: %d %s %v", maintenance.status, maintenance.raw, maintenance.err)
+		}
+		// The maintenance endpoint is recovery-only in this tree. Drive the
+		// scheduler retirement and the real default finalizer on this same old
+		// DB before retrying the restore.
+		legacySwitchPanelTCP(t, coreInstance, principal, "abcde", "fghijk")
+		retire()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if retry, err := service.NewDefaultTrafficStop(db, generation, true, 60).StopCore(ctx, &service.ConfigService{}, coreInstance); retry || err != nil {
+			t.Fatalf("orderly stop: retry=%t err=%v", retry, err)
+		}
+		if row := usage(); row.TotalUp != 8 || row.TotalDown != 10 {
+			t.Fatalf("final old traffic not committed before restore: %+v", row)
 		}
 		status, msg, raw = fenceConfirm(t, srv, cookie, preview.uploadID)
 		if status != http.StatusOK || !msg.Success || restarts.Load() != 1 {

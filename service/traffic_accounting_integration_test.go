@@ -34,13 +34,30 @@ type vlessAccountingFixture struct {
 	socks       map[string]int
 }
 
+func iv306aUsageOrigins(t *testing.T, db *gorm.DB) map[string][]core.VLESSUsageOrigin {
+	t.Helper()
+	tx, err := beginSnapshotRead(db)
+	if err != nil {
+		t.Fatalf("begin snapshot read for usage origins: %v", err)
+	}
+	origins := make(map[string][]core.VLESSUsageOrigin)
+	if _, err := (&ConfigService{}).getConfigFromDB(tx, "", nil, origins); err != nil {
+		finishSnapshotRead(tx)
+		t.Fatalf("collect VLESS usage origins: %v", err)
+	}
+	finishSnapshotRead(tx)
+	return origins
+}
+
 func newVlessAccountingFixture(t *testing.T, db *gorm.DB, inbound *model.Inbound, inboundPort, echoPort int, identities map[string]uint64) *vlessAccountingFixture {
 	t.Helper()
 	cfgBytes, _ := iv306aEffectiveConfig(t)
+	origins := iv306aUsageOrigins(t, db)
 	prevCore := corePtr
 	server := core.NewCore()
 	server.SetClientIdentities(identities)
-	if err := server.Start(cfgBytes); err != nil {
+	// This fixture exercises managed accounting with a caller-supplied registry.
+	if err := server.StartWithInboundOrigins(cfgBytes, nil, origins); err != nil {
 		t.Fatalf("start VLESS loopback server: %v", err)
 	}
 	t.Cleanup(func() {
@@ -69,7 +86,8 @@ func (f *vlessAccountingFixture) reapplyIdentities(db *gorm.DB, names ...string)
 	f.t.Helper()
 	identity := iv306aIdentityMap(f.t, db, names...)
 	f.server.SetClientIdentities(identity)
-	if handled, err := f.server.UpdateInboundUsers(iv306aInboundJSON(f.t, f.inbound.Tag)); err != nil || !handled {
+	origins := iv306aUsageOrigins(f.t, db)
+	if handled, err := f.server.UpdateInboundUsersWithOrigins(iv306aInboundJSON(f.t, f.inbound.Tag), origins[f.inbound.Tag]); err != nil || !handled {
 		f.t.Fatalf("apply inbound identities: handled=%v err=%v", handled, err)
 	}
 }
@@ -978,8 +996,9 @@ func TestTrafficAccountingSubprocessHelper(t *testing.T) {
 		CyclesKnown: true, SampleCycles: map[uint64]int64{clientID: 0},
 		Batch: core.TrafficBatch{
 			Instance: "subprocess-instance", ID: 7001, SampledAt: 1700000000000,
-			Inbound: []core.TagTraffic{{Tag: "sub-in", Up: 11, Down: 12}},
-			Users:   []core.UserTrafficDelta{{ClientID: clientID, Name: "subproc", Up: 11, Down: 12}},
+			Inbound:     []core.TagTraffic{{Tag: "sub-in", Up: 11, Down: 12}},
+			Users:       []core.UserTrafficDelta{{ClientID: clientID, Name: "subproc", Up: 11, Down: 12}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: clientID, Name: "subproc", Up: 11, Down: 12}}},
 		},
 	})
 	if mode == "sample-only" {

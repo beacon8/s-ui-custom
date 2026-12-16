@@ -30,21 +30,23 @@ func NewProxyAuthOwner(clientID uint64, user auth.User) ProxyAuthOwner {
 // listener nor its router receives this wrapper or a context derived from it.
 type proxyAuthBuildRouter struct {
 	adapter.Router
-	owners []ProxyAuthOwner
+	protocol string
+	owners   []ProxyAuthOwner
 }
 
 func proxyAuthConstructorRouter(router adapter.Router, protocol string, owners []ProxyAuthOwner) adapter.Router {
 	if len(owners) > 0 && (protocol == "socks" || protocol == "http" || protocol == "mixed") {
-		return &proxyAuthBuildRouter{Router: router, owners: owners}
+		return &proxyAuthBuildRouter{Router: router, protocol: protocol, owners: owners}
 	}
 	return router
 }
 
 type proxyAuthRouter struct {
 	adapter.Router
-	tag    string
-	owners map[string]uint64
-	gen    *identity.AuthGeneration
+	tag      string
+	protocol string
+	owners   map[string]uint64
+	gen      *identity.AuthGeneration
 }
 
 func (r *proxyAuthRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -59,10 +61,36 @@ func (r *proxyAuthRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, 
 		if user, ok := auth.UserFromContext[string](ctx); ok {
 			if id := r.owners[user]; id != 0 {
 				ctx = identity.WithPrincipal(ctx, identity.Principal{ClientID: id, Name: user}.WithAuthGeneration(r.gen))
+				ctx = WithTrafficOrigin(ctx, TrafficOriginPanel, id)
 			}
 		}
 	}
+	ctx = r.withHTTPPipeUsageOwner(ctx, metadata, addr)
 	r.Router.RouteConnectionEx(ctx, conn, metadata, onClose)
+}
+
+// Unlike generic origin evidence, only this authenticated inbound instance
+// may supply an HTTP pipe accounting ID without a session principal.
+type httpPipeUsageKey struct{}
+
+type httpPipeUsageOwner struct {
+	inbound, name string
+	clientID      uint64
+}
+
+func (r *proxyAuthRouter) withHTTPPipeUsageOwner(ctx context.Context, metadata adapter.InboundContext, addr net.Addr) context.Context {
+	if addr == nil || addr.Network() != "pipe" || (r.protocol != "http" && r.protocol != "mixed") ||
+		metadata.Inbound != r.tag || metadata.InboundType != r.protocol || metadata.LastInbound != "" || metadata.InboundDetour != "" {
+		return ctx
+	}
+	// These callbacks are reached after the upstream authenticator has
+	// verified the request. Resolve only against this instance's frozen table.
+	if user, ok := auth.UserFromContext[string](ctx); ok {
+		if id := r.owners[user]; id != 0 {
+			return context.WithValue(ctx, httpPipeUsageKey{}, httpPipeUsageOwner{inbound: r.tag, name: user, clientID: id})
+		}
+	}
+	return ctx
 }
 
 type proxyAuthInbound struct {
@@ -114,7 +142,7 @@ func bindProxyAuth[O any](users func(O) []auth.User, constructor func(context.Co
 			return constructor(ctx, build.Router, logger, tag, options)
 		}
 		gen := identity.NewAuthGeneration(tag)
-		in, err := constructor(ctx, &proxyAuthRouter{Router: build.Router, tag: tag, owners: owners, gen: gen}, logger, tag, options)
+		in, err := constructor(ctx, &proxyAuthRouter{Router: build.Router, tag: tag, protocol: build.protocol, owners: owners, gen: gen}, logger, tag, options)
 		if err != nil {
 			return nil, err
 		}

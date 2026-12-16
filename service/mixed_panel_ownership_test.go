@@ -125,10 +125,8 @@ func TestMixedPanelRenameReuseSingleDrain239(t *testing.T) {
 				got := make(map[ownerKey]pair)
 				for _, delta := range sample.Users {
 					key := ownerKey{delta.ClientID, delta.Name}
-					if _, exists := got[key]; exists {
-						t.Fatalf("duplicate fragment: %+v", delta)
-					}
-					got[key] = pair{delta.Up, delta.Down}
+					counts := got[key]
+					got[key] = pair{counts[0] + delta.Up, counts[1] + delta.Down}
 				}
 				if !maps.Equal(got, want) || len(sample.Unmanaged) != 0 || sample.HistoryOverflow {
 					t.Fatalf("wrong stable sample: users=%v unmanaged=%v overflow=%v", got, sample.Unmanaged, sample.HistoryOverflow)

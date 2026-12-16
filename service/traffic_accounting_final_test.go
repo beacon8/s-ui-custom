@@ -601,6 +601,7 @@ func runFinalWaitCancelRetryScenario(t *testing.T) {
 	onCloseCh := make(chan error, 1)
 	var onCloseOnce sync.Once
 	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(row.Id), Name: name})
+	ctx = core.WithTrafficOrigin(ctx, core.TrafficOriginPanel, uint64(row.Id))
 	metadata := adapter.InboundContext{
 		Inbound:       inbound.Tag,
 		InboundType:   "vless",
@@ -870,7 +871,8 @@ func finalUDPMetadata() adapter.InboundContext {
 }
 
 func finalStandaloneCtx() context.Context {
-	return identity.WithPrincipal(context.Background(), identity.Principal{ClientID: 42, Name: "alice"})
+	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: 42, Name: "alice"})
+	return core.WithTrafficOrigin(ctx, core.TrafficOriginPanel, 42)
 }
 
 func finalRequireCheckpointMissing(t *testing.T, db *gorm.DB, tracker *core.SessionTracker, label string) {

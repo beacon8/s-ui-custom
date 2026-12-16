@@ -49,7 +49,8 @@ func protectedSeedBatch(t *testing.T, acc *TrafficAccounting, db *gorm.DB, clien
 	entry := persistSyntheticEntry(t, acc, trafficSpoolEntry{
 		Instance: instance, BatchID: batchID,
 		CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(client.Id): 0},
-		Batch: core.TrafficBatch{Instance: instance, ID: batchID, SampledAt: int64(batchID), Users: deltas},
+		Batch: core.TrafficBatch{Instance: instance, ID: batchID, SampledAt: int64(batchID), Users: deltas,
+			UserSources: &core.TrafficBatchUserSources{Confirmed: deltas}},
 	})
 	if _, err := acc.Settle(nil, db); err != nil {
 		t.Fatalf("settle batch %d: %v", batchID, err)
@@ -63,7 +64,8 @@ func protectedSyntheticEntryFor(t *testing.T, acc *TrafficAccounting, client *mo
 		Instance: instance, BatchID: batchID,
 		CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(client.Id): 0},
 		Batch: core.TrafficBatch{Instance: instance, ID: batchID, SampledAt: int64(batchID),
-			Users: []core.UserTrafficDelta{{ClientID: uint64(client.Id), Name: client.Name, Up: 1, Down: 1}}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(client.Id), Name: client.Name, Up: 1, Down: 1}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(client.Id), Name: client.Name, Up: 1, Down: 1}}}},
 	}
 }
 
@@ -98,7 +100,8 @@ func TestTrafficProtectedRestoreRejectsOldBackupAndPassesFreshBothBackends(t *te
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(client.Id): 0},
 			PreviousKnown: true, PreviousBatchID: 9601, PreviousDigest: entry1.BatchDigest,
 			Batch: core.TrafficBatch{Instance: instance, ID: 9602, SampledAt: 9602,
-				Users: []core.UserTrafficDelta{{ClientID: uint64(client.Id), Name: client.Name, Up: 7, Down: 8}}},
+				Users:       []core.UserTrafficDelta{{ClientID: uint64(client.Id), Name: client.Name, Up: 7, Down: 8}},
+				UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(client.Id), Name: client.Name, Up: 7, Down: 8}}}},
 		})
 		if _, err := acc.Settle(nil, db); err != nil {
 			t.Fatalf("settle batch2: %v", err)

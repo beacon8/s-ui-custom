@@ -84,21 +84,21 @@ func (s *ConfigService) GetConfig(data string) (*[]byte, error) {
 		return nil, tx.Error
 	}
 	defer finishSnapshotRead(tx)
-	return s.getConfigFromDB(tx, data, nil)
+	return s.getConfigFromDB(tx, data, nil, nil)
 }
 
-func (s *ConfigService) getConfigFromDB(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner) (*[]byte, error) {
-	return s.getConfigFromDBWithManaged(db, data, owners, true)
+func (s *ConfigService) getConfigFromDB(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin) (*[]byte, error) {
+	return s.getConfigFromDBWithManaged(db, data, owners, vlessOrigins, true)
 }
 
 // getCoreConfigFromDB renders the config consumed by the running core. Managed
 // auth_user rules are not injected here because the core owns them through
 // its hot-switchable runtime route table and sentinel rule.
-func (s *ConfigService) getCoreConfigFromDB(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner) (*[]byte, error) {
-	return s.getConfigFromDBWithManaged(db, data, owners, false)
+func (s *ConfigService) getCoreConfigFromDB(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin) (*[]byte, error) {
+	return s.getConfigFromDBWithManaged(db, data, owners, vlessOrigins, false)
 }
 
-func (s *ConfigService) getConfigFromDBWithManaged(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner, includeManagedRules bool) (*[]byte, error) {
+func (s *ConfigService) getConfigFromDBWithManaged(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin, includeManagedRules bool) (*[]byte, error) {
 	var err error
 	if len(data) == 0 {
 		data, err = readBaseConfigFromDB(db)
@@ -112,7 +112,7 @@ func (s *ConfigService) getConfigFromDBWithManaged(db *gorm.DB, data string, own
 		return nil, err
 	}
 
-	singboxConfig.Inbounds, err = s.InboundService.getAllConfig(db, owners)
+	singboxConfig.Inbounds, err = s.InboundService.getAllConfig(db, owners, vlessOrigins)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +306,7 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	}
 	clearCoreApplyReceipts()
 	publishStartSnapshot(snapshot)
-	if err = corePtr.StartWithRuntimeState(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.ManagedRoutes); err != nil {
+	if err = corePtr.StartWithRuntimeStateAndOrigins(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.ManagedRoutes, snapshot.VLESSOrigins); err != nil {
 		failMu.Lock()
 		lastStartFailTime = time.Now()
 		failMu.Unlock()
@@ -360,13 +360,13 @@ func (s *ConfigService) RestartCore() error {
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 
-	if err := trafficCycleStartBlockedError(); err != nil {
-		return err
+	if block := trafficCycleStopBlockedForCurrentCore(); block != nil && block.defaultOwner == nil {
+		return trafficCycleStartBlockedError()
 	}
 	if s.inMaintenance() {
 		return common.NewError("core is stopped for maintenance")
 	}
-	if err := s.stopCoreLocked(); err != nil {
+	if err := s.stopCoreForDefaultRestartLocked(); err != nil {
 		return err
 	}
 	return s.startCoreLocked(true)
@@ -378,8 +378,8 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 	}
 	defer lifecycleMu.Unlock()
 
-	if err := trafficCycleStartBlockedError(); err != nil {
-		return err
+	if block := trafficCycleStopBlockedForCurrentCore(); block != nil && block.defaultOwner == nil {
+		return trafficCycleStartBlockedError()
 	}
 	if s.inMaintenance() {
 		// The config is saved either way; it takes effect when the core is
@@ -392,18 +392,12 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 		logger.Error("restart sing-box err (get config):", err.Error())
 		return err
 	}
-	if corePtr.IsRunning() {
-		err := corePtr.Stop()
-		clearCoreApplyReceipts()
-		if err != nil {
-			logger.Error("restart sing-box err (stop):", err.Error())
-			return err
-		}
-	} else {
-		clearCoreApplyReceipts()
+	if err := s.stopCoreForDefaultRestartLocked(); err != nil {
+		logger.Error("restart sing-box err (stop):", err.Error())
+		return err
 	}
 	publishStartSnapshot(snapshot)
-	if err := corePtr.StartWithRuntimeState(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.ManagedRoutes); err != nil {
+	if err := corePtr.StartWithRuntimeStateAndOrigins(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.ManagedRoutes, snapshot.VLESSOrigins); err != nil {
 		logger.Error("restart sing-box err (start):", err.Error())
 		return err
 	}

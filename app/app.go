@@ -122,9 +122,18 @@ func (a *APP) start() (coreErr error, err error) {
 		a.mu.Unlock()
 		return nil, errors.New("start app: already started")
 	}
+	defaultTraffic := a.trafficCycle == nil
 	a.mu.Unlock()
 	if a.cronJob == nil || a.webServer == nil || a.subServer == nil || a.configService == nil {
 		return nil, errors.New("start app: app is not initialized")
+	}
+	// Read startup settings, bind the default cron and start the core under
+	// one database generation. Restore/import can only proceed after it returns.
+	if defaultTraffic {
+		if ok, reason := service.DatabaseSwitchFence.TryEnterNormal(); !ok {
+			return nil, fmt.Errorf("start app: database unavailable: %s", reason)
+		}
+		defer service.DatabaseSwitchFence.EndNormal()
 	}
 	loc, err := a.SettingService.GetTimeLocation()
 	if err != nil {

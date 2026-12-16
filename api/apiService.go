@@ -683,13 +683,15 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 	authRefreshFailed := false
 	var ordinaryErr error
 	err = service.WithDatabaseOperation(func() error {
-		if err := service.CheckLegacyStatsBeforeDatabaseSwitch(); err != nil {
+		release, rebindRollback, err := service.BeginLegacySQLiteImport()
+		if err != nil {
 			return err
 		}
+		defer release()
 		importErr := importDatabaseFile(file)
 		if importErr != nil {
 			stage, ok := database.ImportDBErrorStage(importErr)
-			if !ok {
+			if !ok || (stage == database.ImportDBStageBeforeWrite || stage == database.ImportDBStageRolledBack) && !rebindRollback(importErr) {
 				stage = database.ImportDBStageUnknown
 			}
 			switch stage {

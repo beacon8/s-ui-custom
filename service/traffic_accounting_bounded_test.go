@@ -31,7 +31,8 @@ func TestTrafficAccountingLedgerBoundedPrunePreservesAnchorAndRetiredReplay(t *t
 		bindTrafficTargetForTest(t, acc, db)
 		anchorBatch := core.TrafficBatch{
 			Instance: "anchor-instance", ID: 9001, SampledAt: 1700000000000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}}},
 		}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: "anchor-instance", BatchID: 9001, EnableTraffic: false, BucketSeconds: 60,
@@ -127,7 +128,8 @@ func TestTrafficAccountingLedgerBoundedPrunePreservesAnchorAndRetiredReplay(t *t
 			Instance: "retired-old", BatchID: 701, EnableTraffic: false, BucketSeconds: 60,
 			CyclesKnown: true, Batch: core.TrafficBatch{
 				Instance: "retired-old", ID: 701, SampledAt: 1700000001000,
-				Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 9, Down: 9}},
+				Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 9, Down: 9}},
+				UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 9, Down: 9}}},
 			},
 		})
 		if _, err := acc.Settle(nil, db); !errors.Is(err, ErrTrafficInstanceRetired) {

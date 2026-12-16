@@ -338,6 +338,14 @@ func (a *APP) stopCorePhaseWithTrafficCycle(stopCtx context.Context) (bool, erro
 	}
 	a.mu.Unlock()
 	if state == nil {
+		stop := a.cronJob.DefaultTrafficStop()
+		if stop != nil && a.coreStopHook == nil {
+			retry, err := stop.StopCore(stopCtx, a.configService, a.core)
+			if err == nil {
+				a.cronJob.RetireDefaultTrafficStop(stop)
+			}
+			return retry, err
+		}
 		return false, a.stopCorePhase()
 	}
 	if err := stopCtx.Err(); err != nil {

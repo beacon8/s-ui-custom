@@ -43,7 +43,8 @@ func TestInboundRebuildHandoverFailurePreservesBobAndClosesObsoleteGenerations(t
 
 	server := NewCore()
 	server.SetClientIdentities(map[string]uint64{"rb-alice": 142, "rb-bob": 177})
-	if err := server.Start([]byte(authGenServerConfig(configAOld, configB))); err != nil {
+	// The fixture stands in for managed clients and carries no provenance.
+	if err := server.StartWithInboundOrigins([]byte(authGenServerConfig(configAOld, configB)), nil, nil); err != nil {
 		t.Fatalf("start server: %v", err)
 	}
 	t.Cleanup(func() { _ = server.Stop() })
@@ -263,7 +264,8 @@ func TestRetireInboundAuthGenerationsExplicitRestartDisableAndSameTagRecreate(t 
 	mixedConfig := fmt.Sprintf(`{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":%d}`, portMixed)
 	server := NewCore()
 	server.SetClientIdentities(map[string]uint64{"ra-alice": 242, "ra-bob": 277})
-	if err := server.Start([]byte(authGenServerConfig(configAOld, configB, mixedConfig))); err != nil {
+	// The fixture stands in for managed clients and carries no provenance.
+	if err := server.StartWithInboundOrigins([]byte(authGenServerConfig(configAOld, configB, mixedConfig)), nil, nil); err != nil {
 		t.Fatalf("start server: %v", err)
 	}
 	t.Cleanup(func() { _ = server.Stop() })

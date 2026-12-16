@@ -213,6 +213,10 @@ func TestTrafficAccountingDurableReplayFailureAndACKLossBothBackends(t *testing.
 				{ClientID: uint64(c1.Id), Name: "alice", Up: 10, Down: 20},
 				{ClientID: uint64(c2.Id), Name: "bob", Up: 3, Down: 4},
 			},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{
+				{ClientID: uint64(c1.Id), Name: "alice", Up: 10, Down: 20},
+				{ClientID: uint64(c2.Id), Name: "bob", Up: 3, Down: 4},
+			}},
 			Unmanaged: []core.TagTraffic{{Tag: "alice", Up: 7, Down: 8}, {Tag: "guest", Up: 1, Down: 2}},
 		}
 		entry1 := persistSyntheticEntry(t, acc, trafficSpoolEntry{
@@ -314,6 +318,7 @@ func TestTrafficAccountingDurableReplayFailureAndACKLossBothBackends(t *testing.
 		batch2.ID = 1002
 		batch2.SampledAt = sampledAt + 1000
 		batch2.Users = []core.UserTrafficDelta{{ClientID: uint64(c1.Id), Name: "alice", Up: 5, Down: 6}}
+		batch2.UserSources = &core.TrafficBatchUserSources{Confirmed: batch2.Users}
 		batch2.Inbound = nil
 		batch2.Outbound = nil
 		batch2.Unmanaged = nil
@@ -357,6 +362,7 @@ func TestTrafficAccountingDurableReplayFailureAndACKLossBothBackends(t *testing.
 		batch3.ID = 1003
 		batch3.SampledAt = sampledAt + 2000
 		batch3.Users = []core.UserTrafficDelta{{ClientID: uint64(c2.Id), Name: "bob", Up: 7, Down: 9}}
+		batch3.UserSources = &core.TrafficBatchUserSources{Confirmed: batch3.Users}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 1003, EnableTraffic: true, BucketSeconds: 3600,
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c2.Id): 0}, Batch: batch3,
@@ -438,6 +444,7 @@ func TestTrafficAccountingDurableReplayFailureAndACKLossBothBackends(t *testing.
 		gapBatch.ID = 1005
 		gapBatch.SampledAt = sampledAt + 10000
 		gapBatch.Users = []core.UserTrafficDelta{{ClientID: uint64(c1.Id), Name: "alice", Up: 1, Down: 1}}
+		gapBatch.UserSources = &core.TrafficBatchUserSources{Confirmed: gapBatch.Users}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 1005, EnableTraffic: true, BucketSeconds: 60,
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c1.Id): 0}, Batch: gapBatch,
@@ -486,6 +493,7 @@ func TestTrafficAccountingDurableReplayFailureAndACKLossBothBackends(t *testing.
 		lateBatch.ID = 1002
 		lateBatch.SampledAt = sampledAt + 12000
 		lateBatch.Users = []core.UserTrafficDelta{{ClientID: uint64(c1.Id), Name: "alice", Up: 99, Down: 99}}
+		lateBatch.UserSources = &core.TrafficBatchUserSources{Confirmed: lateBatch.Users}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 1002, EnableTraffic: true, BucketSeconds: 60,
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c1.Id): 0}, Batch: lateBatch,
@@ -515,6 +523,7 @@ func TestTrafficAccountingDurableReplayFailureAndACKLossBothBackends(t *testing.
 		commitErrBatch.ID = 1005
 		commitErrBatch.SampledAt = sampledAt + 13000
 		commitErrBatch.Users = []core.UserTrafficDelta{{ClientID: uint64(c1.Id), Name: "alice", Up: 2, Down: 3}}
+		commitErrBatch.UserSources = &core.TrafficBatchUserSources{Confirmed: commitErrBatch.Users}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 1005, EnableTraffic: false, BucketSeconds: 60,
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c1.Id): 0}, Batch: commitErrBatch,
@@ -709,7 +718,8 @@ func TestTrafficAccountingTargetBoundaryRetireAndRestoreBothBackends(t *testing.
 		instance := "target-instance"
 		batch1 := core.TrafficBatch{
 			Instance: instance, ID: 2001, SampledAt: 1700000000000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 3, Down: 4}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 3, Down: 4}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 3, Down: 4}}},
 		}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 2001, EnableTraffic: false, BucketSeconds: 60,
@@ -747,7 +757,8 @@ func TestTrafficAccountingTargetBoundaryRetireAndRestoreBothBackends(t *testing.
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c.Id): 0},
 			Batch: core.TrafficBatch{
 				Instance: instance, ID: 2002, SampledAt: 1700000001000,
-				Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 9, Down: 9}},
+				Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 9, Down: 9}},
+				UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 9, Down: 9}}},
 			},
 		})
 		_, err = acc.Settle(nil, otherDB)
@@ -786,7 +797,8 @@ func TestTrafficAccountingTargetBoundaryRetireAndRestoreBothBackends(t *testing.
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c.Id): 0},
 			Batch: core.TrafficBatch{
 				Instance: instance, ID: 2002, SampledAt: 1700000001000,
-				Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 9, Down: 9}},
+				Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 9, Down: 9}},
+				UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 9, Down: 9}}},
 			},
 		})
 		_, err = acc.Settle(nil, db)
@@ -821,7 +833,8 @@ func TestTrafficAccountingTargetBoundaryRetireAndRestoreBothBackends(t *testing.
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c2.Id): 0},
 			Batch: core.TrafficBatch{
 				Instance: inst2, ID: 5001, SampledAt: 1700000000000,
-				Users: []core.UserTrafficDelta{{ClientID: uint64(c2.Id), Name: "restored", Up: 5, Down: 6}},
+				Users:       []core.UserTrafficDelta{{ClientID: uint64(c2.Id), Name: "restored", Up: 5, Down: 6}},
+				UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c2.Id), Name: "restored", Up: 5, Down: 6}}},
 			},
 		})
 		if _, err := acc2.Settle(nil, db2); err != nil {
@@ -850,7 +863,8 @@ func TestTrafficAccountingTargetBoundaryRetireAndRestoreBothBackends(t *testing.
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c2.Id): 0},
 			Batch: core.TrafficBatch{
 				Instance: inst2, ID: 5002, SampledAt: 1700000001000,
-				Users: []core.UserTrafficDelta{{ClientID: uint64(c2.Id), Name: "restored", Up: 7, Down: 8}},
+				Users:       []core.UserTrafficDelta{{ClientID: uint64(c2.Id), Name: "restored", Up: 7, Down: 8}},
+				UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c2.Id), Name: "restored", Up: 7, Down: 8}}},
 			},
 		})
 		_, err = acc2.Settle(nil, db2)
@@ -879,7 +893,8 @@ func TestTrafficAccountingTargetBoundaryRetireAndRestoreBothBackends(t *testing.
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c.Id): 0},
 			Batch: core.TrafficBatch{
 				Instance: "unproven-instance", ID: 1, SampledAt: 1700000000000,
-				Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 50, Down: 60}},
+				Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 50, Down: 60}},
+				UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "targeted", Up: 50, Down: 60}}},
 			},
 		})
 		_, err = accFresh.Settle(nil, db)
@@ -960,7 +975,8 @@ func TestTrafficAccountingCycleAttributionAndResetBoundaryBothBackends(t *testin
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c.Id): 0},
 			Batch: core.TrafficBatch{
 				Instance: instance, ID: 6001, SampledAt: 1700000000000,
-				Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 7, Down: 8}},
+				Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 7, Down: 8}},
+				UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 7, Down: 8}}},
 			},
 		})
 		if err := doReset(); err != nil {
@@ -990,7 +1006,8 @@ func TestTrafficAccountingCycleAttributionAndResetBoundaryBothBackends(t *testin
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c.Id): 2},
 			Batch: core.TrafficBatch{
 				Instance: instance, ID: 6002, SampledAt: 1700000001000,
-				Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 5, Down: 6}},
+				Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 5, Down: 6}},
+				UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 5, Down: 6}}},
 			},
 		})
 		if res, err := acc.Settle(nil, db); err != nil || len(res) != 1 || res[0].Usage.OldCycleClients != 0 {
@@ -1006,7 +1023,8 @@ func TestTrafficAccountingCycleAttributionAndResetBoundaryBothBackends(t *testin
 		// it belongs to the pre-reset cycle; repeated reset is idempotent for base.
 		unknownBatch := core.TrafficBatch{
 			Instance: instance, ID: 6003, SampledAt: 1700000002000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 9, Down: 10}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 9, Down: 10}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 9, Down: 10}}},
 		}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 6003, EnableTraffic: false, BucketSeconds: 60,
@@ -1041,7 +1059,8 @@ func TestTrafficAccountingCycleAttributionAndResetBoundaryBothBackends(t *testin
 			Instance: instance, BatchID: 6004, EnableTraffic: false, BucketSeconds: 60,
 			CyclesKnown: false, Batch: core.TrafficBatch{
 				Instance: instance, ID: 6004, SampledAt: 1700000003000,
-				Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 1, Down: 1}},
+				Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 1, Down: 1}},
+				UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: "cycled", Up: 1, Down: 1}}},
 			},
 		})
 		err = acc.RunTrafficResetBoundary(nil, nil, TrafficAccountingSampleOptions{EnableTraffic: false, BucketSeconds: 60}, func() error { failResetCalled = true; return nil })

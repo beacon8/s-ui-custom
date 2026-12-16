@@ -26,7 +26,7 @@ func startServiceCarrierServer(t *testing.T, username, uuid string) (*core.Core,
 	}`, port, username, uuid)
 	server := core.NewCore()
 	server.SetClientIdentities(map[string]uint64{username: 42})
-	if err := server.Start([]byte(config)); err != nil {
+	if err := server.StartWithInboundOrigins([]byte(config), nil, nil); err != nil {
 		t.Fatalf("start carrier server: %v", err)
 	}
 	prev := corePtr

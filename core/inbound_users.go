@@ -22,6 +22,10 @@ import (
 )
 
 func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
+	return c.UpdateInboundUsersWithOrigins(config, nil)
+}
+
+func (c *Core) UpdateInboundUsersWithOrigins(config []byte, vless []VLESSUsageOrigin) (bool, error) {
 	box, err := c.running()
 	if err != nil {
 		return false, err
@@ -37,7 +41,7 @@ func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
 	switch options := inboundConfig.Options.(type) {
 	case *option.VLESSInboundOptions:
 		if in, ok := inb.(*suiVless.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return true, in.UpdateUsersWithOrigins(options.Users, vless)
 		}
 	case *option.VMessInboundOptions:
 		if in, ok := inb.(*suiVmess.Inbound); ok {

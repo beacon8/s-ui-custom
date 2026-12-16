@@ -223,7 +223,8 @@ func TestTrafficAccountingResetBoundaryNoEntriesDBAndAnchorChecksBothBackends(t 
 			CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c.Id): 0},
 			Batch: core.TrafficBatch{
 				Instance: "boundary-instance", ID: 9101, SampledAt: 1700000000000,
-				Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}},
+				Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}},
+				UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}}},
 			},
 		})
 		if _, err := acc.Settle(nil, db); err != nil {
@@ -271,7 +272,8 @@ func TestTrafficAccountingResetBoundaryNoEntriesDBAndAnchorChecksBothBackends(t 
 		// Restore the checkpoint and confirm reset is allowed once.
 		if err := database.CreateTrafficCheckpoint(db, "boundary-instance", 9101, trafficBatchDigest(core.TrafficBatch{
 			Instance: "boundary-instance", ID: 9101, SampledAt: 1700000000000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}}},
 		}), 1700000000); err != nil {
 			t.Fatal(err)
 		}

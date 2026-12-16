@@ -66,6 +66,7 @@ func legacyResetTestTracker(t *testing.T) *core.SessionTracker {
 func injectLegacyResetTraffic(t *testing.T, tracker *core.SessionTracker, client *model.Client, up, down int) {
 	t.Helper()
 	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(client.Id), Name: client.Name})
+	ctx = core.WithTrafficOrigin(ctx, core.TrafficOriginPanel, uint64(client.Id))
 	conn := tracker.RoutedConnection(ctx, &capacityMemConn{readRemaining: up}, adapter.InboundContext{
 		Inbound: "reset-in", User: client.Name, RouteOutbound: "direct",
 		Source: M.ParseSocksaddr("127.0.0.1:12001"), Destination: M.ParseSocksaddr("127.0.0.1:12002"),

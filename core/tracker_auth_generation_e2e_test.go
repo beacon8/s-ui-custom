@@ -88,7 +88,8 @@ func TestAuthGenerationRealVlessSmuxAndTCPRotationRevokesOnlyOldCredential(t *te
 
 	server := NewCore()
 	server.SetClientIdentities(map[string]uint64{"alice": 42, "bob": 77})
-	if err := server.Start([]byte(authGenServerConfig(configA, configB, configC))); err != nil {
+	// The fixture stands in for managed clients and carries no provenance.
+	if err := server.StartWithInboundOrigins([]byte(authGenServerConfig(configA, configB, configC)), nil, nil); err != nil {
 		t.Fatalf("start server: %v", err)
 	}
 	t.Cleanup(func() { _ = server.Stop() })
@@ -283,7 +284,8 @@ func TestAuthGenerationRealVlessSameIDCredentialRotationKeepsNewCredential(t *te
 
 	server := NewCore()
 	server.SetClientIdentities(map[string]uint64{"alice": 42})
-	if err := server.Start([]byte(authGenServerConfig(configAOld, configB))); err != nil {
+	// The fixture stands in for managed clients and carries no provenance.
+	if err := server.StartWithInboundOrigins([]byte(authGenServerConfig(configAOld, configB)), nil, nil); err != nil {
 		t.Fatalf("start server: %v", err)
 	}
 	t.Cleanup(func() { _ = server.Stop() })
@@ -377,7 +379,8 @@ func TestAuthGenerationFailedUpdateDoesNotPublishOrRotate(t *testing.T) {
 	config := authGenInboundJSON(port, "vless-a", []authGenUserSpec{{Name: "alice", UUID: uuid}}, true)
 	server := NewCore()
 	server.SetClientIdentities(map[string]uint64{"alice": 42})
-	if err := server.Start([]byte(authGenServerConfig(config))); err != nil {
+	// The fixture stands in for managed clients and carries no provenance.
+	if err := server.StartWithInboundOrigins([]byte(authGenServerConfig(config)), nil, nil); err != nil {
 		t.Fatalf("start server: %v", err)
 	}
 	t.Cleanup(func() { _ = server.Stop() })

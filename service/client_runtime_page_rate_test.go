@@ -168,7 +168,7 @@ func TestClientRuntimePageRateRealVLESSDualBackend(t *testing.T) {
 		}
 		publishStartSnapshot(&coreStartSnapshot{Identities: crpUint64Identities(identities)})
 		serverPort := sessionIndexFreePort(t)
-		if err := server.Start([]byte(crpVlessServerConfig(serverPort, name, uuid))); err != nil {
+		if err := server.StartWithInboundOrigins([]byte(crpVlessServerConfig(serverPort, name, uuid)), nil, nil); err != nil {
 			t.Fatal("start vless server failed")
 		}
 		tracker := server.GetInstance().SessionTracker()
@@ -249,7 +249,7 @@ func TestClientRuntimePageRateRealVLESSDualBackend(t *testing.T) {
 		if err := server.Stop(); err != nil {
 			t.Fatal("stop core failed")
 		}
-		if err := server.Start([]byte(crpVlessServerConfig(serverPort, name, uuid))); err != nil {
+		if err := server.StartWithInboundOrigins([]byte(crpVlessServerConfig(serverPort, name, uuid)), nil, nil); err != nil {
 			t.Fatal("restart core failed")
 		}
 		rtAfter, rowAfter, respAfter := crpFindPageRuntime(t, svc, alice.Id)

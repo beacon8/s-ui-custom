@@ -19,6 +19,7 @@ type CronJob struct {
 	stopCtx          context.Context
 	statsJobFactory  StatsJobFactory
 	retireResetStats func()
+	defaultStop      *service.DefaultTrafficStop
 }
 
 func NewCronJob() *CronJob {
@@ -97,7 +98,9 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	if err != nil {
 		return err
 	}
-	addJob("@every 10s", statsJob, "stats job")
+	if _, err := nextCron.AddJob("@every 10s", statsJob); err != nil {
+		return err
+	}
 	// Sample dynamic download policies on the same rhythm. Runs even when
 	// historical traffic storage is off: it only reads the live counters.
 	addJob("@every 10s", NewDynamicLimitJob(), "dynamic download limit job")
@@ -134,10 +137,39 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 		return errors.New("cronjob start rejected: " + reason)
 	}
 	defer service.DatabaseSwitchFence.EndNormal()
-	c.retireResetStats = service.BindResetStatsScheduler(database.GetDB(), generation, c.statsJobFactory == nil, trafficAge > 0, statsBucketSeconds)
+	db := database.GetDB()
+	c.defaultStop = nil
+	if c.statsJobFactory == nil {
+		c.defaultStop = service.NewDefaultTrafficStop(db, generation, trafficAge > 0, statsBucketSeconds)
+		c.retireResetStats = c.defaultStop.BindScheduler()
+	} else {
+		c.retireResetStats = service.BindResetStatsScheduler(db, generation, false, trafficAge > 0, statsBucketSeconds)
+	}
 	c.cron = nextCron
 	nextCron.Start()
 	return nil
+}
+
+// DefaultTrafficStop retains the frozen default scheduler parameters after
+// StopAndWait, including across retries of the same APP stop.
+func (c *CronJob) DefaultTrafficStop() *service.DefaultTrafficStop {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cron != nil || c.stopCtx != nil {
+		return nil
+	}
+	return c.defaultStop
+}
+
+// RetireDefaultTrafficStop drops a completed owner without clearing a newer
+// scheduler's owner or losing the old owner on a failed or timed-out stop.
+func (c *CronJob) RetireDefaultTrafficStop(stop *service.DefaultTrafficStop) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.defaultStop == stop && stop != nil {
+		stop.RetireScheduler()
+		c.defaultStop = nil
+	}
 }
 
 // Stop keeps the historical asynchronous behavior: it stops the scheduler

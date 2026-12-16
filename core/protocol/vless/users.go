@@ -11,6 +11,10 @@ func (h *Inbound) UpdateUsers(users []option.VLESSUser) error {
 	return h.service.UpdateUsers(users)
 }
 
+func (h *Inbound) UpdateUsersWithOrigins(users []option.VLESSUser, panel []PanelUsageOrigin) error {
+	return h.service.updateUsersWithOrigins(users, usageOrigins{panel: panel}, nil)
+}
+
 // CloseUserSessions cuts the multiplex sessions of users no longer enabled on
 // this inbound. Updating the user list only rejects new sessions: the streams
 // of an already authenticated multiplex session are never re-checked.

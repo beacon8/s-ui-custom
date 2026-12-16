@@ -149,7 +149,8 @@ func TestStableIdentityRealVlessRenameRecreate(t *testing.T) {
 
 	server := NewCore()
 	server.SetClientIdentities(map[string]uint64{"alice": 42})
-	if err := server.Start([]byte(vlessIdentityServerConfig(serverPort, "alice", uuid1))); err != nil {
+	// Use a synthetic managed fixture with no provenance sidecar.
+	if err := server.StartWithInboundOrigins([]byte(vlessIdentityServerConfig(serverPort, "alice", uuid1)), nil, nil); err != nil {
 		t.Fatalf("start server: %v", err)
 	}
 	t.Cleanup(func() { _ = server.Stop() })
@@ -377,7 +378,8 @@ func TestStableIdentityRealVlessMultiplexKeepsCarrierAuth(t *testing.T) {
 
 	server := NewCore()
 	server.SetClientIdentities(map[string]uint64{"alice": 42})
-	if err := server.Start([]byte(vlessMultiplexServerConfig(serverPort, "alice", uuid1))); err != nil {
+	// Use a synthetic managed fixture with no provenance sidecar.
+	if err := server.StartWithInboundOrigins([]byte(vlessMultiplexServerConfig(serverPort, "alice", uuid1)), nil, nil); err != nil {
 		t.Fatalf("start mux server: %v", err)
 	}
 	t.Cleanup(func() { _ = server.Stop() })

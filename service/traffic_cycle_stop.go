@@ -35,6 +35,7 @@ type TrafficCycleStopResult struct {
 type trafficCycleStopBlockState struct {
 	core           *core.Core
 	owner          *ConfigTrafficCycleLifecycle
+	defaultOwner   *DefaultTrafficStop
 	tracker        *core.SessionTracker
 	db             *gorm.DB
 	targetIdentity string
@@ -69,7 +70,7 @@ func trafficCycleStartBlockedError() error {
 	if !block.stopConfirmed {
 		state = "stop result unconfirmed"
 	}
-	return fmt.Errorf("%w: old traffic stop settlement (%s, instance %s) is unresolved; only the original holder may complete it against the same target and ledger", ErrTrafficCycleLifecycleUnproven, state, block.instance)
+	return fmt.Errorf("%w: old traffic stop settlement (%s, instance %s) is unresolved; only the original holder may complete it against the same target", ErrTrafficCycleLifecycleUnproven, state, block.instance)
 }
 
 func (l *ConfigTrafficCycleLifecycle) validateStopTargetLocked(db *gorm.DB, expectedIdentity, label string) error {
@@ -87,14 +88,14 @@ func (l *ConfigTrafficCycleLifecycle) validateStopTargetLocked(db *gorm.DB, expe
 	return nil
 }
 
-func (l *ConfigTrafficCycleLifecycle) stopCoreLockedForTrafficCycle() error {
+func (s *ConfigService) stopCoreLockedForTrafficCycle() error {
 	if trafficCycleStopCoreCallHook != nil {
 		return trafficCycleStopCoreCallHook()
 	}
-	return l.configService.stopCoreLocked()
+	return s.stopCoreLocked()
 }
 
-func (l *ConfigTrafficCycleLifecycle) publishStopBlock(block *trafficCycleStopBlockState, stopConfirmed bool, stopErr error) *trafficCycleStopBlockState {
+func publishTrafficStopBlock(block *trafficCycleStopBlockState, stopConfirmed bool, stopErr error) *trafficCycleStopBlockState {
 	next := *block
 	next.stopConfirmed = stopConfirmed
 	next.stopErr = stopErr
@@ -195,7 +196,7 @@ func (l *ConfigTrafficCycleLifecycle) StopCoreAndSettle(ctx context.Context, acc
 		return result, err
 	}
 
-	block := l.publishStopBlock(&trafficCycleStopBlockState{
+	block := publishTrafficStopBlock(&trafficCycleStopBlockState{
 		core:           coreInstance,
 		owner:          l,
 		tracker:        tracker,
@@ -207,19 +208,19 @@ func (l *ConfigTrafficCycleLifecycle) StopCoreAndSettle(ctx context.Context, acc
 	// Seal before the real stop; the post-stop final settlement waits for the
 	// real drain result and refuses unhanded/in-flight/unprovable/UDP paths.
 	tracker.SealTrafficDrain()
-	if err := l.stopCoreLockedForTrafficCycle(); err != nil {
-		l.publishStopBlock(block, false, err)
+	if err := l.configService.stopCoreLockedForTrafficCycle(); err != nil {
+		publishTrafficStopBlock(block, false, err)
 		result.Instance = instance
 		result.Stopped = false
 		return result, fmt.Errorf("%w: core stop failed or result uncertain; final settlement not attempted: %w", ErrTrafficCycleLifecycleUnproven, err)
 	}
 	if corePtr == nil || corePtr.IsRunning() || corePtr.GetInstance() != nil {
 		detachErr := errors.New("old core instance not detached after stop")
-		l.publishStopBlock(block, false, detachErr)
+		publishTrafficStopBlock(block, false, detachErr)
 		result.Instance = instance
 		return result, fmt.Errorf("%w: core stop did not detach old instance; final settlement not attempted", ErrTrafficCycleLifecycleUnproven)
 	}
-	block = l.publishStopBlock(block, true, nil)
+	block = publishTrafficStopBlock(block, true, nil)
 	result.Stopped = true
 	result.Instance = instance
 	if err := ctx.Err(); err != nil {

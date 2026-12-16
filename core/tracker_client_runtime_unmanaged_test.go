@@ -160,18 +160,23 @@ func TestClientRuntimeUnmanagedOverflowAndAckPerSource(t *testing.T) {
 	if !overflow.Clients[0].Ambiguous {
 		t.Fatal("batch overflow lost ambiguity for pending MaxInt64 buckets")
 	}
-	// A real batch/ACK equalizes both sources at MaxInt64; no overflow-driven
-	// false pending when each source is fully acknowledged.
+	// A batch whose unmanaged name projection overflows int64 cannot be
+	// acknowledged; its raw fragments stay pending for reconciliation.
 	overflowBatch := tracker.ReadTrafficBatch()
-	if !tracker.AckTrafficBatch(overflowBatch.ID) {
-		t.Fatal("ack overflow batch failed")
+	if !overflowBatch.CounterOverflow || tracker.AckTrafficBatch(overflowBatch.ID) {
+		t.Fatal("overflow batch was not flagged or was acknowledged")
 	}
 	ackedOverflow := tracker.ClientRuntimeSummarySnapshot([]uint64{42}, "alice")
-	if ackedOverflow.Clients[0].Ambiguous {
-		t.Fatal("acknowledged MaxInt64 sources falsely remained ambiguous")
+	if !ackedOverflow.Clients[0].Ambiguous {
+		t.Fatal("overflow pending batch lost ambiguity")
 	}
 
 	// ACK then new traffic per source/direction is bounded and exact.
+	tracker = NewSessionTracker()
+	firstClean := tracker.ReadTrafficBatch()
+	if !tracker.AckTrafficBatch(firstClean.ID) {
+		t.Fatal("ack empty clean batch failed")
+	}
 	unmanagedBob, legacyBob := install(tracker, "bob", 5, 2, 3, 1)
 	beforeAck := tracker.ClientRuntimeSummarySnapshot([]uint64{43}, "bob")
 	if !beforeAck.Clients[0].Ambiguous {

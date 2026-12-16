@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -52,6 +53,11 @@ type pendingUserDelta struct {
 }
 
 var (
+	errUnrepresentableLegacyStats = errors.New("sampled traffic cannot be represented")
+	errUnconfirmedLegacyStats     = errors.New("unconfirmed legacy traffic requires reconciliation")
+)
+
+var (
 	// Guards both values below: SaveStats runs on the ten-second cron while
 	// GetOnlines is read from a gin handler.
 	statsMu         sync.Mutex
@@ -62,6 +68,9 @@ var (
 	// single SQLITE_BUSY loses the whole ten-second window for every user.
 	pendingStats []model.Stats
 	pendingUsage map[uint]*pendingUserDelta
+
+	// A single cut may await durable retention after a write failure.
+	unwrittenRejectedLegacyStats *rejectedLegacyStatsSample
 )
 
 type StatsService struct {
@@ -87,6 +96,9 @@ func checkLegacyStatsReset() *ClientResourceError {
 	if statsCommitBarrier() != nil {
 		return uncertainLegacyStatsResetError()
 	}
+	if block := trafficCycleStopBlockedForCurrentCore(); block != nil && block.defaultOwner != nil {
+		return clientErr("DB_BUSY", "default traffic stop settlement is pending; retry the reset after settlement succeeds")
+	}
 	statsMu.Lock()
 	hasPending := len(pendingStats) != 0 || len(pendingUsage) != 0
 	statsMu.Unlock()
@@ -100,13 +112,21 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	legacyStatsSettlementMu.Lock()
 	defer legacyStatsSettlementMu.Unlock()
 	if statsCommitBarrier() != nil {
+		// Reconciliation records are never replayed into SQL. Their write can
+		// be retried while the unknown commit still blocks any new accounting.
+		if err := retryRejectedLegacyStats(database.GetDB(), nil); err != nil {
+			return errors.Join(errStatsCommitUnknown, err)
+		}
 		return errStatsCommitUnknown
+	}
+	if block := trafficCycleStopBlockedForCurrentCore(); block != nil && block.defaultOwner != nil {
+		return trafficCycleStartBlockedError()
 	}
 	tracker, _ := legacyStatsTracker()
 	if tracker == nil {
 		return nil
 	}
-	return s.saveStatsWindowLocked(database.GetDB(), tracker, enableTraffic, bucketSeconds)
+	return s.saveStatsWindowLocked(database.GetDB(), tracker, enableTraffic, bucketSeconds, nil)
 }
 
 func legacyStatsTracker() (*core.SessionTracker, bool) {
@@ -120,67 +140,127 @@ func legacyStatsTracker() (*core.SessionTracker, bool) {
 }
 
 // saveStatsWindowLocked advances exactly one default tracker window. It is
-// shared by the ordinary tick and the exclusive pre-reset cut.
-func (s *StatsService) saveStatsWindowLocked(db *gorm.DB, tracker *core.SessionTracker, enableTraffic bool, bucketSeconds int64) error {
-	identity, err := loadClientIdentitySnapshot(db)
-	if err != nil {
+// shared by the ordinary tick and the exclusive pre-reset and stop cuts.
+// db is the canonical handle. Only SQL execution uses the caller's context.
+func (s *StatsService) saveStatsWindowLocked(db *gorm.DB, tracker *core.SessionTracker, enableTraffic bool, bucketSeconds int64, ctx context.Context) error {
+	if err := retryRejectedLegacyStats(db, ctx); err != nil {
 		return err
 	}
-	drained := tracker.GetStats()
+	sample := tracker.DrainLegacyStats()
 	if afterStatsDrainHook != nil {
 		afterStatsDrainHook()
 	}
-	err = s.saveStatsDrained(db, identity, *drained, enableTraffic, bucketSeconds)
+	return s.persistLegacyStatsCut(db, sample, enableTraffic, bucketSeconds, ctx)
+}
+
+// legacyStatsReconciliationSample extracts unverified ID claims and no-ID
+// shares that may belong to a customer. Other shares stay in history only.
+func legacyStatsReconciliationSample(sample core.LegacyStatsSample) (core.LegacyStatsSample, bool) {
+	var retained core.LegacyStatsSample
+	unverified := sample.UnverifiedUsers
+	if len(unverified) == 0 && len(sample.ConfirmedUsers) == 0 {
+		unverified = sample.Users
+	}
+	retained.Users = unverified
+	retained.UnverifiedUsers = unverified
+	for _, source := range sample.UnmanagedSources {
+		if source.Origin == core.TrafficOriginStatic || (source.Origin != core.TrafficOriginPanel && !source.HasPrincipal) {
+			continue
+		}
+		retained.UnmanagedSources = append(retained.UnmanagedSources, source)
+		if source.Tag != "" {
+			retained.Unmanaged = append(retained.Unmanaged, source.TagTraffic)
+		}
+	}
+	return retained, len(retained.Users) != 0 || len(retained.UnmanagedSources) != 0
+}
+
+func (s *StatsService) persistLegacyStatsCut(db *gorm.DB, sample core.LegacyStatsSample, enableTraffic bool, bucketSeconds int64, ctx context.Context) error {
+	var err error
+	if sample.HistoryOverflow {
+		err = fmt.Errorf("%w: user history overflow", errUnrepresentableLegacyStats)
+	} else {
+		execDB := db
+		if ctx != nil {
+			execDB = db.WithContext(ctx)
+		}
+		err = s.settleStatsSample(execDB, sample.Stats, sample.ConfirmedUsers, enableTraffic, bucketSeconds)
+	}
+	if errors.Is(err, errUnrepresentableLegacyStats) {
+		return holdRejectedLegacyStats(db, sample, err, enableTraffic, bucketSeconds, ctx)
+	}
 	if errors.Is(err, errStatsCommitUnknown) {
-		return errStatsCommitUnknown
+		err = errStatsCommitUnknown
+	}
+	if retained, needed := legacyStatsReconciliationSample(sample); needed {
+		retainErr := holdRejectedLegacyStats(db, retained, errUnconfirmedLegacyStats, enableTraffic, bucketSeconds, ctx)
+		if errors.Is(retainErr, errLegacyStatsRetentionUnconfirmed) {
+			if err != nil {
+				return errors.Join(err, retainErr)
+			}
+			return retainErr
+		}
 	}
 	return err
 }
 
-// saveStatsDrained persists one drained batch plus any previously failed
-// pending batch. Pending usage is kept keyed by the stable client id captured
-// at its first collection; only the new drained rows use the new identity
-// snapshot, then the two are merged by id.
-func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, drained []model.Stats, enableTraffic bool, bucketSeconds int64) (err error) {
+// saveStatsDrained adapts the old pre-resolved rows used by settlement callers
+// and fixtures. The live tracker path supplies ownership in the same cut.
+func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, drained []model.Stats, enableTraffic bool, bucketSeconds int64) error {
+	var usage []core.UserTrafficDelta
+	for _, stat := range drained {
+		id := identity[stat.Tag]
+		if stat.Resource != "user" || id == 0 {
+			continue
+		}
+		delta := core.UserTrafficDelta{ClientID: uint64(id)}
+		if stat.Direction {
+			delta.Up = stat.Traffic
+		} else {
+			delta.Down = stat.Traffic
+		}
+		usage = append(usage, delta)
+	}
+	return s.settleStatsSample(db, drained, usage, enableTraffic, bucketSeconds)
+}
+
+// settleStatsSample merges previously failed usage by its original ID. The
+// history projection is independent and never used to assign customer usage.
+func (s *StatsService) settleStatsSample(db *gorm.DB, drained []model.Stats, usage []core.UserTrafficDelta, enableTraffic bool, bucketSeconds int64) (err error) {
 	now := time.Now().Unix()
 	statsMu.Lock()
-	prevStats := pendingStats
-	prevUsage := pendingUsage
-	pendingStats = nil
-	pendingUsage = nil
-	batch := mergeStats(append(prevStats, drained...))
-	mergedUsage := make(map[uint]*pendingUserDelta, len(prevUsage))
-	for id, delta := range prevUsage {
+	mergedUsage := make(map[uint]*pendingUserDelta, len(pendingUsage))
+	for id, delta := range pendingUsage {
 		if delta == nil {
 			continue
 		}
 		copied := *delta
 		mergedUsage[id] = &copied
 	}
-	for _, stat := range drained {
-		if stat.Resource != "user" {
-			continue
+	for _, fragment := range usage {
+		id := uint(fragment.ClientID)
+		if id == 0 || uint64(id) != fragment.ClientID || fragment.ClientID > math.MaxInt64 || fragment.Up < 0 || fragment.Down < 0 {
+			statsMu.Unlock()
+			return fmt.Errorf("%w: invalid client usage fragment", errUnrepresentableLegacyStats)
 		}
-		clientID, ok := identity[stat.Tag]
-		if !ok {
-			// The name existed when counters were drained but is not in the
-			// collection-time snapshot; do not guess a same-name replacement.
-			continue
-		}
-		delta := mergedUsage[clientID]
+		delta := mergedUsage[id]
 		if delta == nil {
-			delta = &pendingUserDelta{ClientId: clientID, OnlineAt: now}
-			mergedUsage[clientID] = delta
+			delta = &pendingUserDelta{ClientId: id}
+			mergedUsage[id] = delta
 		}
-		if stat.Direction {
-			delta.Up += stat.Traffic
-		} else {
-			delta.Down += stat.Traffic
+		if delta.Up > math.MaxInt64-fragment.Up || delta.Down > math.MaxInt64-fragment.Down {
+			statsMu.Unlock()
+			return fmt.Errorf("%w: usage exceeds int64 for client %d", errUnrepresentableLegacyStats, id)
 		}
+		delta.Up += fragment.Up
+		delta.Down += fragment.Down
 		if now > delta.OnlineAt {
 			delta.OnlineAt = now
 		}
 	}
+	batch := mergeStats(append(pendingStats, drained...))
+	pendingStats = nil
+	pendingUsage = nil
 	statsMu.Unlock()
 
 	online := &onlines{}

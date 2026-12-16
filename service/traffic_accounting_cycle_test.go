@@ -1516,7 +1516,7 @@ func TestTrafficAccountingCycleOldInstanceDoesNotForgeOnlineBothBackends(t *test
 		if err := corePtr.Stop(); err != nil {
 			t.Fatalf("stop first production core: %v", err)
 		}
-		if err := corePtr.Start(cfgBytes); err != nil {
+		if err := corePtr.StartWithInboundOrigins(cfgBytes, nil, nil); err != nil {
 			t.Fatalf("restart production core: %v", err)
 		}
 		box2 := corePtr.GetInstance()
@@ -1650,7 +1650,7 @@ func TestTrafficAccountingCycleOldInstanceSuccessIsolationBothBackends(t *testin
 		if err := corePtr.Stop(); err != nil {
 			t.Fatalf("stop old production core: %v", err)
 		}
-		if err := corePtr.Start(cfgBytes); err != nil {
+		if err := corePtr.StartWithInboundOrigins(cfgBytes, nil, nil); err != nil {
 			t.Fatalf("start new production core: %v", err)
 		}
 		box2 := corePtr.GetInstance()

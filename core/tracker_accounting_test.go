@@ -92,7 +92,7 @@ func TestTrafficBatchConcurrentWritersExactConservation(t *testing.T) {
 		{tallyKey("inbound", "in", 0), tracker.inbounds["in"]},
 		{tallyKey("outbound", "direct", 0), tracker.outbounds["direct"]},
 		{tallyKey("identity", "alice", 42), tracker.identities[identityKey{ClientID: 42, Name: "alice"}]},
-		{tallyKey("unmanaged", "static", 0), tracker.unmanaged["static"]},
+		{tallyKey("unmanaged", "static", 0), tracker.unmanagedSourceCounterLocked("static", unmanagedSourceKey{inbound: "in-static", origin: TrafficOriginUnknown})},
 	}
 	tracker.access.Unlock()
 
@@ -214,7 +214,7 @@ func TestGetStatsToBatchBoundaryConservation(t *testing.T) {
 	outbound := tracker.outbounds["direct"]
 	idOld := tracker.identities[identityKey{ClientID: 42, Name: "alice"}]
 	idNew := tracker.identities[identityKey{ClientID: 99, Name: "alice"}]
-	unmanaged := tracker.unmanaged["alice"]
+	unmanaged := tracker.unmanagedSourceCounterLocked("alice", unmanagedSourceKey{inbound: "in", origin: TrafficOriginUnknown})
 	tracker.access.Unlock()
 
 	// Each routed chunk increments inbound, outbound and one canonical user

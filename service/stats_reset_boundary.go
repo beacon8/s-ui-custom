@@ -106,7 +106,7 @@ func beginDefaultTrafficResetIf(db *gorm.DB, due func() (bool, *ClientResourceEr
 	if database.GetDB() != db || currentResetStatsScheduler.Load() != binding {
 		return nil, false, unavailable()
 	}
-	if err := (&StatsService{}).saveStatsWindowLocked(db, tracker, binding.enableTraffic, binding.bucketSeconds); err != nil {
+	if err := (&StatsService{}).saveStatsWindowLocked(db, tracker, binding.enableTraffic, binding.bucketSeconds, nil); err != nil {
 		if errors.Is(err, errStatsCommitUnknown) {
 			return nil, false, uncertainLegacyStatsResetError()
 		}

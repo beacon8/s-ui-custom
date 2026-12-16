@@ -72,9 +72,14 @@ type Options struct {
 	Context                    context.Context
 	PlatformLogWriter          log.PlatformWriter
 	NetworkNamespaceHolderArgs []string
-	proxyAuthOwners            map[string][]ProxyAuthOwner
-	managedRoutes              map[string]string
-	managedRoutesEnabled       bool
+	// LocalPacketDrain opts this Box into completion proof for directly owned
+	// UDP sessions handled by the pinned route.ConnectionManager.
+	LocalPacketDrain     bool
+	proxyAuthOwners      map[string][]ProxyAuthOwner
+	vlessUsageOrigins    map[string][]VLESSUsageOrigin
+	staticVLESSConfig    bool
+	managedRoutes        map[string]string
+	managedRoutesEnabled bool
 }
 
 func Context(
@@ -245,6 +250,7 @@ func NewBox(options Options) (*Box, error) {
 	}
 	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"))
 	drainConnectionManager := newTrafficDrainConnectionManager(connectionManager, sessionTracker)
+	drainConnectionManager.localPacketDrain = options.LocalPacketDrain
 	service.MustRegister[adapter.ConnectionManager](ctx, drainConnectionManager)
 	// Must register after ConnectionManager: the Apple HTTP engine's proxy bridge reads it from the context when Manager.Start resolves the default client.
 	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
@@ -340,8 +346,12 @@ func NewBox(options Options) (*Box, error) {
 		} else {
 			tag = F.ToString(i)
 		}
+		inboundCtx := ctx
+		if inboundOptions.Type == C.TypeVLESS {
+			inboundCtx = withVLESSUsageOrigins(ctx, options.vlessUsageOrigins[tag], options.staticVLESSConfig)
+		}
 		err = inboundManager.Create(
-			ctx,
+			inboundCtx,
 			proxyAuthConstructorRouter(runtimeRouter, inboundOptions.Type, options.proxyAuthOwners[tag]),
 			logFactory.NewLogger(F.ToString("inbound/", inboundOptions.Type, "[", tag, "]")),
 			tag,

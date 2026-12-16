@@ -214,7 +214,7 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 		}
 		loadAndPublish()
 		serverPort := sessionIndexFreePort(t)
-		if err := server.Start([]byte(crpVlessServerConfig(serverPort, "crp-alice", uuid))); err != nil {
+		if err := server.StartWithInboundOrigins([]byte(crpVlessServerConfig(serverPort, "crp-alice", uuid)), nil, nil); err != nil {
 			t.Fatal("start vless server failed")
 		}
 		tracker := server.GetInstance().SessionTracker()
@@ -370,7 +370,7 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 			t.Fatalf("stopped core runtime %s, want null", crpRuntimeFields(rt))
 		}
 		// Restart generation change: fresh tracker; old online generation is gone.
-		if err := server.Start([]byte(crpVlessServerConfig(serverPort, "crp-alice", uuid))); err != nil {
+		if err := server.StartWithInboundOrigins([]byte(crpVlessServerConfig(serverPort, "crp-alice", uuid)), nil, nil); err != nil {
 			t.Fatalf("restart core: %v", err)
 		}
 		newTracker := server.GetInstance().SessionTracker()

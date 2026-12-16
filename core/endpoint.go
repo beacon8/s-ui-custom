@@ -22,6 +22,10 @@ func (c *Core) AddInbound(config []byte) error {
 }
 
 func (c *Core) AddInboundWithProxyAuthOwners(config []byte, owners []ProxyAuthOwner) error {
+	return c.AddInboundWithOrigins(config, owners, nil)
+}
+
+func (c *Core) AddInboundWithOrigins(config []byte, owners []ProxyAuthOwner, vless []VLESSUsageOrigin) error {
 	box, err := c.running()
 	if err != nil {
 		return err
@@ -63,6 +67,9 @@ func (c *Core) AddInboundWithProxyAuthOwners(config []byte, owners []ProxyAuthOw
 		state.mu.Unlock()
 	}
 	createCtx := box.scope.Context()
+	if vlessTarget {
+		createCtx = withVLESSUsageOrigins(createCtx, vless, false)
+	}
 	if plan != nil {
 		createCtx = suiVless.WithRebuildPlan(createCtx, plan)
 	}

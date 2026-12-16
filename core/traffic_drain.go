@@ -32,6 +32,8 @@ const (
 	trafficDrainCandidateUnhanded
 	trafficDrainCandidateManagedTCP
 	trafficDrainCandidateCompletedTCP
+	trafficDrainCandidateManagedPacket
+	trafficDrainCandidateCompletedPacket
 	trafficDrainCandidateRejected
 	trafficDrainCandidateUnprovableClosed
 	trafficDrainCandidatePacketUnprovable
@@ -49,6 +51,8 @@ type trafficDrainState struct {
 	sealed            bool
 	unhanded          int
 	inFlightTCP       int
+	inFlightPacket    int
+	completedPacket   int
 	rejected          int
 	completedTCP      int
 	unprovableClosed  int
@@ -59,13 +63,16 @@ type trafficDrainState struct {
 // TrafficDrainStatus is an atomic snapshot of the private drain primitive.
 // Sealed is sticky. Unhanded means candidates registered by the tracker but
 // not yet taken over by the ConnectionManager wrapper; InFlightTCP means
-// taken over and waiting for the original TCP onClose; Rejected means sealed
+// taken over and waiting for the original TCP onClose. InFlightPacket tracks
+// opted-in packets waiting for both copy directions. Rejected means sealed
 // before countable I/O; UnprovableClosed and PacketUnsupported mean the gate
 // cannot prove byte-count completion and WaitTrafficDrain will fail closed.
 type TrafficDrainStatus struct {
 	Sealed            bool
 	Unhanded          int
 	InFlightTCP       int
+	InFlightPacket    int
+	CompletedPacket   int
 	Rejected          int
 	CompletedTCP      int
 	UnprovableClosed  int
@@ -103,6 +110,8 @@ func (t *SessionTracker) trafficDrainStatusLocked() TrafficDrainStatus {
 		Sealed:            t.trafficDrain.sealed,
 		Unhanded:          t.trafficDrain.unhanded,
 		InFlightTCP:       t.trafficDrain.inFlightTCP,
+		InFlightPacket:    t.trafficDrain.inFlightPacket,
+		CompletedPacket:   t.trafficDrain.completedPacket,
 		Rejected:          t.trafficDrain.rejected,
 		CompletedTCP:      t.trafficDrain.completedTCP,
 		UnprovableClosed:  t.trafficDrain.unprovableClosed,
@@ -138,11 +147,14 @@ func (t *SessionTracker) TrafficDrainStatus() TrafficDrainStatus {
 
 // WaitTrafficDrain waits for registered candidates to resolve. It requires a
 // prior SealTrafficDrain. It succeeds only when no unhanded candidate remains,
-// no ConnectionManager-taken TCP connection is in flight, and no unprovable
-// closed or packet path has made completion unprovable. Unprovable/packet
-// failures are sticky scalar failures (bounded and immediate, not per-connection
-// accumulation). Cancellation and timeout are retryable and never release a
-// lease or mark anything drained.
+// no ConnectionManager-taken connection is in flight, and no unprovable
+// closed or packet path has made completion unprovable. The TCP and opted-in
+// packet completion boundaries leave each source either strongly held or
+// already observed, so the final sample can read completed writes even before
+// finalizers run.
+// Unprovable/packet failures are sticky scalar failures (bounded and immediate,
+// not per-connection accumulation). Cancellation and timeout are retryable and
+// never release a lease or mark anything drained.
 func (t *SessionTracker) WaitTrafficDrain(ctx context.Context) (TrafficDrainStatus, error) {
 	if t == nil {
 		return TrafficDrainStatus{}, ErrTrafficDrainNotSealed
@@ -165,7 +177,7 @@ func (t *SessionTracker) WaitTrafficDrain(ctx context.Context) (TrafficDrainStat
 			}
 			return status, errors.Join(errs...)
 		}
-		if status.Unhanded == 0 && status.InFlightTCP == 0 {
+		if status.Unhanded == 0 && status.InFlightTCP == 0 && status.InFlightPacket == 0 {
 			t.access.Unlock()
 			return status, nil
 		}
@@ -173,14 +185,14 @@ func (t *SessionTracker) WaitTrafficDrain(ctx context.Context) (TrafficDrainStat
 			t.trafficDrain.waitCh = make(chan struct{})
 		}
 		waitCh := t.trafficDrain.waitCh
-		unhanded, inFlight := status.Unhanded, status.InFlightTCP
+		unhanded, tcp, packet := status.Unhanded, status.InFlightTCP, status.InFlightPacket
 		t.access.Unlock()
 		select {
 		case <-ctx.Done():
 			t.access.Lock()
 			status = t.trafficDrainStatusLocked()
 			t.access.Unlock()
-			return status, fmt.Errorf("traffic drain incomplete (unhanded=%d in_flight_tcp=%d): %w", unhanded, inFlight, ctx.Err())
+			return status, fmt.Errorf("traffic drain incomplete (unhanded=%d in_flight_tcp=%d in_flight_packet=%d): %w", unhanded, tcp, packet, ctx.Err())
 		case <-waitCh:
 		}
 	}
@@ -234,8 +246,8 @@ func (t *SessionTracker) leaveTrafficDrainCandidateLocked(session *Session) {
 			t.trafficDrain.unprovableClosed++
 		}
 		t.notifyTrafficDrainLocked()
-	case trafficDrainCandidateManagedTCP:
-		// Keep the in-flight lease until wrapped onClose; Close/unlink is not completion.
+	case trafficDrainCandidateManagedTCP, trafficDrainCandidateManagedPacket:
+		// Keep the lease. Closing the original connection is not completion.
 	}
 }
 
@@ -280,6 +292,11 @@ func (t *SessionTracker) completeTrafficDrainTCP(session *Session) {
 	defer t.access.Unlock()
 	candidate := &session.trafficDrain
 	if candidate.network == trafficDrainNetworkTCP && candidate.state == trafficDrainCandidateManagedTCP {
+		// Unlink may precede the last write. If this drops the final source
+		// reference, fold the atomics before making the completion visible.
+		if t.sessions[session.ID] != session {
+			session.releaseUsageSourceLocked()
+		}
 		candidate.state = trafficDrainCandidateCompletedTCP
 		t.trafficDrain.inFlightTCP--
 		t.trafficDrain.completedTCP++
@@ -290,7 +307,7 @@ func (t *SessionTracker) completeTrafficDrainTCP(session *Session) {
 // handlePacketDrainEntry is a single atomic critical section for sealed
 // admission versus packet-unprovable marking; unlike the round-2 diagnostic
 // isSealed + markPacketUnsupported sequence there is no split lock.
-func (t *SessionTracker) handlePacketDrainEntry(session *Session) error {
+func (t *SessionTracker) handlePacketDrainEntry(session *Session, managed bool) error {
 	if t == nil || session == nil {
 		return errTrafficDrainNetworkMismatch
 	}
@@ -309,15 +326,20 @@ func (t *SessionTracker) handlePacketDrainEntry(session *Session) error {
 			t.notifyTrafficDrainLocked()
 			return errTrafficDrainSealed
 		}
-		// Once a packet route is handed to the original manager its first
-		// direction onClose is not a completion proof; mark the tracker sticky
-		// unprovable and delegate the original behavior unchanged.
-		candidate.state = trafficDrainCandidatePacketUnprovable
 		t.trafficDrain.unhanded--
-		t.trafficDrain.packetUnsupported++
+		if managed {
+			candidate.state = trafficDrainCandidateManagedPacket
+			t.trafficDrain.inFlightPacket++
+		} else {
+			candidate.state = trafficDrainCandidatePacketUnprovable
+			t.trafficDrain.packetUnsupported++
+		}
 		t.notifyTrafficDrainLocked()
 		return nil
 	case trafficDrainCandidatePacketUnprovable:
+		if managed {
+			return ErrTrafficDrainPacketUnsupported
+		}
 		if t.trafficDrain.sealed {
 			return errTrafficDrainSealed
 		}
@@ -400,13 +422,13 @@ func trafficDrainOnceCallback(onClose N.CloseHandlerFunc) N.CloseHandlerFunc {
 // trafficDrainConnectionManager embeds and delegates the original public
 // adapter.ConnectionManager. Only the two public connection entrypoints are
 // intercepted: NewConnection admits/releases protected TCP candidates around
-// the original copy/onClose; NewPacketConnection never claims TCP completion
-// and marks protected packet delegation unprovable atomically. All other
-// methods and all copy/counter/cache/rate/handshake/auth behavior stay owned
-// by the original manager/outbound implementations.
+// the original copy/onClose. The optional managed packet path admits a lease
+// only for the fixed route manager and a directly owned session wrapper.
+// All copying, counting, and lifecycle callbacks stay in the original manager.
 type trafficDrainConnectionManager struct {
 	adapter.ConnectionManager
-	tracker *SessionTracker
+	tracker          *SessionTracker
+	localPacketDrain bool
 }
 
 func newTrafficDrainConnectionManager(base adapter.ConnectionManager, tracker *SessionTracker) *trafficDrainConnectionManager {
@@ -470,11 +492,19 @@ func (m *trafficDrainConnectionManager) NewPacketConnection(ctx context.Context,
 		_ = N.CloseOnHandshakeFailure(conn, trafficDrainOnceCallback(onClose), errTrafficDrainNetworkMismatch)
 		return
 	}
-	if err := m.tracker.handlePacketDrainEntry(lookup.session); err != nil {
+	managed := m.canDrainLocalPacket(conn)
+	if err := m.tracker.handlePacketDrainEntry(lookup.session, managed); err != nil {
 		_ = N.CloseOnHandshakeFailure(conn, trafficDrainOnceCallback(onClose), err)
 		return
 	}
-	// Keep packet copy/batching/unwrap/cache/rate/onClose exactly as the
-	// original manager implements it. Completion is deliberately not claimed.
-	m.ConnectionManager.NewPacketConnection(ctx, this, conn, metadata, onClose)
+	if !managed {
+		m.ConnectionManager.NewPacketConnection(ctx, this, conn, metadata, onClose)
+		return
+	}
+	witness := &trafficDrainPacketConn{PacketConn: conn, tracker: m.tracker, session: lookup.session}
+	m.ConnectionManager.NewPacketConnection(ctx, this, witness, metadata, onClose)
+	if !witness.copyStarted.Load() {
+		// The manager returned from setup failure before starting either copy.
+		m.tracker.completeLocalPacketDrain(lookup.session)
+	}
 }

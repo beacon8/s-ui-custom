@@ -528,7 +528,8 @@ func TestTrafficDrainRealVLESSTCPAndSmux(t *testing.T) {
 		}
 		server := NewCore()
 		server.SetClientIdentities(map[string]uint64{"alice": 42})
-		if err := server.Start([]byte(config)); err != nil {
+		// The fixture stands in for managed clients and carries no provenance.
+		if err := server.StartWithInboundOrigins([]byte(config), nil, nil); err != nil {
 			t.Fatalf("start real vless server: %v", err)
 		}
 		tracker := server.GetInstance().SessionTracker()

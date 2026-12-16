@@ -243,7 +243,8 @@ func TestTrafficAccountingLedgerAnchorAheadRecoveryBothBackends(t *testing.T) {
 		instance := "anchor-instance"
 		batch1 := core.TrafficBatch{
 			Instance: instance, ID: 8101, SampledAt: 1700000000000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}}},
 		}
 		entry1 := persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 8101, EnableTraffic: false, BucketSeconds: 60,
@@ -254,7 +255,8 @@ func TestTrafficAccountingLedgerAnchorAheadRecoveryBothBackends(t *testing.T) {
 		}
 		batch2 := core.TrafficBatch{
 			Instance: instance, ID: 8102, SampledAt: 1700000001000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 2, Down: 2}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 2, Down: 2}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 2, Down: 2}}},
 		}
 		entry2 := persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 8102, EnableTraffic: false, BucketSeconds: 60,
@@ -277,7 +279,8 @@ func TestTrafficAccountingLedgerAnchorAheadRecoveryBothBackends(t *testing.T) {
 		}
 		batch3 := core.TrafficBatch{
 			Instance: instance, ID: 8103, SampledAt: 1700000002000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 3, Down: 3}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 3, Down: 3}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 3, Down: 3}}},
 		}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: instance, BatchID: 8103, EnableTraffic: false, BucketSeconds: 60,
@@ -317,7 +320,8 @@ func TestTrafficAccountingLedgerAnchorNoRegressionBothBackends(t *testing.T) {
 		bindTrafficTargetForTest(t, acc, db)
 		batch1 := core.TrafficBatch{
 			Instance: "old-instance", ID: 8201, SampledAt: 1700000000000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 1, Down: 1}}},
 		}
 		entryOld := persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: "old-instance", BatchID: 8201, EnableTraffic: false, BucketSeconds: 60,
@@ -328,7 +332,8 @@ func TestTrafficAccountingLedgerAnchorNoRegressionBothBackends(t *testing.T) {
 		}
 		batch2 := core.TrafficBatch{
 			Instance: "new-instance", ID: 8301, SampledAt: 1700000001000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 2, Down: 2}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 2, Down: 2}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 2, Down: 2}}},
 		}
 		persistSyntheticEntry(t, acc, trafficSpoolEntry{
 			Instance: "new-instance", BatchID: 8301, EnableTraffic: false, BucketSeconds: 60,
@@ -487,7 +492,8 @@ func TestTrafficAccountingSQLiteTargetIdentityRejectsSamePathReplacement(t *test
 		CyclesKnown: true, SampleCycles: map[uint64]int64{uint64(c.Id): 0},
 		Batch: core.TrafficBatch{
 			Instance: "replace-instance", ID: 9001, SampledAt: 1700000000000,
-			Users: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 5, Down: 6}},
+			Users:       []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 5, Down: 6}},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{{ClientID: uint64(c.Id), Name: c.Name, Up: 5, Down: 6}}},
 		},
 	})
 	sqlDB, err := db.DB()

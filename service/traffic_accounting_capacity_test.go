@@ -488,6 +488,7 @@ func capacityInjectTraffic(t *testing.T, tracker *core.SessionTracker, idx, cycl
 		Destination:   destination,
 	}
 	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(idx + 1), Name: name})
+	ctx = core.WithTrafficOrigin(ctx, core.TrafficOriginPanel, uint64(idx+1))
 	tracked := tracker.RoutedConnection(ctx, conn, metadata, nil, nil)
 	remaining := int(up)
 	for remaining > 0 {

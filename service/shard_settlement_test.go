@@ -59,6 +59,7 @@ func (b *shardWireBridge) DialContext(_ context.Context, network, addr string) (
 		Destination: M.ParseSocksaddr(addr),
 	}
 	idCtx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: b.clientID, Name: b.name})
+	idCtx = core.WithTrafficOrigin(idCtx, core.TrafficOriginPanel, b.clientID)
 	tracked := b.tracker.RoutedConnection(idCtx, trackerSide, metadata, nil, &shardTestOutbound{tag: "direct"})
 	egressConn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
@@ -114,6 +115,7 @@ func routeShardTrackerBytes(t *testing.T, tracker *core.SessionTracker, clientID
 		Source: M.ParseSocksaddr("127.0.0.1:23001"), Destination: M.ParseSocksaddr("127.0.0.1:23002"),
 	}
 	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: clientID, Name: name})
+	ctx = core.WithTrafficOrigin(ctx, core.TrafficOriginPanel, clientID)
 	tracked := tracker.RoutedConnection(ctx, server, metadata, nil, &shardTestOutbound{tag: "direct"})
 	writeErr := make(chan error, 1)
 	go func() {

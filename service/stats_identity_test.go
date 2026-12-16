@@ -122,6 +122,12 @@ func TestStatsIdentityStableClientHistoryBothBackends(t *testing.T) {
 				{ClientID: uint64(cDup2.Id), Name: "same-name", Up: 4, Down: 5},
 				{ClientID: uint64(cRecreateOld.Id), Name: "recreated", Up: 1, Down: 2},
 			},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{
+				{ClientID: uint64(cRename.Id), Name: "stable-old", Up: 10, Down: 20},
+				{ClientID: uint64(cDup.Id), Name: "same-name", Up: 3, Down: 4},
+				{ClientID: uint64(cDup2.Id), Name: "same-name", Up: 4, Down: 5},
+				{ClientID: uint64(cRecreateOld.Id), Name: "recreated", Up: 1, Down: 2},
+			}},
 			Unmanaged: []core.TagTraffic{{Tag: "same-name", Up: 7, Down: 8}, {Tag: "guest", Up: 1, Down: 2}},
 		}
 		results, _ := settleBatch(batch1, true)
@@ -151,6 +157,10 @@ func TestStatsIdentityStableClientHistoryBothBackends(t *testing.T) {
 				{ClientID: uint64(cRename.Id), Name: "stable-new", Up: 5, Down: 6},
 				{ClientID: uint64(cRecreateNew.Id), Name: "recreated", Up: 2, Down: 4},
 			},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{
+				{ClientID: uint64(cRename.Id), Name: "stable-new", Up: 5, Down: 6},
+				{ClientID: uint64(cRecreateNew.Id), Name: "recreated", Up: 2, Down: 4},
+			}},
 			Unmanaged: []core.TagTraffic{{Tag: "stable-new", Up: 2, Down: 3}, {Tag: "recreated", Up: 1, Down: 1}},
 		}
 		settleBatch(batch2, true)
@@ -163,6 +173,10 @@ func TestStatsIdentityStableClientHistoryBothBackends(t *testing.T) {
 				{ClientID: uint64(cRename.Id), Name: "stable-new", Up: 7, Down: 8},
 				{ClientID: uint64(cRecreateNew.Id), Name: "recreated", Up: 3, Down: 5},
 			},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{
+				{ClientID: uint64(cRename.Id), Name: "stable-new", Up: 7, Down: 8},
+				{ClientID: uint64(cRecreateNew.Id), Name: "recreated", Up: 3, Down: 5},
+			}},
 			Unmanaged: []core.TagTraffic{{Tag: "stable-new", Up: 1, Down: 1}},
 		}
 		settleBatch(batch3, true)
@@ -177,6 +191,9 @@ func TestStatsIdentityStableClientHistoryBothBackends(t *testing.T) {
 			Users: []core.UserTrafficDelta{
 				{ClientID: uint64(cRename.Id), Name: "stable-new", Up: 9, Down: 9},
 			},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{
+				{ClientID: uint64(cRename.Id), Name: "stable-new", Up: 9, Down: 9},
+			}},
 		}
 		results, _ = settleBatch(batch4, false)
 		if results[0].HistoryRows != 0 {
@@ -211,6 +228,9 @@ func TestStatsIdentityStableClientHistoryBothBackends(t *testing.T) {
 			Users: []core.UserTrafficDelta{
 				{ClientID: uint64(cRename.Id), Name: "stable-new", Up: 1, Down: 2},
 			},
+			UserSources: &core.TrafficBatchUserSources{Confirmed: []core.UserTrafficDelta{
+				{ClientID: uint64(cRename.Id), Name: "stable-new", Up: 1, Down: 2},
+			}},
 			Unmanaged: []core.TagTraffic{{Tag: "stable-new", Up: 2, Down: 2}},
 		}
 		prevAfterCommit := trafficAccountingAfterCommitHook

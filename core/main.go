@@ -159,12 +159,17 @@ func (c *Core) running() (*Box, error) {
 // Start builds a box from the config and publishes it. The build and the start
 // run outside the lock -- they bind listeners and take seconds -- and only the
 // publish is locked, so a half-built box is never visible.
+// Start uses an independent, explicitly supplied static config.
 func (c *Core) Start(sbConfig []byte) error {
-	return c.StartWithProxyAuthOwners(sbConfig, nil)
+	return c.startWithInboundOrigins(sbConfig, nil, nil, true, nil)
 }
 
 func (c *Core) StartWithProxyAuthOwners(sbConfig []byte, owners map[string][]ProxyAuthOwner) error {
-	return c.StartWithRuntimeState(sbConfig, owners, nil)
+	return c.StartWithInboundOrigins(sbConfig, owners, nil)
+}
+
+func (c *Core) StartWithInboundOrigins(sbConfig []byte, owners map[string][]ProxyAuthOwner, vless map[string][]VLESSUsageOrigin) error {
+	return c.startWithInboundOrigins(sbConfig, owners, vless, false, nil)
 }
 
 // StartWithRuntimeState starts a box with both construction-time proxy
@@ -172,6 +177,16 @@ func (c *Core) StartWithProxyAuthOwners(sbConfig []byte, owners map[string][]Pro
 // enables the runtime managed route sentinel even when empty, so later
 // bindings can hot-switch without rebuilding the router.
 func (c *Core) StartWithRuntimeState(sbConfig []byte, owners map[string][]ProxyAuthOwner, routes map[string]string) error {
+	return c.StartWithRuntimeStateAndOrigins(sbConfig, owners, routes, nil)
+}
+
+// StartWithRuntimeStateAndOrigins is StartWithRuntimeState plus the VLESS
+// credential-row origin sidecar used by confirmed panel accounting.
+func (c *Core) StartWithRuntimeStateAndOrigins(sbConfig []byte, owners map[string][]ProxyAuthOwner, routes map[string]string, vless map[string][]VLESSUsageOrigin) error {
+	return c.startWithInboundOrigins(sbConfig, owners, vless, false, routes)
+}
+
+func (c *Core) startWithInboundOrigins(sbConfig []byte, owners map[string][]ProxyAuthOwner, vless map[string][]VLESSUsageOrigin, static bool, routes map[string]string) error {
 	prepared, err := prepareManagedRouteConfig(sbConfig, routes)
 	if err != nil {
 		return common.NewErrorf("unmarshal config: %v", err)
@@ -186,7 +201,10 @@ func (c *Core) StartWithRuntimeState(sbConfig []byte, owners map[string][]ProxyA
 	instance, err := NewBox(Options{
 		Context:              c.ctx,
 		Options:              opt,
+		LocalPacketDrain:     true,
 		proxyAuthOwners:      owners,
+		vlessUsageOrigins:    vless,
+		staticVLESSConfig:    static,
 		managedRoutes:        routes,
 		managedRoutesEnabled: routes != nil,
 	})

@@ -278,6 +278,8 @@ type Session struct {
 
 	closer         io.Closer
 	authGen        *identity.AuthGeneration
+	usageUnmanaged bool
+	usageSource    *unmanagedSourceCounter
 	rate           *userRate
 	ipKey          netip.Prefix
 	listElem       *list.Element
@@ -487,14 +489,17 @@ type SessionTracker struct {
 	instanceID string
 	// Stable-id accounting ledger (see tracker_usage.go): monotonic counters
 	// plus per-category acknowledgment watermarks and immutable read batches.
-	identities     map[identityKey]Counter
-	identityByID   map[uint64]identityBuckets
-	unmanaged      map[string]Counter
-	inboundAcked   map[string]userTrafficTotal
-	outboundAcked  map[string]userTrafficTotal
-	userAcked      map[string]userTrafficTotal
-	identityAcked  map[identityKey]userTrafficTotal
-	unmanagedAcked map[string]userTrafficTotal
+	identities            map[identityKey]Counter
+	identityByID          map[uint64]identityBuckets
+	unmanaged             map[string]Counter // pre-source compatibility counters
+	unmanagedSources      map[string]map[unmanagedSourceKey]*unmanagedSourceCounter
+	unmanagedCompleted    map[string]userTrafficTotal // cumulative only, grouped by name
+	nextUnmanagedSourceID uint64
+	inboundAcked          map[string]userTrafficTotal
+	outboundAcked         map[string]userTrafficTotal
+	userAcked             map[string]userTrafficTotal
+	identityAcked         map[identityKey]userTrafficTotal
+	unmanagedAcked        map[string]userTrafficTotal
 	// recentTraffic is the read-only stable-id projection maintained under
 	// access in the existing GetStats identities loop: exact per-id du/dd for
 	// the most recent normal period, cleared by the next normal period.
@@ -1206,6 +1211,36 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 	if hasPrincipal && !principal.AuthValidForInbound(metadata.Inbound) {
 		return nil, nil, nil
 	}
+	var evidence trafficOriginEvidence
+	if ctx != nil {
+		evidence, _ = ctx.Value(trafficOriginContextKey{}).(trafficOriginEvidence)
+	}
+	origin := TrafficOriginUnknown
+	confirmed := false
+	switch evidence.origin {
+	case TrafficOriginStatic:
+		origin = TrafficOriginStatic
+	case TrafficOriginPanel:
+		if evidence.clientID == 0 || evidence.clientID == clientID {
+			origin = TrafficOriginPanel
+			confirmed = evidence.clientID != 0
+		}
+	}
+	usageUnmanaged := clientID == 0 || origin == TrafficOriginStatic
+	usageClientID := clientID
+	if usageUnmanaged {
+		usageClientID = 0
+	}
+	// An authenticated HTTP pipe has a separate accounting ID. Do not use
+	// it for admission, Session.ClientID, or the old name-only close indexes.
+	if ctx != nil && !hasPrincipal && origin != TrafficOriginStatic && network == N.NetworkTCP &&
+		metadata.LastInbound == "" && metadata.InboundDetour == "" {
+		if owner, ok := ctx.Value(httpPipeUsageKey{}).(httpPipeUsageOwner); ok && owner.clientID != 0 &&
+			owner.inbound == metadata.Inbound && owner.name == metadata.User {
+			usageClientID = owner.clientID
+			confirmed = true
+		}
+	}
 	user := metadata.User
 	if user == "" && hasPrincipal && identityName != "" {
 		user = identityName
@@ -1225,18 +1260,19 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 		client = metadata.Source
 	}
 	session := &Session{
-		Inbound:      metadata.Inbound,
-		User:         user,
-		ClientID:     clientID,
-		IdentityName: identityName,
-		Outbound:     outbound,
-		Network:      network,
-		Source:       metadata.Source,
-		Client:       client,
-		Destination:  metadata.Destination,
-		CreatedAt:    time.Now(),
-		Upload:       &atomic.Int64{},
-		Download:     &atomic.Int64{},
+		Inbound:        metadata.Inbound,
+		User:           user,
+		ClientID:       clientID,
+		IdentityName:   identityName,
+		Outbound:       outbound,
+		Network:        network,
+		Source:         metadata.Source,
+		Client:         client,
+		Destination:    metadata.Destination,
+		CreatedAt:      time.Now(),
+		Upload:         &atomic.Int64{},
+		Download:       &atomic.Int64{},
+		usageUnmanaged: usageUnmanaged,
 	}
 	if hasPrincipal {
 		session.authGen = principal.AuthGeneration()
@@ -1314,7 +1350,7 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 		t.userConns[session.User]++
 		session.rate = t.rateStateLocked(session.User)
 	}
-	if clientID > 0 {
+	if !usageUnmanaged {
 		// Track the newest authenticated id/name pair only for standalone
 		// trackers without an authorization registry. A same-name recreation
 		// replaces the old id; a rename of the same id drops the old name
@@ -1333,11 +1369,16 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 			t.activeIdentity[identityName] = clientID
 			t.activeNameByID[clientID] = identityName
 		}
-		counter := t.loadOrCreateIdentityCounterLocked(identityKey{ClientID: clientID, Name: identityName})
+	}
+	if usageClientID != 0 {
+		counter := t.loadOrCreateIdentityCounterLocked(identityKey{ClientID: usageClientID, Name: identityName, confirmed: confirmed})
 		readCounter = append(readCounter, counter.read)
 		writeCounter = append(writeCounter, counter.write)
-	} else if identityName != "" {
-		counter := t.loadOrCreateCounter(t.unmanaged, identityName)
+	} else {
+		counter, source := t.loadUnmanagedSourceLocked(identityName, unmanagedSourceKey{
+			inbound: session.Inbound, generation: session.authGen, origin: origin, hasPrincipal: hasPrincipal,
+		})
+		session.usageSource = source
 		readCounter = append(readCounter, counter.read)
 		writeCounter = append(writeCounter, counter.write)
 	}
@@ -1365,7 +1406,7 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 			t.userSessions[session.User] = index
 		}
 		index.live[session.ID] = session
-		if session.ClientID == 0 {
+		if session.usageUnmanaged {
 			index.unmanaged++
 		}
 		session.listElem = index.order.PushFront(session)
@@ -1428,7 +1469,7 @@ func (t *SessionTracker) removeSessionLocked(session *Session) bool {
 	if session.User != "" {
 		if index := t.userSessions[session.User]; index != nil {
 			delete(index.live, session.ID)
-			if session.ClientID == 0 && index.unmanaged > 0 {
+			if session.usageUnmanaged && index.unmanaged > 0 {
 				index.unmanaged--
 			}
 			if session.listElem != nil {
@@ -1465,6 +1506,14 @@ func (t *SessionTracker) removeSessionLocked(session *Session) bool {
 			}
 		}
 	}
+	// A published connection wrapper can still reach the manager between
+	// unlink and Close. Keep the source until either Close resolves an
+	// unhanded route or the manager completes a taken-over route.
+	candidate := session.trafficDrain
+	canReachManager := candidate.state == trafficDrainCandidateUnhanded && session.closer != nil
+	if !canReachManager && candidate.state != trafficDrainCandidateManagedTCP && candidate.state != trafficDrainCandidateManagedPacket {
+		session.releaseUsageSourceLocked()
+	}
 	t.releaseIPLocked(session)
 	return true
 }
@@ -1474,6 +1523,9 @@ func (t *SessionTracker) leave(session *Session) {
 	defer t.access.Unlock()
 	t.removeSessionLocked(session)
 	t.leaveTrafficDrainCandidateLocked(session)
+	if session.trafficDrain.state != trafficDrainCandidateManagedTCP && session.trafficDrain.state != trafficDrainCandidateManagedPacket {
+		session.releaseUsageSourceLocked()
+	}
 }
 
 // cachedStreamConn owns the initial sniff buffers detached from one or more
@@ -1976,20 +2028,25 @@ func addPeriodBytes(cur, delta int64) (int64, bool) {
 	return cur + delta, true
 }
 
-// LegacyStatsSample contains the two projections of one destructive drain.
+// LegacyStatsSample contains compatibility and source-aware views of one drain.
 type LegacyStatsSample struct {
 	// Stats keeps the legacy history and online projection, including mixed
 	// user rows that may already be represented in Users and Unmanaged.
 	// Never use these rows to charge a client.
 	Stats []model.Stats
-	// Users preserves each authenticated identity counter's delta. One ID can
-	// have several names, and one name can belong to several IDs. Settle by ID
-	// only, even if that ID no longer exists. Check for overflow before adding
-	// fragments: the raw deltas remain exact even when their sum cannot fit.
+	// Users preserves the existing captured-ID projection for compatibility.
+	// For settlement that requires independently proven credential ownership,
+	// use ConfirmedUsers. Neither a name nor an unverified ID claim is proof.
 	Users []UserTrafficDelta
-	// Unmanaged contains traffic without a stable ID. Tags can repeat and do
-	// not establish client ownership. Both delta slices are unordered.
-	Unmanaged []TagTraffic
+	// ConfirmedUsers and UnverifiedUsers partition Users without re-sampling.
+	// UnverifiedUsers retains the legacy ID claims for investigation only.
+	ConfirmedUsers  []UserTrafficDelta
+	UnverifiedUsers []UserTrafficDelta
+	// Unmanaged is the existing name-only projection. Tags can repeat and do
+	// not establish client ownership. UnmanagedSources also preserves origin
+	// and per-source amounts, including anonymous flows. All slices are unordered.
+	Unmanaged        []TagTraffic
+	UnmanagedSources []UnmanagedTrafficSource
 	// HistoryOverflow means a name's compatibility projection exceeded int64.
 	// The raw Users and Unmanaged fragments do not depend on that projection.
 	HistoryOverflow bool
@@ -2057,18 +2114,8 @@ func (t *SessionTracker) collectLegacyStatsAtLocked(now time.Time, sample *Legac
 		}
 	}
 	userDeltas := make(map[string]*userTrafficTotal)
-	addUserDelta := func(clientID uint64, name string, up, down int64) {
-		if up <= 0 && down <= 0 {
-			return
-		}
-		if sample != nil {
-			if clientID == 0 {
-				sample.Unmanaged = append(sample.Unmanaged, TagTraffic{Tag: name, Up: up, Down: down})
-			} else {
-				sample.Users = append(sample.Users, UserTrafficDelta{ClientID: clientID, Name: name, Up: up, Down: down})
-			}
-		}
-		if name == "" {
+	addUserDelta := func(name string, up, down int64) {
+		if name == "" || (up <= 0 && down <= 0) {
 			return
 		}
 		total := userDeltas[name]
@@ -2125,18 +2172,51 @@ func (t *SessionTracker) collectLegacyStatsAtLocked(now time.Time, sample *Legac
 				recentTraffic[key.ClientID] = pt
 			}
 		}
-		addUserDelta(key.ClientID, key.Name, du, dd)
+		if sample != nil && (du > 0 || dd > 0) {
+			fragment := UserTrafficDelta{ClientID: key.ClientID, Name: key.Name, Up: du, Down: dd}
+			sample.Users = append(sample.Users, fragment)
+			if key.confirmed {
+				sample.ConfirmedUsers = append(sample.ConfirmedUsers, fragment)
+			} else {
+				sample.UnverifiedUsers = append(sample.UnverifiedUsers, fragment)
+			}
+		}
+		addUserDelta(key.Name, du, dd)
 	}
 	t.recentTraffic = recentTraffic
 	recentUnmanagedNames := make(map[string]struct{})
+	addUnmanaged := func(name string, up, down int64, source UnmanagedTrafficSource, compatible bool) {
+		if up <= 0 && down <= 0 {
+			return
+		}
+		if sample != nil {
+			source.TagTraffic = TagTraffic{Tag: name, Up: up, Down: down}
+			sample.UnmanagedSources = append(sample.UnmanagedSources, source)
+			if compatible {
+				sample.Unmanaged = append(sample.Unmanaged, source.TagTraffic)
+			}
+		}
+		if name != "" {
+			recentUnmanagedNames[name] = struct{}{}
+			addUserDelta(name, up, down)
+		}
+	}
+	for name, sources := range t.unmanagedSources {
+		for key, entry := range sources {
+			total := entry.snapshot()
+			du, dd := trafficDelta(entry.acked, total.up, total.down)
+			entry.ack(total)
+			t.releaseUnmanagedSourceLocked(entry)
+			addUnmanaged(name, du, dd, UnmanagedTrafficSource{
+				SourceID: entry.id, Origin: key.origin, Inbound: key.inbound, HasPrincipal: key.hasPrincipal,
+			}, name != "")
+		}
+	}
 	for name, counter := range t.unmanaged {
 		up, down := counter.read.Load(), counter.write.Load()
 		du, dd := trafficDelta(t.unmanagedAcked[name], up, down)
 		advanceNamedAck(t.unmanagedAcked, name, userTrafficTotal{up: up, down: down})
-		if name != "" && (du > 0 || dd > 0) {
-			recentUnmanagedNames[name] = struct{}{}
-		}
-		addUserDelta(0, name, du, dd)
+		addUnmanaged(name, du, dd, UnmanagedTrafficSource{Origin: TrafficOriginUnknown}, true)
 	}
 	// Legacy display-name counters are normally zero placeholders for routed
 	// sessions, but direct/manual writes and old callers remain supported.
@@ -2144,10 +2224,7 @@ func (t *SessionTracker) collectLegacyStatsAtLocked(now time.Time, sample *Legac
 		up, down := counter.read.Load(), counter.write.Load()
 		du, dd := trafficDelta(t.userAcked[name], up, down)
 		advanceNamedAck(t.userAcked, name, userTrafficTotal{up: up, down: down})
-		if name != "" && (du > 0 || dd > 0) {
-			recentUnmanagedNames[name] = struct{}{}
-		}
-		addUserDelta(0, name, du, dd)
+		addUnmanaged(name, du, dd, UnmanagedTrafficSource{Origin: TrafficOriginUnknown}, true)
 	}
 	t.recentUnmanagedNames = recentUnmanagedNames
 	names := make([]string, 0, len(userDeltas))
@@ -2182,7 +2259,13 @@ func (t *SessionTracker) identityTrafficByIDLocked(id uint64) UserTraffic {
 }
 
 func (t *SessionTracker) unmanagedTrafficLocked(name string) UserTraffic {
-	var total UserTraffic
+	completed := t.unmanagedCompleted[name]
+	total := UserTraffic{Up: completed.up, Down: completed.down}
+	for _, entry := range t.unmanagedSources[name] {
+		value := entry.snapshot()
+		total.Up += value.up
+		total.Down += value.down
+	}
 	if counter, loaded := t.unmanaged[name]; loaded {
 		total.Up += counter.read.Load()
 		total.Down += counter.write.Load()
@@ -2232,13 +2315,7 @@ func (t *SessionTracker) fullUserTrafficLocked(snap *identity.Snapshot, users ma
 		// unmanaged/legacy names: skip any name that maps to a current managed
 		// client in this same snapshot; ensure a known current name exists even
 		// with zero traffic.
-		names := make(map[string]struct{}, len(t.unmanaged)+len(t.users))
-		for name := range t.unmanaged {
-			names[name] = struct{}{}
-		}
-		for name := range t.users {
-			names[name] = struct{}{}
-		}
+		names := t.unmanagedNamesLocked()
 		for name := range names {
 			if _, ok := snap.Lookup(name); ok {
 				if _, exists := users[name]; !exists {
@@ -2248,7 +2325,7 @@ func (t *SessionTracker) fullUserTrafficLocked(snap *identity.Snapshot, users ma
 			}
 			total := t.unmanagedTrafficLocked(name)
 			_, unmanagedExists := t.unmanaged[name]
-			if !unmanagedExists && total.Up == 0 && total.Down == 0 {
+			if !unmanagedExists && len(t.unmanagedSources[name]) == 0 && total.Up == 0 && total.Down == 0 {
 				continue
 			}
 			existing := users[name]
@@ -2268,13 +2345,7 @@ func (t *SessionTracker) fullUserTrafficLocked(snap *identity.Snapshot, users ma
 		}
 		users[name] = t.identityTrafficByIDLocked(id)
 	}
-	names := make(map[string]struct{}, len(t.unmanaged)+len(t.users))
-	for name := range t.unmanaged {
-		names[name] = struct{}{}
-	}
-	for name := range t.users {
-		names[name] = struct{}{}
-	}
+	names := t.unmanagedNamesLocked()
 	for name := range names {
 		if _, ok := t.activeIdentity[name]; ok {
 			if _, exists := users[name]; !exists {
@@ -2283,7 +2354,7 @@ func (t *SessionTracker) fullUserTrafficLocked(snap *identity.Snapshot, users ma
 			continue
 		}
 		total := t.unmanagedTrafficLocked(name)
-		if _, unmanagedExists := t.unmanaged[name]; !unmanagedExists && total.Up == 0 && total.Down == 0 {
+		if _, unmanagedExists := t.unmanaged[name]; !unmanagedExists && len(t.unmanagedSources[name]) == 0 && total.Up == 0 && total.Down == 0 {
 			continue
 		}
 		existing := users[name]
@@ -2729,6 +2800,16 @@ func unmanagedCounterPending(counter Counter, acked userTrafficTotal, useAck boo
 // never sum the two int64 buckets or the two ACK watermarks: max-value sources
 // that are individually valid would otherwise overflow and hide pending bytes.
 func (t *SessionTracker) unmanagedSourcePendingLocked(name string, useAck bool) bool {
+	for _, entry := range t.unmanagedSources[name] {
+		total := entry.snapshot()
+		if !useAck {
+			if total.up > 0 || total.down > 0 {
+				return true
+			}
+		} else if total.up > entry.acked.up || total.down > entry.acked.down {
+			return true
+		}
+	}
 	if counter, ok := t.unmanaged[name]; ok && unmanagedCounterPending(counter, t.unmanagedAcked[name], useAck) {
 		return true
 	}

@@ -41,7 +41,8 @@ func TestPrepareSealsOldInboundAgainstLateUpdate(t *testing.T) {
 	}, true)
 	server := NewCore()
 	server.SetClientIdentities(map[string]uint64{"seal-alice": 42, "seal-bob": 77})
-	if err := server.Start([]byte(authGenServerConfig(configOld))); err != nil {
+	// The fixture stands in for managed clients and carries no provenance.
+	if err := server.StartWithInboundOrigins([]byte(authGenServerConfig(configOld)), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = server.Stop() })

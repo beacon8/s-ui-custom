@@ -11,12 +11,14 @@ import (
 	"time"
 
 	"github.com/alireza0/s-ui/core"
+	"github.com/alireza0/s-ui/core/protocol/vless"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util"
 	"github.com/alireza0/s-ui/util/common"
 
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/auth"
 	"gorm.io/gorm"
 )
@@ -468,10 +470,15 @@ func (s *InboundService) UpdateOutJsons(tx *gorm.DB, inboundIds []uint, hostname
 }
 
 func (s *InboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
-	return s.getAllConfig(db, nil)
+	return s.getAllConfig(db, nil, nil)
 }
 
-func (s *InboundService) getAllConfig(db *gorm.DB, owners map[string][]core.ProxyAuthOwner) ([]json.RawMessage, error) {
+type inboundUserSources struct {
+	proxy *[]core.ProxyAuthOwner
+	vless *[]core.VLESSUsageOrigin
+}
+
+func (s *InboundService) getAllConfig(db *gorm.DB, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin) ([]json.RawMessage, error) {
 	var inboundsJson []json.RawMessage
 	var inbounds []*model.Inbound
 	err := db.Model(model.Inbound{}).Preload("Tls").Where("enable = ?", true).Find(&inbounds).Error
@@ -480,16 +487,23 @@ func (s *InboundService) getAllConfig(db *gorm.DB, owners map[string][]core.Prox
 	}
 	for _, inbound := range inbounds {
 		var captured []core.ProxyAuthOwner
-		var capture *[]core.ProxyAuthOwner
+		var vless []core.VLESSUsageOrigin
+		var capture inboundUserSources
 		if owners != nil {
-			capture = &captured
+			capture.proxy = &captured
 		}
-		inboundJson, err := s.renderInboundConfig(db, inbound, capture)
+		if vlessOrigins != nil {
+			capture.vless = &vless
+		}
+		inboundJson, err := s.renderInboundConfig(db, inbound, &capture)
 		if err != nil {
 			return nil, err
 		}
 		if len(captured) > 0 {
 			owners[inbound.Tag] = captured
+		}
+		if len(vless) > 0 {
+			vlessOrigins[inbound.Tag] = vless
 		}
 		inboundsJson = append(inboundsJson, inboundJson)
 	}
@@ -504,7 +518,7 @@ func (s *InboundService) hasUser(inboundType string) bool {
 	return false
 }
 
-func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition string, args []any, inbound map[string]interface{}, capture ...*[]core.ProxyAuthOwner) ([]json.RawMessage, error) {
+func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition string, args []any, inbound map[string]interface{}, capture ...inboundUserSources) ([]json.RawMessage, error) {
 	if inboundType == "shadowtls" {
 		version, _ := inbound["version"].(float64)
 		if int(version) < 3 {
@@ -516,11 +530,13 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 		inboundType = util.ShadowsocksClientConfigKey(method)
 	}
 
-	var owners *[]core.ProxyAuthOwner
+	var sources inboundUserSources
 	var idColumn string
-	if len(capture) > 0 && capture[0] != nil {
-		owners = capture[0]
-		idColumn = ", clients.id AS client_id"
+	if len(capture) > 0 {
+		sources = capture[0]
+		if sources.proxy != nil || sources.vless != nil {
+			idColumn = ", clients.id AS client_id"
+		}
 	}
 	var rawUsers []struct {
 		Config   sql.NullString
@@ -576,27 +592,38 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 		if stripVision {
 			user = strings.ReplaceAll(user, "xtls-rprx-vision", "")
 		}
-		if owners != nil {
+		if sources.proxy != nil {
 			var credential auth.User
 			if err := json.Unmarshal([]byte(user), &credential); err != nil {
 				credential = auth.User{}
 			}
-			*owners = append(*owners, core.NewProxyAuthOwner(raw.ClientID, credential))
+			*sources.proxy = append(*sources.proxy, core.NewProxyAuthOwner(raw.ClientID, credential))
+		}
+		if sources.vless != nil {
+			var origin core.VLESSUsageOrigin
+			var credential option.VLESSUser
+			if err := json.Unmarshal([]byte(user), &credential); err == nil {
+				origin = vless.NewPanelUsageOrigin(raw.ClientID, credential)
+			}
+			*sources.vless = append(*sources.vless, origin)
 		}
 		usersJson = append(usersJson, json.RawMessage(user))
 	}
 	return usersJson, nil
 }
 
-func (s *InboundService) renderInboundConfig(db *gorm.DB, inbound *model.Inbound, owners *[]core.ProxyAuthOwner) ([]byte, error) {
+func (s *InboundService) renderInboundConfig(db *gorm.DB, inbound *model.Inbound, sources *inboundUserSources) ([]byte, error) {
 	inboundJson, err := inbound.MarshalJSON()
 	if err != nil {
 		return nil, err
 	}
-	return s.addUsers(db, inboundJson, inbound.Id, inbound.Type, owners)
+	if sources == nil {
+		return s.addUsers(db, inboundJson, inbound.Id, inbound.Type)
+	}
+	return s.addUsers(db, inboundJson, inbound.Id, inbound.Type, *sources)
 }
 
-func (s *InboundService) addUsers(db *gorm.DB, inboundJson []byte, inboundId uint, inboundType string, owners ...*[]core.ProxyAuthOwner) ([]byte, error) {
+func (s *InboundService) addUsers(db *gorm.DB, inboundJson []byte, inboundId uint, inboundType string, capture ...inboundUserSources) ([]byte, error) {
 	if !s.hasUser(inboundType) {
 		return inboundJson, nil
 	}
@@ -607,11 +634,17 @@ func (s *InboundService) addUsers(db *gorm.DB, inboundJson []byte, inboundId uin
 		return nil, err
 	}
 
-	if inboundType != "socks" && inboundType != "http" && inboundType != "mixed" {
-		owners = nil
+	var sources inboundUserSources
+	if len(capture) != 0 {
+		switch inboundType {
+		case "socks", "http", "mixed":
+			sources.proxy = capture[0].proxy
+		case "vless":
+			sources.vless = capture[0].vless
+		}
 	}
 	condition := "id IN (SELECT client_id FROM client_inbounds WHERE inbound_id = ?)"
-	inbound["users"], err = s.fetchUsers(db, inboundType, condition, []any{inboundId}, inbound, owners...)
+	inbound["users"], err = s.fetchUsers(db, inboundType, condition, []any{inboundId}, inbound, sources)
 	if err != nil {
 		return nil, err
 	}

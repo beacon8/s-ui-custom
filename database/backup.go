@@ -121,8 +121,39 @@ const (
 // ImportDBError preserves the original ImportDB error message while attaching
 // the stage needed for restore/import outcome classification.
 type ImportDBError struct {
-	Stage ImportDBStage
-	Err   error
+	Stage    ImportDBStage
+	Err      error
+	rollback *sqliteImportRollback
+}
+
+// A rollback receipt is issued only after reopening the same SQLite file.
+// A public stage value alone is not evidence that a replacement pool is safe.
+type sqliteImportRollback struct {
+	original, reopened *gorm.DB
+}
+
+func SQLiteImportRollbackPools(err error) (original, reopened *gorm.DB, ok bool) {
+	var result *ImportDBError
+	if !errors.As(err, &result) || result == nil || result.Stage != ImportDBStageRolledBack || result.rollback == nil {
+		return nil, nil, false
+	}
+	return result.rollback.original, result.rollback.reopened, true
+}
+
+func sqliteImportFileIdentity(db *gorm.DB, path string) (os.FileInfo, error) {
+	if db == nil || db.Dialector.Name() != "sqlite" {
+		return nil, errors.New("SQLite import has no current SQLite database")
+	}
+	var main string
+	if err := db.Raw(`SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&main).Error; err != nil || main == "" {
+		return nil, errors.New("unable to identify the open SQLite database file")
+	}
+	configured, configErr := os.Stat(path)
+	opened, openErr := os.Stat(main)
+	if configErr != nil || openErr != nil || !os.SameFile(configured, opened) {
+		return nil, errors.New("SQLite import file does not match the open database")
+	}
+	return opened, nil
 }
 
 func (e *ImportDBError) Error() string {
@@ -210,6 +241,21 @@ func ImportDB(file multipart.File) error {
 	if err = validateImport(tempPath); err != nil {
 		return importDBStageError(ImportDBStageBeforeWrite, err)
 	}
+	original := GetDB()
+	originalFile, err := sqliteImportFileIdentity(original, dbPath)
+	if err != nil {
+		return importDBStageError(ImportDBStageBeforeWrite, err)
+	}
+	rollbackResult := func(cause error, restored bool) error {
+		if restored {
+			reopened := GetDB()
+			identity, err := sqliteImportFileIdentity(reopened, dbPath)
+			if err == nil && reopened != original && os.SameFile(originalFile, identity) {
+				return &ImportDBError{Stage: ImportDBStageRolledBack, Err: cause, rollback: &sqliteImportRollback{original: original, reopened: reopened}}
+			}
+		}
+		return importDBStageError(ImportDBStageUnknown, cause)
+	}
 
 	// Renaming out from under a -wal/-shm pair leaves those sidecars beside the
 	// imported file, and SQLite recovers the wrong database's pages into it.
@@ -222,37 +268,21 @@ func ImportDB(file multipart.File) error {
 	// Keep the pre-import database, timestamped, so a bad import is recoverable.
 	fallbackPath := fmt.Sprintf("%s.backup-%s", dbPath, time.Now().Format("20060102-150405"))
 	if err = os.Rename(dbPath, fallbackPath); err != nil {
-		stage := ImportDBStageUnknown
-		if reopenErr := reopen(dbPath); reopenErr == nil {
-			stage = ImportDBStageRolledBack
-		}
-		return importDBStageError(stage, common.NewErrorf("Error backing up current db file: %v", err))
+		return rollbackResult(common.NewErrorf("Error backing up current db file: %v", err), reopen(dbPath) == nil)
 	}
 
 	if err = os.Rename(tempPath, dbPath); err != nil {
 		if errRename := os.Rename(fallbackPath, dbPath); errRename != nil {
 			return importDBStageError(ImportDBStageUnknown, common.NewErrorf("Error moving db file and restoring fallback: %v", errRename))
 		}
-		stage := ImportDBStageUnknown
-		if reopenErr := reopen(dbPath); reopenErr == nil {
-			stage = ImportDBStageRolledBack
-		}
-		return importDBStageError(stage, common.NewErrorf("Error moving db file: %v", err))
+		return rollbackResult(common.NewErrorf("Error moving db file: %v", err), reopen(dbPath) == nil)
 	}
 
 	if err = migration.MigrateDb(); err != nil {
-		stage := ImportDBStageUnknown
-		if restoreFallback(dbPath, fallbackPath) {
-			stage = ImportDBStageRolledBack
-		}
-		return importDBStageError(stage, common.NewErrorf("Error migrating db: %v", err))
+		return rollbackResult(common.NewErrorf("Error migrating db: %v", err), restoreFallback(dbPath, fallbackPath))
 	}
 	if err = InitDB(dbPath); err != nil {
-		stage := ImportDBStageUnknown
-		if restoreFallback(dbPath, fallbackPath) {
-			stage = ImportDBStageRolledBack
-		}
-		return importDBStageError(stage, common.NewErrorf("Error initialising imported db: %v", err))
+		return rollbackResult(common.NewErrorf("Error initialising imported db: %v", err), restoreFallback(dbPath, fallbackPath))
 	}
 
 	logger.Info("database imported; previous database kept at ", fallbackPath)

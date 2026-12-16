@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/alireza0/s-ui/database/model"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -35,6 +37,7 @@ var (
 	ErrTrafficCheckpointConflict  = errors.New("traffic accounting checkpoint changed concurrently")
 	ErrTrafficNeedsReconciliation = errors.New("traffic accounting requires manual reconciliation before continuing")
 	ErrTrafficLedgerFull          = errors.New("traffic accounting ledger exceeds its bounded size limit")
+	ErrTrafficUserSourcesUnknown  = errors.New("traffic accounting pending batch has no user source evidence")
 )
 
 // TrafficQuarantineError reports an entry that was isolated instead of being
@@ -243,55 +246,35 @@ func validateTrafficDigestHex(digest string) error {
 }
 
 func normalizeTrafficBatch(batch core.TrafficBatch) core.TrafficBatch {
-	out := batch
-	out.Inbound = append([]core.TagTraffic(nil), batch.Inbound...)
-	out.Outbound = append([]core.TagTraffic(nil), batch.Outbound...)
-	out.Users = append([]core.UserTrafficDelta(nil), batch.Users...)
-	out.Unmanaged = append([]core.TagTraffic(nil), batch.Unmanaged...)
-	sort.Slice(out.Inbound, func(i, j int) bool {
-		a, b := out.Inbound[i], out.Inbound[j]
-		if a.Tag != b.Tag {
-			return a.Tag < b.Tag
+	return batch.SortedCopy()
+}
+
+// unverifiedTrafficUsers subtracts one exact fragment per explicit confirmation.
+// Matching by ID, name or amount alone would let one source confirm another.
+func unverifiedTrafficUsers(batch core.TrafficBatch) ([]core.UserTrafficDelta, error) {
+	confirmed := batch.ConfirmedUsers()
+	if len(confirmed) == 0 {
+		return batch.Users, nil
+	}
+	remaining := make(map[core.UserTrafficDelta]int, len(confirmed))
+	for _, item := range confirmed {
+		remaining[item]++
+	}
+	var unverified []core.UserTrafficDelta
+	for _, item := range batch.Users {
+		switch remaining[item] {
+		case 0:
+			unverified = append(unverified, item)
+		case 1:
+			delete(remaining, item)
+		default:
+			remaining[item]--
 		}
-		if a.Up != b.Up {
-			return a.Up < b.Up
-		}
-		return a.Down < b.Down
-	})
-	sort.Slice(out.Outbound, func(i, j int) bool {
-		a, b := out.Outbound[i], out.Outbound[j]
-		if a.Tag != b.Tag {
-			return a.Tag < b.Tag
-		}
-		if a.Up != b.Up {
-			return a.Up < b.Up
-		}
-		return a.Down < b.Down
-	})
-	sort.Slice(out.Users, func(i, j int) bool {
-		a, b := out.Users[i], out.Users[j]
-		if a.ClientID != b.ClientID {
-			return a.ClientID < b.ClientID
-		}
-		if a.Name != b.Name {
-			return a.Name < b.Name
-		}
-		if a.Up != b.Up {
-			return a.Up < b.Up
-		}
-		return a.Down < b.Down
-	})
-	sort.Slice(out.Unmanaged, func(i, j int) bool {
-		a, b := out.Unmanaged[i], out.Unmanaged[j]
-		if a.Tag != b.Tag {
-			return a.Tag < b.Tag
-		}
-		if a.Up != b.Up {
-			return a.Up < b.Up
-		}
-		return a.Down < b.Down
-	})
-	return out
+	}
+	if len(remaining) != 0 {
+		return nil, errors.New("batch confirms fragments absent from its user traffic")
+	}
+	return unverified, nil
 }
 
 func trafficBatchDigest(batch core.TrafficBatch) string {
@@ -311,6 +294,9 @@ func validateTrafficBatchPayload(batch core.TrafficBatch) error {
 	if batch.SampledAt < 0 {
 		return errors.New("batch sampledAt is negative")
 	}
+	if batch.CounterOverflow {
+		return errors.New("batch traffic counter addition overflows int64")
+	}
 	checkAdd := func(current, add int64, what string) (int64, error) {
 		if add < 0 {
 			return 0, fmt.Errorf("%s has negative delta %d", what, add)
@@ -320,20 +306,24 @@ func validateTrafficBatchPayload(batch core.TrafficBatch) error {
 		}
 		return current + add, nil
 	}
-	tagSums := make(map[string]int64)
+	type tagKey struct {
+		tag      string
+		download bool
+	}
 	checkTags := func(kind string, items []core.TagTraffic) error {
+		sums := make(map[tagKey]int64, len(items))
 		for _, item := range items {
-			key := kind + "\x00" + item.Tag
-			next, err := checkAdd(tagSums[key], item.Up, kind+"/"+item.Tag+" up")
+			upKey, downKey := tagKey{tag: item.Tag}, tagKey{tag: item.Tag, download: true}
+			next, err := checkAdd(sums[upKey], item.Up, kind+"/"+item.Tag+" up")
 			if err != nil {
 				return err
 			}
-			tagSums[key] = next
-			next, err = checkAdd(tagSums[key+"\x00down"], item.Down, kind+"/"+item.Tag+" down")
+			sums[upKey] = next
+			next, err = checkAdd(sums[downKey], item.Down, kind+"/"+item.Tag+" down")
 			if err != nil {
 				return err
 			}
-			tagSums[key+"\x00down"] = next
+			sums[downKey] = next
 		}
 		return nil
 	}
@@ -345,6 +335,16 @@ func validateTrafficBatchPayload(batch core.TrafficBatch) error {
 	}
 	if err := checkTags("unmanaged", batch.Unmanaged); err != nil {
 		return err
+	}
+	if batch.UserSources != nil {
+		for _, item := range batch.UserSources.Anonymous {
+			if item.Tag != "" {
+				return errors.New("anonymous traffic has a display name")
+			}
+		}
+		if err := checkTags("anonymous", batch.UserSources.Anonymous); err != nil {
+			return err
+		}
 	}
 	userUp := make(map[uint64]int64)
 	userDown := make(map[uint64]int64)
@@ -366,7 +366,8 @@ func validateTrafficBatchPayload(batch core.TrafficBatch) error {
 		}
 		userDown[item.ClientID] = next
 	}
-	return nil
+	_, err := unverifiedTrafficUsers(batch)
+	return err
 }
 
 func keepTrafficEntryInstances(entries []trafficSpoolEntry) map[string]bool {
@@ -648,14 +649,11 @@ func (a *TrafficAccounting) ClearTrafficReconciliation(note string) error {
 	return a.spool.saveLedger(ledger)
 }
 
-func loadSampleCycles(db *gorm.DB, batch core.TrafficBatch) (map[uint64]int64, error) {
+func loadSampleCycles(db *gorm.DB, confirmed []core.UserTrafficDelta) (map[uint64]int64, error) {
 	cycles := make(map[uint64]int64)
-	if len(batch.Users) == 0 {
-		return cycles, nil
-	}
 	seen := make(map[uint64]bool)
-	ids64 := make([]uint64, 0, len(batch.Users))
-	for _, item := range batch.Users {
+	ids64 := make([]uint64, 0, len(confirmed))
+	for _, item := range confirmed {
 		if !seen[item.ClientID] {
 			seen[item.ClientID] = true
 			ids64 = append(ids64, item.ClientID)
@@ -897,10 +895,11 @@ func (a *TrafficAccounting) sampleOpLocked(tracker *core.SessionTracker, db *gor
 					previousExists = true
 					previousBatchID = cp.LastBatchID
 					previousDigest = cp.LastDigest
-					if len(pending.Users) == 0 {
+					confirmed := pending.ConfirmedUsers()
+					if len(confirmed) == 0 {
 						cyclesKnown = true
 					} else {
-						cycles, cyErr := loadSampleCycles(db, pending)
+						cycles, cyErr := loadSampleCycles(db, confirmed)
 						if cyErr == nil {
 							cyclesKnown = true
 							sampleCycles = cycles
@@ -1209,17 +1208,6 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 		return result, quarantine("target_mismatch", ErrTrafficTargetMismatch)
 	}
 
-	deltas := make([]database.UsageBatchDelta, 0, len(entry.Batch.Users))
-	for _, item := range entry.Batch.Users {
-		deltas = append(deltas, database.UsageBatchDelta{
-			ClientID: item.ClientID,
-			Name:     item.Name,
-			Up:       item.Up,
-			Down:     item.Down,
-		})
-	}
-	historyRows := buildTrafficHistoryRows(entry.Batch)
-
 	tx := db.Begin()
 	if tx.Error != nil {
 		return result, wrapTrafficDBError(tx.Error)
@@ -1337,6 +1325,22 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 		return result, quarantine(reason, fmt.Errorf("%w: prev=%d next=%d", ErrTrafficBatchOrder, prevID, entry.BatchID))
 	}
 
+	if len(entry.Batch.Users) > 0 && entry.Batch.UserSources == nil {
+		// Keep the canonical old file in place so it can be recovered. A
+		// matching committed checkpoint was already handled above.
+		_ = tx.Rollback().Error
+		return result, fmt.Errorf("%w: instance %s batch %d", ErrTrafficUserSourcesUnknown, entry.Instance, entry.BatchID)
+	}
+	unverified, err := unverifiedTrafficUsers(entry.Batch)
+	if err != nil {
+		_ = tx.Rollback().Error
+		return result, err
+	}
+	confirmed := entry.Batch.ConfirmedUsers()
+	deltas := make([]database.UsageBatchDelta, 0, len(confirmed))
+	for _, item := range confirmed {
+		deltas = append(deltas, database.UsageBatchDelta(item))
+	}
 	usageResult, err := database.ApplyUsageBatch(tx, deltas, database.UsageBatchOptions{
 		SampledAtMillis: entry.Batch.SampledAt,
 		CyclesKnown:     entry.CyclesKnown,
@@ -1357,23 +1361,28 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 		}
 	}
 
-	historyBucket := int64(0)
-	if entry.EnableTraffic {
-		sec := entry.Batch.SampledAt / 1000
-		b := entry.BucketSeconds
-		if b < 1 {
-			b = 1
+	sec := entry.Batch.SampledAt / 1000
+	bucket := sec - sec%entry.BucketSeconds
+	if auditRows := buildTrafficAuditRows(entry.Batch, unverified, bucket); len(auditRows) > 0 {
+		written := tx.CreateInBatches(&auditRows, statsInsertBatch)
+		if written.Error != nil || written.RowsAffected != int64(len(auditRows)) {
+			_ = tx.Rollback().Error
+			if written.Error != nil {
+				return result, wrapTrafficDBError(written.Error)
+			}
+			return result, errors.New("traffic accounting audit write incomplete")
 		}
-		historyBucket = sec - (sec % b)
-		if len(historyRows) > 0 {
-			if err := upsertStats(tx, historyRows, historyBucket); err != nil {
+	}
+	if entry.EnableTraffic {
+		result.HistoryBucket = bucket
+		if historyRows := buildTrafficHistoryRows(entry.Batch); len(historyRows) > 0 {
+			if err := upsertTrafficBatchHistory(tx, historyRows, bucket); err != nil {
 				_ = tx.Rollback().Error
 				return result, wrapTrafficDBError(err)
 			}
 			result.HistoryRows = len(historyRows)
 		}
 	}
-	result.HistoryBucket = historyBucket
 	result.Usage = usageResult
 
 	now := time.Now().Unix()
@@ -1461,36 +1470,83 @@ func (a *TrafficAccounting) ackLiveTracker(entry *trafficSpoolEntry, tracker *co
 	return tracker.AckTrafficBatch(entry.BatchID)
 }
 
-// buildTrafficHistoryRows projects a batch into stats rows. Inbound and
-// outbound tags, managed clients by stable ClientID (resource "client", tag
-// decimal id) and Unmanaged labels (resource "user") participate in the
-// optional history stream; Unmanaged never enters client_usage (that happens
-// only from batch.Users by stable ClientID). The history switch is not a usage
-// switch: callers always settle usage and only conditionally write these rows.
+// buildTrafficHistoryRows projects optional history from inbounds, outbounds,
+// verified stable IDs and name-only traffic. The separate audit rows below
+// are part of settlement even when optional history is disabled.
 func buildTrafficHistoryRows(batch core.TrafficBatch) []model.Stats {
-	rows := make([]model.Stats, 0, len(batch.Inbound)*2+len(batch.Outbound)*2+len(batch.Users)*2+len(batch.Unmanaged)*2)
-	add := func(resource, tag string, up, down int64) {
-		if up > 0 {
-			rows = append(rows, model.Stats{Resource: resource, Tag: tag, Direction: true, Traffic: up})
-		}
-		if down > 0 {
-			rows = append(rows, model.Stats{Resource: resource, Tag: tag, Direction: false, Traffic: down})
-		}
-	}
+	confirmed := batch.ConfirmedUsers()
+	rows := make([]model.Stats, 0, 2*(len(batch.Inbound)+len(batch.Outbound)+len(confirmed)+len(batch.Unmanaged)))
 	for _, item := range batch.Inbound {
-		add("inbound", item.Tag, item.Up, item.Down)
+		rows = appendTrafficRows(rows, "inbound", item.Tag, item.Up, item.Down)
 	}
 	for _, item := range batch.Outbound {
-		add("outbound", item.Tag, item.Up, item.Down)
+		rows = appendTrafficRows(rows, "outbound", item.Tag, item.Up, item.Down)
 	}
-	for _, item := range batch.Users {
-		add(statsClientResource, statsClientTag(item.ClientID), item.Up, item.Down)
+	for _, item := range confirmed {
+		rows = appendTrafficRows(rows, statsClientResource, statsClientTag(item.ClientID), item.Up, item.Down)
 	}
 	for _, item := range batch.Unmanaged {
-		add("user", item.Tag, item.Up, item.Down)
-	}
-	if len(rows) == 0 {
-		return rows
+		rows = appendTrafficRows(rows, "user", item.Tag, item.Up, item.Down)
 	}
 	return mergeStats(rows)
+}
+
+const (
+	statsTrafficUnverifiedResource = "traffic_unverified"
+	statsTrafficAnonymousResource  = "traffic_anonymous"
+)
+
+// buildTrafficAuditRows retains attribution evidence under the exact sample
+// instance and ID, in the same transaction as the checkpoint. The claimed ID
+// and quoted name in each unverified tag are labels for reconciliation only.
+func buildTrafficAuditRows(batch core.TrafficBatch, unverified []core.UserTrafficDelta, bucket int64) []model.Stats {
+	if batch.UserSources == nil || len(unverified)+len(batch.UserSources.Anonymous) == 0 {
+		return nil
+	}
+	prefix := batch.Instance + "/" + strconv.FormatUint(batch.ID, 10)
+	rows := make([]model.Stats, 0, 2*(len(unverified)+len(batch.UserSources.Anonymous)))
+	for _, item := range unverified {
+		tag := prefix + "/" + strconv.FormatUint(item.ClientID, 10) + ":" + strconv.Quote(item.Name)
+		rows = appendTrafficRows(rows, statsTrafficUnverifiedResource, tag, item.Up, item.Down)
+	}
+	for _, item := range batch.UserSources.Anonymous {
+		rows = appendTrafficRows(rows, statsTrafficAnonymousResource, prefix, item.Up, item.Down)
+	}
+	rows = mergeStats(rows)
+	for i := range rows {
+		rows[i].DateTime = bucket
+	}
+	return rows
+}
+
+func appendTrafficRows(rows []model.Stats, resource, tag string, up, down int64) []model.Stats {
+	if up > 0 {
+		rows = append(rows, model.Stats{Resource: resource, Tag: tag, Direction: true, Traffic: up})
+	}
+	if down > 0 {
+		rows = append(rows, model.Stats{Resource: resource, Tag: tag, Direction: false, Traffic: down})
+	}
+	return rows
+}
+
+func upsertTrafficBatchHistory(tx *gorm.DB, rows []model.Stats, bucket int64) error {
+	for i := range rows {
+		rows[i].DateTime = bucket
+	}
+	bounded := "stats.traffic BETWEEN 0 AND 9223372036854775807 - excluded.traffic"
+	if tx.Dialector.Name() == "sqlite" {
+		bounded += " AND typeof(stats.traffic) = 'integer'"
+	}
+	written := tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "resource"}, {Name: "tag"}, {Name: "date_time"}, {Name: "direction"}},
+		DoUpdates: clause.Assignments(map[string]any{"traffic": gorm.Expr("stats.traffic + excluded.traffic")}),
+		Where:     clause.Where{Exprs: []clause.Expression{gorm.Expr(bounded)}},
+	}).CreateInBatches(&rows, statsInsertBatch)
+	if written.Error != nil {
+		return written.Error
+	}
+	if written.RowsAffected != int64(len(rows)) {
+		return errors.New("traffic accounting history write incomplete or overflows int64")
+	}
+	return nil
 }

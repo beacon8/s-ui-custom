@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -37,20 +38,42 @@ type UserTrafficDelta struct {
 // AckTrafficBatch succeeds, the next read returns a new batch containing only
 // traffic that arrived after the acknowledged snapshot.
 type TrafficBatch struct {
-	ID        uint64             `json:"id"`
-	Instance  string             `json:"instance"`
-	SampledAt int64              `json:"sampledAt"`
-	Inbound   []TagTraffic       `json:"inbound"`
-	Outbound  []TagTraffic       `json:"outbound"`
-	Users     []UserTrafficDelta `json:"users"`
+	ID        uint64       `json:"id"`
+	Instance  string       `json:"instance"`
+	SampledAt int64        `json:"sampledAt"`
+	Inbound   []TagTraffic `json:"inbound"`
+	Outbound  []TagTraffic `json:"outbound"`
+	// Users carries all stable-ID fragments for compatibility. Only fragments
+	// explicitly listed in UserSources.Confirmed can be billed.
+	Users []UserTrafficDelta `json:"users"`
 	// Unmanaged carries named traffic without a stable client id (name-only or
 	// non-managed/auth protocols). It must never be billed to a client row.
 	Unmanaged []TagTraffic `json:"unmanaged"`
+	// A nil UserSources on a batch containing Users means that the old
+	// sampler did not record any source evidence.
+	UserSources     *TrafficBatchUserSources `json:"userSources,omitempty"`
+	CounterOverflow bool                     `json:"counterOverflow,omitempty"`
+}
+
+// TrafficBatchUserSources records positive evidence from the same counter loads
+// as Users. Every other stable-ID fragment is unverified. Anonymous carries
+// the no-ID traffic that has no display name for the ordinary user history.
+type TrafficBatchUserSources struct {
+	Confirmed []UserTrafficDelta `json:"confirmed"`
+	Anonymous []TagTraffic       `json:"anonymous,omitempty"`
+}
+
+func (batch TrafficBatch) ConfirmedUsers() []UserTrafficDelta {
+	if batch.UserSources == nil {
+		return nil
+	}
+	return batch.UserSources.Confirmed
 }
 
 type identityKey struct {
-	ClientID uint64
-	Name     string
+	ClientID  uint64
+	Name      string
+	confirmed bool
 }
 
 // trafficBatchSnapshot records the exact cumulative watermarks sampled to build
@@ -61,6 +84,7 @@ type trafficBatchSnapshot struct {
 	outbound   map[string]userTrafficTotal
 	identity   map[identityKey]userTrafficTotal
 	unmanaged  map[string]userTrafficTotal
+	sources    map[*unmanagedSourceCounter]userTrafficTotal
 	legacyUser map[string]userTrafficTotal
 }
 
@@ -132,10 +156,16 @@ func (t *SessionTracker) ReadTrafficBatch() TrafficBatch {
 		unmanaged:  make(map[string]userTrafficTotal),
 		legacyUser: make(map[string]userTrafficTotal),
 	}
+	readDelta := func(acked userTrafficTotal, up, down int64) (int64, int64) {
+		if up < acked.up || down < acked.down {
+			batch.CounterOverflow = true
+		}
+		return trafficDelta(acked, up, down)
+	}
 	for tag, counter := range t.inbounds {
 		up := counter.read.Load()
 		down := counter.write.Load()
-		du, dd := trafficDelta(t.inboundAcked[tag], up, down)
+		du, dd := readDelta(t.inboundAcked[tag], up, down)
 		if du > 0 || dd > 0 {
 			batch.Inbound = append(batch.Inbound, TagTraffic{Tag: tag, Up: du, Down: dd})
 			snapshot.inbound[tag] = userTrafficTotal{up: up, down: down}
@@ -144,46 +174,68 @@ func (t *SessionTracker) ReadTrafficBatch() TrafficBatch {
 	for tag, counter := range t.outbounds {
 		up := counter.read.Load()
 		down := counter.write.Load()
-		du, dd := trafficDelta(t.outboundAcked[tag], up, down)
+		du, dd := readDelta(t.outboundAcked[tag], up, down)
 		if du > 0 || dd > 0 {
 			batch.Outbound = append(batch.Outbound, TagTraffic{Tag: tag, Up: du, Down: dd})
 			snapshot.outbound[tag] = userTrafficTotal{up: up, down: down}
 		}
 	}
+	sources := TrafficBatchUserSources{}
 	for key, counter := range t.identities {
 		up := counter.read.Load()
 		down := counter.write.Load()
-		du, dd := trafficDelta(t.identityAcked[key], up, down)
+		du, dd := readDelta(t.identityAcked[key], up, down)
 		if du > 0 || dd > 0 {
-			batch.Users = append(batch.Users, UserTrafficDelta{
-				ClientID: key.ClientID,
-				Name:     key.Name,
-				Up:       du,
-				Down:     dd,
-			})
+			item := UserTrafficDelta{ClientID: key.ClientID, Name: key.Name, Up: du, Down: dd}
+			batch.Users = append(batch.Users, item)
+			if key.confirmed {
+				sources.Confirmed = append(sources.Confirmed, item)
+			}
 			snapshot.identity[key] = userTrafficTotal{up: up, down: down}
 		}
 	}
-	unmanagedTotals := make(map[string]*TagTraffic)
+	addNoID := func(item TagTraffic) {
+		if item.Tag == "" {
+			sources.Anonymous = append(sources.Anonymous, item)
+		} else {
+			batch.Unmanaged = append(batch.Unmanaged, item)
+		}
+	}
+	unmanagedTotals := make(map[string]TagTraffic)
 	addUnmanaged := func(name string, up, down int64) {
-		if up <= 0 && down <= 0 {
-			return
-		}
 		item := unmanagedTotals[name]
-		if item == nil {
-			item = &TagTraffic{Tag: name}
-			unmanagedTotals[name] = item
+		if item.Up > math.MaxInt64-up || item.Down > math.MaxInt64-down {
+			// Preserve both fragments so settlement can reject the overflow
+			// without acknowledging a wrapped value.
+			batch.CounterOverflow = true
+			addNoID(item)
+			item = TagTraffic{}
 		}
+		item.Tag = name
 		item.Up += up
 		item.Down += down
+		unmanagedTotals[name] = item
 	}
 	for name, counter := range t.unmanaged {
 		up := counter.read.Load()
 		down := counter.write.Load()
-		du, dd := trafficDelta(t.unmanagedAcked[name], up, down)
+		du, dd := readDelta(t.unmanagedAcked[name], up, down)
 		if du > 0 || dd > 0 {
 			addUnmanaged(name, du, dd)
 			snapshot.unmanaged[name] = userTrafficTotal{up: up, down: down}
+		}
+	}
+	for name, sources := range t.unmanagedSources {
+		for _, entry := range sources {
+			total := entry.snapshot()
+			du, dd := readDelta(entry.acked, total.up, total.down)
+			if du > 0 || dd > 0 {
+				addUnmanaged(name, du, dd)
+				if snapshot.sources == nil {
+					snapshot.sources = make(map[*unmanagedSourceCounter]userTrafficTotal)
+				}
+				snapshot.sources[entry] = total
+			}
 		}
 	}
 	// Legacy display-name counters are zero placeholders for routed sessions,
@@ -191,14 +243,17 @@ func (t *SessionTracker) ReadTrafficBatch() TrafficBatch {
 	for name, counter := range t.users {
 		up := counter.read.Load()
 		down := counter.write.Load()
-		du, dd := trafficDelta(t.userAcked[name], up, down)
+		du, dd := readDelta(t.userAcked[name], up, down)
 		if du > 0 || dd > 0 {
 			addUnmanaged(name, du, dd)
 			snapshot.legacyUser[name] = userTrafficTotal{up: up, down: down}
 		}
 	}
 	for _, item := range unmanagedTotals {
-		batch.Unmanaged = append(batch.Unmanaged, *item)
+		addNoID(item)
+	}
+	if len(batch.Users) > 0 || len(sources.Anonymous) > 0 {
+		batch.UserSources = &sources
 	}
 	t.pendingBatch = &batch
 	t.pendingSnapshot = snapshot
@@ -228,19 +283,58 @@ func cloneTrafficBatch(batch TrafficBatch) TrafficBatch {
 	out.Outbound = append([]TagTraffic(nil), batch.Outbound...)
 	out.Users = append([]UserTrafficDelta(nil), batch.Users...)
 	out.Unmanaged = append([]TagTraffic(nil), batch.Unmanaged...)
+	if batch.UserSources != nil {
+		out.UserSources = &TrafficBatchUserSources{
+			Confirmed: append([]UserTrafficDelta(nil), batch.UserSources.Confirmed...),
+			Anonymous: append([]TagTraffic(nil), batch.UserSources.Anonymous...),
+		}
+	}
+	return out
+}
+
+// SortedCopy returns independent, canonically ordered slices for persistence.
+func (batch TrafficBatch) SortedCopy() TrafficBatch {
+	out := cloneTrafficBatch(batch)
+	sortTrafficBatch(&out)
 	return out
 }
 
 func sortTrafficBatch(batch *TrafficBatch) {
-	sort.Slice(batch.Inbound, func(i, j int) bool { return batch.Inbound[i].Tag < batch.Inbound[j].Tag })
-	sort.Slice(batch.Outbound, func(i, j int) bool { return batch.Outbound[i].Tag < batch.Outbound[j].Tag })
-	sort.Slice(batch.Users, func(i, j int) bool {
-		if batch.Users[i].ClientID != batch.Users[j].ClientID {
-			return batch.Users[i].ClientID < batch.Users[j].ClientID
-		}
-		return batch.Users[i].Name < batch.Users[j].Name
-	})
-	sort.Slice(batch.Unmanaged, func(i, j int) bool { return batch.Unmanaged[i].Tag < batch.Unmanaged[j].Tag })
+	sortTags := func(items []TagTraffic) {
+		sort.Slice(items, func(i, j int) bool {
+			a, b := items[i], items[j]
+			if a.Tag != b.Tag {
+				return a.Tag < b.Tag
+			}
+			if a.Up != b.Up {
+				return a.Up < b.Up
+			}
+			return a.Down < b.Down
+		})
+	}
+	sortUsers := func(items []UserTrafficDelta) {
+		sort.Slice(items, func(i, j int) bool {
+			a, b := items[i], items[j]
+			if a.ClientID != b.ClientID {
+				return a.ClientID < b.ClientID
+			}
+			if a.Name != b.Name {
+				return a.Name < b.Name
+			}
+			if a.Up != b.Up {
+				return a.Up < b.Up
+			}
+			return a.Down < b.Down
+		})
+	}
+	sortTags(batch.Inbound)
+	sortTags(batch.Outbound)
+	sortUsers(batch.Users)
+	sortTags(batch.Unmanaged)
+	if batch.UserSources != nil {
+		sortUsers(batch.UserSources.Confirmed)
+		sortTags(batch.UserSources.Anonymous)
+	}
 }
 
 func advanceNamedAck(acked map[string]userTrafficTotal, tag string, total userTrafficTotal) {
@@ -276,7 +370,7 @@ func (t *SessionTracker) AckTrafficBatch(batchID uint64) bool {
 	}
 	t.access.Lock()
 	defer t.access.Unlock()
-	if t.pendingBatch == nil || t.pendingBatch.ID != batchID || t.pendingSnapshot == nil {
+	if t.pendingBatch == nil || t.pendingBatch.ID != batchID || t.pendingBatch.CounterOverflow || t.pendingSnapshot == nil {
 		return false
 	}
 	snapshot := t.pendingSnapshot
@@ -293,6 +387,10 @@ func (t *SessionTracker) AckTrafficBatch(batchID uint64) bool {
 	}
 	for name, total := range snapshot.unmanaged {
 		advanceNamedAck(t.unmanagedAcked, name, total)
+	}
+	for entry, total := range snapshot.sources {
+		entry.ack(total)
+		t.releaseUnmanagedSourceLocked(entry)
 	}
 	for name, total := range snapshot.legacyUser {
 		advanceNamedAck(t.userAcked, name, total)

@@ -95,7 +95,8 @@ func TestStableIDCarrierRevokeRealVlessSmuxIsolation(t *testing.T) {
 
 	server := NewCore()
 	server.SetClientIdentities(map[string]uint64{"alice": 42})
-	if err := server.Start([]byte(vlessMultiplexServerConfig(serverPort, "alice", uuidOld))); err != nil {
+	// This fixture exercises managed accounting with a caller-supplied registry.
+	if err := server.StartWithInboundOrigins([]byte(vlessMultiplexServerConfig(serverPort, "alice", uuidOld)), nil, nil); err != nil {
 		t.Fatalf("start server: %v", err)
 	}
 	t.Cleanup(func() { _ = server.Stop() })

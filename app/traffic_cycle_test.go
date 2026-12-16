@@ -262,6 +262,7 @@ func appTrafficCreateClientAndTraffic(t *testing.T, a *APP, name string, up, dow
 		Destination:   M.ParseSocksaddr("example.com:443"),
 	}
 	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(row.Id), Name: name})
+	ctx = core.WithTrafficOrigin(ctx, core.TrafficOriginPanel, uint64(row.Id))
 	tracked := tracker.RoutedConnection(ctx, conn, metadata, nil, nil)
 	readBuf := make([]byte, 64)
 	remaining := up
@@ -759,6 +760,7 @@ func appTrafficOpenClient(t *testing.T, a *APP, name string) (model.Client, net.
 		Destination:   M.ParseSocksaddr("example.com:443"),
 	}
 	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(row.Id), Name: name})
+	ctx = core.WithTrafficOrigin(ctx, core.TrafficOriginPanel, uint64(row.Id))
 	return row, tracker.RoutedConnection(ctx, conn, metadata, nil, nil)
 }
 

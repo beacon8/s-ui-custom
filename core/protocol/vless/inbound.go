@@ -51,6 +51,7 @@ type Inbound struct {
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
+	origins := takeUsageOrigins(ctx)
 	inbound := &Inbound{
 		Adapter:    inbound.NewAdapter(C.TypeVLESS, tag),
 		ctx:        ctx,
@@ -64,17 +65,18 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		return nil, err
 	}
 	service := newService(logger, adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx), tag, inbound.identities)
+	service.bindUsage = origins.bind
 	sessions := usersession.NewRegistry()
 	if plan := takeRebuildPlanFromContext(ctx); plan != nil {
 		snapshot, sharedSessions, err := plan.adoptSnapshot(tag, options.Users)
 		if err != nil {
 			return nil, err
 		}
-		service.adoptSnapshot(snapshot)
+		service.adoptSnapshot(origins.attach(snapshot, options.Users, true))
 		if sharedSessions != nil {
 			sessions = sharedSessions
 		}
-	} else if err := service.UpdateUsers(options.Users); err != nil {
+	} else if err := service.updateUsersWithOrigins(options.Users, origins, nil); err != nil {
 		return nil, err
 	}
 	inbound.service = service

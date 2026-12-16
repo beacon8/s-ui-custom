@@ -39,6 +39,7 @@ import (
 type authRecord struct {
 	principal identity.Principal
 	flow      string
+	origin    UsageOrigin
 }
 
 type authSnapshot struct {
@@ -69,6 +70,7 @@ type service struct {
 	handler    singvless.Handler
 	inbound    string
 	identities *identity.Registry
+	bindUsage  func(context.Context, UsageOrigin) context.Context
 
 	mu           sync.Mutex
 	snapshot     atomic.Pointer[authSnapshot]
@@ -99,6 +101,10 @@ func (s *service) UpdateUsers(users []option.VLESSUser) error {
 }
 
 func (s *service) updateUsers(users []option.VLESSUser, hooks *updateHooks) error {
+	return s.updateUsersWithOrigins(users, usageOrigins{}, hooks)
+}
+
+func (s *service) updateUsersWithOrigins(users []option.VLESSUser, origins usageOrigins, hooks *updateHooks) error {
 	if hooks != nil && hooks.beforeLock != nil {
 		hooks.beforeLock()
 	}
@@ -118,11 +124,19 @@ func (s *service) updateUsers(users []option.VLESSUser, hooks *updateHooks) erro
 		afterFirst = hooks.afterFirstIdentity
 	}
 	next, stale := buildTargetSnapshot(users, identities, oldByUUID, s.inbound, afterFirst)
-	s.snapshot.Store(next)
+	s.snapshot.Store(origins.attach(next, users, false))
 	if len(stale) > 0 {
 		s.pendingStale = append(s.pendingStale, stale...)
 	}
 	return nil
+}
+
+func effectiveUserUUID(raw string) uuid.UUID {
+	id, err := uuid.FromString(raw)
+	if err != nil {
+		return uuid.NewV5(uuid.Nil, raw)
+	}
+	return id
 }
 
 // buildEffectiveRecords reproduces the upstream VLESS auth-table semantics
@@ -136,11 +150,7 @@ func buildEffectiveRecords(users []option.VLESSUser, identities *identity.Snapsh
 		if i == 0 && afterFirst != nil {
 			afterFirst()
 		}
-		userID, err := uuid.FromString(user.UUID)
-		if err != nil {
-			userID = uuid.NewV5(uuid.Nil, user.UUID)
-		}
-		nextRecords[userID] = authRecord{principal: principal}
+		nextRecords[effectiveUserUUID(user.UUID)] = authRecord{principal: principal}
 		flowByPrincipal[principal] = user.Flow
 	}
 	for userID, record := range nextRecords {
@@ -306,6 +316,9 @@ func (s *service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 		return errVLESSAuthRejected
 	}
 
+	if s.bindUsage != nil && record.origin != (UsageOrigin{}) {
+		ctx = s.bindUsage(ctx, record.origin)
+	}
 	if request.Command == vmess.CommandUDP {
 		s.handler.NewPacketConnectionEx(ctx, &serverPacketConn{ExtendedConn: bufio.NewExtendedConn(conn), destination: request.Destination}, source, request.Destination, onClose)
 		return nil
