@@ -16,7 +16,7 @@ func crpCoreWaitNoSessions(t *testing.T, tracker *SessionTracker) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("tracker sessions did not clear: %+v", tracker.Sessions())
+	t.Fatalf("tracker sessions did not clear: count=%d", len(tracker.Sessions()))
 }
 
 func crpCoreRuntimeByID(snapshot ClientRuntimeSnapshot) map[uint64]ClientRuntime {
@@ -49,20 +49,20 @@ func TestClientRuntimeRecentTrafficProjectionStableIDs(t *testing.T) {
 	ids := []uint64{42, 50, 99, 777}
 	snap := tracker.ClientRuntimeSummarySnapshot(ids)
 	if !snap.Running || snap.Instance == "" || snap.SampledAt <= 0 || !snap.ActivityKnown {
-		t.Fatalf("legacy summary header = %+v", snap)
+		t.Fatalf("legacy summary header running=%v instanceSet=%v sampledAtPositive=%v activityKnown=%v", snap.Running, snap.Instance != "", snap.SampledAt > 0, snap.ActivityKnown)
 	}
 	byID := crpCoreRuntimeByID(snap)
 	if !byID[42].Online || !byID[50].Online || byID[99].Online || byID[777].Online {
-		t.Fatalf("pre-cycle online projection = %+v (unmanaged/untracked must not be attributed)", byID)
+		t.Fatalf("pre-cycle online projection 42=%v 50=%v 99=%v 777=%v", byID[42].Online, byID[50].Online, byID[99].Online, byID[777].Online)
 	}
 	detail := tracker.ClientRuntimeSnapshot(ids)
 	if detail.ActivityKnown != snap.ActivityKnown {
-		t.Fatalf("detail/summary ActivityKnown mismatch: detail=%+v summary=%+v", detail, snap)
+		t.Fatalf("detail/summary ActivityKnown mismatch detail=%v summary=%v", detail.ActivityKnown, snap.ActivityKnown)
 	}
 	detailByID := crpCoreRuntimeByID(detail)
 	for _, id := range ids {
 		if detailByID[id].Online != byID[id].Online {
-			t.Fatalf("detail/summary online mismatch for %d: detail=%+v summary=%+v", id, detailByID[id], byID[id])
+			t.Fatalf("detail/summary online mismatch for %d detail=%v summary=%v", id, detailByID[id].Online, byID[id].Online)
 		}
 	}
 
@@ -79,23 +79,23 @@ func TestClientRuntimeRecentTrafficProjectionStableIDs(t *testing.T) {
 		}
 	}
 	if up != 15 || down != 12 {
-		t.Fatalf("GetStats alice = %d/%d, want 15/12 (stats=%+v)", up, down, *first)
+		t.Fatalf("GetStats alice = %d/%d, want 15/12", up, down)
 	}
 	snap = tracker.ClientRuntimeSummarySnapshot(ids)
 	byID = crpCoreRuntimeByID(snap)
 	if !snap.ActivityKnown || !byID[42].Online || !byID[50].Online || byID[99].Online || byID[777].Online {
-		t.Fatalf("active period projection = %+v", byID)
+		t.Fatalf("active period projection 42=%v 50=%v 99=%v 777=%v", byID[42].Online, byID[50].Online, byID[99].Online, byID[777].Online)
 	}
 
 	second := tracker.GetStats()
 	if len(*second) != 0 {
-		t.Fatalf("second cycle not empty: %+v", *second)
+		t.Fatalf("second cycle rows=%d, want 0", len(*second))
 	}
 	snap = tracker.ClientRuntimeSummarySnapshot(ids)
 	byID = crpCoreRuntimeByID(snap)
 	for _, id := range ids {
 		if byID[id].Online {
-			t.Fatalf("empty period projection id %d still online: %+v", id, byID[id])
+			t.Fatalf("empty period projection id %d still online=%v", id, byID[id].Online)
 		}
 	}
 
@@ -111,13 +111,13 @@ func TestClientRuntimeRecentTrafficProjectionStableIDs(t *testing.T) {
 	snap = tracker.ClientRuntimeSummarySnapshot([]uint64{42, 99})
 	byID = crpCoreRuntimeByID(snap)
 	if !byID[99].Online || byID[42].Online {
-		t.Fatalf("post-drain projection = %+v (42=%+v 99=%+v)", byID, byID[42], byID[99])
+		t.Fatalf("post-drain projection 42=%v 99=%v", byID[42].Online, byID[99].Online)
 	}
 	_ = tracker.GetStats()
 	snap = tracker.ClientRuntimeSummarySnapshot([]uint64{42, 99})
 	byID = crpCoreRuntimeByID(snap)
 	if byID[99].Online {
-		t.Fatalf("next empty period kept id99 online: %+v", byID[99])
+		t.Fatalf("next empty period kept id99 online=%v", byID[99].Online)
 	}
 
 	// Batch mode has no second publication: live connections still prove
@@ -128,19 +128,19 @@ func TestClientRuntimeRecentTrafficProjectionStableIDs(t *testing.T) {
 	batch := tracker.ReadTrafficBatch()
 	pendingBefore, ok := tracker.PendingTrafficBatch()
 	if !ok || pendingBefore.ID != batch.ID {
-		t.Fatalf("batch not pending: %+v %v", pendingBefore, ok)
+		t.Fatalf("batch not pending ok=%v idMatch=%v", ok, pendingBefore.ID == batch.ID)
 	}
 	snap = tracker.ClientRuntimeSummarySnapshot([]uint64{42, 99})
 	if snap.ActivityKnown {
-		t.Fatalf("batch mode must not claim recent-traffic projection: %+v", snap)
+		t.Fatalf("batch mode activityKnown=%v, want false", snap.ActivityKnown)
 	}
 	byID = crpCoreRuntimeByID(snap)
 	if !byID[99].Online || byID[42].Online {
-		t.Fatalf("batch live projection = %+v", byID)
+		t.Fatalf("batch live projection 42=%v 99=%v", byID[42].Online, byID[99].Online)
 	}
 	pendingAfter, ok := tracker.PendingTrafficBatch()
 	if !ok || pendingAfter.ID != pendingBefore.ID || pendingAfter.Instance != pendingBefore.Instance || len(pendingAfter.Users) != len(pendingBefore.Users) {
-		t.Fatalf("summary snapshot disturbed pending batch: before=%+v after=%+v", pendingBefore, pendingAfter)
+		t.Fatalf("summary snapshot disturbed pending batch ok=%v idMatch=%v instanceMatch=%v usersMatch=%v", ok, pendingAfter.ID == pendingBefore.ID, pendingAfter.Instance == pendingBefore.Instance, len(pendingAfter.Users) == len(pendingBefore.Users))
 	}
 	_ = c99b.Close()
 	_ = t99b.Close()
@@ -148,9 +148,9 @@ func TestClientRuntimeRecentTrafficProjectionStableIDs(t *testing.T) {
 	snap = tracker.ClientRuntimeSummarySnapshot([]uint64{99})
 	byID = crpCoreRuntimeByID(snap)
 	if snap.ActivityKnown || byID[99].Online {
-		t.Fatalf("batch disconnected projection = %+v (activityKnown=%v)", byID[99], snap.ActivityKnown)
+		t.Fatalf("batch disconnected projection online=%v activityKnown=%v", byID[99].Online, snap.ActivityKnown)
 	}
 	if rows := *tracker.GetStats(); len(rows) != 0 {
-		t.Fatalf("GetStats consumed batch mode rows: %+v", rows)
+		t.Fatalf("GetStats consumed batch mode rows=%d", len(rows))
 	}
 }

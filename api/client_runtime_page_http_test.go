@@ -57,7 +57,7 @@ func crpHTTPFindPageItem(t *testing.T, msg Msg, id uint) map[string]any {
 			return item
 		}
 	}
-	t.Fatalf("page response missing id %d: %+v", id, obj)
+	t.Fatalf("page response missing id %d (items=%d)", id, len(items))
 	return nil
 }
 
@@ -74,7 +74,7 @@ func crpHTTPRuntimeItem(t *testing.T, msg Msg, id uint) map[string]any {
 			return item
 		}
 	}
-	t.Fatalf("runtime response missing id %d: %+v", id, obj)
+	t.Fatalf("runtime response missing id %d (items=%d)", id, len(items))
 	return nil
 }
 
@@ -117,21 +117,21 @@ func TestClientRuntimePageHTTPDualAuthDualBackend(t *testing.T) {
 		}
 		panel := loginClientResource(t, srv)
 		const clientName = "crp-http-alice"
-		status, _, msg, raw := iv6Req(t, panel, http.MethodPost, srv.URL+"/api/clients", "", "",
+		status, _, msg, _ := iv6Req(t, panel, http.MethodPost, srv.URL+"/api/clients", "", "",
 			fmt.Sprintf(`{"name":%q,"enable":true,"inbounds":[%d]}`, clientName, inbound.Id), true)
 		if status != http.StatusOK || !msg.Success {
-			t.Fatalf("create client status=%d body=%s", status, raw)
+			t.Fatalf("create client status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
 		}
 		var created v76CRUDResult
 		iv5DecodeObj(t, msg, &created)
 		if created.ID == 0 {
-			t.Fatalf("create returned no id: %s", raw)
+			t.Fatal("create returned no id")
 		}
 		if err := cfgSvc.SetMaintenance(false); err != nil {
 			t.Fatalf("maintenance off/start: %v", err)
 		}
 		if !diagCore.IsRunning() || diagCore.ClientIdentities()[clientName] != uint64(created.ID) {
-			t.Fatalf("core start identities = %+v running=%v", diagCore.ClientIdentities(), diagCore.IsRunning())
+			t.Fatalf("core start running=%v identityMatch=%v", diagCore.IsRunning(), diagCore.ClientIdentities()[clientName] == uint64(created.ID))
 		}
 
 		// Unpublished client: no runtime snapshot.
@@ -169,81 +169,81 @@ func TestClientRuntimePageHTTPDualAuthDualBackend(t *testing.T) {
 				t.Fatalf("%s runtime missing", label)
 			}
 			if got, _ := rt["online"].(bool); got != online {
-				t.Fatalf("%s runtime online=%v want %v: %+v", label, got, online, rt)
+				t.Fatalf("%s runtime online=%v want %v", label, got, online)
 			}
 			if got, _ := rt["connections"].(float64); got != connections {
-				t.Fatalf("%s runtime connections=%v want %v: %+v", label, got, connections, rt)
+				t.Fatalf("%s runtime connections=%v want %v", label, got, connections)
 			}
 			if rt["upBps"] != nil || rt["downBps"] != nil {
-				t.Fatalf("%s runtime invented rates: %+v", label, rt)
+				t.Fatalf("%s runtime rates not null", label)
 			}
 			if _, has := rt["ips"].(float64); !has {
-				t.Fatalf("%s runtime ips count missing: %+v", label, rt)
+				t.Fatalf("%s runtime ips count missing", label)
 			}
 		}
 
 		// Cookie auth through /api.
-		status, _, msg, raw = iv6Req(t, panel, http.MethodGet, srv.URL+"/api/clients/page?limit=10", "", "", "", true)
+		status, _, msg, _ = iv6Req(t, panel, http.MethodGet, srv.URL+"/api/clients/page?limit=10", "", "", "", true)
 		if status != http.StatusOK || !msg.Success {
-			t.Fatalf("cookie page status=%d body=%s", status, raw)
+			t.Fatalf("cookie page status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
 		}
 		item := crpHTTPFindPageItem(t, msg, created.ID)
 		rt, _ := item["runtime"].(map[string]any)
 		checkOnline("cookie page live", rt, true, 1)
 		rawPage, _ := json.Marshal(msg.Obj)
-		for _, forbidden := range []string{"192.0.2", "127.0.0.1", `"uuid"`, `"config"`} {
+		for i, forbidden := range []string{"192.0.2", "127.0.0.1", `"uuid"`, `"config"`} {
 			if containsBytes(rawPage, forbidden) {
-				t.Fatalf("cookie page leaked %q: %s", forbidden, rawPage)
+				t.Fatalf("cookie page leaked forbidden pattern index=%d", i)
 			}
 		}
-		status, _, msg, raw = iv6Req(t, panel, http.MethodPost, srv.URL+"/api/clients/runtime", "", "",
+		status, _, msg, _ = iv6Req(t, panel, http.MethodPost, srv.URL+"/api/clients/runtime", "", "",
 			fmt.Sprintf(`{"ids":[%d,%d]}`, created.ID, ghost.Id), true)
 		if status != http.StatusOK || !msg.Success {
-			t.Fatalf("cookie runtime status=%d body=%s", status, raw)
+			t.Fatalf("cookie runtime status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
 		}
 		checkOnline("cookie runtime live", crpHTTPRuntimeItem(t, msg, created.ID)["runtime"].(map[string]any), true, 1)
 		if got := crpHTTPRuntimeItem(t, msg, ghost.Id)["runtime"]; got != nil {
-			t.Fatalf("unpublished ghost runtime = %+v, want null", got)
+			t.Fatalf("unpublished ghost runtime nonNull=%v", got != nil)
 		}
 
 		// DB token auth through /apiv2 with ReloadTokens.
 		tokenClient := srv.Client()
-		status, _, msg, raw = iv6Req(t, tokenClient, http.MethodGet, srv.URL+"/apiv2/clients/page?limit=10", token, "", "", false)
+		status, _, msg, _ = iv6Req(t, tokenClient, http.MethodGet, srv.URL+"/apiv2/clients/page?limit=10", token, "", "", false)
 		if status != http.StatusOK || !msg.Success {
-			t.Fatalf("token page status=%d body=%s", status, raw)
+			t.Fatalf("token page status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
 		}
 		item = crpHTTPFindPageItem(t, msg, created.ID)
 		rt, _ = item["runtime"].(map[string]any)
 		checkOnline("token page live", rt, true, 1)
-		status, _, msg, raw = iv6Req(t, tokenClient, http.MethodPost, srv.URL+"/apiv2/clients/runtime", token, "",
+		status, _, msg, _ = iv6Req(t, tokenClient, http.MethodPost, srv.URL+"/apiv2/clients/runtime", token, "",
 			fmt.Sprintf(`{"ids":[%d]}`, created.ID), false)
 		if status != http.StatusOK || !msg.Success {
-			t.Fatalf("token runtime status=%d body=%s", status, raw)
+			t.Fatalf("token runtime status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
 		}
 		checkOnline("token runtime live", crpHTTPRuntimeItem(t, msg, created.ID)["runtime"].(map[string]any), true, 1)
 
 		// Close the live connection: published and truly offline -> false/0.
 		closeLive()
 		crpHTTPWaitClientSessions(t, tracker, uint64(created.ID), 0)
-		status, _, msg, raw = iv6Req(t, panel, http.MethodGet, srv.URL+"/api/clients/page?limit=10", "", "", "", true)
+		status, _, msg, _ = iv6Req(t, panel, http.MethodGet, srv.URL+"/api/clients/page?limit=10", "", "", "", true)
 		if status != http.StatusOK || !msg.Success {
-			t.Fatalf("cookie offline page status=%d body=%s", status, raw)
+			t.Fatalf("cookie offline page status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
 		}
 		item = crpHTTPFindPageItem(t, msg, created.ID)
 		rt, _ = item["runtime"].(map[string]any)
 		checkOnline("cookie page offline", rt, false, 0)
-		status, _, msg, raw = iv6Req(t, tokenClient, http.MethodGet, srv.URL+"/apiv2/clients/page?limit=10", token, "", "", false)
+		status, _, msg, _ = iv6Req(t, tokenClient, http.MethodGet, srv.URL+"/apiv2/clients/page?limit=10", token, "", "", false)
 		if status != http.StatusOK || !msg.Success {
-			t.Fatalf("token offline page status=%d body=%s", status, raw)
+			t.Fatalf("token offline page status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
 		}
 		item = crpHTTPFindPageItem(t, msg, created.ID)
 		rt, _ = item["runtime"].(map[string]any)
 		checkOnline("token page offline", rt, false, 0)
 
 		// Live sorting remains unavailable on both auth paths.
-		status, _, msg, raw = iv6Req(t, panel, http.MethodGet, srv.URL+"/api/clients/page?limit=10&sort=online", "", "", "", true)
+		status, _, msg, _ = iv6Req(t, panel, http.MethodGet, srv.URL+"/api/clients/page?limit=10&sort=online", "", "", "", true)
 		if status != http.StatusOK || msg.Success || iv6ErrorCode(t, msg) != "DEPENDENCY_UNAVAILABLE" {
-			t.Fatalf("live sort status=%d body=%s", status, raw)
+			t.Fatalf("live sort status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
 		}
 	})
 }

@@ -120,11 +120,18 @@ func crpUserStats(stats []model.Stats, tag string) (up, down int64, rows int) {
 	return up, down, rows
 }
 
+func crpRuntimeFields(rt *ClientRuntime) string {
+	if rt == nil {
+		return "nil"
+	}
+	return fmt.Sprintf("online=%v connections=%d ips=%d ratesNull=%v", rt.Online, rt.Connections, rt.IPs, rt.UpBps == nil && rt.DownBps == nil)
+}
+
 func crpFindPageRuntime(t *testing.T, svc *ClientResourceService, id uint) (*ClientRuntime, *ClientListRow, *ClientRuntimeResponse) {
 	t.Helper()
 	page, ce := svc.ClientPage(ClientPageRequest{Limit: 100})
 	if ce != nil {
-		t.Fatalf("page: %+v", ce)
+		t.Fatalf("page error code=%s", ce.Code)
 	}
 	var found *ClientListRow
 	for i := range page.Items {
@@ -138,7 +145,20 @@ func crpFindPageRuntime(t *testing.T, svc *ClientResourceService, id uint) (*Cli
 	}
 	rt, ce := svc.ClientRuntimePage([]uint{id})
 	if ce != nil || rt == nil || len(rt.Items) != 1 || rt.Items[0].ID != id {
-		t.Fatalf("runtime page for %d = %+v %+v", id, rt, ce)
+		hasRT := rt != nil
+		items := 0
+		itemID := uint(0)
+		if rt != nil {
+			items = len(rt.Items)
+			if items > 0 {
+				itemID = rt.Items[0].ID
+			}
+		}
+		code := ""
+		if ce != nil {
+			code = ce.Code
+		}
+		t.Fatalf("runtime page id=%d hasRT=%v items=%d itemID=%d code=%s", id, hasRT, items, itemID, code)
 	}
 	if rt.SampledAt <= 0 {
 		t.Fatalf("runtime sampledAt = %d", rt.SampledAt)
@@ -210,24 +230,24 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			rt, row, full := crpFindPageRuntime(t, svc, alice.Id)
 			if rt == nil || !rt.Online || rt.Connections != 1 || rt.IPs != 1 {
-				t.Fatalf("live runtime sample %d = %+v (row=%+v)", i, rt, row)
+				t.Fatalf("live runtime sample %d id=%d %s", i, row.ID, crpRuntimeFields(rt))
 			}
 			if rt.UpBps != nil || rt.DownBps != nil {
-				t.Fatalf("live runtime invented rates: %+v", rt)
+				t.Fatalf("live runtime rates not null")
 			}
 			raw, _ := json.Marshal(row)
 			if !strings.Contains(string(raw), `"upBps":null`) || !strings.Contains(string(raw), `"downBps":null`) {
-				t.Fatalf("page JSON rate fields must be null: %s", raw)
+				t.Fatal("page JSON rate fields must be null")
 			}
-			for _, forbidden := range []string{uuid, "127.0.0.1", `"config"`, `"ips":[`, "192.0.2"} {
+			for fi, forbidden := range []string{uuid, "127.0.0.1", `"config"`, `"ips":[`, "192.0.2"} {
 				if strings.Contains(string(raw), forbidden) {
-					t.Fatalf("page row leaked %q: %s", forbidden, raw)
+					t.Fatalf("page row leaked forbidden pattern index=%d", fi)
 				}
 			}
 			rawRT, _ := json.Marshal(full)
-			for _, forbidden := range []string{uuid, "127.0.0.1", `"ips":[`} {
+			for fi, forbidden := range []string{uuid, "127.0.0.1", `"ips":[`} {
 				if strings.Contains(string(rawRT), forbidden) {
-					t.Fatalf("runtime response leaked %q: %s", forbidden, rawRT)
+					t.Fatalf("runtime response leaked forbidden pattern index=%d", fi)
 				}
 			}
 		}
@@ -236,7 +256,7 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 		_ = crpDrainUntilEmpty(t, tracker)
 		rt, _, _ := crpFindPageRuntime(t, svc, alice.Id)
 		if rt == nil || !rt.Online || rt.Connections != 1 || rt.IPs != 1 {
-			t.Fatalf("idle live runtime = %+v", rt)
+			t.Fatalf("idle live runtime %s", crpRuntimeFields(rt))
 		}
 
 		// Repeated polls must not consume bytes: the exact payload is drained by
@@ -244,7 +264,7 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 		echoThroughProxy(t, conn, "abcdef")
 		for i := 0; i < 3; i++ {
 			if rt, _, _ := crpFindPageRuntime(t, svc, alice.Id); rt == nil || !rt.Online {
-				t.Fatalf("poll %d before close = %+v", i, rt)
+				t.Fatalf("poll %d before close %s", i, crpRuntimeFields(rt))
 			}
 		}
 		closeConn()
@@ -252,11 +272,11 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 		drained := tracker.GetStats()
 		up, down, rows := crpUserStats(*drained, "crp-alice")
 		if up != 6 || down != 6 || rows != 2 {
-			t.Fatalf("stats after polls = up %d down %d rows %d, want 6/6 exact (stats=%+v)", up, down, rows, *drained)
+			t.Fatalf("stats after polls = up %d down %d rows %d, want 6/6 exact", up, down, rows)
 		}
 		rt, row, _ := crpFindPageRuntime(t, svc, alice.Id)
 		if rt == nil || !rt.Online || rt.Connections != 0 || rt.IPs != 0 {
-			t.Fatalf("closed stream active-period runtime = %+v (row=%+v)", rt, row)
+			t.Fatalf("closed stream active-period runtime id=%d %s", row.ID, crpRuntimeFields(rt))
 		}
 		empty := tracker.GetStats()
 		if up, down, rows := crpUserStats(*empty, "crp-alice"); up != 0 || down != 0 || rows != 0 {
@@ -264,7 +284,7 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 		}
 		rt, _, _ = crpFindPageRuntime(t, svc, alice.Id)
 		if rt == nil || rt.Online || rt.Connections != 0 || rt.IPs != 0 {
-			t.Fatalf("next empty period runtime = %+v, want trusted offline false/0", rt)
+			t.Fatalf("next empty period runtime %s, want trusted offline false/0", crpRuntimeFields(rt))
 		}
 
 		// Rename: DB identity changes before the published authorization snapshot
@@ -273,11 +293,11 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 			t.Fatal(err)
 		}
 		if rt, _, _ := crpFindPageRuntime(t, svc, bob.Id); rt != nil {
-			t.Fatalf("rename before publish runtime = %+v, want null", rt)
+			t.Fatalf("rename before publish runtime %s, want null", crpRuntimeFields(rt))
 		}
 		loadAndPublish()
 		if rt, _, _ := crpFindPageRuntime(t, svc, bob.Id); rt == nil || rt.Online || rt.Connections != 0 || rt.IPs != 0 {
-			t.Fatalf("rename after publish runtime = %+v", rt)
+			t.Fatalf("rename after publish runtime %s", crpRuntimeFields(rt))
 		}
 
 		// Unknown/unpublished client remains null, never offline zero.
@@ -286,7 +306,7 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 			t.Fatal(err)
 		}
 		if rt, _, _ := crpFindPageRuntime(t, svc, ghost.Id); rt != nil {
-			t.Fatalf("unpublished client runtime = %+v, want null", rt)
+			t.Fatalf("unpublished client runtime %s, want null", crpRuntimeFields(rt))
 		}
 
 		// Deleted old id traffic must not mark a same-name recreated new id active.
@@ -297,7 +317,7 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 		crpWaitClientSessions(t, tracker, uint64(alice.Id), 0)
 		oldActive := tracker.GetStats()
 		if up, _, _ := crpUserStats(*oldActive, "crp-alice"); up == 0 {
-			t.Fatalf("old id traffic not drained: %+v", *oldActive)
+			t.Fatalf("old id traffic not drained up=%d", up)
 		}
 		oldID := alice.Id
 		if err := db.Delete(&model.Client{}, alice.Id).Error; err != nil {
@@ -308,11 +328,11 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 			t.Fatal(err)
 		}
 		if rt, _, _ := crpFindPageRuntime(t, svc, recreated.Id); rt != nil {
-			t.Fatalf("recreate before publish runtime = %+v, want null", rt)
+			t.Fatalf("recreate before publish runtime %s, want null", crpRuntimeFields(rt))
 		}
 		loadAndPublish()
 		if rt, _, _ := crpFindPageRuntime(t, svc, recreated.Id); rt == nil || rt.Online || rt.Connections != 0 || rt.IPs != 0 {
-			t.Fatalf("recreated id inherited old id traffic: %+v", rt)
+			t.Fatalf("recreated id inherited old id traffic %s", crpRuntimeFields(rt))
 		}
 
 		// Stop -> unknown null, never stale online/offline.
@@ -322,7 +342,7 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 			t.Fatal(err)
 		}
 		if rt, _, _ := crpFindPageRuntime(t, svc, recreated.Id); rt != nil {
-			t.Fatalf("stopped core runtime = %+v, want null", rt)
+			t.Fatalf("stopped core runtime %s, want null", crpRuntimeFields(rt))
 		}
 		// Restart generation change: fresh tracker; old online generation is gone.
 		if err := server.Start([]byte(crpVlessServerConfig(serverPort, "crp-alice", uuid))); err != nil {
@@ -334,10 +354,10 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 		}
 		instanceAfter := newTracker.ClientRuntimeSummarySnapshot([]uint64{uint64(recreated.Id)}).Instance
 		if instanceBefore == "" || instanceAfter == "" || instanceBefore == instanceAfter {
-			t.Fatalf("instance generation before=%q after=%q", instanceBefore, instanceAfter)
+			t.Fatalf("instance generation invalid beforeEmpty=%v afterEmpty=%v same=%v", instanceBefore == "", instanceAfter == "", instanceBefore == instanceAfter)
 		}
 		if rt, _, _ := crpFindPageRuntime(t, svc, recreated.Id); rt == nil || rt.Online || rt.Connections != 0 || rt.IPs != 0 {
-			t.Fatalf("restarted core runtime = %+v", rt)
+			t.Fatalf("restarted core runtime %s", crpRuntimeFields(rt))
 		}
 	})
 }
@@ -378,12 +398,12 @@ func TestClientRuntimePageReadOnlyLegacyStatsExact(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		rt, _, _ := crpFindPageRuntime(t, svc, client.Id)
 		if rt == nil || !rt.Online || rt.Connections != 1 || rt.IPs != 1 {
-			t.Fatalf("legacy live sample %d = %+v", i, rt)
+			t.Fatalf("legacy live sample %d %s", i, crpRuntimeFields(rt))
 		}
 	}
 	first := tracker.GetStats()
 	if up, down, rows := crpUserStats(*first, client.Name); up != 9 || down != 4 || rows != 2 {
-		t.Fatalf("legacy exact stats = %d/%d rows=%d, want 9/4 (%+v)", up, down, rows, *first)
+		t.Fatalf("legacy exact stats = %d/%d rows=%d, want 9/4", up, down, rows)
 	}
 	closeBoth()
 	crpWaitClientSessions(t, tracker, uint64(client.Id), 0)
@@ -393,7 +413,7 @@ func TestClientRuntimePageReadOnlyLegacyStatsExact(t *testing.T) {
 	}
 	rt, _, _ := crpFindPageRuntime(t, svc, client.Id)
 	if rt == nil || rt.Online || rt.Connections != 0 || rt.IPs != 0 {
-		t.Fatalf("legacy empty cycle runtime = %+v", rt)
+		t.Fatalf("legacy empty cycle runtime %s", crpRuntimeFields(rt))
 	}
 }
 
@@ -447,11 +467,11 @@ func TestClientRuntimePageReadOnlyBatchPendingUndisturbed(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		rt, _, _ := crpFindPageRuntime(t, svc, client.Id)
 		if rt == nil || !rt.Online || rt.Connections != 1 || rt.IPs != 1 {
-			t.Fatalf("batch live sample %d = %+v", i, rt)
+			t.Fatalf("batch live sample %d %s", i, crpRuntimeFields(rt))
 		}
 		pending, ok := tracker.PendingTrafficBatch()
 		if !ok || pending.ID != batch1.ID || pending.Instance != batch1.Instance || len(pending.Users) != len(batch1.Users) {
-			t.Fatalf("polls disturbed pending batch: ok=%v pending=%+v", ok, pending)
+			t.Fatalf("polls disturbed pending batch: ok=%v idMatch=%v instanceMatch=%v usersMatch=%v", ok, pending.ID == batch1.ID, pending.Instance == batch1.Instance, len(pending.Users) == len(batch1.Users))
 		}
 	}
 	if !tracker.AckTrafficBatch(batch1.ID) {
@@ -459,12 +479,12 @@ func TestClientRuntimePageReadOnlyBatchPendingUndisturbed(t *testing.T) {
 	}
 	exchangeServiceTraffic(t, clientConn, trackedConn, 2, 1)
 	if rows := *tracker.GetStats(); len(rows) != 0 {
-		t.Fatalf("GetStats in batch mode returned rows: %+v", rows)
+		t.Fatalf("GetStats in batch mode returned rows=%d", len(rows))
 	}
 	batch2 := tracker.ReadTrafficBatch()
 	pendingBefore, ok := tracker.PendingTrafficBatch()
 	if !ok || pendingBefore.ID != batch2.ID {
-		t.Fatalf("batch2 pending = %+v, %v", pendingBefore, ok)
+		t.Fatalf("batch2 pending ok=%v idMatch=%v", ok, pendingBefore.ID == batch2.ID)
 	}
 	var up2, down2 int64
 	for _, entry := range batch2.Users {
@@ -483,18 +503,18 @@ func TestClientRuntimePageReadOnlyBatchPendingUndisturbed(t *testing.T) {
 	crpWaitClientSessions(t, tracker, uint64(client.Id), 0)
 	rt, _, full := crpFindPageRuntime(t, svc, client.Id)
 	if rt != nil {
-		t.Fatalf("batch mode disconnected runtime = %+v, want null unknown", rt)
+		t.Fatalf("batch mode disconnected runtime %s, want null unknown", crpRuntimeFields(rt))
 	}
 	if full.Items[0].Runtime != nil {
-		t.Fatalf("batch mode runtime row = %+v", full.Items[0].Runtime)
+		t.Fatalf("batch mode runtime nonNull=%v", full.Items[0].Runtime != nil)
 	}
 	raw, _ := json.Marshal(full)
 	if !strings.Contains(string(raw), `"runtime":null`) {
-		t.Fatalf("batch unknown runtime JSON = %s", raw)
+		t.Fatal("batch unknown runtime JSON missing explicit null")
 	}
 	pendingAfter, ok := tracker.PendingTrafficBatch()
 	if !ok || pendingAfter.ID != batch2.ID || pendingAfter.Instance != batch2.Instance || len(pendingAfter.Users) != len(batch2.Users) {
-		t.Fatalf("runtime polls disturbed pending batch2: ok=%v before=%+v after=%+v", ok, pendingBefore, pendingAfter)
+		t.Fatalf("runtime polls disturbed pending batch2: ok=%v idMatch=%v instanceMatch=%v usersMatch=%v", ok, pendingAfter.ID == pendingBefore.ID, pendingAfter.Instance == pendingBefore.Instance, len(pendingAfter.Users) == len(pendingBefore.Users))
 	}
 	if !tracker.AckTrafficBatch(batch2.ID) {
 		t.Fatal("ack batch2 failed")
@@ -534,18 +554,18 @@ func TestClientRuntimePageBoundary100And101DualBackend(t *testing.T) {
 		page, ce := (&ClientResourceService{}).ClientPage(ClientPageRequest{Limit: 100})
 		db.Logger = previousLogger
 		if ce != nil {
-			t.Fatalf("boundary page: %+v", ce)
+			t.Fatalf("boundary page error code=%s", ce.Code)
 		}
 		if page.Total != 101 || len(page.Items) != 100 || page.NextCursor == "" {
 			t.Fatalf("boundary page total=%d items=%d next=%q", page.Total, len(page.Items), page.NextCursor)
 		}
 		for _, row := range page.Items {
 			if row.Runtime == nil || row.Runtime.Online || row.Runtime.Connections != 0 || row.Runtime.IPs != 0 {
-				t.Fatalf("boundary row runtime = %+v", row.Runtime)
+				t.Fatalf("boundary row id=%d runtime %s", row.ID, crpRuntimeFields(row.Runtime))
 			}
 		}
 		if rec.count() > 18 {
-			t.Fatalf("page used %d SQL queries for 100 rows, expected bounded batch queries:\n%s", rec.count(), rec.all())
+			t.Fatalf("page used %d SQL queries for 100 rows, expected bounded batch queries", rec.count())
 		}
 
 		ids100 := make([]uint, 100)
@@ -554,16 +574,29 @@ func TestClientRuntimePageBoundary100And101DualBackend(t *testing.T) {
 		}
 		rt, ce := (&ClientResourceService{}).ClientRuntimePage(ids100)
 		if ce != nil || rt == nil || len(rt.Items) != 100 {
-			t.Fatalf("100-id runtime = %+v %+v", rt, ce)
+			hasRT := rt != nil
+			items := 0
+			if rt != nil {
+				items = len(rt.Items)
+			}
+			code := ""
+			if ce != nil {
+				code = ce.Code
+			}
+			t.Fatalf("100-id runtime hasRT=%v items=%d code=%s", hasRT, items, code)
 		}
 		for _, item := range rt.Items {
 			if item.Runtime == nil || item.Runtime.Online {
-				t.Fatalf("100-id off runtime = %+v", item.Runtime)
+				t.Fatalf("100-id off runtime id=%d %s", item.ID, crpRuntimeFields(item.Runtime))
 			}
 		}
 		ids101 := append(append([]uint(nil), ids100...), clients[100].Id)
 		if _, ce := (&ClientResourceService{}).ClientRuntimePage(ids101); ce == nil || ce.Code != "INVALID_IDS" {
-			t.Fatalf("101-id runtime error = %+v", ce)
+			code := ""
+			if ce != nil {
+				code = ce.Code
+			}
+			t.Fatalf("101-id runtime error code=%s", code)
 		}
 	})
 }
