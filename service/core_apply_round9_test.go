@@ -156,6 +156,62 @@ func TestCoreApplyRound9CompactionGuardSemantics(t *testing.T) {
 	}
 }
 
+func TestCoreApplyRound9CompactionGuardAttachedWhenUpsertsMoveForward(t *testing.T) {
+	oldTags := []string{"r9-moved-old-0", "r9-moved-old-1", "r9-moved-old-2"}
+	upsertIDs := []uint{3001, 3002, 3003, 3004}
+	restartIDs := []uint{4001, 4002}
+	state := coreApplyState{
+		Version: 1,
+		Pending: []coreApplyTask{{
+			Version: 1,
+			Req: CoreApplyRequest{
+				InboundRemovals:   oldTags,
+				InboundUpsertIDs:  upsertIDs,
+				RestartInboundIDs: restartIDs,
+				IdentityChanged:   true,
+			},
+		}},
+	}
+	// Every paired upsert/restart moves to v2, leaving the v1 part with only
+	// plain removals; the guard must carry a real marker so normalization does
+	// not upgrade those old tags to explicit deletes.
+	r9AppendCompact(&state, 2, CoreApplyRequest{InboundUpsertIDs: upsertIDs, RestartInboundIDs: restartIDs})
+	for v := uint64(3); v <= 33; v++ {
+		r9AppendCompact(&state, v, CoreApplyRequest{IdentityChanged: true})
+	}
+	if len(state.Pending) != 1 {
+		t.Fatalf("moved guard compaction pending=%d, want 1", len(state.Pending))
+	}
+	t.Logf("round9 moved-guard pending=%d parts=%d pendingBytes=%d stateBytes=%d", len(state.Pending), round8PartCount(state.Pending), round8PendingBytes(t, state), round8StateBytes(t, state))
+	all := unionPendingRequest(expandPendingTasksForApply(state.Pending))
+	for _, tag := range oldTags {
+		if !containsString(all.InboundRemovals, tag) || containsString(all.InboundDeleteTags, tag) || all.InboundDeleteIntentTokens[tag] != 0 {
+			t.Fatalf("moved plain tag %s misclassified or lost: removals=%v deletes=%v tokens=%v", tag, all.InboundRemovals, all.InboundDeleteTags, all.InboundDeleteIntentTokens)
+		}
+	}
+	for _, id := range upsertIDs {
+		if !containsUint(all.InboundUpsertIDs, id) {
+			t.Fatalf("moved upsert id %d lost", id)
+		}
+	}
+	for _, id := range restartIDs {
+		if !containsUint(all.RestartInboundIDs, id) {
+			t.Fatalf("moved restart id %d lost", id)
+		}
+	}
+	prefixV1 := unionPendingRequest(filterUncoveredPendingTasks(expandPendingTasksForApply(state.Pending), 1))
+	if len(prefixV1.InboundRemovals) != 0 || len(prefixV1.InboundDeleteTags) != 0 {
+		t.Fatalf("covered v1 removal part survived prefix filter: %+v", prefixV1)
+	}
+	if len(prefixV1.InboundUpsertIDs) != len(upsertIDs) || len(prefixV1.RestartInboundIDs) != len(restartIDs) {
+		t.Fatalf("newer moved markers wrong after v1 filter: upserts=%v restarts=%v", prefixV1.InboundUpsertIDs, prefixV1.RestartInboundIDs)
+	}
+	prefixV2 := unionPendingRequest(filterUncoveredPendingTasks(expandPendingTasksForApply(state.Pending), 2))
+	if !prefixV2.IdentityChanged || len(prefixV2.InboundUpsertIDs) != 0 || len(prefixV2.RestartInboundIDs) != 0 || len(prefixV2.InboundRemovals) != 0 || len(prefixV2.InboundDeleteTags) != 0 {
+		t.Fatalf("covered moved part leaked after v2 filter: %+v", prefixV2)
+	}
+}
+
 func TestCoreApplyRound9CompactionSerializedBound(t *testing.T) {
 	for _, size := range []int{8, 32, 64} {
 		pending := make([]coreApplyTask, 0, maxCoreApplyPending+1)
