@@ -49,6 +49,7 @@ var (
 	coreApplySkipPublishHook  func(handle CoreApplyHandle) bool
 	coreApplyFailureWriteHook func(tx *gorm.DB) error
 	coreApplyRevokeResultHook func(tag string, result core.InboundAuthRevokeResult)
+	coreApplyMarkAppliedHook  func(tx *gorm.DB) error
 )
 
 func coreApplyPublishSkipped(handle CoreApplyHandle) bool {
@@ -2010,6 +2011,12 @@ func markCoreApplyApplied(version uint64) error {
 	if err != nil {
 		tx.Rollback()
 		return err
+	}
+	if coreApplyMarkAppliedHook != nil {
+		if hookErr := coreApplyMarkAppliedHook(tx); hookErr != nil {
+			tx.Rollback()
+			return hookErr
+		}
 	}
 	remaining := make([]coreApplyTask, 0, len(state.Pending))
 	for _, task := range state.Pending {

@@ -68,6 +68,7 @@ func setupProductionApplyCorePayload(t *testing.T, inboundPayload map[string]any
 		coreApplySkipPublishHook = nil
 		coreApplyFailureWriteHook = nil
 		coreApplyRevokeResultHook = nil
+		coreApplyMarkAppliedHook = nil
 	})
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {
