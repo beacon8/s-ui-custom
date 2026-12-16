@@ -1214,6 +1214,8 @@ export default {
     destination: "Destination",
     duration: "Duration",
     closeAll: "Disconnect",
+    closeStale: "This session is no longer current. Refresh the list; the close was not retried.",
+    closeFailed: "Could not close this session. Refresh and verify it before trying again.",
     empty: "No live connection",
   },
   stats: {

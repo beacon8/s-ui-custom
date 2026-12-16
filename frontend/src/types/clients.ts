@@ -127,6 +127,9 @@ export interface ClientSessionInfo {
   // Decimal string; never parse into a JS number (IDs may exceed 2^53).
   id: string
   clientId?: number
+  // Opaque URL-safe single-close token bound to this tracker/client/session.
+  // Optional for reading pages from older services that do not send it.
+  sessionRef?: string
   inbound?: string
   user?: string
   outbound?: string
@@ -153,6 +156,20 @@ export interface ClientSessionsPage {
 export interface ClientSessionsQuery {
   limit?: number
   cursor?: string
+}
+
+export interface ClientSessionCloseResult {
+  clientId: number
+  id: string
+  closed: true
+}
+
+export type ClientSessionCloseCode = 'SESSION_STALE' | 'UNAVAILABLE' | 'AUTH'
+
+export interface ClientSessionCloseOutcome {
+  ok: boolean
+  result?: ClientSessionCloseResult
+  code?: ClientSessionCloseCode
 }
 
 export interface ClientOption {

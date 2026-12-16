@@ -29,6 +29,7 @@
             <a-button
               type="text"
               shape="circle"
+              :disabled="closingSessionId !== null"
               :aria-label="$t('actions.update')"
               @click="loadData"
             >
@@ -45,6 +46,13 @@
     </template>
 
     <div style="max-height: 65vh; overflow-y: auto;">
+      <a-alert
+        v-if="closeNotice !== ''"
+        :message="closeNoticeMessage"
+        type="warning"
+        show-icon
+        style="margin-bottom: 8px;"
+      />
       <a-alert
         v-if="stableUnavailable"
         :message="$t('client.runtimeUnavailable')"
@@ -127,6 +135,41 @@
               <span>{{ fmt(record.up + record.down) }}</span>
             </a-tooltip>
           </template>
+          <template v-else-if="column.key === 'actions'">
+            <a-popconfirm
+              v-if="canCloseSessionRow(record)"
+              :title="closeConfirmTitle(record)"
+              :ok-text="$t('yes')"
+              :cancel-text="$t('no')"
+              :disabled="closingSessionId !== null"
+              @confirm="closeSession(record)"
+            >
+              <a-button
+                size="small"
+                danger
+                :loading="closingSessionId === record.id"
+                :disabled="closingSessionId !== null"
+                :aria-label="$t('actions.closeSessions')"
+              >
+                {{ $t('sessions.closeAll') }}
+              </a-button>
+            </a-popconfirm>
+            <a-tooltip
+              v-else
+              :title="closeUnavailableMessage"
+            >
+              <span :title="closeUnavailableMessage">
+                <a-button
+                  size="small"
+                  danger
+                  disabled
+                  :aria-label="closeUnavailableMessage"
+                >
+                  {{ $t('sessions.closeAll') }}
+                </a-button>
+              </span>
+            </a-tooltip>
+          </template>
         </template>
       </a-table>
       <div
@@ -137,14 +180,14 @@
         <a-space>
           <a-button
             size="small"
-            :disabled="loading || stablePageNumber <= 1"
+            :disabled="loading || closingSessionId !== null || stablePageNumber <= 1"
             @click="loadPreviousStable"
           >
             {{ $t('client.exportPrevPage') }}
           </a-button>
           <a-button
             size="small"
-            :disabled="loading || stableNextCursor === ''"
+            :disabled="loading || closingSessionId !== null || stableNextCursor === ''"
             @click="loadNextStable"
           >
             {{ $t('client.exportNextPage') }}
@@ -195,10 +238,11 @@
 
 <script lang="ts" setup>
 import HttpUtils from '@/plugins/httputil'
-import clientApi from '@/clients/api'
+import clientApi, { isCanonicalSessionId, isClientSessionRef } from '@/clients/api'
 import { HumanReadable } from '@/plugins/utils'
 import { i18n } from '@/locales'
-import type { ClientSessionInfo, ClientSessionsPage } from '@/types/clients'
+import { push } from 'notivue'
+import type { ClientSessionCloseResult, ClientSessionInfo, ClientSessionsPage } from '@/types/clients'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 // One live connection as api/sessions or clients/:id/sessions reports it.
@@ -234,6 +278,9 @@ const stableClientId = computed((): number | null => {
 const loading = ref(false)
 const closing = ref(false)
 const sessions = ref(<Session[]>[])
+const closingSessionId = ref<string | null>(null)
+const closeNotice = ref<'' | 'stale' | 'failed'>('')
+let closeRequestSerial = 0
 const autoRefresh = ref(localStorage.getItem('sessionsAutoRefresh') === 'true')
 let intervalId: ReturnType<typeof setInterval> | 0 = 0
 
@@ -325,19 +372,68 @@ const headers = computed(() => {
   const inbound = { title: i18n.global.t('objects.inbound'), dataIndex: 'inbound', key: 'inbound' }
   const outbound = { title: i18n.global.t('objects.outbound'), dataIndex: 'outbound', key: 'outbound' }
   const client = { title: i18n.global.t('objects.client'), dataIndex: 'user', key: 'user' }
+  let result: Array<Record<string, unknown>>
   switch (props.resource) {
     case 'inbound':
-      return [client, ...columns.slice(0, 2), outbound, columns[2]]
+      result = [client, ...columns.slice(0, 2), outbound, columns[2]]
+      break
     case 'outbound':
-      return [client, ...columns.slice(0, 2), inbound, columns[2]]
+      result = [client, ...columns.slice(0, 2), inbound, columns[2]]
+      break
     case 'endpoint':
       // An endpoint can be on either side of a connection, so both tags stay:
       // they are what tells the two cases apart.
-      return [client, inbound, ...columns.slice(0, 2), outbound, columns[2]]
+      result = [client, inbound, ...columns.slice(0, 2), outbound, columns[2]]
+      break
     default:
-      return [inbound, ...columns.slice(0, 2), outbound, columns[2]]
+      result = [inbound, ...columns.slice(0, 2), outbound, columns[2]]
   }
+  if (isStableMode.value) {
+    result = [...result, { title: i18n.global.t('actions.action'), key: 'actions', width: 110 }]
+  }
+  return result
 })
+
+const isValidCloseResult = (result: unknown, clientId: number, sessionId: string): result is ClientSessionCloseResult => {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return false
+  const record = result as Record<string, unknown>
+  return isPositiveSafeInteger(record.clientId)
+    && record.clientId === clientId
+    && typeof record.id === 'string'
+    && record.id === sessionId
+    && record.closed === true
+}
+
+const canCloseSessionRow = (record: Session): boolean => {
+  if (!isStableMode.value || stableState.value !== 'ready' || loading.value || stableInFlight) return false
+  if (closeNotice.value !== '') return false
+  const clientId = stableClientId.value
+  if (clientId === null) return false
+  if (record.clientId !== undefined && record.clientId !== clientId) return false
+  return isCanonicalSessionId(record.id) && isClientSessionRef(record.sessionRef)
+}
+
+const closeConfirmTitle = (record: Session): string => {
+  const who = record.user || record.client || record.source || ''
+  return `${i18n.global.t('confirm')} #${record.id} ${who} → ${record.destination}`
+}
+
+const closeNoticeMessage = computed(() => {
+  if (closeNotice.value === 'stale') return i18n.global.t('sessions.closeStale')
+  if (closeNotice.value === 'failed') return i18n.global.t('sessions.closeFailed')
+  return ''
+})
+
+const closeUnavailableMessage = computed(() => {
+  if (closeNoticeMessage.value !== '') return closeNoticeMessage.value
+  return i18n.global.t('client.runtimeUnavailable')
+})
+
+const resetCloseState = () => {
+  closeRequestSerial++
+  closingSessionId.value = null
+  closeNotice.value = ''
+}
 
 const legacyLoadData = async () => {
   loading.value = true
@@ -347,6 +443,7 @@ const legacyLoadData = async () => {
 }
 
 const failStable = () => {
+  resetCloseState()
   sessions.value = []
   stableTotal.value = 0
   stableNextCursor.value = ''
@@ -358,7 +455,11 @@ const failStable = () => {
 }
 
 const applyStablePage = (intent: StableIntent, page: ClientSessionsPage) => {
-  sessions.value = page.items as Session[]
+  sessions.value = page.items.map(item => ({
+    ...item,
+    sessionRef: isClientSessionRef(item.sessionRef) ? item.sessionRef : undefined,
+  })) as Session[]
+  closeNotice.value = ''
   stableTotal.value = page.total
   stableNextCursor.value = page.nextCursor
   stablePageCursors.value = intent.pageCursors
@@ -456,7 +557,7 @@ const requestStableFirstPage = (clearNow: boolean): void => {
 }
 
 const loadNextStable = (): void => {
-  if (!isStableMode.value || stableUnmounted || stableInFlight || loading.value) return
+  if (!isStableMode.value || stableUnmounted || stableInFlight || loading.value || closingSessionId.value !== null) return
   if (stableState.value !== 'ready' || stableNextCursor.value === '') return
   const clientId = stableClientId.value
   if (clientId === null) return
@@ -473,7 +574,7 @@ const loadNextStable = (): void => {
 }
 
 const loadPreviousStable = (): void => {
-  if (!isStableMode.value || stableUnmounted || stableInFlight || loading.value) return
+  if (!isStableMode.value || stableUnmounted || stableInFlight || loading.value || closingSessionId.value !== null) return
   if (stableState.value !== 'ready' || stablePageCursors.value.length <= 1) return
   const clientId = stableClientId.value
   if (clientId === null) return
@@ -492,10 +593,62 @@ const loadPreviousStable = (): void => {
 
 const loadData = async () => {
   if (isStableMode.value) {
+    if (closingSessionId.value !== null) return
     requestStableFirstPage(false)
     return
   }
   await legacyLoadData()
+}
+
+const closeSession = async (record: Session): Promise<void> => {
+  if (!canCloseSessionRow(record) || closingSessionId.value !== null) return
+  const clientId = stableClientId.value
+  if (clientId === null) return
+  const current = sessions.value.find(item => item.id === record.id)
+  if (!current || current.sessionRef !== record.sessionRef || !canCloseSessionRow(current)) return
+  const sessionId = current.id
+  const sessionRef = current.sessionRef
+  if (!isCanonicalSessionId(sessionId) || !isClientSessionRef(sessionRef)) return
+  const generation = stableGeneration
+  const serial = ++closeRequestSerial
+  closingSessionId.value = sessionId
+  closeNotice.value = ''
+  try {
+    const outcome = await clientApi.closeClientSession(clientId, sessionId, sessionRef)
+    const sameContext = !stableUnmounted
+      && props.visible
+      && isStableMode.value
+      && !stableDocumentHidden()
+      && stableClientId.value === clientId
+      && stableGeneration === generation
+      && serial === closeRequestSerial
+    if (!sameContext) return
+    if (outcome.ok) {
+      if (!isValidCloseResult(outcome.result, clientId, sessionId)) {
+        closeNotice.value = 'failed'
+        return
+      }
+      push.success({ title: i18n.global.t('success'), message: i18n.global.t('sessions.closeAll') })
+      closeNotice.value = ''
+      requestStableFirstPage(false)
+      return
+    }
+    if (outcome.code === 'SESSION_STALE') {
+      closeNotice.value = 'stale'
+      stopAutoRefresh()
+      return
+    }
+    closeNotice.value = 'failed'
+  } catch {
+    if (!stableUnmounted && props.visible && isStableMode.value && !stableDocumentHidden()
+      && stableClientId.value === clientId && stableGeneration === generation && serial === closeRequestSerial) {
+      closeNotice.value = 'failed'
+    }
+  } finally {
+    if (serial === closeRequestSerial && closingSessionId.value === sessionId) {
+      closingSessionId.value = null
+    }
+  }
 }
 
 const closeSessions = async () => {
@@ -527,7 +680,7 @@ const autoRefreshTick = () => {
   if (stableDocumentHidden() || stableState.value !== 'ready') return
   // Deep pages are never auto-refreshed by cursor (no drift/jump back to page 1).
   if (stablePageCursors.value.length !== 1) return
-  if (stableInFlight || loading.value) return
+  if (stableInFlight || loading.value || closingSessionId.value !== null || closeNotice.value !== '') return
   requestStableFirstPage(false)
 }
 
@@ -542,6 +695,7 @@ const stopAutoRefresh = () => {
 }
 
 const openStable = () => {
+  resetCloseState()
   stableGeneration++
   stablePending = null
   stopAutoRefresh()
@@ -556,6 +710,7 @@ const openStable = () => {
 }
 
 const closeStable = () => {
+  resetCloseState()
   stableGeneration++
   stablePending = null
   stopAutoRefresh()
@@ -581,6 +736,7 @@ const onDocumentVisibilityChange = () => {
   if (stableUnmounted || !isStableMode.value) return
   if (stableDocumentHidden()) {
     stopAutoRefresh()
+    resetCloseState()
     stableGeneration++
     stablePending = null
   } else if (props.visible) {
@@ -614,6 +770,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stableUnmounted = true
+  resetCloseState()
   stableGeneration++
   stablePending = null
   if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onDocumentVisibilityChange)

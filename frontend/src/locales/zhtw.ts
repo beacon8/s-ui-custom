@@ -1212,6 +1212,8 @@ export default {
     destination: "目的地",
     duration: "持續時間",
     closeAll: "中斷連線",
+    closeStale: "此連線已失效，請重新整理列表；系統未重試關閉。",
+    closeFailed: "無法關閉此連線，請重新整理並確認後再試。",
     empty: "目前沒有連線",
   },
   stats: {
