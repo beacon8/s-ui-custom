@@ -475,7 +475,7 @@ SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./se
 - SQLite WAL 说明：生产 `database/db.go` 的 SQLite DSN 为 `_journal_mode=WAL&_busy_timeout=10000&_cache_size=-200&_txlock=immediate`，未设置 `wal_autocheckpoint`，沿用 SQLite 默认 1000 页（约 4MiB）自动检查点；容量测试中的 `PRAGMA wal_autocheckpoint=0` 仅用于观测本次运行的 WAL 增长，不代表生产配置，因此测试 `wal_delta` 是未触发自动检查点时的量级参考，不是生产稳态 WAL 大小。
 - 最小时延诊断（100k PG，诊断口径，`round5-measure-100k-pg-diag.log` 改前）：Sample SQL≤260/131ms；Settle SQL≤2412，其中同桶历史冲突更新平均约 `2,613ms`（首写约 `1,280ms`）、usage SQL 4 轮合计 `2,316ms`（约 0.58s/轮）、ACK 4 轮合计 `244ms`（~61ms/轮）、checkpoint SQL 合计 `2.6ms`、commit 合计 `0.35ms`、spool 重读校验合计 `720ms`（~180ms/轮）、失败回滚使用 SQL 仅 usage 约 `731ms`；`pg_stat_activity` 采样锁等待最大 0。证据表明主要耗时为 PG 同桶历史 `INSERT ... ON CONFLICT DO UPDATE`（40 万行冲突更新与重复唯一索引检查），其次为 usage 集合 SQL，ACK/checkpoint/commit 很小。
 
-### 14.3 最小生产窄改（提交 2101fad、eb2411e）
+### 14.3 最小生产窄改（提交 2101fad、eb2411e；已在第六轮整段移除，见 §15）
 
 - 仅 `service/traffic_accounting.go` 的 06B 历史写入调用改为 `upsertTrafficHistory`；SQLite 路径仍直接调用原 `upsertStats`（未改 `service/stats.go` 与旧 `SaveStats`/旧测试）。
 - PG 路径按桶是否存在选择：
@@ -485,13 +485,45 @@ SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./se
 
 ### 14.4 同口径前后对照与最终观测（硬件 Apple M5 Pro darwin/arm64、Go 1.27.3、私有 PG17.10 socket 禁 TCP、临时 SQLite、077）
 
-- 100k PG 生产口径（`db.Logger=Discard`，无 SQL 参数渲染；每轮真实 Sample 时间，1 预热 + 3 活跃周期，cycle1 注入事务内失败回滚后同周期恢复；原始日志）：
+- 100k PG 生产口径（`db.Logger=Discard`，无 SQL 参数渲染；每轮真实 Sample 时间，1 预热 + 3 活跃周期，cycle1 在 `trafficAccountingAfterApplyHook` 注入失败后同周期重放恢复；该 hook 位于 `ApplyUsageBatch` 用量 SQL 之后、历史 upsert/checkpoint/commit 之前，失败走事务 rollback，不是历史写入后回滚；原始日志）：
   - 改前（代码 4584212，`round5-measure-100k-pg-prod.log`）：warmup 成功轮 `2,912.84ms`；健康活跃最大 `3,838.95ms`；故障恢复成功轮 `5,019.11ms`；含失败尝试完整轮 `6,361.95ms`；max Sample `356.29ms`、max Settle `4,662.83ms`。
   - 改后观测 A（32MiB 分块代码 2101fad，`round5-final-100k-pg-prod.log`）：warmup `2,893.72ms`；健康活跃最大 `3,693.37ms`；故障恢复成功轮 `4,538.78ms`；含失败完整轮 `5,744.62ms`（failed settle `1,205.85ms`）；max Sample `269.70ms`、max Settle `4,269.08ms`。
   - 改后最终代码观测 B（64MiB 单块代码 eb2411e，`round5-final-100k-pg-prod2.log`）：warmup `3,398.49ms`；健康活跃最大 `4,238.92ms`；故障恢复成功轮 `4,768.04ms`；含失败完整轮 `5,896.65ms`（failed settle `1,128.61ms`）；max Sample `294.68ms`、max Settle `4,483.25ms`。
   - 100k PG 最终诊断口径（`round5-opt4-100k-pg-diag.log`）：同桶历史平均约 `2,906ms`（单轮 3.6/2.8/2.3s，受共享主机负载波动）、usage 4 轮合计 `2,767ms`、ACK 合计 `216ms`、spool 重读校验合计 `696ms`、Sample SQL 合计 `138ms`、失败 SQL 合计 `722ms`、checkpoint `27ms`、commit `0.31ms`；诊断包装器运行本身出现一次成功轮 `5,040.86ms`，与生产口径结果分列，不作生产时延结论。
-  - 结论：生产口径下 50k 两库与 100k SQLite/PG 的正常/故障恢复成功轮观察值在改后样本中均 `<5s`（改前 100k PG 故障恢复成功轮 `5,019ms` 超标）；但含一次注入失败的完整轮因失败回滚本身额外约 1.1–1.2s，改后样本为 `5.74s/5.90s`，仍超过 5s 目标但低于 10s 节拍；仅 1 预热+3 活跃周期（两段改后生产样本共 6 个活跃周期），**不构成可靠 P99 或持续 24h 结论**。未进一步调参/扩大批次，避免把少量样本波动当作收益。
+  - 纠正与边界：A 为 32MiB 分块（2101fad），B 才是最终 64MiB 代码（eb2411e）；B 的正常最大成功轮 `4,238.92ms` 高于改前 `3,838.95ms`（也高于 A 的 `3,693.37ms`），说明该优化收益不可重复，且两者都只有 1 预热+3 活跃样本，**均不是 P99**。本节只做了 100k PG 前后对照和 50k SQLite 回归；上一轮 §13 的 PG50k、SQLite100k 是旧日志/旧测量口径（`trafficSQLCounter.Trace` 仍渲染参数、bucket 分类未修正），**不能当成本轮生产日志口径通过**，本轮未用新口径重跑它们。本节旧结论不再作为放行依据；该 PG 快路径随后因并发正确性缺陷在第六轮整体移除（见 §15）。含注入失败完整轮只是失败点（afterApply 早于历史写）下 usage SQL 作废+重放额外约 1.1–1.2s，非历史写后回滚；生产诊断与实际结果分列。
 - 50k SQLite 受影响回归（`round5-final-50k-sqlite.log`，生产口径）：warmup `1,152.69ms`、健康活跃最大 `1,173.64ms`、故障恢复 `1,147.93ms`、含失败轮 `1,819.69ms`；observed buckets=2、`first_write=1/same_bucket_update=2/cross_bucket_insert=1`、`observed_history_raw_rows=400,004`、每桶金额/总量/逐客户核对全通过（SQLite 路径未改）。
 - 1k 双库小样（`round5-final-1k-prod.log`、`round5-final-1k-diag.log`）：SQLite/PG 生产口径最大成功轮 `56.51ms/81.48ms`（Sample 19.36/26.68、Settle 40.45/54.80），warmup/健康/故障恢复分列，fault diff zero、单次 ACK、观测用量/历史/桶金额/归属全通过；`round5-final-capacity-1k-race.log` 双库 `-race` PASS。确定性跨桶/部分桶测试双库 PASS（`round5-final-buckets-partial.log`）。
 - 最终校验：`round5-final-race.log`（新部分桶/确定性跨桶/旧 V3 回归 `-race` PASS）、`round5-final-capacity-1k-race.log`、`round5-final-full.log`（`go test ./service ./database -count=1` 双库整包 PASS）、`round5-final-build-vet.log`（`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` PASS）。
 - 未测/边界：容量仍为合成标签/内存 net.Conn 计数器 + 真实双库/本地 spool，不含真实认证/协议握手/同一账号并发会话/独立公网 IP/生产 cron；每档仅 1 预热+3 活跃轮，不是 P99；进程 RSS/CPU 含测试夹具且 Darwin raw；锁等待仅 PG 周期末 `pg_stat_activity` 采样最大 0，SQLite 未测；PG WAL 增量受私有集群其他测试活动影响仅量级参考；SQLite 测试关闭自动检查点以观察 WAL，生产默认 1000 页检查点；未重复整套 50k/100k 双库矩阵（仅 100k PG 前后对照、1k 双库、50k SQLite 回归），生产接线仍未启用。
+
+
+---
+
+## 15. 第六轮：移除并发不安全 PG 历史快路径并恢复原子 upsert 回归
+
+### 15.1 起点、提交与生产文件边界
+
+- 起点：`7bee0150df7eea2bf02ab7cb877d4d804f3a9a08`（干净），未合任何 SHA。
+- 提交：
+  1. `f782ecbe0431a6e61a000ebbc5dc862b75e270c4` — `fix(accounting): restore atomic history upsert to prevent concurrent silent loss`（仅 `service/traffic_accounting.go`）
+  2. `c79b207628edf45a21f9330ed85dd0e25851b96c` — `test(accounting): reproduce PG history overlap and verify rollback replay ACK`
+  3. 本文件所在文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+- 生产恢复结果：`git diff 7ea490f3cc4292a47c9346a238e29b6f1ffbaf23 -- service/traffic_accounting.go` 为 0 行，即 06B 历史写入完全回到既有原子 `upsertStats`（`INSERT ... ON CONFLICT DO UPDATE traffic=stats.traffic+EXCLUDED.traffic`）路径；第五轮的 `upsertTrafficHistory`/JSONB `UPDATE` + `NOT EXISTS` 补插及 `trafficPGStats*` JSON 分块估算代码全部删除，未保留不安全快路径，因此不存在按估算切分/JSON 转义漏算路径；spool 32MiB 上限未扩大。未改 `service/stats.go`、模型、schema、旧消费者、cron、API、接线、依赖或共享实例设置；无新增表、无全表锁、无重试循环。
+
+### 15.2 并发缺陷红灯/绿灯与真实交错证据
+
+- 缺陷机理（双会话历史 SQL，不宣称单消费者客户用量已丢）：已有同桶 `outbound/a/up=100`；事务 A 写 `a+=5,b+=7` 时旧快路径先 `UPDATE` 命中 a、未命中 b；事务 B 在 A 的 UPDATE 之后提交 `b=20`；A 第二条 `INSERT ... WHERE NOT EXISTS` 的新快照看到 b 已存在遂跳过 A 的 b+=7，双方成功但最终 `a=105,b=20`（应为 `b=27`），随后会推进 checkpoint 造成静默漏记历史。
+- 真实 PG17 独立连接确定性回归 `TestTrafficAccountingPGHistoryConcurrentInsertAtomicBothDirections`（`round6-01-pg-overlap-red.log` 红、`round6-01-pg-overlap-green.log` 绿）：
+  - 屏障：独立连接 `txL` 用 `SELECT id FROM stats ... WHERE tag='a' AND direction=true FOR UPDATE` 锁住已有 a 行；连接 A 调生产历史写入；以有界（5s）`pg_stat_activity wait_event_type='Lock'` 轮询确认 A 实际进入目标锁等待交错（`lock_wait_observed=true`，无 sleep）；连接 B 用生产历史写入插入 `b=20` 并提交；释放 `txL`；有界等待 A 完成。日志明确打印 `PG_HISTORY_OVERLAP ... traffic_a=... traffic_b=... lock_wait_observed=...`。
+  - 红灯（旧快路径）：`traffic_a=105 traffic_b=20 lock_wait_observed=true`，`b=27` 断言失败，真实进入目标交错。
+  - 绿灯（恢复原子 upsertStats）：`traffic_a=105 traffic_b=27 lock_wait_observed=true`；随后回滚/重放场景：同样交错下 A 回滚后 `a=100,b=20`（B 的 20 保留、A 的 5/7 全撤销），新事务重放 A 后 `a=105,b=27`（双方各累加一次）。
+- 同测试套件 `TestTrafficAccountingPGHistoryRollbackReplayACK` 验证完整结算链路的回滚/重放/ACK：真实 tracker 采样生成待结算批次（history 开启）后，在 `trafficAccountingBeforeCommitHook`（历史/用量/checkpoint 已写入事务但提交前，hook 内 `tx.Rollback()`）注入提交前失败，Settle 返回 `ErrTrafficCommitUncertain`；断言历史行=0、客户端用量=0、spool pending 仍为 1、tracker pending 未 ACK；清除 hook 后重放 Settle 成功，`stats_rows=6, history_total=900, usage=100/200`，ACK 一次且重复 `AckTrafficBatch` 返回 false（`PG_HISTORY_SETTLE ... ack_once=true`）。
+- 现有 `TestTrafficAccountingHistoryPartialBucketAndRepeatedUpdateBothBackends`、`TestTrafficAccountingCapacityDeterministicBucketBoundaryBothBackends` 在新原子路径下双库继续通过（`round6-02-targeted.log`）。
+
+### 15.3 第六轮最终验证与实测界限
+
+- 1k 双库生产口径（`round6-final-1k-prod.log`，1 预热+3 活跃，cycle1 afterApply 失败重放）：SQLite 最大成功轮 `144.79ms`、健康最大 `90.71ms`、故障恢复 `51.77ms`、含失败轮 `67.75ms`；PG 最大成功轮 `212.66ms`、健康最大 `129.94ms`、故障恢复 `212.66ms`、含失败轮 `264.28ms`（共享主机当时存在短时负载波动，仅客观记录本次观测）；两库均 `first_write=1/same_bucket_update=3/cross=0`、`observed_usage_rows=1000`、`orphans=0`、`unassigned=0`、`observed_total_up/down=665,980/1,075,144`、`ack_observed_cycles=4`、`duplicate_ack_rejected_all=true`、`fault_diff_zero=true`、`fault_recovery_verified=true`、历史每桶逐 tag 精确核对通过。
+- 最终唯一一组 100k PG 生产日志口径 1+3（`round6-final-100k-pg-prod.log`，未再调参或重跑矩阵）：warmup 成功轮 `3,889.81ms`；健康活跃最大成功轮 `4,750.91ms`；故障恢复成功轮 `3,931.95ms`；含注入失败完整轮 `4,979.08ms`（failed settle `1,047.13ms`，afterApply 位于 usage SQL 后、历史写前）；max Sample `291.46ms`、max Settle `4,459.46ms`；`first_write=1/same_bucket_update=3/cross_bucket_insert=0`（实际 1 桶，真实同桶冲突更新发生）、`buckets=1/raw_rows=400,002`；`observed_usage_rows=100,000`、`orphans=0`、`unassigned=0`、`observed_total_up/down=66,998,740/107,796,184`、历史入站/用户/出口每向总量相同、distinct `1/100,000/100,000`、故障前后总量一致、`ack_observed_cycles=4/duplicate_ack_rejected_all=true`、PG 锁等待周期末采样 `0`；本次单组样本全部 ≤5s，但仅 4 个周期观测，**不是可靠 P99，也不代表后续运行必然≤5s**。
+- 诊断口径可复用边界：最终生产代码与 7ea490f 完全一致，故 `round5-measure-100k-pg-diag.log`（同代码、诊断 profiler）仍可参考其阶段拆分：同桶历史冲突更新约 2.6s/轮、usage 约 0.58s/轮、ACK 约 61ms/轮、spool 重读校验约 180ms/轮、checkpoint/commit 极小；诊断包装器与生产 `Discard` 口径分开，不作为生产时延结论；未对最终代码新增 100k 诊断跑，避免按任务要求额外重跑矩阵。
+- 回归/竞态/构建：`round6-02-targeted.log`（新并发/回滚重放 ACK/部分桶/确定性跨桶/真实恢复/V3 旧路径 PASS）、`round6-final-race.log`（同组测试含 1k 容量 `-race` 双库 PASS）、`round6-final-full.log`（`go test ./service ./database -count=1` 双库整包 PASS）、`round6-final-build-vet.log`（`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` PASS）。
+- 未测/边界：本轮只测 1k 双库、受影响回归/race/整包/构建与最终一组 100k PG 生产口径；未重复 50k/100k 双库或 SQLite100k/PG50k 大矩阵，未把前轮旧口径结果当本轮通过；并发回归针对双会话历史 SQL 交错，不宣称单消费者 client_usage 已丢或已有生产多消费者；无真实认证/协议/并发会话/公网 IP/cron；RSS/CPU 含夹具且 Darwin raw，SQLite 锁等待未测，PG WAL 增量受共享私有集群活动影响；生产接线仍未启用。
