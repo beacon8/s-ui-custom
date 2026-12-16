@@ -155,6 +155,22 @@ type ClientSessionPage struct {
 	SampledAt  int64         `json:"sampledAt"`
 }
 
+// StrictClientSessionPage is the bounded stable-id session page for the
+// strict continuation endpoint: the anchor must still exist in the same
+// client index (O(1) lookup, invalid rather than falling back), the tracker
+// instance must match, and Ambiguous reports unmanaged same-name activity.
+type StrictClientSessionPage struct {
+	ClientID        uint64
+	Instance        string
+	Total           int
+	Sessions        []SessionInfo
+	NextAnchor      uint64
+	SampledAt       int64
+	AnchorValid     bool
+	InstanceMatched bool
+	Ambiguous       bool
+}
+
 // UserRate is a client's bandwidth cap in Mbps. Zero means unlimited.
 type UserRate struct {
 	UpMbps   int `json:"upMbps"`
@@ -2325,6 +2341,76 @@ func (t *SessionTracker) ClientSessions(clientID uint64, beforeID uint64, limit 
 		return session.clientListElem
 	})
 	page.NextCursor = next
+	t.access.Unlock()
+	for _, session := range picked {
+		page.Sessions = append(page.Sessions, sessionInfo(session))
+	}
+	return page
+}
+
+// ClientSessionsStrict returns one bounded page from the same stable-id
+// session index without takeSessionPage's fallback scan: beforeID must locate
+// a live anchor in O(1) (or be zero for the first page), a missing/deleted
+// anchor marks AnchorValid=false, and a tail anchor returns only an empty
+// page. expectedInstance rejects cursors from a different tracker instance.
+func (t *SessionTracker) ClientSessionsStrict(clientID uint64, beforeID uint64, expectedInstance string, limit int, targetName string) StrictClientSessionPage {
+	if limit <= 0 {
+		limit = DefaultSessionPageLimit
+	}
+	if limit > MaxSessionPageLimit {
+		limit = MaxSessionPageLimit
+	}
+	page := StrictClientSessionPage{
+		ClientID:        clientID,
+		Sessions:        []SessionInfo{},
+		AnchorValid:     true,
+		InstanceMatched: true,
+	}
+	t.access.Lock()
+	page.Instance = t.instanceID
+	page.SampledAt = time.Now().UnixMilli()
+	if expectedInstance != "" && expectedInstance != t.instanceID {
+		page.InstanceMatched = false
+		page.AnchorValid = false
+		t.access.Unlock()
+		return page
+	}
+	page.Ambiguous = t.hasUnmanagedSameNameActivityLocked(targetName)
+	if clientID == 0 {
+		t.access.Unlock()
+		return page
+	}
+	index := t.clientSessions[clientID]
+	if index == nil {
+		if beforeID > 0 {
+			page.AnchorValid = false
+		}
+		t.access.Unlock()
+		return page
+	}
+	page.Total = len(index.live)
+	var start *list.Element
+	if beforeID > 0 {
+		anchor := index.live[beforeID]
+		if anchor == nil || anchor.clientListElem == nil {
+			page.AnchorValid = false
+			t.access.Unlock()
+			return page
+		}
+		start = anchor.clientListElem.Next()
+	} else {
+		start = index.order.Front()
+	}
+	picked := make([]*Session, 0, limit)
+	for elem := start; elem != nil && len(picked) < limit; elem = elem.Next() {
+		picked = append(picked, elem.Value.(*Session))
+	}
+	if len(picked) > 0 {
+		last := picked[len(picked)-1]
+		if last.clientListElem != nil && last.clientListElem.Next() != nil {
+			page.NextAnchor = last.ID
+		}
+	}
 	t.access.Unlock()
 	for _, session := range picked {
 		page.Sessions = append(page.Sessions, sessionInfo(session))
