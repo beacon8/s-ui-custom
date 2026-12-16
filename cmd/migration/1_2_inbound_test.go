@@ -41,8 +41,10 @@ func legacyInboundFixture(t *testing.T, rawConfig string) (string, *gorm.DB) {
 	t.Setenv("SUI_DB_ENV_FILE", filepath.Join(root, "absent.env"))
 	t.Setenv("SUI_DB_TYPE", "sqlite")
 	t.Setenv("SUI_DB_DSN", "")
-	if err := os.WriteFile(filepath.Join(cfg, "config.json"), []byte(rawConfig), 0600); err != nil {
-		t.Fatal(err)
+	if rawConfig != "" {
+		if err := os.WriteFile(filepath.Join(cfg, "config.json"), []byte(rawConfig), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	path := filepath.Join(root, "synthetic.db")
 	db := openLegacyInboundFixture(t, path)
@@ -117,6 +119,87 @@ func TestUpgradeLegacyInboundExtensions(t *testing.T) {
 	}
 	if version, _, err := readSetting(db, "version"); err != nil || version != config.GetVersion() {
 		t.Fatalf("version = %q, err=%v", version, err)
+	}
+}
+
+func TestUpgradeLegacyInboundsWithoutConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, version            string
+		legacyRows, wantRollback bool
+	}{
+		{"unversioned with legacy data", "", true, true},
+		{"unversioned with empty legacy table", "", false, false},
+		{"versioned with legacy data", "1.5.2", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, db := legacyInboundFixture(t, "")
+			seedLegacyInboundTable(t, db, tc.legacyRows)
+			if err := db.Exec(`UPDATE settings SET value = ? WHERE key = 'version'`, tc.version).Error; err != nil {
+				t.Fatal(err)
+			}
+			closeDB(t, db)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			upgradeErr := UpgradeSQLitePath(path)
+			db = openLegacyInboundFixture(t, path)
+			version, _, err := readSetting(db, "version")
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldTable := db.Migrator().HasTable("inbound_data")
+			if tc.wantRollback {
+				if upgradeErr == nil || !strings.Contains(upgradeErr.Error(), "config.json") || strings.Contains(upgradeErr.Error(), "fixture-only-address") {
+					t.Errorf("missing configuration must return a safe configuration error, got %v", upgradeErr)
+				}
+				if version != "" || !oldTable {
+					t.Errorf("missing configuration changed database version or table: version=%q oldTable=%v", version, oldTable)
+				}
+				closeDB(t, db)
+				after, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(before, after) {
+					t.Errorf("missing configuration changed the SQLite file: %v", err)
+				}
+				return
+			}
+			defer closeDB(t, db)
+			if upgradeErr != nil || version != config.GetVersion() || oldTable != tc.legacyRows {
+				t.Fatalf("unexpected compatible upgrade: error=%v version=%q oldTable=%v", upgradeErr, version, oldTable)
+			}
+		})
+	}
+}
+
+func TestUpgradeLegacyInboundOrphanWithCompanionConfig(t *testing.T) {
+	path, db := legacyInboundFixture(t, `{"inbounds":[{"type":"mixed","tag":"new-fixture-tag"}],"outbounds":[],"experimental":{}}`)
+	seedLegacyInboundTable(t, db, true)
+	closeDB(t, db)
+
+	if err := UpgradeSQLitePath(path); err != nil {
+		t.Fatal(err)
+	}
+	db = openLegacyInboundFixture(t, path)
+	defer closeDB(t, db)
+	var got model.Inbound
+	if err := db.First(&got).Error; err != nil || got.Tag != "new-fixture-tag" || string(got.Addrs) != "[]" || string(got.OutJson) != "{}" {
+		t.Fatalf("unmatched legacy row affected the configured inbound: tag=%q error=%v", got.Tag, err)
+	}
+	if version, _, err := readSetting(db, "version"); err != nil || version != config.GetVersion() || db.Migrator().HasTable("inbound_data") {
+		t.Fatalf("expected legacy orphan handling to remain compatible: version=%q error=%v", version, err)
+	}
+}
+
+func seedLegacyInboundTable(t *testing.T, db *gorm.DB, withData bool) {
+	t.Helper()
+	if err := db.Exec(`CREATE TABLE inbound_data (id INTEGER PRIMARY KEY, tag TEXT, addrs BLOB, out_json BLOB)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if withData {
+		if err := db.Exec(`INSERT INTO inbound_data VALUES (1,'old-fixture-tag',?,?)`, []byte(`[{"server":"fixture-only-address.invalid"}]`), []byte(`{"extension":"fixture-only-extension"}`)).Error; err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
