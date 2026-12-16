@@ -35,11 +35,14 @@ func (s *ClientService) runDepleteClientsTx(now time.Time, registerCore bool) (d
 	if db == nil {
 		return depleteRunResult{}, clientErr("DB_ERROR", "database is unavailable")
 	}
+	unlockSettlement := lockLegacyStatsReset()
+	defer unlockSettlement()
+	periodicBlocked := checkLegacyStatsReset()
 	tx := db.Begin()
 	if tx.Error != nil {
 		return depleteRunResult{}, clientDBError("deplete clients begin", tx.Error)
 	}
-	inboundIDs, changed, ce := s.depleteClientsTx(tx, dt)
+	inboundIDs, changed, ce := s.depleteClientsTx(tx, dt, periodicBlocked)
 	if ce != nil {
 		_ = tx.Rollback().Error
 		return depleteRunResult{}, ce
@@ -58,6 +61,7 @@ func (s *ClientService) runDepleteClientsTx(now time.Time, registerCore bool) (d
 	if changed {
 		atomic.StoreInt64(&LastUpdate, dt)
 	}
+	unlockSettlement()
 	// WAL checkpoint is a SQLite concept; PostgreSQL checkpoints itself.
 	if db.Dialector.Name() != "postgres" {
 		if err := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err != nil {

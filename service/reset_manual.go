@@ -110,6 +110,8 @@ func (s *ClientService) ResetAllClientsTrafficManual(actor string, idemKey *stri
 		}
 	}
 
+	unlockSettlement := lockLegacyStatsReset()
+	defer unlockSettlement()
 	dt := time.Now().Unix()
 	tx := db.Begin()
 	if tx.Error != nil {
@@ -194,6 +196,7 @@ func (s *ClientService) ResetAllClientsTrafficManual(actor string, idemKey *stri
 	if auditNeeded {
 		atomic.StoreInt64(&LastUpdate, dt)
 	}
+	unlockSettlement()
 	result := &ManualResetResult{InboundIDs: inboundIDs, CoreApply: coreHandle}
 	if coreHandle.Version > 0 {
 		result.CoreApplyResult = PublishCoreApply(coreHandle)
