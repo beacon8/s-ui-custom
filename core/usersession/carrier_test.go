@@ -17,7 +17,7 @@ type invalidatingTestCloser struct {
 	err         error
 }
 
-func (c *invalidatingTestCloser) Invalidate() { c.invalidated.Store(true) }
+func (c *invalidatingTestCloser) InvalidateExactCarrier() { c.invalidated.Store(true) }
 
 func (c *invalidatingTestCloser) Close() error {
 	c.calls.Add(1)
@@ -144,5 +144,35 @@ func TestTrackCarrierExactKeysIsolationAndCloseRace(t *testing.T) {
 	}
 	if cut := r7.KickUserSessions("alice"); cut != 0 {
 		t.Fatalf("rejected carrier left entry: %d", cut)
+	}
+}
+
+type legacyInvalidatingCloser struct {
+	invalidated atomic.Int64
+	closed      atomic.Int64
+}
+
+func (c *legacyInvalidatingCloser) InvalidateExactCarrier() { c.invalidated.Add(1) }
+
+func (c *legacyInvalidatingCloser) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+func TestLegacyEntryNeverCallsExactCarrierInvalidator(t *testing.T) {
+	registry := NewRegistry()
+	principal := identity.Principal{ClientID: 7, Name: "legacy"}
+	closer := &legacyInvalidatingCloser{}
+	if tok := registry.TrackIdentity(principal, "127.0.0.1:2020", closer); tok == 0 {
+		t.Fatal("legacy tracking failed")
+	}
+	if cut := registry.CloseClients([]uint64{7}); cut != 1 {
+		t.Fatalf("legacy CloseClients cut=%d", cut)
+	}
+	if closer.invalidated.Load() != 0 {
+		t.Fatalf("legacy closer invalidation callback called %d times", closer.invalidated.Load())
+	}
+	if closer.closed.Load() != 1 {
+		t.Fatalf("legacy closer Close calls=%d, want 1", closer.closed.Load())
 	}
 }

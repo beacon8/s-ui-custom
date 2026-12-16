@@ -462,7 +462,7 @@ func (r *Registry) CloseUsers(keep map[string]struct{}) int {
 		}
 		cut++
 		if e.closer != nil {
-			invalidateCloserBeforeUnlock(e.closer)
+			invalidateExactCarrierBeforeUnlock(e)
 			closers = append(closers, pending{source, e.closer, block{at: now, token: e.token}, e.exact})
 			r.removeSourceLocked(source, e)
 			delete(r.blocked, source)
@@ -483,15 +483,22 @@ func (r *Registry) CloseUsers(keep map[string]struct{}) int {
 	return cut
 }
 
-type invalidatingCloser interface {
-	Invalidate()
+// ExactCarrierInvalidator is implemented only by exact connection-bound
+// carrier closers (quicgrace.Carrier). Registry calls it under the registry
+// lock before removing an exact entry so a late stream sees the revoked state
+// before close runs outside. Implementations must only perform an atomic
+// invalidation and must never block or perform I/O. Legacy source closers are
+// never called through this interface.
+type ExactCarrierInvalidator interface {
+	InvalidateExactCarrier()
 }
 
-func invalidateCloserBeforeUnlock(closer io.Closer) {
-	if invalidator, ok := closer.(invalidatingCloser); ok {
-		// Called under the registry lock so a late registration sees the
-		// revoked state before the entry is removed and close runs outside.
-		invalidator.Invalidate()
+func invalidateExactCarrierBeforeUnlock(e *entry) {
+	if e == nil || !e.exact || e.closer == nil {
+		return
+	}
+	if invalidator, ok := e.closer.(ExactCarrierInvalidator); ok {
+		invalidator.InvalidateExactCarrier()
 	}
 }
 
@@ -551,7 +558,7 @@ func (r *Registry) KickUserSessions(user string) int {
 		}
 		kicked++
 		if e.closer != nil {
-			invalidateCloserBeforeUnlock(e.closer)
+			invalidateExactCarrierBeforeUnlock(e)
 			r.removeSourceLocked(source, e)
 			delete(r.blocked, source)
 			closers = append(closers, pending{source, e.closer, block{at: now, kick: true, token: e.token}, e.exact})
@@ -614,7 +621,7 @@ func (r *Registry) closeClients(clientIDs []uint64, kick bool) int {
 			}
 			cut++
 			if e.closer != nil {
-				invalidateCloserBeforeUnlock(e.closer)
+				invalidateExactCarrierBeforeUnlock(e)
 				closers = append(closers, pending{source, e.closer, block{at: now, kick: kick, token: e.token}, e.exact})
 				r.removeSourceLocked(source, e)
 				delete(r.blocked, source)
@@ -664,7 +671,7 @@ func (r *Registry) CloseAuthGenerations(generations []*identity.AuthGeneration) 
 			}
 			cut++
 			if e.closer != nil {
-				invalidateCloserBeforeUnlock(e.closer)
+				invalidateExactCarrierBeforeUnlock(e)
 				closers = append(closers, pending{source, e.closer, block{at: now, token: e.token}, e.exact})
 				r.removeSourceLocked(source, e)
 				delete(r.blocked, source)
