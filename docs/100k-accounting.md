@@ -1063,3 +1063,28 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
   - 屏障测试使用私有 `coreStopHook` 阶段注入（生产 nil、非导出、无配置/环境绕过）；注入的是“首次错误、二次空 Stop nil”的阶段行为，不是上游真实 `Core.Stop`/`instance.Close` 故障；真实 core 未启动（`maintenance=true`），未验证真实 core Close 故障、真实运行中 cron 作业与 HTTP 同时停止或跨进程恢复。
   - 粘滞错误仍是 APP 实例进程内本代状态；进程重启/新 APP 不保留，原 `ConfigService.StopCore` 清理 receipts 等生产行为未改，仍不能据此宣称旧计费受保护，生产遇核心停止未确证错误需人工/离线核对。
   - 仅跑 APP 与主包相关定向；未跑整包、web/sub 本轮未改未重跑、容量、前端、Linux 发行构建。
+
+## 24. 06C2 测试隔离收尾：Stop 认领回归子进程化与同步嵌套屏障
+
+### 24.1 起点与只改测试范围
+
+- 起点：`3c812b67c62970efcb09ae08822f6a0423719f22`（干净工作树，分支 `beacon8/sui100k-accounting`），无合并、无生产改动；仅改 `app/app_cron_test.go`（仅 Stop 回归夹具）与本文件。未改 `app/app.go` 等生产代码、未改 main/web/sub/core/service/cronjob/scripts/依赖/版本。旧红日志 `tmp/06c2-stop-app/logs/red-stop-claim-race.log` 保持原样（修复前 `stop_calls=2` 对照），本单按要求未重跑旧生产；§23 中关于该测试使用 goroutine/释放通道的描述由本节替代，旧日志与记录保留。
+- 问题：原 `TestAppStopDelayedContextCannotBypassCoreStopFailure` 在当前进程内启动 goroutine、且在 `Start` 与两次 `appCronWaitHTTP` 之后才注册 cleanup；若 goroutine 未收齐，cleanup 仅 `t.Errorf` 并跳过关库，测试函数返回后 Go 仍继续运行本进程后续测试，可能接触已变化的全局 DB/`corePtr`/logger，无法证明无残留执行者。
+
+### 24.2 同一个测试名 + 专有环境标志的子进程隔离
+
+- 仍只有一个 `TestAppStopDelayedContextCannotBypassCoreStopFailure`（不新增空 PASS helper）：
+  - 父进程分支（`SUI_APP_STOP_CLAIM_CHILD` 为空）：创建 `0700` 临时目录并设为子进程 `TMPDIR`（子进程 SQLite/`t.TempDir` 都落在其下，父进程清理可回收，即使子进程被强杀），过滤继承的 `SUI_*`/`TMPDIR` 后注入 `SUI_APP_STOP_CLAIM_CHILD=1`、临时 `SUI_DB_*`；用 `exec.CommandContext` 以 **20s 硬超时**启动同一已带 `-race` 测试二进制，只跑 `-test.run=^TestAppStopDelayedContextCannotBypassCoreStopFailure$ -test.v=true -test.count=1`（同 race 子进程，避免失败污染父进程全局状态）。父进程读取合并输出，检查：超时上下文未触发（若触发由 `CommandContext` 杀子进程并失败）、子进程正常退出（`err==nil`）、输出包含子进程末尾打印的完整业务成功 marker（含 `concurrent_err="stop app: stop already in progress"`、`stop_calls=1`、延迟调用保错/Start/Restart 阻断/无新监听/无新 cron）；父进程不初始化 APP/DB、不等待真实 HTTP 服务、不触碰全局 logger/DB/corePtr。成功日志 `APP_STOP_CLAIM_PARENT_CHILD isolated=true business_marker=true exit_success=true hard_timeout_ms=20000`。
+  - 子进程分支（同一测试函数内按环境标志进入）：沿用原夹具预置 `maintenance=true`、核实 web/sub 为两个不同随机 `127.0.0.1` 端口、真实 core 未启动、临时 SQLite 隔离与既有私有 `coreStopHook` 首次注入失败/二次 nil 模拟空 Stop（生产 nil、非导出、无配置/环境绕过）。
+- 先注册 cleanup 再 `Start`/等 HTTP：子进程在 `Init`/设置钩子后、`a.Start()` 与两次 `appCronWaitHTTP` 之前注册 cleanup；正常或提前失败（`t.Fatal`）都会执行：
+  1. 以 3s 有界 `a.Stop(ctx)` 停止自有服务，期望得到仍包裹注入 sentinel 的预期粘滞错误（首次 core 阶段失败可预期，绝不能通过 nil/二次空 Stop 洗白；因 APP 粘滞，停止 `stopCalls` 仍只允许 1）；
+  2. 核实 `stopCalls==1`、web/sub 端口无监听、真实 core 未运行；
+  3. 确认后再关闭本子进程 SQLite（检查 close 错误）；
+  4. 任一步不满足（含 stop 返回 nil/非预期错误、挂起超过 3s、端口仍开、core 运行、关库失败），打印 `APP_STOP_CLAIM_CHILD_CLEANUP_FAILED ...` 到 stderr 并直接 `os.Exit(91)`，**不继续执行剩余测试/全局 Cleanup**，也不关库；父进程据非零退出与缺失/不完整业务输入判失败。子进程正常路径由测试框架在测试体结束后运行 cleanup，清理成功后才正常退出 0。
+- 同步嵌套屏障消除额外的 Stop goroutine/自造 join：`appStopDeadlineBarrierContext` 的 `Deadline()` 首次进入时同步调用 `onFirstDeadline`，在其中用独立 3s ctx 调用第二次 `a.Stop`，随后返回无 deadline。新修复代码下延迟调用的第一次 `Stop` 已在同一 `mu` 临界区认领 `stopping`，嵌套的第二次 `Stop` 立即返回 `stop app: stop already in progress`（不触发 core 阶段），随后原 `Stop` 触发唯一一次注入失败、置粘滞错误；因此无需 goroutine、`entered`/`release` 通道或等待 join。若在旧生产上运行同一嵌套路径，则外层先读到 nil 暂停、嵌套内层完成失败、外层恢复后再次空 Stop 返回 nil 且 `stop_calls=2`，与保留的旧红日志 `red-stop-claim-race.log` 对应（本单按要求未重跑旧生产）。原有断言全部保留：外层错误包裹注入 sentinel 且带 `core`/`manual reconciliation`、内层必须 `already in progress`、`stopCalls==1`、过期 ctx 的 `Stop` 仍返回原粘滞错误（优先原错误不覆盖）、之后延迟 `Stop` 仍返回同一错误文本、`Start`/`RestartApp` 均被阻断且保留错误链/人工核对语义、端口关闭、`cronJob.Start` 探测可启动后停止（无新 cron）。
+
+### 24.3 单次验证与边界
+
+- 本单按要求只执行一次定向测试，未重复主包/整包/build 或其他模块：
+  - `umask 077; go test -race -count=1 -v ./app -run '^TestApp' -timeout 90s` → **7 个顶层测试全 PASS**，`ok github.com/alireza0/s-ui/app 4.716s`，无 DATA RACE（`tmp/06c2-stop-app/logs/final-p4-app-subprocess.log`）。其中新回归的父进程行 `APP_STOP_CLAIM_PARENT_CHILD isolated=true business_marker=true exit_success=true hard_timeout_ms=20000`，证明子进程真实业务 marker、正常退出与硬超时配置；旧红日志保留未改。
+- 边界：本单只收尾测试隔离，不改生产 `Stop` 修复或任何 hook/断言语义；测试仍用维护模式 + 私有阶段注入，不启动真实核心、不验证真实上游 `Core.Stop`/`Close` 故障；子进程硬超时杀死路径仅由 `exec.CommandContext` 机制保证，未人为制造超时（避免增加测试/等待）；若子进程 cleanup 无法收齐，其 `os.Exit(91)` 会跳过本进程后续 Cleanup，父进程临时目录最终仍由父 cleanup 回收；未运行主包/web/sub/整包/容量/前端/Linux 构建或生产环境/2095/真实凭据。
