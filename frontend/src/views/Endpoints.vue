@@ -284,24 +284,26 @@ const pageError = ref('')
 const actionError = ref('')
 let query = ''
 let pageRequest: AbortController | undefined
-let poll: ReturnType<typeof setInterval>
+let poll: ReturnType<typeof setInterval> | undefined
+const isHidden = () => document.hidden || document.visibilityState === 'hidden'
 
 async function refreshPage() {
-  if (lifetime.signal.aborted) return
+  if (lifetime.signal.aborted || isHidden()) return
   pageRequest?.abort()
   const request = pageRequest = new AbortController()
+  const isCurrent = () => !request.signal.aborted && !isHidden()
   const params = { page: page.value, limit: limit.value, q: query }
   loadingPage.value = true
   pageError.value = ''
   try {
     let reply = await getEndpointPage(params, request.signal)
-    if (request.signal.aborted) return
+    if (!isCurrent()) return
     if (reply.success && Array.isArray(reply.obj?.items)) {
       const last = Math.max(1, Math.ceil(reply.obj.total / params.limit))
       if (params.page > last) {
         page.value = last
         reply = await getEndpointPage({ ...params, page: last }, request.signal)
-        if (request.signal.aborted) return
+        if (!isCurrent()) return
       }
     }
     if (!reply.success || !Array.isArray(reply.obj?.items)) {
@@ -312,7 +314,10 @@ async function refreshPage() {
     total.value = reply.obj.total
     totalAll.value = reply.obj.totalAll
   } finally {
-    if (!request.signal.aborted) loadingPage.value = false
+    if (pageRequest === request) {
+      pageRequest = undefined
+      loadingPage.value = false
+    }
   }
 }
 
@@ -478,16 +483,34 @@ async function checkAllEndpoints() {
   }
 }
 
-onMounted(() => {
-  void refreshPage()
+function stopPagePolling() {
+  clearInterval(poll)
+  poll = undefined
+  pageRequest?.abort()
+  pageRequest = undefined
+  loadingPage.value = false
+}
+
+function onVisibilityChange() {
+  if (isHidden()) {
+    stopPagePolling()
+    return
+  }
+  if (poll !== undefined) return
   poll = setInterval(() => {
-    if (!document.hidden && !loadingPage.value) void refreshPage()
+    if (!loadingPage.value) void refreshPage()
   }, 10000)
+  void refreshPage()
+}
+
+onMounted(() => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  onVisibilityChange()
 })
 onBeforeUnmount(() => {
   lifetime.abort()
-  pageRequest?.abort()
+  stopPagePolling()
   detailRequest?.abort()
-  clearInterval(poll)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
