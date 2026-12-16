@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +52,7 @@ type migrationState struct {
 	oldEgress    string
 	tokenHash    string
 	isolated     *Usage // final old-node usage once isolation and drain are completed
+	oldQuota     int64  // final trusted remaining quota for the old generation
 	settlementID string
 }
 
@@ -145,6 +147,79 @@ func validateAssignment(client ClientID, node NodeID, tokenHash, egress string, 
 	return ValidateEgress(egress)
 }
 
+func validateNodeResponseFlags(isolated, draining, settled bool, inflight int, ambiguous string, remaining int64) error {
+	if remaining < -1 || inflight < 0 {
+		return ErrInvalidSnapshot
+	}
+	if draining && !isolated {
+		return ErrInvalidSnapshot
+	}
+	if draining && ambiguous != "" {
+		return ErrInvalidSnapshot
+	}
+	if settled && (!isolated || draining || inflight != 0 || ambiguous != "") {
+		return ErrInvalidSnapshot
+	}
+	if isolated && !settled && ambiguous == "" && inflight == 0 {
+		// Such a state must have frozen into Settled already.
+		return ErrInvalidSnapshot
+	}
+	return nil
+}
+
+func validateAckForCommand(cmd Command, ack Ack) error {
+	if ack.CommandID != cmd.ID || ack.NodeID != cmd.NodeID || ack.ClientID != cmd.ClientID ||
+		ack.Generation != cmd.Generation || ack.Seq != cmd.Seq || ack.Op != cmd.Op {
+		return ErrInvalidSnapshot
+	}
+	if ack.Usage.BytesUp < 0 || ack.Usage.BytesDown < 0 {
+		return ErrInvalidSnapshot
+	}
+	return validateNodeResponseFlags(ack.Isolated, ack.Draining, ack.Settled, ack.Inflight, ack.Ambiguous, ack.RemainingQuota)
+}
+
+func expectedFrozenRemainingQuota(startingQuota int64, usage Usage) (int64, error) {
+	if startingQuota < -1 || usage.BytesUp < 0 || usage.BytesDown < 0 {
+		return 0, ErrInvalidSnapshot
+	}
+	if usage.BytesDown > math.MaxInt64-usage.BytesUp {
+		return 0, ErrInvalidSnapshot
+	}
+	if startingQuota == -1 {
+		return -1, nil
+	}
+	remaining := startingQuota - (usage.BytesUp + usage.BytesDown)
+	if remaining < 0 {
+		remaining = 0
+	}
+	return remaining, nil
+}
+
+// effectiveMigrationQuota enforces that a migration never creates quota:// effectiveMigrationQuota enforces that a migration never creates quota:
+// -1 means unlimited only when both the trusted old remaining quota and the
+// target cap are unlimited; 0 is exhausted and never becomes unlimited.
+func effectiveMigrationQuota(oldRemaining, targetCap int64) (int64, error) {
+	if oldRemaining < -1 || targetCap < -1 {
+		return 0, ErrInvalidQuota
+	}
+	if oldRemaining == 0 || targetCap == 0 {
+		return 0, nil
+	}
+	if oldRemaining == -1 && targetCap == -1 {
+		return -1, nil
+	}
+	if oldRemaining == -1 {
+		return targetCap, nil
+	}
+	if targetCap == -1 {
+		return oldRemaining, nil
+	}
+	if oldRemaining < targetCap {
+		return oldRemaining, nil
+	}
+	return targetCap, nil
+}
+
 // Assign places a client onto its first node at generation 1. A transport
 // failure is reconciled with Status: if the node did apply the grant the
 // assignment is recorded; if it definitely did not, the placeholder is
@@ -189,7 +264,11 @@ func (c *Coordinator) Assign(ctx context.Context, client ClientID, node NodeID, 
 			return Ack{}, err
 		}
 		status, statusErr := c.transport.Status(ctx, node, client)
-		if statusErr == nil && status.Present && status.Generation == 1 && !status.Isolated && status.Egress == egress {
+		statusValid := statusErr == nil && status.NodeID == node && status.ClientID == client &&
+			status.Present && status.Generation == 1 && status.Egress == egress &&
+			validateNodeResponseFlags(status.Isolated, status.Draining, status.Settled, status.Inflight, status.Ambiguous, status.RemainingQuota) == nil &&
+			!status.Isolated && !status.Draining && !status.Settled && status.Usage == (Usage{}) && status.RemainingQuota == quota
+		if statusValid {
 			c.mu.Lock()
 			st.assigned = true
 			st.owner = node
@@ -211,7 +290,7 @@ func (c *Coordinator) Assign(ctx context.Context, client ClientID, node NodeID, 
 				RemainingQuota: quota,
 			}, nil
 		}
-		if statusErr == nil && !status.Present {
+		if statusErr == nil && !status.Present && status.NodeID == node && status.ClientID == client {
 			c.mu.Lock()
 			c.dropAssignLocked(st, egress)
 			c.mu.Unlock()
@@ -223,7 +302,8 @@ func (c *Coordinator) Assign(ctx context.Context, client ClientID, node NodeID, 
 		st.opMu.Unlock()
 		return Ack{}, errCmd(CodeAssignUncertain, "assignment outcome unknown: %v", err)
 	}
-	if ack.Generation != 1 || ack.Seq != cmd.Seq || ack.NodeID != node || ack.ClientID != client {
+	if err := validateAckForCommand(cmd, ack); err != nil || ack.Isolated || ack.Draining || ack.Settled ||
+		ack.Inflight != 0 || ack.Ambiguous != "" || ack.Usage != (Usage{}) || ack.RemainingQuota != quota || ack.LeaseUntil != leaseUntil {
 		// The node outcome is not proven by a mismatched ack: keep the
 		// client and egress reserved rather than releasing blindly.
 		st.opMu.Unlock()
@@ -294,8 +374,8 @@ func (c *Coordinator) Renew(ctx context.Context, client ClientID, ttl time.Durat
 	if err != nil {
 		return time.Time{}, err
 	}
-	if ack.Generation != gen || ack.Seq != cmd.Seq || ack.NodeID != owner || ack.ClientID != client {
-		return time.Time{}, ErrUnexpectedAck
+	if err := validateAckForCommand(cmd, ack); err != nil || ack.Isolated || ack.Draining || ack.Settled {
+		return time.Time{}, ErrInvalidSnapshot
 	}
 	c.mu.Lock()
 	st.leaseUntil = leaseUntil
@@ -400,6 +480,7 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 		return ErrNoMigration
 	}
 	snap := *st.migration
+	currentCap := st.quota
 	clientID := st.clientID
 	c.mu.Unlock()
 
@@ -409,15 +490,25 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 		if err != nil {
 			return err
 		}
+		if status.NodeID != snap.from || status.ClientID != clientID {
+			return ErrInvalidSnapshot
+		}
 		if !status.Present {
 			// The old node cannot prove its state or hand over usage; never
 			// activate a second owner in that situation.
 			return ErrOldNodeUnconfirmed
 		}
-		if status.Generation != snap.oldGen || status.NodeID != snap.from {
+		if status.Generation != snap.oldGen {
 			return ErrOwnershipConflict
 		}
+		if err := validateNodeResponseFlags(status.Isolated, status.Draining, status.Settled, status.Inflight, status.Ambiguous, status.RemainingQuota); err != nil {
+			return err
+		}
+		if status.Usage.BytesUp < 0 || status.Usage.BytesDown < 0 {
+			return ErrInvalidSnapshot
+		}
 		var usage Usage
+		var remaining int64
 		if status.Isolated {
 			if status.Ambiguous != "" {
 				return ErrOldUsageAmbiguous
@@ -426,6 +517,7 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 				return ErrOldDraining
 			}
 			usage = status.Usage
+			remaining = status.RemainingQuota
 		} else {
 			c.mu.Lock()
 			cmd := c.newCommandLocked(st, snap.from, OpIsolate, snap.oldGen)
@@ -434,8 +526,11 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 			if err != nil {
 				return err
 			}
-			if ack.Generation != snap.oldGen || ack.Seq != cmd.Seq || !ack.Isolated || ack.NodeID != snap.from {
-				return ErrUnexpectedAck
+			if err := validateAckForCommand(cmd, ack); err != nil {
+				return err
+			}
+			if !ack.Isolated {
+				return ErrInvalidSnapshot
 			}
 			if ack.Ambiguous != "" {
 				return ErrOldUsageAmbiguous
@@ -444,12 +539,19 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 				return ErrOldDraining
 			}
 			usage = ack.Usage
+			remaining = ack.RemainingQuota
+		}
+		expectedRemaining, err := expectedFrozenRemainingQuota(currentCap, usage)
+		if err != nil || remaining != expectedRemaining {
+			return ErrInvalidSnapshot
 		}
 		c.mu.Lock()
 		if st.migration != nil && st.migration.oldGen == snap.oldGen {
 			observed := usage
 			st.migration.isolated = &observed
+			st.migration.oldQuota = remaining
 			snap.isolated = &observed
+			snap.oldQuota = remaining
 			snap.settlementID = st.migration.settlementID
 		}
 		c.mu.Unlock()
@@ -484,11 +586,27 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 		snap.settlementID = settlementID
 	}
 
-	// Phase 3: reconcile target state, then activate generation oldGen+1.
+	// Phase 3: reconcile target state, then activate generation oldGen+1 with
+	// the stricter of the final trusted remaining quota and the target cap.
 	newGen := snap.oldGen + 1
+	effectiveQuota, err := effectiveMigrationQuota(snap.oldQuota, snap.quota)
+	if err != nil {
+		return err
+	}
 	target, err := c.transport.Status(ctx, snap.to, clientID)
 	if err != nil {
 		return err
+	}
+	if target.NodeID != snap.to || target.ClientID != clientID {
+		return ErrInvalidSnapshot
+	}
+	if target.Present {
+		if err := validateNodeResponseFlags(target.Isolated, target.Draining, target.Settled, target.Inflight, target.Ambiguous, target.RemainingQuota); err != nil {
+			return err
+		}
+		if target.Usage.BytesUp < 0 || target.Usage.BytesDown < 0 {
+			return ErrInvalidSnapshot
+		}
 	}
 	if target.Present && target.Generation > newGen {
 		return ErrOwnershipConflict
@@ -498,10 +616,20 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 		// isolated; never paper over a stale active owner.
 		return ErrOwnershipConflict
 	}
+	if target.Present && target.Generation == snap.oldGen && target.Isolated && !target.Settled {
+		if target.Ambiguous != "" {
+			return ErrOldUsageAmbiguous
+		}
+		return ErrOldDraining
+	}
 	var leaseUntil int64
 	if target.Present && target.Generation == newGen {
-		if target.Isolated || target.Egress != snap.toEgress {
+		if target.Isolated || target.Draining || target.Settled || target.Egress != snap.toEgress {
 			return ErrOwnershipConflict
+		}
+		expectedTargetRemaining, err := expectedFrozenRemainingQuota(effectiveQuota, target.Usage)
+		if err != nil || target.RemainingQuota != expectedTargetRemaining {
+			return ErrInvalidSnapshot
 		}
 		leaseUntil = target.LeaseUntil
 	} else {
@@ -509,7 +637,7 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 		cmd := c.newCommandLocked(st, snap.to, OpActivate, newGen)
 		cmd.TokenHash = snap.tokenHash
 		cmd.Egress = snap.toEgress
-		cmd.RemainingQuota = snap.quota
+		cmd.RemainingQuota = effectiveQuota
 		leaseUntil = c.now().Add(snap.ttl).UnixNano()
 		cmd.LeaseUntil = leaseUntil
 		c.mu.Unlock()
@@ -517,8 +645,12 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 		if err != nil {
 			return err
 		}
-		if ack.Generation != newGen || ack.Seq != cmd.Seq || ack.Isolated || ack.NodeID != snap.to {
-			return ErrUnexpectedAck
+		if err := validateAckForCommand(cmd, ack); err != nil {
+			return err
+		}
+		if ack.Isolated || ack.Draining || ack.Settled || ack.Inflight != 0 || ack.Ambiguous != "" ||
+			ack.Usage != (Usage{}) || ack.RemainingQuota != effectiveQuota || ack.LeaseUntil != leaseUntil {
+			return ErrInvalidSnapshot
 		}
 	}
 
@@ -539,7 +671,7 @@ func (c *Coordinator) advanceMigration(ctx context.Context, st *clientState) err
 		st.generation = newGen
 		st.egress = snap.toEgress
 		st.leaseUntil = leaseUntil
-		st.quota = snap.quota
+		st.quota = effectiveQuota
 		st.migration = nil
 	}
 	c.mu.Unlock()

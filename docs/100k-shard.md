@@ -1,60 +1,54 @@
 # S-UI Custom 100k｜10 双节点归属、迁移与故障切换小样
 
-- 工作树/分支：`beacon8/sui100k-shard`，起点 `a8d3969a59f23f39d70e2b1d6b80257c3925886f`（在 `2c2a1ff` 上继续）。
-- 新增范围仅 `internal/sharding/` 和本文档；未改生产入口、`core`、`database`、路由配置、订阅、版本号，也没有接入真实数据库或节点。
-- 验证范围：本机 macOS arm64、Go 1.27.3，仅本树代码、回环随机端口、合成凭据与合成用户/出口，无外网和真实容量数据。
+- 工作树/分支：`beacon8/sui100k-shard`，起点 `a8d3969a59f23f39d70e2b1d6b80257c3925886f`；`2c2a1ff`、`b0a48ef` 后续提交，并按授权以 `--no-ff` 合入 `78c3cba` 稳定 ID 历史，合并树 `dffe422271be73195e88712209cce2f6a25bd972` 与预测一致。
+- 源码范围仅 `internal/sharding/`、`service/shard_settlement_test.go` 和本文档；未改生产服务、入口、schema、账本或真实节点。
+- 验证范围：本机 macOS arm64、Go 1.27.3，仅本树私有 SQLite、PG17 私有 Unix socket（禁 TCP）和回环随机端口合成数据，无外网和真实容量数据。
 
 ## 1. 小样组成
 
 `internal/sharding/` 只依赖 Go 标准库，包含：
 
-- **控制面 `Coordinator`**：保存当前唯一归属 `client -> (node, generation, egress, lease)`；每次指令使用本实例单调递增的 `Seq` 和唯一 `ID`。同时保存跨客户独占的 `egress -> client` 预留表。
+- **控制面 `Coordinator`**：保存当前唯一归属 `client -> (node, generation, egress, lease)`、跨客户独占 `egress -> client` 预留表；每次指令使用本实例单调递增 `Seq` 和唯一 `ID`。
 - **节点 `Node`**：独立入口 HTTP 监听和签名的控制 HTTP 监听，只持有本节点控制密钥与自己范围内的最小授权 `Grant`（稳定 client ID、凭据 SHA-256、绑定出口、代次、租约、剩余配额）。节点没有数据库句柄、DSN 或管理员凭据。
-- **控制通道 `HTTPControlClient`**：标准库 `HMAC-SHA256`，签名覆盖方法、路径、目标节点、时间戳、随机 nonce 和请求体哈希；节点检查时间窗、常量时间签名及 nonce 防重放。测试只使用回环 HTTP。
-- **节点入口转发**：客户端使用稳定凭据的 `Authorization: Bearer <token>`；节点按自己的凭据哈希定位唯一 stable client ID，只转发到该客户独占绑定的 `Egress`（`host:port`）。客户端 `Authorization` 不会转发给出口。不存在默认、共享或回退出口；事件路径设置 `CheckRedirect = ErrUseLastResponse`，出口返回 3xx 时原样回传，不自动跟随到别的目标。
-- **在途排空与最终快照**：节点按 `(client, generation)` 登记 `inflight`。`OpIsolate` 立即拒绝新入口请求，但只在 `inflight == 0` 且记账无歧义时冻结 `finalUsage` 并标记 `Settled=true`。请求体在连出站前同步读完（小样上限 1 MiB），请求体读失败、连出站失败、响应复制失败、客户端取消或超时均标记该代次 `Ambiguous`，不伪造已结清，永久阻断切换直到真实对账处理。
-- **稳定回环入口 `StableEntry`**：固定回环地址先校验凭据哈希得到稳定 client ID，再每次通过 `EntryResolver` 解析当前归属节点入口，不跟随 3xx。用于验证迁移前后客户访问地址不变；不是生产订阅或入口实现。
-- **尚未接通的边界**：
-  - `UsageConfirmer`：旧代次用量结清的显式小接口。生产实现必须按 `(client, node, generation)` 幂等持久确认后返回非空回执；目前只有测试里的 `memoryConfirmer` 模拟替身，只记录最终快照并返回合成回执，不代表真实计费结清。
-  - `EntryResolver`：已认证稳定 client ID 到当前归属节点入口的解析接口。`Coordinator.Entry` 是本小样的测试实现/替身；生产需由订阅与稳定入口层实现，不能按源 IP 哈希或随机四层均衡分配归属。
-  - 剩余配额只是 `Grant` 中的本地快照，节点在转发后扣减；不是中心配额或真实计费结算。
+- **控制通道 `HTTPControlClient`**：标准库 `HMAC-SHA256` 覆盖方法、路径、目标节点、时间戳、随机 nonce 和请求体哈希；节点检查时间窗、常量时间签名及 nonce 防重放。
+- **节点入口转发**：客户端 `Authorization: Bearer <token>` 按凭据哈希定位唯一稳定 client ID，只转发到独占绑定的 `Egress`；客户端 `Authorization` 不转发给出口；无默认/共享/回退出口；`CheckRedirect=ErrUseLastResponse` 不自动跟随 3xx。
+- **在途排空与冻结快照**：节点按 `(client, generation)` 记录 `inflight`。`OpIsolate` 立即拒新，但只在 `inflight == 0` 且无歧义时冻结 `finalUsage` 与 `finalRemainingQuota` 并 `Settled=true`。请求体同步读完（小样上限 1 MiB）；请求体读失败、连出站失败、响应复制失败、客户端取消/超时均标记该代次 `Ambiguous`，永久阻断切换直到真实对账，不伪造已结清。
+- **中心结算适配 `AccountingUsageConfirmer`**：只接受 `CommittedSettlementProof`，逐项核对客户、节点、代次、上下行用量、数据库目标地址、已提交批次/摘要、traffic_checkpoints 与历史行；同键重试返回同一真实批次派生回执，同键不同用量返回 `settlement_conflict`，缺失/不匹配返回 `settlement_proof_invalid`。`SettlementProofSource` 必须幂等，不得用模拟 ID 或显示名推断身份。
+- **稳定回环入口 `StableEntry`**：固定回环地址先按凭据哈希认证稳定 client ID，再每次经 `EntryResolver` 解析当前归属节点入口，不跟随 3xx；不是生产订阅/入口实现。
+- **边界接口**：`UsageConfirmer`/`SettlementProofSource` 为中心计费边界（测试用真实 `TrafficAccounting` 桥接）；`EntryResolver` 为入口边界；剩余配额仍是 `Grant` 本地快照，节点转发后扣减，非中心配额预留。
 
-## 2. 迁移、排空、独占出口与故障处理语义
+## 2. 迁移、排空、配额与独占出口语义
 
-1. 初始 `Assign` 先原子预留出口再下发 gen1 `activate`，收到节点确认后才记录归属；节点只保存本节点客户的最小授权。定义性节点拒绝释放自己的占位和出口；结果未知时保留占位与出口预留，禁止另一客户复用，也绝不误删其他客户占用；若节点实际已生效则通过签名 `Status` 对账恢复。
-2. `Assign`/`Migrate` 禁止两个客户占用同一出口（节点也拒绝为另一活跃客户安装重复出口）。`Migrate` 启动时原子预留目标出口，旧出口保留到切换完成；失败、确认失败、激活结果未知或待恢复期间旧与新出口都保持同一客户预留，不会被误释放；完成后释放旧出口（目标与旧相同时保持）。
-3. `Migrate` 串行迁移：先查询或发送 `isolate`；节点先拒新，若仍有在途则只返回 `Draining=true, Settled=false`，协调面返回 `old_node_draining`，不确认、不启用目标。任何重试、`ResumeMigration`、延迟 ACK 或丢失 ACK 都只能从签名 `Status` 重查：在途归零并 `Settled=true` 后才取得最终快照。存在歧义计量返回 `old_usage_ambiguous` 并阻断切换。
-4. `UsageConfirmer.Confirm` 仅在拿到 `Settled` 最终快照后调用并返回非空回执，随后目标节点才 `activate` gen+1；只有收到目标确认或从签名 `Status` 核到目标已激活（且目标旧代次未隔离激活等冲突会被拒绝）才更新中心归属。延迟/丢失确认不会重放已生效旧指令。
-5. 控制面失联时节点只在有效租约内服务；租约过期返回 `lease_expired`，不回退默认出口；旧节点未确认隔离与结清前目标节点不得激活，因此不会双活。控制恢复后可 `ResumeMigration` 或 `Renew`。
-6. 节点拒绝：旧序号/旧代次指令、同指令重放、目标节点不匹配、已过期租约、缺失或非法出口、另一客户活跃出口、重复占用其他租户凭据哈希、上一代未结清时的重新激活；控制面拒绝无签名、错误签名、重用 nonce。
+1. `Assign` 原子预留出口并下发 gen1 `activate`，收到核对后的节点确认才记录归属；定义性节点拒绝只释放自己的占位/出口，结果未知保留占位和出口，不误删他人占用；实际生效时经签名 `Status` 对账恢复。
+2. `Assign`/`Migrate` 禁止跨客户占用同一出口（节点也拒绝为另一活跃客户安装重复出口）。`Migrate` 启动时原子预留目标出口，旧出口保留到切换完成；失败、确认失败、激活未知/待恢复期间旧与新出口保持同一客户预留，完成后释放旧出口。
+3. `Migrate` 串行执行：先查询/发送 `isolate`；节点拒新后若在途未清只返回 `Draining=true, Settled=false`（协调面 `old_node_draining`），任何重试、`ResumeMigration`、延迟/丢失 ACK 都只能从签名 `Status` 重查：`Settled=true` 后才取得最终快照；存在歧义返回 `old_usage_ambiguous` 且不确认、不启动目标。
+4. `UsageConfirmer.Confirm` 仅在拿到 `Settled` 快照后调用并返回非空回执；随后目标 `activate` gen+1。**迁移没有充值权**：有效配额取最终可信旧剩余额度与目标上限的严格较小值；`-1` 只与 `-1` 组合仍为无限，任一侧为 `0` 结果为 `0`，`0` 永不变成无限。
+5. **状态/ACK 校验**：协调面核对 `Status`/`ACK` 的客户、节点、代次、指令 ID/序号/操作、状态标志一致性、非负用量，以及冻结剩余额度必须精确等于 `起始配额 - 最终成功字节`（`-1` 仅保持 `-1`）。不匹配/歧义返回 `invalid_snapshot`、`ownership_conflict` 或对应歧义错误，不确认也不更新归属；目标已因丢失 ACK 激活时也只能从签名 `Status` 核对冻结字段后恢复。
+6. 控制面失联时节点只在有效租约内服务，过期 `lease_expired`，不回退默认出口；旧节点未确认隔离/结清前目标不得激活，不会双活。控制恢复后可 `ResumeMigration` 或 `Renew`。
+7. 节点拒绝旧序号/旧代次、同指令重放、错误归属节点、过期租约、缺失/非法出口、活跃重复出口、跨租户凭据哈希冲突、上一代未结清时激活；控制面拒绝无签名/错签名/nonce 重放。
 
 ## 3. 运行与验证
 
 ```bash
-go test -race -count=1 -v ./internal/sharding
 go vet ./internal/sharding
+go test -race -count=1 -v ./internal/sharding
 go test -race -count=1 -shuffle=1 ./internal/sharding
+# 私有 SQLite + 私有 PG17 Unix socket（无 TCP），非空 SUI_TEST_PG_DSN 不回显
+SUI_TEST_PG_DSN="postgres://postgres@localhost:5432/postgres?host=<private-socket-dir>&sslmode=disable" \
+  go test -race -count=1 -v ./service -run '^TestShardSettlementRealAccountingBothBackends$'
 git diff --check
 ```
 
-可运行主小样为 `TestSampleTwoNodeOwnershipForwardAndMigrate`：合成用户 Alice/Bob、节点 `node-a`/`node-b`、三个不同回环出口，真实经节点入口转发到出口 HTTP 回环并核对 marker；随后把 Alice 迁移到另一节点的新回环出口，验证旧节点拒绝、Bob 不受影响和跨租户不串出口。
+- 小样主用例 `TestSampleTwoNodeOwnershipForwardAndMigrate`：两用户、两节点、三个不同回环出口，真实经节点入口转发到出口并核对 marker、隔离旧节点、换节点、跨租户不串出口。
+- 排空/取消/上传失败/独占出口/稳定入口/重复迁移/延迟与丢失确认等原 15 项仍通过；新增 `quota_validation_test.go`：配额取严表、已消耗与排空中最后字节扣减后迁移、目标上限更严、旧耗尽 0 不因目标 `-1` 复活、目标上限 0 生效、冻结快照重试不变、迁移激活指令重放被拒且配额不被重置、超限请求 429 且不触达出口；ACK/Status 逐项篡改（客户/节点/代次/指令/序号/操作/冻结标志/额度/负用量/歧义）均阻断确认与目标激活。
+- `settlement_test.go`：中心适配器逐项拒绝未提交/身份/用量/数据库目标/批次摘要/checkpoint/历史不完整，幂等重试、冲突拒绝、并发单飞和缺失来源拒绝。
+- `service/shard_settlement_test.go`（SQLite + 私有 PG17 双后端 `-race`）：单客户独立 `core.SessionTracker` 经真实 `RoutedConnection` 原始计数（3/4 字节）进入 `TrafficAccounting`；同一受管稳定 ID 的旧节点真实回环流量（请求 3 字节、响应 4 字节、初始配额 100）走完整迁移。覆盖：无持久节点/代次绑定拒绝；提交前失败不确认不激活、DB 用量/历史/checkpoint 不前移；提交后丢确认不激活目标且已提交用量/历史仅一次；错误数据库目标拒绝后复用同一已提交批次（`AlreadyCommitted`）不双扣；目标激活后剩余配额 93（100-3-4）而非迁移前上限；适配器幂等重试同回执、篡改用量 `settlement_conflict`、错误节点/代次拒绝；删除后同名重建新稳定 ID 无旧用量、旧 `client/<id>` 历史保留、旧凭证不能确认到新 ID。测试未直接写 SQL 扣费，只读核对状态/历史；未使用模拟回执 ID。
 
-新增/覆盖矩阵：
+## 4. 未覆盖与精确缺口（下一步生产接入）
 
-- `TestInFlightDrainFinalSnapshotBlocksSwitch`：真实回环响应屏障；在途请求经 POST 传送请求体并流式响应，旧出口只发前半段时 `Migrate`/重试/`Resume` 只得到 draining，不确认不激活；最后字节到达后冻结最终请求数/上下行字节，恢复迁移才确认并切换。
-- `TestCanceledInFlightBlocksSettlement`：客户端取消后响应复制失败进入歧义状态，切换与恢复均返回 `old_usage_ambiguous`，不确认不激活。
-- `TestRequestUploadFailureBlocksSettlement`：请求体未完整上传导致歧义并阻止切换，旧出口零触达。
-- `TestExclusiveEgressReservations`：两人同出口拒绝、并发预留仅一人成功、节点侧活跃出口唯一约束。
-- `TestMigrationEgressReservationsOnFailureAndUnknownOutcome`：确认失败、目标激活结果未知、定义性激活拒绝时旧与新出口预留都保持同一客户且不误释放，未知结果经状态对账完成且不重发激活。
-- `TestAssignEgressReservationFailureAndUnknownOutcome`：Assign 定义性失败只释放自己的预留；结果未知保持预留不可被抢；丢失 ACK 经状态恢复。
-- `TestProxyDoesNotFollowEgressRedirect`：出口 302 原样返回，不自动访问重定向目标，且不泄漏客户端凭据。
-- `TestStableEntryKeepsClientAddressAcrossMigration`：固定回环入口按已认证身份解析当前归属，迁移前后客户访问地址与 token 不变；待迁移时同地址 fail-closed；跨租户不串出口。
-- 原有 7 项仍通过：双节点分配与换节点、控制面失联/租约恢复、本地配额、延迟隔离确认与重复迁移、用量确认失败恢复、丢失确认状态对账、旧指令/重放/错误归属/缺失出口/控制面认证拒绝。
-
-## 4. 未覆盖与下一步生产接入
-
-- 本小样是单进程内存控制面和内存节点状态，节点重启不恢复本地授权；未实现控制面持久化、选主或高可用。`Ambiguous` 代次只能由真实账务对账处理，不提供伪造清除入口。
-- 排空按 HTTP 请求在途量计数，非完整连接/会话协议层 drain；请求体为样本上限内的内存副本。生产需把连接/会话撤销、流式计量、超时与真实 tracker/账务对齐，并在旧节点确认隔离与结清前保持阻断。
-- 配额扣减和用量是本地样本计数，并发在途可能短暂超出；生产需由中心配额/账务预留和幂等结清接管。未做真实公网出口、Linux 安装包兼容性、容量或性能验证。
-- 生产接入点：`UsageConfirmer` 接现有记账/结清事务；`EntryResolver`/`StableEntry` 的稳定身份解析接订阅和稳定入口；`NodeTransport` 替换为带 mTLS 或现有认证能力的真实控制通道；客户端凭据校验接现有凭据代次能力；`Assign/Migrate` 的来源、稳定 `client_id` 与独占出口绑定取现有数据库业务层，不把节点接入中心数据库。
-- 回退：本线只新增独立 `internal/sharding/` 与本文档，未被生产入口引用；不接入即无运行时影响。收益与风险尚未经过真实多节点/真实出口验收，不能把本小样当作容量或生产结清证明。
+- **节点/代次绑定缺口**：06 的 `TrafficBatch`、`traffic_checkpoints`、spool 与 `stats` 只持久化 tracker `Instance`/批次/摘要/稳定 client ID/字节/目标 DB，不保存 shard `NodeID`、`Generation` 或请求次数。适配器要求证明携带这些字段，缺失即拒绝（有测试）；双库测试在采样时用进程内显式 `shardTrackerBinding` 绑定该单客户 tracker 到 `(node-a,gen1)`，生产必须新增持久化绑定记录/日志（不改 schema 现状下未接通）。
+- **真实节点流量接入缺口**：小样节点 HTTP 转发不经过中心 `core.SessionTracker`；双库测试用同稳定 ID 的独立真实 tracker 流量与真实节点回环字节严格相等（3/4）作为凭证，并验证不匹配拒绝，但不是同一连接同时进入 tracker。生产需把旧节点真实流量接入 core tracker/结算消费者，并保证节点快照与 tracker 批次同源。
+- 请求次数 `Usage.Requests` 仅用于排空观察，现有 tracker/批次不持久化请求数，适配器回执只绑定已结算字节，不把请求数写入计费回执。
+- 本小样仍是单进程内存控制面/节点状态，无持久化、选主或高可用；`Ambiguous` 代次不能自动清除。排空按 HTTP 请求计数，非完整连接/会话协议层 drain；请求体为 1 MiB 内存副本；本地配额扣减非并发预留。
+- 未做真实公网出口、Linux 安装包兼容性、容量/性能验证；未改生产入口、订阅、cron 或默认计费消费者。
+- 回退：新增代码位于独立 `internal/sharding/`、新增测试 `service/shard_settlement_test.go` 与本文档；未接入生产路径，不接入即无运行时影响。

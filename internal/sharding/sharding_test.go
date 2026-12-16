@@ -83,6 +83,7 @@ type faultTransport struct {
 	down        bool
 	beforeApply func(ctx context.Context, node NodeID, cmd Command) error
 	afterApply  func(ctx context.Context, node NodeID, cmd Command, ack Ack, err error) (Ack, error)
+	afterStatus func(ctx context.Context, node NodeID, clientID ClientID, status NodeStatus, err error) (NodeStatus, error)
 
 	commands    []Command
 	acks        []Ack
@@ -127,12 +128,17 @@ func (f *faultTransport) Apply(ctx context.Context, node NodeID, cmd Command) (A
 func (f *faultTransport) Status(ctx context.Context, node NodeID, clientID ClientID) (NodeStatus, error) {
 	f.mu.Lock()
 	down := f.down
+	after := f.afterStatus
 	f.statusCalls++
 	f.mu.Unlock()
 	if down {
 		return NodeStatus{}, errors.New("simulated control plane disconnect")
 	}
-	return f.inner.Status(ctx, node, clientID)
+	status, err := f.inner.Status(ctx, node, clientID)
+	if after != nil {
+		status, err = after(ctx, node, clientID, status, err)
+	}
+	return status, err
 }
 
 func (f *faultTransport) commandList() []Command {

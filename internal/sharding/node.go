@@ -45,21 +45,23 @@ type Node struct {
 }
 
 type nodeClient struct {
-	grant      Grant
-	isolated   bool
-	settled    bool
-	ambiguous  string
-	inflight   int
-	usage      Usage
-	finalUsage Usage
-	lastSeq    uint64
-	lastCmdID  string
+	grant               Grant
+	isolated            bool
+	settled             bool
+	ambiguous           string
+	inflight            int
+	usage               Usage
+	finalUsage          Usage
+	finalRemainingQuota int64
+	lastSeq             uint64
+	lastCmdID           string
 }
 
 func (st *nodeClient) finalizeIfDrainedLocked() {
 	if st.isolated && !st.settled && st.inflight == 0 && st.ambiguous == "" {
 		st.settled = true
 		st.finalUsage = st.usage
+		st.finalRemainingQuota = st.grant.RemainingQuota
 	}
 }
 
@@ -289,8 +291,10 @@ func (n *Node) ApplyCommand(cmd Command) (Ack, error) {
 
 func ackForState(cmd Command, st *nodeClient) Ack {
 	usage := st.usage
+	remaining := st.grant.RemainingQuota
 	if st.settled {
 		usage = st.finalUsage
+		remaining = st.finalRemainingQuota
 	}
 	return Ack{
 		CommandID:      cmd.ID,
@@ -305,7 +309,7 @@ func ackForState(cmd Command, st *nodeClient) Ack {
 		Inflight:       st.inflight,
 		Ambiguous:      st.ambiguous,
 		LeaseUntil:     st.grant.LeaseUntil,
-		RemainingQuota: st.grant.RemainingQuota,
+		RemainingQuota: remaining,
 		Usage:          usage,
 	}
 }
@@ -323,8 +327,10 @@ func (n *Node) statusLocked(clientID ClientID) NodeStatus {
 		return NodeStatus{NodeID: n.id, ClientID: clientID}
 	}
 	usage := st.usage
+	remaining := st.grant.RemainingQuota
 	if st.settled {
 		usage = st.finalUsage
+		remaining = st.finalRemainingQuota
 	}
 	return NodeStatus{
 		NodeID:         n.id,
@@ -338,7 +344,7 @@ func (n *Node) statusLocked(clientID ClientID) NodeStatus {
 		Ambiguous:      st.ambiguous,
 		Egress:         st.grant.Egress,
 		LeaseUntil:     st.grant.LeaseUntil,
-		RemainingQuota: st.grant.RemainingQuota,
+		RemainingQuota: remaining,
 		Usage:          usage,
 	}
 }
