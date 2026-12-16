@@ -45,6 +45,7 @@ func (a *APIv2Handler) initRouter(g *gin.RouterGroup) {
 	g.POST("/:postAction", a.postHandler)
 	g.GET("/:getAction", a.getHandler)
 	registerClientResourceRoutes(g, func(c *gin.Context) string { return a.tokenUsername(c) })
+	registerOutboundPageRoutes(g)
 }
 
 func (a *APIv2Handler) postHandler(c *gin.Context) {
