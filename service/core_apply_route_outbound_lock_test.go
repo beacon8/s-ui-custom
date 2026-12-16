@@ -1,12 +1,15 @@
 package service
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -71,6 +74,92 @@ func (h *outboundLockHolder) rollback() {
 	_ = h.tx.Rollback().Error
 }
 
+const (
+	outboundLockChildEnv       = "SUI_OUTBOUND_LOCK_ISOLATED_CHILD"
+	outboundLockChildTimeout   = 60 * time.Second
+	outboundLockCleanupTimeout = 5 * time.Second
+	outboundLockObserveTimeout = 10 * time.Second
+)
+
+// outboundLockIsolate runs each lock scenario in the same race-instrumented
+// test binary as a bounded child process. Parent-side globals, PG pools and
+// fixtures stay untouched if the child cannot collect a real task during
+// cleanup; the raw child subtest log is retained under the parent test.
+func outboundLockIsolate(t *testing.T, fn func(*testing.T)) {
+	t.Helper()
+	if os.Getenv(outboundLockChildEnv) == "1" {
+		fn(t)
+		return
+	}
+	if os.Getenv("SUI_TEST_PG_DSN") == "" {
+		t.Skip("SUI_TEST_PG_DSN not set")
+	}
+	name := t.Name()
+	ctx, cancel := context.WithTimeout(context.Background(), outboundLockChildTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+regexp.QuoteMeta(name)+"$", "-test.v")
+	cmd.Env = append(os.Environ(), outboundLockChildEnv+"=1")
+	cmd.WaitDelay = 5 * time.Second
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	err := cmd.Run()
+	raw := output.String()
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("isolated test %s killed after %s\n%s", name, outboundLockChildTimeout, raw)
+	}
+	if err != nil {
+		t.Fatalf("isolated test %s failed: %v\n%s", name, err, raw)
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
+		t.Log(line)
+	}
+}
+
+type outboundLockCleanup struct {
+	label    string
+	done     <-chan struct{}
+	releases []func()
+}
+
+func newOutboundLockCleanup(label string, done <-chan struct{}) *outboundLockCleanup {
+	return &outboundLockCleanup{label: label, done: done}
+}
+
+func (c *outboundLockCleanup) release(fn func()) {
+	if fn != nil {
+		c.releases = append(c.releases, fn)
+	}
+}
+
+// finish first releases the lock holder and all test barriers, then waits for
+// the actual operation goroutine. Only after collection does it return so
+// deferred t.Cleanup can restore callbacks/hooks/fixtures; if the task cannot
+// be collected, the isolated child exits immediately without restoring any
+// fixture, while parent bounds and reaps the child.
+func (c *outboundLockCleanup) finish(t *testing.T) {
+	t.Helper()
+	for _, release := range c.releases {
+		release()
+	}
+	if c.done == nil {
+		return
+	}
+	timer := time.NewTimer(outboundLockCleanupTimeout)
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return
+	case <-timer.C:
+		msg := fmt.Sprintf("CLEANUP TIMEOUT: %s was not collected within %s (failed=%v); callbacks/hooks/fixtures kept", c.label, outboundLockCleanupTimeout, t.Failed())
+		if os.Getenv(outboundLockChildEnv) == "1" {
+			fmt.Fprintln(os.Stderr, msg)
+			os.Exit(2)
+		}
+		t.Fatalf("%s", msg)
+	}
+}
+
 type outboundLockWaiter struct {
 	pid      int
 	waitType string
@@ -81,10 +170,14 @@ type outboundLockWaiter struct {
 
 func outboundLockWaitBlockedBy(t *testing.T, holderPID, want int, timeout time.Duration) []outboundLockWaiter {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	for {
-		rows, err := database.GetDB().Raw(`SELECT pid, coalesce(wait_event_type,''), coalesce(wait_event,''), left(query, 220), array_to_string(pg_blocking_pids(pid), ',') FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock' ORDER BY pid`, holderPID).Rows()
+		rows, err := database.GetDB().WithContext(ctx).Raw(`SELECT pid, coalesce(wait_event_type,''), coalesce(wait_event,''), left(query, 220), array_to_string(pg_blocking_pids(pid), ',') FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock' ORDER BY pid`, holderPID).Rows()
 		if err != nil {
+			if ctx.Err() != nil {
+				t.Fatalf("timed out after %s waiting for %d PG lock waiter(s) blocked by holder pid %d (query error: %v)", timeout, want, holderPID, err)
+			}
 			t.Fatalf("query pg_blocking_pids: %v", err)
 		}
 		var waiters []outboundLockWaiter
@@ -102,35 +195,42 @@ func outboundLockWaitBlockedBy(t *testing.T, holderPID, want int, timeout time.D
 		if len(waiters) == want {
 			return waiters
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d PG lock waiter(s) blocked by holder pid %d; observed=%+v", want, holderPID, waiters)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out after %s waiting for %d PG lock waiter(s) blocked by holder pid %d; observed=%+v", timeout, want, holderPID, waiters)
+		default:
+			runtime.Gosched()
 		}
-		runtime.Gosched()
 	}
 }
 
 func outboundLockActivity(t *testing.T, pid int) string {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	var state, waitType, waitEvt, blockers string
-	err := database.GetDB().Raw(`SELECT coalesce(state,''), coalesce(wait_event_type,''), coalesce(wait_event,''), array_to_string(pg_blocking_pids(pid), ',') FROM pg_stat_activity WHERE pid = ?`, pid).Row().Scan(&state, &waitType, &waitEvt, &blockers)
+	err := database.GetDB().WithContext(ctx).Raw(`SELECT coalesce(state,''), coalesce(wait_event_type,''), coalesce(wait_event,''), array_to_string(pg_blocking_pids(pid), ',') FROM pg_stat_activity WHERE pid = ?`, pid).Row().Scan(&state, &waitType, &waitEvt, &blockers)
 	return fmt.Sprintf("pid=%d state=%s wait=%s/%s blockers=[%s] err=%v", pid, state, waitType, waitEvt, blockers, err)
 }
 
-func outboundLockWaitResult[T any](t *testing.T, ch <-chan T, what string, cleanup func()) T {
+func outboundLockWaitResult[T any](t *testing.T, ch <-chan T, what string) T {
 	t.Helper()
+	timer := time.NewTimer(outboundLockObserveTimeout)
+	defer timer.Stop()
 	select {
 	case value := <-ch:
 		return value
-	case <-time.After(10 * time.Second):
-		cleanup()
+	case <-timer.C:
 		var zero T
-		t.Fatalf("timed out waiting for %s", what)
+		t.Fatalf("timed out after %s waiting for %s", outboundLockObserveTimeout, what)
 		return zero
 	}
 }
 
 func tryOutboundRowNowait(id uint) error {
-	tx := database.GetDB().Begin()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx := database.GetDB().WithContext(ctx).Begin()
 	if tx.Error != nil {
 		return tx.Error
 	}
@@ -168,6 +268,10 @@ func assertOutboundRowLockQuery(t *testing.T, query string) {
 }
 
 func TestOutboundRowLockWaitsAndSeesCommittedBinding(t *testing.T) {
+	outboundLockIsolate(t, testOutboundRowLockWaitsAndSeesCommittedBindingBody)
+}
+
+func testOutboundRowLockWaitsAndSeesCommittedBindingBody(t *testing.T) {
 	for _, kind := range []string{"save-edit", "replace-servers", "outbound-delete"} {
 		kind := kind
 		t.Run(kind, func(t *testing.T) {
@@ -181,24 +285,6 @@ func TestOutboundRowLockWaitsAndSeesCommittedBinding(t *testing.T) {
 			before := routeGuardSnapshotNow(t)
 			boxBefore := corePtr.GetInstance()
 
-			holder := beginOutboundRowLock(t, targetID)
-			var holderLive = true
-			var waitGroup sync.WaitGroup
-			cleanup := func() {
-				if holderLive {
-					holder.rollback()
-					holderLive = false
-				}
-				done := make(chan struct{})
-				go func() { waitGroup.Wait(); close(done) }()
-				select {
-				case <-done:
-				case <-time.After(10 * time.Second):
-					t.Logf("cleanup timed out collecting %s operation", kind)
-				}
-			}
-			defer cleanup()
-
 			var payload []byte
 			if kind == "save-edit" {
 				payload = routeOutboundEditPayload(t, targetRow, func(p map[string]any) {
@@ -208,10 +294,14 @@ func TestOutboundRowLockWaitsAndSeesCommittedBinding(t *testing.T) {
 				payload, _ = json.Marshal("lock-target")
 			}
 
+			holder := beginOutboundRowLock(t, targetID)
+			taskDone := make(chan struct{})
+			cleanup := newOutboundLockCleanup(kind+" operation", taskDone)
+			defer cleanup.finish(t)
+			cleanup.release(func() { holder.rollback() })
 			opDone := make(chan error, 1)
-			waitGroup.Add(1)
 			go func() {
-				defer waitGroup.Done()
+				defer close(taskDone)
 				switch kind {
 				case "save-edit":
 					_, opErr := env.cfg.Save("outbounds", "edit", payload, "", "admin", "panel.example")
@@ -241,9 +331,7 @@ func TestOutboundRowLockWaitsAndSeesCommittedBinding(t *testing.T) {
 			if err := holder.commit(); err != nil {
 				t.Fatalf("holder commit binding: %v", err)
 			}
-			holderLive = false
-
-			opErr := outboundLockWaitResult(t, opDone, kind+" completion", cleanup)
+			opErr := outboundLockWaitResult(t, opDone, kind+" completion")
 			if opErr == nil {
 				t.Fatalf("%s succeeded after binding became committed while waiting; want maintenance/bound rejection", kind)
 			}
@@ -278,6 +366,10 @@ func TestOutboundRowLockWaitsAndSeesCommittedBinding(t *testing.T) {
 }
 
 func TestOutboundRowLockReplaceSortedAndRevalidatesStaleTarget(t *testing.T) {
+	outboundLockIsolate(t, testOutboundRowLockReplaceSortedAndRevalidatesStaleTargetBody)
+}
+
+func testOutboundRowLockReplaceSortedAndRevalidatesStaleTargetBody(t *testing.T) {
 	t.Run("global-id-lock-order", func(t *testing.T) {
 		env := outboundLockSetupPG(t)
 		firstID := routeOutboundCreateManual(t, env, "lock-order-a", env.exitCPort, "rg-user-c", "rg-pass-c", true)
@@ -290,28 +382,17 @@ func TestOutboundRowLockReplaceSortedAndRevalidatesStaleTarget(t *testing.T) {
 			lowTag, highTag = highTag, lowTag
 		}
 		holder := beginOutboundRowLock(t, lowID)
-		holderLive := true
-		var waitGroup sync.WaitGroup
-		defer func() {
-			if holderLive {
-				holder.rollback()
-			}
-			done := make(chan struct{})
-			go func() { waitGroup.Wait(); close(done) }()
-			select {
-			case <-done:
-			case <-time.After(10 * time.Second):
-				t.Log("cleanup timed out collecting ReplaceServers")
-			}
-		}()
+		taskDone := make(chan struct{})
+		cleanup := newOutboundLockCleanup("ReplaceServers", taskDone)
+		defer cleanup.finish(t)
+		cleanup.release(func() { holder.rollback() })
 		before := routeGuardSnapshotNow(t)
 		doneCh := make(chan struct {
 			res *ReplaceOutboundsResult
 			err error
 		}, 1)
-		waitGroup.Add(1)
 		go func() {
-			defer waitGroup.Done()
+			defer close(taskDone)
 			// Input order intentionally high-id first; implementation must lock
 			// both candidates in global ascending ID order before writing.
 			res, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{
@@ -343,12 +424,7 @@ func TestOutboundRowLockReplaceSortedAndRevalidatesStaleTarget(t *testing.T) {
 		if err := holder.commit(); err != nil {
 			t.Fatalf("commit holder: %v", err)
 		}
-		holderLive = false
-		got := outboundLockWaitResult(t, doneCh, "ReplaceServers completion", func() {
-			if holderLive {
-				holder.rollback()
-			}
-		})
+		got := outboundLockWaitResult(t, doneCh, "ReplaceServers completion")
 		if got.err != nil || got.res == nil || got.res.Saved != 2 {
 			t.Fatalf("ReplaceServers after lock release res=%+v err=%v", got.res, got.err)
 		}
@@ -370,24 +446,13 @@ func TestOutboundRowLockReplaceSortedAndRevalidatesStaleTarget(t *testing.T) {
 			targetID := routeOutboundCreateManual(t, env, "lock-stale", env.exitCPort, "rg-user-c", "rg-pass-c", true)
 			before := routeGuardSnapshotNow(t)
 			holder := beginOutboundRowLock(t, targetID)
-			holderLive := true
-			var waitGroup sync.WaitGroup
-			defer func() {
-				if holderLive {
-					holder.rollback()
-				}
-				done := make(chan struct{})
-				go func() { waitGroup.Wait(); close(done) }()
-				select {
-				case <-done:
-				case <-time.After(10 * time.Second):
-					t.Log("cleanup timed out collecting stale ReplaceServers")
-				}
-			}()
+			taskDone := make(chan struct{})
+			cleanup := newOutboundLockCleanup("stale ReplaceServers", taskDone)
+			defer cleanup.finish(t)
+			cleanup.release(func() { holder.rollback() })
 			doneCh := make(chan error, 1)
-			waitGroup.Add(1)
 			go func() {
-				defer waitGroup.Done()
+				defer close(taskDone)
 				_, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{{
 					Tag: "lock-stale", Server: "127.0.0.1", ServerPort: uint16(env.exitAPort), Username: "rg-user-a", Password: "rg-pass-a",
 				}})
@@ -416,12 +481,7 @@ func TestOutboundRowLockReplaceSortedAndRevalidatesStaleTarget(t *testing.T) {
 			if err := holder.commit(); err != nil {
 				t.Fatalf("commit holder: %v", err)
 			}
-			holderLive = false
-			err := outboundLockWaitResult(t, doneCh, "stale ReplaceServers completion", func() {
-				if holderLive {
-					holder.rollback()
-				}
-			})
+			err := outboundLockWaitResult(t, doneCh, "stale ReplaceServers completion")
 			if err == nil || !strings.Contains(err.Error(), "record not found") {
 				t.Fatalf("stale ReplaceServers err=%v, want record not found", err)
 			}
@@ -451,6 +511,10 @@ func TestOutboundRowLockReplaceSortedAndRevalidatesStaleTarget(t *testing.T) {
 }
 
 func TestDeleteClientsLocksOutboundRowsInOrder(t *testing.T) {
+	outboundLockIsolate(t, testDeleteClientsLocksOutboundRowsInOrderBody)
+}
+
+func testDeleteClientsLocksOutboundRowsInOrderBody(t *testing.T) {
 	for _, holdLow := range []bool{true, false} {
 		holdLow := holdLow
 		name := "holder-locks-low"
@@ -477,29 +541,18 @@ func TestDeleteClientsLocksOutboundRowsInOrder(t *testing.T) {
 			if before.BindingCount != 2 {
 				t.Fatalf("fixture binding count=%d, want 2", before.BindingCount)
 			}
-			holder := beginOutboundRowLock(t, holderID)
-			holderLive := true
-			var waitGroup sync.WaitGroup
-			defer func() {
-				if holderLive {
-					holder.rollback()
-				}
-				done := make(chan struct{})
-				go func() { waitGroup.Wait(); close(done) }()
-				select {
-				case <-done:
-				case <-time.After(10 * time.Second):
-					t.Log("cleanup timed out collecting client deletion")
-				}
-			}()
 			idsJSON, err := json.Marshal([]uint{env.clientB.Id, env.clientA.Id})
 			if err != nil {
 				t.Fatal(err)
 			}
+			holder := beginOutboundRowLock(t, holderID)
+			taskDone := make(chan struct{})
+			cleanup := newOutboundLockCleanup("client deletion", taskDone)
+			defer cleanup.finish(t)
+			cleanup.release(func() { holder.rollback() })
 			delDone := make(chan error, 1)
-			waitGroup.Add(1)
 			go func() {
-				defer waitGroup.Done()
+				defer close(taskDone)
 				_, delErr := env.cfg.Save("clients", "delbulk", idsJSON, "", "admin", "panel.example")
 				delDone <- delErr
 			}()
@@ -538,12 +591,7 @@ func TestDeleteClientsLocksOutboundRowsInOrder(t *testing.T) {
 			if err := holder.commit(); err != nil {
 				t.Fatalf("commit holder: %v", err)
 			}
-			holderLive = false
-			delErr := outboundLockWaitResult(t, delDone, "client delbulk completion", func() {
-				if holderLive {
-					holder.rollback()
-				}
-			})
+			delErr := outboundLockWaitResult(t, delDone, "client delbulk completion")
 			if delErr != nil {
 				t.Fatalf("client delbulk after lock release: %v", delErr)
 			}
@@ -567,30 +615,23 @@ func TestDeleteClientsLocksOutboundRowsInOrder(t *testing.T) {
 }
 
 func TestOutboundSaveLocksRejectStaleDeleteAndEditAfterWait(t *testing.T) {
+	outboundLockIsolate(t, testOutboundSaveLocksRejectStaleDeleteAndEditAfterWaitBody)
+}
+
+func testOutboundSaveLocksRejectStaleDeleteAndEditAfterWaitBody(t *testing.T) {
 	t.Run("delete-waits-tag-rename", func(t *testing.T) {
 		env := outboundLockSetupPG(t)
 		targetID := routeOutboundCreateManual(t, env, "lock-del-rename", env.exitCPort, "rg-user-c", "rg-pass-c", true)
 		before := routeGuardSnapshotNow(t)
-		holder := beginOutboundRowLock(t, targetID)
-		holderLive := true
-		var wg sync.WaitGroup
-		defer func() {
-			if holderLive {
-				holder.rollback()
-			}
-			done := make(chan struct{})
-			go func() { wg.Wait(); close(done) }()
-			select {
-			case <-done:
-			case <-time.After(10 * time.Second):
-				t.Log("cleanup timed out collecting delete-rename")
-			}
-		}()
 		payload, _ := json.Marshal("lock-del-rename")
+		holder := beginOutboundRowLock(t, targetID)
+		taskDone := make(chan struct{})
+		cleanup := newOutboundLockCleanup("delete-rename", taskDone)
+		defer cleanup.finish(t)
+		cleanup.release(func() { holder.rollback() })
 		delDone := make(chan error, 1)
-		wg.Add(1)
 		go func() {
-			defer wg.Done()
+			defer close(taskDone)
 			_, delErr := env.cfg.Save("outbounds", "del", payload, "", "admin", "panel.example")
 			delDone <- delErr
 		}()
@@ -603,8 +644,7 @@ func TestOutboundSaveLocksRejectStaleDeleteAndEditAfterWait(t *testing.T) {
 		if err := holder.commit(); err != nil {
 			t.Fatalf("commit holder rename: %v", err)
 		}
-		holderLive = false
-		delErr := outboundLockWaitResult(t, delDone, "Save del after tag rename", func() { holder.rollback() })
+		delErr := outboundLockWaitResult(t, delDone, "Save del after tag rename")
 		if delErr != nil {
 			t.Fatalf("Save del after stale tag: %v", delErr)
 		}
@@ -621,26 +661,15 @@ func TestOutboundSaveLocksRejectStaleDeleteAndEditAfterWait(t *testing.T) {
 	t.Run("delete-waits-delete-recreate-same-tag", func(t *testing.T) {
 		env := outboundLockSetupPG(t)
 		targetID := routeOutboundCreateManual(t, env, "lock-del-recreate", env.exitCPort, "rg-user-c", "rg-pass-c", true)
-		holder := beginOutboundRowLock(t, targetID)
-		holderLive := true
-		var wg sync.WaitGroup
-		defer func() {
-			if holderLive {
-				holder.rollback()
-			}
-			done := make(chan struct{})
-			go func() { wg.Wait(); close(done) }()
-			select {
-			case <-done:
-			case <-time.After(10 * time.Second):
-				t.Log("cleanup timed out collecting delete-recreate")
-			}
-		}()
 		payload, _ := json.Marshal("lock-del-recreate")
+		holder := beginOutboundRowLock(t, targetID)
+		taskDone := make(chan struct{})
+		cleanup := newOutboundLockCleanup("delete-recreate", taskDone)
+		defer cleanup.finish(t)
+		cleanup.release(func() { holder.rollback() })
 		delDone := make(chan error, 1)
-		wg.Add(1)
 		go func() {
-			defer wg.Done()
+			defer close(taskDone)
 			_, delErr := env.cfg.Save("outbounds", "del", payload, "", "admin", "panel.example")
 			delDone <- delErr
 		}()
@@ -661,8 +690,7 @@ func TestOutboundSaveLocksRejectStaleDeleteAndEditAfterWait(t *testing.T) {
 		if err := holder.commit(); err != nil {
 			t.Fatalf("commit holder recreate: %v", err)
 		}
-		holderLive = false
-		delErr := outboundLockWaitResult(t, delDone, "Save del after delete/recreate", func() { holder.rollback() })
+		delErr := outboundLockWaitResult(t, delDone, "Save del after delete/recreate")
 		if delErr != nil {
 			t.Fatalf("Save del after stale tag delete/recreate: %v", delErr)
 		}
@@ -681,24 +709,13 @@ func TestOutboundSaveLocksRejectStaleDeleteAndEditAfterWait(t *testing.T) {
 		})
 		before := routeGuardSnapshotNow(t)
 		holder := beginOutboundRowLock(t, targetID)
-		holderLive := true
-		var wg sync.WaitGroup
-		defer func() {
-			if holderLive {
-				holder.rollback()
-			}
-			done := make(chan struct{})
-			go func() { wg.Wait(); close(done) }()
-			select {
-			case <-done:
-			case <-time.After(10 * time.Second):
-				t.Log("cleanup timed out collecting edit-recreate")
-			}
-		}()
+		taskDone := make(chan struct{})
+		cleanup := newOutboundLockCleanup("edit-recreate", taskDone)
+		defer cleanup.finish(t)
+		cleanup.release(func() { holder.rollback() })
 		editDone := make(chan error, 1)
-		wg.Add(1)
 		go func() {
-			defer wg.Done()
+			defer close(taskDone)
 			_, editErr := env.cfg.Save("outbounds", "edit", payload, "", "admin", "panel.example")
 			editDone <- editErr
 		}()
@@ -718,8 +735,7 @@ func TestOutboundSaveLocksRejectStaleDeleteAndEditAfterWait(t *testing.T) {
 		if err := holder.commit(); err != nil {
 			t.Fatalf("commit holder for edit: %v", err)
 		}
-		holderLive = false
-		editErr := outboundLockWaitResult(t, editDone, "Save edit after delete/recreate", func() { holder.rollback() })
+		editErr := outboundLockWaitResult(t, editDone, "Save edit after delete/recreate")
 		if editErr == nil || !strings.Contains(editErr.Error(), "not found") {
 			t.Fatalf("Save edit after target deleted err=%v, want not found and no resurrection", editErr)
 		}
@@ -771,6 +787,10 @@ func legacyLockAddRouteRule(t *testing.T, env *routeOutboundEnv, userName, tag s
 }
 
 func TestDeleteClientsLocksLegacyRouteOutboundRows(t *testing.T) {
+	outboundLockIsolate(t, testDeleteClientsLocksLegacyRouteOutboundRowsBody)
+}
+
+func testDeleteClientsLocksLegacyRouteOutboundRowsBody(t *testing.T) {
 	for _, mode := range []string{"unchanged", "renamed-while-waiting"} {
 		mode := mode
 		t.Run(mode, func(t *testing.T) {
@@ -785,26 +805,15 @@ func TestDeleteClientsLocksLegacyRouteOutboundRows(t *testing.T) {
 			legacyLockAddRouteRule(t, env, legacyName, legacyTag)
 			unrelatedID := routeOutboundCreateManual(t, env, "lock-legacy-unrelated", env.exitCPort, "rg-user-c", "rg-pass-c", true)
 
-			holder := beginOutboundRowLock(t, legacyID)
-			holderLive := true
-			var wg sync.WaitGroup
-			defer func() {
-				if holderLive {
-					holder.rollback()
-				}
-				done := make(chan struct{})
-				go func() { wg.Wait(); close(done) }()
-				select {
-				case <-done:
-				case <-time.After(10 * time.Second):
-					t.Log("cleanup timed out collecting legacy delete")
-				}
-			}()
 			idsJSON, _ := json.Marshal(client.Id)
+			holder := beginOutboundRowLock(t, legacyID)
+			taskDone := make(chan struct{})
+			cleanup := newOutboundLockCleanup("legacy delete", taskDone)
+			defer cleanup.finish(t)
+			cleanup.release(func() { holder.rollback() })
 			delDone := make(chan error, 1)
-			wg.Add(1)
 			go func() {
-				defer wg.Done()
+				defer close(taskDone)
 				_, delErr := env.cfg.Save("clients", "del", idsJSON, "", "admin", "panel.example")
 				delDone <- delErr
 			}()
@@ -826,12 +835,7 @@ func TestDeleteClientsLocksLegacyRouteOutboundRows(t *testing.T) {
 			if err := holder.commit(); err != nil {
 				t.Fatalf("commit holder: %v", err)
 			}
-			holderLive = false
-			delErr := outboundLockWaitResult(t, delDone, "legacy route delete completion", func() {
-				if holderLive {
-					holder.rollback()
-				}
-			})
+			delErr := outboundLockWaitResult(t, delDone, "legacy route delete completion")
 			switch mode {
 			case "unchanged":
 				if delErr != nil {
@@ -868,6 +872,10 @@ func TestDeleteClientsLocksLegacyRouteOutboundRows(t *testing.T) {
 }
 
 func TestDeleteClientsRechecksBindingsAfterOutboundLockWait(t *testing.T) {
+	outboundLockIsolate(t, testDeleteClientsRechecksBindingsAfterOutboundLockWaitBody)
+}
+
+func testDeleteClientsRechecksBindingsAfterOutboundLockWaitBody(t *testing.T) {
 	env := outboundLockSetupPG(t)
 	if err := env.cfg.SetMaintenance(true); err != nil {
 		t.Fatalf("maintenance on: %v", err)
@@ -884,26 +892,15 @@ func TestDeleteClientsRechecksBindingsAfterOutboundLockWait(t *testing.T) {
 		t.Fatalf("clientA binding outbound=%d, want RG outbound", oldOutboundID)
 	}
 	before := routeGuardSnapshotNow(t)
-	holder := beginOutboundRowLock(t, oldOutboundID)
-	holderLive := true
-	var wg sync.WaitGroup
-	defer func() {
-		if holderLive {
-			holder.rollback()
-		}
-		done := make(chan struct{})
-		go func() { wg.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Log("cleanup timed out collecting rebinding delete")
-		}
-	}()
 	idsJSON, _ := json.Marshal(env.clientA.Id)
+	holder := beginOutboundRowLock(t, oldOutboundID)
+	taskDone := make(chan struct{})
+	cleanup := newOutboundLockCleanup("rebinding delete", taskDone)
+	defer cleanup.finish(t)
+	cleanup.release(func() { holder.rollback() })
 	delDone := make(chan error, 1)
-	wg.Add(1)
 	go func() {
-		defer wg.Done()
+		defer close(taskDone)
 		_, delErr := env.cfg.Save("clients", "del", idsJSON, "", "admin", "panel.example")
 		delDone <- delErr
 	}()
@@ -919,8 +916,7 @@ func TestDeleteClientsRechecksBindingsAfterOutboundLockWait(t *testing.T) {
 	if err := holder.commit(); err != nil {
 		t.Fatalf("commit holder rebind: %v", err)
 	}
-	holderLive = false
-	delErr := outboundLockWaitResult(t, delDone, "client delete after rebind", func() { holder.rollback() })
+	delErr := outboundLockWaitResult(t, delDone, "client delete after rebind")
 	if delErr == nil || !strings.Contains(delErr.Error(), "bindings changed during client deletion") {
 		t.Fatalf("delete after rebind err=%v, want binding recheck rejection", delErr)
 	}
@@ -937,5 +933,73 @@ func TestDeleteClientsRechecksBindingsAfterOutboundLockWait(t *testing.T) {
 	}
 	if routeOutboundRow(t, env.db, "out-RG-001").Id != rowA.Id || routeOutboundRow(t, env.db, "out-RG-002").Id != rowB.Id || routeOutboundRow(t, env.db, "lock-rebind-target").Id != newOutboundID {
 		t.Fatal("rebinding delete removed unrelated outbound rows")
+	}
+}
+
+func TestOutboundLockCleanupFailureHelperProcess(t *testing.T) {
+	if os.Getenv("SUI_OUTBOUND_LOCK_FAILURE_HELPER") != "1" {
+		t.Skip("subprocess helper")
+	}
+	env := outboundLockSetupPG(t)
+	if err := env.cfg.SetMaintenance(true); err != nil {
+		t.Fatalf("maintenance on: %v", err)
+	}
+	targetID := routeOutboundCreateManual(t, env, "lock-failure-stuck", env.exitCPort, "rg-user-c", "rg-pass-c", true)
+	holder := beginOutboundRowLock(t, targetID)
+	taskDone := make(chan struct{})
+	cleanup := newOutboundLockCleanup("failure-isolation real Save del", taskDone)
+	cleanup.release(func() {
+		fmt.Fprintln(os.Stderr, "FAILURE ISOLATION release-hook called")
+	})
+	defer cleanup.finish(t)
+
+	payload, _ := json.Marshal("lock-failure-stuck")
+	opDone := make(chan error, 1)
+	go func() {
+		defer close(taskDone)
+		_, delErr := env.cfg.Save("outbounds", "del", payload, "", "admin", "panel.example")
+		opDone <- delErr
+	}()
+	waiters := outboundLockWaitBlockedBy(t, holder.pid, 1, outboundLockObserveTimeout)
+	fmt.Fprintf(os.Stderr, "FAILURE ISOLATION real task blocked waiter=%d holder=%d blockers=[%s] query=%q\n",
+		waiters[0].pid, holder.pid, waiters[0].blockers, waiters[0].query)
+	t.Errorf("failure-isolation original scenario failure marker")
+}
+
+func TestOutboundLockCleanupFailureIsolation(t *testing.T) {
+	if os.Getenv("SUI_TEST_PG_DSN") == "" {
+		t.Skip("SUI_TEST_PG_DSN not set")
+	}
+	if os.Getenv("SUI_OUTBOUND_LOCK_FAILURE_HELPER") == "1" {
+		t.Skip("inside failure helper child")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestOutboundLockCleanupFailureHelperProcess$", "-test.v")
+	cmd.Env = append(os.Environ(), outboundLockChildEnv+"=1", "SUI_OUTBOUND_LOCK_FAILURE_HELPER=1")
+	cmd.WaitDelay = 5 * time.Second
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	err := cmd.Run()
+	raw := output.String()
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("failure isolation child did not exit bounded and was killed\n%s", raw)
+	}
+	if err == nil {
+		t.Fatalf("failure isolation child unexpectedly exited zero despite cleanup timeout\n%s", raw)
+	}
+	for _, marker := range []string{
+		"FAILURE ISOLATION release-hook called",
+		"FAILURE ISOLATION real task blocked",
+		"failure-isolation original scenario failure marker",
+		"CLEANUP TIMEOUT: failure-isolation real Save del",
+	} {
+		if !strings.Contains(raw, marker) {
+			t.Fatalf("failure isolation child output missing %q (err=%v)\n%s", marker, err, raw)
+		}
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
+		t.Log(line)
 	}
 }

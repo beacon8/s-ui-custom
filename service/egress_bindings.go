@@ -487,7 +487,7 @@ func planClientRouteRemoval(tx *gorm.DB, names map[string]bool) (clientRouteRemo
 	plan.setting = setting
 	plan.removed = true
 	plan.encodedValue = string(encodedConfig)
-	plan.candidateTags = normalizeStringList(candidates)
+	plan.candidateTags = uniqueExactStrings(candidates)
 	return plan, nil
 }
 
@@ -589,7 +589,7 @@ func storedConfigReferencedOutboundTags(tx *gorm.DB) (map[string]bool, error) {
 	}
 	var cfg map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(row.Value), &cfg); err != nil {
-		return referenced, nil
+		return nil, common.NewError("cannot read stored route config: ", err)
 	}
 	rawRoute := cfg["route"]
 	if len(rawRoute) == 0 {
@@ -597,7 +597,7 @@ func storedConfigReferencedOutboundTags(tx *gorm.DB) (map[string]bool, error) {
 	}
 	var value any
 	if err := json.Unmarshal(rawRoute, &value); err != nil {
-		return referenced, nil
+		return nil, common.NewError("cannot read route: ", err)
 	}
 	collectOutboundTags(value, referenced)
 	return referenced, nil
@@ -683,23 +683,6 @@ func cleanupDeletedOutboundIDs(tx *gorm.DB, ids []uint) error {
 		}
 	}
 	return nil
-}
-
-// cleanupDeletedClientOutbounds keeps the old helper contract for callers that
-// only have removed binding rows: non-empty removed bindings report changed
-// even when every outbound is retained by a reference or another binding.
-func cleanupDeletedClientOutbounds(tx *gorm.DB, removed []model.ClientEgressBinding) (bool, error) {
-	if len(removed) == 0 {
-		return false, nil
-	}
-	ids := make([]uint, 0, len(removed))
-	for _, binding := range removed {
-		ids = append(ids, binding.OutboundId)
-	}
-	if err := cleanupDeletedOutboundIDs(tx, ids); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // loadBindingAddresses resolves the page's users through their stable bindings

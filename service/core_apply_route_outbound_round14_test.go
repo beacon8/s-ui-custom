@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -47,8 +48,10 @@ func countRows(t *testing.T, db *gorm.DB, modelValue interface{}) int64 {
 
 func rawCoreApplyState(t *testing.T, db *gorm.DB) string {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	var row model.Setting
-	err := db.Where("key = ?", "coreApplyState").Limit(1).Find(&row).Error
+	err := db.WithContext(ctx).Where("key = ?", "coreApplyState").Limit(1).Find(&row).Error
 	if err != nil {
 		t.Fatalf("load coreApplyState: %v", err)
 	}
@@ -56,6 +59,10 @@ func rawCoreApplyState(t *testing.T, db *gorm.DB) string {
 }
 
 func TestDeleteClientsLegacyMissingTagInsertedWhileWaiting(t *testing.T) {
+	outboundLockIsolate(t, testDeleteClientsLegacyMissingTagInsertedWhileWaitingBody)
+}
+
+func testDeleteClientsLegacyMissingTagInsertedWhileWaitingBody(t *testing.T) {
 	env := outboundLockSetupPG(t)
 	if err := env.cfg.SetMaintenance(true); err != nil {
 		t.Fatalf("maintenance on: %v", err)
@@ -84,27 +91,15 @@ func TestDeleteClientsLegacyMissingTagInsertedWhileWaiting(t *testing.T) {
 		t.Fatalf("fixture late tag already exists: %d", initialLateCount)
 	}
 
-	holder := beginOutboundRowLock(t, oldOutboundID)
-	holderLive := true
-	var wg sync.WaitGroup
-	defer func() {
-		if holderLive {
-			holder.rollback()
-		}
-		done := make(chan struct{})
-		go func() { wg.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Log("cleanup timed out collecting missing-tag delete")
-		}
-	}()
-
 	idsJSON, _ := json.Marshal(env.clientA.Id)
+	holder := beginOutboundRowLock(t, oldOutboundID)
+	taskDone := make(chan struct{})
+	cleanup := newOutboundLockCleanup("missing-tag delete", taskDone)
+	defer cleanup.finish(t)
+	cleanup.release(func() { holder.rollback() })
 	delDone := make(chan error, 1)
-	wg.Add(1)
 	go func() {
-		defer wg.Done()
+		defer close(taskDone)
 		_, delErr := env.cfg.Save("clients", "del", idsJSON, "", "admin", "panel.example")
 		delDone <- delErr
 	}()
@@ -124,8 +119,7 @@ func TestDeleteClientsLegacyMissingTagInsertedWhileWaiting(t *testing.T) {
 	if err := holder.commit(); err != nil {
 		t.Fatalf("commit holder: %v", err)
 	}
-	holderLive = false
-	delErr := outboundLockWaitResult(t, delDone, "delete after missing tag insertion", func() { holder.rollback() })
+	delErr := outboundLockWaitResult(t, delDone, "delete after missing tag insertion")
 	if delErr != nil {
 		t.Fatalf("delete failed after a previously missing legacy tag appeared: %v", delErr)
 	}
@@ -186,6 +180,10 @@ func pauseSettingUpdateCallback(t *testing.T, db *gorm.DB) (entered <-chan struc
 }
 
 func TestDeleteClientsConfigChangeDuringRouteUpdateRolledBack(t *testing.T) {
+	outboundLockIsolate(t, testDeleteClientsConfigChangeDuringRouteUpdateRolledBackBody)
+}
+
+func testDeleteClientsConfigChangeDuringRouteUpdateRolledBackBody(t *testing.T) {
 	env := outboundLockSetupPG(t)
 	if err := env.cfg.SetMaintenance(true); err != nil {
 		t.Fatalf("maintenance on: %v", err)
@@ -201,22 +199,14 @@ func TestDeleteClientsConfigChangeDuringRouteUpdateRolledBack(t *testing.T) {
 	}
 
 	entered, release := pauseSettingUpdateCallback(t, env.db)
-	var wg sync.WaitGroup
-	defer func() {
-		release()
-		done := make(chan struct{})
-		go func() { wg.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Log("cleanup timed out collecting config-change delete")
-		}
-	}()
 	idsJSON, _ := json.Marshal(env.clientA.Id)
+	taskDone := make(chan struct{})
+	cleanup := newOutboundLockCleanup("config-change delete", taskDone)
+	defer cleanup.finish(t)
+	cleanup.release(release)
 	delDone := make(chan error, 1)
-	wg.Add(1)
 	go func() {
-		defer wg.Done()
+		defer close(taskDone)
 		_, delErr := env.cfg.Save("clients", "del", idsJSON, "", "admin", "panel.example")
 		delDone <- delErr
 	}()
@@ -271,7 +261,7 @@ func TestDeleteClientsConfigChangeDuringRouteUpdateRolledBack(t *testing.T) {
 	}
 	release()
 
-	delErr := outboundLockWaitResult(t, delDone, "delete after concurrent config update", release)
+	delErr := outboundLockWaitResult(t, delDone, "delete after concurrent config update")
 	if delErr == nil || !strings.Contains(delErr.Error(), "stored route config changed during client deletion") {
 		t.Fatalf("delete after concurrent config change err=%v, want conditional update rollback", delErr)
 	}
@@ -552,4 +542,213 @@ func TestReplaceServersRejectsNullAndCorruptStoredOptionsBothBackends(t *testing
 			t.Fatalf("legal metadata lost or altered: version=%q udp_over_tcp=%s detour=%s", version, opts["udp_over_tcp"], opts["detour"])
 		}
 	})
+}
+
+func createLegacyTagDeleteFixture(t *testing.T, db *gorm.DB, outboundTags ...string) (uint, map[string]model.Outbound) {
+	t.Helper()
+	configValue := `{
+  "outbounds": [],
+  "route": {
+    "final": "direct",
+    "rules": [
+      {"auth_user": ["alice"], "action": "route", "outbound": " exit-A "}
+    ]
+  }
+}`
+	if err := db.Where("key = ?", "config").Delete(&model.Setting{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.Setting{Key: "config", Value: configValue}).Error; err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string]model.Outbound{}
+	for _, tag := range outboundTags {
+		row := model.Outbound{
+			Type:    "socks",
+			Tag:     tag,
+			Options: json.RawMessage(`{"server":"127.0.0.1","server_port":1080}`),
+		}
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("create outbound %q: %v", tag, err)
+		}
+		rows[tag] = row
+	}
+	alice := createClient(t, db, &model.Client{Name: "alice", Enable: true, Volume: 100})
+	return alice.Id, rows
+}
+
+func TestDeleteClientsLegacyExactWhitespaceTagMissingPaddedBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := initOutboundBackendDB(t)
+		aliceID, rows := createLegacyTagDeleteFixture(t, db, "exit-A")
+		unpaddedBefore := rows["exit-A"]
+		tx := db.Begin()
+		if tx.Error != nil {
+			t.Fatal(tx.Error)
+		}
+		_, changed, err := (&ClientService{}).DeleteClients(tx, []uint{aliceID})
+		if err != nil {
+			tx.Rollback()
+			t.Fatalf("DeleteClients: %v", err)
+		}
+		if !changed {
+			tx.Rollback()
+			t.Fatal("changed=false for removed legacy route rule")
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		var unpadded model.Outbound
+		if err := db.Where("tag = ?", "exit-A").First(&unpadded).Error; err != nil {
+			t.Fatalf("unpadded row was deleted via trimmed legacy tag: %v", err)
+		}
+		if unpadded.Id != unpaddedBefore.Id || string(unpadded.Options) != string(unpaddedBefore.Options) {
+			t.Fatalf("unpadded row changed: got=%+v want=%+v", unpadded, unpaddedBefore)
+		}
+		var setting model.Setting
+		if err := db.Where("key = ?", "config").First(&setting).Error; err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(setting.Value, `"auth_user"`) {
+			t.Fatalf("legacy rule was not removed: %s", setting.Value)
+		}
+		var clientCount int64
+		db.Model(&model.Client{}).Where("id = ?", aliceID).Count(&clientCount)
+		if clientCount != 0 {
+			t.Fatal("client was not deleted")
+		}
+	})
+}
+
+func TestDeleteClientsLegacyExactWhitespaceTagDeletesOnlyExactBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := initOutboundBackendDB(t)
+		aliceID, rows := createLegacyTagDeleteFixture(t, db, " exit-A ", "exit-A")
+		padded := rows[" exit-A "]
+		unpadded := rows["exit-A"]
+		tx := db.Begin()
+		if tx.Error != nil {
+			t.Fatal(tx.Error)
+		}
+		_, _, err := (&ClientService{}).DeleteClients(tx, []uint{aliceID})
+		if err != nil {
+			tx.Rollback()
+			t.Fatalf("DeleteClients: %v", err)
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		var paddedCount int64
+		db.Model(&model.Outbound{}).Where("id = ?", padded.Id).Count(&paddedCount)
+		if paddedCount != 0 {
+			t.Fatal("exact padded tag row was not deleted")
+		}
+		var kept model.Outbound
+		if err := db.Where("id = ?", unpadded.Id).First(&kept).Error; err != nil {
+			t.Fatalf("unpadded row was deleted by padded legacy tag: %v", err)
+		}
+		if kept.Tag != "exit-A" {
+			t.Fatalf("unpadded row tag changed: %q", kept.Tag)
+		}
+	})
+}
+
+func TestDeleteClientsMalformedStoredConfigReferenceRolledBack(t *testing.T) {
+	outboundLockIsolate(t, testDeleteClientsMalformedStoredConfigReferenceRolledBack)
+}
+
+func testDeleteClientsMalformedStoredConfigReferenceRolledBack(t *testing.T) {
+	env := outboundLockSetupPG(t)
+	if err := env.cfg.SetMaintenance(true); err != nil {
+		t.Fatalf("maintenance on: %v", err)
+	}
+	var binding model.ClientEgressBinding
+	if err := env.db.Where("client_id = ?", env.clientA.Id).First(&binding).Error; err != nil {
+		t.Fatalf("load clientA binding: %v", err)
+	}
+	boundOutboundID := binding.OutboundId
+	boundTag := routeOutboundTagByID(t, env.db, boundOutboundID)
+	before := routeGuardSnapshotNow(t)
+	beforeState := rawCoreApplyState(t, env.db)
+	beforeConfig := loadStoredConfigValue(t, env.db)
+
+	holder := beginOutboundRowLock(t, boundOutboundID)
+	taskDone := make(chan struct{})
+	cleanup := newOutboundLockCleanup("malformed stored config reference", taskDone)
+	defer cleanup.finish(t)
+	cleanup.release(func() { holder.rollback() })
+	delDone := make(chan error, 1)
+	go func() {
+		defer close(taskDone)
+		tx := env.db.Begin()
+		if tx.Error != nil {
+			delDone <- tx.Error
+			return
+		}
+		_, _, delErr := (&ClientService{}).DeleteClients(tx, []uint{env.clientA.Id})
+		if delErr != nil {
+			_ = tx.Rollback().Error
+			delDone <- delErr
+			return
+		}
+		delDone <- tx.Commit().Error
+	}()
+	waiters := outboundLockWaitBlockedBy(t, holder.pid, 1, outboundLockObserveTimeout)
+	assertOutboundRowLockQuery(t, waiters[0].query)
+	sqlDB, err := env.db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformed := `{"route":`
+	res, err := sqlDB.Exec("UPDATE settings SET value = $1 WHERE key = $2", malformed, "config")
+	if err != nil {
+		t.Fatalf("concurrent malformed config update: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("malformed config update rows=%d", n)
+	}
+	if err := holder.commit(); err != nil {
+		t.Fatalf("commit holder: %v", err)
+	}
+	delErr := outboundLockWaitResult(t, delDone, "delete after malformed config")
+	if delErr == nil || !strings.Contains(delErr.Error(), "cannot read stored route config") {
+		t.Fatalf("delete with malformed stored config err=%v, want reference-read rollback", delErr)
+	}
+	after := routeGuardSnapshotNow(t)
+	if after.ClientCount != before.ClientCount || after.BindingCount != before.BindingCount || after.OutboundDigests[boundTag] != before.OutboundDigests[boundTag] || after.AuditCount != before.AuditCount || after.ApplyVersion != before.ApplyVersion || after.ApplyPending != before.ApplyPending {
+		t.Fatalf("malformed-config rollback left residue: before=%+v after=%+v", before, after)
+	}
+	if got := rawCoreApplyState(t, env.db); got != beforeState {
+		t.Fatalf("coreApplyState changed after rollback: before=%q after=%q", beforeState, got)
+	}
+	if got := loadStoredConfigValue(t, env.db); got != malformed {
+		t.Fatalf("malformed config overwritten: got=%q want=%q (original=%q)", got, malformed, beforeConfig)
+	}
+	var outCount, clientCount, bindingCount int64
+	env.db.Model(&model.Outbound{}).Where("id = ?", boundOutboundID).Count(&outCount)
+	env.db.Model(&model.Client{}).Where("id = ?", env.clientA.Id).Count(&clientCount)
+	env.db.Model(&model.ClientEgressBinding{}).Where("client_id = ?", env.clientA.Id).Count(&bindingCount)
+	if outCount != 1 || clientCount != 1 || bindingCount != 1 {
+		t.Fatalf("rollback state wrong out=%d client=%d binding=%d", outCount, clientCount, bindingCount)
+	}
+}
+
+func loadStoredConfigValue(t *testing.T, db *gorm.DB) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var setting model.Setting
+	if err := db.WithContext(ctx).Where("key = ?", "config").First(&setting).Error; err != nil {
+		t.Fatal(err)
+	}
+	return setting.Value
+}
+
+func routeOutboundTagByID(t *testing.T, db *gorm.DB, id uint) string {
+	t.Helper()
+	var row model.Outbound
+	if err := db.Where("id = ?", id).First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	return row.Tag
 }

@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"sort"
 
 	"github.com/alireza0/s-ui/database/model"
 
@@ -62,9 +63,26 @@ func lockOutboundByTagTx(tx *gorm.DB, tag string) (model.Outbound, bool, error) 
 	return row, true, nil
 }
 
+func uniqueExactStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func loadOutboundsByTagsTx(tx *gorm.DB, tags []string) (map[string]model.Outbound, error) {
 	byTag := make(map[string]model.Outbound)
-	unique := normalizeStringList(tags)
+	unique := uniqueExactStrings(tags)
 	for _, chunk := range chunkStringIDs(unique) {
 		var rows []model.Outbound
 		if err := tx.Where("tag IN ?", chunk).Find(&rows).Error; err != nil {
