@@ -75,7 +75,7 @@ func finishStatsCommit(tx *gorm.DB, batch statsCommitBatch, online *onlines, res
 	return statsCommit(tx)
 }
 
-func resolveStatsCommit(receipt *statsCommitReceipt, batch statsCommitBatch, online *onlines, restorePending func(), commitErr error) (result error) {
+func resolveStatsCommit(receipt *statsCommitReceipt, batch statsCommitBatch, online *onlines, restorePending func(), commitErr error) error {
 	if receipt.committed {
 		publishOnlineResources(online)
 		return commitErr
@@ -87,6 +87,10 @@ func resolveStatsCommit(receipt *statsCommitReceipt, batch statsCommitBatch, onl
 		restorePending()
 		return commitErr
 	}
+	return rollbackStatsBatch(receipt.Rollback, batch, restorePending, commitErr)
+}
+
+func rollbackStatsBatch(rollback func() error, batch statsCommitBatch, restorePending func(), cause error) (result error) {
 	rollbackErr := errors.New("stats rollback did not return")
 	defer func() {
 		if rollbackErr == nil {
@@ -94,15 +98,15 @@ func resolveStatsCommit(receipt *statsCommitReceipt, batch statsCommitBatch, onl
 		}
 		// ErrTxDone, connection errors and panics do not determine whether
 		// the transaction committed. Keep this batch out of the retry queue.
-		batch.err = fmt.Errorf("%w: %w; rollback: %w", errStatsCommitUnknown, commitErr, rollbackErr)
+		batch.err = fmt.Errorf("%w: %w; rollback: %w", errStatsCommitUnknown, cause, rollbackErr)
 		statsMu.Lock()
 		uncertainStatsCommit = &batch
 		statsMu.Unlock()
 		result = batch.err
 	}()
-	rollbackErr = receipt.Rollback()
+	rollbackErr = rollback()
 	if rollbackErr == nil {
 		restorePending()
 	}
-	return commitErr
+	return cause
 }
