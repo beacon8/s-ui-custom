@@ -1,7 +1,8 @@
 package cronjob
 
 import (
-	"github.com/alireza0/s-ui/database"
+	"time"
+
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/service"
 )
@@ -16,15 +17,18 @@ func NewDepleteJob() *DepleteJob {
 }
 
 func (s *DepleteJob) Run() {
-	inboundIds, err := s.ClientService.DepleteClients()
+	result, err := s.ClientService.RunScheduledDepleteClients(time.Now())
 	if err != nil {
 		logger.Warning("Disable depleted users failed: ", err)
 		return
 	}
-	if len(inboundIds) > 0 {
-		err := s.InboundService.UpdateInboundsUsers(database.GetDB(), inboundIds)
-		if err != nil {
-			logger.Error("unable to update inbound users: ", err)
+	if result.CoreApply.Version > 0 {
+		switch result.CoreApplyResult.State {
+		case "failed":
+			logger.Error("DepleteJob: depletion committed; core apply failed; RetryCoreApply reconciliation required: ", result.CoreApplyResult.Error)
+			return
+		case "pending":
+			logger.Warning("DepleteJob: depletion committed; core apply pending version ", result.CoreApply.Version, "; RetryCoreApply required")
 		}
 	}
 }
