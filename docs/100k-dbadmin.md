@@ -475,3 +475,54 @@ npm run build   # vue-tsc + vite build passed
 - 原始 `database.ImportDB` 既有的 WAL checkpoint/关闭连接/`removeSidecars`、秒级时间戳 fallback 命名、fallback 恢复生命周期与崩溃窗口未在本轮扩写；仅补充最小阶段信号与提交后/回滚判定，后续离线生命周期与跨进程互斥由 B2 继续。
 - SIGHUP 仍是异步延迟重载原进程，不是新进程也不等于核心/订阅/缓存核对成功；后台 cron/sub/旧流量/核心停启仍不在此本轮 API fence 内，后台与核心停写屏障、CLI offline 模式及迁移预览/管理员缓存的跨进程一致性归属 B2。
 - 普通请求的既有 `requireDatabaseAdmin` 稳定 user ID 查询、订阅密文/短码和旧业务凭据保持原协议；未改 `service/user.go`、`service/subscription.go`、`service/setting.go`、模型、前端、app、CLI、cron、core、计费及既有 `database` suibak/schema/migration 文件。测试注入的 `loadTokensForDatabaseSwitch`/`importDatabaseFile` 为包内测试接缝，生产恒走真实实现，不读取请求/环境/运行时配置。
+
+## 十二、V6-B1 同进程授权一致性收口（多 router Token 代际与磁盘会话状态复验）
+
+### 1. 起点与红灯
+
+- 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `5b6c6b2178f5409babb128d42ff1d48e2ed6c200`；未合入任何 SHA，未改 database/service/web/CLI/订阅/其他模块/既有测试。
+- 红提交 `b6b2e69`（仅新增 `api/restore_identity_coherence_test.go`，在原实现上真实 HTTP 双库红灯）：
+  - `tmp/v6b1-evidence/red-coherence-dual.log`（SQLite+PG）与 `red-coherence-sqlite.log`：
+    1. 同一安装、同一 DB 下两个真实 router/handler 都通过真实 DB+`ReloadTokens` 验证旧 Token 200；Cookie 入口或 Token 入口任一切换后，未触发切换的旧 router 仍用旧缓存接受旧库独有 Token 200（`router2`/`router1` 失败）。
+    2. Token 刷新失败后 handler 再调用 abandon 发生第二次 session generation 推进写入：磁盘 generation 从 g 变 g+2，测试要求恰好 g+1 失败。
+    3. 磁盘同 authKey 不同 encKey、或磁盘 generation 已为 g+3（> g+1）时，`advancePanelSessionGenerationAfterSwitch` 仍返回成功并覆盖原文件（红灯）。
+- 现有 V6-B1 的刷新失败/旧 Cookie/迁移清理测试未修改；补丁后继续通过。
+
+### 2. 同进程多 router Token 授权代际（`api/auth_switch.go`、`api/apiV2Handler.go`）
+
+- 新增进程内共享原子 `panelTokenEpoch`（初始化 1）；每个 `APIv2Handler` 内存缓存带 `tokenEpoch` 字段并与 `tokens` 同受 `tokensMu` 保护。`findUsername` 在扫描本地缓存前校验 `tokenEpoch != 0 && tokenEpoch == currentPanelTokenEpoch()`，代际不匹配直接 401；普通请求只做一次原子读 + handler 自身 RLock 扫描，不读盘、不扫 DB，普通请求仍并行。没有全局强引用保存旧 handler。
+- 正常 `ReloadTokens` 与切换刷新复用同一套真实路径：`loadTokensSnapshot` 调用真实 `ApiService.LoadTokens()` + JSON 解码；`publishTokensAtEpoch(startEpoch, tokens)` 持锁发布，发布前校验当前进程 epoch 仍等于加载开始 epoch。迟到旧 `LoadTokens`（正常 ReloadTokens 或切换刷新在 epoch 改变后才完成）一律丢弃，不会发布成新代际。`loadTokensForDatabaseSwitch` 接缝签名保持，仅测试可模拟失败，生产仍走真实加载/解码/发布。
+- 正常 `ReloadTokens` 失败语义保留：`LoadTokens`/JSON 失败记录日志并返回，不替换当前缓存；同代际下旧行为仍是保留现有可用 Token，而旧 epoch 缓存因代际不匹配继续 401（测试 `TestV6BCoherenceNormalReloadTokensFailureKeepsCurrentCache`）。
+- 切换授权 hooks 改为单请求一次性状态（`databaseSwitchAuthHooksFor`）：
+  - `refresh`：仅首次调用生效；先推进一次进程 Token epoch，再清空入口 handler 缓存并真实重载切换后 DB 的 Token，再推进一次 session generation。Token 加载与 session 推进在同一过渡内分别尝试一次；任一失败清空入口 Token 缓存并返回第一错误，不进入成功态。
+  - `abandon`：若尚未 refresh（uncertain/unknown/committed 等）则推进一次 Token epoch、清空入口缓存并推进一次 session generation；若此前 refresh 失败则直接返回，绝不重试/追加第二次 session generation 写入去掩盖第一错误；若此前 refresh 成功而后续 Ensure/restart 失败，则只清空入口 Token 缓存用于隔离，不再写第二次 session generation。
+  - 结果：刷新失败场景磁盘 generation 恰好 g+1；session 写入失败场景磁盘原件保持不变且无第二次写。
+- 切换后行为：触发切换的 router 以新 epoch 发布目标库有效 Token；同进程其它旧 router 的缓存仍为旧 epoch，所有 Token 立即 401（旧库独有 Token 不再通过；目标 Token 在旧 router 上也不会被过时代际缓存偷偷接受，需显式 `ReloadTokens()`/重建 router 后才加载目标 Token）；重建 router 或新 handler 通过真实 `NewAPIv2Handler → ReloadTokens` 加载目标 Token。显式回滚/写前失败不推进 epoch/session，两个 router 的旧 Token、Cookie、generation 保持原状。
+- 实际 web 生命周期边界：生产 `web.Server.Start` 在 SIGHUP/重启时先 `Stop` 旧 HTTP server 再重建 router，不会长期同时服务两个监听器；测试中的多 router 用于验证旧 router 仍被调用/路由重建/迟到加载等窗口下的同进程一致性，不代表已有生产多监听事故。本设计仅覆盖同一进程内授权代际；跨进程/CLI/离线场景仍归 B2。
+
+### 3. 磁盘会话状态完整复验与 FIFO 非阻塞（`api/session_state.go`）
+
+- `advancePanelSessionGenerationAfterSwitch` 在内存先推进 generation（失败时旧 Cookie 也在内存失效）后，重新验证目录并读取完整磁盘状态：
+  - 解析并校验 `authKey` 与 `encKey` 字节均与缓存完全一致（不再只比 authKey）；
+  - 要求磁盘 `generation` 与缓存基线 g 完全一致；磁盘为 g+1 以外的值（含 > g+1）或任何 key/generation 不一致都返回错误；
+  - 所有验证都在写临时文件/rename 之前完成，失败时不覆盖、不回退、不 chmod 原文件，保留原件字节/权限/类型；调用方进入人工核实隔离。
+  - 测试 `TestV6BCoherenceSessionStateAdvanceRejectsDiskMismatch` 覆盖同 authKey 不同 encKey 与磁盘 generation=g+3：返回错误、原件字节/0600 不变、内存 generation 大于 g、旧 Cookie 401、磁盘仍为被篡改状态而非我们写入的 g+1。
+- 修复 `O_NOFOLLOW` 打开窗口阻塞风险：`readPanelSessionStateFile` 使用 `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` 打开，Lstat 后若路径被换成 FIFO，open 立即返回而非等待不存在的 writer，随后 `f.Stat()` 因非普通文件拒绝。测试通过 nil 生产接缝 `beforePanelSessionStateOpenForTestHook` 在 Lstat 与 open 间确定性替换成 FIFO，验证 advance 在限时内返回错误、FIFO 保持、内存 generation 前进；另测已存在 FIFO 的新加载失败关闭。
+- 刷新/session 写入失败测试：切换时先将状态文件 chmod 0644 使 advance 验证失败；响应为固定认证刷新失败提示，磁盘字节/0644/原 generation 均不变（无重试写/掩盖），内存代际前进、旧 Cookie 与两个 router 的旧 Token 均失效；`TestV6BSessionStateSecurityRememberMeAndFailClosed` 等既有普通重启 remember-me、权限/类型失败关闭用例继续通过；`settings.secret`/订阅密文未改。
+
+### 4. 复测证据与结果（umask 077、临时 SQLite、PG17 私有 Unix socket 禁 TCP）
+
+- 夹具副本 `tmp/dbadmin-v5-fixtures` 三份 SHA256 全部 OK（`tmp/v6b1-evidence/fixture-verify-coherence.log`）；PG 集群 `/tmp/sui-dbadmin-pg-SxJoDw` 仅私有 socket、`-h ''` 禁 TCP，运行后停止删除；未接触现场/2095/真实凭据/其他树/main。
+- 红：`tmp/v6b1-evidence/red-coherence-dual.log`（SQLite+PG 真实 HTTP，4 个测试组失败：Cookie/Token 两 router 旧 Token、刷新失败 g+2、两种磁盘状态错配）。
+- 绿：
+  - `tmp/v6b1-evidence/green-coherence-and-v6b-dual.log`：`SUI_TEST_PG_DSN=... go test ./api -run 'TestV6BCoherence|TestV6B' -count=1 -v`（umask 077）→ 全 PASS、0 FAIL、0 SKIP；双库真实 HTTP 覆盖 Cookie/Token 两 router 切换、旧/重建 router、刷新失败、明确回滚、迟到普通/切换 LoadTokens、FIFO、session 写失败、正常 ReloadTokens 失败语义，并复跑全部原 V6-B1 测试（无跳过）。
+  - `tmp/v6b1-evidence/full-api-coherence-fix.log`：`SUI_TEST_PG_DSN=... SUI_SCHEMA_FIXTURE_DIR=... go test ./api -count=1`（umask 077）→ ok 15.540s。
+  - `tmp/v6b1-evidence/full-api-coherence-fix-verbose.log`：同命令 `-v` → 顶层测试 **78 PASS / 0 FAIL / 0 SKIP**，PASS ok 13.949s。
+  - `tmp/v6b1-evidence/race-api-coherence-fix.log`：`SUI_TEST_PG_DSN=... go test -race ./api -run 'TestV6BCoherence|TestV6B|TestTokenLifecycle' -count=1`（umask 077）→ ok 39.897s。
+  - `go build ./api/... ./web/...`、`go vet ./api ./web`、`git diff --check` 全通过。
+- 提交：`b6b2e69` 红灯回归测试（新文件）；`7f71d79` 修复实现与补充回归测试；本文件为文档提交。原已有测试未修改，未改 database/service/web/CLI/订阅/其他模块/核心。
+
+### 5. 遗留边界（B2）
+
+- 仍不提供跨进程/离线互斥、CLI 恢复/导入与运行中面板一致性、切换意外崩溃窗口持久阻断、认证刷新失败跨进程持久隔离；进程内 `blocked`/Token epoch 不落盘。`advance` 持久化失败只保证当前进程内存代际前进与进程隔离，重启后仍可能需要人工核实（见第十一节）。
+- 原始 ImportDB 的 WAL/fallback/生命周期风险、后台 cron/订阅/旧流量/核心停启与 SIGHUP 异步重载未在本轮扩展；多 router 测试仅验证同进程授权代际，不代表生产存在多监听器问题。
