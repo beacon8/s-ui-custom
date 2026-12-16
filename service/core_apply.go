@@ -743,9 +743,13 @@ func compactCoreApplyParts(tasks []coreApplyTask, fallbackVersion uint64) []core
 		part(v).InboundUpsertIDs = append(part(v).InboundUpsertIDs, id)
 	}
 	for tag, v := range inboundRemovals {
-		req := part(v)
+		removeVersion := v
+		if deleteVersion := deleteVersions[tag]; deleteVersion > removeVersion {
+			removeVersion = deleteVersion
+		}
+		req := part(removeVersion)
 		req.InboundRemovals = append(req.InboundRemovals, tag)
-		if guard, ok := removalGuards[tag]; ok && guard.Version == v {
+		if guard, ok := removalGuards[tag]; ok && guard.Version == removeVersion {
 			req.InboundUpsertIDs = append(req.InboundUpsertIDs, guard.UpsertIDs...)
 			req.RestartInboundIDs = append(req.RestartInboundIDs, guard.RestartInbound...)
 		}
