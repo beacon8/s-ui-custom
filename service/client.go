@@ -1404,61 +1404,104 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	return result.inboundIDs, nil
 }
 
-// ResetAllClientsTraffic zeroes up/down for every client (accumulating into the
-// total counters) and re-enables all of them, in a single bulk update. Used by
-// the global periodic traffic reset. Returns the inbounds of the clients it
-// re-enabled, whose users the caller updates in the running core.
+// ResetAllClientsTraffic advances the usage baseline/cycle for every client
+// frozen and locked in this round (missing usage rows are initialized from the
+// legacy counters), re-enables the disabled survivors, and records one reset
+// audit when any survivor was disabled or had positive current usage. The
+// transaction commits before publishing LastUpdate or returning the ordered
+// unique inbounds of re-enabled clients, whose users the caller updates in the
+// running core.
 func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
-	db := database.GetDB()
 	dt := time.Now().Unix()
-	var inboundIds []uint
-
-	err := db.Transaction(func(tx *gorm.DB) error {
-		var disabledIDs []uint
-		if err := tx.Model(model.Client{}).Select("id").Where("enable = false").Pluck("id", &disabledIDs).Error; err != nil {
-			return err
-		}
-		if len(disabledIDs) > 0 {
-			disabledInbounds, err := loadClientInboundIDs(tx, disabledIDs)
-			if err != nil {
-				return err
-			}
-			for _, ids := range disabledInbounds {
-				inboundIds = common.UnionUintArray(inboundIds, ids)
-			}
-		}
-
-		if err := database.EnsureAllClientUsage(tx); err != nil {
-			return err
-		}
-		result := tx.Model(model.Client{}).
-			Where("enable = false OR EXISTS (SELECT 1 FROM client_usage cu WHERE cu.client_id = clients.id AND (cu.total_up - cu.base_up + cu.total_down - cu.base_down) > 0)").
-			UpdateColumn("enable", true)
-		if result.Error != nil {
-			return result.Error
-		}
-		if err := database.ResetAllClientUsage(tx); err != nil {
-			return err
-		}
-
-		if result.RowsAffected > 0 {
-			if err := tx.Create(&model.Changes{
-				DateTime: dt,
-				Actor:    "ResetTrafficJob",
-				Key:      "clients",
-				Action:   "reset",
-				Obj:      json.RawMessage("\"all\""),
-			}).Error; err != nil {
-				return err
-			}
-			atomic.StoreInt64(&LastUpdate, dt)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
+	db := database.GetDB()
+	if db == nil {
+		return nil, clientErr("DB_ERROR", "database is unavailable")
 	}
-	return inboundIds, nil
+	tx := db.Begin()
+	if tx.Error != nil {
+		return nil, clientDBError("reset all clients begin", tx.Error)
+	}
+	inboundIDs, auditNeeded, ce := s.resetAllClientsTrafficTx(tx, dt)
+	if ce != nil {
+		_ = tx.Rollback().Error
+		return nil, ce
+	}
+	if commitCe, _ := clientCommitResourceTxOutcome(tx, "reset all clients"); commitCe != nil {
+		return nil, commitCe
+	}
+	if auditNeeded {
+		atomic.StoreInt64(&LastUpdate, dt)
+	}
+	return inboundIDs, nil
+}
+
+func (s *ClientService) resetAllClientsTrafficTx(tx *gorm.DB, dt int64) ([]uint, bool, *ClientResourceError) {
+	lockedIDs, ce := loadClientCandidateIDs(tx, "1 = 1")
+	if ce != nil {
+		return nil, false, ce
+	}
+	if len(lockedIDs) == 0 {
+		return nil, false, nil
+	}
+	if err := lockClientResourceRows(tx, lockedIDs); err != nil {
+		return nil, false, clientDBError("reset all clients lock", err)
+	}
+	clients, ce := loadLockedClientRows(tx, lockedIDs, "id, enable, up, down", "1 = 1")
+	if ce != nil {
+		return nil, false, ce
+	}
+	targetIDs := make([]uint, 0, len(clients))
+	var reenabledIDs []uint
+	auditNeeded := false
+	for _, client := range clients {
+		targetIDs = append(targetIDs, client.Id)
+		if !client.Enable {
+			reenabledIDs = append(reenabledIDs, client.Id)
+			auditNeeded = true
+		}
+	}
+	usageByClient, err := database.LoadClientUsage(tx, targetIDs)
+	if err != nil {
+		return nil, false, clientDBError("reset all clients load usage", err)
+	}
+	for _, client := range clients {
+		if usage, ok := usageByClient[client.Id]; ok {
+			if usage.TotalUp-usage.BaseUp+usage.TotalDown-usage.BaseDown > 0 {
+				auditNeeded = true
+			}
+		} else if client.Up+client.Down > 0 {
+			auditNeeded = true
+		}
+	}
+	var inboundIDs []uint
+	if len(reenabledIDs) > 0 {
+		inboundsByClient, err := loadClientInboundIDs(tx, reenabledIDs)
+		if err != nil {
+			return nil, false, clientDBError("reset all clients load inbounds", err)
+		}
+		for _, ids := range inboundsByClient {
+			inboundIDs = append(inboundIDs, ids...)
+		}
+		if ce := updateClientRowsByID(tx, reenabledIDs, map[string]any{"enable": true}, "reset all clients enable"); ce != nil {
+			return nil, false, ce
+		}
+	}
+	if err := database.ResetClientUsage(tx, targetIDs); err != nil {
+		return nil, false, clientDBError("reset all clients usage", err)
+	}
+	if auditNeeded {
+		changes := []model.Changes{{
+			DateTime: dt,
+			Actor:    "ResetTrafficJob",
+			Key:      "clients",
+			Action:   "reset",
+			Obj:      json.RawMessage(`"all"`),
+		}}
+		if ce := insertClientChanges(tx, changes, "reset all clients audit"); ce != nil {
+			return nil, false, ce
+		}
+	}
+	return normalizeUintList(inboundIDs), auditNeeded, nil
 }
 
 func setConfigIdentity(client *model.Client) error {
