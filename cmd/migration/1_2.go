@@ -119,11 +119,25 @@ func moveJsonToDb(db *gorm.DB) error {
 		return err
 	}
 	configPath := dir + "/" + binFolderPath + "/config.json"
-	if _, err := os.Stat(configPath); errors.Is(err, os.ErrNotExist) {
+	data, err := os.ReadFile(configPath)
+	if errors.Is(err, os.ErrNotExist) {
+		// The next migration step drops inbound_data. Only skip its rebuild
+		// when there is no legacy data to preserve.
+		var exists bool
+		if err := db.Raw(`SELECT EXISTS (SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'inbound_data' COLLATE NOCASE)`).Scan(&exists).Error; err != nil {
+			return errors.New("checking for the legacy inbound table failed")
+		}
+		if exists {
+			var hasData bool
+			if err := db.Raw(`SELECT EXISTS (SELECT 1 FROM main.inbound_data)`).Scan(&hasData).Error; err != nil {
+				return errors.New("checking for legacy inbound data failed")
+			}
+			if hasData {
+				return errors.New("legacy inbound data requires the matching config.json in the executable's bin directory (SUI_BIN_FOLDER). Restore it and retry the SQLite upgrade")
+			}
+		}
 		return nil
 	}
-
-	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return err
 	}
