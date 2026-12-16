@@ -1561,3 +1561,32 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 - 带键绑定依赖现有鉴权提供的用户名可解析到真实用户行；旧会话/Token 对应用户已删除或不存在时拒绝且不伪造操作者。跨操作者同键按既有表唯一索引按 actor 隔离，不承诺阻止不同操作者各自执行重置。
 - 已提交但核心应用失败/未确认时只保留 DB 状态与 pending 版本并明确报错，由现有 `RetryCoreApply`/运维对账补应用；不新增强制后台重试守护、面板 UI 提示或跨进程崩溃恢复协议；不宣称整核重启恢复。`COMMIT_UNCERTAIN` 后未发布 `LastUpdate`/核心，新连接可核对已提交数据与幂等记录，重同键可核对原结果而不重复清零。
 - 旧 `ResetAllClientsTraffic()` 服务方法未改，仍供保留服务调用方沿用原“返回入站、自行更新核心”的合同；API 已切换到事务内登记路径。未改定时任务、全局版本机制、schema、计费消费者、前端 `Clients.vue` 带键批量 `resetUsage`、其它设置删除/调度路径；未测试真实多主机/大容量/现场库/2095/公网。
+
+## 37. 06 手工重置幂等键按路由实际鉴权主体归属与多值头拒绝
+
+### 37.1 起点、写区与原红
+
+- 起点：`7bb97673323500338712868a7bfc6e64d3b5f0de`（干净工作树，分支 `beacon8/sui100k-accounting`，无合并）。仅改 `api/apiService.go` 的 `ResetTraffic`、`api/reset_manual_test.go` 与本文件；未改 `service/reset_manual.go`/其他服务逻辑、权限中间件、路由、版本机制、schema、计费消费者或前端。
+- 原问题：`web/web.go` 在两组路由外层共享会话中间件，而 APIv2 的 `checkToken` 只验证 Token 并写入 `tokenUserKey`；旧 `ResetTraffic` 却先取 `GetLoginUser(c)` 再回退 `tokenUserKey`。因此 `/apiv2/resetTraffic` 同时携带不同用户的合法 Cookie 与 Token 时，带键重置会把幂等记录归到 Cookie 用户名下；`Header.Values("Idempotency-Key")` 多值则直接取 `values[0]`，重复/冲突头被静默接受并执行重置。
+- 真实原红（SQLite，`tmp/reset-manual-logs/red-mixed-auth-multi-header.log`，保留未覆盖）：
+  - `TestResetTrafficManualMixedCredentialsUseRouteActor`：admin 合法会话 Cookie + operator2（用户 id=2）合法 Token 调用 `/apiv2/resetTraffic`，实际写入的 `client_idempotencies` 行 `ActorId=1`（admin），而非 token 主体 `2`；断言失败。此后同键由 admin 调用会被错误重放、由 operator2 调用会再次执行重置。
+  - `TestResetTrafficManualMultipleIdempotencyHeadersRejected`：Token 与面板两组路由上重复同值、冲突不同值及复用既有键的重复 `Idempotency-Key` 多行头都返回 `{"success":true,"msg":"resetTraffic","obj":null}` 并实际执行，而非拒绝零变更。
+  - 其余既有行为与预判一致：同一 admin 的 Cookie/Token 共用主体，跨操作者同键相互隔离，跨动作同键冲突，无键每次独立执行，已提交待补应用错误带明确提示。
+
+### 37.2 生产修复（仅 `api/apiService.go` `ResetTraffic`）
+
+- 路由主体选择：显式带键时若 Gin 上下文存在 `tokenUserKey`（仅 APIv2 `checkToken` 写入的已验证 Token 主体），直接以该上下文字符串为 actor，不再回退 Cookie/登录会话；不存在该上下文键时（登录路由没有 Token 鉴权中间件）只使用 `GetLoginUser(c)` 的已验证会话身份。登录路由上即使携带 Token 请求头也不会被信任；不新增认证方式或权限，成功/失败信封与原中间件访问控制不变。
+- 多值 `Idempotency-Key`：`Header.Values("Idempotency-Key")` 长度大于 1（重复同值或冲突不同值）时在调用服务层前直接返回 `resetTraffic: multiple Idempotency-Key headers are not allowed; provide exactly one`（HTTP 200、`success=false`），不解析请求头、不触碰数据库、不写幂等记录或重置流量。长度 0 保持无键兼容路径；长度 1 的显式空/非法/冲突键仍由既有服务层规则拒绝，不回退无键。
+
+### 37.3 测试、证据与边界
+
+- 扩展 `api/reset_manual_test.go`：
+  - `TestResetTrafficManualMixedCredentialsUseRouteActor`（双库）：admin 合法 Cookie + operator2 合法 Token 在 `/apiv2/resetTraffic` 带键重置，幂等行恰好归属 operator2 且非 admin；随后 admin 同键执行自己的重置（周期/基线按新流量前进）、operator2 同键只重放不重置新流量；面板 `/api/resetTraffic` 带 admin Cookie + operator2 Token 头按 admin 登录身份落库，之后 operator2 同键在 APIv2 执行独立重置，证实登录路由不信任未验证 Token 头。
+  - `TestResetTrafficManualMultipleIdempotencyHeadersRejected`（双库）：Token 与面板路由上重复同值、冲突不同值、重复既有键五类多值请求全部明确失败；流量周期/基线/总量与幂等行数保持请求前状态，已有单键记录未被改写。
+  - 同文件既有 `TestResetTrafficManualAuthKeylessAndIdempotency`、`TestResetTrafficManualCommittedApplyFailureEnvelope` 继续覆盖无键双鉴权兼容、跨操作者/跨动作隔离、非法/空键拒绝、同键重试不再次清零及已提交应用失败信封。
+- 定向验证（`umask 077`、`GOPROXY=off`；私有 PG17 UTF8/C Unix socket 禁 TCP、`fsync/synchronous_commit/full_page_writes=on`，已停止；日志均位于 ignored `tmp/reset-manual-logs/`）：
+  - 原红 `env -u SUI_TEST_PG_DSN go test ./api -run '^TestResetTrafficManual(MixedCredentialsUseRouteActor|MultipleIdempotencyHeadersRejected)$'` 失败如上（`red-mixed-auth-multi-header.log`）。
+  - 修复后定向 SQLite：`env -u SUI_TEST_PG_DSN go test -race ./api -run '^TestResetTrafficManual' -count=1 -v` 全部 PASS，`ok api 3.627s`（`final-mixed-api-no-pg.log`；PG 场景显式 SKIP）。
+  - 私有 PG17 + SQLite race：`SUI_TEST_PG_DSN=... go test -race ./api -run '^TestResetTrafficManual' -count=1 -v` 全部 PASS，`ok api 6.542s`（`final-mixed-api-pg.log`），涵盖混合凭据落库主体、跨人重放、跨动作、非法/无键、多值头拒绝与同键重试不重清零。
+  - `go build ./...`、`git diff --check` rc=0（`final-mixed-build.log`、`final-mixed-diff-check.log`）；私有 PG17 已停止（`final-mixed-pg-stop.log`）。
+- 边界：本单只修正手工 `ResetTraffic` 路由主体与多值头；未改变服务层幂等键规则、其它接口的路由/鉴权、全局版本、调度、schema 或前端；多值头仅按 `Header.Values` 多条目拒绝（单条内逗号仍是单个原样值按既有键规则处理）；未跑整包、容量、现场库、2095、VM 或公网。
