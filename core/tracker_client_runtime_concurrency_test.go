@@ -50,6 +50,18 @@ func TestClientRuntimeSnapshotRaceWithGetStatsCycles(t *testing.T) {
 	c99 := tracker.loadOrCreateIdentityCounterLocked(identityKey{ClientID: 99, Name: "bob"})
 	tracker.access.Unlock()
 
+	// Establish one normal empty cycle before the concurrent readers start so
+	// the activity projection is observed (not a partially-written first
+	// period). Pre-cycle large-integer behavior remains covered separately.
+	initial := tracker.GetStats()
+	if len(*initial) != 0 {
+		t.Fatalf("initial normal cycle rows=%d, want 0", len(*initial))
+	}
+	initialSnap := tracker.ClientRuntimeSummarySnapshot([]uint64{42, 99})
+	if !initialSnap.ActivityKnown || len(initialSnap.Clients) != 2 || initialSnap.Clients[0].Online || initialSnap.Clients[1].Online {
+		t.Fatalf("initial empty projection activityKnown=%v online=%v,%v", initialSnap.ActivityKnown, initialSnap.Clients[0].Online, initialSnap.Clients[1].Online)
+	}
+
 	const cycles = 400
 	const reads = 5000
 	ids := []uint64{42, 99}

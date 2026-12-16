@@ -52,7 +52,7 @@ func crpStartVlessClient(t *testing.T, serverPort int, uuid string) string {
 	}`, socksPort, serverPort, uuid)
 	client := core.NewCore()
 	if err := client.Start([]byte(config)); err != nil {
-		t.Fatalf("start vless client: %v", err)
+		t.Fatal("start vless client failed")
 	}
 	t.Cleanup(func() { _ = client.Stop() })
 	return fmt.Sprintf("127.0.0.1:%d", socksPort)
@@ -86,23 +86,33 @@ func crpWaitClientSessions(t *testing.T, tracker *core.SessionTracker, id uint64
 	t.Fatalf("client %d sessions = %d, want %d", id, got, want)
 }
 
-func crpDrainUntilEmpty(t *testing.T, tracker *core.SessionTracker) *[]model.Stats {
+func crpWaitStableCumulative(t *testing.T, tracker *core.SessionTracker, id uint64, wantUp, wantDown int64) core.ClientRuntime {
 	t.Helper()
-	for i := 0; i < 6; i++ {
-		drained := tracker.GetStats()
-		empty := true
-		for _, row := range *drained {
-			if row.Resource == "user" {
-				empty = false
-				break
+	deadline := time.Now().Add(3 * time.Second)
+	var lastUp, lastDown int64
+	for time.Now().Before(deadline) {
+		snap := tracker.ClientRuntimeSummarySnapshot([]uint64{id})
+		if len(snap.Clients) == 1 && snap.Clients[0].ClientID == id {
+			lastUp, lastDown = snap.Clients[0].Up, snap.Clients[0].Down
+			if lastUp == wantUp && lastDown == wantDown {
+				return snap.Clients[0]
 			}
 		}
-		if empty {
-			return drained
-		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("legacy traffic cycle did not become empty")
-	return nil
+	t.Fatalf("stable cumulative id=%d up=%d down=%d, want %d/%d", id, lastUp, lastDown, wantUp, wantDown)
+	return core.ClientRuntime{}
+}
+
+func crpAssertClientSessionsStable(t *testing.T, tracker *core.SessionTracker, id uint64) {
+	t.Helper()
+	page := tracker.ClientSessions(id, 0, 10)
+	if page.Total != 1 || len(page.Sessions) != 1 {
+		t.Fatalf("client sessions id=%d total=%d listed=%d, want 1", id, page.Total, len(page.Sessions))
+	}
+	if page.Sessions[0].ClientID != id {
+		t.Fatalf("session clientID match=%v expected=%d", page.Sessions[0].ClientID == id, id)
+	}
 }
 
 func crpUserStats(stats []model.Stats, tag string) (up, down int64, rows int) {
@@ -205,7 +215,7 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 		loadAndPublish()
 		serverPort := sessionIndexFreePort(t)
 		if err := server.Start([]byte(crpVlessServerConfig(serverPort, "crp-alice", uuid))); err != nil {
-			t.Fatalf("start vless server: %v", err)
+			t.Fatal("start vless server failed")
 		}
 		tracker := server.GetInstance().SessionTracker()
 
@@ -224,7 +234,12 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 
 		echoThroughProxy(t, conn, "warm")
 		crpWaitClientSessions(t, tracker, uint64(alice.Id), 1)
-		_ = tracker.GetStats()
+		crpAssertClientSessionsStable(t, tracker, uint64(alice.Id))
+		crpWaitStableCumulative(t, tracker, uint64(alice.Id), 4, 4)
+		warmStats := tracker.GetStats()
+		if up, down, rows := crpUserStats(*warmStats, "crp-alice"); up != 4 || down != 4 || rows != 2 {
+			t.Fatalf("warm stats up=%d down=%d rows=%d, want 4/4 exact", up, down, rows)
+		}
 
 		svc := &ClientResourceService{}
 		for i := 0; i < 3; i++ {
@@ -252,16 +267,21 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 			}
 		}
 
-		// Idle live connection remains online after a normal empty period.
-		_ = crpDrainUntilEmpty(t, tracker)
+		// One strict empty period while the connection stays idle: online is
+		// still proven by the live connection, never by chasing zero.
+		emptyWarm := tracker.GetStats()
+		if len(*emptyWarm) != 0 {
+			t.Fatalf("warm empty cycle rows=%d, want 0", len(*emptyWarm))
+		}
 		rt, _, _ := crpFindPageRuntime(t, svc, alice.Id)
 		if rt == nil || !rt.Online || rt.Connections != 1 || rt.IPs != 1 {
 			t.Fatalf("idle live runtime %s", crpRuntimeFields(rt))
 		}
 
-		// Repeated polls must not consume bytes: the exact payload is drained by
-		// the legacy GetStats consumer after the stream closes.
+		// Repeated polls must not consume bytes: stable-id cumulative must show
+		// 4+6 before disconnect, then legacy GetStats drains exactly 6/6.
 		echoThroughProxy(t, conn, "abcdef")
+		crpWaitStableCumulative(t, tracker, uint64(alice.Id), 10, 10)
 		for i := 0; i < 3; i++ {
 			if rt, _, _ := crpFindPageRuntime(t, svc, alice.Id); rt == nil || !rt.Online {
 				t.Fatalf("poll %d before close %s", i, crpRuntimeFields(rt))
@@ -280,7 +300,10 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 		}
 		empty := tracker.GetStats()
 		if up, down, rows := crpUserStats(*empty, "crp-alice"); up != 0 || down != 0 || rows != 0 {
-			t.Fatalf("second stats cycle not empty: up %d down %d rows %d", up, down, rows)
+			t.Fatalf("second stats cycle up=%d down=%d rows=%d", up, down, rows)
+		}
+		if len(*empty) != 0 {
+			t.Fatalf("second stats cycle rows=%d, want 0", len(*empty))
 		}
 		rt, _, _ = crpFindPageRuntime(t, svc, alice.Id)
 		if rt == nil || rt.Online || rt.Connections != 0 || rt.IPs != 0 {
@@ -313,11 +336,13 @@ func TestClientRuntimePageRealVLESSStableViewDualBackend(t *testing.T) {
 		conn2 := sessionIndexSocksConn(t, socksAddr, "u", "p", echo)
 		echoThroughProxy(t, conn2, "old-id")
 		crpWaitClientSessions(t, tracker, uint64(alice.Id), 1)
+		crpAssertClientSessionsStable(t, tracker, uint64(alice.Id))
+		crpWaitStableCumulative(t, tracker, uint64(alice.Id), 16, 16)
 		_ = conn2.Close()
 		crpWaitClientSessions(t, tracker, uint64(alice.Id), 0)
 		oldActive := tracker.GetStats()
-		if up, _, _ := crpUserStats(*oldActive, "crp-alice"); up == 0 {
-			t.Fatalf("old id traffic not drained up=%d", up)
+		if up, down, rows := crpUserStats(*oldActive, "crp-alice"); up != 6 || down != 6 || rows != 2 {
+			t.Fatalf("old id stats up=%d down=%d rows=%d, want 6/6 exact", up, down, rows)
 		}
 		oldID := alice.Id
 		if err := db.Delete(&model.Client{}, alice.Id).Error; err != nil {
