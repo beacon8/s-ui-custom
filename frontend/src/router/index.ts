@@ -64,6 +64,7 @@ const routes = [
       {
         path: '/dns',
         name: 'pages.dns',
+        meta: { boundedBootstrap: true },
         component: () => import('@/views/Dns.vue'),
       },
       {
@@ -191,7 +192,7 @@ router.beforeEach((to) => {
     // Login redirect and direct `/` reuse the bounded clients/bootstrap poll
     // and the bounded onlineSummary poll; never the full api/load poll.
     startDataInterval('home')
-  } else if (path === '/clients' || path === '/admins' || path === '/settings' || path === '/tls' || path === '/basics') {
+  } else if (to.meta.boundedBootstrap === true || path === '/clients' || path === '/admins' || path === '/settings' || path === '/tls' || path === '/basics') {
     // These pages own their data APIs (users/tokens/changes, settings,
     // subscriptions and backups). They only need the shared bounded bootstrap.
     startDataInterval('bootstrap')
