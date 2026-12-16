@@ -523,3 +523,60 @@ func RetryCoreApply() (CoreApplyResult, error)
 - **支持**：现有状态结构内重复意图、不同 ID/tag、旧无 `parts`/旧多段任务、删除 token、覆盖点前后同动作、混合失败、真实新 reload/restart 的多轮压缩有界化；原 round7 真实 TCP/smux 行为不回退。
 - **上界性质**：不是常量上界；当一次或多次待办涉及大量不同实体 ID/tag 时，pending 段数/序列化大小仍随这些**必要待办实体/意图数**增长。相同意图重复提交不再增长 pending 段或 pending 字节；完整 state 字节还包含既有有界 `Outcomes`（最多 128 条）与最多 32 个后续未压缩任务。
 - **未测/未改**：非 VLESS 协议、06B 停核/结算、09 定向连接/IP/限速、API 最终接线、真实 UDP 回环、50k/100k 持续并发/P99 不变；未做跨进程 long-running 内存/磁盘 P95 压测，所有规模外真实协议验证仍为本机回环小样。没有持久化新表、依赖或另一套动作日志。
+
+---
+
+# 第九轮：普通 oldTag 保护标记的去重共享与临时分配有界
+
+## 起点、提交与证据顺序
+
+- 起点：`6c73c176fe432b897fc6ed57cc875e9e902b4531`（干净，未合并任何 SHA，未追随 integration）。写区仅 `service/core_apply.go` 压缩窄区、新增 `service/core_apply_round9_test.go`、`docs/100k-apply.md`；未改第七/八轮或其他既有测试。
+- 分项提交：
+  - `16a11f9ff15ca969899e42f58e1a2ba75130bde9` `test(core-apply): measure legacy removal guard compaction allocations`（先提交语义/前缀/真实 DB 测试与基准、序列化大小测量；未改压缩实现）
+  - `30bdfe20bd75ac36842b20ef4ba94a5e5f77860c` `fix(core-apply): share removal guards and attach once per version`（共享保护切片、按版本只附着一次，并补全 upsert/restart 前移后确实需要 guard 的覆盖）
+  - 本文件所在文档提交。
+
+## 可达性与测量结论
+
+- **生产提交路径**：当前 `ConfigService.Save` 的 inbound 编辑每次只处理一个 inbound，例如 `addInboundUpsert(inbound.Id, oldTag)` 只产生 1 个 oldTag + 1 个 upsert ID；import 走 `ReloadConfig`，`UpdateInboundsUsers` 走 inbound IDs 而无 removals；普通单次生产 Save 不会形成大量 oldTag 与大量 upsert/restart 的大型单任务乘积。
+- **旧布局/直接入口可达性**：但旧版（无 `Parts` 的合并 pending 任务）可因多轮历史保存合并成一个 `Req` 同时带多 oldTag 与多 upsert/restart ID；round7 旧多段持久态、round8 压缩后再压缩（含把 guard 完整列表重新作为 canonical 字段再压缩），以及直接 `RunCoreApplyTx`/批处理调用传入多列表 ID/tag，都让“同一 part 内 tags × upsert/restart IDs”真实可达。本轮按旧布局和直接入口也要安全有界处理，未以“生产单次 Save 碰不到”为由忽略。
+- **修复前基准（`tmp/05-apply/round9_bench_before.log`，commit `6c73c17` 代码，`-benchmem -benchtime=100x`，小样递增三档）**：
+  - tags8/upserts8/restarts8：`19,440 B/op`，`88 allocs/op`
+  - tags32/upserts32/restarts32：`204,619 B/op`，`206 allocs/op`（规模 4 倍、B/op 约 10.5 倍 => 乘积临时分配）
+  - tags64/upserts64/restarts64：`784,376 B/op`，`310 allocs/op`（规模再 2 倍、B/op 约 3.8 倍）
+  - 对照落盘大小（`round9_tests_before.log`，持久化序列化仅含 pending 任务）：三档 `pendingBytes=724/1968/3632`、整态 `stateBytes=1950/3194/4858`；证明膨胀来自压缩过程中的每 tag 复制完整切片与 normalize 前逐 tag 追加完整 ID 列表，不是落盘协议本身。
+- **修复后基准（`tmp/05-apply/round9_bench_after.log`，commit `30bdfe2`，同档小样 `-benchmem -benchtime=500x`）**：
+  - tags8/upserts8/restarts8：`8,931 B/op`，`61 allocs/op`（约降 2.2×）
+  - tags32/upserts32/restarts32：`49,080 B/op`，`131 allocs/op`（约降 4.2×）
+  - tags64/upserts64/restarts64：`93,112 B/op`，`142 allocs/op`（约降 8.4×；32→64 呈约 1.9× 线性，不再随乘积平方增长）
+  - 同档 `pendingBytes=724/1968/3632`、`stateBytes=1950/3194/4858` 保持相同线性落盘大小；综合测试中 `pendingBytes` 因不再保留已被新版本覆盖的旧 guard 重复 ID 而小幅下降（synthetic 1308→1288，real DB 754→750），语义字段不变。
+
+## 最小修复设计
+
+- **保护标记共享而非每 tag 复制**：`compactCoreApplyParts` 对同一 part 的普通 oldTag 不再 `append([]uint(nil), req.InboundUpsertIDs...)` 逐 tag 复制；guard 直接引用该 part 归一化后的 `req.InboundUpsertIDs`/`RestartInboundIDs` 切片，同 part 多 tag 共享同一底层数组（O(T) 个 map 头 + 既有 O(N) 字段，额外分配与 T×N 脱钩）。
+- **按版本仅附着一次且不重复存储**：重建 parts 时先写入 canonical 最新 `InboundUpsertIDs` 与 `RestartInboundIDs`（将 restart 映射移到 removal 循环之前），再处理 removals；每 `removeVersion` 只检查/附着一次 guard，且仅当该 part 尚无任何真实 upsert/restart 标记时才附着 guard 的完整切片（保留全部真实 ID，不截断、不造假 ID），否则已有真实标记即可阻止旧格式归一化把普通 removal 误升级为显式删除。guard 仅防止 `normalizePendingTaskRequest` 误分类，实际意图始终由 canonical 映射承载；被新版本覆盖的旧 ID 不再因 guard 复制留在旧 part。
+- **前缀过滤与重启安全**：guard 版本等于所属 removal 原版本；若旧 part 被 snapshot receipt 前缀覆盖则整段（含 guard）过滤，不会借 guard 重放已覆盖的 restart/upsert。若同一 restart/upsert 的真实最新版本在覆盖点之后，该版本另有 canonical part 保留，行为与原有“按最新必要版本执行一次”一致；普通 oldTag 不会升级为显式删除，显式交叉删除 token 保持最大意图 token。未改 `lifecycleMu`/锁顺序、未引入新表/依赖/另一套动作日志、未改旧任务兼容协议。
+
+## 新增测试（SQLite 与私有 PG17 Unix socket 禁 TCP，真实注册/保存/重开）
+
+- `TestCoreApplyRound9CompactionGuardSemantics`：旧无 `Parts` 大单任务（8 oldTag、8 upsert、4 restart）跨 65 次提交与两轮压缩，含 upsert/restart 子集前移到新版本、oldTag0 与显式 delete 交叉、旧显式 delete tag；验证所有 oldTag 保留在 removals 且普通 oldTag 不升级 delete、显式 token 正确、所有 upsert/restart 保留；快照前缀覆盖 v1/v42/v43/全量时旧动作不泄漏，guard 不重放已覆盖 restart，未被覆盖的新 upsert/restart/identity 保留；`pending=1, parts=6`，落盘有界。
+- `TestCoreApplyRound9CompactionGuardAttachedWhenUpsertsMoveForward`：oldTag removals 与 upsert/restart 同处 v1，随后全部 upsert/restart 前移到 v2，v1 part 仅剩普通 removals => 确实触发 guard 附着；验证归一化后 oldTag 不被升级 delete、全部 ID 保留；覆盖 v1 时旧 removal/guard 整段过滤、v2 新意图保留；覆盖 v2 时均清空。
+- `TestCoreApplyRound9CompactionSerializedBound`：tags/upserts/restarts 三档 8/32/64 记录 parts/pendingBytes/stateBytes（724/1968/3632、1950/3194/4858），确认落盘随不同意图线性而非乘积。
+- `TestCoreApplyRound9GuardRealDBSaveReopen`：真实 SQLite 与 PG17 通过 `RunCoreApplyTx` 注册含多 oldTag、多 upsert/restart、交叉显式删除的首任务与后续子集前移，再提交 63 个 identity 触发两轮压缩；从 DB JSON 重新加载（重开状态）验证 pending=1、parts=3、所有语义字段与 token 保存前后一致；版本前缀过滤掉已覆盖 oldTag/delete、保留前移 upsert 子集与 restart 子集；证明普通 oldTag 未升级 delete。
+- `BenchmarkCoreApplyRound9LegacyGuardCompaction`：三档递增基准测量 B/op 与 allocs/op。
+- 原有 round7/round8 及其他既有测试未修改断言并保持通过。
+
+## 验证命令、日志与结果
+
+- 日志（`tmp/05-apply/`，不提交，原始日志保留）：
+  - `round9_tests_before.log`（修前 SQLite 语义/落盘大小基线；修复前所有测试通过）
+  - `round9_bench_before.log`、`round9_bench_after.log`（修前/修后三档基准 B/op、allocs/op）
+  - `round9_tests_after.log`（修后 SQLite+私有 PG17 双库 round9 全通过）
+  - `round9_race_dual.log`（定向 round7/round8/round9 + 既有 VLESS TCP/smux 生产 lifecycle 接缝双库 `-race`：19 项顶层 PASS、26 子测试 PASS、13 个 postgres 子测试 PASS、0 DATA RACE）
+  - `round9_build.log`、`round9_vet.log`、`round9_gofmt.txt`、`round9_diff_check.txt`
+- 结果：定向双库 `-race` PASS；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。按任务要求只跑定向 round7/8/9 与受影响 TCP/smux 接缝，未跑全矩阵。验证用私有 PG17 Unix socket（077、禁 TCP）由本轮创建并在结束后停止；临时 SQLite 均在测试 TempDir。
+
+## 范围边界与未测
+
+- **上界**：guard 共享后压缩临时分配不再随 oldTag 数 × upsert/restart ID 数平方增长；仍随输入不同 oldTag 数、ID 数、版本桶数线性，持久化状态上界沿用轮次八“不同原子意图数/版本桶”结论。旧布局 part 在“全部配对 upsert/restart 已前移到新版本”时会在旧版本 part 保留一份共享 guard 的完整真实 ID 列表用于阻止误升级删除，这是原旧版本意图的线性留存而非每 tag 复制，且被前缀覆盖时整段过滤。
+- **未测/未改**：未做大规模真实 100k 并发/P99 压测（基准仅小样 8/32/64 档有界测量）；非 VLESS 协议、06B/09/API、真实 UDP 与全仓集成不变；未改持久化 schema/DTO/依赖；未验证旧 state 文件跨操作系统二进制迁移，只按同 schema JSON 重启重开与旧多段/无 Parts 兼容路径验证。
