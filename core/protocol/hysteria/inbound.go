@@ -111,7 +111,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 }
 
 func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	if !h.sessions.Allowed(source.String()) {
+	carrier := quicgrace.CarrierFromConn(conn)
+	if carrier == nil && !h.sessions.Allowed(source.String()) {
 		usersession.Reject(conn, onClose)
 		return
 	}
@@ -131,7 +132,18 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 		userName := principal.Name
 		if userName != "" || principal.ClientID != 0 {
 			metadata.User = userName
-			h.sessions.TrackIdentity(principal, source.String(), h.quic.Closer(source.String()))
+			if carrier != nil {
+				if _, ok := carrier.EnsureTracked(h.sessions, principal); !ok {
+					// The exact QUIC connection carrier was revoked/closed; a
+					// late stream must not re-register or fall back to address.
+					usersession.Reject(conn, onClose)
+					return
+				}
+			} else {
+				// Legacy path: UDP packet conns and inner listener configs that
+				// lack ConnContext keep the original source-based behavior.
+				h.sessions.TrackIdentity(principal, source.String(), h.quic.Closer(source.String()))
+			}
 			h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 		} else {
 			h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
