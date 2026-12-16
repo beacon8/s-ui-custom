@@ -383,6 +383,7 @@ import UrlTestTarget from '@/components/UrlTestTarget.vue'
 import { useUrlTestTarget } from '@/composables/useUrlTestTarget'
 import { parseBatchOutboundSearch } from '@/utils/outboundSearch'
 import outboundApi, { type OutboundListRow } from '@/outbounds/api'
+import { saveOutbound } from '@/outbounds/save'
 import { useOutboundPage } from '@/outbounds/useOutboundPage'
 
 // What api/checkOutbound answers with.
@@ -761,9 +762,10 @@ const stats = ref({
 })
 
 const delOutbound = async (tag: string) => {
-  const ok = await Data().save('outbounds', 'del', tag)
+  const ok = await saveOutbound('del', tag)
   if (ok) {
-    // Save answers with the legacy full collection; keep only bounded page rows.
+    // The bounded acknowledgement carries no rows; refresh only this page and
+    // its online markers.
     clearConfigCache()
     dropSelected(tag)
     await refreshPage()
