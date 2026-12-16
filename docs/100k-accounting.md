@@ -1449,3 +1449,70 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 
 - 本单确保“到期边界核验+本轮重置+推进下次触发时间”在一个数据库事务提交；核心入站用户刷新仍在提交后执行（不把核心内存纳入 DB 事务），已提交但核心更新失败或进程在提交后退出时，DB 重置与未来边界已落库不会重做，但核心旧用户列表的持久对账/恢复仍待后续接线（日志 `logger.Error ... core reconciliation required` 为观测点，不改核心重启/05）。`COMMIT_UNCERTAIN` 只返回错误不更新核心/`LastUpdate`，由后续核验处理。
 - `globalReset` 调度变更、停用、下次时间写均与 tick 经 DB 锁/事务互斥；未改 `ResetSettings` 等其他设置删除路径的并发语义，重置设置与定时 tick 同时发生不在本轮保证范围。SQLite 依赖 `_txlock=immediate`，无 advisory/行级等待证据；PG advisory 等待证据仅小样。未测试真实跨机多进程、长时间调度边界漂移、整包/容量/现场/面板/VM，未修改任何生产消费者或新表。
+
+## 34. 06 定时全局重置的核心应用登记、失败恢复与 ResetSettings 互斥
+
+### 34.1 起点、写区与原红
+
+- 起点：`e46e51870b9d803dd6bec81d3db80aca0af0f992`（干净工作树，分支 `beacon8/sui100k-accounting`，无合并）。仅改 `service/client.go` 定时重置路径、`service/setting.go` 调度互斥与 `ResetSettings`、`cronjob/resetTrafficJob.go`、`service/reset_schedule_transaction_test.go`、`cronjob/reset_traffic_job_test.go`、本文件；未新增表、未改全局 `RegisterCoreApplyTx`/`PublishCoreApply`/重试版本机制、未切计费消费者、未全量重启或触碰历史归属/结算文件。
+- 原红 `tmp/06d-logs/red-reset-settings-lock.log`（PG17）：外部事务锁住客户行使定时 tick 持有调度 advisory lock 并阻塞在客户锁时，并发 `SettingService.ResetSettings()` 绕过了调度互斥锁直接删除 settings（观察不到 advisory waiter，提前完成）；按任务要求实测确认冲突后才在该入口补同一互斥。
+
+### 34.2 生产修复
+
+- `service/client.go` `RunScheduledGlobalReset` 到期分支：在同一重置事务内、写完全局边界后最后一笔数据库操作调用现有 `RegisterCoreApplyTx(tx, CoreApplyRequest{InboundIDs: inboundIDs})`（仅当有真实被重新启用的入站受影响时登记），随后通过 `clientCommitResourceTxOutcome` 提交。登记失败/事务回滚时客户、usage、审计、`LastUpdate`、`globalResetLast` 全部撤销；提交回报丢失返回 `COMMIT_UNCERTAIN` 且不返回已登记 handle/不发布核心；确认提交成功后才发布 `LastUpdate` 并调用现有 `PublishCoreApply(handle)`，结果随 `ScheduledGlobalResetResult.CoreApply/CoreApplyResult` 返回。`db.Transaction`/旧手工 `ResetAllClientsTraffic()` 与 API 手工路径保持原语义（仍由调用方执行 `UpdateInboundsUsers`），未在事务内做慢运行时操作。
+- `cronjob/resetTrafficJob.go`：删除提交后再次调用 `UpdateInboundsUsers` 的双执行路径；`run()` 仅检查已发布结果：`CoreApplyResult.State=="failed"` 时记录 `core apply failed; RetryCoreApply reconciliation required` 并返回错误，pending 记录可重试告警，随后按既有日志记录成功重置；待恢复的版本保留在既有 `coreApplyState` 的设置行中，由现有 `RetryCoreApply` 补应用，不重复执行重置或重新登记新版本。
+- `service/setting.go`：`ResetSettings` 改为事务内先取得与定时 tick/调度保存相同的全局重置调度锁（PG advisory，SQLite immediate），再删除设置但保留 `version`/`coreApplyState`，避免并发删除绕过调度互斥。
+
+### 34.3 测试与定向验证
+
+- `service/reset_schedule_transaction_test.go` 更新/新增：
+  - 语义双库场景 `core_apply_registration_failure_rolls_back`：coreApplyState 写入故障使整个重置事务回滚（客户/usage/审计/边界/`LastUpdate` 不变），移除故障后重试一次成功，登记一个含真实 InboundIDs 的 pending core apply 版本，后续 tick 不再重复。
+  - `TestScheduledGlobalResetConcurrentPostgres` 新增 `reset_settings_waits_for_tick`：PG 实测 `ResetSettings` 阻塞在 tick 持有的 advisory lock（观察 `pg_stat_activity` 唯一 blocker），tick 提交保留 pending core apply 后 ResetSettings 才清理 globalReset/globalResetLast；原红转绿。
+  - 新增 `TestScheduledGlobalResetCoreApplyRecoveryBothBackends`（SQLite/PostgreSQL，真实 `setupProductionApplyCore` 启动核心与真实 VLESS 入站）：
+    - `apply_failure_then_retry`：用现有 `coreApplyApplyHook` 使首次发布失败，确认结果 `failed`、重置/边界/审计/`LastUpdate` 已提交且 pending 版本保留；下一 tick 只 waiting 不重登记/不增版本；写入新流量后清除故障，`RetryCoreApply` 将同一 pending 版本应用为 `applied`，总计/基线/周期/审计保持仅一次、新流量不丢。
+    - `lost_commit_ack_pending_retry`：真实 `tx.Commit` 成功后注入 sentinel 返回 `COMMIT_UNCERTAIN`、无返回 handle/入站/不发布 `LastUpdate`；只读新连接核实已提交客户/usage/审计/未来边界与 pending core apply 版本；新流量后 `RetryCoreApply` 只补应用 pending 版本，不重复重置且不清新流量。
+- `cronjob/reset_traffic_job_test.go`：设置写失败原红转绿测试保持；核心登记失败测试改为验证登记故障整笔回滚后重试一次、pending core apply 保留、重启/后续 tick 不重复、新流量保留。
+- 最终定向（`umask 077`，`GOPROXY=off`，预核非空 `SUI_TEST_PG_DSN` 不回显，PG17 UTF8/C 私有 socket 禁 TCP 三项持久性全开）：
+  - `go test -race -count=1 -v ./service -run '^(TestScheduledGlobalReset(SemanticsDualBackend|ConcurrentPostgres|CoreApplyRecoveryBothBackends)|TestResetAllClientsTraffic(ReturnsReenabledInbounds|SemanticsDualBackend|GuardsDualBackend)|TestSave(ClearsArmedResetOnScheduleChange|RejectsInvalidGlobalReset|RejectsProtectedSettings)|TestResetSettingsKeepsBookkeepingRows)$' -shuffle=589 -timeout 300s` → 全部 PASS（`final-core-reset-service.log`）。
+  - `go test -race -count=1 -v ./cronjob -run '^(TestResetTrafficJob.*|TestCronJob.*)$' -timeout 120s` → 全部 PASS（`final-core-reset-cronjob.log`）。
+  - 无 PG 负对照：`env -u SUI_TEST_PG_DSN go test -race -count=1 -v ./service -run '^(TestScheduledGlobalReset(SemanticsDualBackend|ConcurrentPostgres)|TestScheduledGlobalResetCoreApplyRecoveryBothBackends)$' -timeout 180s` → SQLite 实际通过、PostgreSQL 场景显式 skip/SKIP，无失败（`final-core-reset-no-pg.log`）。
+  - `go build ./...`、`git diff --check` rc=0（`final-core-reset-build.log`、`final-core-reset-diff-check.log`）；私有 PG17 已停止（`final-core-reset-pg-stop.log`）；原 9745960/e46e518 历史红绿日志均保留。
+
+### 34.4 边界与未完成
+
+- 核心应用登记与重置、边界推进同事务：登记故障会回滚整轮重置；发布/应用失败不回滚已提交 DB 重置与未来边界，pending 版本由现有 `RetryCoreApply`/核心重启路径补应用（本单不新增强制恢复调度或新表），需后续把 retry 调度与 05 对账接线明确纳入运维/启动路径；不宣称已实现自动跨进程恢复调度或面板 UI 对账。
+- `cronjob` 的失败/pending 通过日志和 `run()` 错误可观测；`Run()` 仍不向上层返回错误（保留旧 cronjob 接口）。提交丢确认时 DB reset/next/pending core apply 已提交但服务返回 `COMMIT_UNCERTAIN` 且不发布 `LastUpdate`，面板 `LastUpdate` 可能需后续核对。
+- 手工 `ResetAllClientsTraffic()` API 仍走原返回入站 + `UpdateInboundsUsers` 语义，不改为同事务登记；`ResetSettings` 仅补调度锁互斥，其他设置并发删除语义未扩大。SQLite 依赖 immediate 写锁，无 advisory 等待证据；未跑整包/容量/面板/VM/外网/真实多主机，私有 PG 仅小样。
+
+## 35. 06 定时重置核心应用版本对账、失败恢复与 ResetSettings 并发锁
+
+### 35.1 起点、写区与原红
+
+- 起点：`e46e51870b9d803dd6bec81d3db80aca0af0f992`（干净工作树，分支 `beacon8/sui100k-accounting`，无合并）。仅改 78-accounting 写区内的 `service/client.go` 定时重置路径、`service/setting.go` 调度互斥与 `ResetSettings`、`cronjob/resetTrafficJob.go`、`service/reset_schedule_transaction_test.go`、`cronjob/reset_traffic_job_test.go`、本文件；未新增表、未改现有 `RegisterCoreApplyTx`/`PublishCoreApply`/`RetryCoreApply` 版本机制及计费消费者、未全量重启核心或触碰结算/历史归属文件。
+- 原红 `tmp/06d-logs/red-reset-settings-lock.log`（PG17）：持有调度 advisory lock 的定时 tick 正值事务中并被客户行锁暂停时，并发 `ResetSettings()` 直接删除 settings（观察不到 advisory 等待者），确实绕过调度互斥；按“实测有冲突只在该入口补同一互斥”在 `ResetSettings` 补事务与同一调度锁，转绿 `green-reset-settings-lock.log`。
+
+### 35.2 生产修复
+
+- 定时重置事务内核登记（`service/client.go`）：`RunScheduledGlobalReset` 到期分支在写入客户/usage/审计/`globalResetLast` 后，若有真实被重新启用的受影响入站，调用现有 `RegisterCoreApplyTx(tx, CoreApplyRequest{InboundIDs: inboundIDs})` 作为提交前最后一笔 DB 操作，随后经 `clientCommitResourceTxOutcome` 提交；登记失败、验证失败或设置/重置失败一起整笔回滚（不产生客户变更、审计、`LastUpdate`、未来边界或核心版本）。确认 Commit 成功后才按原有条件发布 `LastUpdate` 并调用现有 `PublishCoreApply(handle)`；`ScheduledGlobalResetResult` 返回 `CoreApply` handle 与 `CoreApplyResult`。提交回报丢失（真实 Commit 后返回 `COMMIT_UNCERTAIN`）不返回入站/handle、不发布 `LastUpdate`、不发布核心，已提交的 pending 版本留待 `RetryCoreApply` 核对补应用。
+- 去除双执行（`cronjob/resetTrafficJob.go`）：不再在提交后调用 `UpdateInboundsUsers`；`run()` 只读取服务层返回的 `CoreApplyResult`：`failed` 时记录 `reset committed; core apply failed; RetryCoreApply reconciliation required` 并返回错误，`pending` 时记录需 `RetryCoreApply` 的告警，成功则保持原日志/时间推进语义。手工 `ResetAllClientsTraffic()` + API `UpdateInboundsUsers` 原语义未改；不在事务内做慢运行时变更。
+- `ResetSettings`（`service/setting.go`）：改为事务内先取得与定时 tick/调度保存相同的 DB 调度锁（PG advisory/SQLite immediate），再删除除 `version`/`coreApplyState` 外的设置行，避免并发删除绕过互斥并保留 core apply 版本状态。
+
+### 35.3 测试与验证
+
+- `service/reset_schedule_transaction_test.go`：原 `core_update_failure_no_duplicate` 场景更新为 `core_apply_registration_failure_rolls_back`（双库）：对 `coreApplyState` 写入注入故障使整笔定时重置事务回滚（客户/usage/审计/边界/`LastUpdate` 不变），故障解除后重试一次成功并登记一个含真实入站 ID 的 pending core apply 版本，后续 tick 不重复登记/重置。
+- `TestScheduledGlobalResetConcurrentPostgres` 增加 `reset_settings_waits_for_tick`：外部客户行锁使 tick 持有调度 advisory lock 并阻塞，并发 `ResetSettings` 经 `pg_stat_activity` 观察确实阻塞在该 holder 的 advisory lock 上；释放后 tick 提交保留 pending core apply，`ResetSettings` 随后清除 globalReset/globalResetLast 并保留 `coreApplyState`，重置周期仍恰一次。
+- 新增 `TestScheduledGlobalResetCoreApplyRecoveryBothBackends`（SQLite/PG，复用真实 `setupProductionApplyCore` 与真实 VLESS 入站）：
+  - `apply_failure_then_retry`：通过既有 `coreApplyApplyHook` 使首次发布失败，确认 DB 重置/边界/审计/`LastUpdate` 已提交且结果为 `failed`、待处理版本保留；下一 tick 仅等待不重登记/不新增版本；写入新流量、解除故障后 `RetryCoreApply` 只把同一 pending 版本补应用为 `applied`，usage/审计保持一次且新流量未被二次清零。
+  - `lost_commit_ack_pending_retry`：真实 `tx.Commit` 成功后注入 sentinel 返回 `COMMIT_UNCERTAIN`、无入站/不发布 `LastUpdate`/不发布核心；只读新连接核实客户、usage、审计、未来边界及 pending core apply 版本已落库；新流量不被清零，`RetryCoreApply` 仅补应用该版本一次，不重复重置。
+- `cronjob/reset_traffic_job_test.go`：核心登记失败测试更新为整笔回滚、重试一次、pending core apply 保留、重启 tick 不重复及新流量保留；设置写失败原红测试继续通过。
+- 最终定向（`umask 077`、`GOPROXY=off`、预核非空 `SUI_TEST_PG_DSN` 不回显、PG17 UTF8/C 私有 socket 禁 TCP 三持久性全开；不跑整包/容量/现场/面板/VM/外网）：
+  - `go test -race -count=1 -v ./service -run '^(TestScheduledGlobalReset(SemanticsDualBackend|ConcurrentPostgres|CoreApplyRecoveryBothBackends)|TestResetAllClientsTraffic(ReturnsReenabledInbounds|SemanticsDualBackend|GuardsDualBackend)|TestSave(ClearsArmedResetOnScheduleChange|RejectsInvalidGlobalReset|RejectsProtectedSettings)|TestResetSettingsKeepsBookkeepingRows)$' -shuffle=589 -timeout 300s` → 全部 PASS，`ok github.com/alireza0/s-ui/service 10.930s`（`final-core-reset-service.log`）。
+  - `go test -race -count=1 -v ./cronjob -run '^(TestResetTrafficJob.*|TestCronJob.*)$' -timeout 120s` → 全部 PASS，`ok github.com/alireza0/s-ui/cronjob 1.642s`（`final-core-reset-cronjob.log`）。
+  - 无 PG 负对照：`env -u SUI_TEST_PG_DSN go test -race -count=1 -v ./service -run '^(TestScheduledGlobalReset(SemanticsDualBackend|ConcurrentPostgres)|TestScheduledGlobalResetCoreApplyRecoveryBothBackends)$' -timeout 180s` → SQLite 场景/核心恢复 SQLite 实际 PASS，PostgreSQL 场景显式 `skip`/`SKIP`（`final-core-reset-no-pg.log`）。
+  - `go build ./...`、`git diff --check` rc=0（`final-core-reset-build.log`、`final-core-reset-diff-check.log`）；私有 PG17 已停止（`final-core-reset-pg-stop.log`）。此前 9745960/e46e518 历史证据与原红日志全部保留。
+
+### 35.4 边界与未完成
+
+- 登记失败与重置失败一样整笔回滚；提交成功后的核心发布失败/进程退出只保留 DB 重置、未来边界与 `coreApplyState` pending 版本，本单复用现有 `RetryCoreApply`/核心恢复路径，不新增自动补偿调度器、表或版本机制；核心恢复仍由运维/后续启动对账触发，不宣称自动后台补齐或面板 UI 已显示 pending 状态。
+- `COMMIT_UNCERTAIN` 真实提交后无法确认时返回错误且不发布 `LastUpdate`/核心；新连接可核实已提交的 pending 版本并用 `RetryCoreApply` 补应用；面板刷新标记可能滞后，需后续对账。手工 API 路径保持原 `ResetAllClientsTraffic` + `UpdateInboundsUsers` 语义；手工与定时并发重置仍按客户行锁/调度边界各自语义，不在本单统一改造。
+- `ResetSettings` 仅在调度写互斥；SQLite 无 advisory 等待证据；核心真实恢复测试使用本地回放假核心/钩子与实际 `RetryCoreApply`，未覆盖真实多主机/外网/容量/整包/面板/VM 与跨进程崩溃瞬间。
