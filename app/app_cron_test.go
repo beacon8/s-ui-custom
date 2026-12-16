@@ -3,14 +3,17 @@ package app
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,7 +46,7 @@ func appCronUpdateSetting(t *testing.T, key, value string) {
 	}
 }
 
-func appCronSeedSettings(t *testing.T, maintenanceWanted bool, mutate func()) (int, int) {
+func appCronSeedSettings(t *testing.T, mutate func()) (int, int) {
 	t.Helper()
 	t.Setenv("SUI_DB_ENV_FILE", filepath.Join(t.TempDir(), "absent.env"))
 	t.Setenv("SUI_DB_TYPE", "")
@@ -62,7 +65,7 @@ func appCronSeedSettings(t *testing.T, maintenanceWanted bool, mutate func()) (i
 		subPort = appCronFreePort(t)
 	}
 	for key, value := range map[string]string{
-		"maintenance":  strconv.FormatBool(maintenanceWanted),
+		"maintenance":  "true",
 		"webListen":    "127.0.0.1",
 		"webPort":      strconv.Itoa(webPort),
 		"subListen":    "127.0.0.1",
@@ -75,8 +78,8 @@ func appCronSeedSettings(t *testing.T, maintenanceWanted bool, mutate func()) (i
 		mutate()
 	}
 	maintenance, err := settings.GetMaintenance()
-	if err != nil || maintenance != maintenanceWanted {
-		t.Fatalf("maintenance = %v err=%v, want %v", maintenance, err, maintenanceWanted)
+	if err != nil || !maintenance {
+		t.Fatalf("maintenance = %v err=%v, want true", maintenance, err)
 	}
 	if listen, err := settings.GetListen(); err != nil || listen != "127.0.0.1" {
 		t.Fatalf("webListen = %q err=%v, want 127.0.0.1", listen, err)
@@ -99,32 +102,42 @@ func appCronSeedSettings(t *testing.T, maintenanceWanted bool, mutate func()) (i
 	return webPort, subPort
 }
 
-func appCronInitSeeded(t *testing.T) *APP {
+func appCronCloseDB() {
+	if db := database.GetDB(); db != nil {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	}
+}
+
+func appCronInitSeededRaw(t *testing.T) *APP {
 	t.Helper()
 	a := NewApp()
 	if err := a.Init(); err != nil {
 		t.Fatalf("APP.Init: %v", err)
 	}
+	return a
+}
+
+func appCronInitSeeded(t *testing.T) *APP {
+	t.Helper()
+	a := appCronInitSeededRaw(t)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if a.cronJob != nil {
-			if err := a.Stop(ctx); err != nil {
-				t.Logf("cleanup APP.Stop: %v", err)
-			}
+		err := a.Stop(ctx)
+		cancel()
+		if err != nil {
+			t.Errorf("cleanup APP.Stop: %v; leaving DB open because services may still be active", err)
+			return
 		}
-		if db := database.GetDB(); db != nil {
-			if sqlDB, err := db.DB(); err == nil {
-				_ = sqlDB.Close()
-			}
-		}
+		appCronCloseDB()
 	})
 	return a
 }
 
 func appCronSeedAndStart(t *testing.T) (*APP, int, int) {
 	t.Helper()
-	webPort, subPort := appCronSeedSettings(t, true, nil)
+	webPort, subPort := appCronSeedSettings(t, nil)
 	a := appCronInitSeeded(t)
 	if err := a.Start(); err != nil {
 		t.Fatalf("APP.Start: %v", err)
@@ -235,13 +248,25 @@ func TestAppCronStopAndRestartErrorPaths(t *testing.T) {
 	}
 }
 
-func appCronBlockLogin(t *testing.T, webPort int) (net.Conn, *bufio.Reader, string) {
+type appBlockedLogin struct {
+	conn        net.Conn
+	reader      *bufio.Reader
+	body        string
+	releaseOnce sync.Once
+	closeOnce   sync.Once
+	writeErr    error
+	readErr     error
+	response    string
+}
+
+func appCronBlockLogin(t *testing.T, webPort int) *appBlockedLogin {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", webPort), 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial panel for blocking login: %v", err)
 	}
-	t.Cleanup(func() { _ = conn.Close() })
+	blocked := &appBlockedLogin{conn: conn}
+	t.Cleanup(blocked.cleanup)
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 	body := "user=admin&pass=wrong"
 	headers := fmt.Sprintf("POST /app/api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Requested-With: XMLHttpRequest\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", len(body))
@@ -257,93 +282,177 @@ func appCronBlockLogin(t *testing.T, webPort int) (net.Conn, *bufio.Reader, stri
 	if err != nil || (blank != "\r\n" && blank != "\n") {
 		t.Fatalf("100 Continue terminator = %q err=%v", blank, err)
 	}
-	return conn, reader, body
+	blocked.reader = reader
+	blocked.body = body
+	return blocked
 }
 
-func appCronReleaseLogin(t *testing.T, conn net.Conn, reader *bufio.Reader, body string) string {
+func (b *appBlockedLogin) cleanup() {
+	if b == nil {
+		return
+	}
+	b.closeOnce.Do(func() {
+		if b.conn != nil {
+			_ = b.conn.Close()
+		}
+	})
+}
+
+func (b *appBlockedLogin) release(t *testing.T) string {
 	t.Helper()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := io.WriteString(conn, body); err != nil {
-		t.Fatalf("release blocked login body: %v", err)
+	b.releaseOnce.Do(func() {
+		_ = b.conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.WriteString(b.conn, b.body); err != nil {
+			b.writeErr = err
+			return
+		}
+		rest, err := io.ReadAll(b.reader)
+		b.response = string(rest)
+		b.readErr = err
+	})
+	if b.writeErr != nil {
+		t.Fatalf("release blocked login body: %v", b.writeErr)
 	}
-	rest, err := io.ReadAll(reader)
-	if err != nil {
-		t.Fatalf("read login response after release: %v", err)
+	if b.readErr != nil {
+		t.Fatalf("read login response after release: %v", b.readErr)
 	}
-	if len(rest) == 0 {
+	if len(b.response) == 0 {
 		t.Fatal("blocked login produced no HTTP response after release")
 	}
-	return string(rest)
+	return b.response
+}
+
+func appCronRequireLogin(t *testing.T, webPort int) {
+	t.Helper()
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", webPort)
+	form := url.Values{"user": {"admin"}, "pass": {"admin"}}
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/app/api/login", strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatalf("create login request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", baseURL)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("login request: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read login response: %v", err)
+	}
+	var msg struct {
+		Success bool   `json:"success"`
+		Msg     string `json:"msg"`
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("decode login response %q: %v", raw, err)
+	}
+	if resp.StatusCode != http.StatusOK || !msg.Success {
+		t.Fatalf("panel login failed: status=%d body=%s", resp.StatusCode, raw)
+	}
+	foundCookie := false
+	for _, cookie := range resp.Cookies() {
+		if cookie.Name == "s-ui" {
+			foundCookie = true
+			break
+		}
+	}
+	if !foundCookie {
+		t.Fatalf("panel login response lacks s-ui session cookie: body=%s cookies=%v", raw, resp.Cookies())
+	}
+}
+
+func appCronPortListening(port int) bool {
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 120*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func TestAppCoreStartFailureKeepsPanelAndRestartReportsError(t *testing.T) {
-	webPort, subPort := appCronSeedSettings(t, false, func() {
-		appCronUpdateSetting(t, "config", `{"log":`)
-	})
+	webPort, subPort := appCronSeedSettings(t, nil)
 	a := appCronInitSeeded(t)
-	if err := a.Start(); err != nil {
-		t.Fatalf("initial Start with core failure err=%v, want nil panel-up semantics", err)
+	injected := errors.New("injected core start phase failure (not a real StartCore call)")
+	var startCalls int
+	a.coreStartHook = func() error {
+		startCalls++
+		return injected
 	}
-	appCronWaitHTTP(t, webPort, "/app/", "initial panel with core error")
-	appCronWaitHTTP(t, subPort, "/sub/", "initial sub with core error")
+	if a.GetCore() == nil || a.GetCore().IsRunning() {
+		t.Fatal("maintenance=true fixture unexpectedly has a running real core")
+	}
+	if err := a.Start(); err != nil {
+		t.Fatalf("initial Start with injected core phase error err=%v, want nil panel-up semantics", err)
+	}
+	if startCalls != 1 {
+		t.Fatalf("injected core start phase calls=%d, want 1", startCalls)
+	}
+	if a.GetCore().IsRunning() {
+		t.Fatal("controlled phase injection must not start a real core")
+	}
+	appCronWaitHTTP(t, webPort, "/app/", "initial panel with injected core error")
+	appCronWaitHTTP(t, subPort, "/sub/", "initial sub with injected core error")
+	appCronRequireLogin(t, webPort)
 	foundCoreLog := false
 	for _, line := range logger.GetLogs(200, "ERROR") {
-		if strings.Contains(line, "unexpected end of JSON input") {
+		if strings.Contains(line, injected.Error()) {
 			foundCoreLog = true
 			break
 		}
 	}
 	if !foundCoreLog {
-		t.Fatal("initial core start error was not visible in application logger")
+		t.Fatal("initial injected core start error was not visible in application logger")
 	}
-	t.Logf("APP_CORE_FAILURE_INITIAL panel_up=true sub_up=true err_suppressed_for_login=true error_visible_in_logs=true")
+	t.Logf("APP_CORE_PHASE_ERROR_INITIAL maintenance=true panel_up=true sub_up=true initial_login=true error_visible_in_logs=true real_core_started=false")
 
 	restartCtx, restartCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err := a.RestartApp(restartCtx)
 	restartCancel()
-	if err == nil {
-		t.Fatal("RestartApp with core start failure did not report error")
+	if err == nil || !errors.Is(err, injected) {
+		t.Fatalf("RestartApp with injected core phase error err=%v, want error wrapping injected sentinel", err)
 	}
-	if !strings.Contains(err.Error(), "core") && !strings.Contains(err.Error(), "sing-box") && !strings.Contains(err.Error(), "start") {
-		t.Fatalf("RestartApp core failure error lacks start/core context: %v", err)
+	if !strings.Contains(err.Error(), "core") || !strings.Contains(err.Error(), "start") {
+		t.Fatalf("RestartApp core phase error lacks start/core context: %v", err)
 	}
-	appCronRequireHTTP(t, webPort, subPort, "after SIGHUP core failure restart")
-	t.Logf("APP_CORE_FAILURE_RESTART panel_retained=true error_reported=%v", err)
+	if startCalls != 2 {
+		t.Fatalf("injected core start phase calls after restart=%d, want 2", startCalls)
+	}
+	if a.GetCore().IsRunning() {
+		t.Fatal("controlled phase injection started a real core during restart")
+	}
+	appCronRequireHTTP(t, webPort, subPort, "after SIGHUP core phase error restart")
+	appCronRequireLogin(t, webPort)
+	t.Logf("APP_CORE_PHASE_ERROR_RESTART maintenance=true panel_retained=true login_retained=true error_reported=%v", err)
 }
 
 func TestAppStopHTTPTimeoutBlocksStartAndRetriesThenNewPort(t *testing.T) {
 	a, webPort, subPort := appCronSeedAndStart(t)
-	conn, reader, body := appCronBlockLogin(t, webPort)
-	t.Cleanup(func() { _ = conn.Close() })
+	blocked := appCronBlockLogin(t, webPort)
 
 	shortCtx, shortCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
-	defer shortCancel()
-	stopDone := make(chan error, 1)
-	go func() { stopDone <- a.Stop(shortCtx) }()
-	select {
-	case err := <-stopDone:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Stop with blocked HTTP handler err=%v, want DeadlineExceeded", err)
-		}
-	case <-time.After(400 * time.Millisecond):
-		response := appCronReleaseLogin(t, conn, reader, body)
-		err := <-stopDone
-		t.Fatalf("Stop did not honor shared HTTP timeout while handler blocked (err=%v response_len=%d)", err, len(response))
+	err := a.Stop(shortCtx)
+	shortCancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop with blocked HTTP handler err=%v, want DeadlineExceeded", err)
 	}
-
+	if a.coreStopErr != nil {
+		t.Fatalf("retryable HTTP timeout incorrectly marked core stop sticky: %v", a.coreStopErr)
+	}
 	if err := a.Start(); err == nil {
 		t.Fatal("Start succeeded while stop was incomplete")
 	}
-	target := fmt.Sprintf("127.0.0.1:%d", webPort)
-	if c, err := net.DialTimeout("tcp", target, 150*time.Millisecond); err == nil {
-		_ = c.Close()
+	if appCronPortListening(webPort) {
 		t.Fatal("old web listener unexpectedly accepting during incomplete stop")
 	}
-	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", subPort), 150*time.Millisecond); err == nil {
-		_ = c.Close()
+	if appCronPortListening(subPort) {
 		t.Fatal("sub port still open after Stop progressed past sub stop before web timeout")
 	}
-	response := appCronReleaseLogin(t, conn, reader, body)
+	response := blocked.release(t)
 	if len(response) == 0 {
 		t.Fatal("old blocked connection closed without response")
 	}
@@ -364,12 +473,143 @@ func TestAppStopHTTPTimeoutBlocksStartAndRetriesThenNewPort(t *testing.T) {
 		t.Fatalf("Start after successful Stop retry: %v", err)
 	}
 	appCronWaitHTTP(t, newWebPort, "/app/", "restarted panel on new port")
+	appCronRequireLogin(t, newWebPort)
 	appCronWaitHTTP(t, subPort, "/sub/", "restarted sub")
-	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", oldPort), 150*time.Millisecond); err == nil {
-		_ = c.Close()
+	if appCronPortListening(oldPort) {
 		t.Fatal("old web port still open after restart on new port")
 	}
 	t.Logf("APP_STOP_HTTP_TIMEOUT error_reported=true start_blocked=true old_conn_closed=true old_port=%d new_port=%d retry_after_release=true", oldPort, newWebPort)
+}
+
+func TestAppCoreStopFailureRemainsStickyAndBlocksRestart(t *testing.T) {
+	webPort, subPort := appCronSeedSettings(t, nil)
+	a := appCronInitSeededRaw(t)
+	injected := errors.New("injected core stop phase failure (simulates failed Close, not real Core.Stop)")
+	var stopCalls int
+	a.coreStopHook = func() error {
+		stopCalls++
+		if stopCalls == 1 {
+			return injected
+		}
+		// A real second Core.Stop after instance.clear would be an empty nil
+		// no-op; APP must never rely on that to self-heal this generation.
+		return nil
+	}
+	if a.GetCore() == nil || a.GetCore().IsRunning() {
+		t.Fatal("maintenance=true fixture unexpectedly has a running real core")
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err := a.Stop(ctx)
+		cancel()
+		if err != nil && !errors.Is(err, injected) {
+			t.Errorf("cleanup sticky APP.Stop: %v; leaving DB open because services may still be active", err)
+			return
+		}
+		if appCronPortListening(webPort) || appCronPortListening(subPort) {
+			t.Errorf("cleanup after sticky core stop still has active listeners; leaving DB open")
+			return
+		}
+		if a.GetCore() != nil && a.GetCore().IsRunning() {
+			t.Errorf("cleanup after sticky core stop found running core; leaving DB open")
+			return
+		}
+		appCronCloseDB()
+	})
+	if err := a.Start(); err != nil {
+		t.Fatalf("Start maintenance=true APP: %v", err)
+	}
+	appCronWaitHTTP(t, webPort, "/app/", "initial maintenance panel")
+	appCronWaitHTTP(t, subPort, "/sub/", "initial maintenance sub")
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	firstErr := a.Stop(stopCtx)
+	stopCancel()
+	if firstErr == nil || !errors.Is(firstErr, injected) {
+		t.Fatalf("first Stop with injected core failure err=%v, want error wrapping injected sentinel", firstErr)
+	}
+	if stopCalls != 1 {
+		t.Fatalf("core stop phase calls after first Stop=%d, want 1", stopCalls)
+	}
+	if appCronPortListening(webPort) || appCronPortListening(subPort) {
+		t.Fatal("web/sub listeners still active after Stop reached core")
+	}
+	if a.GetCore().IsRunning() {
+		t.Fatal("controlled stop phase injection unexpectedly has running real core")
+	}
+
+	secondStopCtx, secondStopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	secondErr := a.Stop(secondStopCtx)
+	secondStopCancel()
+	if secondErr == nil || !errors.Is(secondErr, injected) {
+		t.Fatalf("second Stop self-healed/unexpected err=%v, want retained injected error", secondErr)
+	}
+	if secondErr.Error() != firstErr.Error() {
+		t.Fatalf("second Stop overwrote original error: first=%q second=%q", firstErr, secondErr)
+	}
+	if stopCalls != 1 {
+		t.Fatalf("second Stop called core stop phase again (calls=%d), must not rely on empty Stop nil", stopCalls)
+	}
+	if !strings.Contains(firstErr.Error(), "core") || !strings.Contains(firstErr.Error(), "manual reconciliation") {
+		t.Fatalf("first Stop core error lacks core/manual reconciliation context: %v", firstErr)
+	}
+
+	startErr := a.Start()
+	if startErr == nil || !errors.Is(startErr, injected) || !strings.Contains(startErr.Error(), "manual reconciliation") {
+		t.Fatalf("Start after unconfirmed core stop err=%v, want blocked error wrapping injected sentinel", startErr)
+	}
+	if stopCalls != 1 {
+		t.Fatalf("blocked Start invoked core stop phase (calls=%d)", stopCalls)
+	}
+	if appCronPortListening(webPort) || appCronPortListening(subPort) {
+		t.Fatal("blocked Start opened new listeners")
+	}
+
+	restartCtx, restartCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	restartErr := a.RestartApp(restartCtx)
+	restartCancel()
+	if restartErr == nil || !errors.Is(restartErr, injected) || !strings.Contains(restartErr.Error(), "manual reconciliation") {
+		t.Fatalf("RestartApp after unconfirmed core stop err=%v, want blocked error wrapping injected sentinel", restartErr)
+	}
+	if stopCalls != 1 {
+		t.Fatalf("blocked RestartApp invoked core stop phase (calls=%d)", stopCalls)
+	}
+	if appCronPortListening(webPort) || appCronPortListening(subPort) {
+		t.Fatal("blocked RestartApp opened new listeners")
+	}
+	appCronRequireCronNotStarted(t, a)
+	t.Logf("APP_CORE_STOP_STICKY maintenance=true stop_calls=%d second_stop_preserved_error=true start_blocked=true restart_blocked=true no_new_listeners=true no_new_cron=true original_error_preserved=true manual_reconciliation_required=true simulated_failure_not_real_close=true",
+		stopCalls)
+}
+
+func TestAppInitSettingsErrorPropagatesBeforeListeners(t *testing.T) {
+	t.Setenv("SUI_DB_ENV_FILE", filepath.Join(t.TempDir(), "absent.env"))
+	t.Setenv("SUI_DB_TYPE", "")
+	t.Setenv("SUI_DB_DSN", "")
+	t.Setenv("SUI_DB_FOLDER", t.TempDir())
+	a := NewApp()
+	t.Cleanup(appCronCloseDB)
+	injected := errors.New("injected settings load failure")
+	var calls int
+	a.settingsLoadHook = func() error {
+		calls++
+		return injected
+	}
+	err := a.Init()
+	if !errors.Is(err, injected) {
+		t.Fatalf("APP.Init with injected settings error err=%v, want error wrapping injected sentinel", err)
+	}
+	if calls != 1 {
+		t.Fatalf("settings loader calls=%d, want 1", calls)
+	}
+	if a.core != nil || a.cronJob != nil || a.webServer != nil || a.subServer != nil {
+		t.Fatalf("APP.Init continued creating services after settings failure: core=%v cron=%v web=%v sub=%v",
+			a.core != nil, a.cronJob != nil, a.webServer != nil, a.subServer != nil)
+	}
+	if err := a.Start(); err == nil {
+		t.Fatal("Start succeeded after Init settings failure")
+	}
+	t.Logf("APP_INIT_SETTINGS_FAILURE propagated=true calls=%d no_services_created=true no_listeners_started=true", calls)
 }
 
 func TestAppStartListenFailureRollsBackAndRetries(t *testing.T) {

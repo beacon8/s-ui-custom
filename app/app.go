@@ -33,6 +33,16 @@ type APP struct {
 	started     bool
 	stopping    bool
 	stopPending bool
+	// coreStopErr is sticky for this APP generation: Core.Stop detaches its
+	// instance before Close, so a later empty Stop returning nil cannot prove
+	// the failed Close succeeded. In-process only; never cleared.
+	coreStopErr error
+
+	// Instance-only failure seams used by same-package tests. Production
+	// leaves them nil and calls the real settings/service/core methods below.
+	settingsLoadHook func() error
+	coreStartHook    func() error
+	coreStopHook     func() error
 }
 
 func NewApp() *APP {
@@ -50,7 +60,9 @@ func (a *APP) Init() error {
 	}
 
 	// Init Setting
-	a.SettingService.GetAllSetting()
+	if err := a.loadSettingsForInit(); err != nil {
+		return fmt.Errorf("init app: settings: %w", err)
+	}
 
 	// Older subscription rows predate the 22-character capability URL. Fill
 	// their short codes once, before any page or subscription link is served.
@@ -92,6 +104,11 @@ func (a *APP) start() (coreErr error, err error) {
 		return nil, errors.New("start app: app is nil")
 	}
 	a.mu.Lock()
+	if a.coreStopErr != nil {
+		sticky := a.coreStopErr
+		a.mu.Unlock()
+		return nil, fmt.Errorf("start app: blocked until manual reconciliation: %w", sticky)
+	}
 	if a.stopping || a.stopPending {
 		a.mu.Unlock()
 		return nil, errors.New("start app: previous stop incomplete")
@@ -141,15 +158,43 @@ func (a *APP) start() (coreErr error, err error) {
 
 	// StartCore does nothing while maintenance is on, so say why rather than
 	// leave the operator looking at a panel that came up with no core.
-	if maintenance, mErr := a.SettingService.GetMaintenance(); mErr == nil && maintenance {
-		logger.Warning("maintenance mode is on: core not started, clients cannot connect")
-	} else {
-		if err := a.configService.StartCore(); err != nil {
-			logger.Error(err)
-			coreErr = err
-		}
+	if err := a.startCorePhase(); err != nil {
+		logger.Error(err)
+		coreErr = err
 	}
 	return coreErr, nil
+}
+
+func (a *APP) loadSettingsForInit() error {
+	if a.settingsLoadHook != nil {
+		return a.settingsLoadHook()
+	}
+	_, err := a.SettingService.GetAllSetting()
+	return err
+}
+
+// startCorePhase holds the actual maintenance decision and StartCore call so a
+// same-package test can inject a stage error on this instance without starting
+// a real core or touching any production maintenance/config bypass.
+func (a *APP) startCorePhase() error {
+	if a.coreStartHook != nil {
+		return a.coreStartHook()
+	}
+	if maintenance, mErr := a.SettingService.GetMaintenance(); mErr == nil && maintenance {
+		logger.Warning("maintenance mode is on: core not started, clients cannot connect")
+		return nil
+	}
+	return a.configService.StartCore()
+}
+
+func (a *APP) stopCorePhase() error {
+	if a.coreStopHook != nil {
+		return a.coreStopHook()
+	}
+	if a.configService == nil {
+		return nil
+	}
+	return a.configService.StopCore()
 }
 
 // rollbackStarted reverses services started by this Start attempt using the
@@ -200,6 +245,10 @@ func appBoundedStopContext(ctx context.Context) (context.Context, context.Cancel
 	return bounded, cancel, nil
 }
 
+func coreStopUnconfirmedError(err error) error {
+	return fmt.Errorf("stop app: core: old core stop unconfirmed (old core and billing state is not proven safe; manual reconciliation required before retry or restart): %w", err)
+}
+
 // Stop waits for cron inside the caller's context, then drains sub/web using
 // the same shared budget, and finally stops core. A failure is reported with
 // its phase so the caller keeps the runtime lock and can retry the same old
@@ -208,6 +257,12 @@ func appBoundedStopContext(ctx context.Context) (context.Context, context.Cancel
 func (a *APP) Stop(ctx context.Context) error {
 	if a == nil {
 		return errors.New("stop app: app is nil")
+	}
+	a.mu.Lock()
+	stickyCoreErr := a.coreStopErr
+	a.mu.Unlock()
+	if stickyCoreErr != nil {
+		return stickyCoreErr
 	}
 	stopCtx, cancel, err := appBoundedStopContext(ctx)
 	if err != nil {
@@ -253,8 +308,16 @@ func (a *APP) Stop(ctx context.Context) error {
 		}
 	}
 	if a.configService != nil {
-		if err := a.configService.StopCore(); err != nil {
-			return finish(fmt.Errorf("stop app: core: %w", err))
+		if err := a.stopCorePhase(); err != nil {
+			sticky := coreStopUnconfirmedError(err)
+			a.mu.Lock()
+			if a.coreStopErr == nil {
+				a.coreStopErr = sticky
+			} else {
+				sticky = a.coreStopErr
+			}
+			a.mu.Unlock()
+			return finish(sticky)
 		}
 	}
 	return finish(nil)
