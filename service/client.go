@@ -503,7 +503,31 @@ func lockManagedClientRenameSharedTx(tx *gorm.DB, incoming []*model.Client) erro
 	return validateProspectiveBindingsAgainstStoredRoute(tx, tagOwner, boundUsers)
 }
 
+func beginLegacyClientEdit(db *gorm.DB, data json.RawMessage) (func(), bool, *ClientResourceError) {
+	var client model.Client
+	if err := json.Unmarshal(data, &client); err != nil {
+		// Let Save report its normal validation error in the transaction.
+		return lockLegacyStatsReset(), false, nil
+	}
+	return beginDefaultTrafficResetIf(db, func() (bool, *ClientResourceError) {
+		reset, err := legacyResetRequested(db, &client)
+		if database.IsNotFound(err) {
+			return false, nil // The edit transaction reports the missing client.
+		}
+		if err != nil {
+			return false, clientDBError("check legacy client reset", err)
+		}
+		return reset, nil
+	})
+}
+
+// Save is the transaction-level client writer. ConfigService passes its
+// pre-transaction settlement decision to save for legacy edits.
 func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, hostname string) ([]uint, error) {
+	return s.save(tx, act, data, hostname, true)
+}
+
+func (s *ClientService) save(tx *gorm.DB, act string, data json.RawMessage, hostname string, legacyResetPrepared bool) ([]uint, error) {
 	var err error
 	var inboundIds []uint
 
@@ -553,6 +577,14 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			resetUsage, err = legacyResetRequested(tx, &client)
 			if err != nil {
 				return nil, err
+			}
+			if resetUsage {
+				if !legacyResetPrepared {
+					return nil, clientErr("DB_BUSY", "the client edit now requires a traffic reset; retry the edit")
+				}
+				if resetErr := checkLegacyStatsReset(); resetErr != nil {
+					return nil, resetErr
+				}
 			}
 		} else if strings.TrimSpace(client.UUID) == "" {
 			client.UUID = util.NewUUID()
