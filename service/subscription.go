@@ -63,6 +63,18 @@ func DecryptSubscriptionToken(encoded string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return decryptSubscriptionTokenRawWith(aead, raw)
+}
+
+func decryptSubscriptionTokenWith(aead cipher.AEAD, encoded string) (string, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	return decryptSubscriptionTokenRawWith(aead, raw)
+}
+
+func decryptSubscriptionTokenRawWith(aead cipher.AEAD, raw []byte) (string, error) {
 	if len(raw) < aead.NonceSize() {
 		return "", common.NewError("subscription token is truncated")
 	}
@@ -71,6 +83,22 @@ func DecryptSubscriptionToken(encoded string) (string, error) {
 		return "", common.NewError("subscription token cannot be decrypted; was the panel secret changed?")
 	}
 	return string(plain), nil
+}
+
+// subscriptionCipherLoader loads the panel AEAD at most once per batch, so
+// legacy token links never query the secret setting once per member.
+type subscriptionCipherLoader struct {
+	loaded bool
+	aead   cipher.AEAD
+	err    error
+}
+
+func (l *subscriptionCipherLoader) get() (cipher.AEAD, error) {
+	if !l.loaded {
+		l.loaded = true
+		l.aead, l.err = subscriptionCipher()
+	}
+	return l.aead, l.err
 }
 
 // CheckSubscriptionToken compares a supplied token in constant time.
@@ -133,6 +161,12 @@ func uniqueShortCode(db *gorm.DB, table string) (string, error) {
 // CreateImportSubscriptions creates the group identity and one personal
 // identity per imported client in the import transaction. It is called once
 // per batch; replay loads the stored IDs instead of creating new rows.
+//
+// Members are allocated in bounded chunks: short codes are deduplicated in
+// memory and checked against existing rows with chunked IN queries (same
+// 8-attempt collision policy as uniqueShortCode), then inserted with GORM's
+// batch INSERT inside the caller's transaction. Any constraint/write failure
+// is returned unchanged so the outer transaction rolls back the whole batch.
 func CreateImportSubscriptions(tx *gorm.DB, aead cipher.AEAD, batchID, name string, clients []*model.Client) (*model.SubscriptionGroup, map[uint]*model.SubscriptionMember, error) {
 	groupID, err := newSubscriptionID()
 	if err != nil {
@@ -157,32 +191,106 @@ func CreateImportSubscriptions(tx *gorm.DB, aead cipher.AEAD, batchID, name stri
 		return nil, nil, err
 	}
 	members := make(map[uint]*model.SubscriptionMember, len(clients))
-	for _, client := range clients {
-		memberID, err := newSubscriptionID()
+	for start := 0; start < len(clients); start += subscriptionBatchChunk {
+		end := start + subscriptionBatchChunk
+		if end > len(clients) {
+			end = len(clients)
+		}
+		chunkClients := clients[start:end]
+		shortCodes, err := allocateMemberShortCodes(tx, len(chunkClients))
 		if err != nil {
 			return nil, nil, err
 		}
-		memberToken, err := newSubscriptionToken()
-		if err != nil {
+		chunkMembers := make([]*model.SubscriptionMember, 0, len(chunkClients))
+		for i, client := range chunkClients {
+			if client == nil {
+				return nil, nil, common.NewError("import subscription client is missing")
+			}
+			memberID, err := newSubscriptionID()
+			if err != nil {
+				return nil, nil, err
+			}
+			memberToken, err := newSubscriptionToken()
+			if err != nil {
+				return nil, nil, err
+			}
+			memberEnc, err := encryptSubscriptionTokenWith(aead, memberToken)
+			if err != nil {
+				return nil, nil, err
+			}
+			chunkMembers = append(chunkMembers, &model.SubscriptionMember{
+				GroupId: group.Id, ClientId: client.Id, SubID: memberID, ShortCode: shortCodes[i], TokenEnc: memberEnc, CreatedAt: nowUnix(),
+			})
+		}
+		if err := tx.CreateInBatches(chunkMembers, len(chunkMembers)).Error; err != nil {
 			return nil, nil, err
 		}
-		memberEnc, err := encryptSubscriptionTokenWith(aead, memberToken)
-		if err != nil {
-			return nil, nil, err
+		for _, member := range chunkMembers {
+			members[member.ClientId] = member
 		}
-		memberShortCode, err := uniqueShortCode(tx, "subscription_members")
-		if err != nil {
-			return nil, nil, err
-		}
-		member := &model.SubscriptionMember{
-			GroupId: group.Id, ClientId: client.Id, SubID: memberID, ShortCode: memberShortCode, TokenEnc: memberEnc, CreatedAt: nowUnix(),
-		}
-		if err := tx.Create(member).Error; err != nil {
-			return nil, nil, err
-		}
-		members[client.Id] = member
 	}
 	return group, members, nil
+}
+
+// allocateMemberShortCodes allocates count unique capability codes for one
+// bounded member chunk. Each member gets at most 8 generated candidates,
+// matching uniqueShortCode's retry policy; each round performs one chunked
+// existence query (never one query per member).
+func allocateMemberShortCodes(tx *gorm.DB, count int) ([]string, error) {
+	if count == 0 {
+		return nil, nil
+	}
+	codes := make([]string, count)
+	pending := make([]int, count)
+	for i := range pending {
+		pending[i] = i
+	}
+	assigned := make(map[string]struct{}, count)
+	for attempt := 0; attempt < 8 && len(pending) > 0; attempt++ {
+		candidates := make([]string, len(pending))
+		unique := make([]string, 0, len(pending))
+		seen := make(map[string]struct{}, len(pending))
+		for i := range pending {
+			code, err := newSubscriptionShortCode()
+			if err != nil {
+				return nil, err
+			}
+			candidates[i] = code
+			if _, ok := seen[code]; !ok {
+				seen[code] = struct{}{}
+				unique = append(unique, code)
+			}
+		}
+		var existing []string
+		if len(unique) > 0 {
+			if err := tx.Model(&model.SubscriptionMember{}).Where("short_code IN ?", unique).Pluck("short_code", &existing).Error; err != nil {
+				return nil, err
+			}
+		}
+		taken := make(map[string]struct{}, len(existing))
+		for _, code := range existing {
+			taken[code] = struct{}{}
+		}
+		next := make([]int, 0, len(pending))
+		for i, idx := range pending {
+			code := candidates[i]
+			if _, collision := taken[code]; collision {
+				next = append(next, idx)
+				continue
+			}
+			if _, collision := assigned[code]; collision {
+				next = append(next, idx)
+				continue
+			}
+			assigned[code] = struct{}{}
+			codes[idx] = code
+		}
+		pending = next
+	}
+	if len(pending) > 0 {
+		return nil, common.NewError("unable to allocate a unique subscription short code")
+	}
+	return codes, nil
 }
 
 func LoadSubscriptionGroup(db *gorm.DB, id uint) (*model.SubscriptionGroup, error) {
@@ -421,13 +529,21 @@ func SubscriptionLinkBase(host string) (string, error) {
 }
 
 func GroupSubscriptionLink(base string, group *model.SubscriptionGroup) (string, error) {
+	return groupSubscriptionLinkWithAEADLoader(base, group, subscriptionCipher)
+}
+
+func groupSubscriptionLinkWithAEADLoader(base string, group *model.SubscriptionGroup, loadAEAD func() (cipher.AEAD, error)) (string, error) {
 	if group == nil || group.Revoked {
 		return "", nil
 	}
 	if group.ShortCode != "" {
 		return base + "g/" + group.ShortCode, nil
 	}
-	token, err := DecryptSubscriptionToken(group.TokenEnc)
+	aead, err := loadAEAD()
+	if err != nil {
+		return "", err
+	}
+	token, err := decryptSubscriptionTokenWith(aead, group.TokenEnc)
 	if err != nil {
 		return "", err
 	}
@@ -467,13 +583,21 @@ func MemberViewLink(base string, member *model.SubscriptionMember) (string, erro
 }
 
 func MemberSubscriptionLink(base string, member *model.SubscriptionMember) (string, error) {
+	return memberSubscriptionLinkWithAEADLoader(base, member, subscriptionCipher)
+}
+
+func memberSubscriptionLinkWithAEADLoader(base string, member *model.SubscriptionMember, loadAEAD func() (cipher.AEAD, error)) (string, error) {
 	if member == nil || member.Revoked {
 		return "", nil
 	}
 	if member.ShortCode != "" {
 		return base + "c/" + member.ShortCode, nil
 	}
-	token, err := DecryptSubscriptionToken(member.TokenEnc)
+	aead, err := loadAEAD()
+	if err != nil {
+		return "", err
+	}
+	token, err := decryptSubscriptionTokenWith(aead, member.TokenEnc)
 	if err != nil {
 		return "", err
 	}
@@ -523,43 +647,109 @@ func SetSubscriptionMemberCustomerName(memberID uint, name string) error {
 }
 
 // EnrichImportResult adds subscription IDs and (when includeLinks is set) the
-// copyable links to an import result. The stored batch result only carries the
-// IDs, so a list/history read cannot leak a token.
+// copyable links to an import result. Stored plaintext links are never trusted:
+// every link/revoked/name projection is cleared first, the group must match the
+// current stable SubscriptionID AND batchId, and each member must match the
+// same group, ClientID and SubscriptionID. Only the current batch's item ids
+// are queried, in bounded chunks, preserving result order. includeLinks=false
+// never reads short_code/token_enc columns or the secret/key settings.
 func (s *ImportService) EnrichImportResult(db *gorm.DB, res *ImportResult, hostname string, includeLinks bool) {
-	if res == nil || res.GroupSubscription.SubscriptionID == "" {
+	if res == nil {
 		return
 	}
-	group, err := LoadSubscriptionGroupBySubID(db, res.GroupSubscription.SubscriptionID)
+	res.GroupSubscription.Name = ""
+	res.GroupSubscription.Link = ""
+	res.GroupSubscription.Revoked = false
+	for i := range res.Items {
+		res.Items[i].SubscriptionLink = ""
+		res.Items[i].SubscriptionRevoked = false
+	}
+	if db == nil {
+		db = database.GetDB()
+	}
+	groupSubID := res.GroupSubscription.SubscriptionID
+	if db == nil || groupSubID == "" || res.BatchID == "" {
+		return
+	}
+	groupFields := []string{"id", "sub_id", "batch_id", "name", "revoked"}
+	if includeLinks {
+		groupFields = append(groupFields, "short_code", "token_enc")
+	}
+	var group model.SubscriptionGroup
+	err := db.Model(&model.SubscriptionGroup{}).Select(strings.Join(groupFields, ", ")).
+		Where("sub_id = ? AND batch_id = ?", groupSubID, res.BatchID).First(&group).Error
 	if err != nil {
-		logger.Warning("unable to load subscription group: ", err)
+		if !database.IsNotFound(err) {
+			logger.Warning("unable to load subscription group: ", err)
+		}
 		return
 	}
 	res.GroupSubscription.Name = group.Name
 	res.GroupSubscription.Revoked = group.Revoked
+
+	base := ""
+	var loader subscriptionCipherLoader
 	if includeLinks {
-		base, err := SubscriptionLinkBase(hostname)
+		computedBase, err := SubscriptionLinkBase(hostname)
 		if err != nil {
 			logger.Warning("unable to build subscription base: ", err)
-		} else if link, err := GroupSubscriptionLink(base, group); err == nil {
-			res.GroupSubscription.Link = link
+		} else {
+			base = computedBase
+			if link, err := groupSubscriptionLinkWithAEADLoader(base, &group, loader.get); err == nil {
+				res.GroupSubscription.Link = link
+			}
 		}
 	}
-	base := ""
+
+	memberFields := []string{"id", "group_id", "client_id", "sub_id", "revoked"}
 	if includeLinks {
-		base, _ = SubscriptionLinkBase(hostname)
+		memberFields = append(memberFields, "short_code", "token_enc")
 	}
-	for i := range res.Items {
-		if res.Items[i].SubscriptionID == "" {
+	for start := 0; start < len(res.Items); start += subscriptionBatchChunk {
+		end := start + subscriptionBatchChunk
+		if end > len(res.Items) {
+			end = len(res.Items)
+		}
+		itemIDs := make([]string, 0, end-start)
+		seen := make(map[string]struct{}, end-start)
+		for i := start; i < end; i++ {
+			if res.Items[i].ClientID == 0 || res.Items[i].SubscriptionID == "" {
+				continue
+			}
+			subID := res.Items[i].SubscriptionID
+			if _, ok := seen[subID]; ok {
+				continue
+			}
+			seen[subID] = struct{}{}
+			itemIDs = append(itemIDs, subID)
+		}
+		if len(itemIDs) == 0 {
 			continue
 		}
-		var member model.SubscriptionMember
-		if err := db.Where("sub_id = ?", res.Items[i].SubscriptionID).First(&member).Error; err != nil {
+		var members []model.SubscriptionMember
+		if err := db.Model(&model.SubscriptionMember{}).Select(strings.Join(memberFields, ", ")).
+			Where("group_id = ? AND sub_id IN ?", group.Id, itemIDs).Find(&members).Error; err != nil {
+			logger.Warning("unable to load subscription members: ", err)
 			continue
 		}
-		res.Items[i].SubscriptionRevoked = member.Revoked
-		if includeLinks && base != "" {
-			if link, err := MemberSubscriptionLink(base, &member); err == nil {
-				res.Items[i].SubscriptionLink = link
+		bySubID := make(map[string]*model.SubscriptionMember, len(members))
+		for i := range members {
+			bySubID[members[i].SubID] = &members[i]
+		}
+		for i := start; i < end; i++ {
+			item := &res.Items[i]
+			if item.ClientID == 0 || item.SubscriptionID == "" {
+				continue
+			}
+			member := bySubID[item.SubscriptionID]
+			if member == nil || member.GroupId != group.Id || member.ClientId != item.ClientID {
+				continue
+			}
+			item.SubscriptionRevoked = member.Revoked
+			if includeLinks && base != "" {
+				if link, err := memberSubscriptionLinkWithAEADLoader(base, member, loader.get); err == nil {
+					item.SubscriptionLink = link
+				}
 			}
 		}
 	}

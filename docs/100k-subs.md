@@ -5,6 +5,7 @@
 - 第二阶段 V1（02A 集成适配）：按授权以 `git merge --no-ff` 合入精确 02A 提交 `4e839a8dc1765589c38154cbaaea1badfbd585aa`（父 `fedb52c`），生成合并提交 `26a7c4c`（保留两边历史，未 rebase/cherry-pick/推送/合并 integration 或 main）；适配提交 `857df74ba6199146e260674f5bf1d7302abe058d`（标题：`fix(subs): wire 02A ordered projection into subscription rendering`）。
 - 第三阶段 V2（02C 用量投影与缓存验证）：按授权以 `git merge --no-ff --no-edit` 合入精确 `77e5b11763854ed25597e1a11c6ccaaa302edfd2`（包含 02B/02C 及修复，直接父 `ffc1cb2`），生成合并提交 `35b5fae`；适配提交 `8594acadd44a76c6f9d3b2be17155656ee96c779`（标题：`fix(subs): validate 02C usage projection and keep usage-only cache stable`）。本线只做消费端验证与最小缓存键修正，不代表 data 阶段已验收，未修改 data 文件。
 - 第四阶段 V3（08 有效期门禁修复）：起点 `8594aca`；按 `v3-subs.md` 约束未合入新分支；修复“先验证停用和有效期再使用缓存”的缺口，独立提交见本分支 `git log -1`（标题：`fix(subs): fail expired subscriptions before cache use`）。
+- 第五阶段 V7.7 基线同步 / 订阅导入修复：从 `53d9c7c` 只以 `git merge --no-ff --no-edit` 合入 `7ce34afe23ca78fb8305a2692b8389ed2adcdb91`（同步内部 V7.7，不表示该版本已安全）；合并后双亲正确、树 `9bae73e61ce8ab79ac377bda457298ad64d83c21` 与目标一致，A/B 侧 `--no-merges --name-only` 去空去重交集 0（311 个变更文件全部来自合并侧）。修复 `CreateImportSubscriptions` 成员批创建和 `EnrichImportResult` 补链授权隔离，独立提交见本分支 `git log -1`（标题：`fix(subs): batch import subscription members and authorize enrich links`）。
 - 写入范围仍仅 `sub/`、`service/subscription.go`、`service/subscription_batch*`、`docs/100k-subs.md`。未改客户 CRUD、数据模型、备份、核心、API、前端、版本号；未触碰现场库、凭据、2095。
 
 ## 1. 02A 语义统一后的真实链路
@@ -139,3 +140,56 @@ go build ./... && go vet ./sub ./service && git diff --check
 - **外部 `sub` URL**：上游内容无版本信号，跨请求由渲染缓存 TTL（默认 15s）约束；需要更短刷新可后续接入 ETag/Last-Modified。
 - **未测**：50,000/100,000 全量规模压测与真实网络外联（按分工由 data/集成统一跑全量）；多实例共享版本总线/缓存一致性；视图 HTML 响应级缓存（当前仅批量化依赖读取）；缓存 RSS 绝对值（以字节统计断言上限）。
 - **集成复验注意**：管理/订阅投影必须始终保持“管理含停用关联、订阅仅启用”的分界；旧 `clients.links` 仅允许作为外链来源，不能作为本地链接权威；`service/dual_db_test.go` 的 socket DSN 校验是否统一由集成侧决定。
+
+
+## 5. V7.7 导入订阅批创建与补链授权隔离
+
+写入范围仅 `service/subscription.go` 的 `CreateImportSubscriptions`/`EnrichImportResult` 及必要私有短码/加密辅助、测试 `service/subscription_import_batch_test.go`/`service/subscription_import_enrich_test.go`、本文件；未改 `service/import_nodes.go`、路由/API/APP、schema、依赖或全局缓存。
+
+### 复现与原因
+
+- 旧 `CreateImportSubscriptions` 对每个成员执行 `uniqueShortCode`（`COUNT(*)` 查库）加单行 `Create`，1000 成员产生约 2000+ 条 SQL。
+- 旧 `EnrichImportResult`：仅按 `sub_id` 查组（不校验 `batch_id`）、逐成员按 `sub_id` 单查且不校验 `group_id`/`client_id`，并且不清理入参中已存的 `GroupSubscription.Link`/`Items[].SubscriptionLink`；`includeLinks=false`/查询失败/身份不匹配/组或成员路径变化时旧明文链接可能原样返回。逐成员 `MemberSubscriptionLink` 还会重复 `GetSecret` 查询和 `SubscriptionLinkBase`（旧代码调用两次）。
+- `GetBatch` 与真实 Import/Replay 共用 Enrich；真实导入/重放必须仍能返回自己的当前授权链接，历史/列表视图必须全空链接。
+
+### 修复
+
+- `EnrichImportResult`：
+  1. 入口先清空 `GroupSubscription.Name/Link/Revoked` 及每个 `Items[].SubscriptionLink/SubscriptionRevoked`，不信任存储结果中的明文链接/状态；
+  2. 关闭组查询：`WHERE sub_id = ? AND batch_id = ?`，只有当前稳定 `SubscriptionID` 与实际 `BatchID` 匹配才 enrich；空身份或查询失败立即保持全空；
+  3. 仅当 `includeLinks=true` 才计算 `SubscriptionLinkBase`（仅一次），并按需懒加载一次 AEAD（`subscriptionCipherLoader`），不逐成员读 settings/secret；`includeLinks=false` 的 SELECT 列不包含 `short_code`/`token_enc`，也不读 key/settings；
+  4. 成员仅按 `group_id = ? AND sub_id IN ?` 分块（400）查询当前批 item 的订阅 ID，不查全组；按结果原始顺序回填，且同时校验 `member.GroupId == group.Id`、`member.ClientId == item.ClientID`、`member.SubID == item.SubscriptionID`；同名/错组/错人/空身份均不借用；
+  5. 保持既有 `GroupSubscriptionLink`/`MemberSubscriptionLink` 链接格式、短码/旧 `?token=` 解密语义、改名刷新、轮换刷新、组与成员独立撤销关系（组撤销只空组链接，个人链接仍独立可用）；不输出 token/短码/完整链接日志；查询错误仅记录通用错误。
+- `CreateImportSubscriptions`：
+  - 保留原组创建与 `uniqueShortCode` 组短码行为；成员按 `subscriptionBatchChunk=400` 分块：每块先在内存生成候选短码并去重，每轮一次分块 `IN` 查询检查现存 `subscription_members.short_code`，每个槽位最多 8 次（与 `uniqueShortCode` 碰撞重试语义一致），耗尽返回同一错误；随后生成成员 ID/token/AEAD 密文并 `CreateInBatches` 单块批量插入，最后一块同样处理；
+  - 返回 `clientID -> *SubscriptionMember` 完整映射（含 SubID/ShortCode/TokenEnc/Id），失败立即返回错误不忽略冲突、不降级逐条 Save、不返回部分结果；事务提交由调用方负责，外层 `Import` 回滚整批；旧 `uniqueShortCode` 与公开函数签名不变。
+
+### 实测 SQL 与双库结果（SQLite + PG17 私有 socket 禁 TCP）
+
+环境：macOS arm64，Go 1.27.3；隔离临时 SQLite；临时 PG17（UTF8，默认持久性，Unix socket，禁 TCP）；仅合成随机/回环，无现场/2095/公网/真实凭据。测试新增文件仅 `service/subscription_import_batch_test.go`、`service/subscription_import_enrich_test.go`，未改旧测试。
+
+创建分项（仅 `CreateImportSubscriptions` 调用内 SQL，不含事务 BEGIN/COMMIT；SELECT 为组短码查询+各成员块短码检查，INSERT 为组+每块成员批插）：
+
+| 后端 | 成员数 | 块数 | create SQL 总数 | SELECT | INSERT |
+|---|---:|---:|---:|---:|---:|
+| SQLite | 1 | 1 | 4 | 2 | 2 |
+| SQLite | 100 | 1 | 4 | 2 | 2 |
+| SQLite | 1000 | 3 | 8 | 4 | 4 |
+| PG17 | 1 | 1 | 4 | 2 | 2 |
+| PG17 | 100 | 1 | 4 | 2 | 2 |
+| PG17 | 1000 | 3 | 8 | 4 | 4 |
+
+补链分项（仅 `EnrichImportResult` 调用内 SQL；includeLinks=false vs true；所有成员短码路径；settings 列统计含 base 设置查询）：
+
+| 后端 | 成员数 | 块数 | noLinks 总/SELECT/INSERT/settings | links 总/SELECT/INSERT/settings | legacy 旧 token（n=100）总/SELECT/settings |
+|---|---:|---:|---|---|---|
+| SQLite | 1 | 1 | 2 / 2 / 0 / 0 | 3 / 3 / 0 / 1 | — |
+| SQLite | 100 | 1 | 2 / 2 / 0 / 0 | 3 / 3 / 0 / 1 | 4 / 4 / 2 |
+| SQLite | 1000 | 3 | 4 / 4 / 0 / 0 | 5 / 5 / 0 / 1 | — |
+| PG17 | 1 | 1 | 2 / 2 / 0 / 0 | 3 / 3 / 0 / 1 | — |
+| PG17 | 100 | 1 | 2 / 2 / 0 / 0 | 3 / 3 / 0 / 1 | 4 / 4 / 2 |
+| PG17 | 1000 | 3 | 4 / 4 / 0 / 0 | 5 / 5 / 0 / 1 | — |
+
+- 100 成员旧 token 仅一次 `GetSecret`（settings 共 2 条：base + 单次 secret 查询），不是 100 次；全部短码时包含 base 仅 1 次 settings 查询。`includeLinks=false` 的 SQL 列不含 `short_code`/`token_enc`/`settings`。
+- 测试覆盖：正向顺序/逆序构造、跨 400 块（含 0/399/400/799/800/999 边界和末块）、`clientID→成员` 映射与持久化行核对、跨块重复 client 触发唯一约束错误并外层回滚无残留、重复事务冲突回滚只保留首事务、nil client 回滚；Enrich 伪造旧链接/错 batchId/错组/错 client/同名校验/空身份/空组/缺成员/查询错误（组表/成员表改名及关闭 DB）/改名/轮换/组与成员独立撤销/旧短码为空 token 语义；真实 `ImportService.Import` + `GetBatch`（链接全空）+ 注入损坏存储链接后 GetBatch/幂等 Replay 清理并返回新授权链接；完整 Import 只验证行为，未以其 SQL 冒充 helper 分项。
+- 命令与结果：`SUI_TEST_PG_DSN=postgres://yuzai@/postgres?host=<tmp>/sock go test ./service -run 'TestSubscriptionImport' -count=1 -v` 双库全部通过；同命令 `go test -race ./service -run 'TestSubscriptionImport' -count=1 -v` 双库通过；定向旧兼容用例 `env -u SUI_TEST_PG_DSN -u SUI_DB_TYPE -u SUI_DB_DSN go test ./service -run 'TestImportIdempotency|TestImportNodesCreatesNumberedBatch|TestImportApplyFailureCanBeReapplied' -count=1 -v` 与 `go test -race ./sub -run 'TestGroupAndPersonalSubscriptionLinks|TestSubscriptionShortCodesAreStableAndRotate|TestEnsureSubscriptionShortCodesBackfillsLegacyRows' -count=1 -v`（PG17 默认持久性 UTF8 私有 socket）通过；`go build ./...`、`go vet ./service ./sub`、`git diff --check` 通过。未测：完整 1000 节点真实 Import 总 SQL（按要求只测 helper 并另单处理逐行 outbounds）、生产锁竞争/10 万规模、跨节点并发轮换；未改 data/import_nodes.go 等他人写区。
