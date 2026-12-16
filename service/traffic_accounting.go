@@ -930,27 +930,12 @@ func (a *TrafficAccounting) Settle(tracker *core.SessionTracker, db *gorm.DB) ([
 	return nil, errors.New("traffic settlement could not acquire reset boundary")
 }
 
-// RunTrafficResetBoundary is the reset/sampling serialization point that future
-// reset callers (single/bulk/auto/global reset) must wrap. While holding the
-// boundary it:
-//  1. settles every existing pending spool entry (including failed replays and
-//     lost-ACK recoveries);
-//  2. if a tracker is supplied, performs exactly one explicit sampling cut of
-//     the tracker's unsampled tail, persists it with the caller's real history
-//     options, and settles that snapshot;
-//  3. runs resetFn while still holding the boundary. Traffic arriving after the
-//     sampling cut stays unsampled and belongs to the next cycle; it is never
-//     chased to zero.
-//
-// Any failure in steps 1-2 leaves the pending state in place, returns the
-// error, and does not run resetFn. A failing reset callback does not advance
-// our baseline (the callback owns its transaction) and settled traffic is not
-// recorded twice on retry.
+// trafficBoundaryOutcome carries the settled results and active tail sample
+// metadata from the shared reset/cycle boundary pipeline.
 type trafficBoundaryOutcome struct {
 	results     []TrafficAccountingSettlementResult
 	tailSample  TrafficAccountingSampleResult
 	tailSampled bool
-	online      *trafficOnlineCollector
 }
 
 // runTrafficBoundaryLocked is the single settlement pipeline shared by the
@@ -964,7 +949,7 @@ type trafficBoundaryOutcome struct {
 //
 // The reset callback (when any) stays outside this helper while the caller
 // still holds trafficAccountingResetMu.
-func (a *TrafficAccounting) runTrafficBoundaryLocked(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions) (outcome trafficBoundaryOutcome, err error) {
+func (a *TrafficAccounting) runTrafficBoundaryLocked(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions, observe func(instance string, batch core.TrafficBatch)) (outcome trafficBoundaryOutcome, err error) {
 	if a == nil {
 		return outcome, errors.New("traffic accounting is nil")
 	}
@@ -977,11 +962,6 @@ func (a *TrafficAccounting) runTrafficBoundaryLocked(tracker *core.SessionTracke
 	}
 	defer unlock()
 
-	var observe func(instance string, batch core.TrafficBatch)
-	if tracker != nil {
-		outcome.online = newTrafficOnlineCollector()
-		observe = outcome.online.observe
-	}
 	settleAll := func() error {
 		ledger, err := a.spool.loadLedger()
 		if err != nil {
@@ -1076,7 +1056,7 @@ func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker
 	}
 	trafficAccountingResetMu.Lock()
 	defer trafficAccountingResetMu.Unlock()
-	if _, err := a.runTrafficBoundaryLocked(tracker, db, opts); err != nil {
+	if _, err := a.runTrafficBoundaryLocked(tracker, db, opts, nil); err != nil {
 		return err
 	}
 	return reset()

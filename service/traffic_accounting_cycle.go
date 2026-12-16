@@ -37,11 +37,14 @@ type TrafficAccountingCycleResult struct {
 //     settle it, and require the tracker pending batch to be ACKed;
 //   - verify the ledger target, anchor and persistent reconciliation block;
 //   - only on complete success for a live tracker, publish GetOnlines traffic
-//     tags aggregated from that active tracker instance's batches settled in
-//     this cycle (history switch independent; old-instance batches are
-//     excluded and an empty active window clears tags). A nil tracker replays
-//     old persisted entries and verifies ledger state without sampling or
-//     changing the online projection.
+//     tags aggregated from that passed tracker instance's batches settled in
+//     this cycle (history switch independent; reset/nil-tracker runs do not
+//     build a projection, old-instance batches are not collected, and an
+//     empty active window clears tags). Callers remain responsible for
+//     passing the current active tracker during lifecycle wiring; this method
+//     scopes labels only by the tracker's own instance id. A nil tracker
+//     replays old persisted entries and verifies ledger state without
+//     sampling or changing the online projection.
 //
 // No failure falls back to legacy GetStats, resolves clients by name, or treats
 // an unprovable pending/checkpoint state as success. The database handle's
@@ -51,10 +54,29 @@ func (a *TrafficAccounting) RunTrafficCycle(tracker *core.SessionTracker, db *go
 	if a == nil {
 		return result, errors.New("traffic accounting is nil")
 	}
+	var (
+		currentInstance string
+		online          *trafficOnlineAccumulator
+		observe         func(instance string, batch core.TrafficBatch)
+	)
+	if tracker != nil {
+		// UserRuntimeSnapshot(nil) only reads this tracker's immutable
+		// instance id (empty user list does no per-user/per-table scan).
+		currentInstance = tracker.UserRuntimeSnapshot(nil).Instance
+		if currentInstance == "" {
+			return result, errors.New("traffic accounting tracker has no instance id")
+		}
+		online = &trafficOnlineAccumulator{}
+		observe = func(instance string, batch core.TrafficBatch) {
+			if instance == currentInstance {
+				online.add(batch)
+			}
+		}
+	}
 	trafficAccountingResetMu.Lock()
 	defer trafficAccountingResetMu.Unlock()
 
-	outcome, err := a.runTrafficBoundaryLocked(tracker, db, opts)
+	outcome, err := a.runTrafficBoundaryLocked(tracker, db, opts, observe)
 	result.Settlements = outcome.results
 	if tracker != nil {
 		result.Sampled = outcome.tailSampled
@@ -67,18 +89,23 @@ func (a *TrafficAccounting) RunTrafficCycle(tracker *core.SessionTracker, db *go
 		if !outcome.tailSampled || outcome.tailSample.Instance == "" {
 			return result, errors.New("traffic accounting cycle did not produce an active tail sample")
 		}
-		publishOnlineResources(outcome.online.project(outcome.tailSample.Instance))
+		if outcome.tailSample.Instance != currentInstance {
+			return result, errors.New("traffic accounting tracker instance changed during cycle")
+		}
+		publishOnlineResources(online.onlines())
 		result.OnlineUpdated = true
 	}
 	result.Succeeded = true
 	return result, nil
 }
 
-// trafficOnlineAccumulator collects unique display tags per resource for one
-// tracker instance in first-appearance order, matching the legacy
-// aggregateOnlineFromStats ordering without copying tracker sessions.
+// trafficOnlineAccumulator collects unique display tags for the passed active
+// tracker instance in first-appearance order, matching legacy
+// aggregateOnlineFromStats without copying tracker sessions or building a
+// per-instance map. The accumulator is published once on cycle success without
+// an additional slice copy.
 type trafficOnlineAccumulator struct {
-	inbound, outbound, user             []string
+	online                              onlines
 	seenInbound, seenOutbound, seenUser map[string]bool
 }
 
@@ -91,67 +118,32 @@ func (a *trafficOnlineAccumulator) add(batch core.TrafficBatch) {
 	for _, item := range batch.Inbound {
 		if !a.seenInbound[item.Tag] {
 			a.seenInbound[item.Tag] = true
-			a.inbound = append(a.inbound, item.Tag)
+			a.online.Inbound = append(a.online.Inbound, item.Tag)
 		}
 	}
 	for _, item := range batch.Outbound {
 		if !a.seenOutbound[item.Tag] {
 			a.seenOutbound[item.Tag] = true
-			a.outbound = append(a.outbound, item.Tag)
+			a.online.Outbound = append(a.online.Outbound, item.Tag)
 		}
 	}
 	for _, item := range batch.Users {
 		if !a.seenUser[item.Name] {
 			a.seenUser[item.Name] = true
-			a.user = append(a.user, item.Name)
+			a.online.User = append(a.online.User, item.Name)
 		}
 	}
 	for _, item := range batch.Unmanaged {
 		if !a.seenUser[item.Tag] {
 			a.seenUser[item.Tag] = true
-			a.user = append(a.user, item.Tag)
+			a.online.User = append(a.online.User, item.Tag)
 		}
 	}
 }
 
-func (a *trafficOnlineAccumulator) snapshot() *onlines {
+func (a *trafficOnlineAccumulator) onlines() *onlines {
 	if a == nil {
 		return &onlines{}
 	}
-	return &onlines{
-		Inbound:  append([]string(nil), a.inbound...),
-		Outbound: append([]string(nil), a.outbound...),
-		User:     append([]string(nil), a.user...),
-	}
-}
-
-// trafficOnlineCollector accumulates settled batches by instance so the cycle
-// can publish only the current active tracker's traffic and never let an old
-// instance replay forge online labels. It reads already captured batch values,
-// never rescans tracker sessions or maps display names to client ids.
-type trafficOnlineCollector struct {
-	byInstance map[string]*trafficOnlineAccumulator
-}
-
-func newTrafficOnlineCollector() *trafficOnlineCollector {
-	return &trafficOnlineCollector{byInstance: make(map[string]*trafficOnlineAccumulator)}
-}
-
-func (c *trafficOnlineCollector) observe(instance string, batch core.TrafficBatch) {
-	if c == nil {
-		return
-	}
-	acc := c.byInstance[instance]
-	if acc == nil {
-		acc = &trafficOnlineAccumulator{}
-		c.byInstance[instance] = acc
-	}
-	acc.add(batch)
-}
-
-func (c *trafficOnlineCollector) project(instance string) *onlines {
-	if c == nil {
-		return &onlines{}
-	}
-	return c.byInstance[instance].snapshot()
+	return &a.online
 }
