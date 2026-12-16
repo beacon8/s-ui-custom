@@ -1331,3 +1331,44 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 - 本单仅是这两个方法事务内一致性与提交错误处理补强：审计分批仍在同一外层事务，未拆多次提交，不承诺解决 10 万集中到期、实时配额或手动禁用重启；提交回报丢失后 cron/外部调用方可能已落库而核心未刷新，需要后续持久对账/版本化刷新接线，不在本单实现。
 - 调用方已有事务调用 `ResetClients(tx,dt)` 仍不自动提交且不发布 `LastUpdate`，由调用方负责自身事务提交后发布；SQLite 依赖既有 `_txlock=immediate` 整库写串行化，没有 `FOR UPDATE` 行锁语句，行锁有序证据仅针对 PostgreSQL。
 - 未做真实驱动级网络断连/Commit 回报丢失故障注入（以真实 `tx.Commit()` 成功后返回 sentinel 的接替验证存储事实）；未跑整包/容量/面板/VM/386/真实 cron 调度；PG 并发使用小规模私有集群协议样本；私有 PG17 测试后已停止，日志均在 ignored `tmp/06d-logs`。
+
+## 31. 06D 补单：ResetClientUsage 受影响行校验与跨块局部跳写回滚
+
+### 31.1 起点、写区、调用者审计与风险实证
+
+- 起点：`9745960f1064f2cc2e8e84e77375cfde9873c77c`（干净工作树，分支 `beacon8/sui100k-accounting`，无合并）。本轮仅改 `database/usage_data.go` 的 `ResetClientUsage` 函数、`service/client_deplete_transaction_test.go`、新增 `database/usage_reset_affected_test.go`、本文件；未改 `database/migration_transfer_test.go`、`EnsureClientUsageForClients` 的 `ON CONFLICT DO NOTHING`、`ResetAllClientUsage`、schema、事务边界、锁序、旧测试断言或生产消费者。
+- 真实调用者审计（全部生产调用均提供唯一、已存在、同一事务内的稳定 ID，无跨块重复/缺失合法路径）：
+  - `service/client.go` 旧编辑表单 `ResetClientUsage(tx, []uint{client.Id})`：单 ID，编辑前 `lockClientResourceRow(..., "id")` 已确认/锁定客户行，处于调用方事务内。
+  - `service/client.go` `resetClientsLocked` 周期重置：`periodicIDs` 来自已按 ID 升序分块锁定并经新 SELECT 重新筛出的 client 行，主键唯一且同轮无重复；`ResetClients` 基础 DB 自建事务或遵循调用方已有事务。
+  - `service/client_resource_batch.go` 批量 `resetUsage`：`targetIDs` 来自显式 ID（解析时拒绝重复并排序）或冻结 selection 的天然唯一有序 ID 去掉 excludes，随后 `lockAndVerifyClientTargets` 在事务内锁定并验证全部存在；`ResetClientUsage` 在该批量事务内调用。
+  - `service/client_resource_write.go` action `resetUsage`：单 ID，先 `lockClientResourceRow` 并验证存在，处于调用方事务内。
+  - 旧测试 `database/usage_migration_test.go` 以基础 `db`（无外层显式事务）调用单 ID 且 usage 行存在；该旧直接调用保持成功路径，但无事务直接调用不宣称跨块整批原子性。仓库内所有其他调用均为测试且单 ID/已存在/事务内；无生产调用传缺失 ID 或重复 ID，因此固定错误校验不破坏既有合法生产路径，无需额外复制/排序大集合。
+- 先留原红（保留于 ignored `tmp/06d-logs/`，不覆盖 9745960 旧日志；SQLite/PG17 私有集群双库实跑）：
+  - `red-usage-reset-service-child.log`：SQLite `BEFORE UPDATE ON client_usage ... RAISE(IGNORE)` 与 PostgreSQL `BEFORE UPDATE ... RETURN NULL` 临时测试 trigger 只跳过指定到期客户的 usage 更新。旧 `ResetClientUsage` 只检查 Error，实际 `RowsAffected` 不足仍返回 nil；旧 `ResetClients(db,dt)` 返回入站 `[7]`、发布 `LastUpdate`、提交 `enable=true` 与未来 `next_reset` 及 1 条 reset 审计，但该客户 `cycle` 仍为 0/baseline 未推进；旧 `DepleteClients()` 同样在重置+耗尽后发布 `LastUpdate`、返回入站、提交客户端状态与 reset/disable 各 1 条审计，但周期未推进，证实“客户状态/审计/启用/LastUpdate 已提交而周期未推进”的假成功。缺 usage 但客户存在的旧回填路径同时通过，确认基线。
+  - `red-usage-reset-batch-child.log`：501 客户跨 400/101 两块，第二块 trigger 仅跳过 1 个客户 usage 更新；旧实现 `DepleteClients` 仍成功返回 501 入站、发布 `LastUpdate`、提交 501 客户变更、500 个客户周期推进（局部）/1 个未推进及 501+501 审计，未整体回滚。
+  - `red-usage-reset-db.log`：直接 `database.ResetClientUsage` 在 SQLite/PG 均静默接受缺失客户 ID（UPDATE 命中 0）与同一块内重复 ID（命中 1 < 2），未返回错误。
+
+### 31.2 最小生产修复（仅 `database/usage_data.go:ResetClientUsage`）
+
+- 保留签名、空集直接返回、先调用既有 `EnsureClientUsageForClients` 补建缺失 usage 行且只检查其 Error（不改 `ON CONFLICT DO NOTHING` 语义、不误用其 RowsAffected）。
+- 每块执行原 UPDATE 后保存 GORM `Updates` 结果：先返回真实 `result.Error`；再核对 `result.RowsAffected == int64(end-start)`（该块准确目标数），不符返回固定安全错误 `client usage reset affected unexpected row count`（使用函数内常量，不含 SQL/参数/DSN）。拥有事务的调用者收到错误后回滚；单客户/跨块正常唯一列表每行恰更新一次，缺失 usage 但客户存在时由 Ensure 补建后正常推进 baseline 与 cycle；无新增逐人查询、副本排序/去重集合、新事务或客户锁。
+- 生产调用者（`service/client.go`、`service/client_resource_batch.go`、`service/client_resource_write.go`）将底层错误按既有 `clientDBError` 转成安全 `DB_ERROR`；无事务旧直接调用保持“每块各自执行、非整批原子”的旧边界，不新宣称整批原子性。
+
+### 31.3 新证据与最终验证
+
+- 新增/扩展测试（复用既有双库小夹具、同 race 子进程隔离与安全标记校验，无新框架/额外进程解析器）：
+  - `service/client_deplete_transaction_test.go` 新增 `TestClientDepletionUsageResetAffectedDualBackend` 三个双库场景：`reset_usage_skip_rejected`、`deplete_usage_skip_rejected`（SQLite RAISE(IGNORE) / PG 临时 BEFORE UPDATE trigger RETURN NULL 跳过指定客户 usage 更新后，两入口均返回安全 `DB_ERROR`、无入站、无 `LastUpdate`、客户/usage/审计/启用/next_reset 全回滚）、`reset_missing_usage_backfilled`（客户存在但缺 usage 行：由 Ensure 按 legacy 值补建 total 100/120、online 1700000000，随后重置 baseline=total、cycle=1，客户启用/next_reset/审计/入站/LastUpdate 正常）。
+  - `TestClientDepletionBatchFailureRollbackDualBackend` 新增 `usage_reset_later_chunk` 双库场景：501 客户第二块 usage 更新仅 1 行被本地跳过后，记录到先成功更新 400 行、第二块仅 100 行（局部），随后 `ResetClientUsage` 返回安全错误并回滚整个拥有事务：全部 501 客户、全部 usage（含前块已更新的 400 行）、reset/disable 审计、返回入站与 `LastUpdate` 均无残留。
+  - 新增 `database/usage_reset_affected_test.go`（复用既有 `forEachBackend`/`openUsageBatchDB`）：双库验证缺 usage 的现有客户可补建并保留 legacy total/online；缺失客户目标、同一块重复 ID 均返回精确安全固定错误且事务回滚后中间状态不变；正常已有 usage 目标重置为 cycle+1、base=total。
+- 红绿日志：原红 `red-usage-reset-service-child.log`、`red-usage-reset-batch-child.log`、`red-usage-reset-db.log`；修复后对应 `green-usage-reset-service-child.log`、`green-usage-reset-batch.log`、`green-usage-reset-db.log`。
+- 最终定向验证（`umask 077`，`GOPROXY=off`，私有 PG17 17.10 UTF8/C 仅 Unix socket、`listen_addresses=''`、`fsync/synchronous_commit/full_page_writes=on`，真实 `SUI_TEST_PG_DSN` 传入不回显；未跑整包/容量/面板/VM/网络/其他模块）：
+  - `go test -race -count=1 -v ./service -run '^(TestClientDepletion(UsageResetAffectedDualBackend|BatchFailureRollbackDualBackend|BatchBoundsDualBackend|NormalAndBoundaryDualBackend)|TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency|TestResetUsageThroughTheClientForm|TestResetUsageCountsTrafficArrivingWhileOpen|TestPeriodicReset(ReenablesAndAnnounces|RollsTrafficForward)|TestUsageConcurrentAccountingAndReset|TestTrafficAccountingCycleResetInterleaveBothBackends|TestDepleteUsesUsageNotLegacyColumns)$' -timeout 300s` → 全部 PASS，`ok github.com/alireza0/s-ui/service 11.630s`，无 DATA RACE（`final-usage-reset-service.log`）；包含原批量 reset、单客 reset 表单/并发、501 跨块批量、`TestTrafficAccountingCycleResetInterleaveBothBackends` 双库真实子进程 marker、`TestUsageConcurrentAccountingAndReset` 双库。
+  - `go test -race -count=1 -v ./database -run '^(TestResetClientUsageBackfillsExistingAndRejectsShortChunks|TestOldSampleUsageBackfillProjectionAndIdempotentReplay)$' -timeout 180s` → SQLite/PostgreSQL 全部 PASS，`ok github.com/alireza0/s-ui/database 2.265s`（`final-usage-reset-database.log`）；旧库重放/backfill 幂等与 reset 行为保持。
+  - 无 PG 负对照：`env -u SUI_TEST_PG_DSN go test -race -count=1 -v ./service -run '^(TestClientDepletionUsageResetAffectedDualBackend|TestClientDepletionBatchFailureRollbackDualBackend|TestClientDepletionBatchBoundsDualBackend)$' -timeout 180s` → 全部 PASS，`ok github.com/alireza0/s-ui/service 5.249s`（`final-usage-reset-no-pg.log`），各场景 SQLite pass，PostgreSQL 均显式标记 `skip reason=pg_dsn_unset`，外层标记校验按预期接受并可见 PG 缺失。
+  - 构建/差异检查与 PG 停止：见 `final-usage-reset-build.log`、`final-usage-reset-diff-check.log`、`final-usage-reset-pg-stop.log`；私有集群已停止。
+
+### 31.4 边界与风险
+
+- 本修复只在共享 `ResetClientUsage` 按块核对真实 `RowsAffected`，不改 `EnsureClientUsageForClients`、`ResetAllClientUsage`、schema、锁序或外层事务；有事务调用者（全部生产路径）在错误时回滚整批，无事务旧直接调用在后续块失败时前块可能已各自提交，不宣称整批原子性。
+- 所有生产调用者均经审计为唯一、存在、同事务 ID；实现不复制/排序/跨块去重集合，因此若未来出现新的非生产直接调用在**不同块**传入同一 ID，本函数不会识别跨块重复并可能重复推进两次（同块重复会被 RowsAffected 校验拒绝）；调用方契约仍是提供唯一可靠 ID，若需要防御任意恶意重复输入应在明确写区另做契约评估。
+- 未实测整包/容量/面板/VM/386/真实驱动断连/无触发器生产数据路径；私有 PG17 已停止，旧 9745960 日志全部保留，新日志均位于 ignored `tmp/06d-logs/`。
