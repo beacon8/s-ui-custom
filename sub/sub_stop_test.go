@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,6 +73,8 @@ func TestServerStopContextTimeoutRetriesBlockedHandlerAndClosesOldConn(t *testin
 	}
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
 	oldCtx, oldCancel := context.WithCancel(context.Background())
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(entered)
@@ -79,14 +82,37 @@ func TestServerStopContextTimeoutRetriesBlockedHandlerAndClosesOldConn(t *testin
 		w.WriteHeader(http.StatusNoContent)
 	})}
 	s := &Server{httpServer: srv, listener: listener, ctx: oldCtx, cancel: oldCancel}
-	go func() { _ = srv.Serve(listener) }()
-	t.Cleanup(func() { _ = listener.Close() })
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(listener)
+	}()
+	var conn net.Conn
+	t.Cleanup(func() {
+		releaseHandler()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := s.StopContext(ctx)
+		cancel()
+		if err != nil {
+			t.Errorf("cleanup StopContext: %v", err)
+			_ = listener.Close()
+		}
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-serveDone:
+		case <-timer.C:
+			t.Errorf("cleanup Serve did not return")
+		}
+		timer.Stop()
+	})
 
-	conn, err := net.Dial("tcp", listener.Addr().String())
+	conn, err = net.Dial("tcp", listener.Addr().String())
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	t.Cleanup(func() { _ = conn.Close() })
 	if _, err := io.WriteString(conn, "GET /blocked HTTP/1.1\r\nHost: test\r\nConnection: keep-alive\r\n\r\n"); err != nil {
 		t.Fatalf("write request: %v", err)
 	}
@@ -111,7 +137,7 @@ func TestServerStopContextTimeoutRetriesBlockedHandlerAndClosesOldConn(t *testin
 		t.Fatalf("Start during incomplete stop err=%v, want rejection", err)
 	}
 
-	close(release)
+	releaseHandler()
 	retryCtx, retryCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	err = s.StopContext(retryCtx)
 	retryCancel()
