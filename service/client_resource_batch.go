@@ -574,17 +574,17 @@ func applyBatchInbounds(tx *gorm.DB, ids []uint, params map[string]json.RawMessa
 }
 
 type clientBatchCoreBaselineRow struct {
-	ID                    uint
-	Enable                bool
-	MaxConns              int
-	IPLimit               int
-	UpMbps                int
-	DownMbps              int
-	DynamicDownEnabled    bool
-	DynamicThreshold      int
-	DynamicTriggerSeconds int
-	DynamicLimitMbps      int
-	DynamicLimitSeconds   int
+	ID                    uint `gorm:"column:id"`
+	Enable                bool `gorm:"column:enable"`
+	MaxConns              int  `gorm:"column:max_conns"`
+	IPLimit               int  `gorm:"column:ip_limit"`
+	UpMbps                int  `gorm:"column:up_mbps"`
+	DownMbps              int  `gorm:"column:down_mbps"`
+	DynamicDownEnabled    bool `gorm:"column:dynamic_down_enabled"`
+	DynamicThreshold      int  `gorm:"column:dynamic_down_threshold_mbps"`
+	DynamicTriggerSeconds int  `gorm:"column:dynamic_down_trigger_seconds"`
+	DynamicLimitMbps      int  `gorm:"column:dynamic_down_limit_mbps"`
+	DynamicLimitSeconds   int  `gorm:"column:dynamic_down_limit_seconds"`
 }
 
 func clientBatchCoreColumn(column string) bool {
@@ -1376,14 +1376,23 @@ func validateBatchCreateOutbounds(tx *gorm.DB, clients []*model.Client, itemOutb
 	if len(outboundIDs) == 0 {
 		return nil
 	}
+	// Lock all requested outbound rows once in globally deduplicated ascending
+	// ID order, using the same query that reads the latest row snapshot. The
+	// validation loop below stays in original item order so error indexes do not
+	// change with lock ordering.
+	outboundIDs = normalizeUintList(outboundIDs)
 	byID := make(map[uint]model.Outbound, len(outboundIDs))
 	for start := 0; start < len(outboundIDs); start += dataQueryChunk {
 		end := start + dataQueryChunk
 		if end > len(outboundIDs) {
 			end = len(outboundIDs)
 		}
+		q := tx.Model(&model.Outbound{}).Select("id", "type", "tag", "options").Where("id IN ?", outboundIDs[start:end]).Order("id ASC")
+		if tx.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
 		var rows []model.Outbound
-		if err := tx.Select("id", "type", "tag", "options").Where("id IN ?", outboundIDs[start:end]).Find(&rows).Error; err != nil {
+		if err := q.Find(&rows).Error; err != nil {
 			return clientDBError("batch outbound lookup", err)
 		}
 		for _, row := range rows {

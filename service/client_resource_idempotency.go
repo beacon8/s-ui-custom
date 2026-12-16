@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/alireza0/s-ui/database/model"
+	"github.com/alireza0/s-ui/logger"
 
 	"gorm.io/gorm"
 )
@@ -199,7 +200,7 @@ func clientTryStoredReplayTx(tx *gorm.DB, settled *bool, actorID uint, key, hash
 		if ce != nil {
 			// Preserve the original conflict/corrupt classification; the rollback
 			// failure is logged internally and no second rollback is attempted.
-			_ = rbErr
+			logger.Error("client resource idempotency replay rollback failed")
 			return nil, false, ce
 		}
 		return nil, false, clientDBError("idempotency replay rollback", rbErr)
