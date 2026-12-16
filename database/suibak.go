@@ -860,7 +860,7 @@ var MigrationCommitFunc = func(tx *gorm.DB) error { return tx.Commit().Error }
 // previewed/confirmed one specific file must use RestoreBackupConfirmed so a
 // file swapped after the outer confirmation cannot be restored instead.
 func RestoreBackup(path string) (RestoreResult, error) {
-	return restoreBackup(path, nil)
+	return restoreBackup(path, nil, nil)
 }
 
 // RestoreBackupConfirmed restores path only if the current file still matches
@@ -875,7 +875,30 @@ func RestoreBackupConfirmed(path string, confirmed *BackupManifest) (RestoreResu
 	if confirmed == nil {
 		return RestoreResult{}, errors.New("confirmed backup manifest is required")
 	}
-	return restoreBackup(path, confirmed)
+	return restoreBackup(path, confirmed, nil)
+}
+
+// RestoreVerifyCallbacks are explicit verification hooks for callers that
+// must guard a restore with their own transactional invariants. Nil fields
+// preserve the existing restore behavior. PreSwitchVerify/AfterLockVerify run
+// before the target tables are replaced; AfterSafetyVerify runs after the
+// safety backup is written; Verify runs after the backup rows are installed
+// and before the transaction commits. Any error rolls the transaction back.
+type RestoreVerifyCallbacks struct {
+	PreSwitchVerify   func(tx *gorm.DB) error
+	AfterLockVerify   func(tx *gorm.DB) error
+	AfterSafetyVerify func(tx *gorm.DB) error
+	Verify            func(tx *gorm.DB) error
+}
+
+// RestoreBackupConfirmedWithVerify is the explicit-manifest restore path with
+// caller-supplied transaction verification callbacks. The default
+// RestoreBackupConfirmed entry point keeps its original behavior.
+func RestoreBackupConfirmedWithVerify(path string, confirmed *BackupManifest, callbacks RestoreVerifyCallbacks) (RestoreResult, error) {
+	if confirmed == nil {
+		return RestoreResult{}, errors.New("confirmed backup manifest is required")
+	}
+	return restoreBackup(path, confirmed, &callbacks)
 }
 
 func cloneBackupManifestForRestore(confirmed *BackupManifest) *BackupManifest {
@@ -891,7 +914,7 @@ func cloneBackupManifestForRestore(confirmed *BackupManifest) *BackupManifest {
 	return &copied
 }
 
-func restoreBackup(path string, confirmed *BackupManifest) (RestoreResult, error) {
+func restoreBackup(path string, confirmed *BackupManifest, callbacks *RestoreVerifyCallbacks) (RestoreResult, error) {
 	expected := cloneBackupManifestForRestore(confirmed)
 	manifest, err := InspectBackup(path)
 	if err != nil {
@@ -918,7 +941,7 @@ func restoreBackup(path string, confirmed *BackupManifest) (RestoreResult, error
 	if cleanup != nil {
 		defer cleanup()
 	}
-	safety, err := restoreBackupInTransaction(normPath, normManifest)
+	safety, err := restoreBackupInTransaction(normPath, normManifest, callbacks)
 	if err != nil {
 		return RestoreResult{Manifest: *normManifest, SafetyBackup: safety}, err
 	}
@@ -964,7 +987,7 @@ func writeSafetyBackupWithTxDir(tx *gorm.DB, dbType string, specs []backupTableS
 	return name, nil
 }
 
-func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, error) {
+func restoreBackupInTransaction(path string, manifest *BackupManifest, callbacks *RestoreVerifyCallbacks) (string, error) {
 	db := GetDB()
 	dbType, err := config.GetDBType()
 	if err != nil {
@@ -974,7 +997,14 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest) (string, 
 	if err != nil {
 		return "", err
 	}
-	return restoreBackupInTransactionOnDB(db, dbType, path, manifest, specs, backupArtifactDir(), true, false, nil, nil, nil, nil)
+	var preSwitch, afterLock, afterSafety, verify func(tx *gorm.DB) error
+	if callbacks != nil {
+		preSwitch = callbacks.PreSwitchVerify
+		afterLock = callbacks.AfterLockVerify
+		afterSafety = callbacks.AfterSafetyVerify
+		verify = callbacks.Verify
+	}
+	return restoreBackupInTransactionOnDB(db, dbType, path, manifest, specs, backupArtifactDir(), true, false, verify, preSwitch, afterLock, afterSafety)
 }
 
 // restoreBackupInTransactionOnDB restores one validated .suibak into an
