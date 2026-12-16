@@ -100,6 +100,19 @@ func (c *outboundBatchIssues) applyToResult(res *OutboundBatchResult) {
 	res.Valid = c.total == 0
 }
 
+const implicitDefaultGuardMessage = "route.final is unset and the first outbound is exclusively bound; set route.final before adding outbounds"
+
+func (c *outboundBatchIssues) addImplicitDefaultGuard(err error) {
+	if err == nil {
+		return
+	}
+	if strings.Contains(err.Error(), "route.final is unset") {
+		c.add(nil, "IMPLICIT_DEFAULT_CONFLICT", implicitDefaultGuardMessage)
+		return
+	}
+	c.add(nil, "DB_ERROR", "unable to verify the implicit default outbound")
+}
+
 func (c *outboundBatchIssues) error() *OutboundBatchError {
 	issues, count, truncated := c.bounded()
 	return &OutboundBatchError{
@@ -112,13 +125,16 @@ func (c *outboundBatchIssues) error() *OutboundBatchError {
 }
 
 type outboundBatchPreparedItem struct {
-	index      int
-	row        *model.Outbound
-	tag        string
-	typeName   string
-	refs       []string
-	defaultRef string
-	valid      bool
+	index          int
+	row            *model.Outbound
+	tag            string
+	typeName       string
+	refs           []string
+	defaultRef     string
+	isGroup        bool
+	groupRefs      []string
+	groupMalformed bool
+	valid          bool
 }
 
 type outboundBatchPrepared struct {
@@ -257,11 +273,14 @@ func parseOutboundBatchEntry(raw json.RawMessage, index int, issues *outboundBat
 	if err := json.Unmarshal(exactOptions, &options); err == nil {
 		kind := strings.ToLower(typeName)
 		if kind == "selector" || kind == "urltest" {
+			item.isGroup = true
 			if rawRefs, ok := options["outbounds"]; ok && !bytes.Equal(bytes.TrimSpace(rawRefs), []byte("null")) {
 				var refs []string
 				if err := json.Unmarshal(rawRefs, &refs); err != nil {
+					item.groupMalformed = true
 					issues.index(index, "INVALID_OUTBOUND", "outbound group references must be a string list")
 				} else {
+					item.groupRefs = refs
 					for _, ref := range refs {
 						if strings.TrimSpace(ref) == "" {
 							issues.index(index, "OUTBOUND_REFERENCE_INVALID", "outbound group reference must not be empty")
@@ -270,6 +289,11 @@ func parseOutboundBatchEntry(raw json.RawMessage, index int, issues *outboundBat
 						item.refs = append(item.refs, ref)
 					}
 				}
+			}
+			// sing-box rejects a selector/urltest with no members when the
+			// outbound is created, so the preflight must catch it before write.
+			if !item.groupMalformed && len(item.groupRefs) == 0 {
+				issues.index(index, "OUTBOUND_GROUP_EMPTY", "outbound group must reference at least one outbound")
 			}
 			if rawDefault, ok := options["default"]; ok && !bytes.Equal(bytes.TrimSpace(rawDefault), []byte("null")) {
 				var def string
@@ -293,6 +317,61 @@ func parseOutboundBatchEntry(raw json.RawMessage, index int, issues *outboundBat
 	item.row = row
 	item.valid = issues.total == before
 	return item
+}
+
+// outboundBatchCycleTags reports every batch tag that lies on a reference
+// cycle inside the batch (selector/urltest members or detour chains). Only
+// batch-internal edges are followed, so references into existing rows and
+// legal forward references stay untouched and no table scan is added.
+func outboundBatchCycleTags(items []*outboundBatchPreparedItem, batchTagSet map[string]bool) map[string]bool {
+	var order []string
+	adj := make(map[string][]string, len(items))
+	for _, item := range items {
+		if item == nil || item.tag == "" {
+			continue
+		}
+		if _, exists := adj[item.tag]; exists {
+			continue
+		}
+		order = append(order, item.tag)
+		edges := make([]string, 0, len(item.refs))
+		for _, ref := range item.refs {
+			if ref == item.tag || !batchTagSet[ref] {
+				continue
+			}
+			edges = append(edges, ref)
+		}
+		adj[item.tag] = edges
+	}
+	state := make(map[string]int, len(order))
+	inCycle := make(map[string]bool)
+	var stack []string
+	var visit func(string)
+	visit = func(tag string) {
+		state[tag] = 1
+		stack = append(stack, tag)
+		for _, next := range adj[tag] {
+			switch state[next] {
+			case 0:
+				visit(next)
+			case 1:
+				for i := len(stack) - 1; i >= 0; i-- {
+					inCycle[stack[i]] = true
+					if stack[i] == next {
+						break
+					}
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[tag] = 2
+	}
+	for _, tag := range order {
+		if state[tag] == 0 {
+			visit(tag)
+		}
+	}
+	return inCycle
 }
 
 func outboundBatchTags(items []*outboundBatchPreparedItem) []string {
@@ -394,6 +473,16 @@ func prepareOutboundBatch(db *gorm.DB, req *OutboundBatchRequest, issues *outbou
 			if !batchTagSet[ref] {
 				missingRefSet[ref] = true
 			}
+		}
+	}
+	inCycle := outboundBatchCycleTags(prepared.items, batchTagSet)
+	if len(inCycle) > 0 {
+		for _, item := range prepared.items {
+			if item == nil || item.tag == "" || !inCycle[item.tag] {
+				continue
+			}
+			issues.index(item.index, "OUTBOUND_REFERENCE_CYCLE", "outbound references form a cycle")
+			item.valid = false
 		}
 	}
 	if len(missingRefSet) > 0 {
@@ -577,6 +666,7 @@ func (s *OutboundBatchService) CreateBatch(req *OutboundBatchRequest, actor, ide
 	if req.DryRun {
 		issues := &outboundBatchIssues{}
 		prepareOutboundBatch(db, req, issues)
+		issues.addImplicitDefaultGuard(validateNoBoundImplicitDefaultAfterChange(db, 0, nil))
 		res := &OutboundBatchResult{DryRun: true, Status: "preflight", Count: len(req.Outbounds)}
 		issues.applyToResult(res)
 		return res, nil
@@ -603,6 +693,14 @@ func (s *OutboundBatchService) CreateBatch(req *OutboundBatchRequest, actor, ide
 		_ = tx.Rollback().Error
 		finalized = true
 		return stored, replayErr
+	}
+	if guardErr := validateNoBoundImplicitDefaultAfterChange(tx, 0, nil); guardErr != nil {
+		_ = tx.Rollback().Error
+		finalized = true
+		if strings.Contains(guardErr.Error(), "route.final is unset") {
+			return nil, &OutboundBatchError{Code: "IMPLICIT_DEFAULT_CONFLICT", Message: implicitDefaultGuardMessage}
+		}
+		return nil, &OutboundBatchError{Code: "DB_ERROR", Message: "unable to verify the implicit default outbound"}
 	}
 	issues := &outboundBatchIssues{}
 	prepared := prepareOutboundBatch(tx, req, issues)

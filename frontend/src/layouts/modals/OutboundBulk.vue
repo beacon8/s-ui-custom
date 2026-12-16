@@ -146,6 +146,7 @@ export default {
       addUrlTest: false,
       errorMessage: '',
       applyState: '',
+      batchEpoch: 0,
       batchGuard: createOutboundBatchGuard(),
     }
   },
@@ -158,6 +159,10 @@ export default {
   },
   methods: {
     resetData() {
+      // Invalidate any in-flight linkCheck/saveChanges so a late response and
+      // its finally cannot touch the reopened modal. The idempotency key is
+      // kept per request payload so retrying the same batch stays idempotent.
+      this.batchEpoch += 1
       this.outbounds = []
       this.outChecks = []
       this.link = ""
@@ -165,21 +170,21 @@ export default {
       this.loading = false
       this.errorMessage = ''
       this.applyState = ''
-      this.batchGuard.reset()
     },
     closeModal() {
       this.resetData()
       this.$emit('close')
     },
     async linkCheck() {
+      const epoch = ++this.batchEpoch
       this.loading = true
       this.outbounds = []
       this.outChecks = []
       this.errorMessage = ''
       this.applyState = ''
-      this.batchGuard.reset()
       try {
         const msg = await HttpUtils.post<Outbound[]>('api/subConvert', { link: this.link })
+        if (epoch !== this.batchEpoch) return
         if (msg.success && msg.obj?.length > 0) {
           const incoming = msg.obj.map((o: Outbound) => createOutbound(o.type, o))
           const next = [...incoming]
@@ -200,7 +205,7 @@ export default {
           }
         }
       } finally {
-        this.loading = false
+        if (epoch === this.batchEpoch) this.loading = false
       }
     },
     showBatchFailure(detail: OutboundBatchErrorDetail) {
@@ -244,6 +249,7 @@ export default {
         push.error({ title: this.$t('failed'), message: this.errorMessage })
         return
       }
+      const epoch = ++this.batchEpoch
       this.errorMessage = ''
       this.applyState = ''
       this.loading = true
@@ -252,6 +258,7 @@ export default {
       this.outChecks = this.outbounds.map(() => 3)
       try {
         const msg = await createOutboundBatch(request, key)
+        if (epoch !== this.batchEpoch) return
         if (!msg.success || !msg.obj) {
           this.showBatchFailure(parseOutboundBatchError(msg))
           return
@@ -272,7 +279,7 @@ export default {
           push.success({ title: this.$t('success'), message: this.applyState })
         }
       } finally {
-        this.loading = false
+        if (epoch === this.batchEpoch) this.loading = false
       }
     }
   },

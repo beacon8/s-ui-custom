@@ -26,6 +26,14 @@ func outboundBatchGroup(tag string, refs []string, def string) json.RawMessage {
 	return raw
 }
 
+func outboundBatchSocksDetour(tag, detour, secret string) json.RawMessage {
+	raw, _ := json.Marshal(map[string]any{
+		"type": "socks", "tag": tag, "server": "198.51.100.11", "server_port": 1080,
+		"version": "5", "username": "user-" + tag, "password": secret, "detour": detour,
+	})
+	return raw
+}
+
 func outboundBatchSelector(tag string, refs []string, def string) json.RawMessage {
 	opts := map[string]any{"type": "selector", "tag": tag, "outbounds": refs}
 	if def != "" {
@@ -65,6 +73,24 @@ func requireOutboundBatchUnchanged(t *testing.T, before, after map[string]int64,
 
 func outboundBatchIssueAt(issues []OutboundBatchIssue, index int) bool {
 	for _, issue := range issues {
+		if issue.Index != nil && *issue.Index == index {
+			return true
+		}
+	}
+	return false
+}
+
+func outboundBatchIssueCodeAt(issues []OutboundBatchIssue, index int, code string) bool {
+	for _, issue := range issues {
+		if issue.Code != code {
+			continue
+		}
+		if index < 0 {
+			if issue.Index == nil {
+				return true
+			}
+			continue
+		}
 		if issue.Index != nil && *issue.Index == index {
 			return true
 		}
@@ -496,6 +522,231 @@ func TestOutboundBatchApplyStatesReplayAndConcurrencyBothBackends(t *testing.T) 
 		afterConcurrent := outboundBatchSnapshot(t, db)
 		if afterConcurrent["outbounds"] != beforeConcurrent["outbounds"]+3 || afterConcurrent["changes"] != beforeConcurrent["changes"]+1 || afterConcurrent["batches"] != beforeConcurrent["batches"]+1 {
 			t.Fatalf("concurrent same-key wrote duplicate rows: before=%v after=%v", beforeConcurrent, afterConcurrent)
+		}
+	})
+}
+
+func TestOutboundBatchRejectsEmptyGroupsAndReferenceCyclesBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := clientPageSetup(t)
+		prevCore := corePtr
+		corePtr = nil
+		defer func() { corePtr = prevCore }()
+		prevApply := applyImportCore
+		applyImportCore = nil
+		defer func() { applyImportCore = prevApply }()
+		if err := db.Where("1 = 1").Delete(&model.Outbound{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Where("1 = 1").Delete(&model.Endpoint{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.Endpoint{Type: "wireguard", Tag: "fw-ep", Options: json.RawMessage(`{"private_key":"ep-secret"}`)}).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		// Measured sing-box option validation is deserialize-only: every one of
+		// these invalid single outbounds decodes without error, so the batch
+		// preflight itself must reject the empty group and indirect cycles.
+		probes := []struct {
+			label string
+			raw   json.RawMessage
+		}{
+			{"urltest-cycle-item", outboundBatchGroup("cyc-g1", []string{"cyc-g2"}, "")},
+			{"selector-cycle-item", outboundBatchSelector("cyc-g2", []string{"cyc-g1"}, "")},
+			{"detour-cycle-a", outboundBatchSocksDetour("det-a", "det-b", "cycle-secret-a")},
+			{"detour-cycle-b", outboundBatchSocksDetour("det-b", "det-a", "cycle-secret-b")},
+			{"empty-selector", outboundBatchSelector("empty-sel", []string{}, "")},
+			{"empty-urltest-omitted", json.RawMessage(`{"type":"urltest","tag":"empty-ut"}`)},
+		}
+		for _, probe := range probes {
+			err := validationCore().ValidateOutbound(probe.raw)
+			t.Logf("PROBE ValidateOutbound %s err=%v", probe.label, err)
+			if err != nil {
+				t.Fatalf("ValidateOutbound unexpectedly rejected %s: %v", probe.label, err)
+			}
+		}
+
+		cases := []struct {
+			name      string
+			req       *OutboundBatchRequest
+			wantCodes map[int]string
+		}{
+			{"urltest-selector-cycle", outboundBatchReq(
+				outboundBatchGroup("cyc-g1", []string{"cyc-g2"}, ""),
+				outboundBatchSelector("cyc-g2", []string{"cyc-g1"}, ""),
+			), map[int]string{0: "OUTBOUND_REFERENCE_CYCLE", 1: "OUTBOUND_REFERENCE_CYCLE"}},
+			{"detour-cycle", outboundBatchReq(
+				outboundBatchSocksDetour("det-a", "det-b", "cycle-secret-a"),
+				outboundBatchSocksDetour("det-b", "det-a", "cycle-secret-b"),
+			), map[int]string{0: "OUTBOUND_REFERENCE_CYCLE", 1: "OUTBOUND_REFERENCE_CYCLE"}},
+			{"empty-selector", outboundBatchReq(
+				outboundBatchSocks("empty-anchor", "empty-secret"),
+				outboundBatchSelector("empty-sel", []string{}, ""),
+			), map[int]string{1: "OUTBOUND_GROUP_EMPTY"}},
+			{"empty-urltest", outboundBatchReq(
+				outboundBatchSocks("empty-anchor2", "empty-secret2"),
+				json.RawMessage(`{"type":"urltest","tag":"empty-ut"}`),
+			), map[int]string{1: "OUTBOUND_GROUP_EMPTY"}},
+			{"empty-urltest-null", outboundBatchReq(
+				json.RawMessage(`{"type":"urltest","tag":"empty-ut2","outbounds":null,"interval":"30s"}`),
+			), map[int]string{0: "OUTBOUND_GROUP_EMPTY"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				before := outboundBatchSnapshot(t, db)
+				dry, dryErr := (&OutboundBatchService{}).CreateBatch(&OutboundBatchRequest{Outbounds: tc.req.Outbounds, DryRun: true}, "admin", "unused")
+				if dryErr != nil || dry == nil || !dry.DryRun || dry.Valid || dry.Saved {
+					t.Fatalf("%s dryRun wrong: res=%+v err=%+v", tc.name, dry, dryErr)
+				}
+				for idx, code := range tc.wantCodes {
+					if !outboundBatchIssueCodeAt(dry.Issues, idx, code) {
+						t.Fatalf("%s dryRun missing %s at %d: %+v", tc.name, code, idx, dry.Issues)
+					}
+				}
+				res, berr := (&OutboundBatchService{}).CreateBatch(tc.req, "admin", "key-"+tc.name)
+				if res != nil || berr == nil || berr.Code != "VALIDATION_FAILED" || berr.Saved {
+					t.Fatalf("%s commit wrong: res=%+v err=%+v", tc.name, res, berr)
+				}
+				for idx, code := range tc.wantCodes {
+					if !outboundBatchIssueCodeAt(berr.Issues, idx, code) {
+						t.Fatalf("%s commit missing %s at %d: %+v", tc.name, code, idx, berr.Issues)
+					}
+				}
+				raw, _ := json.Marshal(berr)
+				for _, forbidden := range []string{"secret", "cyc-", "det-", "empty-sel", "empty-ut"} {
+					if strings.Contains(string(raw), forbidden) {
+						t.Fatalf("%s error leaked %q: %s", tc.name, forbidden, raw)
+					}
+				}
+				requireOutboundBatchUnchanged(t, before, outboundBatchSnapshot(t, db), tc.name)
+			})
+		}
+
+		// Legal forward references (groups to later batch items, an existing
+		// endpoint, and a detour to a later item) still pass preflight and save.
+		fwd := outboundBatchReq(
+			outboundBatchSelector("fw-def", []string{"fw-g2"}, "fw-g2"),
+			outboundBatchGroup("fw-g2", []string{"fw-socks", "fw-ep"}, ""),
+			outboundBatchSocksDetour("fw-det", "fw-socks", "fw-det-secret"),
+			outboundBatchSocks("fw-socks", "fw-sock-secret"),
+		)
+		dry, dryErr := (&OutboundBatchService{}).CreateBatch(&OutboundBatchRequest{Outbounds: fwd.Outbounds, DryRun: true}, "admin", "unused")
+		if dryErr != nil || dry == nil || !dry.Valid || dry.IssuesTruncated || len(dry.Issues) != 0 {
+			t.Fatalf("forward references dryRun rejected: res=%+v err=%+v", dry, dryErr)
+		}
+		res, berr := (&OutboundBatchService{}).CreateBatch(fwd, "admin", "forward-ref-key")
+		if berr != nil || res == nil || !res.Saved || res.Count != 4 {
+			t.Fatalf("forward references batch failed: res=%+v err=%+v", res, berr)
+		}
+		var detRow model.Outbound
+		if err := db.Where("tag = ?", "fw-det").First(&detRow).Error; err != nil {
+			t.Fatal(err)
+		}
+		var detOpts map[string]json.RawMessage
+		if err := json.Unmarshal(detRow.Options, &detOpts); err != nil {
+			t.Fatal(err)
+		}
+		var detour string
+		_ = json.Unmarshal(detOpts["detour"], &detour)
+		if detour != "fw-socks" {
+			t.Fatalf("forward detour changed: %q", detour)
+		}
+	})
+}
+
+func TestOutboundBatchImplicitDefaultGuardBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevCore := corePtr
+		corePtr = nil
+		defer func() { corePtr = prevCore }()
+		inbound, db := setupBindingTest(t)
+		applyImportCore = func() error { return nil }
+		defer func() { applyImportCore = nil }()
+
+		seed, seedErr := (&ImportService{}).Import(importTestRequest(inbound.Id, "203.0.2.90:1080:guard-user:guard-pw"), "admin", "guard-seed", "panel.example")
+		if seedErr != nil || seed == nil {
+			t.Fatalf("seed import failed: %+v %+v", seed, seedErr)
+		}
+		if err := db.Where("tag = ?", "direct").Delete(&model.Outbound{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		var first model.Outbound
+		if err := db.Order("id ASC").First(&first).Error; err != nil {
+			t.Fatal(err)
+		}
+		var bound int64
+		if err := db.Model(&model.ClientEgressBinding{}).Where("outbound_id = ?", first.Id).Count(&bound).Error; err != nil || bound == 0 {
+			t.Fatalf("expected first remaining outbound to be exclusively bound: %+v count=%d err=%v", first, bound, err)
+		}
+
+		// The single-item outbound path rejects adding an outbound in this state;
+		// the batch preflight and write path must reach the same verdict.
+		singleRaw, _ := json.Marshal(map[string]any{
+			"type": "socks", "tag": "single-new", "server": "198.51.100.40", "server_port": 1080,
+		})
+		tx := db.Begin()
+		singleErr := (&OutboundService{}).Save(tx, "new", singleRaw)
+		_ = tx.Rollback().Error
+		if singleErr == nil || !strings.Contains(singleErr.Error(), "route.final is unset") {
+			t.Fatalf("single new outbound guard did not reject: %v", singleErr)
+		}
+
+		req := outboundBatchReq(outboundBatchSocks("guard-new", "guard-secret"))
+		before := outboundBatchSnapshot(t, db)
+		dry, dryErr := (&OutboundBatchService{}).CreateBatch(&OutboundBatchRequest{Outbounds: req.Outbounds, DryRun: true}, "admin", "unused")
+		if dryErr != nil || dry == nil || dry.Valid || !outboundBatchIssueCodeAt(dry.Issues, -1, "IMPLICIT_DEFAULT_CONFLICT") {
+			t.Fatalf("implicit default dryRun wrong: res=%+v err=%+v", dry, dryErr)
+		}
+		res, berr := (&OutboundBatchService{}).CreateBatch(req, "admin", "guard-key")
+		if res != nil || berr == nil || berr.Code != "IMPLICIT_DEFAULT_CONFLICT" || berr.Saved || !strings.Contains(berr.Message, "route.final is unset") {
+			t.Fatalf("implicit default batch wrong: res=%+v err=%+v", res, berr)
+		}
+		if strings.Contains(berr.Message, first.Tag) || strings.Contains(berr.Message, "guard-") {
+			t.Fatalf("implicit default error leaked tags: %+v", berr)
+		}
+		requireOutboundBatchUnchanged(t, before, outboundBatchSnapshot(t, db), "implicit default batch")
+
+		// An explicit route.final makes the guard pass; the appended batch rows
+		// must leave the existing first outbound untouched.
+		var setting model.Setting
+		if err := db.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil {
+			t.Fatal(err)
+		}
+		base := setting.Value
+		if strings.TrimSpace(base) == "" {
+			base = defaultConfig
+		}
+		var cfg map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(base), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		routeMap := map[string]json.RawMessage{}
+		if rawRoute, ok := cfg["route"]; ok {
+			_ = json.Unmarshal(rawRoute, &routeMap)
+		}
+		finalJSON, _ := json.Marshal(first.Tag)
+		routeMap["final"] = finalJSON
+		cfg["route"], _ = json.Marshal(routeMap)
+		encoded, _ := json.Marshal(cfg)
+		if setting.Id == 0 {
+			if err := db.Create(&model.Setting{Key: "config", Value: string(encoded)}).Error; err != nil {
+				t.Fatal(err)
+			}
+		} else if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encoded)).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		okRes, okErr := (&OutboundBatchService{}).CreateBatch(req, "admin", "guard-key-ok")
+		if okErr != nil || okRes == nil || !okRes.Saved || okRes.Count != 1 {
+			t.Fatalf("batch with explicit route.final failed: res=%+v err=%+v", okRes, okErr)
+		}
+		var firstAfter model.Outbound
+		if err := db.Order("id ASC").First(&firstAfter).Error; err != nil {
+			t.Fatal(err)
+		}
+		if firstAfter.Id != first.Id || firstAfter.Tag != first.Tag {
+			t.Fatalf("first outbound changed after batch: before=%+v after=%+v", first, firstAfter)
 		}
 	})
 }
