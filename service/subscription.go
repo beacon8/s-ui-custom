@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"strings"
+	"sync"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -83,22 +84,6 @@ func decryptSubscriptionTokenRawWith(aead cipher.AEAD, raw []byte) (string, erro
 		return "", common.NewError("subscription token cannot be decrypted; was the panel secret changed?")
 	}
 	return string(plain), nil
-}
-
-// subscriptionCipherLoader loads the panel AEAD at most once per batch, so
-// legacy token links never query the secret setting once per member.
-type subscriptionCipherLoader struct {
-	loaded bool
-	aead   cipher.AEAD
-	err    error
-}
-
-func (l *subscriptionCipherLoader) get() (cipher.AEAD, error) {
-	if !l.loaded {
-		l.loaded = true
-		l.aead, l.err = subscriptionCipher()
-	}
-	return l.aead, l.err
 }
 
 // CheckSubscriptionToken compares a supplied token in constant time.
@@ -680,7 +665,7 @@ func (s *ImportService) EnrichImportResult(db *gorm.DB, res *ImportResult, hostn
 		Where("sub_id = ? AND batch_id = ?", groupSubID, res.BatchID).First(&group).Error
 	if err != nil {
 		if !database.IsNotFound(err) {
-			logger.Warning("unable to load subscription group: ", err)
+			logger.Warning("unable to load subscription group")
 		}
 		return
 	}
@@ -688,14 +673,15 @@ func (s *ImportService) EnrichImportResult(db *gorm.DB, res *ImportResult, hostn
 	res.GroupSubscription.Revoked = group.Revoked
 
 	base := ""
-	var loader subscriptionCipherLoader
+	var loadAEAD func() (cipher.AEAD, error)
 	if includeLinks {
+		loadAEAD = sync.OnceValues(subscriptionCipher)
 		computedBase, err := SubscriptionLinkBase(hostname)
 		if err != nil {
-			logger.Warning("unable to build subscription base: ", err)
+			logger.Warning("unable to build subscription base")
 		} else {
 			base = computedBase
-			if link, err := groupSubscriptionLinkWithAEADLoader(base, &group, loader.get); err == nil {
+			if link, err := groupSubscriptionLinkWithAEADLoader(base, &group, loadAEAD); err == nil {
 				res.GroupSubscription.Link = link
 			}
 		}
@@ -729,7 +715,7 @@ func (s *ImportService) EnrichImportResult(db *gorm.DB, res *ImportResult, hostn
 		var members []model.SubscriptionMember
 		if err := db.Model(&model.SubscriptionMember{}).Select(strings.Join(memberFields, ", ")).
 			Where("group_id = ? AND sub_id IN ?", group.Id, itemIDs).Find(&members).Error; err != nil {
-			logger.Warning("unable to load subscription members: ", err)
+			logger.Warning("unable to load subscription members")
 			continue
 		}
 		bySubID := make(map[string]*model.SubscriptionMember, len(members))
@@ -747,7 +733,7 @@ func (s *ImportService) EnrichImportResult(db *gorm.DB, res *ImportResult, hostn
 			}
 			item.SubscriptionRevoked = member.Revoked
 			if includeLinks && base != "" {
-				if link, err := memberSubscriptionLinkWithAEADLoader(base, member, loader.get); err == nil {
+				if link, err := memberSubscriptionLinkWithAEADLoader(base, member, loadAEAD); err == nil {
 					item.SubscriptionLink = link
 				}
 			}
