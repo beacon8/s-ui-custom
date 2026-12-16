@@ -601,10 +601,22 @@ func TestLocalQuotaStopsForwardingWithoutControlPlane(t *testing.T) {
 	ctx := context.Background()
 	_, err := f.coord.Assign(ctx, 3001, "node-a", CredentialHash(token), egress.Addr(), time.Hour, 1)
 	requireNoError(t, err)
-	requireEntryMarker(t, f.request(f.nodeA.EntryAddr(), token, "/q?rid=first"), "egress-carol", "rid=first")
+	// Only one byte remains, far less than the egress response: the request
+	// must not be reported as a successful full response. It delivers at most
+	// one byte, consumes exactly that byte, and closes the connection abruptly.
+	reply := f.rawMaybe(f.nodeA.EntryAddr(), token, http.MethodGet, "/q?rid=first", "")
+	if reply.err == nil {
+		t.Fatalf("over-quota large response was reported as complete success: status=%d body=%q", reply.status, reply.body)
+	}
+	if len(reply.body) > 1 {
+		t.Fatalf("over-quota response body length = %d, want <=1 delivered byte", len(reply.body))
+	}
 	st := f.nodeA.Status(3001)
 	if st.RemainingQuota != 0 {
-		t.Fatalf("remaining quota = %d, want 0", st.RemainingQuota)
+		t.Fatalf("remaining quota = %d, want 0 after exactly one delivered byte", st.RemainingQuota)
+	}
+	if st.Ambiguous == "" {
+		t.Fatalf("partial quota-cut response was not marked ambiguous: %+v", st)
 	}
 	hits := egress.Hits()
 	f.transport.setDown(true)

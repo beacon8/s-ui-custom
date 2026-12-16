@@ -1,7 +1,9 @@
 package sharding
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -12,6 +14,42 @@ import (
 	"testing"
 	"time"
 )
+
+type maybeReply struct {
+	status  int
+	body    string
+	errCode string
+	err     error
+}
+
+func (f *shardFixture) rawMaybe(entryAddr, token, method, path, body string) maybeReply {
+	f.t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = bytes.NewReader([]byte(body))
+	}
+	req, err := http.NewRequest(method, "http://"+entryAddr+path, reader)
+	if err != nil {
+		f.t.Fatalf("build request: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return maybeReply{err: err}
+	}
+	defer resp.Body.Close()
+	respBody, readErr := io.ReadAll(resp.Body)
+	reply := maybeReply{status: resp.StatusCode, body: string(respBody), err: readErr}
+	if readErr == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		var ee entryError
+		if json.Unmarshal(respBody, &ee) == nil {
+			reply.errCode = ee.Error
+		}
+	}
+	return reply
+}
 
 type blockingWireConn struct {
 	readStarted  chan struct{}
@@ -137,75 +175,108 @@ func TestCountingConnCloseWaitsForInflightReadWriteCounts(t *testing.T) {
 	}
 }
 
-func TestSmallQuotaConcurrentRequestBusyAndExhausted(t *testing.T) {
-	f := newFixture(t)
-	entered := make(chan struct{}, 1)
-	release := make(chan struct{})
-	var hits atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		select {
-		case entered <- struct{}{}:
-		default:
+func TestSmallQuotaConcurrentReservationAndSufficientParallel(t *testing.T) {
+	t.Run("parallel with sufficient quota succeeds", func(t *testing.T) {
+		f := newFixture(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("12345"))
+		}))
+		t.Cleanup(srv.Close)
+		addr := srv.URL[len("http://"):]
+		const (
+			alice      = ClientID(9899)
+			tokenAlice = "synthetic-alice-token-parallel"
+		)
+		ctx := context.Background()
+		_, err := f.coord.Assign(ctx, alice, "node-a", CredentialHash(tokenAlice), addr, time.Hour, 200)
+		requireNoError(t, err)
+		var wg sync.WaitGroup
+		replies := make([]rawEntryReply, 2)
+		for i := range replies {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				replies[i] = f.rawRequest(f.nodeA.EntryAddr(), tokenAlice, http.MethodPost, "/parallel", "up")
+			}(i)
 		}
-		<-release
-		w.Header().Set("Content-Type", "text/plain")
-		_, _ = w.Write([]byte("12345"))
-	}))
-	t.Cleanup(srv.Close)
-	addr := srv.URL[len("http://"):]
-	const (
-		alice      = ClientID(9901)
-		tokenAlice = "synthetic-alice-token-small-quota"
-	)
-	ctx := context.Background()
-	_, err := f.coord.Assign(ctx, alice, "node-a", CredentialHash(tokenAlice), addr, time.Hour, 15)
-	requireNoError(t, err)
+		wg.Wait()
+		for i, reply := range replies {
+			if reply.status != http.StatusOK || reply.body != "12345" {
+				t.Fatalf("parallel request %d status=%d body=%q", i, reply.status, reply.body)
+			}
+		}
+		// 2 * (2 bytes request + 5 bytes response) = 14 consumed.
+		if got := f.nodeA.Status(alice).RemainingQuota; got != 186 {
+			t.Fatalf("remaining after two parallel requests = %d, want 186", got)
+		}
+	})
 
-	done := make(chan rawEntryReply, 1)
-	go func() {
-		done <- f.rawRequest(f.nodeA.EntryAddr(), tokenAlice, http.MethodGet, "/hold", "")
-	}()
-	select {
-	case <-entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("first request never reached egress")
-	}
-	second := f.rawRequest(f.nodeA.EntryAddr(), tokenAlice, http.MethodGet, "/concurrent", "")
-	if second.status != http.StatusTooManyRequests || second.errCode != "quota_busy" {
-		t.Fatalf("concurrent small-quota request status=%d code=%q", second.status, second.errCode)
-	}
-	if hits.Load() != 1 {
-		t.Fatalf("concurrent request reached egress: hits=%d", hits.Load())
-	}
-	close(release)
-	select {
-	case first := <-done:
-		if first.status != http.StatusOK || first.body != "12345" {
-			t.Fatalf("first request status=%d body=%q", first.status, first.body)
+	t.Run("concurrent total respects shared small quota", func(t *testing.T) {
+		f := newFixture(t)
+		release := make(chan struct{})
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			<-release
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("0123456789"))
+		}))
+		t.Cleanup(srv.Close)
+		addr := srv.URL[len("http://"):]
+		const (
+			alice      = ClientID(9901)
+			tokenAlice = "synthetic-alice-token-shared-small"
+		)
+		ctx := context.Background()
+		_, err := f.coord.Assign(ctx, alice, "node-a", CredentialHash(tokenAlice), addr, time.Hour, 15)
+		requireNoError(t, err)
+		results := make(chan maybeReply, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				results <- f.rawMaybe(f.nodeA.EntryAddr(), tokenAlice, http.MethodGet, "/concurrent-shared", "")
+			}()
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("first request did not finish")
-	}
-	if got := f.nodeA.Status(alice).RemainingQuota; got != 10 {
-		t.Fatalf("remaining after first 5 bytes = %d, want 10", got)
-	}
-	for i := 0; i < 2; i++ {
-		reply := f.rawRequest(f.nodeA.EntryAddr(), tokenAlice, http.MethodGet, "/consume", "")
-		if reply.status != http.StatusOK || reply.body != "12345" {
-			t.Fatalf("sequential request %d status=%d body=%q", i, reply.status, reply.body)
+		time.Sleep(30 * time.Millisecond)
+		close(release)
+		success := 0
+		delivered := 0
+		for i := 0; i < 2; i++ {
+			select {
+			case reply := <-results:
+				delivered += len(reply.body)
+				fullSuccess := reply.err == nil && reply.status == http.StatusOK && reply.body == "0123456789"
+				if fullSuccess {
+					success++
+				} else if reply.err == nil && reply.status == http.StatusOK {
+					t.Fatalf("partial request reported as complete success: body=%q code=%q", reply.body, reply.errCode)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("concurrent quota request did not finish")
+			}
 		}
-	}
-	if got := f.nodeA.Status(alice).RemainingQuota; got != 0 {
-		t.Fatalf("remaining after 15 bytes = %d, want 0", got)
-	}
-	denied := f.rawRequest(f.nodeA.EntryAddr(), tokenAlice, http.MethodGet, "/over", "")
-	if denied.status != http.StatusTooManyRequests || denied.errCode != "quota_exhausted" {
-		t.Fatalf("exhausted request status=%d code=%q", denied.status, denied.errCode)
-	}
-	if hits.Load() != 3 {
-		t.Fatalf("egress hits = %d, want 3 (no over-quota forwarding)", hits.Load())
-	}
+		if success != 1 {
+			t.Fatalf("full successes = %d, want exactly 1 under shared quota 15 with two 10-byte responses", success)
+		}
+		if delivered > 15 {
+			t.Fatalf("total delivered bytes = %d exceeded quota 15", delivered)
+		}
+		st := f.nodeA.Status(alice)
+		if st.RemainingQuota < 0 || st.RemainingQuota > 15 {
+			t.Fatalf("remaining quota out of bounds: %d", st.RemainingQuota)
+		}
+		if st.RemainingQuota != 0 {
+			t.Fatalf("remaining quota = %d, want 0 after 10 + partial 5", st.RemainingQuota)
+		}
+		denied := f.rawMaybe(f.nodeA.EntryAddr(), tokenAlice, http.MethodGet, "/over", "")
+		if denied.status != http.StatusTooManyRequests || denied.errCode != "quota_exhausted" {
+			t.Fatalf("exhausted request status=%d code=%q err=%v", denied.status, denied.errCode, denied.err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("egress hits = %d, want 2 concurrent requests", hits.Load())
+		}
+	})
 }
 
 func TestSmallQuotaAmbiguousDisconnectStopsServing(t *testing.T) {
@@ -272,7 +343,7 @@ func TestSmallQuotaAmbiguousDisconnectStopsServing(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	close(releaseNext)
 	st := waitNodeStatus(t, f.nodeA, alice, func(st NodeStatus) bool { return st.Inflight == 0 && st.Ambiguous != "" })
-	if st.RemainingQuota != 100 || st.Settled {
+	if st.RemainingQuota < 0 || st.RemainingQuota > 100 || st.Settled {
 		t.Fatalf("unexpected ambiguous finite-quota status: %+v", st)
 	}
 	denied := f.rawRequest(f.nodeA.EntryAddr(), tokenAlice, http.MethodGet, "/after-ambiguous", "")
@@ -282,4 +353,77 @@ func TestSmallQuotaAmbiguousDisconnectStopsServing(t *testing.T) {
 	if hits.Load() != 1 {
 		t.Fatalf("egress hits = %d, want 1", hits.Load())
 	}
+}
+
+func TestCountingConnWireQuotaReservation(t *testing.T) {
+	t.Run("write caps at remaining and rejects next write", func(t *testing.T) {
+		f := newFixture(t)
+		egress := newFixedEgress(t, "ok")
+		const (
+			alice = ClientID(9921)
+			token = "synthetic-alice-token-wire-quota-write"
+		)
+		ctx := context.Background()
+		_, err := f.coord.Assign(ctx, alice, "node-a", CredentialHash(token), egress.addr, time.Hour, 10)
+		requireNoError(t, err)
+		left, right := net.Pipe()
+		meter := &wireMeter{node: f.nodeA, clientID: alice, generation: 1, closed: make(chan struct{})}
+		conn := &countingConn{Conn: left, meter: meter}
+		meter.attach(conn)
+		readDone := make(chan int, 1)
+		go func() {
+			buf := make([]byte, 10)
+			n, _ := io.ReadFull(right, buf)
+			readDone <- n
+		}()
+		n, err := conn.Write([]byte("0123456789AB"))
+		if n != 10 || !errors.Is(err, errWireQuotaExceeded) {
+			t.Fatalf("capped Write = %d, %v; want 10, quota exceeded", n, err)
+		}
+		if got := <-readDone; got != 10 {
+			t.Fatalf("peer read = %d, want 10", got)
+		}
+		if st := f.nodeA.Status(alice); st.RemainingQuota != 0 {
+			t.Fatalf("remaining quota = %d, want 0", st.RemainingQuota)
+		}
+		if n, err := conn.Write([]byte("x")); n != 0 || !errors.Is(err, errWireQuotaExceeded) {
+			t.Fatalf("Write after exhaustion = %d, %v", n, err)
+		}
+		_ = right.Close()
+		_ = conn.Close()
+	})
+
+	t.Run("read only returns reservable bytes and rejects excess", func(t *testing.T) {
+		f := newFixture(t)
+		egress := newFixedEgress(t, "ok")
+		const (
+			alice = ClientID(9922)
+			token = "synthetic-alice-token-wire-quota-read"
+		)
+		ctx := context.Background()
+		_, err := f.coord.Assign(ctx, alice, "node-a", CredentialHash(token), egress.addr, time.Hour, 10)
+		requireNoError(t, err)
+		left, right := net.Pipe()
+		meter := &wireMeter{node: f.nodeA, clientID: alice, generation: 1, closed: make(chan struct{})}
+		conn := &countingConn{Conn: left, meter: meter}
+		meter.attach(conn)
+		writeDone := make(chan int, 1)
+		go func() {
+			n, _ := right.Write([]byte("0123456789AB"))
+			writeDone <- n
+		}()
+		buf := make([]byte, 16)
+		n, err := conn.Read(buf)
+		if n != 10 || !errors.Is(err, errWireQuotaExceeded) {
+			t.Fatalf("capped Read = %d, %v; want 10, quota exceeded", n, err)
+		}
+		if got := <-writeDone; got != 12 {
+			t.Fatalf("peer wrote = %d, want 12", got)
+		}
+		if st := f.nodeA.Status(alice); st.RemainingQuota != 0 {
+			t.Fatalf("remaining quota = %d, want 0", st.RemainingQuota)
+		}
+		_ = right.Close()
+		_ = conn.Close()
+	})
 }

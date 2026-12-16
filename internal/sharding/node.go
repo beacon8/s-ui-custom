@@ -51,8 +51,8 @@ type nodeClient struct {
 	isolated            bool
 	settled             bool
 	ambiguous           string
-	quotaBusy           bool
 	quotaBlocked        bool
+	quotaInitial        int64
 	inflight            int
 	usage               Usage
 	finalUsage          Usage
@@ -297,8 +297,9 @@ func (n *Node) ApplyCommand(cmd Command) (Ack, error) {
 				LeaseUntil:     cmd.LeaseUntil,
 				RemainingQuota: cmd.RemainingQuota,
 			},
-			lastSeq:   cmd.Seq,
-			lastCmdID: cmd.ID,
+			lastSeq:      cmd.Seq,
+			lastCmdID:    cmd.ID,
+			quotaInitial: cmd.RemainingQuota,
 		}
 		n.clients[cmd.ClientID] = next
 		n.tokens[cmd.TokenHash] = cmd.ClientID
@@ -670,6 +671,49 @@ func denyEntry(w http.ResponseWriter, status int, code string) {
 	writeControlJSON(w, status, entryError{Error: code})
 }
 
+func (n *Node) reserveQuota(clientID ClientID, generation uint64, want int64) int64 {
+	if want <= 0 {
+		return 0
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	st := n.clients[clientID]
+	if st == nil || st.grant.Generation != generation {
+		return 0
+	}
+	remaining := st.grant.RemainingQuota
+	if remaining < 0 {
+		return want
+	}
+	if remaining == 0 {
+		return 0
+	}
+	if want > remaining {
+		want = remaining
+	}
+	st.grant.RemainingQuota = remaining - want
+	return want
+}
+
+func (n *Node) refundQuota(clientID ClientID, generation uint64, amount int64) {
+	if amount <= 0 {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	st := n.clients[clientID]
+	if st == nil || st.grant.Generation != generation {
+		return
+	}
+	if st.grant.RemainingQuota < 0 {
+		return
+	}
+	st.grant.RemainingQuota += amount
+	if st.quotaInitial >= 0 && st.grant.RemainingQuota > st.quotaInitial {
+		st.grant.RemainingQuota = st.quotaInitial
+	}
+}
+
 const maxSampleBody = 1 << 20
 
 // serveEntry authenticates a client credential and forwards only through that
@@ -726,27 +770,20 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 		denyEntry(w, http.StatusTooManyRequests, "quota_exhausted")
 		return
 	}
-	if st.grant.RemainingQuota > 0 {
-		if st.quotaBusy {
-			n.mu.Unlock()
-			denyEntry(w, http.StatusTooManyRequests, "quota_busy")
-			return
-		}
-		st.quotaBusy = true
-	}
 	gen := st.grant.Generation
 	wireAccounting := n.wireAccounting
 	st.inflight++
 	n.mu.Unlock()
 
 	var (
-		outcomeOK bool
-		ambiguity string
-		upBytes   int64
-		downBytes int64
+		outcomeOK    bool
+		exactFailure bool
+		ambiguity    string
+		upBytes      int64
+		downBytes    int64
 	)
 	defer func() {
-		n.finishEntry(clientID, gen, outcomeOK, upBytes, downBytes, ambiguity)
+		n.finishEntry(clientID, gen, outcomeOK, exactFailure, upBytes, downBytes, ambiguity)
 	}()
 
 	// Read the inbound request body once before dialing the egress. This
@@ -765,6 +802,17 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	upBytes = int64(len(body))
+	if !wireAccounting {
+		reserved := n.reserveQuota(clientID, gen, int64(len(body)))
+		if reserved < int64(len(body)) {
+			if reserved > 0 {
+				n.refundQuota(clientID, gen, reserved)
+			}
+			exactFailure = true
+			denyEntry(w, http.StatusTooManyRequests, "quota_exhausted")
+			return
+		}
+	}
 	var bodyReader io.Reader
 	if len(body) > 0 {
 		bodyReader = bytes.NewReader(body)
@@ -778,7 +826,7 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 	}
 	var meter *wireMeter
 	if wireAccounting {
-		meter = newWireMeter()
+		meter = &wireMeter{node: n, clientID: clientID, generation: gen, closed: make(chan struct{})}
 		outReq = outReq.WithContext(context.WithValue(outReq.Context(), wireMeterContextKey{}, meter))
 	}
 	if ct := r.Header.Get("Content-Type"); ct != "" {
@@ -804,7 +852,65 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	down, copyErr := io.Copy(flushWriter{w: w, flusher: flusherOf(w)}, resp.Body)
+	flusher := flusherOf(w)
+	buf := make([]byte, 32*1024)
+	var down int64
+	var copyErr error
+	quotaCut := false
+	for {
+		nRead, readErr := resp.Body.Read(buf)
+		if nRead > 0 {
+			writeSlice := buf[:nRead]
+			if !wireAccounting {
+				allowed := n.reserveQuota(clientID, gen, int64(nRead))
+				if allowed < int64(nRead) {
+					if allowed > 0 {
+						written, _ := w.Write(buf[:allowed])
+						if flusher != nil {
+							flusher.Flush()
+						}
+						down += int64(written)
+						if int64(written) < allowed {
+							n.refundQuota(clientID, gen, allowed-int64(written))
+						}
+					}
+					quotaCut = true
+					break
+				}
+			}
+			written, writeErr := w.Write(writeSlice)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			if !wireAccounting && written < nRead {
+				n.refundQuota(clientID, gen, int64(nRead-written))
+			}
+			down += int64(written)
+			if writeErr != nil {
+				copyErr = writeErr
+				break
+			}
+			if written != nRead {
+				copyErr = io.ErrShortWrite
+				break
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			copyErr = readErr
+			break
+		}
+	}
+	if quotaCut {
+		ambiguity = "quota_exceeded_mid_response"
+		if meter != nil {
+			meter.cleanupOnError()
+		}
+		abortHTTPResponse(w)
+		return
+	}
 	if closeErr := resp.Body.Close(); closeErr != nil && copyErr == nil {
 		copyErr = closeErr
 		ambiguity = "response_close_failed"
@@ -845,7 +951,12 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 
 type wireMeterContextKey struct{}
 
+var errWireQuotaExceeded = errors.New("sharding: quota exceeded")
+
 type wireMeter struct {
+	node       *Node
+	clientID   ClientID
+	generation uint64
 	mu         sync.Mutex
 	conn       *countingConn
 	closed     chan struct{}
@@ -961,6 +1072,16 @@ func (c *countingConn) Read(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	n, err := c.Conn.Read(p)
+	if n > 0 && c.meter != nil && c.meter.node != nil {
+		reserved := c.meter.node.reserveQuota(c.meter.clientID, c.meter.generation, int64(n))
+		if reserved < int64(n) {
+			c.finishOp(true, int(reserved))
+			if reserved == 0 {
+				return 0, errWireQuotaExceeded
+			}
+			return int(reserved), errWireQuotaExceeded
+		}
+	}
 	c.finishOp(true, n)
 	return n, err
 }
@@ -969,8 +1090,22 @@ func (c *countingConn) Write(p []byte) (int, error) {
 	if !c.beginOp() {
 		return 0, net.ErrClosed
 	}
-	n, err := c.Conn.Write(p)
+	allowed := int64(len(p))
+	if c.meter != nil && c.meter.node != nil {
+		allowed = c.meter.node.reserveQuota(c.meter.clientID, c.meter.generation, int64(len(p)))
+		if allowed == 0 {
+			c.finishOp(false, 0)
+			return 0, errWireQuotaExceeded
+		}
+	}
+	n, err := c.Conn.Write(p[:allowed])
+	if c.meter != nil && c.meter.node != nil && allowed > int64(n) {
+		c.meter.node.refundQuota(c.meter.clientID, c.meter.generation, allowed-int64(n))
+	}
 	c.finishOp(false, n)
+	if err == nil && allowed < int64(len(p)) {
+		err = errWireQuotaExceeded
+	}
 	return n, err
 }
 
@@ -998,6 +1133,17 @@ func (c *countingConn) Close() error {
 	return err
 }
 
+func abortHTTPResponse(w http.ResponseWriter) {
+	if hijacker, ok := w.(http.Hijacker); ok {
+		if conn, _, err := hijacker.Hijack(); err == nil {
+			_ = conn.Close()
+			return
+		}
+	}
+	// Fallback: net/http closes the connection if a handler panics with this value.
+	panic(http.ErrAbortHandler)
+}
+
 type flushWriter struct {
 	w       http.ResponseWriter
 	flusher http.Flusher
@@ -1021,7 +1167,7 @@ func (fw flushWriter) Write(p []byte) (int, error) {
 // finishEntry records the outcome of one in-flight request and, once the
 // generation is isolated with no remaining in-flight request and no ambiguous
 // accounting, freezes the final snapshot used for settlement.
-func (n *Node) finishEntry(clientID ClientID, generation uint64, ok bool, upBytes, downBytes int64, ambiguity string) {
+func (n *Node) finishEntry(clientID ClientID, generation uint64, ok, exactFailure bool, upBytes, downBytes int64, ambiguity string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	st := n.clients[clientID]
@@ -1031,17 +1177,13 @@ func (n *Node) finishEntry(clientID ClientID, generation uint64, ok bool, upByte
 	if st.inflight > 0 {
 		st.inflight--
 	}
-	st.quotaBusy = false
 	if ok && ambiguity == "" {
 		st.usage.Requests++
 		st.usage.BytesUp += upBytes
 		st.usage.BytesDown += downBytes
-		if st.grant.RemainingQuota > 0 {
-			st.grant.RemainingQuota -= upBytes + downBytes
-			if st.grant.RemainingQuota < 0 {
-				st.grant.RemainingQuota = 0
-			}
-		}
+	} else if exactFailure && ambiguity == "" {
+		// Deterministically rejected before any upstream forwarding; no usage
+		// or ambiguity change.
 	} else {
 		if ambiguity == "" {
 			ambiguity = "request_failed"
