@@ -142,21 +142,16 @@
           </div>
 
           <template v-if="cond.kind === 'tags'">
-            <a-select
+            <ReferenceSelect
               :id="conditionInputId(cond.key)"
               :value="asArray(rule[cond.key])"
+              :kind="cond.key === 'auth_user' ? 'client' : cond.key === 'inbound' ? 'inbound' : 'outbound'"
+              :active="visible"
+              :prefer-inbound-when-empty="cond.key === 'preferred_by'"
               mode="tags"
               style="width: 100%"
               @update:value="setCondition(cond.key, $event)"
-            >
-              <a-select-option
-                v-for="item in optionsFor(cond)"
-                :key="String(item)"
-                :value="item"
-              >
-                {{ item }}
-              </a-select-option>
-            </a-select>
+            />
           </template>
 
           <template v-else-if="cond.kind === 'multi'">
@@ -222,7 +217,7 @@
               @update:value="setCondition('rule_set', $event)"
             >
               <a-select-option
-                v-for="item in optionsFor(cond)"
+                v-for="item in rsTags"
                 :key="item"
                 :value="item"
               >
@@ -275,6 +270,7 @@
 import { computed, nextTick, ref, useId } from 'vue'
 import { i18n } from '@/locales'
 import ExpTextarea from '@/components/ExpTextarea.vue'
+import ReferenceSelect from '@/rules/ReferenceSelect.vue'
 import type { rule as RouteRule } from '@/types/rules'
 
 interface RuleShape {
@@ -319,10 +315,8 @@ const model = defineModel<RouteRule>('rule', { required: true })
 const invert = defineModel<boolean>('invert', { default: false })
 const rule = computed(() => model.value as unknown as RuleShape)
 
-const props = defineProps<{
-  clients?: string[]
-  inTags?: string[]
-  outTags?: string[]
+defineProps<{
+  visible?: boolean
   rsTags?: string[]
 }>()
 
@@ -439,21 +433,6 @@ function setText(key: string, value: string) {
     return
   }
   setCondition(key, splitLines(value))
-}
-
-function optionsFor(def: ConditionDef): (string | number)[] {
-  switch (def.key) {
-    case 'inbound':
-      return props.inTags ?? []
-    case 'auth_user':
-      return props.clients ?? []
-    case 'rule_set':
-      return props.rsTags ?? []
-    case 'preferred_by':
-      return props.outTags?.length ? props.outTags : (props.inTags ?? [])
-    default:
-      return []
-  }
 }
 
 function isActive(key: string): boolean {

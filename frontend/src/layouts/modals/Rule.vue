@@ -49,9 +49,7 @@
         <RuleOptions
           :rule="simpleRule"
           :invert="Boolean(ruleData.invert)"
-          :clients="clients"
-          :in-tags="inTags"
-          :out-tags="outTags"
+          :visible="visible"
           :rs-tags="rsTags"
           @update:invert="ruleData.invert = $event"
         />
@@ -125,9 +123,7 @@
           <RuleOptions
             :rule="r"
             :invert="Boolean(r.invert)"
-            :clients="clients"
-            :in-tags="inTags"
-            :out-tags="outTags"
+            :visible="visible"
             :rs-tags="rsTags"
             @update:invert="r.invert = $event"
           />
@@ -164,18 +160,12 @@
               :label="$t('objects.outbound')"
               style="margin-bottom: 0;"
             >
-              <a-select
+              <ReferenceSelect
                 v-model:value="ruleData.outbound"
+                kind="outbound"
+                :active="visible"
                 style="width: 100%"
-              >
-                <a-select-option
-                  v-for="tag in outTags"
-                  :key="tag"
-                  :value="tag"
-                >
-                  {{ tag }}
-                </a-select-option>
-              </a-select>
+              />
             </a-form-item>
           </a-col>
         </a-row>
@@ -373,6 +363,7 @@
 import { PropType } from 'vue'
 import { rule, actionKeys } from '@/types/rules'
 import RuleOptions from '@/components/Rule.vue'
+import ReferenceSelect from '@/rules/ReferenceSelect.vue'
 import { confirmDiscard } from '@/composables/useUnsavedGuard'
 import DocLink from '@/components/DocLink.vue'
 
@@ -402,14 +393,12 @@ interface RuleFields {
 type RuleDraft = RuleFields & { type: string, mode: string, rules: rule[] }
 
 export default {
-  components: { DocLink, RuleOptions },
+  components: { DocLink, RuleOptions, ReferenceSelect },
   props: {
     visible: { type: Boolean, required: true },
     data: { type: String, default: '' },
     index: { type: Number, required: true },
-    clients: { type: Array as PropType<string[]>, default: () => [] },
-    inTags: { type: Array as PropType<string[]>, default: () => [] },
-    outTags: { type: Array as PropType<string[]>, default: () => [] },
+    defaultOutbound: { type: String, default: 'direct' },
     rsTags: { type: Array as PropType<string[]>, default: () => [] },
   },
   emits: ['close', 'save'],
@@ -519,7 +508,7 @@ export default {
           rules: <rule[]>[{}],
           invert: false,
           action: 'route',
-          outbound: this.$props.outTags[0] ?? 'direct',
+          outbound: this.defaultOutbound,
         }
         this.title = 'add'
       }

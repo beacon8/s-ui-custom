@@ -20,9 +20,7 @@
     :visible="ruleModal.visible"
     :index="ruleModal.index"
     :data="ruleModal.data"
-    :clients="clients"
-    :in-tags="inboundTags"
-    :out-tags="outboundTags"
+    :default-outbound="ruleModal.defaultOutbound"
     :rs-tags="rulesetTags"
     @close="closeRuleModal"
     @save="saveRuleModal"
@@ -33,7 +31,6 @@
     :visible="rulesetModal.visible"
     :index="rulesetModal.index"
     :data="rulesetModal.data"
-    :out-tags="outboundTags"
     @close="closeRulesetModal"
     @save="saveRulesetModal"
   />
@@ -51,7 +48,6 @@
     v-if="sectionReady"
     v-model="importRulesetsModal.visible"
     :visible="importRulesetsModal.visible"
-    :out-tags="outboundTags"
     :rs-tags="rulesetTags"
     @save="saveImportRulesets"
     @close="closeImportRulesets"
@@ -60,7 +56,6 @@
     v-if="sectionReady"
     v-model="presetRulesetsModal.visible"
     :visible="presetRulesetsModal.visible"
-    :out-tags="outboundTags"
     :rs-tags="rulesetTags"
     @save="savePresetRulesets"
     @close="presetRulesetsModal.visible = false"
@@ -97,6 +92,7 @@
     <div class="rules-actions">
       <a-button
         type="primary"
+        :loading="activeTab === 'rules' && newRuleLoading"
         @click="activeTab === 'rules' ? showRuleModal(-1) : showRulesetModal(-1)"
       >
         {{ activeTab === 'rules' ? $t('rule.add') : $t('ruleset.add') }}
@@ -140,7 +136,7 @@
             </a-menu-item>
             <a-menu-item
               key="presetRulesets"
-              @click="presetRulesetsModal.visible = true; actionMenu = false"
+              @click="showPresetRulesets(); actionMenu = false"
             >
               <template #icon>
                 <AppIcon name="star-box-multiple" />
@@ -200,20 +196,13 @@
             :label="$t('basic.routing.defaultOut')"
             style="margin-bottom: 0;"
           >
-            <a-select
+            <ReferenceSelect
               v-model:value="route.final"
+              kind="outbound"
               allow-clear
               style="width: 100%;"
               @change="(v: any) => { if (v === undefined) delete route.final }"
-            >
-              <a-select-option
-                v-for="t in outboundTags"
-                :key="t"
-                :value="t"
-              >
-                {{ t }}
-              </a-select-option>
-            </a-select>
+            />
           </a-form-item>
         </a-col>
         <a-col
@@ -228,20 +217,12 @@
             :label="$t('basic.routing.defaultDns')"
             style="margin-bottom: 0;"
           >
-            <a-select
-              v-model:value="route.default_domain_resolver"
+            <ReferenceSelect
+              v-model:value="defaultDnsTag"
+              kind="dns"
               allow-clear
               style="width: 100%;"
-              @change="(v: any) => { if (v === undefined) delete route.default_domain_resolver }"
-            >
-              <a-select-option
-                v-for="t in dnsTags"
-                :key="t"
-                :value="t"
-              >
-                {{ t }}
-              </a-select-option>
-            </a-select>
+            />
           </a-form-item>
         </a-col>
         <a-col
@@ -289,21 +270,13 @@
             :label="$t('basic.httpClient.title')"
             style="margin-bottom: 0;"
           >
-            <a-select
+            <ReferenceSelect
               v-model:value="route.default_http_client"
+              kind="httpClient"
               allow-clear
-              :not-found-content="$t('basic.httpClient.none')"
               style="width: 100%;"
               @change="(v: any) => { if (v === undefined) delete route.default_http_client }"
-            >
-              <a-select-option
-                v-for="t in httpClients"
-                :key="t"
-                :value="t"
-              >
-                {{ t }}
-              </a-select-option>
-            </a-select>
+            />
           </a-form-item>
         </a-col>
         <a-col
@@ -524,10 +497,12 @@
 </template>
 
 <script lang="ts" setup>
-import Data from '@/store/modules/data'
-import { httpClientTags } from '@/plugins/httpClient'
+import { basicsHidden } from '@/basics/useBasicsOptions'
+import ReferenceSelect from '@/rules/ReferenceSelect.vue'
+import { firstRuleOutbound, useRuleLookup } from '@/rules/lookups'
+import { isPlainObject } from '@/clients/basicsSection'
 import { push } from 'notivue'
-import { computed, reactive, ref, watch, onBeforeMount, onMounted, nextTick } from 'vue'
+import { computed, reactive, ref, watch, onBeforeMount, onBeforeUnmount, onMounted, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import RuleVue from '@/layouts/modals/Rule.vue'
 import RulesetVue from '@/layouts/modals/Ruleset.vue'
@@ -561,7 +536,7 @@ interface RouteBlock {
   rules?: RuleEntry[]
   rule_set?: ruleset[]
   final?: string
-  default_domain_resolver?: string
+  default_domain_resolver?: string | Record<string, unknown>
   default_interface?: string
   default_http_client?: string
   default_mark?: number
@@ -584,8 +559,7 @@ const normalizeRoute = (value: unknown): RouteBlock => {
   return base
 }
 
-// Local route draft/saved baseline: Data().loadData polling can replace the
-// store's config without clobbering unsaved rules edits.
+// Keep the versioned route draft separate from the bootstrap and option reads.
 const routeDraft = ref<RouteBlock>(emptyRoute())
 const savedRoute = ref<RouteBlock>(emptyRoute())
 const routeVersion = ref('')
@@ -599,16 +573,20 @@ const actionMenu = ref(false)
 const activeTab = ref<'rules' | 'rulesets'>('rules')
 const settingsOpen = ref(false)
 let loadSeq = 0
+let alive = true
+
+const validRouteRead = (value: unknown) => value === null || isPlainObject(value)
 
 const loadRouteSection = async () => {
-  if (loading.value) return
+  if (loading.value || !alive || basicsHidden()) return
   const seq = ++loadSeq
   loading.value = true
   errorMessage.value = ''
   try {
     const msg = await getConfigSection<unknown>('route')
-    if (seq !== loadSeq) return
-    if (!msg.success || !msg.obj) {
+    if (!alive || basicsHidden() || seq !== loadSeq) return
+    const version = typeof msg.obj?.version === 'string' ? msg.obj.version.trim() : ''
+    if (!msg.success || !msg.obj || !version || !validRouteRead(msg.obj.value)) {
       errorMessage.value = msg.msg || i18n.global.t('failed')
       push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
       return
@@ -616,7 +594,7 @@ const loadRouteSection = async () => {
     const loaded = normalizeRoute(msg.obj.value)
     routeDraft.value = cloneConfigSectionValue(loaded, emptyRoute())
     savedRoute.value = cloneConfigSectionValue(loaded, emptyRoute())
-    routeVersion.value = msg.obj.version
+    routeVersion.value = version
     saveNotice.value = ''
     applyResult.value = undefined
   } finally {
@@ -624,11 +602,37 @@ const loadRouteSection = async () => {
   }
 }
 
+const onVisibility = () => {
+  if (sectionReady.value) return
+  if (basicsHidden()) {
+    loadSeq++
+    loading.value = false
+  } else {
+    void loadRouteSection()
+  }
+}
+
 onBeforeMount(() => {
+  document.addEventListener('visibilitychange', onVisibility)
   void loadRouteSection()
+})
+onBeforeUnmount(() => {
+  alive = false
+  document.removeEventListener('visibilitychange', onVisibility)
 })
 
 const route = computed((): RouteBlock => routeDraft.value)
+const defaultDnsTag = computed({
+  get() {
+    const resolver = route.value.default_domain_resolver
+    return typeof resolver === 'string' ? resolver : typeof resolver?.server === 'string' ? resolver.server : undefined
+  },
+  set(tag: string | undefined) {
+    const resolver = route.value.default_domain_resolver
+    if (!tag) delete route.value.default_domain_resolver
+    else route.value.default_domain_resolver = resolver && typeof resolver === 'object' ? { ...resolver, server: tag } : tag
+  },
+})
 
 const routeMark = computed({
   get() { return route.value.default_mark ?? 0 },
@@ -642,7 +646,7 @@ const routeMark = computed({
 const stateChange = computed(() => FindDiff.deepCompare(routeDraft.value, savedRoute.value))
 
 const saveConfig = async () => {
-  if (loading.value || !sectionReady.value) return
+  if (loading.value || !sectionReady.value || !alive || basicsHidden()) return
   loading.value = true
   errorMessage.value = ''
   saveNotice.value = ''
@@ -650,7 +654,9 @@ const saveConfig = async () => {
   const requestedDraft = cloneConfigSectionValue(routeDraft.value, emptyRoute())
   try {
     const msg = await saveConfigSection('route', requestedDraft, routeVersion.value)
-    if (!msg.success || !msg.obj) {
+    if (!alive) return
+    const version = typeof msg.obj?.version === 'string' ? msg.obj.version.trim() : ''
+    if (!msg.success || !msg.obj || !version || !validRouteRead(msg.obj.value)) {
       errorMessage.value = msg.msg || i18n.global.t('failed')
       push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
       return
@@ -661,7 +667,7 @@ const saveConfig = async () => {
     if (!editedDuringSave) {
       routeDraft.value = cloneConfigSectionValue(saved, emptyRoute())
     }
-    routeVersion.value = msg.obj.version
+    routeVersion.value = version
     applyResult.value = msg.obj.apply
     saveNotice.value = configSectionApplyNotice(msg.obj.apply, (key: string) => i18n.global.t(key))
     push.success({ title: i18n.global.t('success'), message: saveNotice.value })
@@ -669,8 +675,6 @@ const saveConfig = async () => {
     loading.value = false
   }
 }
-
-const clients = computed((): string[] => Data().clients.map(c => c.name))
 
 const rules = computed((): RuleEntry[] => {
   const data = route.value
@@ -789,27 +793,20 @@ const ruleHeaders = computed(() => [
 
 const rulesetTags = computed((): string[] => rulesets.value.map(rs => rs.tag))
 
-const httpClients = computed((): string[] => httpClientTags())
-
-const dnsTags = computed((): string[] =>
-  (Data().config?.dns?.servers ?? []).map(s => s.tag).filter((t: string) => t?.length > 0))
-
-const outboundTags = computed((): string[] => [
-  ...(Data().outbounds?.map(o => o.tag) ?? []),
-  ...(Data().endpoints?.map(e => e.tag) ?? [])
-])
-
-const inboundTags = computed((): string[] => [
-  ...(Data().inbounds?.map(o => o.tag) ?? []),
-  ...(Data().endpoints?.filter(e => e.listen_port > 0).map(e => e.tag) ?? [])
-])
-
-const ruleModal = ref({ visible: false, index: -1, data: "" })
+const ruleModal = ref({ visible: false, index: -1, data: '', defaultOutbound: 'direct' })
+const ruleLookup = useRuleLookup(() => sectionReady.value && activeTab.value === 'rules')
+const newRuleLoading = ruleLookup.lookupLoading
 const showRuleModal = (index: number) => {
   if (!sectionReady.value) return
-  ruleModal.value.index = index
-  ruleModal.value.data = index == -1 ? '' : JSON.stringify(rules.value[index])
-  ruleModal.value.visible = true
+  const open = (defaultOutbound: string) => {
+    ruleModal.value = { visible: true, index, data: index === -1 ? '' : JSON.stringify(rules.value[index]), defaultOutbound }
+  }
+  if (index === -1) {
+    void ruleLookup.runLookup(firstRuleOutbound, tag => open(tag || 'direct'))
+  } else {
+    ruleLookup.cancelLookup()
+    open('direct')
+  }
 }
 const closeRuleModal = () => { ruleModal.value.visible = false }
 const saveRuleModal = (data:RuleEntry) => {
@@ -826,6 +823,7 @@ const delRule = (index: number) => {
 const rulesetModal = ref({ visible: false, index: -1, data: "" })
 const showRulesetModal = (index: number) => {
   if (!sectionReady.value) return
+  ruleLookup.cancelLookup()
   rulesetModal.value.index = index
   rulesetModal.value.data = index == -1 ? '' : JSON.stringify(rulesets.value[index])
   rulesetModal.value.visible = true
@@ -879,6 +877,7 @@ const importRulesModal = ref({ visible: false })
 
 function showImportRule() {
   if (!sectionReady.value) return
+  ruleLookup.cancelLookup()
   importRulesModal.value.visible = true
 }
 
@@ -908,6 +907,7 @@ const importRulesetsModal = ref({ visible: false })
 
 function showImportRulesets() {
   if (!sectionReady.value) return
+  ruleLookup.cancelLookup()
   importRulesetsModal.value.visible = true
 }
 
@@ -922,6 +922,11 @@ function saveImportRulesets(items: ruleset[]) {
 }
 
 const presetRulesetsModal = ref({ visible: false })
+
+function showPresetRulesets() {
+  ruleLookup.cancelLookup()
+  presetRulesetsModal.value.visible = true
+}
 
 function savePresetRulesets(items: ruleset[], rule: RuleEntry | null) {
   if (!sectionReady.value) return

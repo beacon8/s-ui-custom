@@ -108,20 +108,14 @@
               :label="$t('objects.outbound')"
               style="margin-bottom: 0;"
             >
-              <a-select
+              <ReferenceSelect
                 v-model:value="importDetour"
+                kind="outbound"
+                :active="visible"
                 allow-clear
                 style="width: 100%"
                 @clear="importDetour = ''"
-              >
-                <a-select-option
-                  v-for="tag in outTags"
-                  :key="tag"
-                  :value="tag"
-                >
-                  {{ tag }}
-                </a-select-option>
-              </a-select>
+              />
             </a-form-item>
           </a-col>
           <a-col
@@ -233,6 +227,7 @@
           <a-button
             type="primary"
             :disabled="newCount === 0"
+            :loading="lookupLoading"
             @click="save"
           >
             {{ $t('actions.save') }}
@@ -244,15 +239,19 @@
 </template>
 
 <script lang="ts">
-import { downloadHttpClient } from '@/plugins/httpClient'
+import ReferenceSelect from '@/rules/ReferenceSelect.vue'
+import { rulesetDownloadClient, useRuleLookup } from '@/rules/lookups'
 import { ruleset } from '@/types/rules'
 import type { PropType } from 'vue'
 interface ImportItem { tag: string; url: string; format: ruleset['format']; exists: boolean }
 
 export default {
+  components: { ReferenceSelect },
+  setup(props) {
+    return useRuleLookup(() => props.visible)
+  },
   props: {
     visible: { type: Boolean, required: true },
-    outTags: { type: Array as PropType<string[]>, required: true },
     rsTags: { type: Array as PropType<string[]>, required: true },
   },
   emits: ['save', 'close'],
@@ -284,6 +283,7 @@ export default {
   },
   methods: {
     tabChanged() {
+      this.cancelLookup()
       this.importPreview = []
       this.importRawText = ''
     },
@@ -308,27 +308,34 @@ export default {
         .map(url => ({ tag: this.urlToTag(url), url, format: this.importFormat, exists: existingTags.has(this.urlToTag(url)) }))
     },
     save() {
-      const toAdd = this.importPreview.filter(i => !i.exists).map(item => {
-        const rs: ruleset = { type: 'remote', tag: item.tag, format: item.format, url: item.url }
-        const httpClient = downloadHttpClient(this.importDetour)
-        if (httpClient) rs.http_client = httpClient
-        if (this.importInterval > 0) rs.update_interval = this.importInterval + 'd'
-        return rs
+      if (this.lookupLoading) return
+      const { importPreview, importDetour, importInterval } = this
+      return this.runLookup(current => rulesetDownloadClient(importDetour, current), httpClient => {
+        if (this.importPreview !== importPreview || this.importDetour !== importDetour || this.importInterval !== importInterval) return
+        const toAdd = importPreview.filter(i => !i.exists).map(item => {
+          const rs: ruleset = { type: 'remote', tag: item.tag, format: item.format, url: item.url }
+          if (httpClient) rs.http_client = httpClient
+          if (importInterval > 0) rs.update_interval = importInterval + 'd'
+          return rs
+        })
+        this.$emit('save', toAdd)
       })
-      this.$emit('save', toAdd)
     },
     handleBeforeUpload(file: File) {
-      file.text().then(text => {
+      void this.readFile(file)
+      return false
+    },
+    onFileUpload(event: Event) {
+      const file = (event.target as HTMLInputElement).files?.[0]
+      if (file) return this.readFile(file)
+    },
+    readFile(file: File) {
+      const textBefore = this.importRawText
+      return this.runLookup(() => file.text(), text => {
+        if (this.importRawText !== textBefore) return
         this.importRawText = text
         this.parseImport()
       })
-      return false
-    },
-    async onFileUpload(event: Event) {
-      const file = (event.target as HTMLInputElement).files?.[0]
-      if (!file) return
-      this.importRawText = await file.text()
-      this.parseImport()
     },
   },
 }
