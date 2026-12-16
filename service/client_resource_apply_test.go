@@ -77,6 +77,14 @@ func clientApplyAuditCount(t *testing.T, db *gorm.DB, action, substr string) int
 	}
 	return n
 }
+func clientApplyTableCount(t *testing.T, tx *gorm.DB, label string) int64 {
+	t.Helper()
+	var n int64
+	if err := tx.Count(&n).Error; err != nil {
+		t.Fatalf("count %s: %v", label, err)
+	}
+	return n
+}
 
 func clientApplyStoredRoute(t *testing.T, db *gorm.DB) string {
 	t.Helper()
@@ -1383,6 +1391,248 @@ func TestClientResourceApplyPostCommitFailureRetry(t *testing.T) {
 		bobLong.exchange(t, "bob-after-disable-retry")
 		if corePtr.GetInstance() == nil {
 			t.Fatal("core box lost after apply failure retry")
+		}
+	})
+}
+
+func TestClientResourceApplyCommitAckLostUncertainReconcile(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		v7ClearLeakedStartCooldown(t)
+		db, inbound, port := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
+		echoPort := iv306aStartEcho(t)
+		svc := &ClientResourceService{}
+		originalLU := atomic.LoadInt64(&LastUpdate)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, originalLU) })
+		previousCommit := clientResourceCommit
+		t.Cleanup(func() { clientResourceCommit = previousCommit })
+		lostAck := func(tx *gorm.DB) error {
+			if err := tx.Commit().Error; err != nil {
+				return err
+			}
+			return errors.New("injected lost commit acknowledgement")
+		}
+		const (
+			uuidBob   = "f6000001-0001-4001-8001-000000000001"
+			uuidAlice = "f6000001-0001-4001-8001-000000000002"
+			uuidCarol = "f6000001-0001-4001-8001-000000000003"
+			uuidBound = "f6000001-0001-4001-8001-000000000004"
+		)
+		bob := clientApplyCreateVLESS(t, svc, "apply-bob", uuidBob, []uint{inbound.Id}, nil)
+		bobVer := clientApplyVersionString(t, bob.Apply, "applied")
+		clientApplyExpectIdleApplied(t, db, bobVer)
+		bobLong, _ := clientApplyOpenSmuxStream(t, port, uuidBob, echoPort, "bob-init")
+		iv306aWaitSession(t, corePtr, "apply-bob", uint64(bob.ID))
+		boxBefore := corePtr.GetInstance()
+
+		// Real commit succeeded, but the commit acknowledgement is lost. The
+		// caller must get COMMIT_UNCERTAIN (never safe-to-retry DB_ERROR, never
+		// success); the committed write/version/audit exist but are not published.
+		atomic.StoreInt64(&LastUpdate, 100)
+		stateBeforeCreate, _ := clientApplyStateParts(t, db)
+		auditCreateBefore := clientApplyAuditCount(t, db, "create", "apply-uncertain-alice")
+		clientResourceCommit = lostAck
+		createRes, ce := svc.CreateClient(clientApplyVLESSBody(t, "apply-uncertain-alice", uuidAlice, []uint{inbound.Id}, nil), "admin")
+		clientResourceCommit = previousCommit
+		if createRes != nil || ce == nil || ce.Code != "COMMIT_UNCERTAIN" {
+			t.Fatalf("lost-ack create = res:%+v ce:%+v, want COMMIT_UNCERTAIN", createRes, ce)
+		}
+		if strings.Contains(strings.ToLower(ce.Message), "no changes were committed") || strings.Contains(ce.Message, "injected") {
+			t.Fatalf("lost-ack create message is unsafe or leaks internals: %q", ce.Message)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got != 100 {
+			t.Fatalf("lost-ack create forged LastUpdate = %d, want 100", got)
+		}
+		var storedAlice model.Client
+		if err := db.Where("name = ?", "apply-uncertain-alice").First(&storedAlice).Error; err != nil {
+			t.Fatalf("committed client missing after lost ack: %v", err)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.ClientInbound{}).Where("client_id = ?", storedAlice.Id), "relations after lost-ack create"); n != 1 {
+			t.Fatalf("lost-ack create relations = %d, want 1", n)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.ClientUsage{}).Where("client_id = ?", storedAlice.Id), "usage after lost-ack create"); n != 1 {
+			t.Fatalf("lost-ack create usage = %d, want 1", n)
+		}
+		if n := clientApplyAuditCount(t, db, "create", "apply-uncertain-alice"); n != auditCreateBefore+1 {
+			t.Fatalf("lost-ack create audit = %d, want %d", n, auditCreateBefore+1)
+		}
+		stateCreate, _ := clientApplyStateParts(t, db)
+		if stateCreate.Version != stateBeforeCreate.Version+1 || len(stateCreate.Pending) != 1 || stateCreate.Pending[0].Version != stateCreate.Version {
+			t.Fatalf("lost-ack create core state = version:%d pending:%+v (before=%d)", stateCreate.Version, stateCreate.Pending, stateBeforeCreate.Version)
+		}
+		createVersion := stateCreate.Pending[0].Version
+		if _, ok := corePtr.ClientIdentities()["apply-uncertain-alice"]; ok {
+			t.Fatal("lost-ack create directly published identity")
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("lost-ack create replaced the core box")
+		}
+		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidAlice), echoPort); ok {
+			t.Fatal("lost-ack create published authorization before reconciliation")
+		}
+		bobLong.exchange(t, "bob-after-lost-ack-create")
+		// Watchdog/StartCore reconciles the persisted pending task; no duplicate
+		// write/audit is produced and LastUpdate stays unconfirmed rather than forged.
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("StartCore reconcile lost-ack create: %v", err)
+		}
+		clientApplyExpectIdleApplied(t, db, createVersion)
+		clientApplyExpectResultState(t, createVersion, "applied")
+		if corePtr.ClientIdentities()["apply-uncertain-alice"] != uint64(storedAlice.Id) {
+			t.Fatalf("identity after lost-ack create reconcile = %+v", corePtr.ClientIdentities())
+		}
+		aliceLong, _ := clientApplyOpenSmuxStream(t, port, uuidAlice, echoPort, "alice-after-lost-ack-reconcile")
+		if n := clientApplyTableCount(t, db.Model(&model.Client{}).Where("name = ?", "apply-uncertain-alice"), "client count after reconcile"); n != 1 {
+			t.Fatalf("lost-ack create duplicated clients: %d", n)
+		}
+		if n := clientApplyAuditCount(t, db, "create", "apply-uncertain-alice"); n != auditCreateBefore+1 {
+			t.Fatalf("lost-ack create reconcile duplicated audit: %d", n)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got != 100 {
+			t.Fatalf("lost-ack create reconcile forged LastUpdate = %d, want 100", got)
+		}
+		bobLong.exchange(t, "bob-after-lost-ack-create-reconcile")
+
+		// Lost ack on PATCH disable: committed disabled state, pending version,
+		// old authorization stays until RetryCoreApply reconciles.
+		atomic.StoreInt64(&LastUpdate, 100)
+		stateBeforePatch, _ := clientApplyStateParts(t, db)
+		auditPatchBefore := clientApplyAuditCount(t, db, "patch", "apply-uncertain-alice")
+		clientResourceCommit = lostAck
+		patchRes, ce := svc.PatchClient(storedAlice.Id, json.RawMessage(`{"enable":false}`), "admin")
+		clientResourceCommit = previousCommit
+		if patchRes != nil || ce == nil || ce.Code != "COMMIT_UNCERTAIN" {
+			t.Fatalf("lost-ack patch = res:%+v ce:%+v, want COMMIT_UNCERTAIN", patchRes, ce)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got != 100 {
+			t.Fatalf("lost-ack patch forged LastUpdate = %d", got)
+		}
+		if got := v7ReloadClient(t, db, storedAlice.Id); got.Enable {
+			t.Fatal("lost-ack patch did not commit disabled state")
+		}
+		if n := clientApplyAuditCount(t, db, "patch", "apply-uncertain-alice"); n != auditPatchBefore+1 {
+			t.Fatalf("lost-ack patch audit = %d, want %d", n, auditPatchBefore+1)
+		}
+		statePatch, _ := clientApplyStateParts(t, db)
+		if statePatch.Version != stateBeforePatch.Version+1 || len(statePatch.Pending) != 1 {
+			t.Fatalf("lost-ack patch state = version:%d pending:%d", statePatch.Version, len(statePatch.Pending))
+		}
+		patchVersion := statePatch.Pending[0].Version
+		if corePtr.ClientIdentities()["apply-uncertain-alice"] != uint64(storedAlice.Id) {
+			t.Fatal("lost-ack patch directly published disabled identity")
+		}
+		aliceLong.exchange(t, "alice-old-still-live-before-patch-reconcile")
+		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidAlice), echoPort); !ok {
+			t.Fatal("lost-ack patch published revocation before reconcile")
+		}
+		retried, err := RetryCoreApply()
+		if err != nil || retried.State != "applied" {
+			t.Fatalf("RetryCoreApply lost-ack patch = %+v err=%v", retried, err)
+		}
+		clientApplyExpectIdleApplied(t, db, patchVersion)
+		clientApplyExpectResultState(t, patchVersion, "applied")
+		exchangeOrClosed(t, aliceLong, true, "alice-after-lost-ack-patch-reconcile")
+		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidAlice), echoPort); ok {
+			t.Fatal("disabled credential authenticated after lost-ack patch reconcile")
+		}
+		if n := clientApplyAuditCount(t, db, "patch", "apply-uncertain-alice"); n != auditPatchBefore+1 {
+			t.Fatalf("lost-ack patch reconcile duplicated audit: %d", n)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got != 100 {
+			t.Fatalf("lost-ack patch reconcile forged LastUpdate = %d", got)
+		}
+		bobLong.exchange(t, "bob-after-lost-ack-patch")
+
+		// Lost ack on DELETE: committed deletion + pending task, old auth remains
+		// until StartCore reconciliation; no duplicate delete/audit.
+		carol := clientApplyCreateVLESS(t, svc, "apply-uncertain-carol", uuidCarol, []uint{inbound.Id}, nil)
+		carolVer := clientApplyVersionString(t, carol.Apply, "applied")
+		clientApplyExpectIdleApplied(t, db, carolVer)
+		carolLong, _ := clientApplyOpenSmuxStream(t, port, uuidCarol, echoPort, "carol-init")
+		atomic.StoreInt64(&LastUpdate, 100)
+		stateBeforeDelete, _ := clientApplyStateParts(t, db)
+		auditDeleteBefore := clientApplyAuditCount(t, db, "delete", "apply-uncertain-carol")
+		clientResourceCommit = lostAck
+		delRes, ce := svc.DeleteClient(carol.ID, "admin")
+		clientResourceCommit = previousCommit
+		if delRes != nil || ce == nil || ce.Code != "COMMIT_UNCERTAIN" {
+			t.Fatalf("lost-ack delete = res:%+v ce:%+v, want COMMIT_UNCERTAIN", delRes, ce)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got != 100 {
+			t.Fatalf("lost-ack delete forged LastUpdate = %d", got)
+		}
+		if err := db.First(&model.Client{}, carol.ID).Error; !errors.Is(err, gorm.ErrRecordNotFound) {
+			t.Fatalf("lost-ack delete did not commit deletion: %v", err)
+		}
+		if n := clientApplyAuditCount(t, db, "delete", "apply-uncertain-carol"); n != auditDeleteBefore+1 {
+			t.Fatalf("lost-ack delete audit = %d, want %d", n, auditDeleteBefore+1)
+		}
+		stateDelete, _ := clientApplyStateParts(t, db)
+		if stateDelete.Version != stateBeforeDelete.Version+1 || len(stateDelete.Pending) != 1 {
+			t.Fatalf("lost-ack delete state = version:%d pending:%d", stateDelete.Version, len(stateDelete.Pending))
+		}
+		deleteVersion := stateDelete.Pending[0].Version
+		if corePtr.ClientIdentities()["apply-uncertain-carol"] != uint64(carol.ID) {
+			t.Fatal("lost-ack delete directly published removed identity")
+		}
+		carolLong.exchange(t, "carol-live-before-lost-ack-delete-reconcile")
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("StartCore reconcile lost-ack delete: %v", err)
+		}
+		clientApplyExpectIdleApplied(t, db, deleteVersion)
+		clientApplyExpectResultState(t, deleteVersion, "applied")
+		exchangeOrClosed(t, carolLong, true, "carol-after-lost-ack-delete-reconcile")
+		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidCarol), echoPort); ok {
+			t.Fatal("deleted credential authenticated after lost-ack delete reconcile")
+		}
+		if n := clientApplyAuditCount(t, db, "delete", "apply-uncertain-carol"); n != auditDeleteBefore+1 {
+			t.Fatalf("lost-ack delete reconcile duplicated audit: %d", n)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got != 100 {
+			t.Fatalf("lost-ack delete reconcile forged LastUpdate = %d", got)
+		}
+		bobLong.exchange(t, "bob-after-lost-ack-delete")
+
+		// Lost ack on a stopped route-changing create: pending ReloadConfig and
+		// the lifecycle guard must still be released so startup can reconcile.
+		outA := clientApplyCreateOutbound(t, "uncertain-route-out", 1, "u", "p")
+		if err := (&ConfigService{}).StopCore(); err != nil {
+			t.Fatalf("stop before lost-ack route create: %v", err)
+		}
+		atomic.StoreInt64(&LastUpdate, 100)
+		stateBeforeRoute, _ := clientApplyStateParts(t, db)
+		clientResourceCommit = lostAck
+		routeRes, ce := svc.CreateClient(clientApplyVLESSBody(t, "apply-uncertain-bound", uuidBound, []uint{inbound.Id}, map[string]any{"outboundId": outA}), "admin")
+		clientResourceCommit = previousCommit
+		if routeRes != nil || ce == nil || ce.Code != "COMMIT_UNCERTAIN" {
+			t.Fatalf("lost-ack route create = res:%+v ce:%+v, want COMMIT_UNCERTAIN", routeRes, ce)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got != 100 {
+			t.Fatalf("lost-ack route create forged LastUpdate = %d", got)
+		}
+		if corePtr.IsRunning() {
+			t.Fatal("lost-ack route create started core directly")
+		}
+		stateRoute, _ := clientApplyStateParts(t, db)
+		if stateRoute.Version != stateBeforeRoute.Version+1 || len(stateRoute.Pending) != 1 || !stateRoute.Pending[0].Req.ReloadConfig {
+			t.Fatalf("lost-ack route state = version:%d pending:%+v", stateRoute.Version, stateRoute.Pending)
+		}
+		routeVersion := stateRoute.Pending[0].Version
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("StartCore after lost-ack route = %v (lifecycle guard leaked?)", err)
+		}
+		if !corePtr.IsRunning() {
+			t.Fatal("core did not start after lost-ack route reconciliation")
+		}
+		clientApplyExpectIdleApplied(t, db, routeVersion)
+		clientApplyExpectResultState(t, routeVersion, "applied")
+		if rule, ok := clientApplyEffectiveRuleOutbound(t, "apply-uncertain-bound"); !ok || rule != "uncertain-route-out" {
+			t.Fatalf("lost-ack route effective rule = %q ok=%v", rule, ok)
+		}
+		if corePtr.ClientIdentities()["apply-uncertain-bound"] == 0 {
+			t.Fatalf("lost-ack route identity missing: %+v", corePtr.ClientIdentities())
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got != 100 {
+			t.Fatalf("lost-ack route reconcile forged LastUpdate = %d", got)
 		}
 	})
 }
