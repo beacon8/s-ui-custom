@@ -151,21 +151,22 @@ export function useOutboundOptions(
   // failed request so callers never drop values because of a network error).
   async function backfill(values: (string | undefined | null)[]): Promise<string[] | null> {
     const unique = Array.from(new Set(values.map(v => String(v ?? '').trim()).filter(Boolean)))
+    const token = ++backfillSeq
     selectedTags.value = unique
     const missing = unique.filter(tag => !selectedRows.value[tag]).slice(0, OUTBOUND_OPTIONS_MAX_BACKFILL)
     if (missing.length === 0) return []
-    const token = ++backfillSeq
+    error.value = ''
     try {
       const msg = await outboundApi.options({ kind, tags: missing, limit: missing.length })
       if (token !== backfillSeq) return null
-      if (!msg.success || !msg.obj) {
+      if (!msg.success || !Array.isArray(msg.obj?.items)) {
         error.value = clientError(msg, 'options').message
         return null
       }
       const next = { ...selectedRows.value }
       const wanted = new Set(missing)
       const resolved = new Set<string>()
-      for (const row of Array.isArray(msg.obj.items) ? msg.obj.items : []) {
+      for (const row of msg.obj.items) {
         if (row?.tag && wanted.has(row.tag)) {
           next[row.tag] = row
           resolved.add(row.tag)

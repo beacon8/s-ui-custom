@@ -19,12 +19,15 @@
         >
           <a-form-item
             :label="$t('dial.detourText')"
+            :help="detourMissing ? `${detourMissing}: ${$t('noData')}` : undefined"
+            :validate-status="detourMissing ? 'warning' : undefined"
             style="margin-bottom: 0;"
           >
             <a-select
               v-if="basicsMode"
               v-model:value="dial.detour"
               v-bind="basicsDetourOptions"
+              allow-clear
               style="width: 100%;"
             />
             <a-select
@@ -47,6 +50,8 @@
               :filter-option="false"
               :options="remoteOptions"
               :loading="optionsLoading"
+              :not-found-content="optionsError || undefined"
+              allow-clear
               style="width: 100%;"
               @search="searchOptions"
               @dropdown-visible-change="onDropdown"
@@ -260,9 +265,10 @@
             style="margin-bottom: 0;"
           >
             <a-select
-              v-if="basicsMode"
+              v-if="remoteResolver"
               v-model:value="resolverTag"
-              v-bind="basicsResolverOptions"
+              v-bind="resolverOptions"
+              allow-clear
               style="width: 100%;"
             />
             <a-select
@@ -395,17 +401,15 @@ const props = withDefaults(defineProps<{
 
 const menu = ref(false)
 
-// Only outbound editors opt into remote, bounded tag options; other routes
-// keep using the already-loaded global store unchanged.
 const remoteMode = computed(() => props.mode === 'outbound')
 const basicsMode = computed(() => props.mode === 'basics')
+const remoteResolver = computed(() => basicsMode.value || remoteMode.value)
+const remoteActive = () => remoteMode.value && props.optionsActive
 const basicsActive = () => basicsMode.value && props.optionsActive
+const resolverActive = () => remoteResolver.value && props.optionsActive
 const pendingDetour = ref(false)
 const pendingResolver = ref(false)
-watch([model, basicsActive], () => {
-  pendingDetour.value = false
-  pendingResolver.value = false
-})
+const detourMissing = ref('')
 const resolverTag = computed({
   get() {
     const resolver = dial.value.domain_resolver
@@ -413,34 +417,79 @@ const resolverTag = computed({
     return typeof resolver?.server === 'string' ? resolver.server : undefined
   },
   set(tag: string | undefined) {
-    if (!tag) return
+    if (!tag) {
+      delete dial.value.domain_resolver
+      return
+    }
     const resolver = dial.value.domain_resolver
     dial.value.domain_resolver = resolver && typeof resolver === 'object' ? { ...resolver, server: tag } : tag
   },
 })
 const basicsDetourOptions = useBasicsOptions('outbound', () => [dial.value.detour], basicsActive)
-const basicsResolverOptions = useBasicsOptions('dns', () => [resolverTag.value], basicsActive)
+const resolverOptions = useBasicsOptions('dns', () => [resolverTag.value], resolverActive)
 const {
   options: remoteOptions,
   loading: optionsLoading,
+  error: optionsError,
   hasMore: hasMoreOptions,
   search: searchOptions,
   ensureLoaded: ensureOptions,
   loadMore: loadMoreOptions,
   backfill: backfillOptions,
   cancel: cancelOptions,
+  reset: resetOptions,
 } = useOutboundOptions('all')
 
 const outTags = computed((): string[] => [...(Data().outbounds?.map((o) => o.tag) ?? []), ...(Data().endpoints?.map((e) => e.tag) ?? [])])
 
-watch(() => dial.value.detour, async (tag) => {
-  if (!remoteMode.value) return
+let lookupEpoch = 0
+let lookupPending = false
+let retryLookup = false
+
+async function resolveDetour() {
+  const target = dial.value
+  const tag = target.detour
+  const epoch = ++lookupEpoch
+  lookupPending = !!tag
+  retryLookup = false
   const missing = await backfillOptions(tag ? [tag] : [])
-  if (missing && missing.length) delete dial.value.detour
+  if (epoch !== lookupEpoch || !remoteActive() || dial.value !== target || target.detour !== tag) return
+  lookupPending = false
+  if (missing === null) {
+    retryLookup = !!tag
+  } else if (tag && missing.length > 0) {
+    detourMissing.value = tag
+    pendingDetour.value = true
+    delete target.detour
+  }
+}
+
+watch([model, remoteActive, basicsActive], () => {
+  lookupEpoch++
+  lookupPending = retryLookup = false
+  pendingDetour.value = false
+  detourMissing.value = ''
+  resetOptions()
+})
+watch([model, resolverActive], () => {
+  pendingResolver.value = false
+  resolverOptions.value.onDropdownVisibleChange(false)
+})
+watch([model, remoteActive, () => dial.value.detour], ([, active, tag]) => {
+  if (tag) detourMissing.value = ''
+  if (active) void resolveDetour()
 }, { immediate: true })
 
 function onDropdown(open: boolean) {
-  if (open) ensureOptions()
+  if (!open) {
+    lookupEpoch++
+    retryLookup ||= lookupPending
+    lookupPending = false
+    cancelOptions()
+  } else if (remoteActive()) {
+    if (retryLookup) void resolveDetour()
+    ensureOptions()
+  }
 }
 
 function onPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
@@ -451,7 +500,10 @@ function onPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: nu
   }
 }
 
-onBeforeUnmount(() => { cancelOptions() })
+onBeforeUnmount(() => {
+  lookupEpoch++
+  cancelOptions()
+})
 
 const connectTimeout = computed({
   get: (): number => dial.value.connect_timeout ? parseInt(dial.value.connect_timeout.replace('s','')) : 5,
@@ -464,12 +516,15 @@ const routingMark = computed({
 })
 
 const optionDetour = computed({
-  get: (): boolean => dial.value.detour != undefined || (basicsMode.value && pendingDetour.value),
+  get: (): boolean => dial.value.detour != undefined || pendingDetour.value,
   set: (v:boolean) => {
-    if (basicsMode.value) {
+    if (basicsMode.value || remoteMode.value) {
       pendingDetour.value = v
-      if (!v) delete dial.value.detour
-    } else if (v) dial.value.detour = remoteMode.value ? (remoteOptions.value[0]?.value ?? '') : (outTags.value[0] ?? '')
+      if (!v) {
+        detourMissing.value = ''
+        delete dial.value.detour
+      }
+    } else if (v) dial.value.detour = outTags.value[0] ?? ''
     else delete dial.value.detour
   },
 })
@@ -573,9 +628,9 @@ const optionCT = computed({
 })
 
 const optionDR = computed({
-  get: (): boolean => dial.value.domain_resolver != undefined || (basicsMode.value && pendingResolver.value),
+  get: (): boolean => dial.value.domain_resolver != undefined || pendingResolver.value,
   set: (v:boolean) => {
-    if (basicsMode.value) {
+    if (remoteResolver.value) {
       pendingResolver.value = v
       if (!v) delete dial.value.domain_resolver
     } else dial.value.domain_resolver = v ? dnsTags.value[0] ?? '' : undefined

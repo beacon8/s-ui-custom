@@ -100,7 +100,7 @@
         </a-form-item>
       </a-col>
     </a-row>
-    <Dial :dial="data.handshake" />
+    <Dial :dial="data.handshake" mode="basics" />
     <a-row
       v-if="data.handshake_for_server_name != undefined"
       :gutter="[12, 12]"
@@ -180,7 +180,7 @@
           </a-form-item>
         </a-col>
       </a-row>
-      <Dial :dial="value" />
+      <Dial :dial="value" mode="basics" />
     </a-card>
   </a-card>
 </template>
