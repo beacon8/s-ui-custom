@@ -588,15 +588,244 @@ func expandPendingTasksForApply(tasks []coreApplyTask) []coreApplyTask {
 	return expanded
 }
 
+func bumpCoreApplyVersion[K comparable](m map[K]uint64, key K, version uint64) {
+	if version > m[key] {
+		m[key] = version
+	}
+}
+
+type coreApplyRemovalGuard struct {
+	Version        uint64
+	UpsertIDs      []uint
+	RestartInbound []uint
+}
+
+// compactCoreApplyParts keeps only the latest necessary version for each
+// atomic intent. A repeated intent updates its version instead of appending a
+// new history part, so the persisted part count is bounded by the number of
+// distinct pending intents (ids/tags across action fields plus the boolean
+// flags), not by the number of commits or compaction rounds. Older "no parts"
+// tasks and previous multi-part tasks are interpreted with the same legacy
+// delete-intent inference before their intents are coalesced.
+func compactCoreApplyParts(tasks []coreApplyTask, fallbackVersion uint64) []coreApplyTaskPart {
+	inboundIDs := make(map[uint]uint64)
+	inboundUpsertIDs := make(map[uint]uint64)
+	inboundRemovals := make(map[string]uint64)
+	deleteTokens := make(map[string]uint64)
+	deleteVersions := make(map[string]uint64)
+	restartInboundIDs := make(map[uint]uint64)
+	outboundUpsertIDs := make(map[uint]uint64)
+	outboundRemovals := make(map[string]uint64)
+	endpointUpsertIDs := make(map[uint]uint64)
+	endpointRemovals := make(map[string]uint64)
+	serviceUpsertIDs := make(map[uint]uint64)
+	serviceRemovals := make(map[string]uint64)
+	restartServiceIDs := make(map[uint]uint64)
+	revokeClientIDs := make(map[uint64]uint64)
+	removalGuards := make(map[string]coreApplyRemovalGuard)
+	var syncLimits, syncProxyPolicies, reloadConfig, identityChanged uint64
+
+	for _, task := range tasks {
+		for _, raw := range taskApplyParts(task) {
+			v := raw.Version
+			if v == 0 {
+				v = task.Version
+			}
+			if v == 0 {
+				v = fallbackVersion
+			}
+			req := normalizePendingTaskRequest(coreApplyTask{Version: v, Req: raw.Req})
+			for _, id := range req.InboundIDs {
+				bumpCoreApplyVersion(inboundIDs, id, v)
+			}
+			for _, id := range req.InboundUpsertIDs {
+				bumpCoreApplyVersion(inboundUpsertIDs, id, v)
+			}
+			deleteSet := make(map[string]bool, len(req.InboundDeleteTags))
+			for _, tag := range req.InboundDeleteTags {
+				deleteSet[tag] = true
+				token := req.InboundDeleteIntentTokens[tag]
+				if token == 0 {
+					token = v
+				}
+				bumpCoreApplyVersion(deleteTokens, tag, token)
+				partVersion := v
+				if token > partVersion {
+					partVersion = token
+				}
+				bumpCoreApplyVersion(deleteVersions, tag, partVersion)
+			}
+			plainRemoval := false
+			for _, tag := range req.InboundRemovals {
+				bumpCoreApplyVersion(inboundRemovals, tag, v)
+				if !deleteSet[tag] {
+					plainRemoval = true
+				}
+			}
+			if plainRemoval {
+				// A non-delete oldTag removal must stay paired with an edit/restart
+				// marker so normalization never reclassifies it as an explicit
+				// delete intent after its upsert/restart moves to a newer version.
+				for _, tag := range req.InboundRemovals {
+					if deleteSet[tag] {
+						continue
+					}
+					if current, ok := removalGuards[tag]; !ok || v >= current.Version {
+						removalGuards[tag] = coreApplyRemovalGuard{
+							Version:        v,
+							UpsertIDs:      append([]uint(nil), req.InboundUpsertIDs...),
+							RestartInbound: append([]uint(nil), req.RestartInboundIDs...),
+						}
+					}
+				}
+			}
+			for _, id := range req.RestartInboundIDs {
+				bumpCoreApplyVersion(restartInboundIDs, id, v)
+			}
+			for _, id := range req.OutboundUpsertIDs {
+				bumpCoreApplyVersion(outboundUpsertIDs, id, v)
+			}
+			for _, tag := range req.OutboundRemovals {
+				bumpCoreApplyVersion(outboundRemovals, tag, v)
+			}
+			for _, id := range req.EndpointUpsertIDs {
+				bumpCoreApplyVersion(endpointUpsertIDs, id, v)
+			}
+			for _, tag := range req.EndpointRemovals {
+				bumpCoreApplyVersion(endpointRemovals, tag, v)
+			}
+			for _, id := range req.ServiceUpsertIDs {
+				bumpCoreApplyVersion(serviceUpsertIDs, id, v)
+			}
+			for _, tag := range req.ServiceRemovals {
+				bumpCoreApplyVersion(serviceRemovals, tag, v)
+			}
+			for _, id := range req.RestartServiceIDs {
+				bumpCoreApplyVersion(restartServiceIDs, id, v)
+			}
+			for _, id := range req.RevokeClientIDs {
+				bumpCoreApplyVersion(revokeClientIDs, id, v)
+			}
+			if req.SyncLimits && v > syncLimits {
+				syncLimits = v
+			}
+			if req.SyncProxyPolicies && v > syncProxyPolicies {
+				syncProxyPolicies = v
+			}
+			if req.ReloadConfig && v > reloadConfig {
+				reloadConfig = v
+			}
+			if req.IdentityChanged && v > identityChanged {
+				identityChanged = v
+			}
+		}
+	}
+
+	partsByVersion := make(map[uint64]*CoreApplyRequest)
+	part := func(version uint64) *CoreApplyRequest {
+		if version == 0 {
+			version = fallbackVersion
+		}
+		if version == 0 {
+			version = 1
+		}
+		req := partsByVersion[version]
+		if req == nil {
+			req = &CoreApplyRequest{}
+			partsByVersion[version] = req
+		}
+		return req
+	}
+	for id, v := range inboundIDs {
+		part(v).InboundIDs = append(part(v).InboundIDs, id)
+	}
+	for id, v := range inboundUpsertIDs {
+		part(v).InboundUpsertIDs = append(part(v).InboundUpsertIDs, id)
+	}
+	for tag, v := range inboundRemovals {
+		req := part(v)
+		req.InboundRemovals = append(req.InboundRemovals, tag)
+		if guard, ok := removalGuards[tag]; ok && guard.Version == v {
+			req.InboundUpsertIDs = append(req.InboundUpsertIDs, guard.UpsertIDs...)
+			req.RestartInboundIDs = append(req.RestartInboundIDs, guard.RestartInbound...)
+		}
+	}
+	for tag, token := range deleteTokens {
+		v := deleteVersions[tag]
+		if token > v {
+			v = token
+		}
+		req := part(v)
+		req.InboundDeleteTags = append(req.InboundDeleteTags, tag)
+		if req.InboundDeleteIntentTokens == nil {
+			req.InboundDeleteIntentTokens = make(map[string]uint64)
+		}
+		if token > req.InboundDeleteIntentTokens[tag] {
+			req.InboundDeleteIntentTokens[tag] = token
+		}
+	}
+	for id, v := range restartInboundIDs {
+		part(v).RestartInboundIDs = append(part(v).RestartInboundIDs, id)
+	}
+	for id, v := range outboundUpsertIDs {
+		part(v).OutboundUpsertIDs = append(part(v).OutboundUpsertIDs, id)
+	}
+	for tag, v := range outboundRemovals {
+		part(v).OutboundRemovals = append(part(v).OutboundRemovals, tag)
+	}
+	for id, v := range endpointUpsertIDs {
+		part(v).EndpointUpsertIDs = append(part(v).EndpointUpsertIDs, id)
+	}
+	for tag, v := range endpointRemovals {
+		part(v).EndpointRemovals = append(part(v).EndpointRemovals, tag)
+	}
+	for id, v := range serviceUpsertIDs {
+		part(v).ServiceUpsertIDs = append(part(v).ServiceUpsertIDs, id)
+	}
+	for tag, v := range serviceRemovals {
+		part(v).ServiceRemovals = append(part(v).ServiceRemovals, tag)
+	}
+	for id, v := range restartServiceIDs {
+		part(v).RestartServiceIDs = append(part(v).RestartServiceIDs, id)
+	}
+	for id, v := range revokeClientIDs {
+		part(v).RevokeClientIDs = append(part(v).RevokeClientIDs, id)
+	}
+	if syncLimits > 0 {
+		part(syncLimits).SyncLimits = true
+	}
+	if syncProxyPolicies > 0 {
+		part(syncProxyPolicies).SyncProxyPolicies = true
+	}
+	if reloadConfig > 0 {
+		part(reloadConfig).ReloadConfig = true
+	}
+	if identityChanged > 0 {
+		part(identityChanged).IdentityChanged = true
+	}
+
+	versions := make([]uint64, 0, len(partsByVersion))
+	for v := range partsByVersion {
+		versions = append(versions, v)
+	}
+	sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
+	parts := make([]coreApplyTaskPart, 0, len(versions))
+	for _, v := range versions {
+		norm := normalizeCoreApplyRequest(*partsByVersion[v])
+		if !norm.needsApply() {
+			continue
+		}
+		parts = append(parts, coreApplyTaskPart{Version: v, Req: norm})
+	}
+	return parts
+}
+
 func compactPendingLocked(state *coreApplyState, version uint64) {
 	if state == nil || len(state.Pending) <= maxCoreApplyPending {
 		return
 	}
-	parts := make([]coreApplyTaskPart, 0, len(state.Pending))
-	for _, task := range state.Pending {
-		parts = append(parts, taskApplyParts(task)...)
-	}
-	merged := unionPendingRequest(expandPendingTasksForApply(state.Pending))
+	parts := compactCoreApplyParts(state.Pending, version)
+	merged := unionPendingRequest(expandPendingTasksForApply([]coreApplyTask{{Version: version, Parts: parts}}))
 	old := state.Pending
 	state.Pending = []coreApplyTask{{Version: version, Req: merged, Parts: parts}}
 	for _, task := range old {

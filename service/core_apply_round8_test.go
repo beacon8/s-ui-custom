@@ -199,6 +199,70 @@ func TestCoreApplyRound8CompactionSnapshotBoundaries(t *testing.T) {
 	}
 }
 
+func TestCoreApplyRound8CompactionPreservesOldMultipartAndDeleteTokens(t *testing.T) {
+	state := coreApplyState{
+		Version: 60,
+		Pending: []coreApplyTask{
+			{
+				Version: 60,
+				Req:     CoreApplyRequest{IdentityChanged: true},
+				Parts: []coreApplyTaskPart{
+					{Version: 1, Req: CoreApplyRequest{InboundRemovals: []string{"r8-legacy-del"}}},
+					{Version: 2, Req: CoreApplyRequest{ReloadConfig: true}},
+					{Version: 30, Req: CoreApplyRequest{InboundIDs: []uint{7}, InboundUpsertIDs: []uint{5}, InboundRemovals: []string{"r8-old-tag"}}},
+					{Version: 35, Req: CoreApplyRequest{InboundDeleteTags: []string{"r8-explicit-old"}, InboundDeleteIntentTokens: map[string]uint64{"r8-explicit-old": 35}}},
+				},
+			},
+			{Version: 65, Req: CoreApplyRequest{InboundRemovals: []string{"r8-legacy-noparts"}}},
+			{Version: 80, Req: CoreApplyRequest{InboundDeleteTags: []string{"r8-explicit-new"}}},
+		},
+	}
+	for v := uint64(81); v <= 110; v++ {
+		round8AppendCompact(&state, v, CoreApplyRequest{IdentityChanged: true})
+	}
+	if len(state.Pending) != 1 {
+		t.Fatalf("old multipart compaction pending=%d", len(state.Pending))
+	}
+	t.Logf("old-multipart commits=110 pending=%d parts=%d intents=%d pendingBytes=%d stateBytes=%d", len(state.Pending), round8PartCount(state.Pending), round8RequestIntents(state.Pending), round8PendingBytes(t, state), round8StateBytes(t, state))
+	req := unionPendingRequest(expandPendingTasksForApply(state.Pending))
+	if token := req.InboundDeleteIntentTokens["r8-legacy-del"]; token != 1 {
+		t.Fatalf("old multipart legacy delete token = %d, want 1", token)
+	}
+	if token := req.InboundDeleteIntentTokens["r8-legacy-noparts"]; token != 65 {
+		t.Fatalf("no-parts legacy delete token = %d, want 65", token)
+	}
+	if token := req.InboundDeleteIntentTokens["r8-explicit-old"]; token != 35 {
+		t.Fatalf("old explicit delete token = %d, want 35", token)
+	}
+	if token := req.InboundDeleteIntentTokens["r8-explicit-new"]; token != 80 {
+		t.Fatalf("new explicit delete token = %d, want 80", token)
+	}
+	if req.InboundDeleteIntentTokens["r8-old-tag"] != 0 {
+		t.Fatalf("plain oldTag removal was reclassified as delete: %+v", req.InboundDeleteIntentTokens)
+	}
+	if !containsString(req.InboundRemovals, "r8-old-tag") || !containsString(req.InboundRemovals, "r8-legacy-del") {
+		t.Fatalf("old removals lost in compaction: %+v", req.InboundRemovals)
+	}
+
+	uncovered := unionPendingRequest(filterUncoveredPendingTasks(expandPendingTasksForApply(state.Pending), 40))
+	if uncovered.ReloadConfig {
+		t.Fatalf("covered old reload retained: %+v", uncovered)
+	}
+	if containsString(uncovered.InboundDeleteTags, "r8-legacy-del") || containsString(uncovered.InboundDeleteTags, "r8-explicit-old") {
+		t.Fatalf("covered old deletes retained: %+v", uncovered)
+	}
+	if !containsString(uncovered.InboundDeleteTags, "r8-legacy-noparts") || !containsString(uncovered.InboundDeleteTags, "r8-explicit-new") {
+		t.Fatalf("new deletes lost: %+v", uncovered)
+	}
+	if uncovered.InboundDeleteIntentTokens["r8-legacy-noparts"] != 65 || uncovered.InboundDeleteIntentTokens["r8-explicit-new"] != 80 {
+		t.Fatalf("new delete tokens lost: %+v", uncovered.InboundDeleteIntentTokens)
+	}
+	uncoveredLater := unionPendingRequest(filterUncoveredPendingTasks(expandPendingTasksForApply(state.Pending), 70))
+	if containsString(uncoveredLater.InboundDeleteTags, "r8-legacy-noparts") || !containsString(uncoveredLater.InboundDeleteTags, "r8-explicit-new") {
+		t.Fatalf("later boundary filtering wrong: %+v", uncoveredLater)
+	}
+}
+
 func TestCoreApplyRound8CompactionRealDBBounded(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		_, _, _ = setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
@@ -267,7 +331,7 @@ func TestCoreApplyRound8CompactionKeepsFreshReloadAndRestart(t *testing.T) {
 		}
 		coreApplySkipPublishHook = nil
 		state, _ := loadCoreApplyStateTx(database.GetDB(), false)
-		if len(state.Pending) != 1 || round8PartCount(state.Pending) != 1 {
+		if len(state.Pending) != 1 || round8PartCount(state.Pending) > 2 {
 			t.Fatalf("reload compaction not bounded: pending=%d parts=%d", len(state.Pending), round8PartCount(state.Pending))
 		}
 		oldBox := corePtr.GetInstance()
@@ -288,7 +352,7 @@ func TestCoreApplyRound8CompactionKeepsFreshReloadAndRestart(t *testing.T) {
 			t.Fatalf("failed reload reported applied: %+v", failed)
 		}
 		stateFailed, _ := loadCoreApplyStateTx(database.GetDB(), false)
-		if len(stateFailed.Pending) != 1 || round8PartCount(stateFailed.Pending) != 1 || round8PendingBytes(t, stateFailed) > 512 {
+		if len(stateFailed.Pending) != 1 || round8PartCount(stateFailed.Pending) > 2 || round8PendingBytes(t, stateFailed) > 512 {
 			t.Fatalf("failed reload pending growth: %+v", stateFailed.Pending)
 		}
 		atomic.StoreInt32(&failReload, 0)
@@ -324,7 +388,7 @@ func TestCoreApplyRound8CompactionKeepsFreshReloadAndRestart(t *testing.T) {
 		}
 		coreApplySkipPublishHook = nil
 		stateRestart, _ := loadCoreApplyStateTx(database.GetDB(), false)
-		if len(stateRestart.Pending) != 1 || round8PartCount(stateRestart.Pending) != 1 {
+		if len(stateRestart.Pending) != 1 || round8PartCount(stateRestart.Pending) > 2 {
 			t.Fatalf("restart compaction not bounded: pending=%d parts=%d", len(stateRestart.Pending), round8PartCount(stateRestart.Pending))
 		}
 		var restartAttempts, restartSuccesses int32
