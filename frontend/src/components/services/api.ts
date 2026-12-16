@@ -8,7 +8,7 @@ export interface ServiceRow {
   type: string
   tag: string
   listen?: string
-  listen_port?: number
+  listen_port?: number | null
   tls_id?: number
 }
 

@@ -57,7 +57,7 @@
             {{ $t('in.port') }}
           </a-col>
           <a-col :span="12">
-            {{ item.listen_port }}
+            {{ item.listen_port ?? '-' }}
           </a-col>
           <a-col :span="12">
             {{ $t('objects.tls') }}

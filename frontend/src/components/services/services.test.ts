@@ -84,6 +84,21 @@ describe('/services bounded data', () => {
     expectOnly('api/checkUpdate', 'api/status', 'api/clients/bootstrap', 'api/services/page')
   })
 
+  it('shows a placeholder for null or omitted ports and preserves numeric ports including zero', async () => {
+    const { listen_port: _, ...withoutPort } = row
+    transport.setHandler(req => req.url === 'api/services/page'
+      ? rows([
+          row,
+          { ...row, id: 8, tag: 'null-port', listen_port: null },
+          { ...withoutPort, id: 9, tag: 'absent-port' },
+          { ...row, id: 10, tag: 'zero-port', listen_port: 0 },
+        ], 4)
+      : ok({}))
+    const view = await mountedServices()
+    const portCells = view.findAll('.ant-card').map(card => card.findAll('.ant-row .ant-col')[3]?.text())
+    expect(portCells).toEqual(['443', '-', '-', '0'])
+  })
+
   it('discards a detail response after leaving the route and stops the old page poll', async () => {
     let respond: ((reply: TransportReply) => void) | undefined
     transport.setHandler(req => {
