@@ -22,6 +22,11 @@ type onlines struct {
 	Inbound  []string `json:"inbound,omitempty"`
 	User     []string `json:"user,omitempty"`
 	Outbound []string `json:"outbound,omitempty"`
+
+	// outboundIndex is an immutable set built before publication and carried
+	// with the snapshot so bounded page lookups never scan Outbound. It is
+	// unexported so JSON payloads stay unchanged.
+	outboundIndex map[string]struct{}
 }
 
 // afterStatsDrainHook is a test seam for the interval between draining the
@@ -136,9 +141,7 @@ func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, d
 		statsMu.Unlock()
 	}
 	if len(batch) == 0 && len(mergedUsage) == 0 {
-		statsMu.Lock()
-		onlineResources = online
-		statsMu.Unlock()
+		publishOnlineResources(online)
 		return nil
 	}
 
@@ -173,9 +176,7 @@ func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, d
 	if err := statsCommit(tx); err != nil {
 		return fail(err)
 	}
-	statsMu.Lock()
-	onlineResources = online
-	statsMu.Unlock()
+	publishOnlineResources(online)
 	return nil
 }
 
@@ -209,16 +210,40 @@ func aggregateOnlineFromStats(batch []model.Stats) *onlines {
 	return online
 }
 
+// newOnlineOutboundIndex builds the immutable tag set for page online lookups.
+// It runs before publication, never while a reader holds statsMu.
+func newOnlineOutboundIndex(online *onlines) map[string]struct{} {
+	index := make(map[string]struct{})
+	if online == nil {
+		return index
+	}
+	for _, tag := range online.Outbound {
+		if tag == "" {
+			continue
+		}
+		index[tag] = struct{}{}
+	}
+	return index
+}
+
 // publishOnlineResources replaces the legacy GetOnlines traffic tags atomically.
 // The 06B billing cycle calls it only after the current active tracker's cycle
 // has settled and verified; old-instance replays and startup reconciliation do
 // not mutate it. GetOnlines still merges live idle-session users on read.
+// The snapshot and its prebuilt outbound index are swapped under one lock, so
+// readers see a coherent projection without doing table-sized work in the lock.
 func publishOnlineResources(online *onlines) {
 	if online == nil {
 		online = &onlines{}
 	}
+	snapshot := &onlines{
+		Inbound:       online.Inbound,
+		User:          online.User,
+		Outbound:      online.Outbound,
+		outboundIndex: newOnlineOutboundIndex(online),
+	}
 	statsMu.Lock()
-	onlineResources = online
+	onlineResources = snapshot
 	statsMu.Unlock()
 }
 

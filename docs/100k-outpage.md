@@ -26,9 +26,13 @@ when an edit is opened via `GET api/outbounds/:id`.
   Returns the frozen matching display rows (up to 100000; `SELECTION_TOO_LARGE` above that) so a
   selection cannot silently absorb rows inserted later and does not shrink to the current page.
 - `POST /api/outbounds/onlines` and `/apiv2/outbounds/onlines` — body `{ ids: number[] }` (at most 100
-  current-page ids). Returns `{ online: number[] }` for those ids only. It reads the same traffic online
-  snapshot but filters by the requested page tags and never calls `GetOnlines`, merges connected users
-  or enumerates all users/outbounds. Invalid/oversized ids return `INVALID_IDS`.
+  current-page ids). Returns `{ online: number[] }` for those ids only. Every online publication
+  (`SaveStats` empty/normal and `publishOnlineResources`) builds an immutable tag set before taking
+  `statsMu`; the set travels with the `onlines` snapshot under one pointer swap. The handler captures that
+  snapshot under the lock and does at most one map lookup per requested page id outside it — no lock-held
+  full scan, no per-poll index rebuild, no `GetOnlines`/connected-user enumeration. `GetOnlines` keeps its
+  copied first-appearance slices and JSON shape; failed commits leave the old snapshot and index intact.
+  Invalid/oversized ids return `INVALID_IDS`.
 - `POST /api/outbounds/options` and `/apiv2/outbounds/options` — body `{ kind?: "all"|"outbound"|"endpoint",
   q?, limit?, cursor?, ids?, tags? }` (limit 1..100, default 50; ids/tags at most 100 each). Returns
   `{ items: [{ id, kind, type, tag }], nextCursor }` — a credential-free projection covering both
@@ -74,7 +78,19 @@ when an edit is opened via `GET api/outbounds/:id`.
   batch OR/AND, literal `%`/`_`), counts, selection snapshot/top-limit, revision short-circuit, detail,
   bounded current-page online ids (no user enumeration/credential leak), credential-free outbound+endpoint
   options search/paging/backfill, and both `/api` and `/apiv2` auth fronts (`TestAPIv2CoversEveryPanelAction`
-  also green).
+  also green). Online index coverage: concurrent publish replacement under `-race` on both backends, empty/nil
+  sets and offline removal, same-tag delete+recreate, `GetOnlines` order/JSON unchanged, index publication
+  from `SaveStats` empty/normal paths, failed commit preserving the old projection/index, and fixed-page
+  lookup evidence for 10 vs 100000 published tags (same result; `testing.AllocsPerRun` 0/0; benchmark
+  `BenchmarkOutboundOnlineLookupFixedPage` fixed 3-id page: ~17.82 ns/op / 0 B/op / 0 allocs at 10 tags and
+  ~21.06 ns/op / 0 B/op / 0 allocs at 100000 tags).
+- Revision `Count` cost (read-only observation, not changed): `service/outbound_page.go:317`
+  `outboundPageBaseRevision` runs `SELECT count(*) FROM outbounds` on every page revision check (including
+  `rev`-unchanged polls). SQLite `EXPLAIN QUERY PLAN` reports `SCAN outbounds USING COVERING INDEX
+  idx_outbounds_tag` (O(total outbounds)), while `MAX(id)` uses `SEARCH`; the count is part of the revision
+  token to detect delete+same-count changes and was deliberately not removed, cached or moved into writes.
+  This count query is separate from the online query: online requests now do one bounded `id IN` read plus
+  page-sized map lookups and never run the revision count.
 - Frontend (`frontend/src/router/clientsPoll.test.ts`, `frontend/src/outbounds/useOutboundPage.test.ts`,
   `frontend/src/outbounds/outboundOptions.test.ts`, `frontend/src/outbounds/outboundModals.test.ts`,
   `frontend/src/views/Outbounds.ui.test.ts`, `frontend/src/utils/outboundSearch.test.ts`): `/outbounds` starts

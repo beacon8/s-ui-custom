@@ -97,32 +97,38 @@ func (o *OutboundService) OutboundOnlines(req OutboundOnlineRequest) (*OutboundO
 		return nil, clientDBError("outbound online ids", err)
 	}
 	byID := make(map[uint]string, len(rows))
-	wanted := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		byID[row.Id] = row.Tag
-		if row.Tag != "" {
-			wanted[row.Tag] = true
-		}
 	}
-	matched := make(map[string]bool, len(wanted))
-	if len(wanted) > 0 {
-		// Same package snapshot as GetOnlines, but filter to the bounded page
-		// instead of copying the whole online projection or touching users.
+	var index map[string]struct{}
+	if len(rows) > 0 {
+		// The immutable tag index is published with the online snapshot; only
+		// a pointer capture happens under statsMu, then at most one map lookup
+		// per requested page id happens outside it.
 		statsMu.Lock()
-		for _, tag := range onlineResources.Outbound {
-			if wanted[tag] {
-				matched[tag] = true
-			}
-		}
+		snapshot := onlineResources
 		statsMu.Unlock()
+		if snapshot != nil {
+			index = snapshot.outboundIndex
+		}
 	}
+	return &OutboundOnlineResponse{Online: outboundOnlineIDs(ids, byID, index)}, nil
+}
+
+// outboundOnlineIDs keeps the per-poll work proportional to the bounded page:
+// one map lookup per requested id in the published immutable tag set.
+func outboundOnlineIDs(ids []uint, byID map[uint]string, index map[string]struct{}) []uint {
 	online := make([]uint, 0, len(ids))
 	for _, id := range ids {
-		if tag, ok := byID[id]; ok && matched[tag] {
+		tag, ok := byID[id]
+		if !ok {
+			continue
+		}
+		if _, on := index[tag]; on {
 			online = append(online, id)
 		}
 	}
-	return &OutboundOnlineResponse{Online: online}, nil
+	return online
 }
 
 func parseOutboundOptionsKind(raw string) (string, *ClientResourceError) {
