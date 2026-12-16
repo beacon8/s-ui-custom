@@ -524,6 +524,13 @@ func (s *ConfigService) saveInternal(obj string, act string, data json.RawMessag
 	if db == nil {
 		return nil, common.NewError("database is not initialized")
 	}
+	var unlockSettlement func()
+	if obj == "clients" && act == "edit" {
+		// The transaction detects legacy resets after locking the client row.
+		// Take the settlement lock first, while sampling can still write.
+		unlockSettlement = lockLegacyStatsReset()
+		defer unlockSettlement()
+	}
 	// Hold the commit-order lock across the transaction and its commit while
 	// still releasing it before any post-commit core work.
 	coreCommitMu.Lock()
@@ -788,6 +795,9 @@ func (s *ConfigService) saveInternal(obj string, act string, data json.RawMessag
 	atomic.StoreInt64(&LastUpdate, time.Now().Unix())
 	coreCommitMu.Unlock()
 	unlocked = true
+	if unlockSettlement != nil {
+		unlockSettlement()
+	}
 
 	result := CoreApplyResult{State: "pending", Version: handle.Version}
 	if !coreApplyPublishSkipped(handle) {

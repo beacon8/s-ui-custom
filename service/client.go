@@ -554,6 +554,11 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			if err != nil {
 				return nil, err
 			}
+			if resetUsage {
+				if resetErr := checkLegacyStatsReset(); resetErr != nil {
+					return nil, resetErr
+				}
+			}
 		} else if strings.TrimSpace(client.UUID) == "" {
 			client.UUID = util.NewUUID()
 		}
