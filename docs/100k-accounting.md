@@ -856,3 +856,25 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 ### 19.3 本项边界
 
 - `trafficAccountingResetMu`/`opMu`/spool `flock` 与本地文件 IO 本身不可被 ctx 中断；本项只保证等待完锁开始做事前检查实际 ctx 取消，不宣称锁等待有硬 deadline；未测驱动忽略 ctx 或强制杀进程。未跑整包、容量、前端、Linux 发行构建；未改生产接线/外部消费者。
+
+### 19.4 CronJob 可取消可重等的在途收齐入口
+
+- 原始红灯（`tmp/06c2-cancel-cron/logs/red-cron-start-pending-race.log`，`go test -race -v -count=1 ./cronjob -run '^TestCronJobStartWhilePreviousStopPendingRejected$'`）：旧实现 `CronJob.Stop()` 丢弃 robfig `cron.Stop()` 返回的完成 context；已进入 Run 的可控任务仍阻塞时，`Start` 覆盖 `c.cron` 返回 nil 并启动第二套调度（红灯日志 `Start while previous stopped job still running unexpectedly succeeded; old cron preserved=false`）。原日志保留。
+- `cronjob/cronJob.go` 改动（保持对外 `Start(loc, trafficAge, bucket)` 签名、既有 `Stop()` 签名/无返回值与 APP 接口不变）：
+  - `CronJob` 增加 `mu sync.Mutex`、保留 `cron *cron.Cron` 及 `stopCtx context.Context`；不自建任务计数、不轮询，复用 robfig 原生 `Stop()` 的完成 context/Done。
+  - `Stop()` 仍异步：仅在首次调用 `c.cron.Stop()` 并把返回的完成 context 存入 `stopCtx`，保留旧 `cron` 引用，不等待运行中任务；重复 `Stop()` 幂等复用同一 `stopCtx`。
+  - 新增窄入口 `func (c *CronJob) StopAndWait(ctx context.Context) error`：若尚未停止则先停调度；仅在 `c.mu` 下读取/启动等待，随后**释放锁**再基于原生 `stopCtx.Done()` 与 `ctx.Done()` 等待，不在持锁状态下等待任务（避免任务/Start 反向需要该锁时阻塞）。`ctx` 超时/取消返回原 `ctx.Err()`，不清旧 `cron`/`stopCtx`，后续可用新 ctx 重试同一原生完成；正常收齐后清理旧引用/等待态，重复/后续 `StopAndWait` 幂等返回 nil。`nil` CronJob/`nil` ctx 返回错误。
+  - `Start`：若 `stopCtx` 未完成（旧任务未收齐）返回错误 `"cronjob previous stop still running"`，不覆盖旧 `cron`、不启动第二套；若旧 `stopCtx` 已完成则清理旧等待态后创建全新调度并启动（正常完成后允许同一对象重启）；已有运行中调度时返回 `"cronjob already started"`，避免覆盖启动第二套。
+  - 保持 `Stop()` 不新增无界等待；APP.Stop 仍保持原非等待行为，不声称 APP 退出/重启已安全。
+- 新增 `cronjob/cron_stop_test.go`：使用真实 robfig cron/CronJob，测试内注入一次性可控 Job（`Run` 入口信号、释放屏障、完成信号；无替身调度器），验证：
+  1. `TestCronJobStartWhilePreviousStopPendingRejected`：旧任务已进入 Run 且阻塞时，`Stop()` 返回但旧 `cron` 引用保留、`Start` 拒绝且引用不被覆盖；释放后完成。
+  2. `TestCronJobStopAndWaitCancellationRetryAndRestart`：`StopAndWait` 进入等待后，旧 `cron` 引用保留且其调度已停止（停止后向旧 cron 添加的即时一次性 Job 不会运行，有界负观察 40ms），`Start` 不因等待锁阻塞而立即拒绝；取消与 25ms 超时均返回 `context.Canceled/DeadlineExceeded` 且保留旧 `cron`/原生等待能力；释放阻塞任务后第一次有效 `StopAndWait` 成功清理，重复等待幂等，同一对象 `Start` 成功创建全新 cron。
+  3. `TestCronJobConcurrentStopAndWaitAndRepeatedStop`：`StopAndWait` 在未 Start 对象上返回 nil；异步 `Stop()` 重复调用幂等且不等待阻塞任务；两个并发 `StopAndWait` 共用同一原生完成上下文、一个取消返回 Canceled 时另一个仍等待，两者取消后旧 cron 保留；释放后重试成功并允许重启创建不同 cron。
+  4. `TestCronJobStopAndWaitInvalidInputs`：nil CronJob/nil ctx 拒绝；运行中重复 `Start` 拒绝。
+- 绿证（`tmp/06c2-cancel-cron/logs/final-cron-targeted-race.log`，`go test -race -v -count=1 ./cronjob -run '^TestCronJob'`）：**4 个顶层测试全部 PASS、0 FAIL、无 DATA RACE**，`ok github.com/alireza0/s-ui/cronjob 1.585s`；业务日志 `CRON_STOP_WAIT ... cancellation_retries=true old_cron_retained=true scheduler_stopped_before_job_done=true start_rejected_until_done=true restart_after_done=true`、`CRON_STOP_CONCURRENT repeated_stop_idempotent=true concurrent_waits_cancelable=true old_cron_retained=true restart_after_completion=true`。
+- 构建/静态：`go build ./...` rc=0、`git diff --check` rc=0（`tmp/06c2-cancel-cron/logs/final-build.log`、`final-diff-check.log`）。
+
+### 19.5 CronJob 后续调用方传播与边界
+
+- 下一步 APP/恢复/停核生命周期调用方（本单未改 `app/`、`main.go`、StatsJob、重置/恢复/后端入口、生产消费者）应以有界 ctx 调用 `CronJob.StopAndWait(ctx)`，不要在 `APP.Stop()` 这类无错误返回接口中硬切为无界等待；建议后续给关闭/重启/恢复编排增加可传播 error 的生命周期方法或返回值，先停止/拒绝新周期和重置准入、等待 `StopAndWait` 成功并确认旧运行任务全部返回，再停核心/做持久尾结算/启动新实例；若返回超时或取消错误，必须保留旧 `CronJob`/调度引用和运行状态并中止/重试，不得覆盖创建第二套或继续宣称旧任务已收齐。已有 `Stop()` 仍异步丢弃等待结果，因此未接 `StopAndWait` 的当前 APP 关闭/重启路径不能视为已安全。
+- 边界：`StopAndWait` 等待的 `ctx` 取消/超时只影响等待返回值；`CronJob.mu` 获取及 robfig 内部任务完成本身不可被 ctx 强杀；未测试任务忽略取消永久阻塞、跨进程重启、`cron.Stop` 后带新 AddJob 长期运行组合或真实生产生命周期接线；未跑整包、容量、前端、Linux 发行构建；无新依赖/上游改动。PG17 私有集群已停止，`tmp/06c2-cancel-cron/logs` 保留红绿与构建日志。
