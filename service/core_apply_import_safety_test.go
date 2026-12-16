@@ -661,8 +661,12 @@ func TestImportLegacyVersionZeroReapplyBothBackends(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var legacyBatch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&legacyBatch).Error; err != nil {
+				t.Fatal(err)
+			}
 			if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).
-				Updates(map[string]any{"status": "applied", "applied_at": 111, "result": string(encoded)}).Error; err != nil {
+				Updates(map[string]any{"status": "applied", "applied_at": 111, "result": string(encoded), "request": importSafetyStripOutboundIDs(t, legacyBatch.Request)}).Error; err != nil {
 				t.Fatal(err)
 			}
 			if err := cfg.StartCore(); err != nil {
@@ -727,8 +731,12 @@ func TestImportLegacyVersionZeroReapplyBothBackends(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var legacyBatch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&legacyBatch).Error; err != nil {
+				t.Fatal(err)
+			}
 			if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).
-				Updates(map[string]any{"status": "committed", "applied_at": 0, "result": string(encoded)}).Error; err != nil {
+				Updates(map[string]any{"status": "committed", "applied_at": 0, "result": string(encoded), "request": importSafetyStripOutboundIDs(t, legacyBatch.Request)}).Error; err != nil {
 				t.Fatal(err)
 			}
 			if err := cfg.StartCore(); err != nil {
@@ -768,6 +776,915 @@ func TestImportLegacyVersionZeroReapplyBothBackends(t *testing.T) {
 			if viewErr != nil || view == nil || view.Status != "committed" || view.Core.ApplyVersion != 0 {
 				t.Fatalf("legacy authorized GetBatch = %+v / %+v", view, viewErr)
 			}
+		})
+	})
+}
+
+func importSafetyStoppedSetup(t *testing.T) (*gorm.DB, *model.Inbound, *ConfigService) {
+	t.Helper()
+	prevApply := applyImportCore
+	applyImportCore = nil
+	t.Cleanup(func() { applyImportCore = prevApply })
+	db, inbound, _ := setupProductionApplyCore(t, nil)
+	cfg := &ConfigService{}
+	importSafetyStopCore(t, cfg)
+	return db, inbound, cfg
+}
+
+func importSafetyStripOutboundIDs(t *testing.T, request string) string {
+	t.Helper()
+	if strings.TrimSpace(request) == "" {
+		return request
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(request), &obj); err != nil {
+		t.Fatalf("decode batch request: %v", err)
+	}
+	delete(obj, "outboundIds")
+	encoded, err := json.MarshalIndent(obj, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
+}
+
+func TestImportReapplyAppliedRequiresPersistedConfirmationBothBackends(t *testing.T) {
+	for _, mode := range []string{"pending", "failed"} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			forEachBackend(t, func(t *testing.T) {
+				importSafetySetLastUpdate(t)
+				db, inbound, _ := importSafetyStoppedSetup(t)
+				res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "FALSE", "127.0.0.1:1080:u:p"), "admin", "false-applied-"+mode, "panel.example")
+				if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+					t.Fatalf("fixture import = %+v / %+v", res, ierr)
+				}
+				version := res.Core.ApplyVersion
+				state, err := loadCoreApplyStateTx(db, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "failed" {
+					found := false
+					for i := range state.Pending {
+						if state.Pending[i].Version == version {
+							state.Pending[i].Attempts = 2
+							state.Pending[i].LastError = "core apply failed"
+							found = true
+						}
+					}
+					if !found {
+						t.Fatalf("pending task version %d missing: %+v", version, state.Pending)
+					}
+					setCoreApplyOutcome(&state, version, "failed", 2, "core apply failed")
+					if err := saveCoreApplyStateTx(db, state); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var batch model.ImportBatch
+				if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
+					t.Fatal(err)
+				}
+				var stored ImportResult
+				if err := json.Unmarshal([]byte(batch.Result), &stored); err != nil {
+					t.Fatal(err)
+				}
+				stored.BatchStatus = "applied"
+				stored.Core = ImportCoreStatus{Status: "applied", At: 777, ApplyVersion: version}
+				encoded, _ := json.Marshal(stored)
+				if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).
+					Updates(map[string]any{"status": "applied", "applied_at": 777, "result": string(encoded)}).Error; err != nil {
+					t.Fatal(err)
+				}
+				var hookCalls atomic.Int32
+				prevHook := coreApplyApplyHook
+				coreApplyApplyHook = func(version uint64, kind, target string) error { hookCalls.Add(1); return nil }
+				t.Cleanup(func() { coreApplyApplyHook = prevHook })
+				before := importSafetySnapshotNow(t, db)
+				got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+				if got != nil || replayErr == nil || replayErr.Code != "BATCH_CORRUPT" || !strings.Contains(replayErr.Message, "confirm") {
+					t.Fatalf("batch self-applied %s Reapply = %+v / %+v, want BATCH_CORRUPT confirmation error", mode, got, replayErr)
+				}
+				importSafetyAssertUnchanged(t, "self-applied "+mode+" Reapply", before, importSafetySnapshotNow(t, db))
+				if hookCalls.Load() != 0 || corePtr.IsRunning() {
+					t.Fatalf("self-applied %s Reapply had side effects: hooks=%d running=%v", mode, hookCalls.Load(), corePtr.IsRunning())
+				}
+				importSafetyAssertGuardFree(t, "self-applied "+mode+" Reapply")
+			})
+		})
+	}
+}
+
+func TestImportReapplyResultIntegrityAndOutboundIdentityBothBackends(t *testing.T) {
+	t.Run("batchid-count-empty-items", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "INT", "127.0.0.1:1080:u:p"), "admin", "integrity-key", "panel.example")
+			if ierr != nil || res == nil || res.Count != 1 {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			loadStored := func() (model.ImportBatch, ImportResult) {
+				t.Helper()
+				var batch model.ImportBatch
+				if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
+					t.Fatal(err)
+				}
+				var stored ImportResult
+				if err := json.Unmarshal([]byte(batch.Result), &stored); err != nil {
+					t.Fatal(err)
+				}
+				return batch, stored
+			}
+			store := func(stored ImportResult, updates ...map[string]any) {
+				t.Helper()
+				encoded, _ := json.Marshal(stored)
+				vals := map[string]any{"result": string(encoded)}
+				for _, u := range updates {
+					for k, v := range u {
+						vals[k] = v
+					}
+				}
+				if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).Updates(vals).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			originalBatch, originalResult := loadStored()
+
+			// Empty result BatchID must not bypass identity validation.
+			bad := originalResult
+			bad.BatchID = ""
+			store(bad)
+			before := importSafetySnapshotNow(t, db)
+			if _, err := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example"); err == nil || err.Code != "BATCH_CORRUPT" {
+				t.Fatalf("empty result BatchID Reapply = %+v, want BATCH_CORRUPT", err)
+			}
+			importSafetyAssertUnchanged(t, "empty result BatchID", before, importSafetySnapshotNow(t, db))
+
+			// Count must agree with both the row and the stored items.
+			bad = originalResult
+			bad.Count = 2
+			store(bad)
+			before = importSafetySnapshotNow(t, db)
+			if _, err := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example"); err == nil || err.Code != "BATCH_CORRUPT" {
+				t.Fatalf("result count mismatch Reapply = %+v, want BATCH_CORRUPT", err)
+			}
+			importSafetyAssertUnchanged(t, "result count mismatch", before, importSafetySnapshotNow(t, db))
+
+			// Non-empty historical batch with cleared Items must not skip checks.
+			empty := originalResult
+			empty.Count = 0
+			empty.Items = []ImportItem{}
+			store(empty, map[string]any{"count": 0})
+			if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).Update("count", originalBatch.Count).Error; err != nil {
+				t.Fatal(err)
+			}
+			before = importSafetySnapshotNow(t, db)
+			if _, err := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example"); err == nil || err.Code != "BATCH_CORRUPT" {
+				t.Fatalf("nonempty batch empty items Reapply = %+v, want BATCH_CORRUPT", err)
+			}
+			importSafetyAssertUnchanged(t, "nonempty batch empty items", before, importSafetySnapshotNow(t, db))
+			importSafetyAssertGuardFree(t, "result integrity checks")
+		})
+	})
+
+	t.Run("swapped-outbound-id-same-tag", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "SWAP", "127.0.0.1:1080:u:p"), "admin", "swap-id-key", "panel.example")
+			if ierr != nil || res == nil || len(res.Items) != 1 {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			item := res.Items[0]
+			var binding model.ClientEgressBinding
+			if err := db.Where("client_id = ?", item.ClientID).First(&binding).Error; err != nil {
+				t.Fatal(err)
+			}
+			var oldOut model.Outbound
+			if err := db.Where("id = ?", binding.OutboundId).First(&oldOut).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Delete(&oldOut).Error; err != nil {
+				t.Fatal(err)
+			}
+			newOut := model.Outbound{Type: oldOut.Type, Tag: oldOut.Tag, Options: oldOut.Options}
+			if err := db.Create(&newOut).Error; err != nil {
+				t.Fatal(err)
+			}
+			if newOut.Id == oldOut.Id {
+				t.Fatalf("replacement outbound reused id %d", oldOut.Id)
+			}
+			if err := db.Create(&model.ClientEgressBinding{ClientId: item.ClientID, OutboundId: newOut.Id, CreatedAt: time.Now().Unix()}).Error; err != nil {
+				t.Fatal(err)
+			}
+			var hookCalls atomic.Int32
+			prevHook := coreApplyApplyHook
+			coreApplyApplyHook = func(version uint64, kind, target string) error { hookCalls.Add(1); return nil }
+			t.Cleanup(func() { coreApplyApplyHook = prevHook })
+			before := importSafetySnapshotNow(t, db)
+			got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if got != nil || replayErr == nil || replayErr.Code != "BATCH_DATA_MISSING" || !strings.Contains(replayErr.Message, "outbound identity") {
+				t.Fatalf("same-tag different-ID Reapply = %+v / %+v, want BATCH_DATA_MISSING outbound identity", got, replayErr)
+			}
+			importSafetyAssertUnchanged(t, "same-tag different-ID Reapply", before, importSafetySnapshotNow(t, db))
+			if hookCalls.Load() != 0 || corePtr.IsRunning() {
+				t.Fatal("same-tag different-ID Reapply had core side effects")
+			}
+			importSafetyAssertGuardFree(t, "same-tag different-ID Reapply")
+		})
+	})
+
+	t.Run("historical-missing-outbound-evidence", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "HIST", "127.0.0.1:1080:u:p"), "admin", "historical-key", "panel.example")
+			if ierr != nil || res == nil {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			var batch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).
+				Update("request", importSafetyStripOutboundIDs(t, batch.Request)).Error; err != nil {
+				t.Fatal(err)
+			}
+			var hookCalls atomic.Int32
+			prevHook := coreApplyApplyHook
+			coreApplyApplyHook = func(version uint64, kind, target string) error { hookCalls.Add(1); return nil }
+			t.Cleanup(func() { coreApplyApplyHook = prevHook })
+			before := importSafetySnapshotNow(t, db)
+			got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if got != nil || replayErr == nil || replayErr.Code != "BATCH_DATA_MISSING" || !strings.Contains(replayErr.Message, "outbound identity") || !strings.Contains(replayErr.Message, "manually") {
+				t.Fatalf("historical missing outbound evidence Reapply = %+v / %+v, want manual-verification BATCH_DATA_MISSING", got, replayErr)
+			}
+			importSafetyAssertUnchanged(t, "historical missing outbound evidence", before, importSafetySnapshotNow(t, db))
+			if hookCalls.Load() != 0 || corePtr.IsRunning() {
+				t.Fatal("historical missing outbound evidence Reapply had side effects")
+			}
+			importSafetyAssertGuardFree(t, "historical missing outbound evidence")
+		})
+	})
+
+	t.Run("applied-positive-readonly-missing-id-evidence", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			db, inbound, cfg := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "HRO", "127.0.0.1:1080:u:p"), "admin", "historical-readonly-key", "panel.example")
+			if ierr != nil || res == nil {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			version := res.Core.ApplyVersion
+			if err := cfg.StartCore(); err != nil {
+				t.Fatalf("StartCore fixture: %v", err)
+			}
+			var batch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
+				t.Fatal(err)
+			}
+			var stored ImportResult
+			if err := json.Unmarshal([]byte(batch.Result), &stored); err != nil {
+				t.Fatal(err)
+			}
+			stored.BatchStatus = "applied"
+			stored.Core = ImportCoreStatus{Status: "applied", At: 456, ApplyVersion: version}
+			encoded, _ := json.Marshal(stored)
+			if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).
+				Updates(map[string]any{"status": "applied", "applied_at": 456, "result": string(encoded), "request": importSafetyStripOutboundIDs(t, batch.Request)}).Error; err != nil {
+				t.Fatal(err)
+			}
+			var hookCalls atomic.Int32
+			prevHook := coreApplyApplyHook
+			coreApplyApplyHook = func(version uint64, kind, target string) error { hookCalls.Add(1); return nil }
+			t.Cleanup(func() { coreApplyApplyHook = prevHook })
+			boxBefore := corePtr.GetInstance()
+			before := importSafetySnapshotNow(t, db)
+			got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if replayErr != nil || got == nil || !got.Replayed || got.Core.Status != "applied" || got.Core.ApplyVersion != version || got.Core.At != 456 {
+				t.Fatalf("applied historical missing-ID read-only Reapply = %+v / %+v", got, replayErr)
+			}
+			importSafetyAssertUnchanged(t, "applied historical missing-ID read-only Reapply", before, importSafetySnapshotNow(t, db))
+			if hookCalls.Load() != 0 || corePtr.GetInstance() != boxBefore {
+				t.Fatal("applied historical missing-ID Reapply had side effects")
+			}
+			importSafetyAssertGuardFree(t, "applied historical missing-ID Reapply")
+		})
+	})
+}
+
+func TestImportReapplyColdStartAndBlockedStatesBothBackends(t *testing.T) {
+	t.Run("pending-reapply-cold-starts", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "COLD", "127.0.0.1:1080:u:p"), "admin", "cold-key", "panel.example")
+			if ierr != nil || res == nil || res.Core.Status != "pending" || res.Core.ApplyVersion == 0 {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			if corePtr.IsRunning() {
+				t.Fatal("fixture core should be stopped")
+			}
+			version := res.Core.ApplyVersion
+			var reloadCalls atomic.Int32
+			prevHook := coreApplyApplyHook
+			coreApplyApplyHook = func(version uint64, kind, target string) error {
+				if kind == "reload_config" {
+					reloadCalls.Add(1)
+				}
+				return nil
+			}
+			t.Cleanup(func() { coreApplyApplyHook = prevHook })
+			got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if replayErr != nil || got == nil || !got.Replayed || got.Core.Status != "applied" || got.Core.ApplyVersion != version {
+				t.Fatalf("pending explicit Reapply = %+v / %+v", got, replayErr)
+			}
+			if !corePtr.IsRunning() || corePtr.GetInstance() == nil {
+				t.Fatal("explicit Reapply did not cold-start real core Box")
+			}
+			if reloadCalls.Load() != 0 {
+				t.Fatalf("cold-start Reapply used reload_config %d times, want 0", reloadCalls.Load())
+			}
+			state, err := loadCoreApplyStateTx(db, false)
+			if err != nil || len(state.Pending) != 0 || state.Applied < version {
+				t.Fatalf("state after cold-start Reapply = %+v err=%v", state, err)
+			}
+			var batch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil || batch.Status != "applied" {
+				t.Fatalf("batch after cold-start Reapply = %+v err=%v", batch, err)
+			}
+			boxBefore := corePtr.GetInstance()
+			beforeRepeat := importSafetySnapshotNow(t, db)
+			repeat, repeatErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if repeatErr != nil || repeat == nil || repeat.Core.Status != "applied" || repeat.Core.ApplyVersion != version || corePtr.GetInstance() != boxBefore || reloadCalls.Load() != 0 {
+				t.Fatalf("repeat Reapply = %+v err=%+v boxChanged=%v reloads=%d", repeat, repeatErr, corePtr.GetInstance() != boxBefore, reloadCalls.Load())
+			}
+			importSafetyAssertUnchanged(t, "repeat Reapply", beforeRepeat, importSafetySnapshotNow(t, db))
+			importSafetyAssertGuardFree(t, "cold-start Reapply")
+		})
+	})
+
+	t.Run("failed-reapply-cold-starts", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "FCOLD", "127.0.0.1:1080:u:p"), "admin", "failed-cold-key", "panel.example")
+			if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			version := res.Core.ApplyVersion
+			state, err := loadCoreApplyStateTx(db, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range state.Pending {
+				if state.Pending[i].Version == version {
+					state.Pending[i].Attempts = maxCoreApplyTries
+					state.Pending[i].LastError = "core apply failed"
+				}
+			}
+			setCoreApplyOutcome(&state, version, "failed", maxCoreApplyTries, "core apply failed")
+			if err := saveCoreApplyStateTx(db, state); err != nil {
+				t.Fatal(err)
+			}
+			var batch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
+				t.Fatal(err)
+			}
+			stored := *res
+			stored.BatchStatus = "apply_failed"
+			stored.Core = ImportCoreStatus{Status: "failed", Error: "core apply failed", ApplyVersion: version}
+			encoded, _ := json.Marshal(stored)
+			if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).
+				Updates(map[string]any{"status": "apply_failed", "error": "core apply failed", "result": string(encoded)}).Error; err != nil {
+				t.Fatal(err)
+			}
+			got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if replayErr != nil || got == nil || !got.Replayed || got.Core.Status != "applied" || got.Core.ApplyVersion != version {
+				t.Fatalf("failed explicit Reapply = %+v / %+v", got, replayErr)
+			}
+			if !corePtr.IsRunning() || corePtr.GetInstance() == nil {
+				t.Fatal("failed explicit Reapply did not cold-start real core")
+			}
+			stateAfter, err := loadCoreApplyStateTx(db, false)
+			if err != nil || len(stateAfter.Pending) != 0 || stateAfter.Applied < version {
+				t.Fatalf("state after failed cold-start Reapply = %+v err=%v", stateAfter, err)
+			}
+			importSafetyAssertGuardFree(t, "failed cold-start Reapply")
+		})
+	})
+
+	t.Run("blocked-state-feedback-and-unrelated-budget", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			db, inbound, cfg := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "BLOCK", "127.0.0.1:1080:u:p"), "admin", "blocked-key", "panel.example")
+			if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			version := res.Core.ApplyVersion
+			state, err := loadCoreApplyStateTx(db, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Our batch is failed and an unrelated higher task has consumed 2 retries.
+			for i := range state.Pending {
+				if state.Pending[i].Version == version {
+					state.Pending[i].Attempts = 1
+					state.Pending[i].LastError = "our failure"
+				}
+			}
+			unrelatedVersion := version + 1
+			state.Version = unrelatedVersion
+			state.Pending = append(state.Pending, coreApplyTask{
+				Version:  unrelatedVersion,
+				Req:      CoreApplyRequest{ReloadConfig: true},
+				Attempts: 2, LastError: "unrelated failure",
+			})
+			setCoreApplyOutcome(&state, version, "failed", 1, "our failure")
+			setCoreApplyOutcome(&state, unrelatedVersion, "failed", 2, "unrelated failure")
+			if err := saveCoreApplyStateTx(db, state); err != nil {
+				t.Fatal(err)
+			}
+			var batch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
+				t.Fatal(err)
+			}
+			stored := *res
+			stored.BatchStatus = "apply_failed"
+			stored.Core = ImportCoreStatus{Status: "failed", Error: "our failure", ApplyVersion: version}
+			encoded, _ := json.Marshal(stored)
+			if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).
+				Updates(map[string]any{"status": "apply_failed", "error": "our failure", "result": string(encoded)}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.SetMaintenance(true); err != nil {
+				t.Fatalf("maintenance on: %v", err)
+			}
+			before := importSafetySnapshotNow(t, db)
+			got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if replayErr != nil || got == nil || got.Core.Status != "skipped" || !strings.Contains(got.Core.Reason, "maintenance") {
+				t.Fatalf("maintenance Reapply = %+v / %+v, want skipped maintenance", got, replayErr)
+			}
+			stateAfter, err := loadCoreApplyStateTx(db, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stateAfter.Pending[0].Attempts != 1 || stateAfter.Pending[0].LastError != "our failure" || stateAfter.Pending[1].Attempts != 2 || stateAfter.Pending[1].LastError != "unrelated failure" {
+				t.Fatalf("Reapply reset unrelated retry budget: %+v", stateAfter.Pending)
+			}
+			importSafetyAssertUnchanged(t, "maintenance Reapply skipped state", before, importSafetySnapshotNow(t, db))
+			if corePtr.IsRunning() {
+				t.Fatal("maintenance Reapply started core")
+			}
+			// Leave maintenance without starting core; failed tasks remain untouched for the cooldown probe.
+			if err := (&SettingService{}).SetMaintenance(false); err != nil {
+				t.Fatalf("clear maintenance setting: %v", err)
+			}
+			failMu.Lock()
+			prevFailTime := lastStartFailTime
+			lastStartFailTime = time.Now()
+			failMu.Unlock()
+			t.Cleanup(func() {
+				failMu.Lock()
+				lastStartFailTime = prevFailTime
+				failMu.Unlock()
+			})
+			got, replayErr = (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if replayErr != nil || got == nil || got.Core.Status != "skipped" || !strings.Contains(strings.ToLower(got.Core.Reason), "cool") {
+				t.Fatalf("cooldown Reapply = %+v / %+v, want skipped cooldown", got, replayErr)
+			}
+			if corePtr.IsRunning() {
+				t.Fatal("cooldown Reapply started core")
+			}
+			stateAfter, err = loadCoreApplyStateTx(db, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stateAfter.Pending[0].Attempts != 1 || stateAfter.Pending[1].Attempts != 2 || stateAfter.Pending[1].LastError != "unrelated failure" {
+				t.Fatalf("cooldown Reapply reset retry budget: %+v", stateAfter.Pending)
+			}
+			// Uninitialized core feedback (guard allowed with nil core and after lifecycle free).
+			prevCore := corePtr
+			corePtr = nil
+			t.Cleanup(func() { corePtr = prevCore })
+			got, replayErr = (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if replayErr != nil || got == nil || got.Core.Status != "skipped" || !strings.Contains(got.Core.Reason, "not initialized") {
+				t.Fatalf("uninitialized Reapply = %+v / %+v, want skipped uninitialized", got, replayErr)
+			}
+			if corePtr != nil {
+				t.Fatal("uninitialized feedback changed core pointer")
+			}
+			importSafetyAssertGuardFree(t, "blocked-state Reapply")
+		})
+	})
+
+	t.Run("busy-and-mark-failure-feedback", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "BUSY", "127.0.0.1:1080:u:p"), "admin", "busy-key", "panel.example")
+			if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			version := res.Core.ApplyVersion
+			lifecycleMu.Lock()
+			busyRes, busyErr := func() (*ImportResult, *ImportError) {
+				defer lifecycleMu.Unlock()
+				return (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			}()
+			if busyRes != nil || busyErr == nil || busyErr.Code != "DEPENDENCY_UNAVAILABLE" || !strings.Contains(busyErr.Message, "lifecycle is busy") {
+				t.Fatalf("busy Reapply = %+v / %+v", busyRes, busyErr)
+			}
+			if corePtr.IsRunning() {
+				t.Fatal("busy Reapply started core")
+			}
+			var hookHits atomic.Int32
+			prevMark := coreApplyMarkAppliedHook
+			coreApplyMarkAppliedHook = func(tx *gorm.DB) error {
+				hookHits.Add(1)
+				return errors.New("mark-registration-sentinel")
+			}
+			t.Cleanup(func() { coreApplyMarkAppliedHook = prevMark })
+			before := importSafetySnapshotNow(t, db)
+			got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+			if replayErr == nil || replayErr.Code != "CORE_APPLY_FAILED" || strings.Contains(replayErr.Message, "sentinel") {
+				t.Fatalf("mark registration failure Reapply = %+v / %+v, want sanitized CORE_APPLY_FAILED", got, replayErr)
+			}
+			if hookHits.Load() == 0 {
+				t.Fatal("coreApplyMarkAppliedHook was not hit by Reapply cold start")
+			}
+			state, err := loadCoreApplyStateTx(db, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(state.Pending) == 0 || state.Applied >= version {
+				t.Fatalf("mark failure fake-applied state = %+v", state)
+			}
+			var batch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
+				t.Fatal(err)
+			}
+			if batch.Status == "applied" {
+				t.Fatalf("mark failure batch reported applied: %+v", batch)
+			}
+			_ = before
+			if !corePtr.IsRunning() {
+				// Core may have been started before registration failed; either truthful state is fine,
+				// but no applied claim may be persisted.
+				t.Log("mark failure left core stopped after start error")
+			}
+			importSafetyAssertGuardFree(t, "mark failure Reapply")
+		})
+	})
+}
+
+func TestImportReapplyOnlineRejectedPreservesBoxAndLongStreamBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		prevApply := applyImportCore
+		applyImportCore = nil
+		t.Cleanup(func() { applyImportCore = prevApply })
+		db, inbound, inboundPort := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
+		cfg := &ConfigService{}
+		base := iv2BaseStoredConfig(t)
+		base["route"] = map[string]any{"final": "direct"}
+		baseJSON, err := json.Marshal(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, saveErr := cfg.Save("config", "edit", baseJSON, "", "admin", "panel.example"); saveErr != nil {
+			t.Fatalf("save base route: %v", saveErr)
+		}
+		echoPort := iv306aStartEcho(t)
+		bob := saveVLESSClientMany(t, "reapply-bob", "c3c3c3c3-c3c3-43c3-83c3-c3c3c3c3c333", []uint{inbound.Id})
+		importSafetyStopCore(t, cfg)
+		res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "ONL", "127.0.0.1:1080:u:p"), "admin", "online-reapply-key", "panel.example")
+		if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+			t.Fatalf("fixture import = %+v / %+v", res, ierr)
+		}
+		// Start the real Box directly from committed snapshot without applying
+		// the pending version, creating an online pending batch.
+		snapshot, err := loadStartSnapshot("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		clearCoreApplyReceipts()
+		publishStartSnapshot(snapshot)
+		if err := corePtr.Start(snapshot.RawConfig); err != nil {
+			t.Fatalf("manual core start: %v", err)
+		}
+		t.Cleanup(func() { _ = corePtr.Stop() })
+		if !corePtr.IsRunning() {
+			t.Fatal("manual core not running")
+		}
+		socksPort := startApplySmuxClient(t, inboundPort, bob.UUID)
+		conn := iv306aOpenSocks(t, socksPort, echoPort)
+		if line, err := routeOutboundStreamExchange(t, conn, "before"); err != nil || line != "before!" {
+			t.Fatalf("bob long stream before Reapply = %q err=%v", line, err)
+		}
+		var hookCalls atomic.Int32
+		prevHook := coreApplyApplyHook
+		coreApplyApplyHook = func(version uint64, kind, target string) error { hookCalls.Add(1); return nil }
+		t.Cleanup(func() { coreApplyApplyHook = prevHook })
+		boxBefore := corePtr.GetInstance()
+		batchBefore, err := loadImportBatchForSafety(db, res.BatchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateBefore, err := loadCoreApplyStateTx(db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, replayErr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
+		if got != nil || replayErr == nil || replayErr.Code != "DEPENDENCY_UNAVAILABLE" || !strings.Contains(replayErr.Message, "stop the core for maintenance") {
+			t.Fatalf("online Reapply = %+v / %+v, want maintenance rejection", got, replayErr)
+		}
+		if corePtr.GetInstance() != boxBefore || !corePtr.IsRunning() {
+			t.Fatal("online Reapply replaced or stopped original Box")
+		}
+		if line, err := routeOutboundStreamExchange(t, conn, "after"); err != nil || line != "after!" {
+			t.Fatalf("bob long stream after rejected Reapply = %q err=%v", line, err)
+		}
+		if hookCalls.Load() != 0 {
+			t.Fatalf("online rejected Reapply executed %d apply hooks", hookCalls.Load())
+		}
+		batchAfter, _ := loadImportBatchForSafety(db, res.BatchID)
+		stateAfter, _ := loadCoreApplyStateTx(db, false)
+		if batchAfter.Status != batchBefore.Status || batchAfter.Result != batchBefore.Result || fmt.Sprintf("%+v", stateAfter) != fmt.Sprintf("%+v", stateBefore) {
+			t.Fatal("online rejected Reapply mutated batch/state")
+		}
+		importSafetyAssertGuardFree(t, "online rejected Reapply")
+	})
+}
+
+func TestImportRecordStatusRacesAndEnrichmentSafetyBothBackends(t *testing.T) {
+	t.Run("late-pending-failed-cannot-downgrade-applied", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "RACE", "127.0.0.1:1080:u:p"), "admin", "record-race-key", "panel.example")
+			if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			version := res.Core.ApplyVersion
+			// Old snapshot before any status bookkeeping.
+			var staleBatch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&staleBatch).Error; err != nil {
+				t.Fatal(err)
+			}
+			var staleRes ImportResult
+			if err := json.Unmarshal([]byte(staleBatch.Result), &staleRes); err != nil {
+				t.Fatal(err)
+			}
+			// Real core apply makes the version applied, then bookkeeping records it.
+			if err := (&ConfigService{}).StartCore(); err != nil {
+				t.Fatalf("StartCore fixture: %v", err)
+			}
+			if recErr := (&ImportService{}).recordImportCoreStatus(&staleBatch, &staleRes, ImportCoreStatus{Status: "applied", At: 888, ApplyVersion: version}); recErr != nil {
+				t.Fatalf("record applied: %+v", recErr)
+			}
+			var appliedRow model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&appliedRow).Error; err != nil {
+				t.Fatal(err)
+			}
+			if appliedRow.Status != "applied" || appliedRow.AppliedAt != 888 {
+				t.Fatalf("applied row = %+v", appliedRow)
+			}
+			// Reload an old committed snapshot and attempt delayed pending/failed writes.
+			var oldBatch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&oldBatch).Error; err != nil {
+				t.Fatal(err)
+			}
+			// Restore an old snapshot object as if read before the applied transition.
+			oldBatch.Status = "committed"
+			oldBatch.AppliedAt = 0
+			oldBatch.Error = ""
+			// Recover the original pending result from the initial import response.
+			pendingRes := *res
+			pendingRes.BatchStatus = "committed"
+			pendingRes.Core = ImportCoreStatus{Status: "pending", ApplyVersion: version}
+			oldEncoded, _ := json.Marshal(pendingRes)
+			oldBatch.Result = string(oldEncoded)
+			if err := (&ImportService{}).recordImportCoreStatus(&oldBatch, &pendingRes, ImportCoreStatus{Status: "pending", Reason: "late pending", ApplyVersion: version}); err != nil {
+				// Confirming persisted applied state is acceptable; BATCH_STATUS_UNSAVED would fail below.
+				t.Fatalf("late pending record status err = %+v", err)
+			}
+			var afterPending model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&afterPending).Error; err != nil {
+				t.Fatal(err)
+			}
+			if afterPending.Status != "applied" || afterPending.AppliedAt != 888 || afterPending.Result != appliedRow.Result {
+				t.Fatalf("late pending downgraded applied row: before=%+v after=%+v", appliedRow, afterPending)
+			}
+			lateFailedRes := *res
+			lateFailedRes.BatchStatus = "committed"
+			lateFailedRes.Core = ImportCoreStatus{Status: "failed", Error: "late failed", ApplyVersion: version}
+			if err := (&ImportService{}).recordImportCoreStatus(&oldBatch, &lateFailedRes, ImportCoreStatus{Status: "failed", Error: "late failed", ApplyVersion: version}); err != nil {
+				t.Fatalf("late failed record status err = %+v", err)
+			}
+			var afterFailed model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&afterFailed).Error; err != nil {
+				t.Fatal(err)
+			}
+			if afterFailed.Status != "applied" || afterFailed.AppliedAt != 888 || afterFailed.Result != appliedRow.Result || strings.Contains(afterFailed.Result, "late failed") {
+				t.Fatalf("late failed downgraded applied row: before=%+v after=%+v", appliedRow, afterFailed)
+			}
+		})
+	})
+
+	t.Run("enriched-links-not-persisted", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "LINK", "127.0.0.1:1080:u:p"), "admin", "enrich-key", "panel.example")
+			if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			var batch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
+				t.Fatal(err)
+			}
+			var stored ImportResult
+			if err := json.Unmarshal([]byte(batch.Result), &stored); err != nil {
+				t.Fatal(err)
+			}
+			stored.GroupSubscription.Link = "https://secret-link.invalid/g/token-secret"
+			if len(stored.Items) > 0 {
+				stored.Items[0].SubscriptionLink = "https://secret-link.invalid/c/token-secret"
+			}
+			if recErr := (&ImportService{}).recordImportCoreStatus(&batch, &stored, ImportCoreStatus{Status: "pending", Reason: "still pending", ApplyVersion: res.Core.ApplyVersion}); recErr != nil {
+				t.Fatalf("record pending with links: %+v", recErr)
+			}
+			var after model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&after).Error; err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(after.Result, "secret-link.invalid") || strings.Contains(after.Result, "token-secret") || strings.Contains(after.Result, `"link"`) || strings.Contains(after.Result, `"subscriptionLink"`) {
+				t.Fatalf("recordImportCoreStatus persisted enriched plaintext links: %s", after.Result)
+			}
+		})
+	})
+}
+
+func TestImportRecordStatusCompetingWriteAndPublicRequestBothBackends(t *testing.T) {
+	t.Run("competing-nonapplied-write-reports-unsaved", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			importSafetySetLastUpdate(t)
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "COMP", "127.0.0.1:1080:u:p"), "admin", "competing-write-key", "panel.example")
+			if ierr != nil || res == nil || res.Core.ApplyVersion == 0 {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			var oldBatch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&oldBatch).Error; err != nil {
+				t.Fatal(err)
+			}
+			var oldRes ImportResult
+			if err := json.Unmarshal([]byte(oldBatch.Result), &oldRes); err != nil {
+				t.Fatal(err)
+			}
+			// Another writer commits a different non-applied result first.
+			other := oldRes
+			other.Core.Reason = "other writer pending"
+			otherEncoded, _ := json.Marshal(other)
+			if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", res.BatchID).
+				Update("result", string(otherEncoded)).Error; err != nil {
+				t.Fatal(err)
+			}
+			before := importSafetySnapshotNow(t, db)
+			recErr := (&ImportService{}).recordImportCoreStatus(&oldBatch, &oldRes, ImportCoreStatus{Status: "failed", Error: "our late failure", ApplyVersion: res.Core.ApplyVersion})
+			if recErr == nil || recErr.Code != "BATCH_STATUS_UNSAVED" {
+				t.Fatalf("competing non-applied record = %+v, want BATCH_STATUS_UNSAVED", recErr)
+			}
+			var current model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&current).Error; err != nil {
+				t.Fatal(err)
+			}
+			if current.Status != "committed" || current.Result != string(otherEncoded) || strings.Contains(current.Result, "our late failure") {
+				t.Fatalf("competing write overwritten: %+v", current)
+			}
+			importSafetyAssertUnchanged(t, "competing non-applied record", before, importSafetySnapshotNow(t, db))
+		})
+	})
+	t.Run("public-request-hides-outbound-ids", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			res, ierr := (&ImportService{}).Import(iv2ImportRequest(inbound.Id, "PUB", "127.0.0.1:1080:u:p"), "admin", "public-request-key", "panel.example")
+			if ierr != nil || res == nil {
+				t.Fatalf("fixture import = %+v / %+v", res, ierr)
+			}
+			var batch model.ImportBatch
+			if err := db.Where("batch_id = ?", res.BatchID).First(&batch).Error; err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(batch.Request, `"outboundIds"`) {
+				t.Fatalf("internal batch request lacks outboundIds evidence: %s", batch.Request)
+			}
+			view, viewErr := (&ImportService{}).GetBatch(res.BatchID, "admin", "panel.example")
+			if viewErr != nil || view == nil {
+				t.Fatalf("GetBatch = %+v / %+v", view, viewErr)
+			}
+			if strings.Contains(string(view.Request), "outboundIds") {
+				t.Fatalf("public GetBatch request leaked internal outboundIds: %s", view.Request)
+			}
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(view.Request, &obj); err != nil {
+				t.Fatalf("public request invalid JSON: %v", err)
+			}
+			for _, key := range []string{"prefix", "startId", "idWidth", "inboundIds", "count", "group", "nodes"} {
+				if _, ok := obj[key]; !ok {
+					t.Fatalf("public request missing key %q: %s", key, view.Request)
+				}
+			}
+		})
+	})
+}
+
+func TestImportReplayRollbackFailureAndDBErrorSanitizationBothBackends(t *testing.T) {
+	t.Run("replay-rollback-failure-no-global-read", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			req := iv2ImportRequest(inbound.Id, "RPL", "127.0.0.1:1080:u:p")
+			if _, ierr := (&ImportService{}).Import(req, "admin", "replay-rollback-key", "panel.example"); ierr != nil {
+				t.Fatalf("fixture import: %+v", ierr)
+			}
+			prevRollback := importReplayRollback
+			var rollbackReturned atomic.Bool
+			importReplayRollback = func(tx *gorm.DB) error {
+				if err := tx.Rollback().Error; err != nil {
+					return err
+				}
+				rollbackReturned.Store(true)
+				return errors.New("replay-rollback-sentinel")
+			}
+			t.Cleanup(func() { importReplayRollback = prevRollback })
+			var postRollbackQueries atomic.Int32
+			cbName := fmt.Sprintf("import_replay_after_rollback_%d", time.Now().UnixNano())
+			if err := db.Callback().Query().Before("gorm:query").Register(cbName, func(tx *gorm.DB) {
+				if rollbackReturned.Load() {
+					postRollbackQueries.Add(1)
+				}
+			}); err != nil {
+				t.Fatalf("register query observer: %v", err)
+			}
+			t.Cleanup(func() { _ = db.Callback().Query().Remove(cbName) })
+			got, replayErr := (&ImportService{}).Import(req, "admin", "replay-rollback-key", "panel.example")
+			if got != nil || replayErr == nil || replayErr.Code != "DB_ERROR" || strings.Contains(replayErr.Message, "sentinel") {
+				t.Fatalf("rollback-failure replay = %+v / %+v, want sanitized DB_ERROR", got, replayErr)
+			}
+			if postRollbackQueries.Load() != 0 {
+				t.Fatalf("replay continued with %d global DB queries after rollback failure", postRollbackQueries.Load())
+			}
+		})
+	})
+
+	t.Run("prepare-db-errors-sanitized", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			db, inbound, _ := importSafetyStoppedSetup(t)
+			const sentinel = "RAW-DB-SENTINEL password=topsecret SELECT * FROM secrets"
+			cbName := fmt.Sprintf("import_prepare_db_fault_%d", time.Now().UnixNano())
+			if err := db.Callback().Query().Before("gorm:query").Register(cbName, func(tx *gorm.DB) {
+				if tx.Statement == nil {
+					return
+				}
+				switch tx.Statement.Table {
+				case "inbounds", "clients", "outbounds":
+					tx.AddError(errors.New(sentinel))
+				}
+			}); err != nil {
+				t.Fatalf("register query fault: %v", err)
+			}
+			t.Cleanup(func() { _ = db.Callback().Query().Remove(cbName) })
+
+			baseReq := iv2ImportRequest(inbound.Id, "ERR", "127.0.0.1:1080:u:p")
+			dry := *baseReq
+			dry.DryRun = true
+			dryRes, dryErr := (&ImportService{}).Import(&dry, "admin", "db-fault-dry", "panel.example")
+			if dryErr != nil || dryRes == nil || dryRes.Valid || len(dryRes.Errors) == 0 {
+				t.Fatalf("faulted dry-run = %+v / %+v", dryRes, dryErr)
+			}
+			dryJSON, _ := json.Marshal(dryRes)
+			if strings.Contains(string(dryJSON), sentinel) || strings.Contains(string(dryJSON), "topsecret") || strings.Contains(string(dryJSON), "SELECT *") {
+				t.Fatalf("dry-run leaked raw DB error: %s", dryJSON)
+			}
+			foundSafe := false
+			for _, item := range dryRes.Errors {
+				if item.Code == "DB_ERROR" && strings.Contains(item.Message, "unable to") {
+					foundSafe = true
+				}
+			}
+			if !foundSafe {
+				t.Fatalf("dry-run missing fixed safe DB_ERROR issues: %+v", dryRes.Errors)
+			}
+			realRes, realErr := (&ImportService{}).Import(baseReq, "admin", "db-fault-real", "panel.example")
+			if realErr == nil || realErr.Code != "VALIDATION_FAILED" || realRes != nil {
+				t.Fatalf("faulted real import = %+v / %+v, want VALIDATION_FAILED", realRes, realErr)
+			}
+			realJSON, _ := json.Marshal(realErr)
+			if strings.Contains(string(realJSON), sentinel) || strings.Contains(string(realJSON), "topsecret") || strings.Contains(string(realJSON), "SELECT *") {
+				t.Fatalf("real import leaked raw DB error: %s", realJSON)
+			}
+			importSafetyAssertGuardFree(t, "faulted prepare")
 		})
 	})
 }
