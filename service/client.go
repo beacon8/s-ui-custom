@@ -1504,6 +1504,97 @@ func (s *ClientService) resetAllClientsTrafficTx(tx *gorm.DB, dt int64) ([]uint,
 	return normalizeUintList(inboundIDs), auditNeeded, nil
 }
 
+const (
+	ScheduledGlobalResetDisabled = "disabled"
+	ScheduledGlobalResetInvalid  = "invalid"
+	ScheduledGlobalResetArmed    = "armed"
+	ScheduledGlobalResetWaiting  = "waiting"
+	ScheduledGlobalResetReset    = "reset"
+)
+
+// ScheduledGlobalResetResult reports the outcome of one global reset tick.
+type ScheduledGlobalResetResult struct {
+	State      string
+	Spec       string
+	InvalidErr error
+	NextReset  int64
+	InboundIDs []uint
+}
+
+// RunScheduledGlobalReset verifies the armed schedule boundary and, when due,
+// resets all clients and advances globalResetLast in one transaction. The
+// schedule lock serializes ticks, restarts, settings/schedule changes and
+// external boundary writes across processes; callers publish/update the core
+// only after this returns a committed "reset" result.
+func (s *ClientService) RunScheduledGlobalReset(now time.Time) (ScheduledGlobalResetResult, error) {
+	db := database.GetDB()
+	if db == nil {
+		return ScheduledGlobalResetResult{}, clientErr("DB_ERROR", "database is unavailable")
+	}
+	tx := db.Begin()
+	if tx.Error != nil {
+		return ScheduledGlobalResetResult{}, clientDBError("scheduled global reset begin", tx.Error)
+	}
+	fail := func(ce *ClientResourceError) (ScheduledGlobalResetResult, error) {
+		_ = tx.Rollback().Error
+		return ScheduledGlobalResetResult{}, ce
+	}
+	if err := lockGlobalResetScheduleTx(tx); err != nil {
+		return fail(clientDBError("scheduled global reset lock", err))
+	}
+	spec, _, err := getGlobalResetSettingTx(tx, "globalReset", defaultValueMap["globalReset"])
+	if err != nil {
+		return fail(clientDBError("scheduled global reset load schedule", err))
+	}
+	if spec == "" || spec == "off" {
+		_ = tx.Rollback().Error
+		return ScheduledGlobalResetResult{State: ScheduledGlobalResetDisabled, Spec: spec}, nil
+	}
+	schedule, parseErr := CronParser.Parse(spec)
+	if parseErr != nil {
+		_ = tx.Rollback().Error
+		return ScheduledGlobalResetResult{State: ScheduledGlobalResetInvalid, Spec: spec, InvalidErr: parseErr}, nil
+	}
+	lastValue, _, err := getGlobalResetSettingTx(tx, "globalResetLast", defaultValueMap["globalResetLast"])
+	if err != nil {
+		return fail(clientDBError("scheduled global reset load next boundary", err))
+	}
+	last, err := strconv.ParseInt(lastValue, 10, 64)
+	if err != nil {
+		return fail(clientDBError("scheduled global reset parse next boundary", err))
+	}
+	if last == 0 {
+		next := schedule.Next(now).Unix()
+		if err := setGlobalResetSettingTx(tx, "globalResetLast", strconv.FormatInt(next, 10), true); err != nil {
+			return fail(clientDBError("scheduled global reset arm boundary", err))
+		}
+		if commitCe, _ := clientCommitResourceTxOutcome(tx, "scheduled global reset arm"); commitCe != nil {
+			return ScheduledGlobalResetResult{}, commitCe
+		}
+		return ScheduledGlobalResetResult{State: ScheduledGlobalResetArmed, Spec: spec, NextReset: next}, nil
+	}
+	if last > now.Unix() {
+		_ = tx.Rollback().Error
+		return ScheduledGlobalResetResult{State: ScheduledGlobalResetWaiting, Spec: spec, NextReset: last}, nil
+	}
+	dt := now.Unix()
+	inboundIDs, auditNeeded, ce := s.resetAllClientsTrafficTx(tx, dt)
+	if ce != nil {
+		return fail(ce)
+	}
+	after := schedule.Next(now).Unix()
+	if err := setGlobalResetSettingTx(tx, "globalResetLast", strconv.FormatInt(after, 10), true); err != nil {
+		return fail(clientDBError("scheduled global reset advance boundary", err))
+	}
+	if commitCe, _ := clientCommitResourceTxOutcome(tx, "scheduled global reset"); commitCe != nil {
+		return ScheduledGlobalResetResult{}, commitCe
+	}
+	if auditNeeded {
+		atomic.StoreInt64(&LastUpdate, dt)
+	}
+	return ScheduledGlobalResetResult{State: ScheduledGlobalResetReset, Spec: spec, NextReset: after, InboundIDs: inboundIDs}, nil
+}
+
 func setConfigIdentity(client *model.Client) error {
 	if client.Name == "" || len(client.Config) < 2 {
 		return nil

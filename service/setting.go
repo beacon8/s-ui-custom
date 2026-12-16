@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"runtime"
 	"strconv"
@@ -431,6 +432,62 @@ func (s *SettingService) GetSubURI() (string, error) {
 	return s.getString("subURI")
 }
 
+const globalResetScheduleLockKey int64 = 0x06d5c4e3a1b2c3d4
+
+var errGlobalResetSettingAffected = errors.New("global reset setting affected unexpected row count")
+
+// lockGlobalResetScheduleTx serializes every writer of the global reset
+// schedule/boundary across processes. PostgreSQL takes a transaction-scoped
+// advisory lock; SQLite's immediate transaction already serializes writers.
+func lockGlobalResetScheduleTx(tx *gorm.DB) error {
+	if tx == nil {
+		return errors.New("database is not initialized")
+	}
+	if tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	return tx.Exec("SELECT pg_advisory_xact_lock(?)", globalResetScheduleLockKey).Error
+}
+
+func getGlobalResetSettingTx(tx *gorm.DB, key, defaultValue string) (string, bool, error) {
+	var rows []model.Setting
+	if err := tx.Model(&model.Setting{}).Where("key = ?", key).Order("id ASC").Limit(2).Find(&rows).Error; err != nil {
+		return "", false, err
+	}
+	if len(rows) == 0 {
+		return defaultValue, false, nil
+	}
+	return rows[0].Value, true, nil
+}
+
+func setGlobalResetSettingTx(tx *gorm.DB, key, value string, createIfMissing bool) error {
+	var rows []model.Setting
+	if err := tx.Model(&model.Setting{}).Where("key = ?", key).Order("id ASC").Find(&rows).Error; err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		if !createIfMissing {
+			return nil
+		}
+		res := tx.Create(&model.Setting{Key: key, Value: value})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return errGlobalResetSettingAffected
+		}
+		return nil
+	}
+	res := tx.Model(&model.Setting{}).Where("key = ?", key).Update("value", value)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != int64(len(rows)) {
+		return errGlobalResetSettingAffected
+	}
+	return nil
+}
+
 // GetGlobalReset returns the cron spec for resetting all clients' traffic;
 // empty or "off" means disabled.
 func (s *SettingService) GetGlobalReset() (string, error) {
@@ -448,7 +505,16 @@ func (s *SettingService) GetGlobalResetLast() (int64, error) {
 }
 
 func (s *SettingService) SetGlobalResetLast(value int64) error {
-	return s.setString("globalResetLast", strconv.FormatInt(value, 10))
+	db := database.GetDB()
+	if db == nil {
+		return errors.New("database is not initialized")
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := lockGlobalResetScheduleTx(tx); err != nil {
+			return err
+		}
+		return setGlobalResetSettingTx(tx, "globalResetLast", strconv.FormatInt(value, 10), true)
+	})
 }
 
 func (s *SettingService) GetFinalSubURI(host string) (string, error) {
@@ -501,6 +567,19 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 	if err != nil {
 		return err
 	}
+	if tx == nil {
+		return errors.New("database is not initialized")
+	}
+	if _, touchesSchedule := settings["globalReset"]; touchesSchedule {
+		if !clientDBInTransaction(tx) {
+			return tx.Transaction(func(runTx *gorm.DB) error {
+				return s.Save(runTx, data)
+			})
+		}
+		if err = lockGlobalResetScheduleTx(tx); err != nil {
+			return err
+		}
+	}
 	for key, obj := range settings {
 		if protectedSettings[key] {
 			continue
@@ -549,12 +628,19 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 		// on a change so the reset job arms the new one instead of waiting out
 		// the old period (a monthly-to-daily switch looked dead for a month).
 		if key == "globalReset" {
-			var old model.Setting
-			if tx.Where("key = ?", key).Limit(1).Find(&old).Error == nil && old.Value != obj {
-				if err = tx.Model(model.Setting{}).Where("key = ?", "globalResetLast").Update("value", "0").Error; err != nil {
+			oldValue, _, err := getGlobalResetSettingTx(tx, "globalReset", defaultValueMap["globalReset"])
+			if err != nil {
+				return err
+			}
+			if oldValue != obj {
+				if err = setGlobalResetSettingTx(tx, "globalResetLast", "0", false); err != nil {
 					return err
 				}
 			}
+			if err = setGlobalResetSettingTx(tx, "globalReset", obj, true); err != nil {
+				return err
+			}
+			continue
 		}
 
 		// Delete all stats if it is set to 0

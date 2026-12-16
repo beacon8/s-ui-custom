@@ -1419,3 +1419,33 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 - 仍存在且未接线的后续项：cron 成功重置后若 `SetGlobalResetLast` 写失败，旧“下次时间”可能保持过期而导致下一轮重复重置；05 核心刷新/入站用户更新失败后的持久对账/重试未接线；核心内存状态与 DB 之间无跨进程事务，调用方需在提交后自行刷新。
 - 并发删除路径中 PostgreSQL `client_usage` 具备 `ON DELETE CASCADE`（SQLite 有删除触发器），客户端在提交后删除时其 usage 随删除清理；生产按锁定顺序先处理再被删除，不复活客户行。SQLite 依赖 immediate 整库写锁，无行锁 SQL/等待证据；PG 锁等待证据仅覆盖私有小样本协议。
 - 未跑整包、容量矩阵、真实面板/现场库/2095、VM/386、公网外联；未改 `database.ResetAllClientUsage` 导出函数且无调用者外部事务验证之外的新契约；私有 PG17 已停止，所有证据位于 ignored `tmp/06d-logs/`。
+
+## 33. 06 全局定时重置与下次触发时间同事务防重
+
+### 33.1 起点、写区、原红与调用边界
+
+- 起点：`018d7763caf45ff4255125d0ed00642971f0b730`（干净工作树，分支 `beacon8/sui100k-accounting`，无合并）。仅改 `cronjob/resetTrafficJob.go`、`service/client.go` 重置相关、`service/setting.go` 的 globalReset/Last 与调度写互斥、新增 `service/reset_schedule_transaction_test.go`、`cronjob/reset_traffic_job_test.go`、本文件；未新增表、未改 schema/database/消费者/核心重启/历史归属/流量结算文件，旧手工 `ResetAllClientsTraffic()` 语义保持（立即重置且不动调度边界）。
+- 原红 `tmp/06d-logs/red-global-reset-setting-failure.log`（SQLite，旧 `ResetTrafficJob.Run`，对 `settings.globalResetLast` 更新注入 `RAISE(ABORT)`）：旧流程先由 `ResetAllClientsTraffic()` 独立提交清零/启用/审计/`LastUpdate`，随后才写 `globalResetLast`；写失败后边界仍是到期旧值，下一 tick 再次清零，已提交后到达的新流量 `130/20` 在重复重置后 `cycle=2` 丢失，且 `globalResetLast` 未推进。此为旧“先清零后写边界”路径的直接原红。
+- 调度写互斥与校验（`service/setting.go`）：新增事务级 PostgreSQL advisory lock（`pg_advisory_xact_lock`）及 SQLite 依赖现有 `_txlock=immediate` 写事务串行化的 `lockGlobalResetScheduleTx`；`SettingService.Save` 涉及 `globalReset` 时若在基础 DB 上先自建事务，随后与 `SetGlobalResetLast`、定时 tick 共用该 DB 锁。新增 `getGlobalResetSettingTx`/`setGlobalResetSettingTx` 按确切行读写并校验 `RowsAffected`（缺失时按需要创建、静默跳过或错误返回固定安全错误），`Save` 修改 `globalReset` 时以同事务清 `globalResetLast=0`，调度变更/Kill 旧边界不会被旧值覆盖；保护键与旧设置行为保持。
+
+### 33.2 生产修复
+
+- `service/client.go` 新增 `ScheduledGlobalResetResult` 与 `RunScheduledGlobalReset(now)`：单个数据库事务内先取得调度互斥锁，再读取 `globalReset`/`globalResetLast`；停用/空 schedule 直接返回 disabled，不写不重置；无效 spec 返回 invalid（不落任何变更）；`globalResetLast==0` 时仅计算并持久化首个边界，提交后才返回 armed，不重置客户；未到期返回 waiting；到期时在**同一事务**调用既有 `resetAllClientsTrafficTx`（复用已交付的冻结升序客户行锁、锁后新语句复验、精确启用、目标 `database.ResetClientUsage`、单条 reset/all 审计及 RowsAffected 校验），再同一事务推进到 `schedule.Next(now)`，经既有 `clientCommitResourceTxOutcome` 提交；只有确认 Commit 成功后才按审计条件发布 `LastUpdate` 并返回有序入站。跨多个错过的周期只重置一次并推进到最近未来边界；设置写失败/审计失败/重置失败整笔回滚连 `LastUpdate`/入站/客户/usage/审计一起撤销；提交未知返回 `COMMIT_UNCERTAIN`、无入站、不发布，不盲重试；并发 tick/重启/设置更新均经数据库事务锁串行化（非仅进程锁）。
+- `cronjob/resetTrafficJob.go`：`Run` 改为调用 `run()`，由服务层原子判定/推进；仅 armed 记录下次时间，reset 结果在提交后更新核心入站用户（沿用 `UpdateInboundsUsers`，不重启核心），核心更新失败显式 `logger.Error` 返回错误并注明需后续持久核心对账，因边界已在同事务推进，后续 tick 不会重复清零；保留初次仅设置、停用、跨多期一次、手工 API 原语义及既有日志格式。
+
+### 33.3 测试与定向验证
+
+- 新增 `service/reset_schedule_transaction_test.go`（复用 06D 子进程严格父标记校验、双库夹具、barrier/锁观察、触发器、只读新连接）：
+  - `TestScheduledGlobalResetSemanticsDualBackend`（SQLite/PostgreSQL 全 PASS）：`schedule_arm_due_restart_new_traffic`（首次仅 arm、未到期等待、到期提交后重启新实例不重复、新流量保留）、`missed_periods_disabled_change_manual`（跨多期一次、变更清旧边界、off 停用无重置、手工重置不改调度边界）、`settings_write_failure_rollback`（`globalResetLast` UPDATE 静默跳过/报错两种故障均完整回滚客户/usage/审计/`LastUpdate`/边界，去 trigger 后重试恰一次）、`commit_error_and_lost_ack`（提交错误回滚；真实 `tx.Commit()` 成功后 sentinel 返回 `COMMIT_UNCERTAIN`、无入站/不发布、只读新连接看到已提交状态与未来边界）、`core_update_failure_no_duplicate`（已提交后核心更新失败可观测、边界已推进、后续 tick 不重复）、`settings_change_clear_failure_rolls_back`（清旧边界静默失败回滚旧调度）、`concurrent_ticks_serialized`（双库并发 tick 仅一次重置/一条审计）。
+  - `TestScheduledGlobalResetConcurrentPostgres`（真实 PG17）：`advisory_waiter_ticks_single_reset`（外部事务持有 advisory lock，两个真实 tick 在 `pg_stat_activity` 显示 Lock/advisory wait 且阻塞者为 holder；释放后恰一次 Reset + 一次 Waiting，cycle=1/audit=1）、`schedule_change_waits_for_tick`（tick 持有调度锁并被真实客户行锁暂停期间并发 Save 新调度阻塞在 advisory lock；释放后 tick 提交旧轮，Save 再更新新 schedule 并清边界为 0，旧 tick 未覆盖新边界，下一 tick 按新调度 arm）。
+- 新增 `cronjob/reset_traffic_job_test.go`：`TestResetTrafficJobSettingFailureRollsBackAndDoesNotRepeat`（原红转绿：设置写失败整笔回滚、重试一次、新流量不被二次清零）、`TestResetTrafficJobCoreUpdateFailureAfterCommitDoesNotRepeat`（提交后核心更新失败由 `run()` 返回错误、DB 重置/未来边界/审计已提交且后续 tick 不重复）。
+- 最终定向（`umask 077`，`GOPROXY=off`，预核非空 `SUI_TEST_PG_DSN` 不回显，PG17 UTF8/C 私有 socket、禁 TCP、三项持久性全开；未跑整包/容量/面板/VM/外联）：
+  - `go test -race -count=1 -v ./service -run '^(TestScheduledGlobalReset(SemanticsDualBackend|ConcurrentPostgres)|TestResetAllClientsTraffic(ReturnsReenabledInbounds|SemanticsDualBackend|GuardsDualBackend)|TestSave(ClearsArmedResetOnScheduleChange|RejectsInvalidGlobalReset|RejectsProtectedSettings)|TestGetAllSettingWithholdsProtectedSettings|TestSaveStillWritesOrdinarySettings|TestResetSettingsKeepsBookkeepingRows)$' -shuffle=589 -timeout 240s` → 全部 PASS（`final-scheduled-reset-service.log`）。
+  - `go test -race -count=1 -v ./cronjob -run '^(TestResetTrafficJob.*|TestCronJob.*)$' -timeout 120s` → 全部 PASS（`final-scheduled-reset-cronjob.log`）。
+  - 无 PG 负对照：`env -u SUI_TEST_PG_DSN go test -race -count=1 -v ./service -run '^TestScheduledGlobalReset(SemanticsDualBackend|ConcurrentPostgres)$' -timeout 180s` → 全部 PASS（`final-scheduled-reset-no-pg.log`），SQLite 实际运行并通过、PostgreSQL 场景显式 `skip reason=pg_dsn_unset`、PG-only 顶层外层显式 `SKIP`。
+  - `go build ./...`、`git diff --check` rc=0（`final-scheduled-reset-build.log`、`final-scheduled-reset-diff-check.log`）；私有 PG17 已停止（`final-scheduled-reset-pg-stop.log`）。原 9745960 等历史日志均保留。
+
+### 33.4 边界与后续依赖
+
+- 本单确保“到期边界核验+本轮重置+推进下次触发时间”在一个数据库事务提交；核心入站用户刷新仍在提交后执行（不把核心内存纳入 DB 事务），已提交但核心更新失败或进程在提交后退出时，DB 重置与未来边界已落库不会重做，但核心旧用户列表的持久对账/恢复仍待后续接线（日志 `logger.Error ... core reconciliation required` 为观测点，不改核心重启/05）。`COMMIT_UNCERTAIN` 只返回错误不更新核心/`LastUpdate`，由后续核验处理。
+- `globalReset` 调度变更、停用、下次时间写均与 tick 经 DB 锁/事务互斥；未改 `ResetSettings` 等其他设置删除路径的并发语义，重置设置与定时 tick 同时发生不在本轮保证范围。SQLite 依赖 `_txlock=immediate`，无 advisory/行级等待证据；PG advisory 等待证据仅小样。未测试真实跨机多进程、长时间调度边界漂移、整包/容量/现场/面板/VM，未修改任何生产消费者或新表。
