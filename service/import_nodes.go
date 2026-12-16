@@ -2179,6 +2179,75 @@ func prospectiveConfig(db *gorm.DB, baseConfig json.RawMessage, extraOutbounds [
 	return json.MarshalIndent(singbox, "", "  ")
 }
 
+// saveImportedOutbounds inserts all imported outbounds in bounded batches
+// inside the caller transaction, then validates the returned row count and
+// stable row ids by exact-tag readback. Readback is authoritative so ordering
+// or consecutive-id assumptions are never used to bind clients or evidence.
+func saveImportedOutbounds(tx *gorm.DB, outbounds []*model.Outbound) error {
+	if len(outbounds) == 0 {
+		return nil
+	}
+	tags := make([]string, len(outbounds))
+	tagIndex := make(map[string]int, len(outbounds))
+	for i, outbound := range outbounds {
+		if outbound == nil || outbound.Tag == "" || outbound.Id != 0 {
+			return common.NewError("unable to save imported outbounds")
+		}
+		if _, duplicate := tagIndex[outbound.Tag]; duplicate {
+			return common.NewError("unable to save imported outbounds")
+		}
+		tags[i] = outbound.Tag
+		tagIndex[outbound.Tag] = i
+	}
+	result := tx.CreateInBatches(outbounds, copyDataBatch)
+	if result.Error != nil || result.RowsAffected != int64(len(outbounds)) {
+		return common.NewError("unable to save imported outbounds")
+	}
+	idsByTag := make(map[string]uint, len(outbounds))
+	for start := 0; start < len(tags); start += copyDataBatch {
+		end := start + copyDataBatch
+		if end > len(tags) {
+			end = len(tags)
+		}
+		chunkTags := tags[start:end]
+		var rows []struct {
+			Id  uint
+			Tag string
+		}
+		if err := tx.Model(&model.Outbound{}).Select("id, tag").Where("tag IN ?", chunkTags).Find(&rows).Error; err != nil {
+			return common.NewError("unable to verify imported outbounds")
+		}
+		if len(rows) != len(chunkTags) {
+			return common.NewError("unable to verify imported outbounds")
+		}
+		for _, row := range rows {
+			if row.Id == 0 || row.Tag == "" {
+				return common.NewError("unable to verify imported outbounds")
+			}
+			if _, expected := tagIndex[row.Tag]; !expected {
+				return common.NewError("unable to verify imported outbounds")
+			}
+			if _, duplicate := idsByTag[row.Tag]; duplicate {
+				return common.NewError("unable to verify imported outbounds")
+			}
+			idsByTag[row.Tag] = row.Id
+		}
+	}
+	if len(idsByTag) != len(outbounds) {
+		return common.NewError("unable to verify imported outbounds")
+	}
+	seenIDs := make(map[uint]bool, len(outbounds))
+	for _, outbound := range outbounds {
+		id, ok := idsByTag[outbound.Tag]
+		if !ok || id == 0 || seenIDs[id] {
+			return common.NewError("unable to verify imported outbounds")
+		}
+		seenIDs[id] = true
+		outbound.Id = id
+	}
+	return nil
+}
+
 func (s *ImportService) writeBatch(tx *gorm.DB, prepared *preparedBatch, hostname string) ([]*model.Client, error) {
 	names := make([]string, len(prepared.clients))
 	for i, client := range prepared.clients {
@@ -2197,10 +2266,8 @@ func (s *ImportService) writeBatch(tx *gorm.DB, prepared *preparedBatch, hostnam
 	if err != nil {
 		return nil, common.NewError("unable to load imported clients")
 	}
-	for _, outbound := range prepared.outbounds {
-		if err := tx.Create(outbound).Error; err != nil {
-			return nil, common.NewErrorf("unable to save outbound %q", outbound.Tag)
-		}
+	if err := saveImportedOutbounds(tx, prepared.outbounds); err != nil {
+		return nil, err
 	}
 	if err := CreateImportBindings(tx, saved, prepared.outbounds); err != nil {
 		var firstDefaultConflict *routeFirstDefaultConflict
