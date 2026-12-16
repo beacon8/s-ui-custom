@@ -796,6 +796,7 @@ func TestScheduledGlobalResetCoreApplyRecoveryBothBackends(t *testing.T) {
 	t.Run("apply_failure_then_retry", func(t *testing.T) {
 		forEachBackend(t, func(t *testing.T) {
 			db, inbound, _ := setupProductionApplyCore(t, nil)
+			bindLegacyResetTestScheduler(t, db, false, 60)
 			prevLast := LastUpdate
 			t.Cleanup(func() { LastUpdate = prevLast })
 			client := saveVLESSClientMany(t, "reset-core-recovery", "41414141-4141-4141-8141-414141414099", []uint{inbound.Id})
@@ -878,6 +879,7 @@ func TestScheduledGlobalResetCoreApplyRecoveryBothBackends(t *testing.T) {
 	t.Run("lost_commit_ack_pending_retry", func(t *testing.T) {
 		forEachBackend(t, func(t *testing.T) {
 			db, inbound, _ := setupProductionApplyCore(t, nil)
+			bindLegacyResetTestScheduler(t, db, false, 60)
 			prevLast := LastUpdate
 			prevCommit := clientResourceCommit
 			t.Cleanup(func() {

@@ -35,9 +35,15 @@ func (s *ClientService) runDepleteClientsTx(now time.Time, registerCore bool) (d
 	if db == nil {
 		return depleteRunResult{}, clientErr("DB_ERROR", "database is unavailable")
 	}
-	unlockSettlement := lockLegacyStatsReset()
+	unlockSettlement, prepared, periodicBlocked := beginClientPeriodicReset(db, dt)
+	if periodicBlocked != nil {
+		// A failed cut defers only the periodic rollover. Independent expiry
+		// and quota enforcement can still run under the usual read lock.
+		unlockSettlement = lockLegacyStatsReset()
+	} else if !prepared {
+		periodicBlocked = resetRequiresTrafficCut()
+	}
 	defer unlockSettlement()
-	periodicBlocked := checkLegacyStatsReset()
 	tx := db.Begin()
 	if tx.Error != nil {
 		return depleteRunResult{}, clientDBError("deplete clients begin", tx.Error)

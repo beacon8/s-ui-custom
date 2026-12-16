@@ -1166,8 +1166,9 @@ func insertClientChanges(tx *gorm.DB, changes []model.Changes, op string) *Clien
 }
 
 type clientResetTxResult struct {
-	inboundIDs []uint
-	changed    bool
+	inboundIDs       []uint
+	changed          bool
+	periodicDeferred bool
 }
 
 // resetClientsLocked updates only the columns owned by the reset action for
@@ -1197,6 +1198,7 @@ func (s *ClientService) resetClientsLocked(tx *gorm.DB, dt int64, lockedIDs []ui
 			return result, periodicBlocked
 		}
 		periodic = nil
+		result.periodicDeferred = true
 	}
 
 	var delayNoPeriodicIDs, delayPeriodicIDs, periodicIDs, reenabledIDs []uint
@@ -1311,7 +1313,7 @@ func (s *ClientService) depleteClientsTx(tx *gorm.DB, dt int64, periodicBlocked 
 	}
 
 	condition, args := clientDepleteCondition, []any{dt}
-	if periodicBlocked != nil {
+	if resetResult.periodicDeferred {
 		// A due client still has the previous period's usage. Defer quota
 		// depletion for it, while expiration remains independent of reset.
 		condition, args = clientDepleteWhileResetBlocked, []any{dt, dt, dt}
@@ -1363,6 +1365,20 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 	return result.inboundIDs, nil
 }
 
+func beginClientPeriodicReset(db *gorm.DB, dt int64) (func(), bool, *ClientResourceError) {
+	return beginDefaultTrafficResetIf(db, func() (bool, *ClientResourceError) {
+		var id []uint
+		if err := db.Model(&model.Client{}).Where(clientPeriodicResetCondition, dt).Limit(1).Pluck("id", &id).Error; err != nil {
+			return false, clientDBError("probe periodic reset", err)
+		}
+		return len(id) != 0, nil
+	})
+}
+
+func resetRequiresTrafficCut() *ClientResourceError {
+	return clientErr("DB_BUSY", "traffic reset became due after the eligibility check; retry the reset")
+}
+
 func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	if tx == nil {
 		return nil, clientErr("DB_ERROR", "database is unavailable")
@@ -1379,9 +1395,15 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 		return result.inboundIDs, nil
 	}
 
-	unlockSettlement := lockLegacyStatsReset()
+	unlockSettlement, prepared, ce := beginClientPeriodicReset(tx, dt)
+	if ce != nil {
+		return nil, ce
+	}
 	defer unlockSettlement()
-	periodicBlocked := checkLegacyStatsReset()
+	var periodicBlocked *ClientResourceError
+	if !prepared {
+		periodicBlocked = resetRequiresTrafficCut()
+	}
 	runTx := tx.Begin()
 	if runTx.Error != nil {
 		return nil, clientDBError("reset clients begin", runTx.Error)
@@ -1412,7 +1434,10 @@ func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 	if db == nil {
 		return nil, clientErr("DB_ERROR", "database is unavailable")
 	}
-	unlockSettlement := lockLegacyStatsReset()
+	unlockSettlement, ce := beginDefaultTrafficReset(db)
+	if ce != nil {
+		return nil, ce
+	}
 	defer unlockSettlement()
 	dt := time.Now().Unix()
 	tx := db.Begin()
@@ -1526,6 +1551,28 @@ type ScheduledGlobalResetResult struct {
 	CoreApplyResult CoreApplyResult
 }
 
+func scheduledGlobalResetDue(db *gorm.DB, now time.Time) (bool, *ClientResourceError) {
+	spec, _, err := getGlobalResetSettingTx(db, "globalReset", defaultValueMap["globalReset"])
+	if err != nil {
+		return false, clientDBError("probe global reset schedule", err)
+	}
+	if spec == "" || spec == "off" {
+		return false, nil
+	}
+	if _, err := CronParser.Parse(spec); err != nil {
+		return false, nil
+	}
+	lastValue, _, err := getGlobalResetSettingTx(db, "globalResetLast", defaultValueMap["globalResetLast"])
+	if err != nil {
+		return false, clientDBError("probe global reset boundary", err)
+	}
+	last, err := strconv.ParseInt(lastValue, 10, 64)
+	if err != nil {
+		return false, clientDBError("probe global reset parse boundary", err)
+	}
+	return last != 0 && last <= now.Unix(), nil
+}
+
 // RunScheduledGlobalReset verifies the armed schedule boundary and, when due,
 // resets all clients and advances globalResetLast in one transaction. The
 // schedule lock serializes ticks, restarts, settings/schedule changes and
@@ -1536,7 +1583,12 @@ func (s *ClientService) RunScheduledGlobalReset(now time.Time) (ScheduledGlobalR
 	if db == nil {
 		return ScheduledGlobalResetResult{}, clientErr("DB_ERROR", "database is unavailable")
 	}
-	unlockSettlement := lockLegacyStatsReset()
+	unlockSettlement, prepared, ce := beginDefaultTrafficResetIf(db, func() (bool, *ClientResourceError) {
+		return scheduledGlobalResetDue(db, now)
+	})
+	if ce != nil {
+		return ScheduledGlobalResetResult{}, ce
+	}
 	defer unlockSettlement()
 	tx := db.Begin()
 	if tx.Error != nil {
@@ -1583,6 +1635,9 @@ func (s *ClientService) RunScheduledGlobalReset(now time.Time) (ScheduledGlobalR
 	if last > now.Unix() {
 		_ = tx.Rollback().Error
 		return ScheduledGlobalResetResult{State: ScheduledGlobalResetWaiting, Spec: spec, NextReset: last}, nil
+	}
+	if !prepared {
+		return fail(resetRequiresTrafficCut())
 	}
 	dt := now.Unix()
 	inboundIDs, auditNeeded, ce := s.resetAllClientsTrafficTx(tx, dt)

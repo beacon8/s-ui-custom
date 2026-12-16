@@ -800,6 +800,15 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 	} else if found {
 		return clientDecodeBatchResult(stored)
 	}
+	var unlockSettlement func()
+	if action == "resetUsage" {
+		unlock, ce := beginDefaultTrafficReset(db)
+		if ce != nil {
+			return nil, ce
+		}
+		unlockSettlement = unlock
+		defer unlockSettlement()
+	}
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, clientDBError("begin batch", tx.Error)
@@ -1195,6 +1204,9 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			if len(params) != 0 {
 				return nil, clientFieldErr("INVALID_PARAMS", "params", "resetUsage params must be {}")
 			}
+			if ce := checkLegacyStatsReset(); ce != nil {
+				return nil, ce
+			}
 			if err := database.ResetClientUsage(tx, targetIDs); err != nil {
 				return nil, clientDBError("batch reset usage", err)
 			}
@@ -1245,6 +1257,9 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 		if rbErr := clientRollbackTxOnce(tx, &settled); rbErr != nil {
 			return nil, clientDBError("batch idempotency rollback", errors.Join(err, rbErr))
 		}
+		if unlockSettlement != nil {
+			unlockSettlement()
+		}
 		if routeGuard != nil {
 			routeGuard.release()
 			routeGuard = nil
@@ -1270,6 +1285,9 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 	}
 	commitCe, uncertain := clientCommitResourceTxOutcome(tx, "batch")
 	settled = true
+	if unlockSettlement != nil {
+		unlockSettlement()
+	}
 	if routeGuard != nil {
 		routeGuard.release()
 		routeGuard = nil

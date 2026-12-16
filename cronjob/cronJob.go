@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/service"
 
@@ -13,10 +14,11 @@ import (
 )
 
 type CronJob struct {
-	mu              sync.Mutex
-	cron            *cron.Cron
-	stopCtx         context.Context
-	statsJobFactory StatsJobFactory
+	mu               sync.Mutex
+	cron             *cron.Cron
+	stopCtx          context.Context
+	statsJobFactory  StatsJobFactory
+	retireResetStats func()
 }
 
 func NewCronJob() *CronJob {
@@ -132,6 +134,7 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 		return errors.New("cronjob start rejected: " + reason)
 	}
 	defer service.DatabaseSwitchFence.EndNormal()
+	c.retireResetStats = service.BindResetStatsScheduler(database.GetDB(), generation, c.statsJobFactory == nil, trafficAge > 0, statsBucketSeconds)
 	c.cron = nextCron
 	nextCron.Start()
 	return nil
@@ -158,6 +161,10 @@ func (c *CronJob) stopLocked() {
 	}
 	if c.stopCtx != nil {
 		return
+	}
+	if c.retireResetStats != nil {
+		c.retireResetStats()
+		c.retireResetStats = nil
 	}
 	c.stopCtx = c.cron.Stop()
 }
