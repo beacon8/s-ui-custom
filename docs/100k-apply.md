@@ -985,3 +985,50 @@ func RetryCoreApply() (CoreApplyResult, error)
 - 最终定向双库 race：`round18_target_race_dual.log`（SQLite + 私有 PG17 UTF8 Unix socket 禁 TCP，`-race -count=1 -v`：37 顶层 PASS、54 子测试 PASS、1 helper 顶层 SKIP、0 FAIL、0 DATA RACE；覆盖 `TestImport*`、`TestCoreApplyImport*` 与 `TestCoreApplyMergedReloadConfigFailureStillRevokes`，含真实冷启、版本竞争、applied 状态竞争、重放、Commit 未知、维护/nil/long-stream 控制）。
 - 检查：`round18_build.log`、`round18_vet.log`、`round18_gofmt.txt`、`round18_diff_check.txt` 通过；私有临时 PG17 已停止。
 - **边界**：仅定向测试，未跑全包/容量/02A 固定端口/外网；SQLite 仅语义回归，PG17 提供真实锁/冷启与端口冲突证据；跨写者 API/Import 联合交错、06B 挂接、其他协议/手工 auth_user 及最终规模验证仍未覆盖，不能据此宣称可发布。
+
+---
+
+# 第八轮分支合并：Import 隐式默认原因、诊断脱敏与出站分块批插
+
+## 合并核对与提交
+
+- 起点：`007d92c6d975161aa16c0e6eac2f64ba96d22e41`（干净）。
+- 唯一授权合并：`git merge --no-ff --no-edit b22e64b010b87eee0e9653bb5bd30499a298663e`，生成 `c18dffdd8679de1dbe3dabf2c9dc8e8d05b0b2ed`；双亲严格为 `007d92c6...` 与 `b22e64b0...`，合并树严格为 `38c6f3aad6e03eea7c6d2b644b2aa405cfadfe30`。
+- 合并前核对：双方干净、唯一最佳祖先 `7ef1a30e90ce9ebd28d3e35acc766ca36dbe2924`；非合并提交去空去重后 `007d92c..b22e64b` 42 个文件、`b22e64b..007d92c` 9 个文件且无交集；两区间无 merge 提交；按 Go AST 检查两边同包（含 `_test.go`）顶层名称无新增冲突；合并后单侧改动 blob 与对应父提交完全一致。
+- 本轮分项提交：
+  - `f2c8c36d3ce6f9da4d531a5d17bc8f1d6dcf527a` `fix(core-apply): preserve implicit-default import rejection reason`
+  - `b2eed1006cf408458b9655637d2e9785e88a529f` `test(core-apply): sanitize import failure diagnostics and helper output`
+  - `4a8dca1f7248fcb3472ee4e53ef7866d6d6d3856` `perf(core-apply): batch inserted import outbounds with exact id verification`
+  - 本文件所在文档提交。
+- 写区：`service/import_nodes.go`、`service/core_apply_import_safety_test.go`、新增 `service/core_apply_import_batch_test.go`、`docs/100k-apply.md`；额外仅授权 `service/egress_bindings.go` 的 `routeFirstDefaultConflict` 可判定错误包装与共享构造点，保留原错误文本和路由行为；未改 API/05 主体/全局锁/schema/旧断言/其他模块。
+
+## 隐式默认绑定原因保留
+
+- 根因：`CreateImportBindings` 早于 `prospectiveConfig` 触发 route 约束冲突，原 `routeFirstDefaultConflictError` 返回普通错误；`writeBatch` 用字符串兜底吞成 `unable to create imported bindings`，正式 Import 丢失 `route.final` 原因，dry-run 仍正确。
+- 修复：`routeFirstDefaultConflictError` 返回最小可识别 `*routeFirstDefaultConflict`（`Error()` 原样转发原消息文本，不改变其他路由校验/调用行为）；`writeBatch` 仅用 `errors.As` 识别该领域错误并返回固定安全原因 `route.final is unset and the first outbound would be exclusively bound; set route.final before saving`，保留 `DB_ERROR` 错误码与既有其余绑定错误（含已独占绑定）原路径，不返回底层任意 err/SQL、不新增字符串猜测。
+- 新增 `TestImportImplicitDefaultConflictKeepsDomainReasonBothBackends`：双库 dry-run 与正式均拒绝且原因含 `route.final`、不含绑定包装/SQL；快照前后覆盖客户、出站、绑定、批次、订阅组/成员、`changes` 审计、`client_inbounds`、用途、配置、05 状态与 LastUpdate 全部无残留，guard 释放。既有 `TestImportRejectedWhenImplicitDefaultWouldBeBound`、`TestImportBindingConflictRollsBackWholeTransaction` 保持不改并通过。
+- 首红：`round19_red_item1.log`（合并基线双库失败 `expected implicit-default rejection, got unable to create imported bindings`）；绿证：`round19_item1_green.log`。
+
+## 失败诊断与子进程输出脱敏
+
+- 复核 round18 新增与本次新增测试的失败输出：新增安全摘要 `importSafetySafeResultSummary`/`importSafetySafeErrorSummary`/`importSafetySafeBatchSummary`/`importSafetySafeViewSummary`/`importSafetySafeStateSummary`/`importSafetySnapshotDiff`，仅保留布尔、状态、计数、长度、attempts/是否有错误与安全 marker，不再打印 `res/batch/view/firstRes/secondRes/pending/state` 的 `%+v`、链接、订阅 ID/短码、请求/结果文本或原始 SQL。
+- 冷却子进程：helper 失败信息与汇总均改安全摘要，输出安全阶段标记 `IMPORT_COOLDOWN_SAFE_FIRST_CONFLICT`、`IMPORT_COOLDOWN_SAFE_COOLDOWN`、`IMPORT_COOLDOWN_BACKEND_MARKER` 与 Go 测试 PASS；父进程不再把 `CombinedOutput` 原样打印或并入失败，只断言/记录首次端口冲突、两个真实后端业务标记、冷却阶段标记和子项 PASS 的布尔结果。首次真实端口冲突、guard 释放、持久预算/无关重试预算不变、释放端口后立即冷却不启动等断言保持。
+- 绿证：`round19_item2_green.log`（SQLite+私有 PG17 真实子进程均输出 marker/firstConflict/cooldown/pass）；未改旧断言。
+
+## 实际 Import 阶段 SQL 计数与出站分块批插
+
+- 新增 `TestImportSQLPhaseCountsScaleBothBackends`：以真实 `ImportService.Import`（非手工 helper 调用）跑 1/100/1000 节点双库；GORM Trace 仅按语句头归类阶段并计数语句数与影响行数，测试前重置 logger、夹具准备查询不计入，失败仅输出阶段/计数安全摘要。逐项核对 DB 实际稳定 ID、精确 tag 映射、响应条目、客户端/绑定 JOIN、批次行、订阅组/成员、审计增量与单事务成功。
+  - 修前首红：`round19_red_item3_sql.log`（SQLite+PG17 下 100/1000 节点 `insert.outbounds` 为 100/1000 条，均失败；1 节点通过）。
+  - 修后阶段计数（双库完整日志保留在 `round19_target_race_dual.log`）：
+    - 出站写入：SQLite 1/1/2 条、PG 1/1/2 条（row affected 分别 1/100/1000），不再随节点线性增长。
+    - `select.outbounds`：SQLite 6/6/11、PG 6/6/11（含校验/绑定/精确 tag 回读）；总 SQL 语句：SQLite 56/353/3073、PG 61/358/3080。
+    - 未改动的逐人路径仍按原规模增长并在日志中报告：`insert.subscription_members` 1/100/1000、`select.subscription_members` 2/200/2000（主导 1000 节点总数）；本轮不修改这些路径。
+- 实现：`saveImportedOutbounds` 仅替换 `writeBatch` 中逐条 `tx.Create(outbound)`。使用既有 `copyDataBatch`（500）经 `tx.CreateInBatches(outbounds, copyDataBatch)` 分块批插；检查返回 `RowsAffected == len(outbounds)`；随后按稳定精确 tag 分块（500）有界 SELECT 回读 `id, tag`，校验每块行数、非零且唯一稳定 ID、精确 tag 映射与无重复，再将回读 ID 回填到 `prepared.outbounds` 顺序，供后续绑定与 v17 `outboundIds` 证据使用，不猜连续 ID/不依赖 GORM 返回顺序。保持同一事务、原有锁序、版本/批/审计与最后 05 登记、幂等、旧成功响应、外部 JSON 与事务边界；不返回底层 err/SQL。
+- 新增 `TestImportOutboundBatchInsertCrossChunkFailureBothBackends`：501 节点触发第二块前由测试内 GORM create 回调注入失败，真实 Import 返回固定 `DB_ERROR`（不含注入/SQL），`outbounds` 仅尝试 2 次 create 后整笔回滚，快照确认无客户/出站/绑定/批次/订阅/审计/配置/状态残留且 guard 释放。
+- 最终定向双库 `-race -count=1 -v`：`round19_target_race_dual.log`（40 顶层 PASS、60 子测试 PASS、1 helper SKIP、0 FAIL、0 DATA RACE；覆盖全部 `TestImport*`、`TestCoreApplyImport*`、非导入 reload 对照 `TestCoreApplyMergedReloadConfigFailureStillRevokes` 及新增测试）。
+
+## 边界与未证明项
+
+- 仅改授权文件；未修改 API、前端/真实面板、核心锁/全局协议、05 主体、schema 或旧测试断言；未启动真实面板，因此“面板 maintenance=true 与两个不同随机回环端口”前置条件在本轮 service 级测试中未触发，inbound 使用既有随机回环端口且 core 为 nil/禁用状态，未访问外部网络/2095/真实凭据。
+- 只跑受影响定向导入测试及新增 1/100/1000 节点测试，未跑整包、5万/10万规模、容量/固定端口/正式 Release；SQLite 仅语义回归，PG17 证据来自私有 UTF8 Unix socket 禁 TCP 临时实例（已停止）。
+- 跨写者 API 与 Import 联合交错、旧手工 auth_user/其他协议路径、06B 挂接及真实面板/最终规模验证仍未覆盖；出站回读引入有界精确 tag SELECT，其他逐人路径（如订阅成员查询）仍在日志中呈线性增长且按要求仅报告未改；不能据此宣称可发布。
