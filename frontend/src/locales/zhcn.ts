@@ -1,4 +1,9 @@
 export default {
+  servicePage: {
+    loadError: '无法加载服务或选项',
+    detailError: '无法打开服务详情',
+    saveUnconfirmed: '服务器未确认此次修改。请刷新核实后再重试。',
+  },
   success: "成功",
   failed: "失败",
   enable: "启用",

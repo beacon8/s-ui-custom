@@ -62,19 +62,11 @@
             :label="$t('objects.inbound')"
             style="margin-bottom: 0;"
           >
-            <a-select
-              :value="server.value"
-              style="width: 100%"
-              @change="(v: any) => update_value(index, String(v ?? ''))"
-            >
-              <a-select-option
-                v-for="item in ssTags"
-                :key="item"
-                :value="item"
-              >
-                {{ item }}
-              </a-select-option>
-            </a-select>
+            <ServiceTagSelect
+              :model-value="server.value"
+              kind="ss"
+              @update:model-value="v => update_value(index, typeof v === 'string' ? v : '')"
+            />
           </a-form-item>
         </a-col>
       </a-row>
@@ -85,6 +77,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { Srv } from '@/types/services'
+import ServiceTagSelect from './ServiceTagSelect.vue'
 
 // One row of the server editor: a path and the shadowsocks inbound tag it maps
 // to. The stored form keys by path and allows either one tag or a list, which
@@ -108,10 +101,6 @@ const model = defineModel<Srv>('data', { required: true })
 // returns the same object, so edits still reach the parent.
 const data = computed(() => model.value as unknown as SsmApiData)
 
-const props = defineProps<{
-  ssTags: string[]
-}>()
-
 const servers = computed({
   get: (): Server[] => {
     const servers: Server[] = []
@@ -133,7 +122,7 @@ const servers = computed({
       const servers: Record<string, string | string[]> = {}
       v.forEach(h => {
         const existing = servers[h.name]
-        if (existing) {
+        if (existing !== undefined) {
           if (Array.isArray(existing)) {
             existing.push(h.value)
           } else {
@@ -151,7 +140,7 @@ const servers = computed({
 })
 
 function add_server() {
-  servers.value = [...servers.value, {name: "/ss" + servers.value.length, value: props.ssTags[0] || ""}]
+  servers.value = [...servers.value, {name: "/ss" + servers.value.length, value: ""}]
 }
 
 function del_server(i: number) {

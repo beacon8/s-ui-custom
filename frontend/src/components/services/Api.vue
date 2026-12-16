@@ -121,9 +121,12 @@
             >
               <a-select
                 v-model:value="dashboardHttpClient"
-                :not-found-content="$t('basic.httpClient.none')"
+                :not-found-content="httpClientError || $t('basic.httpClient.none')"
+                :loading="httpClientsLoading"
                 allow-clear
+                show-search
                 style="width: 100%"
+                @dropdown-visible-change="loadHttpClients"
               >
                 <a-select-option
                   v-for="item in httpClients"
@@ -158,8 +161,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
-import { httpClientTags, refTag } from '@/plugins/httpClient'
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { getConfigSection } from '@/clients/configSections'
+import { i18n } from '@/locales'
+import { refTag } from '@/plugins/httpClient'
 import { HttpClientRef } from '@/types/httpClient'
 import { Srv } from '@/types/services'
 
@@ -196,7 +201,36 @@ const dashboardObject = computed((): DashboardOptions | undefined => {
   return dashboard && typeof dashboard === 'object' ? dashboard : undefined
 })
 
-const httpClients = computed((): string[] => httpClientTags())
+const availableHttpClients = ref<string[]>([])
+const httpClientsLoading = ref(false)
+const httpClientError = ref('')
+let loadedHttpClients = false
+let active = true
+onBeforeUnmount(() => { active = false })
+
+async function loadHttpClients(open: boolean) {
+  if (!open || httpClientsLoading.value || loadedHttpClients) return
+  httpClientsLoading.value = true
+  httpClientError.value = ''
+  try {
+    const result = await getConfigSection<{ http_clients?: { tag?: string }[] }>('basics')
+    if (!active) return
+    if (!result.success) {
+      httpClientError.value = result.msg || i18n.global.t('servicePage.loadError')
+      return
+    }
+    const clients = result.obj?.value?.http_clients
+    availableHttpClients.value = Array.isArray(clients) ? clients.flatMap(row => row?.tag ? [row.tag] : []) : []
+    loadedHttpClients = true
+  } finally {
+    if (active) httpClientsLoading.value = false
+  }
+}
+
+const httpClients = computed(() => {
+  const selected = refTag(dashboardObject.value?.http_client)
+  return [...new Set(selected ? [selected, ...availableHttpClients.value] : availableHttpClients.value)]
+})
 
 const dashboardEnabled = computed({
   get: (): boolean => {

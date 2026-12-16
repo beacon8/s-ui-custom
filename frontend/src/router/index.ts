@@ -39,6 +39,7 @@ const routes = [
         path: '/services',
         name: 'pages.services',
         component: () => import('@/views/Services.vue'),
+        meta: { boundedBootstrap: true },
       },
       {
         path: '/endpoints',
