@@ -687,6 +687,16 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			routeGuard = guard
 		}
 	}
+	if plan.routeWrite {
+		plan.req.ReloadConfig = true
+		if routeGuard == nil {
+			guard, guardErr := tryAcquireCoreRouteWriteGuard()
+			if guardErr != nil {
+				return nil, guardErr
+			}
+			routeGuard = guard
+		}
+	}
 
 	dt := time.Now().Unix()
 	err = tx.Create(&model.Changes{

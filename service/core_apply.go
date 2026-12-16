@@ -110,7 +110,8 @@ type CoreApplyRequest struct {
 }
 
 type coreApplyPlan struct {
-	req CoreApplyRequest
+	req        CoreApplyRequest
+	routeWrite bool
 }
 
 type coreApplyPlanContextKey struct{}
@@ -125,6 +126,12 @@ func coreApplyPlanFrom(db *gorm.DB) *coreApplyPlan {
 
 func newCoreApplyPlan() *coreApplyPlan {
 	return &coreApplyPlan{}
+}
+
+func (p *coreApplyPlan) markRouteWrite() {
+	if p != nil {
+		p.routeWrite = true
+	}
 }
 
 func (p *coreApplyPlan) attach(tx *gorm.DB) *gorm.DB {

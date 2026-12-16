@@ -50,12 +50,21 @@ func TestClientInboundOccurrencesAreOrderedAndProjected(t *testing.T) {
 		}
 		defer closeTestDB(t)
 		db := database.GetDB()
+		originalLogger := db.Logger
+		defer func() { db.Logger = originalLogger }()
 		if _, err := (&SettingService{}).GetAllSetting(); err != nil {
 			t.Fatal(err)
 		}
-		// Shared out_json host makes local link output deterministic.
-		in10 := &model.Inbound{Id: 10, Type: "vless", Tag: "in-a", Enable: true, Addrs: json.RawMessage(`[{"server":"a.example","server_port":443,"remark":"edge-a"}]`), OutJson: json.RawMessage(`{"server":"a.example"}`), Options: json.RawMessage(`{"listen_port":443}`)}
-		in11 := &model.Inbound{Id: 11, Type: "trojan", Tag: "in-b", Enable: false, Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"server":"panel.example"}`), Options: json.RawMessage(`{"listen_port":8443}`)}
+		listenPort := iv2FreePort(t)
+		backupPort := iv2FreePort(t)
+		for backupPort == listenPort {
+			backupPort = iv2FreePort(t)
+		}
+		// Shared out_json host makes local link output deterministic. Listen
+		// sockets are private loopback ports; Addrs keep their public external
+		// endpoints (a.example/panel.example ports 443/8443) unchanged.
+		in10 := &model.Inbound{Id: 10, Type: "vless", Tag: "in-a", Enable: true, Addrs: json.RawMessage(`[{"server":"a.example","server_port":443,"remark":"edge-a"}]`), OutJson: json.RawMessage(`{"server":"a.example"}`), Options: json.RawMessage(fmt.Sprintf(`{"listen":"127.0.0.1","listen_port":%d}`, listenPort))}
+		in11 := &model.Inbound{Id: 11, Type: "trojan", Tag: "in-b", Enable: false, Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"server":"panel.example"}`), Options: json.RawMessage(fmt.Sprintf(`{"listen":"127.0.0.1","listen_port":%d}`, backupPort))}
 		for _, in := range []*model.Inbound{in10, in11} {
 			if err := db.Create(in).Error; err != nil {
 				t.Fatal(err)
@@ -178,18 +187,30 @@ func TestClientInboundOccurrencesAreOrderedAndProjected(t *testing.T) {
 
 		// Editing a shared inbound's display fields must not UPDATE any client.
 		prevCore := corePtr
-		corePtr = core.NewCore()
-		defer func() { corePtr = prevCore }()
+		ownedCore := core.NewCore()
+		corePtr = ownedCore
+		// Registered after closeTestDB, so this runs before DB close on every
+		// success/failure path: stop only the owned core, then let the logged
+		// restoration defer run.
+		defer func() {
+			if err := ownedCore.Stop(); err != nil {
+				t.Errorf("stop owned inbound test core: %v", err)
+			}
+			corePtr = prevCore
+		}()
 		capture.reset()
 		db.Logger = capture
 		edit := map[string]any{
 			"id": 10, "type": "vless", "tag": "in-a", "enable": true, "tls_id": 0,
-			"addrs": []map[string]any{{"server": "a2.example", "server_port": 443, "remark": "renamed-line"}},
-			"out_json": map[string]any{}, "listen_port": 443, "users": []string{},
+			"addrs":    []map[string]any{{"server": "a2.example", "server_port": 443, "remark": "renamed-line"}},
+			"out_json": map[string]any{}, "listen": "127.0.0.1", "listen_port": listenPort, "users": []string{},
 		}
 		data, _ := json.Marshal(edit)
 		if _, err := (&ConfigService{}).Save("inbounds", "edit", data, "", "admin", "panel.example"); err != nil {
 			t.Fatalf("inbound edit: %v", err)
+		}
+		if !ownedCore.IsRunning() {
+			t.Fatal("core did not start from production save")
 		}
 		clientUpdates := 0
 		for _, q := range capture.all() {

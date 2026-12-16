@@ -640,3 +640,237 @@ func RetryCoreApply() (CoreApplyResult, error)
 - **真实原 Box/长流观察**：改名为在拒绝前建立一条真实持续回环上行的未绑定 Bob 长流（`iv306aStartEcho` 多行回显，经本机 VLESS TCP/smux + DIRECT 路由），并在每次在线受管改名/混合 editbulk/删除/混合 delbulk/lifecycle 忙拒绝前后对同一连接做真实读写（`bob-long-*`），同时断言 `corePtr.GetInstance()` 原 Box 指针未变；改名/删除未重启 Box，Bob 原长流与 fresh Bob 均继续正常。既有 A/B 回环 mock 为单次应答后关闭，无法保持跨拒绝 A 长流；故按任务允许的边界只证明原 Box 未变、Bob 原长流保活及 A/B 法证新连接仍返回原 A/B 标记，不声称验证了 A/B 服务端长流复用。
 - **提交前守卫持锁与 hook 清理**：受控 `coreApplyCommitHook`/panic hook 内直接调用 `lifecycleMu.TryLock()`，确认返回 false（守卫在提交前仍持有 lifecycleMu），并记录原始注入错误经 Save 返回调用者（`errors.Is` 命中）及 panic hook 命中位；失败/panic 后回滚并验证 `lifecycleMu.TryLock()` 可重新获得；`routeGuardSetup` 注册 cleanup 清理 `coreApplyCommitHook`/`coreApplyApplyHook`，即使测试失败也不遗留全局 hook。
 - 验证日志（`tmp/05-apply/`）：`round10_supp_race_dual.log`（SQLite + 私有 PG17 UTF8 socket 禁 TCP `-race`：9 个顶层 PASS，含 7 项 route guard/负对照与 2 项原 V605 回归，0 DATA RACE；保留上述真实拒绝/对照/Bob 原长流/hook 持锁/负对照日志）；`round10_supp_build.log`、`round10_supp_vet.log`、`round10_supp_gofmt.txt`、`round10_supp_diff_check.txt` 均 PASS。临时 PG17 用后停止。未改其他文件或旧测试断言；未证边界仍为 Import/ReplaceServers/绑定 outbound tag、手工规则、新 API 批量与 06 尾量/其他协议，且 A/B 单次 mock 不支持原长流验证。
+
+---
+
+# 第十一轮：旧 Save 受管出站变更保护、精确配置无变化写入与夹具回归
+
+## 起点与提交
+
+- 起点：`2b531482af59151ac67ba6f02f07d2ded1110246`（干净，不合其他 SHA）。写区为 `service/outbounds.go`、`service/config.go` 的 `ConfigService.Save`、`service/core_route_guard.go`、`service/core_apply.go`（仅 `coreApplyPlan` 瞬态 `routeWrite` 标志/窄方法）、`service/egress_bindings.go`（仅复用单项绑定校验结果）、新增 `service/core_apply_route_outbound_test.go`、`docs/100k-apply.md`；另按协调者特批仅最小修改两项旧测试夹具（单独提交，见下）。
+- 分项提交：
+  - `827ddfc28ff487236eb1bf9640a0988f5396642b` `test(core-apply): add red coverage for managed outbound route changes`
+  - `851c6b6453799358556bcbc52593fdc99fa1a4c9` `fix(core-apply): guard managed outbound edits and replacements`
+  - `f66b69bdc5147af746f1b7cfeb76c0cd7bd6f208` `test(core-apply): reproduce exact integer outbound no-op precision loss`
+  - `35e73601f4f3014804e5f75950821500821329ab` `fix(core-apply): preserve exact outbound options on no-op saves`
+  - `6b59021fe1d0e9520ba851e6d2313b135315e291` `test(core-apply): align two binding fixtures with managed route guard`（特批旧夹具最小修正）
+  - 本文件所在文档提交。
+
+## 生产行为与修复设计
+
+- **受管出站判定与无变化写入**：`OutboundService.Save` 通过 `validateManagedOutboundChangeStatus` 复用单项 `isBoundOutbound` 结果；`outboundEffectiveChanged` 按精确 options 语义比较类型/tag/options，键序、空白和嵌套对象顺序差异不视为变更；空 `username`/`password` 与缺省等价、`tls.enabled=false` 按既有 `MarshalJSON` 有效配置省略；有意义的零值与其它非拨号 metadata 完整保留。受管 edit 若无实际有效配置变化：不设置 `routeWrite`/不登记 outbound upsert/不触发 reload 或 guard，在线成功且不拆正在使用的出站/长流，同时保留原 `tx.Save`、审计、Saved/错误契约。
+- **真实受管出站变化**：`ConfigService.Save("outbounds","edit")` 真正改变绑定 outbound 的 tag、类型或 options（影响拨号）时，`OutboundService.Save` 设置事务内瞬态 `plan.routeWrite`；`ConfigService.Save` 设置 `ReloadConfig=true`，在提交前调用 `tryAcquireCoreRouteWriteGuard`（并发/运行中整笔拒绝，错误明确要求停核维护），guard 覆盖 audit、RegisterCoreApplyTx、commit hook 与 commit/rollback，并在 commit 后、PublishCoreApply/StartCore 之前释放。普通未绑定 edit 仍走原在线窄路径（仅 outbound upsert，无 reload/guard）；现有禁止 bound 改 direct/block、manual 引用/default 校验、删除限制不变。
+- **ReplaceServers 同 tag 变更**：callback 内按目标计算规范化后的精确 options，仅对实际发生变化的项执行 UPDATE 并收集 changedIDs；循环后用 `boundOutboundIDs` 对 changedIDs 做分块稳定 outbound ID 绑定查询（不为 N 个目标逐条查绑定）。任一 changed 目标为受管绑定时，在 audit/Register 之前取得 `tryAcquireCoreRouteWriteGuard`，请求 `ReloadConfig=true` 且仅保留 changedIDs 的 `OutboundUpsertIDs`；混合批含“受管无变化 + 未绑定实际变化”只 upsert 未绑定项且无需 guard/reload；全部相同/空凭据等价时无 core ops。外层 `defer` 在异常/panic 时保证释放，正常提交返回后先释放 guard 再执行原结果判断与 Publish；未复制事务或全局锁。`Saved=len(items)`、审计摘要（count/tags）、错误与 Warning/Applied 契约保留。
+- **精确数值持久化（不改 model）**：发现 `database/model/outbounds.go` 的 `UnmarshalJSON` 使用 float64 map，导致即使比较为 no-op，后续 `tx.Save` 也会把 `9007199254740993` 落成 `9007199254740992`。在不改 model 的前提下，`OutboundService.Save` 从原始请求用 `map[string]json.RawMessage` 提取 exact options 并赋给持久化对象，使比较对象与最终落库完全一致；`OutboundService.ReplaceServers` 继续对 RawMessage 做精确替换。比较器改用 RawMessage/`UseNumber` 递归语义比较（不引入 math/big、不做指数展开或整棵通用 JSON 深拷贝；数值按原始词法精确比较，不把 1 与 1e0 强行等价），保留零值/非拨号 metadata。受管无变化大整数回写、混合 Replace、空凭据等价均有双库测试。
+- **旧夹具契约冲突与最小修正**：原两项旧测试要求在线/持锁时成功改受管绑定 outbound，与新安全拒绝冲突，原双库证据保留在 `tmp/05-apply/round11_old_conflict.log`。按协调者裁决特批单独提交最小夹具修正：
+  - `TestBindingRenameReplaceDeleteAndManualPreservation`：断言 owned core 已真实运行；用完全相同请求断言运行中被 `core maintenance` 错误拒绝；由测试所有者调用正常 `StopCore` 并检查无错误且已停；随后原参数重试并保留全部原成功/地址/手工规则断言；不清冷却、不置空 `corePtr`、不强设维护。
+  - `TestIntegrationV2ManagedEgressLifecycle`：检查 `coreA.Stop` 无错误；保留持有 lifecycleMu 时同一请求明确 `lifecycle is busy` 拒绝并核 outbound 端口未变；仅在原合法 ReplaceServers 调用外套局部闭包临时 `lifecycleMu.Unlock()` 并立即 `defer lifecycleMu.Lock()`；不改 `iv2Setup`/其他测试；`coreB` 真实启动后 A/C 出口及原断言保留。
+- **生产直接写者核对**：生产 `OutboundService.Save` 仅由 `ConfigService.Save` 带 plan 调用，`ReplaceServers` 走自身 `RunCoreApplyTxWithRequest`；未发现生产 `plan=nil` 直接写者；`plan=nil` 仅既有直接测试调用，保持兼容。Import/Reapply、手工 auth_user 规则及新 API 写者不在本轮写区。
+
+## 新增测试与双库证据
+
+- `TestCoreApplyRouteOutboundOnlineManagedTagRenameRejected`：真实回环持久 A/B/C 出口 + Import 绑定 + Bob 长流；在线改受管 tag 整笔拒绝、Box/状态/审计/LastUpdate/版本/pending/绑定不变，A/B/Bob 既有长流与 fresh 探测仍走原出口。
+- `TestCoreApplyRouteOutboundOnlineManagedReplaceRejected`：在线混合批（受管 B 换 C + 未绑定 manual 实际变更）整笔拒绝，无部分写；B 与 Bob 原长流、fresh A/B/Bob 保持；错误明确。
+- `TestCoreApplyRouteOutboundNoOpAndMixedUnboundOnline`：受管 edit 同有效配置（反序键+空白/嵌套键序）、受管同参数 Replace、未绑定缺省/空凭据 Replace 均成功且 0 core apply（不拆在用的 A 长流）；混合“受管相同 + 未绑定实际改”仅 upsert 未绑定项；未绑定实际 edit 在线窄路径成功；Bob 长流/A/B/Bob 出口与绑定/审计/版本保持。
+- `TestCoreApplyRouteOutboundLifecycleBusyAndStoppedReplace`：在线 + 占锁忙时混合 Replace 拒绝且无部分写；停核维护下占锁 Replace/edit 均拒绝；合法停核维护混合 Replace 提交并带 `ReloadConfig`/准确 changed upserts/审计/版本/pending，维护关闭后 StartCore 从快照启动，B→EXIT-RG-C、A→A、Bob→DIRECT，旧长流关闭，新 Bob 长流正常，C 命中增长。
+- `TestCoreApplyRouteOutboundStoppedManagedTagRename`：停核维护下受管 tag 改名成功，绑定/稳定 ID 保留，`ReloadConfig` + UpsertID + 旧 tag Removal 准确，effective config/审计/LastUpdate/版本/pending 正确；重启后新 tag 下 A→EXIT-RG-A、B/Bob 正常，旧长流关闭、旧 tag 不存在。
+- `TestCoreApplyRouteOutboundExactNumericNoOpPreservesPersistedOptions`：受管目标预置精确大整数 `9007199254740993` 与非拨号 metadata，原始精确整数格式/键序变化回写在线 no-op 成功且无 guard/reload/upsert，持久 options 仍为 `9007199254740993` 且 metadata/审计/LastUpdate/绑定/A 长流保持。
+- `TestCoreApplyRouteOutboundFailureRollbackAndRelease`：停核下 Replace/outbound edit 的 commit hook 失败与 panic 均在 hook 内验证 lifecycleMu 已持有、返回原错误或恢复 panic、整笔回滚且锁释放；既有 Replace validation 错误契约与无泄漏保持。
+- **红灯证据**：
+  - `tmp/05-apply/round11_red.log`（精确 `827ddfc` 归档，SQLite+PG17 UTF8 双库 6 项 12 子项失败）：在线受管 tag 改名成功导致 fresh A EOF（DB 已新 tag、旧 A 长流仍接旧出口），在线混合 Replace 成功导致 fresh B 改走 EXIT-RG-C（既有 B 流仍在 B），同有效配置仍触发 outbound_upsert，忙 Replace 提交 pending 且旧核仍 B（DB 已 C），停核 tag 改名 pending 缺 ReloadConfig，失败 hook 内锁未持有（lockFree=true）。
+  - `tmp/05-apply/round11_precision_red.log`（精确 `f66b69b`，SQLite+PG17 双库）：大整数无变化回写后持久 options 从 `9007199254740993` 被舍入为 `9007199254740992`。
+  - `tmp/05-apply/round11_old_conflict.log`（`851c6b6`，双库原始冲突）：两项旧夹具在运行/占锁下期望 ReplaceServers 成功而被新 guard 拒绝。
+- **绿灯与回归**：
+  - `tmp/05-apply/round11_green_new_dual.log`：新组 6 项 + 旧 route guard 7 项双库全通过（含真实长流/标记出口/凭证与状态断言）。
+  - `tmp/05-apply/round11_race_dual_x2.log`：SQLite+私有 PG17 UTF8 socket 禁 TCP 同进程 `-race -count=2`，23 个顶层测试 ×2（含新组 7 项、旧 route guard 7 项、`TestCoreApplyReplaceServersUnifiedTransaction`、`TestBindingRenameReplaceDeleteAndManualPreservation`、`TestBindingSurvivesOutboundTagRename`、`TestIntegrationV2ManagedEgressLifecycle`、`TestCoreApplySQLScopeEvidenceAndChunking`、Replace/ManagedOutbound 旧回归）共 46 PASS、0 DATA RACE；跨两轮及组合验证无 lifecycleMu 泄漏，夹具修正后仅合法停核写改变数据。
+  - `tmp/05-apply/round11_build.log`、`round11_vet.log`、`round11_gofmt.txt`、`round11_diff_check.txt` 均通过。临时 PG17 用后停止。
+
+## 跨 API 并发次序、已证/未证与边界
+
+- **实际次序记录**：
+  - 旧 `ConfigService.Save("outbounds","edit")`：`coreCommitMu` → 开启事务 → 普通读取 outbound（无 `FOR UPDATE`）→ 校验并包含一次性绑定检查/有效配置比较 → 修改 outbound 行（取得行写锁）→ 若受管实际变化 `tryAcquireCoreRouteWriteGuard`（lifecycleMu.TryLock + 实际核运行判断）→ audit → `RegisterCoreApplyTx`/05 状态锁 → commit hook → commit → 释放 guard → Publish/Start。
+  - `OutboundService.ReplaceServers`：`RunCoreApplyTxWithRequest` 取 `coreCommitMu` 开事务 → 逐目标普通读取并 UPDATE changed 行（先拿行锁）→ 循环后按 changed outbound 稳定 ID 批量查绑定 → 有受管变化才取 guard → audit → Register/05 状态锁 → commit hook → commit → 外层释放 guard → Publish。
+- **已证**：顺序/在线/忙拒绝、停核合法提交与快照启动、回滚/panic/锁释放、无变化不拆出站、大整数精确落库、旧夹具修正后同进程双库 race 两轮无泄漏。
+- **未证/未解决（不得宣称安全）**：跨 API 并发窗口尚未在本轮解决。当前合并树（`aa6f74a`）API 文件没有已验新分支的 route guard/05 停核绑定链；即使后续 API 使用 lifecycleMu，旧 Save 在绑定检查为未绑定时不会取得 guard，若 API 随后停核绑定并重启、旧事务才提交，旧事务可把新绑定的 outbound 当作未绑定走窄路径/无 ReloadConfig；另旧实现与未来 API 的行锁/名称锁顺序若不一致仍有窗口（Save 先检查绑定后 UPDATE；ReplaceServers 先 UPDATE 后查绑定，两者不等价）。需后续授权合精确 API 后按共同协议解决：客户端行/名称锁 → 实际出站稳定 ID 升序行锁 → 锁内复验绑定与目标 → 必要时 `lifecycleMu.TryLock` → 05 版本锁，且不得持 DB 锁阻塞等 lifecycleMu。本轮未单边改 API 或锁协议。
+- 仍未改/待后续：Import/Reapply、手工 `auth_user` 规则、新 API 单客/批量写入；06B 停核尾量结清；非受管 outbound 的其它旧 SQL 范围回归仅跑既有 `TestCoreApplySQLScopeEvidenceAndChunking` 与本轮相关测试，未跑容量矩阵/真实外网/其他协议。
+
+---
+
+# 第十二轮：跨 API 未绑定出站并发取证与出站比较器收敛
+
+## 合并与提交
+
+- 起点 `42cd8f4c4a2523ea67159a042fc9c8abdb9b51d3`，精确合入 `a5ad125dabba5734d2e236c0337c2d20e97d2d91`（V7.3/API 应用接线）：`git merge-base --all` 唯一起点 `2b531482af59151ac67ba6f02f07d2ded1110246`；双边 `--no-merges --name-only` 去空去重为 5/9 文件且交集空；`git merge --no-ff --no-edit` 无冲突。合并提交 `529f66f39e3ee2d48f746bec7d885c4d823ca54c` 双亲为两个精确 SHA，树 `3b35df9adca0b51f6468ff86b3f04b139da2d735`；逐文件核对 API 单侧 5 blob 与 `a5ad125` 一致、apply 单侧 9 blob 与 `42cd8f4` 一致，无额外单侧改动。
+- 合后验证：`tmp/05-apply/round12_postmerge_target.log`（双库 `-race` 14 项：7 项 `TestCoreApplyRouteOutbound*` + 7 项 `TestClientResourceApply*`，全 PASS 0 DATA RACE；无业务红灯）。
+- 本轮提交：
+  - `58ce70a2d8ac6af516321894ddc21d5e1fb8c418` `fix(core-apply): converge outbound option semantic comparison`（比较器收敛 + 扩展 `service/core_apply_route_outbound_test.go`）
+  - `6dd28f5d57df2da6867c68874c964c0314daa55f` `refactor(core-apply): drop unused ReplaceServers updatedIDs placeholder`
+  - 本文件所在文档提交。
+- 正式树仅改 `service/core_route_guard.go` 比较器、`service/outbounds.go` Replace 比较传入 type 与删除 `updatedIDs` 占位、`service/core_apply_route_outbound_test.go`、`docs/100k-apply.md`；未改 API、全局锁或其他生产写者；合并与其它生产文件未动。
+
+## 比较器收敛与精确落库
+
+- **每侧一次 UseNumber 解码**：移除 `rawJSONSemanticEqual` 逐层 RawMessage 反序列化/重复遍历与 `math/big.Rat` 指数展开；`decodeOutboundOptionsObject` 两侧各用一次 `json.Decoder.UseNumber()` 解为对象并校验完整输入（拒绝 trailing JSON、非对象与非法 options；空/`null` options 安全归一为空对象，不 panic 写入）。归一后直接用 `reflect.DeepEqual` 比较嵌套对象与有序数组；数值按 `json.Number` 原词法精确比较（保留 `9007199254740993` 原值，数值变化可检出；不把 `1`/`1e0` 强当等价）。
+- **按实际有效语义归一**：
+  - 空 `username`/`password` 等价缺省仅用于 `socks`/`http`（与ReplaceServers 既有空认证删除契约一致）；其他协议空认证字段不归一，非空变化、false、0、数组顺序、嵌套对象变化均判真实变化。
+  - TLS 与 `model.Outbound.MarshalJSON` 对齐：`tls` 为对象或 JSON null 时，只有 `enabled` 为布尔 true 才保留在有效配置；缺少 `enabled`、显式 false、null 均按有效配置省略比较；禁用/缺失 enabled 的 TLS 元数据仍按 raw options 精确落库且可编辑（不丢 metadata）。
+- **原始精确 options 落库**：沿用 `outboundRequestExactOptionsJSON` 从原始请求 `map[string]json.RawMessage` 提取 exact options 赋给持久化对象（不改 `database/model`），比较对象与最终落库一致；`ReplaceServers` 保留 RawMessage 精确替换。
+- **新增/扩展测试**（双库真实 Save/Replace 不止 helper）：
+  - `TestCoreApplyRouteOutboundExactNumericNoOpPreservesPersistedOptions`：预置受管目标 `9007199254740993`、嵌套对象/有序数组/false/0/禁用 TLS 元数据；反序键/空白/嵌套键序同有效配置在线 no-op 成功且 0 core apply，持久 options 整数精确、metadata/TLS 保留；修改禁用 TLS 元数据仍在线 no-op 成功且落库；数值 `9007199254740992`、数组重排、false→true、0→0.0 四种真实变化均被在线拒绝且状态/DB 不变。
+  - `TestCoreApplyRouteOutboundOnlineSameTagTargetAndAuthRejected`：相同 tag 的 Save 单独改目标、单独改认证，以及 ReplaceServers 单独改目标、单独改认证，在线双库全部明确维护拒绝、无部分写、长流 A/B/Bob 保留。
+- 验证日志：`tmp/05-apply/round12_final_race_dual.log`（SQLite+私有 PG17 UTF8 socket 禁 TCP，`-race` 15 项新组+ClientResourceApply 全 PASS 0 DATA RACE）；`round12_build.log`、`round12_vet.log`、`round12_gofmt.txt`、`round12_diff_check.txt` 均通过；按任务未跑整包/02A 固定端口/容量矩阵，临时 PG17 用后停止。
+
+## 跨 API 未绑定出站并发最小证明（私有归档 `tmp/05-apply/round12-proof/`）
+
+- 证据文件：`commands.txt`、`proof.diff`（仅归档钩子/测试 diff，正式树无生产钩子）、`proof_run.log`（真实 PG 输出）、`conclusion.md`。精确归档起点 `529f66f`；私有 PG17 UTF8 socket 禁 TCP；屏障使用通道，无 sleep；四组归档屏障位于旧 Save 绑定检查后 UPDATE 前、旧 Replace UPDATE+未绑定查询后注册前、API 绑定目标校验后、公共 StartCore `corePtr.Start` 后。所有场景均先释放屏障并收齐 goroutine 再验证串行结果。
+- **已证实窗口 1（旧 Save + API Create）**：旧 Save 暂停于 `outbounds.go` 绑定检查 unbound 之后、UPDATE 之前（PG pid 9685 `idle in transaction`，`pg_blocking_pids` 空，旧事务持 `coreCommitMu`）；DB binding=0。API `CreateClient`（pid 9686 active，blockers 空）在 core 正常 `StopCore` 停核状态下成功 Commit，Apply pending v6、binding=1，API 看到仍为旧 tag（旧事务未提交）。公共 `StartCore` 在旧事务未释放时成功 `corePtr.Start` 出新 Box，但调用未返回（不是 PG 锁，而是阻塞在 mark-applied 的 Go `coreCommitMu`，旧 Save 持有）。释放旧 Save 屏障后：旧 Save 提交 tag 改名 v7（无 guard），StartCore 获得 `coreCommitMu` 后 mark v6 并在同次 start drain 热应用 v7（`applyHookKinds=outbound_remove:1/outbound_upsert:2`，**无 reload_config**）；最终 DB v7/applied7/pending0、tag=new、binding=1。数据面：既有新客户长流保持 EXIT-RG-C、Bob 长流 DIRECT，但新客户 fresh 连接 EOF（旧路由 tag 被热移除），证实旧未绑定检查后可越过 guard 且无 ReloadConfig。
+- **已证实窗口 2（旧 Replace + API Patch）**：旧 `ReplaceServers` 暂停于 UPDATE 完成（旧事务持 outbound 行写锁）且批量绑定查询为 unbound 后、05 注册前（pid 9689 `idle in transaction`，blockers 空；外部 committed 仍旧目标 A）。API `PatchClient`（pid 9690 active）在 core 停核下成功 Commit，Apply pending v7、binding=1，读到已提交旧 options A（MVCC 不阻塞旧未提交 UPDATE）。公共 `StartCore` 同样启动新 Box 后停等 `coreCommitMu`。释放后旧 Replace 提交端口 C/v8（无 ReloadConfig，`applyHookKinds=inbound_users:1/outbound_upsert:2/revoke_invalid_auth:1`），StartCore mark v7 后 drain 热应用 v8；最终 DB v8/applied8/pending0、port=C、binding=1。数据面：新连接走 EXIT-RG-C，之前建立的旧长流仍走 EXIT-RG-A，Bob 保持 DIRECT。证实 Replace 先 UPDATE 后查绑定与 Save 不同，但同样可被 API 绑定越过；不可将两者视为同一已证顺序。
+- **已证实窗口 3（反向：API 预检后旧写改 direct）**：维护停核（避免旧 Save 提交后自动 StartCore 绕过 guard）下，API `PatchClient` 通过 `validateClientOutboundAssignment` 后暂停（pid 9693 idle in transaction，blockers 空，outbound unbound/socks）。旧未绑定 `ConfigService.Save("outbounds","edit")` 将同 outbound 类型改为 `direct` 并提交（无 guard/ReloadConfig；维护阻止自动启动）。API 恢复后仍写 binding 并仅按 ID/tag 读取，routeChanged 时稳定停核放行 guard，成功 Commit Apply pending v8、binding=1 指向 type=direct outbound（`PROVEN_REVERSE_ILLEGAL_BINDING`）——预检未在写锁内复验，反向窗口真实存在。
+- **反向删除安全分支**：API 预检暂停后旧 Save 删除同一未绑定 outbound；API 恢复写 binding 失败（入口错误映射为 `outbound is already exclusively bound to another client`），事务回滚，最终 binding=0、无孤儿绑定（`SAFE_NO_ORPHAN_BINDING`）。只证明该路径失败安全，不能外推改类型/改目标也安全。
+- **实际等待者/锁**：旧事务与 API 暂停事务均为应用屏障等待，`pg_blocking_pids` 为空；API Create/Patch 的 Commit 未被旧事务 PG 行锁阻塞；公共 StartCore 的未返回是 Go `coreCommitMu`（旧 Save/Replace 持锁到提交），不是 PG 锁，且释放旧屏障后所有 goroutine 均收齐并完成。旧 Create/Patch 成功提交不代表公共生命周期调用能在旧事务释放前完成；Box 可先启动，但 StartCore 的 mark/drain 需等 `coreCommitMu`。
+
+## 最小共同锁序与可分配文件（本轮不改 API/全局锁）
+
+- 当前已证顺序：API Create/Patch 先 client/name 锁后普通读 outbound 验证、写 binding，之后才 route guard；旧 Save 先普通读/绑定校验后 UPDATE 再可选 guard；旧 Replace 先 UPDATE 行锁后批量查绑定再可选 guard。旧 delete client/outbound、Batch、Import 等静态存在类似无共同出站行锁窗口，本轮未逐一动态证明。
+- 建议后续独立轮次授权精确 API 后统一最小协议：客户端稳定行锁（升序）/名称锁 → 实际 outbound 稳定 ID 升序 `FOR UPDATE` 行锁（批量按 ID 去重排序一次获取）→ 行锁内重新读取并复验绑定/类型/tag/options/manual/default → 需要时非阻塞 `lifecycleMu.TryLock`（禁止持 DB 锁阻塞等 lifecycle）→ 05 状态/版本锁 → 审计/提交；释放逆序，失败回滚释放。覆盖 Create/Patch/Delete/ClientAction/ClientBatch、旧 outbound edit/Replace/旧删客户/旧删出站、Import/Reapply。
+- 可分配文件（后续授权）：API 侧 `service/client_resource_write.go`、`service/client_resource_apply.go`、`service/client_resource_batch.go` 及 API 测试；05 侧 `service/outbounds.go`、`service/config.go`、`service/core_route_guard.go`（可放共用 outbound 行锁/复验 helper 或新增窄文件）；Import 侧 `service/import_nodes.go`（必要时共享 helper 在 `service/egress_bindings.go`）；集成/文档各自更新。
+- 未解决前不得上线；本轮仅取证与比较器/夹具测试收敛，未改变 API、全局锁或任何生产写者的跨写者次序。SQLite 原生单写锁未绕过；证明仅覆盖 PG17 真实路径及私有归档屏障。
+
+---
+
+# 第十三轮：旧出站写者/删除路径统一稳定 ID 行锁
+
+## 起点与提交
+
+- 起点：`4b3790e7cd00e389f81be0b379f02de26bb8c5ac`（干净，不合其他 SHA）。
+- 本轮提交：
+  - `3b4a206ca3ffb48fed2a7d7509cd440a73ac1aab` `fix(core-apply): unify legacy outbound row locks and deletion paths`（实现与新增测试）
+  - 本文件所在文档提交。
+- 写区仅 `service/outbound_route_lock.go`（新增允许的窄助手）、`service/outbounds.go`、`service/egress_bindings.go`、`service/core_apply_route_outbound_lock_test.go`（允许的 `core_apply_route_outbound*_test.go`）、`docs/100k-apply.md`；未改旧测试断言、API 侧文件、05 应用协议、Import/model/core/其他模块或锁顺序常量。
+
+## 实现设计
+
+- **统一行锁助手（`service/outbound_route_lock.go`）**：
+  - `lockOutboundRowsByIDsTx` 先 `normalizeUintList` 去重并全局升序，按既有 `chunkUintIDs` 分块；PostgreSQL 每块 `WHERE id IN ? ORDER BY id ASC FOR UPDATE`（并 `clause.Locking{Strength:"UPDATE"}`），SQLite 不加锁语句、沿用事务立即写/单写锁。
+  - `lockOutboundByIDTx` / `lockOutboundByTagTx` 单行使用 `ORDER BY id ASC ... FOR UPDATE`（PostgreSQL）；`loadOutboundsByTagsTx` 分块按 tag 普通读取用于加锁前定位稳定 ID，`chunkStringIDs` 复用 `dataQueryChunk`。
+  - 不引入全表锁、全局串行锁或新表；`coreCommitMu` 事务与提交边界、`lifecycleMu.TryLock` 仅真实受管变化仍 defer 至提交/回滚后释放、05 `RegisterCoreApplyTx` 仍为事务内最后 DB 操作。
+- **`OutboundService.Save`**：
+  - `edit`：先 `lockOutboundByIDTx` 取锁内最新行，再校验 tag 唯一冲突、受管类型/改名/绑定、隐式 default 与精确 options 差异；`oldTag`/绑定判定/写入均基于锁内行，后续错误/计划/审计保持原契约。
+  - `del`：先 `lockOutboundByTagTx` 锁内定位；未找到直接 no-op 返回，不再在“查不到”后盲发 `DELETE WHERE tag=?`，也不登记删除计划；找到后锁内重核绑定/default，只为真实存在行设置 `existing.Tag` 删除计划、清理该 ID 绑定，再以 `WHERE id=? AND tag=?` 删除并校验 `RowsAffected == 1`，拒绝复活/误删同 tag 新行。受管绑定删除原错误文案保留。
+- **`OutboundService.ReplaceServers`**：
+  - 结构校验先扫描并保留原始输入顺序首个错误索引；汇总此前有效目标 tag 后一次 `loadOutboundsByTagsTx` 解析稳定 ID（不按每项 SELECT 查库），再对全部候选 ID 做全局去重升序分块 `FOR UPDATE` 行锁（含 `id IN (...) ORDER BY id ASC FOR UPDATE`）。
+  - 锁后逐项按原输入顺序重核：锁内行必须存在且 `row.Tag == requestedTag`（等锁期间被删除、改名或删除后同名新 ID 均返回原 `record not found` 错误，不写任何行），再校验 socks/http 支持类型、options 解析与精确比较器 `outboundOptionsChanged`。
+  - 所有验证/差异/批量 `boundOutboundIDs`/受管 route guard 均在写前完成；仅真正 changed 项按 `WHERE id=? AND tag=?` 更新并校验 `RowsAffected==1`；保留 `Saved=len(items)`、审计摘要、输入顺序错误、精确数值/凭据语义与 `ReloadConfig`/changed upsert 契约，且不再改写调用方 `items` 切片。
+- **`deleteBindingsForClients`（旧客户删除/旧生成路由共用路径）**：
+  - 在调用方已持客户行/名称锁下，分块加载目标客户绑定与姓名；`legacyClientRouteOutboundTagsTx` 镜像 `removeClientRoutes` 的安全规则判定（仅所有 `auth_user` 都在删除集合、非 logical/invert 的简单规则；排除仍被保留规则引用或 `route.final` 的 tag），收集绑定 outbound ID 与旧生成路由候选 outbound ID。
+  - 合并去重升序加锁全部相关 outbound 行；锁后重读客户绑定集合，若等锁期间绑定变化则返回 `client egress bindings changed during client deletion` 并整笔回滚，不先删绑定；同时重新读取旧路由候选 tag/行并核对锁内 ID/tag，若等锁期间被改名、删除、同名新 ID 替换或候选规则变化则返回 `outbound ... changed during client deletion` 回滚，不按旧快照继续删。
+  - 完成重核后才分块删除绑定；后续 `removeClientRoutes`/`cleanupDeletedClientOutbounds` 使用已持锁的旧路由/绑定 outbound 行并保持原共享/默认/引用保留与 `restartForClients` changed 语义。未改 `service/client.go`。
+
+## 新增测试（私有 PG17 UTF8 Unix socket 禁 TCP + SQLite 定向回归）
+
+- `TestOutboundRowLockWaitsAndSeesCommittedBinding`：独立 PG 事务真实 `FOR UPDATE` 持未绑定 outbound 行并取 `pg_backend_pid()`；真实 `ConfigService.Save outbounds edit/del` 与 `ReplaceServers` 在 `pg_stat_activity` 中等待，`pg_blocking_pids` 指向 holder PID，日志记录双方 PID、`wait_event_type=Lock`、SQL 含 `SELECT ... FROM "outbounds" ... ORDER BY id ASC ... FOR UPDATE`；holder 在持锁事务内插入独占绑定并提交后，edit/Replace 以受管维护拒绝、del 以独占绑定错误拒绝，无 outbound/tag/options/审计/版本/pending/Box 残留变化，绑定保留且无第二次写入。
+- `TestOutboundRowLockReplaceSortedAndRevalidatesStaleTarget`：
+  - `global-id-lock-order`：两个目标按反序传入，holder 锁低 ID 行；`ReplaceServers` 只阻塞在低 ID，`NOWAIT` 探查高 ID 与无关 outbound 均成功（证明未提前锁高 ID/未扩大无关锁），释放后两项均更新且审计/版本推进。
+  - `renamed-while-waiting` / `deleted-and-recreated-same-tag`：等锁期间 holder 改名旧行或删除并插入同名新 ID 行，Replace 醒后返回 `record not found`，不写任何行、不改审计/版本/pending、不碰新行。
+- `TestDeleteClientsLocksOutboundRowsInOrder`：真实 `ConfigService.Save clients delbulk`（反序客户 ID）在绑定客户行后等待 outbound 升序锁；holder 持低 ID 时高 ID 与无关行 `NOWAIT` 成功；holder 持高 ID 时删除已先持低 ID，`NOWAIT` 低 ID 返回且只返回 PostgreSQL `55P03`；等锁期间未提交前外部仍见绑定完整，释放后客户/绑定/未被引用绑定 outbound 清理、无关 outbound 保留、审计/版本/pending 推进。
+- `TestOutboundSaveLocksRejectStaleDeleteAndEditAfterWait`：`del` 按旧 tag 等待期间 holder 改名或删后重插同名行，Save 醒后为 no-op 不删除新行；`edit` 按 ID 等待期间 holder 删除并重建同名新 ID，Save 返回 `not found` 不改新行/不复活旧 ID/不写审计版本。
+- `TestDeleteClientsLocksLegacyRouteOutboundRows`：配置旧 `auth_user` 生成路由目标；删除等待其旧 outbound 行锁，无关 outbound `NOWAIT` 成功；未变化时客户/规则/outbound 删除；等锁期间被改名时整笔回滚并保留客户、旧 outbound 与新 tag。
+- `TestDeleteClientsRechecksBindingsAfterOutboundLockWait`：等锁期间 holder 将客户绑定改到另一 outbound 后提交；删除醒后重核绑定变化返回 `bindings changed during client deletion` 并整笔回滚，客户/原 outbound/新目标/审计/版本/pending 均无残留。
+- 双库回归复用原测试：`TestReplaceServers*`、`TestCoreApplyReplaceServersUnifiedTransaction`、`TestCoreApplyRouteOutbound*`、V2 受管生命周期、客户删除保护全套与 `TestClientResourceApplyDeleteBindingKeepsReferencedOutbound`。
+
+## 验证日志与锁序实证
+
+- 日志（`tmp/05-apply/`，不提交，原始保留）：
+  - `round13-red/round13_red_base.log`：起点 `4b3790e` 隔离 `git archive`（`tmp/05-apply/round13-red/repo/`）仅复制新测试，PG17 实跑 6 个顶层 / 13 个子项全失败；红灯直接显示旧路径阻塞在 `UPDATE "outbounds" ...` / `DELETE FROM "outbounds" ...`，不是有序 `SELECT ... FOR UPDATE`。
+  - `round13_target_race_dual.log`：SQLite + 私有 PG17 UTF8 socket 禁 TCP `-race -v -count=1` 定向：36 个顶层 PASS、49 个子测试 PASS、其中 18 个 postgres 子测试 PASS、0 DATA RACE、0 FAIL；含新增 6 项锁/复验与原有出站/路由/V2/删除保护/`ReplaceServers` 全部回归。
+  - `round13_lock_initial.log`、`round13_target_race_dual_initial.log`、`round13_race_pre_filter_intermediate.log`（中间原始日志保留；其中一次中间断言因 `pg_stat_activity.wait_event_type` 瞬态为空误报，已在测试采集查询限定 `wait_event_type='Lock'` 后重跑；未改生产代码）。
+  - `round13_build.log`、`round13_vet.log`、`round13_gofmt.txt`、`round13_diff_check.txt` 均通过。
+- **锁序趋势（每写者事务内）**：
+  - `Save edit`：`coreCommitMu` → tx → `SELECT * FROM "outbounds" WHERE id = $1 ORDER BY id ASC,"outbounds"."id" LIMIT $2 FOR UPDATE` → 锁内校验/差异 → 必要时 route guard（仅受管实际变化）→ audit/Register 05 最后 → commit → 释放 guard/Publish。
+  - `Save del`：`coreCommitMu` → tx → `SELECT * FROM "outbounds" WHERE tag = $1 ORDER BY id ASC,"outbounds"."id" LIMIT $2 FOR UPDATE` → 锁内绑定/default 重核 → 绑定清理 + `DELETE ... WHERE id=? AND tag=?` → audit/Register 最后 → commit。
+  - `ReplaceServers`：`RunCoreApplyTxWithRequest` 取 `coreCommitMu` → tx → 批量 tag→ID → `SELECT * FROM "outbounds" WHERE id IN ($1,$2) ORDER BY id ASC FOR UPDATE`（全局升序分块）→ 锁内逐项重核/差异/批量绑定 → 必要时 route guard → `UPDATE ... WHERE id=? AND tag=?` → audit/Register 最后 → commit → 释放 guard/Publish。
+  - 旧客户删除：`coreCommitMu` → tx → 客户稳定 ID 升序行锁 → 绑定/姓名分块读取 → 旧路由 tag 候选（排除共享/final 引用）→ `SELECT * FROM "outbounds" WHERE id IN ($1,$2) ORDER BY id ASC FOR UPDATE` → 锁内绑定/旧路由行重核 → 分块删绑定 → `removeClientRoutes`/cleanup → audit/Register 最后 → commit。
+  - 绿灯实测等待者 SQL 均为上述有序 `SELECT ... ORDER BY id ASC ... FOR UPDATE`；holder 为独立 PG 会话 `idle in transaction`，等待者 `wait=Lock/transactionid`、`blockers=[holderPID]`；对照组高/无关行 `NOWAIT` 成功，被持锁低行 `NOWAIT` 仅返回 `SQLSTATE 55P03`。
+- **范围边界（不宣称已验证）**：
+  - 本轮只验证 05 旧写者/客户删除一侧；未修改或联合验证 API Create/Patch/Batch、Import/Reapply、手工 `auth_user` 规则或其他新写者，测试的 holder/关联变更使用直接 DB 事务而非真实 API 入口，不宣称跨 API 集成安全或共同锁协议已完成；跨 API 交替仍需 integration 验证。
+  - `service/client.go` 的 `removeClientRoutes` 最终仍按 tag 删除；本轮通过在删绑定前持旧路由 outbound 行锁并重核 tag/ID，阻止等锁期间已存在候选行被改名/删除后重建的旧快照删除；若某旧路由 tag 初始并不存在、在锁后重核完成至 `removeClientRoutes` 删除之间被另一未受行锁约束的新建路径插入，仍非索引级空洞保护，需后续统一客户路由/新出站写者协议收敛。
+  - SQLite 无行级 `FOR UPDATE`，依赖事务立即写与单写锁；本轮 SQLite 只做正常语义双库回归，不证明 SQLite 并发行等待；PG 锁顺序只在私有 PG17 Unix socket 验证。
+  - 未改 `coreCommitMu` 边界、05 版本状态协议、`lifecycleMu` 非阻塞守卫语义、Import/06B/09/其他协议；未跑固定端口 02A、全包/容量/P99/真实外网或真实 UDP 测试；临时 PG17 用后停止。
+
+---
+
+# 第十三轮补充：旧路由删除收敛到稳定 ID 计划、条件更新 config 与 ReplaceServers 坏 options 防护
+
+## 起点与提交
+
+- 起点：`28e3a5bf5523c950fecf0fe13cc264fa92014f36`（上轮文档收尾）。本轮保留原任务约束，仅额外开放 `service/client.go` 的 `DeleteClients`/`removeClientRoutes` 相关窄段；未合并、未改 API/Import/model/core/其他写者。
+- 本轮提交：
+  - `65b511b3482cdb9f35b045bc4d34f63b450f0a2f` `fix(core-apply): close legacy route deletion gaps and harden replace options`
+  - 本文件所在文档提交。
+- 写区：`service/client.go`（`DeleteClients` 调用改接统一资源清理并移除重复 `removeClientRoutes`）、`service/egress_bindings.go`、`service/outbounds.go`、新增 `service/core_apply_route_outbound_round14_test.go`、`docs/100k-apply.md`。
+
+## 统一删除计划与配置条件更新
+
+- **去掉两套解析**：删除 `legacyClientRouteOutboundTagsTx`、`sameStringSet`、`deleteBindingsForClients` 与 `client.go` 的 `removeClientRoutes`；改为 `planClientRouteRemoval` + `deleteClientResources`，直接复用 `DeleteClients` 已加载的 `names`，不再为姓名重查客户。手工 config 写者路径未改。
+- **只按稳定 ID 删除**：
+  - `planClientRouteRemoval` 一次解析存储 config，按原判定移除简单顶层 `auth_user` 全删除规则（logical/invert/含未删除用户规则保留）；保留规则的 outbound 引用和 `route.final` 通过 `collectOutboundTags` 递归计算（覆盖嵌套规则），先从候选 tag 中排除。
+  - 加载绑定 outbound ID 与**当时已存在**的候选旧路由 outbound ID，去重后经既有 `lockOutboundRowsByIDsTx` 全局升序分块 `ORDER BY id ASC FOR UPDATE`（SQLite 不加锁子句）。
+  - 锁后重核客户绑定集合一致；对每个初始已存在的旧路由候选核对锁内行仍为同一稳定 ID 且 tag 一致，否则 `outbound %q changed during client deletion` 整笔回滚。初始缺失的 tag 不进入删除计划：等锁期间新插入的同 tag 行不会被删除。绑定清理仅包含实际锁住的行 ID，防止重复清理同一出站。
+  - 删除绑定后才写 config：`UPDATE settings SET value=? WHERE id=? AND key='config' AND value=<原值>`，要求 `RowsAffected == 1`，否则 `stored route config changed during client deletion` 整笔回滚，不覆盖并发写入内容。
+  - 旧路由与绑定共用 `cleanupDeletedOutboundIDs`：按去重稳定 ID 分块读取行、一次分组统计剩余绑定、递归读取当前存储 config 引用、跳过 direct/block，然后按 ID 分块删除；不再按 tag 逐个 SELECT/DELETE。`changed` 保持 `removedRule || len(removedBindings)>0` 语义。
+- **锁序**：`ConfigService.Save` 现有客户行锁 → `deleteClientResources` 全局升序出站行锁 → 必要 route guard（`tryAcquireCoreRouteWriteGuard`，提交后释放）→ 05 版本/audit 最后；配置条件更新在出站锁持有期间，无事务内阻塞等待 `lifecycleMu`/`coreCommitMu`。
+
+## ReplaceServers 收敛
+
+- **坏 options 安全拒绝**：新增严格 `outboundStoredOptionsMap`，空字节仍按旧空 options 处理（保留旧空字段语义），但空/纯空白 `null`/数组/字符串/数字/损坏 JSON/尾随内容均返回 `invalid options`，不会生成 nil map 后 panic，也不静默把 `null` 当 `{}`。校验在写入/审计/05 注册前完成，整批无残留。
+- **保留合法行为**：合法 socks/http options 继续用 `json.RawMessage` map 精确处理，既有精度/布尔/嵌套 metadata 与空 `username`/`password` 删除语义保留。
+- **移除 `structuralErr` map**：`ReplaceServers` 只在遍历时记录首个结构错误和其前有效前缀；先按原顺序锁并验证前缀目标（保留先前逐项错误优先级），前缀无非结构错误后再返回首个结构错误，行为与旧逐项顺序一致且无整张 map。
+
+## 新增测试与红绿证据
+
+- `TestDeleteClientsLegacyMissingTagInsertedWhileWaiting`（PG17）：独立事务锁住客户绑定 outbound，真实 `ConfigService.Save clients del` 等待在有序 `SELECT ... outbounds ... FOR UPDATE`；等锁期间独立连接插入被删旧规则目标同 tag 新行；释放后删除成功，客户/绑定/原 outbound/旧规则清理，新行 ID/options 原样保留，审计/版本/pending 推进。
+- `TestDeleteClientsConfigChangeDuringRouteUpdateRolledBack`（PG17）：测试内 GORM `Before(gorm:update)` 回调在设置行更新前暂停（无生产 hook），独立 raw SQL 连接写入并发 config 改动并提交；释放后删除因条件更新 `RowsAffected!=1` 返回 `stored route config changed during client deletion` 整笔回滚，并发 config、客户、绑定、outbound、审计、coreApplyState 均保持。
+- `TestDeleteClientsUnifiedLegacyCleanupBothBackends`（SQLite+PG17）：同一删除集合覆盖正常未绑定旧路由目标、绑定与旧规则重复目标（删除一次）、另一客户已绑定目标（保留且绑定不丢）、嵌套逻辑规则引用目标、route.final、direct/block、无变化的客户/绑定；验证配置仅移简单 alice 规则并保留嵌套/final。
+- `TestReplaceServersRejectsNullAndCorruptStoredOptionsBothBackends`（SQLite+PG17）：真实入口批量中合法目标在前后、坏 options 目标为 `null`/数组/字符串/损坏 JSON/数字，全部安全拒绝且合法目标与坏行、审计、coreApplyState 不变；合法 metadata 与空认证字段删除语义仍通过。
+- 日志（`tmp/05-apply/`，不提交）：
+  - 红灯：`round14-red/round14_red_base.log`（`28e3a5b` 隔离归档仅复制新测试，PG17 实跑 4 个顶层 / 4 个子项失败：初始缺失 tag 被误报/未提交、并发 config 被覆盖、已绑定目标级联丢失 bob 绑定、null options panic）；另有 `round14_red_base.log` 中间原红。
+  - 绿灯：`round14_target_race_dual.log`（SQLite+私有 PG17 UTF8 socket 禁 TCP `-race -v -count=1`：24 个顶层 PASS、21 个子测试 PASS、0 DATA RACE，覆盖本轮 4 项、上轮行锁/替换/删除全部与既有删除/替换契约）；`round14_green_new.log`、`round14_semantic_initial.log` 为中间绿灯；`round14_build.log`、`round14_vet.log`、`round14_gofmt.txt`、`round14_diff_check.txt` 通过。
+- **边界**：本轮仅验证旧客户删除/旧路由清理与 ReplaceServers；未改或联合验证 API/Import 跨写者、06B/09/其他协议；SQLite 仅回归语义，行锁并发证据仅 PG17；未引入生产测试 hook（GORM 暂停回调仅测试内注册并清理）；未跑全包/容量/固定端口/外网。无删除规则时不写 config（不会覆盖并发 config 内容），cleanup 使用当时最新存储 config 引用集合，但未额外对无写 config 情况加 config 行锁；“初始缺失 tag 后插入”路径已验证新行保留，其他并发 config 最末瞬间竞争仍按后续统一协议处理。
+
+---
+
+# 第十三轮收口补充：旧路由精确标签、引用读取错误回滚与锁测试失败隔离
+
+## 起点与提交
+
+- 起点：`7f43209b1df3fdb1ae93b52deacc643826031085`（干净，不合其他 SHA）。写区严格限制为 `service/egress_bindings.go`、`service/outbound_route_lock.go`、`service/core_apply_route_outbound_lock_test.go`、`service/core_apply_route_outbound_round14_test.go`、`docs/100k-apply.md`；未改 `service/outbounds.go` 的 ReplaceServers 请求规范化或其它生产模块。
+- 本轮提交：
+  - `f306e72b42a77e0277fa4a123bc661b4a861a0e5` `fix(core-apply): preserve exact legacy tags and isolate lock test cleanup`
+  - 本文件所在文档提交。
+
+## 精确 legacy tag 与引用错误回滚
+
+- **旧 tag 按原样匹配**：新增 `uniqueExactStrings`（只去重、排序，不 `TrimSpace`、不改变值）并用于 `planClientRouteRemoval` 的候选 tag 与 `loadOutboundsByTagsTx`；旧 `auth_user` 规则引用 `" exit-A "` 时不会把 `"exit-A"` 当候选锁定/删除，旧字面 tag 精确匹配与去重保持原值。`ReplaceServers` 的请求规范化仍在原入口，保持原契约。
+- **引用读取错误不再静默**：`storedConfigReferencedOutboundTags` 两个 JSON 解析错误路径改为返回 `cannot read stored route config` / `cannot read route` 错误，删除清理在无法判断引用时整笔回滚，不再当无引用继续删。
+- **删除兼容壳**：确认无 caller 的旧 `cleanupDeletedClientOutbounds` 兼容壳删除，未改其他生产模块。
+
+## 锁测试共用清理与子进程硬隔离
+
+- **共用清理**：11 处旧 `t.Log("cleanup timed out collecting ...")` 全部移除，统一用 `outboundLockCleanup`：
+  - `finish` 先调用全部释放函数（释放 PG 行锁 holder、关闭 GORM update 回调屏障等），再以 5s 有界计时器等待真实任务 goroutine 的 `done` 通道；
+  - 收齐实际任务后才返回，由 `t.Cleanup` 恢复回调/hook/fixture；若不能有界收齐，在隔离子进程内打印 `CLEANUP TIMEOUT` 并立即 `os.Exit(2)`，不执行任何 `t.Cleanup`（不卸载回调、不还原 hook/LastUpdate、不关库）。
+- **同一 race 二进制子进程硬隔离**：`outboundLockIsolate` 用 `os.Args[0]`（同一 `-race` 测试二进制）启动隔离子进程执行真实测试体（`-test.run=^名称$ -test.v`），父进程 60s `CommandContext` 有界回收并设 5s `WaitDelay`；子进程成功或失败都通过父测试 `t.Log` 保留原始真实子项日志，超时/失败时把原始子进程输出并入失败信息。八项带并发清理的顶层测试均经该隔离执行。
+- **PG 观察有界**：`outboundLockWaitBlockedBy`、`outboundLockActivity`、`tryOutboundRowNowait` 及 `rawCoreApplyState` 等观察查询带 `context.WithTimeout`；`outboundLockWaitResult` 用有界计时器，超时直接失败并保留原测试错误。
+- **失败清理证据**：`TestOutboundLockCleanupFailureIsolation` 启动子进程 `TestOutboundLockCleanupFailureHelperProcess`，用真实 `ConfigService.Save outbounds del` 任务阻塞在外部 PG holder 上（释放钩子被调用但外部锁不释放），同时输出原始场景失败标记；子进程 5s 清理超时后 `os.Exit(2)` 不还原任何 fixture，父进程 30s 有界回收并断言原始错误标记、真实 PG 阻塞日志、释放钩子日志与 `CLEANUP TIMEOUT` 全部保留。非空 helper、不使用 `t.Errorf` 后继续还原。
+
+## 新增/修改测试与证据
+
+- `TestDeleteClientsLegacyExactWhitespaceTagMissingPaddedBothBackends`（SQLite+PG17 真实 `DeleteClients`）：config 规则引用初始缺失的 `" exit-A "`，库中仅有无空格 `"exit-A"`；删除后无空格行 ID/options 原样保留、规则移除、客户删除。
+- `TestDeleteClientsLegacyExactWhitespaceTagDeletesOnlyExactBothBackends`（SQLite+PG17）：同时存在 `" exit-A "` 与 `"exit-A"` 两行；只删精确带空格行，不误删无空格行。
+- `TestDeleteClientsMalformedStoredConfigReferenceRolledBack`（PG17 隔离）：真实 `ClientService.DeleteClients` 在等锁期间存储 config 被独立连接改为损坏 JSON；锁后引用读取返回错误并整笔回滚，不删客户/绑定/outbound，不改 coreApplyState。
+- 原 8 项含 holder/barrier 清理的顶层测试改为隔离子进程执行，原有 PG 锁证据和子项断言不变；`TestDeleteClientsUnifiedLegacyCleanupBothBackends`、`TestReplaceServersRejectsNullAndCorruptStoredOptionsBothBackends` 及既有删除/Replace 契约继续覆盖。
+- 日志（`tmp/05-apply/`，不提交）：
+  - 红灯：`round15-red/round15_red_base.log`（`7f43209` 隔离归档仅复制新测试：精确 tag 双库两项失败于无空格行被删/带空格行未删；malformed config 子进程失败于 `DeleteClients` 返回 nil 并实际删除 outbound）。
+  - 绿灯：`round15_target_race_dual.log`（SQLite+私有 PG17 UTF8 socket 禁 TCP `-race -count=1 -v -shuffle=557`：28 个顶层 PASS、12 个子测试 PASS、0 DATA RACE；含隔离失败清理证据 5.19s）；`round15_target_race_dual_pre_body_rename.log` 保留中间原始运行。
+  - `round15_build.log`、`round15_vet.log`、`round15_gofmt.txt`、`round15_diff_check.txt` 通过。
+- **边界**：只验证本轮受影响删除/标签/清理路径；未改 API/Import/其他生产模块，未跑整包/容量/固定端口/外网；SQLite 仅语义回归，PG 行锁/隔离证据来自私有 PG17（用后停止）；子进程失败路径使用测试内故障夹具模拟外部锁不释放，未改生产 hook。

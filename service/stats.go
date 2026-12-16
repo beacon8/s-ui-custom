@@ -205,6 +205,19 @@ func aggregateOnlineFromStats(batch []model.Stats) *onlines {
 	return online
 }
 
+// publishOnlineResources replaces the legacy GetOnlines traffic tags atomically.
+// The 06B billing cycle calls it only after the current active tracker's cycle
+// has settled and verified; old-instance replays and startup reconciliation do
+// not mutate it. GetOnlines still merges live idle-session users on read.
+func publishOnlineResources(online *onlines) {
+	if online == nil {
+		online = &onlines{}
+	}
+	statsMu.Lock()
+	onlineResources = online
+	statsMu.Unlock()
+}
+
 // upsertStats accumulates one cycle's traffic into the row for its bucket. The
 // ON CONFLICT column list and excluded.traffic expression are valid in both
 // SQLite and PostgreSQL.

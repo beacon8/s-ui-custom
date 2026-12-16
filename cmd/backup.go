@@ -16,6 +16,9 @@ func backupDb(output string, exclude string) error {
 		return errors.New("-output is required (use - for stdout)")
 	}
 	return service.WithDatabaseOperation(func() error {
+		if err := checkOperationIntent(); err != nil {
+			return err
+		}
 		if err := database.InitDB(config.GetDBPath()); err != nil {
 			return err
 		}
