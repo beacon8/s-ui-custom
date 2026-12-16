@@ -3,6 +3,8 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
+import { push } from 'notivue'
+import OutboundReplaceIp from '@/layouts/modals/OutboundReplaceIp.vue'
 import Outbounds from './Outbounds.vue'
 import Data from '@/store/modules/data'
 import { installTransport, ok, type TestTransport } from '@/clients/testTransport'
@@ -89,7 +91,7 @@ const settle = async () => {
   await flushPromises()
 }
 
-const mountPage = async () => {
+const mountPage = async (stubReplace = true) => {
   wrapper = mount(Outbounds, {
     attachTo: document.body,
     global: {
@@ -100,7 +102,8 @@ const mountPage = async () => {
           props: ['id', 'visible', 'data', 'tags'],
           template: '<div class="outbound-modal-stub" :data-id="id" :data-visible="visible" :data-tags="(tags || []).join(\',\')">{{ data }}</div>',
         },
-        OutboundReplaceIp: true,
+        OutboundReplaceIp: stubReplace,
+        ...(stubReplace ? {} : { teleport: true }),
         OutboundBulk: true,
         Stats: true,
         Sessions: true,
@@ -142,6 +145,65 @@ describe('Outbounds.vue real server page wiring', () => {
     // Selection survives moving to page 2 (selected tag is not on this page).
     expect(wrapper!.text()).toContain('(1)')
     expect(transport.find('POST', 'api/outbounds/selection')).toHaveLength(0)
+  })
+
+  it('requests a replacement summary and refreshes the current page after a confirmed save with a warning', async () => {
+    let loseReply = true
+    transport.setHandler((req) => {
+      if (req.url === 'api/outbounds/page') {
+        pageCalls.push(req.params)
+        return ok(pageResponse(req.params.page === 2 ? page2Rows : [row(1)], { total: 25 }))
+      }
+      if (req.url === 'api/outbounds/onlines') return ok({ online: [11] })
+      if (req.url === 'api/replaceOutbounds') {
+        if (loseReply) return { networkError: true, data: null }
+        return ok({ saved: 2, applied: false, warning: 'apply pending' })
+      }
+      return ok({})
+    })
+    await mountPage(false)
+    await wrapper!.get('tr[data-row-key="out-1"] input[type="checkbox"]').setValue(true)
+    await wrapper!.get('.ant-pagination-item-2').trigger('click')
+    await settle()
+    await wrapper!.get('tr[data-row-key="out-11"] input[type="checkbox"]').setValue(true)
+    await settle()
+    const replace = () => wrapper!.findAll('button').find(b => b.text().includes(i18n.global.t('outboundReplace.button')) && !b.text().includes('outbounds'))!
+    await replace().trigger('click')
+    await settle()
+    const modal = wrapper!.getComponent(OutboundReplaceIp)
+    await modal.get('textarea').setValue('192.0.2.21:1080:user:secret\n192.0.2.22:2080')
+    await settle()
+    const confirm = () => modal.findAll('button').find(b => b.text() === i18n.global.t('outboundReplace.confirm', { count: 2 }))!
+    transport.reset()
+    vi.mocked(push.error).mockClear()
+
+    await confirm().trigger('click')
+    await settle()
+    expect(transport.requests.map(req => req.url)).toEqual(['api/replaceOutbounds'])
+    expect(transport.requests[0].data).toEqual({
+      response: 'summary',
+      items: [
+        { tag: 'out-1', server: '192.0.2.21', server_port: 1080, username: 'user', password: 'secret' },
+        { tag: 'out-11', server: '192.0.2.22', server_port: 2080, username: '', password: '' },
+      ],
+    })
+    expect(modal.props('visible')).toBe(true)
+    expect(replace().text()).toContain('(2)')
+
+    loseReply = false
+    transport.reset()
+    await confirm().trigger('click')
+    await settle()
+    expect(transport.requests.map(req => `${req.method} ${req.url}`)).toEqual([
+      'POST api/replaceOutbounds',
+      'GET api/outbounds/page',
+      'POST api/outbounds/onlines',
+    ])
+    expect(pageCalls.at(-1)?.page).toBe(2)
+    expect(transport.find('POST', 'api/outbounds/onlines')[0].data).toEqual({ ids: [11, 12] })
+    expect(push.error).toHaveBeenCalledWith({ title: i18n.global.t('outboundReplace.savedNotAppliedTitle'), message: 'apply pending' })
+    expect(modal.props('visible')).toBe(false)
+    expect(replace().attributes('disabled')).toBeDefined()
   })
 
   it('keeps same-name rebuilt rows from inheriting an old selection', async () => {

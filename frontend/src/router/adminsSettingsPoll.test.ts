@@ -187,15 +187,15 @@ describe('router bounded polling for admins and settings routes', () => {
     expect(transport.find('GET', 'api/load')).toHaveLength(0)
   })
 
-  it('keeps the polling round after a settings save on bounded bootstrap', async () => {
-    let saved = false
+  it('requests only settings on save and keeps bounded polling after a lost reply and a manual retry', async () => {
+    let loseReply = true
     transport.setHandler((req) => {
       if (req.url === 'api/clients/bootstrap') return bootstrapReply(false)
       if (req.url === 'api/status') return ok({ sbd: { running: true, maintenance: false } })
       if (req.method === 'GET' && req.url === 'api/settings') return ok(panelSettings)
       if (req.method === 'POST' && req.url === 'api/save') {
-        saved = true
-        return ok({ settings: { ...panelSettings, webListen: '0.0.0.0' } })
+        if (loseReply) return { networkError: true, data: null }
+        return ok({ settings: { ...panelSettings, webListen: '0.0.0.0', subRemarkPrefix: 'false' } })
       }
       return ok({})
     })
@@ -223,18 +223,38 @@ describe('router bounded polling for admins and settings routes', () => {
     const wrapper = view.getComponent(Settings)
     const vm = wrapper.vm as unknown as { settings: Record<string, string> }
     vm.settings.webListen = '0.0.0.0'
+    vm.settings.subRemarkPrefix = 'false'
     await flushPromises()
-    const saveButton = wrapper.findAll('button').find(item => item.text().trim() === i18n.global.t('actions.save'))!
-    expect(saveButton.attributes('disabled')).toBeUndefined()
-    await saveButton.trigger('click')
+    const saveButton = () => wrapper.findAll('button').find(item => item.text().trim() === i18n.global.t('actions.save'))!
+    expect(saveButton().attributes('disabled')).toBeUndefined()
+    await saveButton().trigger('click')
     await flushPromises()
-    expect(saved).toBe(true)
-    expect(transport.find('POST', 'api/save')).toHaveLength(1)
-    expect(transport.find('GET', 'api/load')).toHaveLength(0)
+    const requests = transport.find('POST', 'api/save')
+    expect(requests).toHaveLength(1)
+    const form = new URLSearchParams(String(requests[0].data))
+    expect(form.get('response')).toBe('settings')
+    expect(form.get('object')).toBe('settings')
+    expect(form.get('action')).toBe('set')
+    expect(JSON.parse(form.get('data')!).subRemarkPrefix).toBe('false')
+    expect(saveButton().attributes('disabled')).toBeUndefined()
 
     await vi.advanceTimersByTimeAsync(10000)
     await flushPromises()
+    expect(transport.find('POST', 'api/save')).toHaveLength(1)
     expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(2)
+    expect(transport.find('GET', 'api/load')).toHaveLength(0)
+
+    loseReply = false
+    await saveButton().trigger('click')
+    await flushPromises()
+    expect(transport.find('POST', 'api/save')).toHaveLength(2)
+    expect(saveButton().attributes('disabled')).toBeDefined()
+
+    await vi.advanceTimersByTimeAsync(10000)
+    await flushPromises()
+    expect(transport.find('POST', 'api/save')).toHaveLength(2)
+    expect(transport.find('GET', 'api/settings')).toHaveLength(1)
+    expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(3)
     expect(transport.find('GET', 'api/load')).toHaveLength(0)
     expect(transport.find('GET', 'api/onlines')).toHaveLength(0)
     await router.push('/outbounds')

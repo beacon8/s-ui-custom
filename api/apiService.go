@@ -438,9 +438,7 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 	act := c.Request.FormValue("action")
 	data := c.Request.FormValue("data")
 	initUsers := c.Request.FormValue("initUsers")
-	// The outbound page may explicitly opt into a small acknowledgement that
-	// only confirms the database save. Legacy requests (empty response) keep
-	// the full partial-data response contract unchanged.
+	// Opt-in response modes leave the default partial-data contract intact.
 	response := c.Request.FormValue("response")
 	switch response {
 	case "":
@@ -455,6 +453,11 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 		}
 		if initUsers != "" {
 			jsonMsg(c, "save", common.NewError("initUsers is not supported with saved response"))
+			return
+		}
+	case "settings":
+		if obj != "settings" || act != "set" || initUsers != "" {
+			jsonMsg(c, "save", common.NewError("settings response requires object=settings, action=set and no initUsers"))
 			return
 		}
 	default:
@@ -472,6 +475,9 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 		jsonObj(c, map[string]bool{"saved": true}, nil)
 		return
 	}
+	if response == "settings" {
+		objs = []string{"settings"}
+	}
 	err = a.LoadPartialData(c, objs)
 	if err != nil {
 		jsonMsg(c, obj, err)
@@ -483,7 +489,8 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 // because the database transaction has already committed.
 func (a *ApiService) ReplaceOutbounds(c *gin.Context) {
 	var req struct {
-		Items []service.ReplaceOutboundItem `json:"items"`
+		Items    []service.ReplaceOutboundItem `json:"items"`
+		Response json.RawMessage               `json:"response"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
 	decoder.DisallowUnknownFields()
@@ -495,7 +502,18 @@ func (a *ApiService) ReplaceOutbounds(c *gin.Context) {
 		jsonMsg(c, "replaceOutbounds", common.NewError("the body must contain exactly one JSON object"))
 		return
 	}
-	result, err := a.OutboundService.ReplaceServers(req.Items)
+	var result any
+	var err error
+	if len(req.Response) == 0 {
+		result, err = a.OutboundService.ReplaceServers(req.Items)
+	} else {
+		var response string
+		if json.Unmarshal(req.Response, &response) != nil || response != "summary" {
+			jsonMsg(c, "replaceOutbounds", common.NewError("unsupported response mode"))
+			return
+		}
+		result, err = a.OutboundService.ReplaceServersSummary(req.Items)
+	}
 	if err != nil {
 		jsonMsg(c, "replaceOutbounds", err)
 		return

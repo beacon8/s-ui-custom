@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/alireza0/s-ui/database"
@@ -77,4 +78,85 @@ func TestReplaceOutboundsAPI(t *testing.T) {
 	if stored.Type != "http" || stored.Tag != "http-b" {
 		t.Fatalf("identity changed: %+v", stored)
 	}
+}
+
+func TestReplaceOutboundsSummaryResponseBothBackends(t *testing.T) {
+	clientResourceForEachBackend(t, func(t *testing.T) {
+		srv, token, _ := clientResourceServer(t)
+		panel := loginClientResource(t, srv)
+		db := database.GetDB()
+		for _, row := range []model.Outbound{
+			{Type: "socks", Tag: "selected", Options: json.RawMessage(`{"server":"192.0.2.10","server_port":1080,"version":"5"}`)},
+			{Type: "http", Tag: "untouched", Options: json.RawMessage(`{"server":"192.0.2.11","server_port":8080,"password":"unrelated-replace-secret"}`)},
+		} {
+			if err := db.Create(&row).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		rec := &outboundSaveSQLLogger{}
+		previousLogger := db.Logger
+		db.Logger = rec
+		t.Cleanup(func() { db.Logger = previousLogger })
+		for _, auth := range []struct {
+			name   string
+			path   string
+			client *http.Client
+			token  string
+		}{
+			{"cookie", "/api", panel, ""},
+			{"token", "/apiv2", srv.Client(), token},
+		} {
+			t.Run(auth.name, func(t *testing.T) {
+				post := func(body string) (int, Msg, []byte) {
+					t.Helper()
+					status, _, msg, raw := iv6Req(t, auth.client, http.MethodPost, srv.URL+auth.path+"/replaceOutbounds", auth.token, "", body, auth.token == "")
+					return status, msg, raw
+				}
+				server := "192.0.2.25"
+				if auth.token != "" {
+					server = "192.0.2.26"
+				}
+				item := `{"tag":"selected","server":"` + server + `","server_port":2080,"username":"replace-user","password":"selected-replace-secret"}`
+				for _, mode := range []string{`"unknown"`, `""`, `null`, `false`} {
+					rec.reset()
+					_, msg, _ := post(`{"items":[` + item + `],"response":` + mode + `}`)
+					if msg.Success || strings.TrimSpace(msg.Msg) != "replaceOutbounds: unsupported response mode" || len(rec.all()) != 0 {
+						t.Fatalf("invalid mode %s returned success=%v msg=%q after %d SQL statements", mode, msg.Success, msg.Msg, len(rec.all()))
+					}
+				}
+
+				rec.reset()
+				status, msg, raw := post(`{"items":[` + item + `],"response":"summary"}`)
+				obj, ok := msg.Obj.(map[string]any)
+				if status != http.StatusOK || !msg.Success || !ok || len(obj) != 3 || obj["saved"] != float64(1) || obj["applied"] != false || obj["warning"] != "configuration saved, but the core is not available" {
+					t.Fatalf("unexpected compact result status=%d success=%v keys=%d", status, msg.Success, len(obj))
+				}
+				if rec.fullOutboundRead() {
+					t.Fatal("compact replacement read the entire outbound table")
+				}
+				for _, word := range []string{`"outbounds"`, "192.0.2.", "replace-secret", "replace-user", "selected", "untouched"} {
+					if strings.Contains(string(raw), word) {
+						t.Fatalf("compact replacement response leaked %q", word)
+					}
+				}
+				var stored model.Outbound
+				if err := db.Where("tag = ?", "selected").Take(&stored).Error; err != nil {
+					t.Fatal(err)
+				}
+				var options map[string]any
+				if err := json.Unmarshal(stored.Options, &options); err != nil {
+					t.Fatal(err)
+				}
+				if options["server"] != server || options["server_port"] != float64(2080) || options["version"] != "5" || options["password"] != "selected-replace-secret" {
+					t.Fatal("compact response did not persist the requested change in place")
+				}
+
+				rec.reset()
+				status, msg, raw = post(`{"items":[` + item + `]}`)
+				if status != http.StatusOK || !msg.Success || !rec.fullOutboundRead() || !strings.Contains(string(raw), `"outbounds"`) || !strings.Contains(string(raw), "unrelated-replace-secret") {
+					t.Fatal("legacy replacement lost its full-list response")
+				}
+			})
+		}
+	})
 }
