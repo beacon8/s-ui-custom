@@ -6,6 +6,13 @@
     :in-tags="inTags"
     :tls-configs="tlsConfigs"
     @close="closeModal"
+    @saved="loadPage"
+  />
+  <InboundMembers
+    :inbound="memberInbound"
+    :paused="hidden"
+    :maintenance="data.maintenance"
+    @close="memberInbound = null"
   />
   <Stats
     v-model="stats.visible"
@@ -23,7 +30,7 @@
   />
   <ListToolbar
     v-model="search"
-    :count="`${filteredInbounds.length} / ${inbounds.length}`"
+    :count="`${total} / ${totalAll}`"
   >
     <template #filters>
       <a-select
@@ -38,6 +45,12 @@
         :options="stateOptions"
         style="width: 130px;"
       />
+      <a-select
+        v-model:value="order"
+        :options="orderOptions"
+        :aria-label="$t('in.listOrder')"
+        style="width: 150px;"
+      />
     </template>
     <template #actions>
       <a-button
@@ -48,10 +61,15 @@
       </a-button>
     </template>
   </ListToolbar>
+  <a-alert v-if="loadError" type="error" show-icon :message="loadError">
+    <template #action>
+      <a-button size="small" @click="loadPage">{{ $t('ui.dbAdmin.refresh') }}</a-button>
+    </template>
+  </a-alert>
   <a-table
-    :data-source="filteredInbounds"
+    :data-source="items"
     :columns="columns"
-    :pagination="pagination"
+    :pagination="{ ...pagination, total }"
     :loading="loading"
     row-key="id"
     size="middle"
@@ -60,7 +78,7 @@
     @change="onTableChange"
   >
     <template #emptyText>
-      <a-empty :description="$t('ui.noDataHint')">
+      <a-empty v-if="!loadError" :description="$t('ui.noDataHint')">
         <a-button
           type="primary"
           @click="showModal(0)"
@@ -92,7 +110,7 @@
         </a-space>
       </template>
       <template v-else-if="column.key === 'tls'">
-        <a-tag :color="record.tls_id > 0 ? 'green' : 'default'">
+        <a-tag :color="record.tls_id > 0 ? 'green' : 'default'" :title="record.tlsName">
           {{ record.tls_id > 0 ? $t('enable') : $t('disable') }}
         </a-tag>
       </template>
@@ -113,27 +131,20 @@
         </a-tag>
       </template>
       <template v-else-if="column.key === 'users'">
-        <a-tooltip
-          v-if="record.users && record.users.length > 0"
-          placement="bottom"
+        <a-button
+          v-if="record.userCount > 0"
+          type="link"
+          size="small"
+          :aria-label="`${$t('pages.clients')} · ${record.tag}`"
+          @click="memberInbound = { id: record.id, tag: record.tag }"
         >
-          <template #title>
-            <div dir="ltr">
-              <div
-                v-for="u in record.users"
-                :key="u"
-              >
-                {{ u }}
-              </div>
-            </div>
-          </template>
-          <span>{{ record.users.length }}</span>
-        </a-tooltip>
-        <span v-else>{{ record.users?.length ?? '-' }}</span>
+          {{ record.userCount }}
+        </a-button>
+        <span v-else>{{ record.userCount ?? '-' }}</span>
       </template>
       <template v-else-if="column.key === 'online'">
         <a-tooltip
-          v-if="onlines.includes(record.tag)"
+          v-if="record.online && !data.maintenance"
           :title="$t('sessions.title')"
         >
           <a-tag
@@ -194,7 +205,7 @@
             </a-button>
           </a-tooltip>
           <a-tooltip
-            v-if="Data().enableTraffic"
+            v-if="data.enableTraffic"
             :title="$t('stats.graphTitle')"
           >
             <a-button
@@ -219,14 +230,17 @@ import Data from '@/store/modules/data'
 import InboundVue from '@/layouts/modals/Inbound.vue'
 import Stats from '@/layouts/modals/Stats.vue'
 import Sessions from '@/layouts/modals/Sessions.vue'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { i18n } from '@/locales'
-import { createInbound, Inbound } from '@/types/inbounds'
+import { createInbound } from '@/types/inbounds'
 import { proxyProtocolMode } from '@/utils/proxyProtocol'
 import { tls } from '@/types/tls'
 import RandomUtil from '@/plugins/randomUtil'
 import ListToolbar from '@/components/ListToolbar.vue'
-import { useListLoading } from '@/composables/useListLoading'
+import InboundMembers from '@/inbounds/InboundMembers.vue'
+import { readInboundPage, type InboundListRow } from '@/inbounds/api'
+
+const data = Data()
 
 const columns = computed(() => [
   { title: i18n.global.t('enable'), key: 'enable', width: 70 },
@@ -241,32 +255,34 @@ const columns = computed(() => [
   { title: i18n.global.t('actions.operations'), key: 'actions', width: 170 },
 ])
 
-const inbounds = computed((): Inbound[] => {
-  return <Inbound[]> Data().inbounds
-})
+const tlsConfigs = computed((): tls[] => data.tlsConfigs)
 
-const tlsConfigs = computed((): tls[] => {
-  return Data().tlsConfigs
-})
+// The editor validates detours and names against the legacy global inventory.
+// Page rows are display data and must not replace any of these options.
+const inTags = computed((): string[] => [
+  ...(data.inbounds?.map(i => i.tag) ?? []),
+  ...(data.endpoints?.filter(e => e.listen_port > 0).map(e => e.tag) ?? []),
+])
 
-const inTags = computed((): string[] => {
-  return [...(inbounds.value?.map(i => i.tag) ?? []), ...(Data().endpoints?.filter(e => e.listen_port > 0).map(e => e.tag) ?? [])]
-})
-
-const onlines = computed(() => {
-  return Data().onlines.inbound?? []
-})
-
-const loading = useListLoading(() => inbounds.value)
-
+const items = ref<InboundListRow[]>([])
+const total = ref(0)
+const totalAll = ref(0)
+const types = ref<string[]>([])
+const loading = ref(false)
+const loadError = ref('')
+const memberInbound = ref<Pick<InboundListRow, 'id' | 'tag'> | null>(null)
 const search = ref('')
-const typeFilter = ref<string | undefined>()
+const typeFilter = ref<string>()
 const stateFilter = ref<'all' | 'on' | 'off'>('all')
+const order = ref<'asc' | 'desc'>('asc')
+const isHidden = () => document.hidden || document.visibilityState === 'hidden'
+const hidden = ref(isHidden())
+let pending: AbortController | undefined
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+let pollTimer: ReturnType<typeof setInterval> | undefined
+let alive = true
 
-const typeOptions = computed(() => {
-  const types = [...new Set(inbounds.value.map(i => i.type))].sort()
-  return types.map(t => ({ label: t, value: t }))
-})
+const typeOptions = computed(() => types.value.map(t => ({ label: t, value: t })))
 
 const stateOptions = computed(() => [
   { label: i18n.global.t('ui.allStates'), value: 'all' },
@@ -274,17 +290,10 @@ const stateOptions = computed(() => [
   { label: i18n.global.t('ui.disabled'), value: 'off' },
 ])
 
-const filteredInbounds = computed(() => {
-  const q = search.value.trim().toLowerCase()
-  return inbounds.value.filter(i => {
-    if (typeFilter.value && i.type !== typeFilter.value) return false
-    const on = i.enable !== false
-    if (stateFilter.value === 'on' && !on) return false
-    if (stateFilter.value === 'off' && on) return false
-    if (!q) return true
-    return i.tag.toLowerCase().includes(q) || i.type.toLowerCase().includes(q) || (i.listen ?? '').toLowerCase().includes(q)
-  })
-})
+const orderOptions = computed(() => [
+  { label: i18n.global.t('in.listOrderAscending'), value: 'asc' },
+  { label: i18n.global.t('in.listOrderDescending'), value: 'desc' },
+])
 
 const pagination = reactive({
   current: 1,
@@ -294,12 +303,116 @@ const pagination = reactive({
   showTotal: (total: number) => `${total}`,
 })
 
-const onTableChange = (p: { current?: number, pageSize?: number }) => {
-  pagination.current = p.current ?? 1
-  pagination.pageSize = p.pageSize ?? pagination.pageSize
+function abortRead() {
+  pending?.abort()
+  pending = undefined
+  loading.value = false
 }
 
-watch([search, typeFilter, stateFilter], () => { pagination.current = 1 })
+function stopSearch() {
+  clearTimeout(searchTimer)
+  searchTimer = undefined
+}
+
+async function loadPage() {
+  stopSearch()
+  abortRead()
+  if (!alive || hidden.value || isHidden()) return
+  const read = new AbortController()
+  pending = read
+  loading.value = true
+  loadError.value = ''
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const msg = await readInboundPage({
+        page: pagination.current,
+        limit: pagination.pageSize,
+        q: search.value.trim() || undefined,
+        type: typeFilter.value,
+        state: stateFilter.value,
+        order: order.value,
+      }, read.signal)
+      if (read.signal.aborted || isHidden()) return
+      const result = msg.obj
+      if (!msg.success || !Array.isArray(result?.items) || !Array.isArray(result.types) ||
+          !Number.isSafeInteger(result.total) || !Number.isSafeInteger(result.totalAll)) {
+        loadError.value = msg.msg || i18n.global.t('failed')
+        return
+      }
+      total.value = result.total
+      totalAll.value = result.totalAll
+      types.value = result.types
+      const lastPage = Math.max(1, Math.ceil(total.value / pagination.pageSize))
+      if (pagination.current > lastPage) {
+        items.value = []
+        pagination.current = lastPage
+        if (total.value > 0) continue
+      }
+      items.value = result.items
+      return
+    }
+    loadError.value = i18n.global.t('failed')
+  } finally {
+    if (pending === read) {
+      pending = undefined
+      loading.value = false
+    }
+  }
+}
+
+const onTableChange = (p: { current?: number, pageSize?: number }) => {
+  const limit = p.pageSize ?? pagination.pageSize
+  if (![10, 20, 50].includes(limit)) return
+  const page = limit === pagination.pageSize ? p.current ?? 1 : 1
+  if (pagination.current === page && pagination.pageSize === limit) return
+  pagination.current = page
+  pagination.pageSize = limit
+  memberInbound.value = null
+  items.value = []
+  void loadPage()
+}
+
+watch([search, typeFilter, stateFilter, order], ([q], [previousQ]) => {
+  abortRead()
+  stopSearch()
+  pagination.current = 1
+  memberInbound.value = null
+  items.value = []
+  total.value = 0
+  loadError.value = ''
+  if (q !== previousQ) searchTimer = setTimeout(() => { void loadPage() }, 200)
+  else void loadPage()
+}, { flush: 'sync' })
+
+watch(() => data.maintenance, () => {
+  items.value = items.value.map(item => ({ ...item, online: false }))
+  void loadPage()
+}, { flush: 'sync' })
+
+function onVisibilityChange() {
+  hidden.value = isHidden()
+  if (hidden.value) {
+    stopSearch()
+    abortRead()
+    return
+  }
+  void loadPage()
+}
+
+onMounted(() => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  onVisibilityChange()
+  pollTimer = setInterval(() => {
+    if (!pending && searchTimer === undefined && !hidden.value) void loadPage()
+  }, 10000)
+})
+onBeforeUnmount(() => {
+  alive = false
+  abortRead()
+  stopSearch()
+  clearInterval(pollTimer)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
 
 const modal = ref({
   visible: false,
@@ -314,11 +427,13 @@ const closeModal = () => {
   modal.value.visible = false
 }
 
-const rowClassName = (record: Inbound) => record.enable === false ? 'inbound-disabled' : ''
+const rowClassName = (record: InboundListRow) => record.enable === false ? 'inbound-disabled' : ''
 
-const proxyMode = (item: Inbound) => proxyProtocolMode(item.proxyProtocol)
+const proxyMode = (item: InboundListRow) => proxyProtocolMode(item.proxyProtocol && {
+  enabled: false, trustedCidrs: [], headerTimeout: 0, ...item.proxyProtocol,
+})
 
-const proxyProtocolLabel = (item: Inbound) => {
+const proxyProtocolLabel = (item: InboundListRow) => {
   switch (proxyMode(item)) {
     case 'auto':
       return i18n.global.t('in.proxyProtocolModeAuto')
@@ -329,45 +444,54 @@ const proxyProtocolLabel = (item: Inbound) => {
   }
 }
 
-const proxyProtocolHint = (item: Inbound) => {
+const proxyProtocolHint = (item: InboundListRow) => {
   const trusted = item.proxyProtocol?.trustedCidrs ?? []
   return trusted.length > 0 ? trusted.join(', ') : i18n.global.t('in.proxyProtocolEmpty')
 }
 
 const delInbound = async (id: number) => {
-  const tag = inbounds.value.find(i => i.id == id)?.tag
-  if (!tag) return
-
-  await Data().save("inbounds", "del", tag)
+  const tag = items.value.find(item => item.id === id)?.tag
+  if (!tag || !await data.save('inbounds', 'del', tag)) return
+  if (memberInbound.value?.id === id) memberInbound.value = null
+  await loadPage()
 }
 
 const toggling = ref<Record<number, boolean>>({})
 
-const toggleEnable = async (item: Inbound, val: boolean) => {
-  if ((item.enable !== false) === val) return
-  toggling.value = { ...toggling.value, [item.id]: true }
-  const full = (await Data().loadInbounds([item.id]))[0]
-  if (full?.id) {
-    full.enable = val
-    await Data().save("inbounds", "edit", full)
+const toggleEnable = async (item: InboundListRow, enable: boolean) => {
+  const id = item.id
+  if (item.enable === enable || toggling.value[id]) return
+  toggling.value[id] = true
+  try {
+    const full = (await data.loadInbounds([id])).find(inbound => inbound.id === id)
+    if (!alive || !full) return
+    if (await data.save('inbounds', 'edit', { ...full, enable })) await loadPage()
+  } finally {
+    delete toggling.value[id]
   }
-  toggling.value = { ...toggling.value, [item.id]: false }
 }
 
-let cloneLoading = ref(false)
+const cloneLoading = ref(false)
 
 const clone = async (id: number) => {
+  if (cloneLoading.value) return
   cloneLoading.value = true
-  const inboundArray = await Data().loadInbounds([id])
-  const inbound = inboundArray[0]
-  let newTag = inbound.type + "-" + RandomUtil.randomSeq(3)
-  const newInbound = createInbound(inbound.type, { ...inbound,
-    id: 0,
-    tag: newTag,
-    listen_port: RandomUtil.randomIntRange(10000, 60000),
-  })
-  await Data().save("inbounds", "new", newInbound)
-  cloneLoading.value = false
+  try {
+    const inbound = (await data.loadInbounds([id])).find(inbound => inbound.id === id)
+    if (!alive || !inbound) return
+    const tags = new Set(data.inbounds?.map(item => item.tag))
+    let tag = `${inbound.type}-${RandomUtil.randomSeq(3)}`
+    while (tags.has(tag)) tag += '-copy'
+    const copy = createInbound(inbound.type, {
+      ...inbound,
+      id: 0,
+      tag,
+      listen_port: RandomUtil.randomIntRange(10000, 60000),
+    })
+    if (await data.save('inbounds', 'new', copy)) await loadPage()
+  } finally {
+    cloneLoading.value = false
+  }
 }
 
 const stats = ref({

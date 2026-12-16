@@ -935,6 +935,9 @@ export default {
     },
   },
   in: {
+    listOrder: "入站排序",
+    listOrderAscending: "入站 ID 升序",
+    listOrderDescending: "入站 ID 降序",
     proxyProtocol: "PROXY protocol",
     proxyProtocolEnable: "接受可信中转的 PROXY 头",
     proxyProtocolTrusted: "可信中转 CIDR",

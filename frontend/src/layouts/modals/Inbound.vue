@@ -31,8 +31,13 @@
       active
       :paragraph="{ rows: 6 }"
     />
+    <a-alert v-if="detailFailed" type="error" show-icon :message="$t('failed')">
+      <template #action>
+        <a-button size="small" @click="loadData(id)">{{ $t('ui.dbAdmin.refresh') }}</a-button>
+      </template>
+    </a-alert>
     <div
-      v-show="!loading"
+      v-show="!loading && !detailFailed"
       style="max-height: 70vh; overflow-y: auto; padding-right: 4px;"
     >
       <a-form layout="vertical">
@@ -393,12 +398,14 @@ export default {
     inTags: { type: Array as PropType<string[]>, default: () => [] },
     tlsConfigs: { type: Array as PropType<tls[]>, default: () => [] },
   },
-  emits: ['close'],
+  emits: ['close', 'saved'],
   data() {
     return {
       inbound: createInbound("direct",{ id:0, "tag": "" }),
       title: "add",
       loading: false,
+      detailSeq: 0,
+      detailFailed: false,
       relaySaving: false,
       initialSnapshot: '',
       side: "s",
@@ -489,7 +496,7 @@ export default {
       return this.initialSnapshot !== '' && this.initialSnapshot !== JSON.stringify(this.inbound)
     },
     validate() {
-      if (this.inbound == undefined) return false
+      if (this.inbound == undefined || this.detailFailed) return false
       if (this.inbound.tag == "") return false
       if (this.inbound.listen_port > 65535 || this.inbound.listen_port < 1) return false
       if (this.OnlyTLS.includes(this.inbound.type) && this.inbound.tls_id == 0) return false
@@ -531,28 +538,44 @@ export default {
       if (newValue) {
         this.loading = true
         this.updateData(this.id)
+      } else {
+        this.detailSeq++
       }
     },
   },
+  beforeUnmount() {
+    this.detailSeq++
+  },
   methods: {
     async loadData(id: number) {
+      const seq = ++this.detailSeq
       this.loading = true
-      const inboundArray = await Data().loadInbounds([id])
-      this.inbound = inboundArray[0]
-      this.inbound.addrs = (this.inbound.addrs ?? []).map((addr, index) => ({
-        ...addr,
-        remark: String(addr.remark ?? '').trim().replace(/^-/, '') || `${i18n.global.t('in.lineName')} ${index + 1}`,
-      }))
-      if (this.HasInData.includes(this.inbound.type) && this.inbound.out_json == null) {
-        this.inbound.out_json = {}
+      this.detailFailed = false
+      try {
+        const rows = await Data().loadInbounds([id])
+        if (seq !== this.detailSeq || !this.visible) return
+        const inbound = rows.find(row => row.id === id)
+        if (!inbound) {
+          this.detailFailed = true
+          return
+        }
+        this.inbound = inbound
+        this.inbound.addrs = (this.inbound.addrs ?? []).map((addr, index) => ({
+          ...addr,
+          remark: String(addr.remark ?? '').trim().replace(/^-/, '') || `${i18n.global.t('in.lineName')} ${index + 1}`,
+        }))
+        if (this.HasInData.includes(this.inbound.type) && this.inbound.out_json == null) {
+          this.inbound.out_json = {}
+        }
+        // Normalize legacy enabled-only rows for display. This does not rewrite
+        // the database until the admin saves the form.
+        if (this.inbound.proxyProtocol) {
+          this.inbound.proxyProtocol = proxyProtocolDefaults(this.inbound.proxyProtocol)
+        }
+        this.initialSnapshot = JSON.stringify(this.inbound)
+      } finally {
+        if (seq === this.detailSeq) this.loading = false
       }
-      // Normalize legacy enabled-only rows for display. This does not rewrite
-      // the database until the admin saves the form.
-      if (this.inbound.proxyProtocol) {
-        this.inbound.proxyProtocol = proxyProtocolDefaults(this.inbound.proxyProtocol)
-      }
-      this.loading = false
-      this.initialSnapshot = JSON.stringify(this.inbound)
     },
     updateData(id: number) {
       if (id > 0) {
@@ -560,6 +583,8 @@ export default {
         this.title = "edit"
       }
       else {
+        this.detailSeq++
+        this.detailFailed = false
         const port = RandomUtil.randomIntRange(10000, 60000)
         this.inbound = createInbound("direct",{ id: 0, tag: "direct-"+port ,listen: "::", listen_port: port })
         if (this.HasInData.includes(this.inbound.type)){
@@ -697,7 +722,8 @@ export default {
       this.$emit('close')
     },
     async saveChanges() {
-      if (!this.$props.visible) return
+      if (!this.$props.visible || this.loading || this.detailFailed) return
+      const seq = this.detailSeq
       // check duplicate tag
       const isDuplicatedTag = Data().checkTag("inbound", this.inbound.id, this.inbound.tag)
       if (isDuplicatedTag) return
@@ -720,6 +746,8 @@ export default {
         }
       }
       const success = await Data().save("inbounds", this.$props.id == 0 ? "new" : "edit", this.inbound, clientIds)
+      if (success) this.$emit('saved')
+      if (seq !== this.detailSeq) return
       if (success) this.forceClose()
       this.loading = false
     },

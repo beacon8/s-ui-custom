@@ -935,6 +935,9 @@ export default {
     },
   },
   in: {
+    listOrder: "Inbound order",
+    listOrderAscending: "Inbound ID ascending",
+    listOrderDescending: "Inbound ID descending",
     proxyProtocol: "PROXY protocol",
     proxyProtocolEnable: "Accept PROXY headers from trusted relays",
     proxyProtocolTrusted: "Trusted relay CIDRs",
