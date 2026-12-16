@@ -440,6 +440,23 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 	initUsers := c.Request.FormValue("initUsers")
 	// Opt-in response modes leave the default partial-data contract intact.
 	response := c.Request.FormValue("response")
+	var selection *service.InboundClientSelection
+	if values, present := c.Request.Form["clientSelection"]; present {
+		mixed := false
+		for _, legacy := range c.Request.Form["initUsers"] {
+			mixed = mixed || legacy != ""
+		}
+		if obj != "inbounds" || act != "new" || len(values) != 1 || mixed {
+			jsonMsg(c, "save", common.NewError("clientSelection is only available for inbound creation without initUsers"))
+			return
+		}
+		var err error
+		selection, err = decodeInboundClientSelection(values[0])
+		if err != nil {
+			jsonMsg(c, "save", err)
+			return
+		}
+	}
 	switch response {
 	case "":
 	case "saved":
@@ -460,6 +477,11 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 			jsonMsg(c, "save", common.NewError("settings response requires object=settings, action=set and no initUsers"))
 			return
 		}
+	case "inboundSaved":
+		if obj != "inbounds" || (act != "new" && act != "edit" && act != "del") {
+			jsonMsg(c, "save", common.NewError("inboundSaved response requires an inbound create, edit or delete"))
+			return
+		}
 	case "tlsSaved":
 		if obj != "tls" || (act != "new" && act != "edit" && act != "del") || initUsers != "" {
 			jsonMsg(c, "save", common.NewError("tlsSaved response requires a TLS create, edit or delete without initUsers"))
@@ -469,7 +491,18 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 		jsonMsg(c, "save", common.NewError("unsupported response mode"))
 		return
 	}
-	objs, err := a.ConfigService.Save(obj, act, json.RawMessage(data), initUsers, loginUser, hostname)
+	var objs []string
+	var err error
+	if selection != nil || response == "inboundSaved" {
+		var apply service.ConfigSectionApply
+		objs, apply, err = a.ConfigService.SaveInbound(act, json.RawMessage(data), initUsers, loginUser, hostname, selection)
+		if err == nil && response == "inboundSaved" {
+			jsonObj(c, gin.H{"saved": true, "apply": apply}, nil)
+			return
+		}
+	} else {
+		objs, err = a.ConfigService.Save(obj, act, json.RawMessage(data), initUsers, loginUser, hostname)
+	}
 	if err != nil {
 		jsonMsg(c, "save", err)
 		return
