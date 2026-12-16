@@ -87,7 +87,7 @@ func (s *Server) SetTrafficRestoreGuard(guard func(context.Context, string, *dat
 	s.mu.Unlock()
 }
 
-func (s *Server) initRouter() (*gin.Engine, error) {
+func (s *Server) initRouter(guard func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error)) (*gin.Engine, error) {
 	if config.IsDebug() {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -182,9 +182,6 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	engine.StaticFS(assetsBasePath, http.FS(assetsFS))
 
 	group_apiv2 := engine.Group(base_url + "apiv2")
-	s.mu.Lock()
-	guard := s.trafficRestoreGuard
-	s.mu.Unlock()
 	apiv2 := api.NewAPIv2Handler(group_apiv2, guard)
 
 	// Only the cookie-authenticated group. apiv2 authenticates with a Token
@@ -224,7 +221,11 @@ func (s *Server) Start() error {
 	if s.httpServer != nil {
 		return errors.New("web server already started or previous stop incomplete")
 	}
-	engine, err := s.initRouter()
+	// Start already holds s.mu; read the configured guard once under that lock
+	// and pass it into route construction so SetTrafficRestoreGuard cannot
+	// deadlock against a running startup.
+	guard := s.trafficRestoreGuard
+	engine, err := s.initRouter(guard)
 	if err != nil {
 		return err
 	}
