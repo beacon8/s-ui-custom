@@ -161,12 +161,16 @@ func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, d
 	}
 
 	// Record online tags from the merged stats batch in first-appearance order
-	// with O(n) seen maps, then persist usage by stable id.
+	// with O(n) seen maps, then persist usage by stable id in bounded set SQL.
 	online = aggregateOnlineFromStats(batch)
+	usageDeltas := make([]database.ClientUsageDelta, 0, len(mergedUsage))
 	for _, delta := range mergedUsage {
-		if err := database.ApplyClientUsageDelta(tx, delta.ClientId, delta.Up, delta.Down, delta.OnlineAt); err != nil {
-			return fail(err)
-		}
+		usageDeltas = append(usageDeltas, database.ClientUsageDelta{
+			ClientId: delta.ClientId, Up: delta.Up, Down: delta.Down, OnlineAt: delta.OnlineAt,
+		})
+	}
+	if err := database.ApplyClientUsageDeltas(tx, usageDeltas); err != nil {
+		return fail(err)
 	}
 	if enableTraffic {
 		if bucketSeconds < 1 {
