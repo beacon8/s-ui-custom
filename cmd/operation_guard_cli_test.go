@@ -39,6 +39,9 @@ func TestV6B2b2CLIHelperProcess(t *testing.T) {
 			_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 		}
 	}
+	if stubIP := os.Getenv("SUI_V6B2B2_STUB_PUBLIC_IP"); stubIP != "" {
+		getPanelPublicIP = func() string { return stubIP }
+	}
 	flag.CommandLine = flag.NewFlagSet("s-ui", flag.ExitOnError)
 	flag.CommandLine.Usage = func() { flag.Usage() }
 	os.Args = append([]string{"s-ui"}, args...)
