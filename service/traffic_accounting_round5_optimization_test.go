@@ -122,6 +122,8 @@ func TestTrafficAccountingHistoryPartialBucketAndRepeatedUpdateBothBackends(t *t
 			}
 			got[key] = row.Traffic
 		}
+		clientA := statsClientResource + "/" + statsClientTag(uint64(cA.Id))
+		clientB := statsClientResource + "/" + statsClientTag(uint64(cB.Id))
 		want := map[string]int64{
 			"1699999980/inbound/hist-in/up":         23,
 			"1699999980/inbound/hist-in/down":       35,
@@ -129,10 +131,10 @@ func TestTrafficAccountingHistoryPartialBucketAndRepeatedUpdateBothBackends(t *t
 			"1699999980/outbound/hist-out-a/down":   28,
 			"1699999980/outbound/hist-out-b/up":     10,
 			"1699999980/outbound/hist-out-b/down":   11,
-			"1699999980/user/hist-new-a/up":         17,
-			"1699999980/user/hist-new-a/down":       28,
-			"1699999980/user/hist-new-b/up":         10,
-			"1699999980/user/hist-new-b/down":       11,
+			"1699999980/" + clientA + "/up":         17,
+			"1699999980/" + clientA + "/down":       28,
+			"1699999980/" + clientB + "/up":         10,
+			"1699999980/" + clientB + "/down":       11,
 			"1699999980/user/hist-unmanaged-1/up":   2,
 			"1699999980/user/hist-unmanaged-1/down": 3,
 			"1699999980/user/hist-unmanaged-2/up":   5,
