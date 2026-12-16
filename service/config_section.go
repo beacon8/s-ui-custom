@@ -243,10 +243,16 @@ func (s *ConfigService) GetConfigSection(section string) (*ConfigSectionResponse
 		return nil, err
 	}
 	value := configSectionRaw(root, sec)
+	version := configSectionVersion(value)
+	if _, present := root[sec]; sec == configSectionProviders && !present {
+		// An omitted provider list is editable as empty, but its version must
+		// describe the stored baseline used by the write transaction.
+		value = json.RawMessage("[]")
+	}
 	return &ConfigSectionResponse{
 		Section: sec,
 		Value:   value,
-		Version: configSectionVersion(value),
+		Version: version,
 	}, nil
 }
 

@@ -227,6 +227,62 @@ func TestConfigSectionHTTPDualAuthDualBackend(t *testing.T) {
 	})
 }
 
+func TestConfigSectionHTTPFirstProviderDualBackend(t *testing.T) {
+	clientResourceForEachBackend(t, func(t *testing.T) {
+		srv, _, _ := clientResourceServer(t)
+		db := database.GetDB()
+		if _, err := (&service.SettingService{}).GetAllSetting(); err != nil {
+			t.Fatalf("seed settings: %v", err)
+		}
+		direct := &model.Outbound{Type: "direct", Tag: "direct", Options: json.RawMessage(`{}`)}
+		if err := db.Where("tag = ?", "direct").FirstOrCreate(direct).Error; err != nil {
+			t.Fatalf("seed direct outbound: %v", err)
+		}
+		const initial = `{"log":{"level":"info"},"route":{"final":"direct"}}`
+		if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", initial).Error; err != nil {
+			t.Fatalf("seed config: %v", err)
+		}
+		panel := loginClientResource(t, srv)
+		endpoint := srv.URL + "/api/config/sections/certificate_providers"
+		status, _, msg, raw := iv6Req(t, panel, http.MethodGet, endpoint, "", "", "", true)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("GET providers status=%d body=%s", status, raw)
+		}
+		var baseline service.ConfigSectionResponse
+		iv5DecodeObj(t, msg, &baseline)
+		if baseline.Section != "certificate_providers" || string(baseline.Value) != "[]" || baseline.Version == "" {
+			t.Fatalf("GET missing providers = %s", raw)
+		}
+
+		const first = `[{"tag":"first","type":"acme","domain":["first.example"],"email":"a@example.com","data_directory":"acme-first"}]`
+		body := fmt.Sprintf(`{"version":%q,"value":%s}`, baseline.Version, first)
+		status, _, msg, raw = iv6Req(t, panel, http.MethodPost, endpoint, "", "", body, true)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("first POST providers status=%d body=%s", status, raw)
+		}
+		var saved service.ConfigSectionResponse
+		iv5DecodeObj(t, msg, &saved)
+		if saved.Version == "" || saved.Version == baseline.Version || !strings.Contains(string(saved.Value), `"tag":"first"`) {
+			t.Fatalf("first POST provider response = %s", raw)
+		}
+		stored := configSectionAPIStored(t)
+		var root map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(stored), &root); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(configSectionAPICompact(t, root["certificate_providers"]), `"tag":"first"`) || configSectionAPICompact(t, root["log"]) != `{"level":"info"}` {
+			t.Fatalf("stored config after first provider POST = %s", stored)
+		}
+
+		body = fmt.Sprintf(`{"version":%q,"value":[]}`, baseline.Version)
+		status, _, msg, raw = iv6Req(t, panel, http.MethodPost, endpoint, "", "", body, true)
+		code, field := configSectionAPIErrorCode(t, msg)
+		if status != http.StatusOK || msg.Success || code != "CONFIG_SECTION_CONFLICT" || field != "version" || configSectionAPIStored(t) != stored {
+			t.Fatalf("stale POST with missing providers baseline status=%d body=%s", status, raw)
+		}
+	})
+}
+
 func TestConfigSectionHTTPBasicsAndProvidersDualAuthDualBackend(t *testing.T) {
 	clientResourceForEachBackend(t, func(t *testing.T) {
 		srv, adminToken, apiv2 := clientResourceServer(t)

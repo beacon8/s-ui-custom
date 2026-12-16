@@ -505,6 +505,78 @@ func TestConfigSectionBasicsAndProvidersIsolationDualBackend(t *testing.T) {
 	})
 }
 
+func TestConfigSectionProvidersMissingBaselineDualBackend(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := clientPageSetup(t)
+		configSectionSeedDirect(t, db)
+		svc := &ConfigService{}
+		for _, tc := range []struct {
+			name, stored, value, baseline string
+		}{
+			{"missing", `{}`, `[]`, `null`},
+			{"explicit null", `{"certificate_providers":null}`, `null`, `null`},
+			{"wrong shape", `{"certificate_providers":{}}`, `{}`, `{}`},
+			{"invalid entry", `{"certificate_providers":[null]}`, `[null]`, `[null]`},
+			{"empty array", `{"certificate_providers":[]}`, `[]`, `[]`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				configSectionSetStored(t, db, tc.stored)
+				got, err := svc.GetConfigSection(configSectionProviders)
+				if err != nil || got == nil {
+					t.Fatalf("GET: response=%+v error=%v", got, err)
+				}
+				if got.Section != configSectionProviders || string(got.Value) != tc.value || got.Version != configSectionVersion(json.RawMessage(tc.baseline)) {
+					t.Fatalf("GET section=%s value=%s version=%s, want providers value=%s with stored baseline %s", got.Section, got.Value, got.Version, tc.value, tc.baseline)
+				}
+				if configSectionStored(t, db) != tc.stored {
+					t.Fatal("GET changed stored config")
+				}
+			})
+		}
+		t.Run("concurrent creates", func(t *testing.T) {
+			configSectionSetStored(t, db, `{"route":{"final":"direct"}}`)
+			baseline, err := svc.GetConfigSection(configSectionProviders)
+			if err != nil || baseline == nil || string(baseline.Value) != "[]" {
+				t.Fatalf("GET before concurrent creates: response=%+v error=%v", baseline, err)
+			}
+			before := configSectionAuditCount(t, db, "section")
+			start := make(chan struct{})
+			results := make(chan error, 2)
+			for _, tag := range []string{"p-one", "p-two"} {
+				go func() {
+					<-start
+					value := json.RawMessage(`[{"tag":"` + tag + `","type":"tailscale"}]`)
+					_, err := svc.SaveConfigSection(configSectionProviders, baseline.Version, value, "admin", "panel.example")
+					results <- err
+				}()
+			}
+			close(start)
+			saved, conflicts := 0, 0
+			for range 2 {
+				err := <-results
+				var sectionErr *ConfigSectionError
+				switch {
+				case err == nil:
+					saved++
+				case errors.As(err, &sectionErr) && sectionErr.Code == "CONFIG_SECTION_CONFLICT":
+					conflicts++
+				default:
+					t.Errorf("unexpected concurrent save error: %v", err)
+				}
+			}
+			if saved != 1 || conflicts != 1 || configSectionAuditCount(t, db, "section") != before+1 {
+				t.Fatalf("concurrent creates: %d saves, %d conflicts, want one of each and one audit row", saved, conflicts)
+			}
+		})
+		configSectionSetStored(t, db, `{"certificate_providers":`)
+		got, err := svc.GetConfigSection(configSectionProviders)
+		var sectionErr *ConfigSectionError
+		if got != nil || !errors.As(err, &sectionErr) || sectionErr.Code != "CONFIG_INVALID" {
+			t.Fatalf("GET invalid stored config: response=%+v error=%v", got, err)
+		}
+	})
+}
+
 func TestConfigSectionBasicsProvidersConcurrentCrossSectionDualBackend(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		db := clientPageSetup(t)
