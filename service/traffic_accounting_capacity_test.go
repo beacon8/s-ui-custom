@@ -622,6 +622,8 @@ func capacityVerifyHistory(t *testing.T, db *gorm.DB, backend string, n int, cyc
 		outboundMasks[bucket] = make([]uint8, n)
 	}
 	inboundMask := make(map[int64]uint8, len(bucketList))
+	globalUserSeen := make([]bool, n)
+	globalOutboundSeen := make([]bool, n)
 	rowsByBucket := make(map[int64]int, len(bucketList))
 	bucketUserUp := make(map[int64]int64, len(bucketList))
 	bucketUserDown := make(map[int64]int64, len(bucketList))
@@ -757,13 +759,15 @@ func capacityVerifyHistory(t *testing.T, db *gorm.DB, backend string, n int, cyc
 		t.Logf("CAPACITY_HISTORY_BUCKET backend=%s bucket=%d cycles=%v rows=%d inbound_up=%d inbound_down=%d user_up=%d user_down=%d outbound_up=%d outbound_down=%d",
 			backend, bucket, bucketCycles[bucket], rowsByBucket[bucket],
 			bucketInUp[bucket], bucketInDown[bucket], bucketUserUp[bucket], bucketUserDown[bucket], bucketOutUp[bucket], bucketOutDown[bucket])
-		for _, mask := range userMasks[bucket] {
-			if mask == 3 {
+		for i, mask := range userMasks[bucket] {
+			if mask == 3 && !globalUserSeen[i] {
+				globalUserSeen[i] = true
 				obs.UserDistinct++
 			}
 		}
-		for _, mask := range outboundMasks[bucket] {
-			if mask == 3 {
+		for i, mask := range outboundMasks[bucket] {
+			if mask == 3 && !globalOutboundSeen[i] {
+				globalOutboundSeen[i] = true
 				obs.OutboundDistinct++
 			}
 		}
