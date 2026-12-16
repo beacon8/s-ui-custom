@@ -22,9 +22,255 @@ type managedBindingRule struct {
 	OutboundTag string
 }
 
+func loadClientNamesByIDsTx(tx *gorm.DB, ids []uint) (map[uint]string, error) {
+	names := make(map[uint]string)
+	for _, chunk := range chunkUintIDs(normalizeUintList(ids)) {
+		var rows []struct {
+			Id   uint   `gorm:"column:id"`
+			Name string `gorm:"column:name"`
+		}
+		if err := tx.Model(&model.Client{}).Select("id", "name").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			names[row.Id] = row.Name
+		}
+	}
+	return names, nil
+}
+
+type storedRouteConstraints struct {
+	Final string
+	Rules []json.RawMessage
+}
+
+func readStoredRouteConstraints(tx *gorm.DB) (storedRouteConstraints, error) {
+	var out storedRouteConstraints
+	var setting model.Setting
+	if err := tx.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil {
+		return out, err
+	}
+	value := setting.Value
+	if strings.TrimSpace(value) == "" {
+		value = defaultConfig
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(value), &root); err != nil {
+		return out, common.NewError("cannot read stored route config: ", err)
+	}
+	rawRoute, ok := root["route"]
+	if !ok || len(bytes.TrimSpace(rawRoute)) == 0 || bytes.Equal(bytes.TrimSpace(rawRoute), []byte("null")) {
+		return out, nil
+	}
+	var route struct {
+		Final string            `json:"final"`
+		Rules []json.RawMessage `json:"rules"`
+	}
+	if err := json.Unmarshal(rawRoute, &route); err != nil {
+		return out, common.NewError("cannot read stored route: ", err)
+	}
+	out.Final = strings.TrimSpace(route.Final)
+	out.Rules = route.Rules
+	return out, nil
+}
+
+// validateRouteAgainstBindingMaps applies the existing managed-route invariant
+// to explicit tag/user ownership maps without scanning all bindings. The map
+// values are owner names (tagOwner[tag] => clientName) and bound outbound tags
+// (boundUsers[clientName] => outboundTag).
+func validateRouteAgainstBindingMaps(tx *gorm.DB, route storedRouteConstraints, tagOwner, boundUsers map[string]string) error {
+	if owner, exists := tagOwner[strings.TrimSpace(route.Final)]; exists {
+		return common.NewErrorf("route.final %q is exclusively bound to client %q; change the binding or route.final before saving", route.Final, owner)
+	}
+	if strings.TrimSpace(route.Final) == "" {
+		first, ok, err := firstEffectiveOutbound(tx)
+		if err != nil {
+			return err
+		}
+		if ok {
+			if owner, bound := tagOwner[first.Tag]; bound {
+				return common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound to client %q; set route.final before saving", first.Tag, owner)
+			}
+		}
+	}
+	for i, raw := range route.Rules {
+		action, outbound, ok := database.RouteRuleSummary(raw)
+		if !ok {
+			return common.NewErrorf("manual rule #%d is not a JSON object", i+1)
+		}
+		if action != "" && action != "route" && action != "reject" {
+			continue
+		}
+		if outbound != "" {
+			if owner, exists := tagOwner[outbound]; exists {
+				return common.NewErrorf("manual rule #%d references exclusively bound outbound %q of client %q; rebind or remove the binding first", i+1, outbound, owner)
+			}
+		}
+		for _, user := range database.RouteRuleAuthUsers(raw) {
+			if boundTag, bound := boundUsers[user]; bound {
+				return common.NewErrorf("manual rule #%d targets client %q whose egress is exclusively bound to %q; update the binding or remove the manual rule first", i+1, user, boundTag)
+			}
+		}
+	}
+	return nil
+}
+
+func validateProspectiveBindingsAgainstStoredRoute(tx *gorm.DB, tagOwner, boundUsers map[string]string) error {
+	if len(tagOwner) == 0 && len(boundUsers) == 0 {
+		return nil
+	}
+	route, err := readStoredRouteConstraints(tx)
+	if err != nil {
+		return err
+	}
+	return validateRouteAgainstBindingMaps(tx, route, tagOwner, boundUsers)
+}
+
+func validateBoundClientNameAgainstStoredConfig(tx *gorm.DB, name, outboundTag string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	return validateProspectiveBindingsAgainstStoredRoute(tx,
+		map[string]string{outboundTag: name},
+		map[string]string{name: outboundTag})
+}
+
+func outboundBoundOwnerByTagTx(tx *gorm.DB, tag string) (string, bool, error) {
+	if strings.TrimSpace(tag) == "" {
+		return "", false, nil
+	}
+	var outbound model.Outbound
+	res := tx.Model(&model.Outbound{}).Select("id").Where("tag = ?", tag).Limit(1).Find(&outbound)
+	if res.Error != nil {
+		return "", false, res.Error
+	}
+	if res.RowsAffected == 0 || outbound.Id == 0 {
+		return "", false, nil
+	}
+	var binding model.ClientEgressBinding
+	res = tx.Where("outbound_id = ?", outbound.Id).Limit(1).Find(&binding)
+	if res.Error != nil {
+		return "", false, res.Error
+	}
+	if binding.ClientId == 0 {
+		return "", false, nil
+	}
+	var client model.Client
+	if err := tx.Model(&model.Client{}).Select("name").Where("id = ?", binding.ClientId).Limit(1).Find(&client).Error; err != nil {
+		return "", true, err
+	}
+	return client.Name, true, nil
+}
+
+func clientBoundTagByNameTx(tx *gorm.DB, name string) (bool, string, error) {
+	if strings.TrimSpace(name) == "" {
+		return false, "", nil
+	}
+	var row struct {
+		Tag string `gorm:"column:tag"`
+	}
+	res := tx.Table("clients").
+		Select("outbounds.tag AS tag").
+		Joins("JOIN client_egress_bindings ON client_egress_bindings.client_id = clients.id").
+		Joins("JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
+		Where("clients.name = ?", name).
+		Limit(1).
+		Scan(&row)
+	if res.Error != nil {
+		return false, "", res.Error
+	}
+	if res.RowsAffected == 0 || row.Tag == "" {
+		return false, "", nil
+	}
+	return true, row.Tag, nil
+}
+
+// validateStoredRouteAgainstCurrentBindingsTargeted rechecks route.final,
+// implicit first outbound, manual outbound references and manual auth_user
+// names against the currently committed bindings using targeted queries per
+// route reference rather than loading every binding row.
+func validateStoredRouteAgainstCurrentBindingsTargeted(tx *gorm.DB) error {
+	route, err := readStoredRouteConstraints(tx)
+	if err != nil {
+		return err
+	}
+	if owner, bound, err := outboundBoundOwnerByTagTx(tx, route.Final); err != nil {
+		return err
+	} else if bound {
+		if owner == "" {
+			return common.NewErrorf("route.final %q is exclusively bound; change the binding or route.final before saving", route.Final)
+		}
+		return common.NewErrorf("route.final %q is exclusively bound to client %q; change the binding or route.final before saving", route.Final, owner)
+	}
+	if strings.TrimSpace(route.Final) == "" {
+		first, ok, err := firstEffectiveOutbound(tx)
+		if err != nil {
+			return err
+		}
+		if ok {
+			var binding model.ClientEgressBinding
+			res := tx.Where("outbound_id = ?", first.Id).Limit(1).Find(&binding)
+			if res.Error != nil {
+				return res.Error
+			}
+			if binding.ClientId != 0 {
+				var client model.Client
+				if err := tx.Model(&model.Client{}).Select("name").Where("id = ?", binding.ClientId).Limit(1).Find(&client).Error; err != nil {
+					return err
+				}
+				if client.Name != "" {
+					return common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound to client %q; set route.final before saving", first.Tag, client.Name)
+				}
+				return common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound; set route.final before saving", first.Tag)
+			}
+		}
+	}
+	for i, raw := range route.Rules {
+		action, outbound, ok := database.RouteRuleSummary(raw)
+		if !ok {
+			return common.NewErrorf("manual rule #%d is not a JSON object", i+1)
+		}
+		if action != "" && action != "route" && action != "reject" {
+			continue
+		}
+		if outbound != "" {
+			if owner, bound, err := outboundBoundOwnerByTagTx(tx, outbound); err != nil {
+				return err
+			} else if bound {
+				if owner == "" {
+					return common.NewErrorf("manual rule #%d references exclusively bound outbound %q; rebind or remove the binding first", i+1, outbound)
+				}
+				return common.NewErrorf("manual rule #%d references exclusively bound outbound %q of client %q; rebind or remove the binding first", i+1, outbound, owner)
+			}
+		}
+		for _, user := range database.RouteRuleAuthUsers(raw) {
+			if bound, tag, err := clientBoundTagByNameTx(tx, user); err != nil {
+				return err
+			} else if bound {
+				return common.NewErrorf("manual rule #%d targets client %q whose egress is exclusively bound to %q; update the binding or remove the manual rule first", i+1, user, tag)
+			}
+		}
+	}
+	return nil
+}
+
+func storedRouteConfigMissingTx(tx *gorm.DB) (bool, error) {
+	var setting model.Setting
+	res := tx.Where("key = ?", "config").Limit(1).Find(&setting)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 0 || strings.TrimSpace(setting.Value) == "", nil
+}
+
 // CreateImportBindings writes one exclusive binding per imported
 // client/outbound pair inside the import transaction. Any existing binding on
-// an outbound makes the whole batch fail and roll back.
+// an outbound makes the whole batch fail and roll back. It follows the same
+// route-config advisory lock protocol as the other managed writers: outbound
+// rows are locked in ascending stable-ID order first, then the route lock is
+// acquired once (exclusive when a missing base config will be initialized,
+// otherwise shared), then current users/outbounds/route constraints are
+// revalidated from fresh READ COMMITTED statements before any binding write.
 func CreateImportBindings(tx *gorm.DB, clients []*model.Client, outbounds []*model.Outbound) error {
 	if len(clients) != len(outbounds) {
 		return common.NewError("import binding data is incomplete")
@@ -42,9 +288,49 @@ func CreateImportBindings(tx *gorm.DB, clients []*model.Client, outbounds []*mod
 		}
 		outboundIDs = append(outboundIDs, o.Id)
 	}
+	clientIDs := make([]uint, len(clients))
+	for i, client := range clients {
+		if client == nil || client.Id == 0 {
+			return common.NewError("import client was not saved")
+		}
+		clientIDs[i] = client.Id
+	}
+	// Ordering: lock client rows first (name lock is already held by the
+	// import transaction), then outbound rows in ascending stable-ID order,
+	// and only then acquire the route-config lock.
+	if err := lockClientResourceRows(tx, clientIDs); err != nil {
+		return err
+	}
+	lockedOutbounds, err := lockOutboundRowsByIDsTx(tx, outboundIDs)
+	if err != nil {
+		return err
+	}
+	missingConfig, err := storedRouteConfigMissingTx(tx)
+	if err != nil {
+		return err
+	}
+	if missingConfig {
+		if err = lockRouteConfigExclusiveTx(tx); err != nil {
+			return err
+		}
+	} else {
+		if err = lockRouteConfigSharedTx(tx); err != nil {
+			return err
+		}
+	}
+	for _, o := range outbounds {
+		locked, ok := lockedOutbounds[o.Id]
+		if !ok {
+			return common.NewError("import outbound was not saved")
+		}
+		kind := strings.ToLower(strings.TrimSpace(locked.Type))
+		if kind == "direct" || kind == "block" {
+			return common.NewErrorf("outbound %q of type %s cannot be an exclusive managed binding", locked.Tag, locked.Type)
+		}
+	}
 	var boundOutbounds []uint
 	if err := tx.Model(&model.ClientEgressBinding{}).
-		Where("outbound_id IN ?", outboundIDs).
+		Where("outbound_id IN ?", normalizeUintList(outboundIDs)).
 		Pluck("outbound_id", &boundOutbounds).Error; err != nil {
 		return err
 	}
@@ -59,15 +345,28 @@ func CreateImportBindings(tx *gorm.DB, clients []*model.Client, outbounds []*mod
 			}
 		}
 	}
+	clientNames, err := loadClientNamesByIDsTx(tx, clientIDs)
+	if err != nil {
+		return err
+	}
 	now := time.Now().Unix()
 	rows := make([]model.ClientEgressBinding, 0, len(clients))
+	tagOwner := make(map[string]string, len(clients))
+	boundUsers := make(map[string]string, len(clients))
 	for i, client := range clients {
-		if client == nil || client.Id == 0 {
+		name, ok := clientNames[client.Id]
+		if !ok {
 			return common.NewError("import client was not saved")
 		}
+		outbound := lockedOutbounds[outbounds[i].Id]
+		tagOwner[outbound.Tag] = name
+		boundUsers[name] = outbound.Tag
 		rows = append(rows, model.ClientEgressBinding{
-			ClientId: client.Id, OutboundId: outbounds[i].Id, CreatedAt: now,
+			ClientId: client.Id, OutboundId: outbound.Id, CreatedAt: now,
 		})
+	}
+	if err := validateProspectiveBindingsAgainstStoredRoute(tx, tagOwner, boundUsers); err != nil {
+		return err
 	}
 	if err := tx.Create(&rows).Error; err != nil {
 		return common.NewError("unable to save exclusive bindings: ", err.Error())
@@ -506,11 +805,13 @@ func deleteClientResources(tx *gorm.DB, names map[string]bool, clientIDs []uint)
 	}
 	legacyRowsByTag := make(map[string]model.Outbound)
 	if len(routePlan.candidateTags) > 0 {
-		rows, err := loadOutboundsByTagsTx(tx, routePlan.candidateTags)
+		legacyRowsByTag, err = loadOutboundsByTagsTx(tx, routePlan.candidateTags)
 		if err != nil {
 			return false, err
 		}
-		legacyRowsByTag = rows
+	}
+	if len(removed) == 0 && !routePlan.removed {
+		return false, nil
 	}
 	outboundIDs := make([]uint, 0, len(removed)+len(legacyRowsByTag))
 	for _, binding := range removed {
@@ -519,8 +820,15 @@ func deleteClientResources(tx *gorm.DB, names map[string]bool, clientIDs []uint)
 	for _, row := range legacyRowsByTag {
 		outboundIDs = append(outboundIDs, row.Id)
 	}
+	// Ordering: client rows/names are already locked by the caller; lock every
+	// involved outbound row in ascending stable-ID order before taking the
+	// route-config exclusive lock. No additional row lock is attempted after
+	// the route lock is held.
 	lockedOutbounds, err := lockOutboundRowsByIDsTx(tx, outboundIDs)
 	if err != nil {
+		return false, err
+	}
+	if err := lockRouteConfigExclusiveTx(tx); err != nil {
 		return false, err
 	}
 	current, err := loadClientBindingsTx(tx, ids)
@@ -566,6 +874,13 @@ func deleteClientResources(tx *gorm.DB, names map[string]bool, clientIDs []uint)
 	}
 	cleanupIDs = append(cleanupIDs, legacyIDs...)
 	if err := cleanupDeletedOutboundIDs(tx, cleanupIDs); err != nil {
+		return false, err
+	}
+	// Revalidate the effective stored route under the exclusive lock after
+	// deleting bindings/routes/outbounds: route.final/首有效出站 and manual
+	// rule outbound/auth_user references must still match the remaining
+	// committed bindings. Queries are targeted per rule/tag/user.
+	if err := validateStoredRouteAgainstCurrentBindingsTargeted(tx); err != nil {
 		return false, err
 	}
 	return routePlan.removed || len(removed) > 0, nil

@@ -1399,6 +1399,9 @@ func validateBatchCreateOutbounds(tx *gorm.DB, clients []*model.Client, itemOutb
 			byID[row.Id] = row
 		}
 	}
+	if err := lockRouteConfigSharedTx(tx); err != nil {
+		return clientDBError("route config lock", err)
+	}
 	bound := map[uint]bool{}
 	for start := 0; start < len(outboundIDs); start += dataQueryChunk {
 		end := start + dataQueryChunk
