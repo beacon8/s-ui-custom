@@ -31,13 +31,16 @@ func (s *InboundService) validateClientSelection(data json.RawMessage, inboundTy
 
 func bindInboundClientSelection(tx *gorm.DB, inboundID uint, selection *InboundClientSelection) error {
 	pg := tx.Dialector.Name() == "postgres"
-	lockAndBind := func(query *gorm.DB) error {
+	lockAndBind := func(query *gorm.DB, expected int) error {
 		if pg {
 			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
 		var selected []uint
 		if err := query.Order("id ASC").Pluck("id", &selected).Error; err != nil {
 			return err
+		}
+		if expected > 0 && len(selected) != expected {
+			return errors.New("some selected clients no longer exist; reselect clients and try again")
 		}
 		// Use a new statement snapshot after acquiring the client locks so
 		// MAX(position) sees relationship writes committed while we waited.
@@ -57,7 +60,7 @@ func bindInboundClientSelection(tx *gorm.DB, inboundID uint, selection *InboundC
 	clients := tx.Model(&model.Client{})
 	switch selection.Mode {
 	case "all":
-		return lockAndBind(clients)
+		return lockAndBind(clients, 0)
 	case "group":
 		if len(selection.Groups) == 0 {
 			return nil
@@ -72,12 +75,12 @@ func bindInboundClientSelection(tx *gorm.DB, inboundID uint, selection *InboundC
 		if pg {
 			predicate = `COALESCE("group", '') IN (SELECT jsonb_array_elements_text(CAST(? AS jsonb)))`
 		}
-		return lockAndBind(clients.Where(predicate, string(groups)))
+		return lockAndBind(clients.Where(predicate, string(groups)), 0)
 	case "client":
 		ids := slices.Clone(selection.IDs)
 		slices.Sort(ids)
 		for chunk := range slices.Chunk(slices.Compact(ids), dataQueryChunk) {
-			if err := lockAndBind(clients.Session(&gorm.Session{}).Where("id IN ?", chunk)); err != nil {
+			if err := lockAndBind(clients.Session(&gorm.Session{}).Where("id IN ?", chunk), len(chunk)); err != nil {
 				return err
 			}
 		}

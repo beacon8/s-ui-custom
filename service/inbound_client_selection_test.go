@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,8 +76,13 @@ func TestInboundSelectionPostgresWaitsForClientChanges(t *testing.T) {
 				if err := holder.Commit().Error; err != nil {
 					t.Fatal(err)
 				}
-				if err := <-result; err != nil {
-					t.Fatal(err)
+				bindErr := <-result
+				if mode == "client" {
+					if bindErr == nil || !strings.Contains(bindErr.Error(), "reselect clients") {
+						t.Fatalf("explicit selection accepted a client deleted while waiting: %v", bindErr)
+					}
+				} else if bindErr != nil {
+					t.Fatal(bindErr)
 				}
 				var rows []model.ClientInbound
 				if err := db.Where("inbound_id = ?", inbounds[1].Id).Order("client_id").Find(&rows).Error; err != nil {
@@ -84,7 +90,7 @@ func TestInboundSelectionPostgresWaitsForClientChanges(t *testing.T) {
 				}
 				want := []uint{ids[0]}
 				if mode == "client" {
-					want = ids[:2]
+					want = nil
 				}
 				var got []uint
 				for _, row := range rows {

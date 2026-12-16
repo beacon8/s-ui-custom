@@ -118,6 +118,11 @@ func TestInboundSavedAndClientSelection(t *testing.T) {
 						t.Fatalf("invalid save reached DB: %s %+v queries=%d", where, msg, len(rec.all()))
 					}
 				}
+				missing := makeForm("new", auth.name+"-missing-id")
+				missing.Set("clientSelection", fmt.Sprintf(`{"mode":"client","ids":[%d,%d,2147483647]}`, clients[2].Id, clients[2].Id))
+				if msg := post(missing); msg.Success || !strings.Contains(msg.Msg, "reselect clients") {
+					t.Fatalf("explicit selection with a missing ID: %+v", msg)
+				}
 				for _, tc := range []struct {
 					name string
 					raw  string
@@ -126,8 +131,9 @@ func TestInboundSavedAndClientSelection(t *testing.T) {
 					{"all", `{"mode":"all"}`, []uint{clients[0].Id, clients[1].Id, clients[2].Id}},
 					{"group", `{"mode":"group","groups":["a,b","","a,b","absent"]}`, []uint{clients[0].Id, clients[1].Id}},
 					{"shadowtls", `{"mode":"group","groups":["a,b"]}`, []uint{clients[1].Id}},
-					{"id", fmt.Sprintf(`{"mode":"client","ids":[%d,%d,2147483647]}`, clients[2].Id, clients[2].Id), []uint{clients[2].Id}},
+					{"id", fmt.Sprintf(`{"mode":"client","ids":[%d,%d]}`, clients[2].Id, clients[2].Id), []uint{clients[2].Id}},
 					{"empty", `{"mode":"group","groups":[]}`, nil},
+					{"empty-ids", `{"mode":"client","ids":[]}`, nil},
 				} {
 					tag := auth.name + "-" + tc.name
 					form := makeForm("new", tag)
@@ -213,7 +219,7 @@ func TestInboundSavedAndClientSelection(t *testing.T) {
 				}
 				legacy := makeForm("new", auth.name+"-legacy")
 				legacy.Del("response")
-				legacy.Set("initUsers", fmt.Sprint(clients[0].Id))
+				legacy.Set("initUsers", fmt.Sprintf("%d,2147483647", clients[0].Id))
 				msg := post(legacy)
 				var legacyObj map[string]json.RawMessage
 				if !msg.Success {
@@ -249,6 +255,72 @@ func TestInboundSavedAndClientSelection(t *testing.T) {
 			if status != http.StatusOK || msg.Success || msg.Msg != service.DatabaseSwitchBusyMessage || len(rec.all()) != 0 {
 				t.Fatalf("save bypassed switch fence: %d %+v", status, msg)
 			}
+		}
+	})
+}
+
+func TestInboundMissingExplicitClientRollsBackEarlierChunks(t *testing.T) {
+	clientResourceForEachBackend(t, func(t *testing.T) {
+		fenceReset(t)
+		srv, token, _ := clientResourceServer(t)
+		_, auth := fenceAuthPair(srv, nil, token)
+		db := database.GetDB()
+		clients := make([]model.Client, 401)
+		for i := range clients {
+			clients[i].Name = fmt.Sprintf("explicit-%04d", i)
+		}
+		if err := db.CreateInBatches(&clients, 100).Error; err != nil {
+			t.Fatal(err)
+		}
+		ids := make([]uint, 0, len(clients)+1)
+		for _, client := range clients {
+			ids = append(ids, client.Id)
+		}
+		ids = append(ids, 2147483647)
+		selection, err := json.Marshal(map[string]any{"mode": "client", "ids": ids})
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := func(model any) int64 {
+			t.Helper()
+			var n int64
+			if err := db.Model(model).Count(&n).Error; err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		previousPending, previousVersion, previousApplied, err := service.CoreApplyPending()
+		if err != nil {
+			t.Fatal(err)
+		}
+		auditBefore := count(&model.Changes{})
+		rec := &outboundSaveSQLLogger{}
+		previousLogger := db.Logger
+		db.Logger = rec
+		defer func() { db.Logger = previousLogger }()
+		status, msg := postConfigSaveForm(t, srv, auth, url.Values{
+			"object": {"inbounds"}, "action": {"new"}, "response": {"inboundSaved"},
+			"data":            {`{"type":"mixed","tag":"missing-late-client","enable":false,"addrs":[],"out_json":{}}`},
+			"clientSelection": {string(selection)},
+		})
+		if status != http.StatusOK || msg.Success || !strings.Contains(msg.Msg, "reselect clients") {
+			t.Errorf("late missing explicit client was accepted: status=%d msg=%+v", status, msg)
+		}
+		writes := 0
+		for _, query := range rec.all() {
+			if strings.HasPrefix(strings.ToLower(query), "insert into client_inbounds") {
+				writes++
+			}
+		}
+		if writes != 1 {
+			t.Errorf("expected the first relationship chunk to reach SQL, got %d inserts", writes)
+		}
+		pending, version, applied, err := service.CoreApplyPending()
+		if err != nil || pending != previousPending || version != previousVersion || applied != previousApplied {
+			t.Errorf("failed selection changed core apply: pending=%d version=%d applied=%d err=%v", pending, version, applied, err)
+		}
+		if inbounds, relations, audit := count(&model.Inbound{}), count(&model.ClientInbound{}), count(&model.Changes{}); inbounds != 0 || relations != 0 || audit != auditBefore {
+			t.Fatalf("failed selection left inbounds=%d relations=%d audit=%d→%d", inbounds, relations, auditBefore, audit)
 		}
 	})
 }
