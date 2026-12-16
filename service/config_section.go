@@ -14,9 +14,16 @@ import (
 )
 
 const (
-	configSectionDns   = "dns"
-	configSectionRoute = "route"
+	configSectionDns       = "dns"
+	configSectionRoute     = "route"
+	configSectionBasics    = "basics"
+	configSectionProviders = "certificate_providers"
 )
+
+// The basics section is a composite of the top-level keys Basics.vue edits.
+// Omission in a save patch preserves the stored key; an explicit null deletes
+// it. Unknown top-level config keys and other sections are never touched.
+var configBasicsKeys = []string{"log", "ntp", "experimental", "http_clients"}
 
 // ConfigSectionError carries a stable client-visible classification for the
 // section endpoint without exposing storage details or unrelated config data.
@@ -59,11 +66,20 @@ type configSectionWrite struct {
 func normalizeConfigSection(section string) (string, error) {
 	section = strings.TrimSpace(section)
 	switch section {
-	case configSectionDns, configSectionRoute:
+	case configSectionDns, configSectionRoute, configSectionBasics, configSectionProviders:
 		return section, nil
 	default:
-		return "", configSectionErr("INVALID_SECTION", "section", "config section must be dns or route")
+		return "", configSectionErr("INVALID_SECTION", "section", "config section must be dns or route (or basics or certificate_providers)")
 	}
+}
+
+func isConfigBasicsKey(key string) bool {
+	for _, item := range configBasicsKeys {
+		if key == item {
+			return true
+		}
+	}
+	return false
 }
 
 func parseConfigRoot(raw []byte) (map[string]json.RawMessage, error) {
@@ -79,6 +95,19 @@ func parseConfigRoot(raw []byte) (map[string]json.RawMessage, error) {
 }
 
 func configSectionRaw(root map[string]json.RawMessage, section string) json.RawMessage {
+	if section == configSectionBasics {
+		value := make(map[string]json.RawMessage, len(configBasicsKeys))
+		for _, key := range configBasicsKeys {
+			if raw, ok := root[key]; ok && len(bytes.TrimSpace(raw)) > 0 {
+				value[key] = append(json.RawMessage(nil), raw...)
+			}
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return json.RawMessage("{}")
+		}
+		return encoded
+	}
 	if raw, ok := root[section]; ok && len(bytes.TrimSpace(raw)) > 0 {
 		return append(json.RawMessage(nil), raw...)
 	}
@@ -103,16 +132,83 @@ func configSectionVersion(raw json.RawMessage) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func validateConfigSectionValue(value json.RawMessage) error {
+func validateConfigSectionValue(section string, value json.RawMessage) error {
 	trimmed := bytes.TrimSpace(value)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return configSectionErr("INVALID_SECTION_VALUE", "value", "config section value must be a JSON object")
+	switch section {
+	case configSectionProviders:
+		if len(trimmed) == 0 || trimmed[0] != '[' {
+			return configSectionErr("INVALID_SECTION_VALUE", "value", "certificate_providers value must be a JSON array")
+		}
+		var items []json.RawMessage
+		if err := json.Unmarshal(trimmed, &items); err != nil || items == nil {
+			return configSectionErr("INVALID_SECTION_VALUE", "value", "certificate_providers value must be a JSON array")
+		}
+		for _, item := range items {
+			itemTrimmed := bytes.TrimSpace(item)
+			if len(itemTrimmed) == 0 || itemTrimmed[0] != '{' {
+				return configSectionErr("INVALID_SECTION_VALUE", "value", "certificate_providers entries must be JSON objects")
+			}
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(itemTrimmed, &obj); err != nil || obj == nil {
+				return configSectionErr("INVALID_SECTION_VALUE", "value", "certificate_providers entries must be JSON objects")
+			}
+		}
+		return nil
+	case configSectionBasics:
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return configSectionErr("INVALID_SECTION_VALUE", "value", "basics section value must be a JSON object")
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+			return configSectionErr("INVALID_SECTION_VALUE", "value", "basics section value must be a JSON object")
+		}
+		for key, raw := range obj {
+			if !isConfigBasicsKey(key) {
+				return configSectionErr("INVALID_SECTION_VALUE", "value", "basics section only supports log, ntp, experimental and http_clients keys")
+			}
+			valueTrimmed := bytes.TrimSpace(raw)
+			if bytes.Equal(valueTrimmed, []byte("null")) {
+				continue
+			}
+			if key == "http_clients" {
+				if len(valueTrimmed) == 0 || valueTrimmed[0] != '[' {
+					return configSectionErr("INVALID_SECTION_VALUE", "value", "basics http_clients must be a JSON array")
+				}
+				var items []json.RawMessage
+				if err := json.Unmarshal(valueTrimmed, &items); err != nil || items == nil {
+					return configSectionErr("INVALID_SECTION_VALUE", "value", "basics http_clients must be a JSON array")
+				}
+				for _, item := range items {
+					itemTrimmed := bytes.TrimSpace(item)
+					if len(itemTrimmed) == 0 || itemTrimmed[0] != '{' {
+						return configSectionErr("INVALID_SECTION_VALUE", "value", "basics http_clients entries must be JSON objects")
+					}
+					var itemObj map[string]json.RawMessage
+					if err := json.Unmarshal(itemTrimmed, &itemObj); err != nil || itemObj == nil {
+						return configSectionErr("INVALID_SECTION_VALUE", "value", "basics http_clients entries must be JSON objects")
+					}
+				}
+				continue
+			}
+			if len(valueTrimmed) == 0 || valueTrimmed[0] != '{' {
+				return configSectionErr("INVALID_SECTION_VALUE", "value", "basics "+key+" must be a JSON object")
+			}
+			var valueObj map[string]json.RawMessage
+			if err := json.Unmarshal(valueTrimmed, &valueObj); err != nil || valueObj == nil {
+				return configSectionErr("INVALID_SECTION_VALUE", "value", "basics "+key+" must be a JSON object")
+			}
+		}
+		return nil
+	default:
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return configSectionErr("INVALID_SECTION_VALUE", "value", "config section value must be a JSON object")
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+			return configSectionErr("INVALID_SECTION_VALUE", "value", "config section value must be a JSON object")
+		}
+		return nil
 	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
-		return configSectionErr("INVALID_SECTION_VALUE", "value", "config section value must be a JSON object")
-	}
-	return nil
 }
 
 func (w *configSectionWrite) recordStoredConfig(stripped json.RawMessage) error {
@@ -172,7 +268,27 @@ func mergeConfigSectionTx(tx *gorm.DB, write *configSectionWrite) (json.RawMessa
 	if write.Version != currentVersion {
 		return nil, configSectionErr("CONFIG_SECTION_CONFLICT", "version", "config section "+write.Section+" changed since it was loaded; reload the section and retry")
 	}
-	root[write.Section] = append(json.RawMessage(nil), write.Value...)
+	switch write.Section {
+	case configSectionBasics:
+		var patch map[string]json.RawMessage
+		if err := json.Unmarshal(write.Value, &patch); err != nil || patch == nil {
+			return nil, configSectionErr("INVALID_SECTION_VALUE", "value", "basics section value must be a JSON object")
+		}
+		for key, raw := range patch {
+			if !isConfigBasicsKey(key) {
+				return nil, configSectionErr("INVALID_SECTION_VALUE", "value", "basics section only supports log, ntp, experimental and http_clients keys")
+			}
+			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				delete(root, key)
+				continue
+			}
+			root[key] = append(json.RawMessage(nil), raw...)
+		}
+	case configSectionProviders:
+		root[configSectionProviders] = append(json.RawMessage(nil), write.Value...)
+	default:
+		root[write.Section] = append(json.RawMessage(nil), write.Value...)
+	}
 	merged, err := json.Marshal(root)
 	if err != nil {
 		return nil, err
@@ -180,7 +296,8 @@ func mergeConfigSectionTx(tx *gorm.DB, write *configSectionWrite) (json.RawMessa
 	return merged, nil
 }
 
-// SaveConfigSection validates and commits a single dns/route block through the
+// SaveConfigSection validates and commits a single section (dns, route,
+// basics owned top-level keys or certificate_providers array) through the
 // shared ConfigService transaction entry, reusing the exclusive route lock,
 // managed-rule stripping, binding validation, sanitized audit and core apply
 // version/publish machinery. A stale or malformed request leaves no section
@@ -194,7 +311,7 @@ func (s *ConfigService) SaveConfigSection(section string, version string, value 
 	if version == "" {
 		return nil, configSectionErr("INVALID_VERSION", "version", "config section version is required")
 	}
-	if err := validateConfigSectionValue(value); err != nil {
+	if err := validateConfigSectionValue(sec, value); err != nil {
 		return nil, err
 	}
 	write := &configSectionWrite{

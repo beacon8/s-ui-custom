@@ -1,4 +1,18 @@
 <template>
+  <a-alert
+    v-if="errorMessage"
+    type="error"
+    show-icon
+    :message="errorMessage"
+    style="margin-bottom: 12px;"
+  />
+  <a-alert
+    v-if="saveNotice"
+    :type="applyAlertType"
+    show-icon
+    :message="saveNotice"
+    style="margin-bottom: 12px;"
+  />
   <a-row
     :gutter="[12, 12]"
     justify="center"
@@ -8,7 +22,7 @@
       <a-button
         type="primary"
         :loading="loading"
-        :disabled="stateChange"
+        :disabled="!stateChange || loading"
         @click="saveConfig"
       >
         {{ $t('actions.save') }}
@@ -694,37 +708,97 @@ import Dial from '@/components/Dial.vue'
 import HttpClientVue from '@/layouts/modals/HttpClient.vue'
 import DocLink from '@/components/DocLink.vue'
 import { computed, ref, onBeforeMount } from 'vue'
+import { push } from 'notivue'
 import { Config, Ntp } from '@/types/config'
 import { HttpClient } from '@/types/httpClient'
-import { FindDiff } from '@/plugins/utils'
 import { i18n } from '@/locales'
 import { LOG_DOC, NTP_DOC, EXPERIMENTAL_DOC, CACHE_FILE_DOC, CLASH_API_DOC, V2RAY_API_DOC } from '@/plugins/docs'
+import {
+  configSectionApplyAlertType,
+  configSectionApplyNotice,
+  getConfigSection,
+  saveConfigSection,
+  type ConfigSectionApply,
+} from '@/clients/configSections'
+import {
+  basicsJsonEqual,
+  buildBasicsPatch,
+  cloneBasicsDraft,
+  emptyBasicsDraft,
+  hasBasicsChanges,
+  normalizeBasicsSection,
+  type BasicsDraft,
+  type BasicsPresent,
+} from '@/clients/basicsSection'
 
-const oldConfig = ref({})
 const loading = ref(false)
+const errorMessage = ref('')
+const saveNotice = ref('')
+const applyResult = ref<ConfigSectionApply | undefined>(undefined)
+const applyAlertType = computed(() => configSectionApplyAlertType(applyResult.value))
 
-const appConfig = computed((): Config => {
-  return <Config> Data().config
-})
+// Only the four top-level basics keys live in this page draft. The rest of the
+// config (dns/route/certificate_providers/unknown keys) is never loaded or sent.
+const basicsDraft = ref<BasicsDraft>(emptyBasicsDraft())
+const savedBasics = ref<BasicsDraft>(emptyBasicsDraft())
+const basicsPresent = ref<BasicsPresent>({ log: false, ntp: false, experimental: false, http_clients: false })
+const basicsVersion = ref('')
 
-onBeforeMount(async () => {
+const appConfig = computed((): Config => <Config><unknown>basicsDraft.value)
+
+const loadBasicsSection = async () => {
   loading.value = true
-  while (Data().lastLoad == 0) {
-    await new Promise(resolve => setTimeout(resolve, 100))
+  errorMessage.value = ''
+  try {
+    const msg = await getConfigSection<unknown>('basics')
+    if (!msg.success || !msg.obj) {
+      errorMessage.value = msg.msg || i18n.global.t('failed')
+      push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
+      return
+    }
+    const loaded = normalizeBasicsSection(msg.obj.value)
+    basicsDraft.value = cloneBasicsDraft(loaded.draft)
+    savedBasics.value = cloneBasicsDraft(loaded.draft)
+    basicsPresent.value = loaded.present
+    basicsVersion.value = msg.obj.version
+  } finally {
+    loading.value = false
   }
-  oldConfig.value = JSON.parse(JSON.stringify(Data().config))
-  loading.value = false
+}
+
+onBeforeMount(() => {
+  void loadBasicsSection()
 })
 
-const stateChange = computed(() => {
-  return FindDiff.deepCompare(appConfig.value,oldConfig.value)
-})
+const stateChange = computed(() => hasBasicsChanges(savedBasics.value, basicsDraft.value, basicsPresent.value))
 
 const saveConfig = async () => {
+  if (loading.value || !stateChange.value) return
   loading.value = true
-  const success = await Data().save("config", "set", appConfig.value)
-  if (success) {
-    oldConfig.value = JSON.parse(JSON.stringify(Data().config))
+  errorMessage.value = ''
+  saveNotice.value = ''
+  applyResult.value = undefined
+  const submitted = cloneBasicsDraft(basicsDraft.value)
+  try {
+    const patch = buildBasicsPatch(savedBasics.value, submitted, basicsPresent.value)
+    const msg = await saveConfigSection('basics', patch, basicsVersion.value)
+    if (!msg.success || !msg.obj) {
+      errorMessage.value = msg.msg || i18n.global.t('failed')
+      push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
+      return
+    }
+    const saved = normalizeBasicsSection(msg.obj.value)
+    savedBasics.value = cloneBasicsDraft(saved.draft)
+    basicsPresent.value = saved.present
+    basicsVersion.value = msg.obj.version
+    // Preserve any edits made while the save was in flight.
+    if (basicsJsonEqual(basicsDraft.value, submitted)) {
+      basicsDraft.value = cloneBasicsDraft(saved.draft)
+    }
+    applyResult.value = msg.obj.apply
+    saveNotice.value = configSectionApplyNotice(msg.obj.apply, (key: string) => i18n.global.t(key))
+    push.success({ title: i18n.global.t('success'), message: saveNotice.value })
+  } finally {
     loading.value = false
   }
 }
@@ -744,9 +818,8 @@ const outboundTags = computed((): string[] => {
 
 const levels = ["trace", "debug", "info", "warn", "error", "fatal", "panic"]
 
-// Shared HTTP clients live at the top level of the config, beside log and dns.
 const httpClients = computed((): HttpClient[] => {
-  const config = appConfig.value
+  const config = basicsDraft.value
   if (!Array.isArray(config.http_clients)) config.http_clients = []
   return config.http_clients
 })

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +13,17 @@ import (
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/service"
 )
+
+func configSectionAPICompact(t *testing.T, raw json.RawMessage) string {
+	t.Helper()
+	var out strings.Builder
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		t.Fatalf("compact config json: %v", err)
+	}
+	out.Write(compact.Bytes())
+	return out.String()
+}
 
 func configSectionAPIStored(t *testing.T) string {
 	t.Helper()
@@ -212,5 +224,189 @@ func TestConfigSectionHTTPDualAuthDualBackend(t *testing.T) {
 			t.Fatalf("legacy /api/save broke: status=%d msg=%+v", resp.StatusCode, legacy)
 		}
 		_ = adminToken
+	})
+}
+
+func TestConfigSectionHTTPBasicsAndProvidersDualAuthDualBackend(t *testing.T) {
+	clientResourceForEachBackend(t, func(t *testing.T) {
+		srv, adminToken, apiv2 := clientResourceServer(t)
+		apiv2.ReloadTokens()
+		db := database.GetDB()
+		if _, err := (&service.SettingService{}).GetAllSetting(); err != nil {
+			t.Fatalf("seed settings: %v", err)
+		}
+		direct := &model.Outbound{Type: "direct", Tag: "direct", Options: json.RawMessage(`{}`)}
+		if err := db.Where("tag = ?", "direct").FirstOrCreate(direct).Error; err != nil {
+			t.Fatalf("seed direct outbound: %v", err)
+		}
+		const initial = `{"log":{"level":"info","output":"/var/log/base.log"},"ntp":{"enabled":true,"server":"time.example","server_port":123,"interval":"30m"},"experimental":{"cache_file":{"enabled":false},"clash_api":{"external_controller":"127.0.0.1:9090","secret":"api-clash-secret"}},"http_clients":[{"tag":"shared","detour":"direct"}],"certificate_providers":[{"tag":"p-old","type":"acme","domain":["old.example"],"email":"a@example.com","data_directory":"acme-old","dns01_challenge":{"provider":"cloudflare","api_token":"api-provider-secret-old"}}],"dns":{"servers":[],"rules":[]},"route":{"final":"direct","rules":[{"action":"sniff"}]},"custom":{"big":900719925474099312345,"fixed":1.2300},"unknownTop":{"secret":"api-top-secret"}}`
+		if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", initial).Error; err != nil {
+			t.Fatalf("seed config: %v", err)
+		}
+		panel := loginClientResource(t, srv)
+
+		// Cookie GET/POST basics: only the requested composite keys and patch
+		// semantics preserve omitted owned keys and every other block.
+		status, _, msg, raw := iv6Req(t, panel, http.MethodGet, srv.URL+"/api/config/sections/basics", "", "", "", true)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("panel GET basics status=%d body=%s", status, raw)
+		}
+		var basics struct {
+			Section string          `json:"section"`
+			Value   json.RawMessage `json:"value"`
+			Version string          `json:"version"`
+		}
+		iv5DecodeObj(t, msg, &basics)
+		if basics.Section != "basics" || basics.Version == "" {
+			t.Fatalf("panel GET basics = %+v raw=%s", basics, raw)
+		}
+		var basicsValueMap map[string]json.RawMessage
+		if err := json.Unmarshal(basics.Value, &basicsValueMap); err != nil {
+			t.Fatalf("decode basics value: %v raw=%s", err, basics.Value)
+		}
+		for key := range basicsValueMap {
+			switch key {
+			case "log", "ntp", "experimental", "http_clients":
+			default:
+				t.Fatalf("basics GET included unrelated key %q value=%s", key, basics.Value)
+			}
+		}
+		for _, forbidden := range []string{"api-provider-secret-old", "api-top-secret", `"certificate_providers"`, `"dns"`, `"route"`, `"custom"`, `"unknownTop"`} {
+			if strings.Contains(string(raw), forbidden) || strings.Contains(string(basics.Value), forbidden) {
+				t.Fatalf("basics GET leaked %q body=%s value=%s", forbidden, raw, basics.Value)
+			}
+		}
+		basicsBody, _ := json.Marshal(map[string]any{"version": basics.Version, "value": json.RawMessage(`{"log":{"level":"debug"}}`)})
+		status, _, msg, raw = iv6Req(t, panel, http.MethodPost, srv.URL+"/api/config/sections/basics", "", "", string(basicsBody), true)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("panel POST basics status=%d body=%s", status, raw)
+		}
+		var savedBasics struct {
+			Section string          `json:"section"`
+			Value   json.RawMessage `json:"value"`
+			Version string          `json:"version"`
+			Apply   struct {
+				State   string `json:"state"`
+				Version string `json:"version"`
+			} `json:"apply"`
+		}
+		iv5DecodeObj(t, msg, &savedBasics)
+		if savedBasics.Section != "basics" || savedBasics.Version == basics.Version || savedBasics.Apply.State == "" || savedBasics.Apply.Version == "" {
+			t.Fatalf("saved basics = %+v", savedBasics)
+		}
+		stored := configSectionAPIStored(t)
+		var storedMap map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(stored), &storedMap); err != nil {
+			t.Fatalf("parse stored config: %v", err)
+		}
+		if !strings.Contains(configSectionAPICompact(t, storedMap["log"]), `"level":"debug"`) || !strings.Contains(configSectionAPICompact(t, storedMap["ntp"]), "time.example") || !strings.Contains(configSectionAPICompact(t, storedMap["custom"]), "900719925474099312345") || !strings.Contains(configSectionAPICompact(t, storedMap["custom"]), "1.2300") || !strings.Contains(configSectionAPICompact(t, storedMap["unknownTop"]), "api-top-secret") {
+			t.Fatalf("stored after basics patch = %s", stored)
+		}
+		// Explicit null deletes ntp only; other keys remain.
+		deleteBody, _ := json.Marshal(map[string]any{"version": savedBasics.Version, "value": json.RawMessage(`{"ntp":null}`)})
+		status, _, msg, raw = iv6Req(t, panel, http.MethodPost, srv.URL+"/api/config/sections/basics", "", "", string(deleteBody), true)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("panel POST basics delete status=%d body=%s", status, raw)
+		}
+		iv5DecodeObj(t, msg, &savedBasics)
+		var storedRoot map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(configSectionAPIStored(t)), &storedRoot); err != nil {
+			t.Fatalf("parse stored root: %v", err)
+		}
+		if _, ok := storedRoot["ntp"]; ok {
+			t.Fatalf("basics delete left ntp: %s", storedRoot["ntp"])
+		}
+		if !strings.Contains(configSectionAPICompact(t, storedRoot["log"]), `"level":"debug"`) || !strings.Contains(configSectionAPICompact(t, storedRoot["experimental"]), "clash-secret") || !strings.Contains(configSectionAPICompact(t, storedRoot["http_clients"]), "shared") {
+			t.Fatalf("basics delete changed other owned keys: %s", storedRoot)
+		}
+
+		// Token GET/POST certificate_providers: only array changes; other blocks
+		// and secrets outside it are untouched and audit stays sanitized.
+		status, _, msg, raw = iv6Req(t, srv.Client(), http.MethodGet, srv.URL+"/apiv2/config/sections/certificate_providers", adminToken, "", "", false)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("token GET providers status=%d body=%s", status, raw)
+		}
+		var providers struct {
+			Section string          `json:"section"`
+			Value   json.RawMessage `json:"value"`
+			Version string          `json:"version"`
+		}
+		iv5DecodeObj(t, msg, &providers)
+		if providers.Section != "certificate_providers" || providers.Version == "" || !strings.Contains(string(providers.Value), "p-old") {
+			t.Fatalf("token GET providers = %+v raw=%s", providers, raw)
+		}
+		providerValue := json.RawMessage(`[{"tag":"p-new","type":"acme","domain":["new.example"],"email":"a@example.com","data_directory":"acme-new","dns01_challenge":{"provider":"cloudflare","api_token":"api-provider-secret-new"}}]`)
+		providerBody, _ := json.Marshal(map[string]any{"version": providers.Version, "value": providerValue})
+		status, _, msg, raw = iv6Req(t, srv.Client(), http.MethodPost, srv.URL+"/apiv2/config/sections/certificate_providers", adminToken, "", string(providerBody), false)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("token POST providers status=%d body=%s", status, raw)
+		}
+		if err := json.Unmarshal([]byte(configSectionAPIStored(t)), &storedRoot); err != nil {
+			t.Fatalf("parse stored root after providers: %v", err)
+		}
+		if !strings.Contains(configSectionAPICompact(t, storedRoot["certificate_providers"]), "p-new") || strings.Contains(configSectionAPICompact(t, storedRoot["certificate_providers"]), "p-old") {
+			t.Fatalf("providers save did not replace array: %s", storedRoot["certificate_providers"])
+		}
+		for _, key := range []string{"log", "experimental", "http_clients", "dns", "route", "custom", "unknownTop"} {
+			if len(storedRoot[key]) == 0 {
+				t.Fatalf("providers save removed unrelated key %q", key)
+			}
+		}
+		var tokenAudit model.Changes
+		if err := db.Where("key = ? AND action = ?", "config", "section").Order("id DESC").First(&tokenAudit).Error; err != nil || tokenAudit.Actor == "" {
+			t.Fatalf("providers audit = %+v err=%v", tokenAudit, err)
+		}
+		for _, secret := range []string{"api-provider-secret-new", "api-provider-secret-old", "api-clash-secret", "api-top-secret"} {
+			if strings.Contains(string(tokenAudit.Obj), secret) {
+				t.Fatalf("providers audit leaked %q: %s", secret, tokenAudit.Obj)
+			}
+		}
+
+		// Invalid/stale requests reject with static safe errors and no writes.
+		beforeBad := configSectionAPIStored(t)
+		var auditBefore int64
+		db.Model(&model.Changes{}).Where("key = ? AND action = ?", "config", "section").Count(&auditBefore)
+		_, versionBefore, appliedBefore, _ := service.CoreApplyPending()
+		badBodies := []struct {
+			path, token, body, code string
+			panel                   bool
+		}{
+			{"/api/config/sections/basics", "", fmt.Sprintf(`{"version":%q,"value":{"dns":{"servers":[]}}}`, savedBasics.Version), "INVALID_SECTION_VALUE", true},
+			{"/api/config/sections/basics", "", fmt.Sprintf(`{"version":%q,"value":{"log":{"level":"info"}}}`, basics.Version), "CONFIG_SECTION_CONFLICT", true},
+			{"/apiv2/config/sections/certificate_providers", adminToken, fmt.Sprintf(`{"version":%q,"value":{"tag":"bad"}}`, providers.Version), "INVALID_SECTION_VALUE", false},
+			{"/apiv2/config/sections/certificate_providers", adminToken, fmt.Sprintf(`{"version":%q,"value":[{"tag":"stale","type":"acme","domain":["stale.example"],"email":"a@example.com","data_directory":"acme-stale"}]}`, providers.Version), "CONFIG_SECTION_CONFLICT", false},
+		}
+		for _, tc := range badBodies {
+			status, _, msg, raw = iv6Req(t, func() *http.Client {
+				if tc.panel {
+					return panel
+				}
+				return srv.Client()
+			}(), http.MethodPost, srv.URL+tc.path, tc.token, "", tc.body, tc.panel)
+			if status != http.StatusOK || msg.Success {
+				t.Fatalf("bad section body %s accepted status=%d body=%s", tc.body, status, raw)
+			}
+			code, _ := configSectionAPIErrorCode(t, msg)
+			if code != tc.code {
+				t.Fatalf("bad section body code=%q want %q body=%s", code, tc.code, raw)
+			}
+			for _, secret := range []string{"api-clash-secret", "api-provider-secret", "api-top-secret"} {
+				if strings.Contains(string(raw), secret) {
+					t.Fatalf("bad section error leaked secret %q: %s", secret, raw)
+				}
+			}
+		}
+		if configSectionAPIStored(t) != beforeBad {
+			t.Fatal("bad basics/providers requests changed stored config")
+		}
+		var auditAfter int64
+		db.Model(&model.Changes{}).Where("key = ? AND action = ?", "config", "section").Count(&auditAfter)
+		if auditAfter != auditBefore {
+			t.Fatalf("bad requests wrote audit: %d -> %d", auditBefore, auditAfter)
+		}
+		_, versionAfter, appliedAfter, _ := service.CoreApplyPending()
+		if versionAfter != versionBefore || appliedAfter != appliedBefore {
+			t.Fatalf("bad requests changed core version: %d/%d -> %d/%d", versionBefore, appliedBefore, versionAfter, appliedAfter)
+		}
 	})
 }

@@ -1,6 +1,6 @@
 import HttpUtils, { type Msg } from '@/plugins/httputil'
 
-export type ConfigSectionName = 'dns' | 'route'
+export type ConfigSectionName = 'dns' | 'route' | 'basics' | 'certificate_providers'
 
 export interface ConfigSectionApply {
   state: 'applied' | 'pending' | 'failed' | 'notRequired' | string

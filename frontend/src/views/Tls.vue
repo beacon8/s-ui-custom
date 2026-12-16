@@ -173,15 +173,38 @@
         <h2 class="tls-section-title">
           {{ $t('tls.provider.title') }}
         </h2>
-        <a-button
-          type="default"
-          class="tls-section-action"
-          :loading="providerLoading"
-          @click="showProviderModal(-1)"
-        >
-          {{ $t('tls.addProvider') }}
-        </a-button>
+        <a-space class="tls-section-action">
+          <a-button
+            type="primary"
+            :loading="providerLoading"
+            :disabled="!providerDirty"
+            @click="saveProviders"
+          >
+            {{ $t('actions.save') }}
+          </a-button>
+          <a-button
+            type="default"
+            :loading="providerLoading"
+            @click="showProviderModal(-1)"
+          >
+            {{ $t('tls.addProvider') }}
+          </a-button>
+        </a-space>
       </div>
+      <a-alert
+        v-if="providerError"
+        type="error"
+        show-icon
+        :message="providerError"
+        style="margin-bottom: 12px;"
+      />
+      <a-alert
+        v-if="providerNotice"
+        :type="providerApplyAlertType"
+        show-icon
+        :message="providerNotice"
+        style="margin-bottom: 12px;"
+      />
 
       <a-row
         v-if="filteredProviders.length > 0"
@@ -315,14 +338,19 @@
 import TlsVue from '@/layouts/modals/Tls.vue'
 import CertProviderVue from '@/layouts/modals/CertProvider.vue'
 import Data from '@/store/modules/data'
-import { computed, ref } from 'vue'
+import { computed, onBeforeMount, ref } from 'vue'
+import { push } from 'notivue'
 import { Inbound } from '@/types/inbounds'
 import { tls, certProvider } from '@/types/tls'
-import { Config } from '@/types/config'
-
-// Certificate providers are not part of the generated Config type yet, so the
-// config is read through a view of it that adds them.
-type ConfigWithProviders = Config & { certificate_providers?: certProvider[] }
+import { i18n } from '@/locales'
+import {
+  configSectionApplyAlertType,
+  configSectionApplyNotice,
+  getConfigSection,
+  saveConfigSection,
+  type ConfigSectionApply,
+} from '@/clients/configSections'
+import { basicsJsonEqual } from '@/clients/basicsSection'
 
 const search = ref('')
 
@@ -383,14 +411,45 @@ const delTls = async (id: number) => {
   await Data().save("tls", "del", id)
 }
 
-// Certificate providers live in the base config, so each change is written
-// back through the config object as a whole, the same way the rules page does.
-const appConfig = computed((): ConfigWithProviders => Data().config)
+// Certificate providers are their own top-level config array. The page keeps
+// only that array in a local draft/version; TLS entity CRUD stays on the
+// existing /api/save("tls") path and polling Data().config never overwrites it.
+const normalizeProviders = (value: unknown): certProvider[] => {
+  if (!Array.isArray(value)) return []
+  return JSON.parse(JSON.stringify(value)) as certProvider[]
+}
 
-const providers = computed((): certProvider[] => {
-  const config = appConfig.value
-  if (!Array.isArray(config.certificate_providers)) config.certificate_providers = []
-  return config.certificate_providers
+const providers = ref<certProvider[]>([])
+const savedProviders = ref<certProvider[]>([])
+const providersVersion = ref('')
+const providerLoading = ref(false)
+const providerError = ref('')
+const providerNotice = ref('')
+const providerApply = ref<ConfigSectionApply | undefined>(undefined)
+const providerApplyAlertType = computed(() => configSectionApplyAlertType(providerApply.value))
+const providerDirty = computed(() => !basicsJsonEqual(providers.value, savedProviders.value))
+
+const loadProviders = async () => {
+  providerLoading.value = true
+  providerError.value = ''
+  try {
+    const msg = await getConfigSection<unknown>('certificate_providers')
+    if (!msg.success || !msg.obj) {
+      providerError.value = msg.msg || i18n.global.t('failed')
+      push.error({ title: i18n.global.t('failed'), message: providerError.value })
+      return
+    }
+    const loaded = normalizeProviders(msg.obj.value)
+    providers.value = normalizeProviders(loaded)
+    savedProviders.value = normalizeProviders(loaded)
+    providersVersion.value = msg.obj.version
+  } finally {
+    providerLoading.value = false
+  }
+}
+
+onBeforeMount(() => {
+  void loadProviders()
 })
 
 const providerTags = computed((): string[] => providers.value.map(p => p.tag))
@@ -405,7 +464,6 @@ const providerTypeNames: Record<string, string> = {
 }
 const providerTypeName = (type: string): string => providerTypeNames[type] ?? type
 
-const providerLoading = ref(false)
 const providerModal = ref({ visible: false, index: -1, data: "" })
 
 const showProviderModal = (index: number) => {
@@ -417,8 +475,14 @@ const closeProviderModal = () => { providerModal.value.visible = false }
 
 const saveProviderModal = async (data: certProvider) => {
   const index = providerModal.value.index
-  if (index == -1) providers.value.push(data)
-  else providers.value[index] = data
+  const next = normalizeProviders(providers.value)
+  if (index == -1) {
+    next.push(data)
+    providerModal.value.index = next.length - 1
+  } else {
+    next[index] = data
+  }
+  providers.value = next
   const success = await saveProviders()
   if (success) providerModal.value.visible = false
 }
@@ -426,20 +490,45 @@ const saveProviderModal = async (data: certProvider) => {
 const cloneProvider = async (index: number) => {
   const copy = <certProvider>JSON.parse(JSON.stringify(providers.value[index]))
   while (providerTags.value.includes(copy.tag)) copy.tag += "-copy"
-  providers.value.push(copy)
+  providers.value = [...providers.value, copy]
   await saveProviders()
 }
 
 const delProvider = async (index: number) => {
-  providers.value.splice(index, 1)
+  const next = normalizeProviders(providers.value)
+  next.splice(index, 1)
+  providers.value = next
   await saveProviders()
 }
 
 const saveProviders = async (): Promise<boolean> => {
+  if (providerLoading.value) return false
   providerLoading.value = true
-  const success = await Data().save("config", "set", appConfig.value)
-  providerLoading.value = false
-  return success
+  providerError.value = ''
+  providerNotice.value = ''
+  providerApply.value = undefined
+  const submitted = normalizeProviders(providers.value)
+  try {
+    const msg = await saveConfigSection('certificate_providers', submitted, providersVersion.value)
+    if (!msg.success || !msg.obj) {
+      providerError.value = msg.msg || i18n.global.t('failed')
+      push.error({ title: i18n.global.t('failed'), message: providerError.value })
+      return false
+    }
+    const saved = normalizeProviders(msg.obj.value)
+    savedProviders.value = normalizeProviders(saved)
+    providersVersion.value = msg.obj.version
+    // Preserve edits made while the save request was in flight.
+    if (basicsJsonEqual(providers.value, submitted)) {
+      providers.value = normalizeProviders(saved)
+    }
+    providerApply.value = msg.obj.apply
+    providerNotice.value = configSectionApplyNotice(msg.obj.apply, (key: string) => i18n.global.t(key))
+    push.success({ title: i18n.global.t('success'), message: providerNotice.value })
+    return true
+  } finally {
+    providerLoading.value = false
+  }
 }
 </script>
 
