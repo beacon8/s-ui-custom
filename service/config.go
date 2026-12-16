@@ -525,10 +525,13 @@ func (s *ConfigService) saveInternal(obj string, act string, data json.RawMessag
 		return nil, common.NewError("database is not initialized")
 	}
 	var unlockSettlement func()
+	var legacyResetPrepared bool
 	if obj == "clients" && act == "edit" {
-		// The transaction detects legacy resets after locking the client row.
-		// Take the settlement lock first, while sampling can still write.
-		unlockSettlement = lockLegacyStatsReset()
+		var resetErr *ClientResourceError
+		unlockSettlement, legacyResetPrepared, resetErr = beginLegacyClientEdit(db, data)
+		if resetErr != nil {
+			return nil, resetErr
+		}
 		defer unlockSettlement()
 	}
 	// Hold the commit-order lock across the transaction and its commit while
@@ -593,7 +596,7 @@ func (s *ConfigService) saveInternal(obj string, act string, data json.RawMessag
 				}
 			}
 		} else {
-			inboundIds, err = s.ClientService.Save(tx, act, data, hostname)
+			inboundIds, err = s.ClientService.save(tx, act, data, hostname, legacyResetPrepared)
 		}
 		if err == nil && len(inboundIds) > 0 {
 			objs = append(objs, "inbounds")

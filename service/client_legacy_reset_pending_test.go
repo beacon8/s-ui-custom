@@ -21,15 +21,15 @@ func TestLegacyClientEditResetPending(t *testing.T) {
 		oldApplyCommit, oldSkipPublish := coreApplyCommitHook, coreApplySkipPublishHook
 		oldUpdate := atomic.LoadInt64(&LastUpdate)
 		statsMu.Lock()
-		oldStats, oldUsage, oldOnline := pendingStats, pendingUsage, onlineResources
-		pendingStats, pendingUsage = nil, nil
+		oldStats, oldUsage, oldOnline, oldUncertain := pendingStats, pendingUsage, onlineResources, uncertainStatsCommit
+		pendingStats, pendingUsage, uncertainStatsCommit = nil, nil, nil
 		statsMu.Unlock()
 		t.Cleanup(func() {
 			corePtr, statsCommit = oldCore, oldCommit
 			coreApplyCommitHook, coreApplySkipPublishHook = oldApplyCommit, oldSkipPublish
 			atomic.StoreInt64(&LastUpdate, oldUpdate)
 			statsMu.Lock()
-			pendingStats, pendingUsage, onlineResources = oldStats, oldUsage, oldOnline
+			pendingStats, pendingUsage, onlineResources, uncertainStatsCommit = oldStats, oldUsage, oldOnline, oldUncertain
 			statsMu.Unlock()
 		})
 
@@ -63,7 +63,7 @@ func TestLegacyClientEditResetPending(t *testing.T) {
 				{Resource: "user", Tag: "alice", Traffic: down},
 			})
 		}
-		edit := func(desc string, totalUp, totalDown int64) error {
+		editData := func(desc string, totalUp, totalDown int64) json.RawMessage {
 			t.Helper()
 			data, err := json.Marshal(map[string]any{
 				"id": id, "name": "alice", "enable": true, "inbounds": []uint{},
@@ -72,7 +72,10 @@ func TestLegacyClientEditResetPending(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = (&ConfigService{}).Save("clients", "edit", data, "", "admin", "example.com")
+			return data
+		}
+		edit := func(desc string, totalUp, totalDown int64) error {
+			_, err := (&ConfigService{}).Save("clients", "edit", editData(desc, totalUp, totalDown), "", "admin", "example.com")
 			return err
 		}
 		check := func(desc string, up, down, baseUp, baseDown, cycle, audits int64) {
@@ -112,9 +115,39 @@ func TestLegacyClientEditResetPending(t *testing.T) {
 		}
 		check("ordinary", 2, 3, 0, 0, 0, 1)
 
+		statsMu.Lock()
+		uncertainStatsCommit = &statsCommitBatch{db: db, err: errStatsCommitUnknown}
+		statsMu.Unlock()
+		err = edit("unknown", 2, 3)
+		var uncertain *ClientResourceError
+		if !errors.As(err, &uncertain) || uncertain.Code != "COMMIT_UNCERTAIN" {
+			t.Fatalf("legacy reset with an unknown commit: want COMMIT_UNCERTAIN, got %v", err)
+		}
+		check("ordinary", 2, 3, 0, 0, 0, 1)
+		statsMu.Lock()
+		uncertainStatsCommit = nil
+		statsMu.Unlock()
+
 		if err := settle(nil); err != nil {
 			t.Fatal(err)
 		}
+		check("ordinary", 72, 43, 0, 0, 0, 1)
+		// Model a preflight that classified the form as ordinary, followed by
+		// an in-transaction decision that the now-current baseline requires a cut.
+		func() {
+			unlock := lockLegacyStatsReset()
+			defer unlock()
+			tx := db.Begin()
+			if tx.Error != nil {
+				t.Fatal(tx.Error)
+			}
+			defer tx.Rollback()
+			_, err := (&ClientService{}).save(tx, "edit", editData("needs retry", 2, 3), "example.com", false)
+			var retry *ClientResourceError
+			if !errors.As(err, &retry) || retry.Code != "DB_BUSY" {
+				t.Fatalf("unprepared legacy reset: want DB_BUSY, got %v", err)
+			}
+		}()
 		check("ordinary", 72, 43, 0, 0, 0, 1)
 		if err := edit("reset", 2, 3); err != nil {
 			t.Fatalf("legacy reset after settlement: %v", err)
