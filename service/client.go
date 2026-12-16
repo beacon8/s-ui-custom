@@ -870,11 +870,7 @@ func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, er
 		inboundIds = common.UnionUintArray(inboundIds, ids)
 	}
 
-	removedBindings, err := deleteBindingsForClients(tx, clientIDs)
-	if err != nil {
-		return nil, false, err
-	}
-	changed, err := s.removeClientRoutes(tx, names)
+	changed, err := deleteClientResources(tx, names, clientIDs)
 	if err != nil {
 		return nil, false, err
 	}
@@ -896,13 +892,6 @@ func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, er
 	if err = DeleteClientSubscriptions(tx, ids); err != nil {
 		return nil, false, err
 	}
-	bindingChanged, err := cleanupDeletedClientOutbounds(tx, removedBindings)
-	if err != nil {
-		return nil, false, err
-	}
-	if bindingChanged {
-		changed = true
-	}
 	return inboundIds, changed, nil
 }
 
@@ -919,130 +908,6 @@ func authUserNames(raw json.RawMessage) []string {
 		return []string{name}
 	}
 	return nil
-}
-
-// removeClientRoutes deletes the generated route/outbound pair for each name.
-// The stored config is updated in the same transaction as the outbound rows.
-func (s *ClientService) removeClientRoutes(tx *gorm.DB, names map[string]bool) (bool, error) {
-	var setting model.Setting
-	if err := tx.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil {
-		return false, err
-	}
-	if strings.TrimSpace(setting.Value) == "" {
-		return false, nil
-	}
-	var cfg SingBoxConfig
-	if err := json.Unmarshal([]byte(setting.Value), &cfg); err != nil {
-		return false, common.NewError("cannot read the stored route config: ", err)
-	}
-	route := map[string]json.RawMessage{}
-	if len(cfg.Route) > 0 {
-		if err := json.Unmarshal(cfg.Route, &route); err != nil {
-			return false, common.NewError("cannot read route: ", err)
-		}
-	}
-	var rules []json.RawMessage
-	if raw, ok := route["rules"]; ok && len(raw) > 0 {
-		if err := json.Unmarshal(raw, &rules); err != nil {
-			return false, common.NewError("cannot read route rules: ", err)
-		}
-	}
-
-	removedTags := make(map[string]bool)
-	removedRule := false
-	kept := make([]json.RawMessage, 0, len(rules))
-	for _, rule := range rules {
-		var probe struct {
-			AuthUser json.RawMessage `json:"auth_user"`
-			Action   string          `json:"action"`
-			Outbound string          `json:"outbound"`
-			Type     string          `json:"type"`
-			Invert   bool            `json:"invert"`
-		}
-		if err := json.Unmarshal(rule, &probe); err != nil {
-			kept = append(kept, rule)
-			continue
-		}
-		users := authUserNames(probe.AuthUser)
-		// Only simple top-level auth_user rules are safe to delete. Logical or
-		// inverted rules can affect other users, so they stay untouched.
-		if len(users) == 0 || probe.Type == "logical" || probe.Invert {
-			kept = append(kept, rule)
-			continue
-		}
-		allDeleted := true
-		for _, user := range users {
-			if !names[user] {
-				allDeleted = false
-				break
-			}
-		}
-		if !allDeleted {
-			kept = append(kept, rule)
-			continue
-		}
-		if probe.Outbound != "" {
-			removedTags[probe.Outbound] = true
-		}
-		removedRule = true
-	}
-	if !removedRule {
-		return false, nil
-	}
-
-	// Keep an outbound that is still the route.final or referenced by a
-	// surviving rule; deleting it would make the stored config invalid.
-	referenced := make(map[string]bool)
-	for _, rule := range kept {
-		var probe struct {
-			Outbound string `json:"outbound"`
-		}
-		if json.Unmarshal(rule, &probe) == nil && probe.Outbound != "" {
-			referenced[probe.Outbound] = true
-		}
-	}
-	referenced[routeFinal(route)] = true
-	for tag := range removedTags {
-		if referenced[tag] {
-			delete(removedTags, tag)
-		}
-	}
-
-	encodedRules, err := json.Marshal(kept)
-	if err != nil {
-		return false, err
-	}
-	route["rules"] = encodedRules
-	encodedRoute, err := json.Marshal(route)
-	if err != nil {
-		return false, err
-	}
-	cfg.Route = encodedRoute
-	encodedConfig, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return false, err
-	}
-	if err = tx.Model(model.Setting{}).Where("key = ?", "config").Update("value", string(encodedConfig)).Error; err != nil {
-		return false, err
-	}
-	for tag := range removedTags {
-		var outbound model.Outbound
-		err := tx.Where("tag = ?", tag).First(&outbound).Error
-		if err == gorm.ErrRecordNotFound {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		// Built-in outbounds are shared defaults, not per-client resources.
-		if outbound.Type == "direct" || outbound.Type == "block" {
-			continue
-		}
-		if err = tx.Where("tag = ?", tag).Delete(model.Outbound{}).Error; err != nil {
-			return false, err
-		}
-	}
-	return true, nil
 }
 
 func routeFinal(route map[string]json.RawMessage) string {

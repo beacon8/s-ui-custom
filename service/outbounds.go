@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -251,13 +252,11 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 			changed bool
 		}
 		seen := make(map[string]bool, len(items))
-		structuralErr := make(map[int]error)
-		firstStructural := len(items)
+		firstStructuralErr := error(nil)
 		tags := make([]string, 0, len(items))
-		trimmedTags := make([]string, len(items))
-		for i, raw := range items {
+		trimmedTags := make([]string, 0, len(items))
+		for _, raw := range items {
 			tag := strings.TrimSpace(raw.Tag)
-			trimmedTags[i] = tag
 			var itemErr error
 			if tag == "" {
 				itemErr = common.NewError("outbound target tag is empty")
@@ -272,15 +271,11 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 				}
 			}
 			if itemErr != nil {
-				structuralErr[i] = itemErr
-				if i < firstStructural {
-					firstStructural = i
-				}
-				continue
+				firstStructuralErr = itemErr
+				break
 			}
-			if i < firstStructural {
-				tags = append(tags, tag)
-			}
+			tags = append(tags, tag)
+			trimmedTags = append(trimmedTags, tag)
 		}
 		// Phase 1: resolve requested tags to stable IDs without relying on
 		// per-item queries. Phase 2: lock every candidate row in globally
@@ -301,13 +296,9 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 		if err != nil {
 			return CoreApplyRequest{}, err
 		}
-		limits := len(items)
-		if firstStructural < limits {
-			limits = firstStructural
-		}
-		plans := make([]replacePlan, 0, limits)
-		changedIDs := make([]uint, 0, limits)
-		for i := 0; i < limits; i++ {
+		plans := make([]replacePlan, 0, len(trimmedTags))
+		changedIDs := make([]uint, 0, len(trimmedTags))
+		for i := 0; i < len(trimmedTags); i++ {
 			item := items[i]
 			tag := trimmedTags[i]
 			kickoff, ok := initialByTag[tag]
@@ -322,11 +313,9 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 			if kind != "socks" && kind != "http" {
 				return CoreApplyRequest{}, common.NewErrorf("outbound %q: type %q is not supported", tag, outbound.Type)
 			}
-			options := make(map[string]json.RawMessage)
-			if len(outbound.Options) > 0 {
-				if err := json.Unmarshal(outbound.Options, &options); err != nil {
-					return CoreApplyRequest{}, common.NewErrorf("outbound %q: invalid options", tag)
-				}
+			options, err := outboundStoredOptionsMap(outbound.Options)
+			if err != nil {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q: invalid options", tag)
 			}
 			options["server"] = mustJSON(strings.TrimSpace(item.Server))
 			options["server_port"] = mustJSON(item.ServerPort)
@@ -346,8 +335,8 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 				changedIDs = append(changedIDs, outbound.Id)
 			}
 		}
-		if firstStructural < len(items) {
-			return CoreApplyRequest{}, structuralErr[firstStructural]
+		if firstStructuralErr != nil {
+			return CoreApplyRequest{}, firstStructuralErr
 		}
 		routeChanged := false
 		if len(changedIDs) > 0 {
@@ -436,6 +425,24 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 		result.Warning = fmt.Sprintf("configuration saved, but reloading the outbound list failed: %s", coreApplyErrorSummary(err))
 	}
 	return result, nil
+}
+
+func outboundStoredOptionsMap(raw []byte) (map[string]json.RawMessage, error) {
+	if len(raw) == 0 {
+		return map[string]json.RawMessage{}, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, fmt.Errorf("outbound options must be a JSON object")
+	}
+	var options map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &options); err != nil {
+		return nil, err
+	}
+	if options == nil {
+		return nil, fmt.Errorf("outbound options must be a JSON object")
+	}
+	return options, nil
 }
 
 func mustJSON(value interface{}) json.RawMessage {

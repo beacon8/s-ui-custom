@@ -379,34 +379,43 @@ func sameClientBindingSet(a, b []model.ClientEgressBinding) bool {
 	return true
 }
 
-func legacyClientRouteOutboundTagsTx(tx *gorm.DB, names map[string]bool) ([]string, error) {
+type clientRouteRemovalPlan struct {
+	setting       model.Setting
+	removed       bool
+	encodedValue  string
+	candidateTags []string
+}
+
+func planClientRouteRemoval(tx *gorm.DB, names map[string]bool) (clientRouteRemovalPlan, error) {
+	var plan clientRouteRemovalPlan
 	if len(names) == 0 {
-		return nil, nil
+		return plan, nil
 	}
-	var row model.Setting
-	if err := tx.Where("key = ?", "config").Limit(1).Find(&row).Error; err != nil {
-		return nil, err
+	var setting model.Setting
+	if err := tx.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil {
+		return plan, err
 	}
-	if strings.TrimSpace(row.Value) == "" {
-		return nil, nil
+	if strings.TrimSpace(setting.Value) == "" {
+		return plan, nil
 	}
 	var cfg SingBoxConfig
-	if err := json.Unmarshal([]byte(row.Value), &cfg); err != nil {
-		return nil, common.NewError("cannot read the stored route config: ", err)
+	if err := json.Unmarshal([]byte(setting.Value), &cfg); err != nil {
+		return plan, common.NewError("cannot read the stored route config: ", err)
 	}
 	route := map[string]json.RawMessage{}
 	if len(cfg.Route) > 0 {
 		if err := json.Unmarshal(cfg.Route, &route); err != nil {
-			return nil, common.NewError("cannot read route: ", err)
+			return plan, common.NewError("cannot read route: ", err)
 		}
 	}
 	var rules []json.RawMessage
 	if raw, ok := route["rules"]; ok && len(raw) > 0 {
 		if err := json.Unmarshal(raw, &rules); err != nil {
-			return nil, common.NewError("cannot read route rules: ", err)
+			return plan, common.NewError("cannot read route rules: ", err)
 		}
 	}
 	removedTags := make(map[string]bool)
+	removedRule := false
 	kept := make([]json.RawMessage, 0, len(rules))
 	for _, rule := range rules {
 		var probe struct {
@@ -421,6 +430,8 @@ func legacyClientRouteOutboundTagsTx(tx *gorm.DB, names map[string]bool) ([]stri
 			continue
 		}
 		users := authUserNames(probe.AuthUser)
+		// Only simple top-level auth_user rules are safe to delete. Logical or
+		// inverted rules, including nested rules inside them, stay untouched.
 		if len(users) == 0 || probe.Type == "logical" || probe.Invert {
 			kept = append(kept, rule)
 			continue
@@ -439,142 +450,125 @@ func legacyClientRouteOutboundTagsTx(tx *gorm.DB, names map[string]bool) ([]stri
 		if probe.Outbound != "" {
 			removedTags[probe.Outbound] = true
 		}
+		removedRule = true
 	}
-	if len(removedTags) == 0 {
-		return nil, nil
+	if !removedRule {
+		return plan, nil
 	}
+	encodedRules, err := json.Marshal(kept)
+	if err != nil {
+		return plan, err
+	}
+	route["rules"] = encodedRules
+	encodedRoute, err := json.Marshal(route)
+	if err != nil {
+		return plan, err
+	}
+	cfg.Route = encodedRoute
+	encodedConfig, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return plan, err
+	}
+	// Retained rules can reference outbounds at any depth (logical nesting,
+	// etc.) and route.final is always a live reference. Exclude every
+	// referenced tag before choosing legacy rows to lock/clean.
 	referenced := make(map[string]bool)
-	for _, rule := range kept {
-		var probe struct {
-			Outbound string `json:"outbound"`
-		}
-		if json.Unmarshal(rule, &probe) == nil && probe.Outbound != "" {
-			referenced[probe.Outbound] = true
-		}
+	var routeValue any
+	if err := json.Unmarshal(encodedRoute, &routeValue); err != nil {
+		return plan, err
 	}
-	referenced[routeFinal(route)] = true
+	collectOutboundTags(routeValue, referenced)
+	candidates := make([]string, 0, len(removedTags))
 	for tag := range removedTags {
-		if referenced[tag] {
-			delete(removedTags, tag)
+		if !referenced[tag] {
+			candidates = append(candidates, tag)
 		}
 	}
-	tags := make([]string, 0, len(removedTags))
-	for tag := range removedTags {
-		tags = append(tags, tag)
-	}
-	return normalizeStringList(tags), nil
+	plan.setting = setting
+	plan.removed = true
+	plan.encodedValue = string(encodedConfig)
+	plan.candidateTags = normalizeStringList(candidates)
+	return plan, nil
 }
 
-func sameStringSet(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	seen := make(map[string]bool, len(a))
-	for _, value := range a {
-		seen[value] = true
-	}
-	for _, value := range b {
-		if !seen[value] {
-			return false
-		}
-	}
-	return true
-}
-
-func deleteBindingsForClients(tx *gorm.DB, clientIDs []uint) ([]model.ClientEgressBinding, error) {
+func deleteClientResources(tx *gorm.DB, names map[string]bool, clientIDs []uint) (bool, error) {
 	if len(clientIDs) == 0 {
-		return nil, nil
+		return false, nil
 	}
 	ids := normalizeUintList(clientIDs)
 	removed, err := loadClientBindingsTx(tx, ids)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	// Collect every related outbound ID before deleting bindings: bound
-	// outbounds plus legacy generated-route outbounds that removeClientRoutes
-	// will delete by tag. Lock them globally in ascending stable-ID order, then
-	// re-check the client bindings before removing anything.
-	names := make(map[string]bool)
-	for _, chunk := range chunkUintIDs(ids) {
-		var clients []model.Client
-		if err := tx.Select("id", "name").Where("id IN ?", chunk).Find(&clients).Error; err != nil {
-			return nil, err
-		}
-		for _, client := range clients {
-			if client.Name != "" {
-				names[client.Name] = true
-			}
-		}
-	}
-	legacyTags, err := legacyClientRouteOutboundTagsTx(tx, names)
+	routePlan, err := planClientRouteRemoval(tx, names)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	outboundIDs := make([]uint, 0, len(removed)+len(legacyTags))
+	legacyRowsByTag := make(map[string]model.Outbound)
+	if len(routePlan.candidateTags) > 0 {
+		rows, err := loadOutboundsByTagsTx(tx, routePlan.candidateTags)
+		if err != nil {
+			return false, err
+		}
+		legacyRowsByTag = rows
+	}
+	outboundIDs := make([]uint, 0, len(removed)+len(legacyRowsByTag))
 	for _, binding := range removed {
 		outboundIDs = append(outboundIDs, binding.OutboundId)
 	}
-	legacyIDsByTag := make(map[string]uint, len(legacyTags))
-	if len(legacyTags) > 0 {
-		legacyOutbounds, err := loadOutboundsByTagsTx(tx, legacyTags)
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range legacyOutbounds {
-			legacyIDsByTag[row.Tag] = row.Id
-			outboundIDs = append(outboundIDs, row.Id)
-		}
+	for _, row := range legacyRowsByTag {
+		outboundIDs = append(outboundIDs, row.Id)
 	}
 	lockedOutbounds, err := lockOutboundRowsByIDsTx(tx, outboundIDs)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	current, err := loadClientBindingsTx(tx, ids)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	if !sameClientBindingSet(removed, current) {
-		return nil, common.NewError("client egress bindings changed during client deletion")
+		return false, common.NewError("client egress bindings changed during client deletion")
 	}
-	if len(legacyTags) > 0 {
-		// removeClientRoutes later deletes legacy route outbounds by tag. Recheck
-		// the route candidates and the locked rows after waiting so a stale or
-		// recreated same-tag row can never be deleted by tag.
-		freshTags, err := legacyClientRouteOutboundTagsTx(tx, names)
-		if err != nil {
-			return nil, err
+	// Match legacy candidates against the exact rows locked above. A row that
+	// existed under the planned tag must still have the same stable ID and tag;
+	// an initially missing tag is simply not part of the deletion plan, so a
+	// row created later with that tag is never touched.
+	legacyIDs := make([]uint, 0, len(legacyRowsByTag))
+	for tag, row := range legacyRowsByTag {
+		lockedRow, ok := lockedOutbounds[row.Id]
+		if !ok || lockedRow.Tag != tag {
+			return false, common.NewErrorf("outbound %q changed during client deletion", tag)
 		}
-		if !sameStringSet(legacyTags, freshTags) {
-			return nil, common.NewError("legacy route outbounds changed during client deletion")
-		}
-		freshRows, err := loadOutboundsByTagsTx(tx, freshTags)
-		if err != nil {
-			return nil, err
-		}
-		for _, tag := range freshTags {
-			expectedID, hadRow := legacyIDsByTag[tag]
-			row, stillExists := freshRows[tag]
-			if !hadRow {
-				if stillExists {
-					return nil, common.NewErrorf("outbound %q changed during client deletion", tag)
-				}
-				continue
-			}
-			if !stillExists || row.Id != expectedID {
-				return nil, common.NewErrorf("outbound %q changed during client deletion", tag)
-			}
-			lockedRow, ok := lockedOutbounds[expectedID]
-			if !ok || lockedRow.Tag != tag {
-				return nil, common.NewErrorf("outbound %q changed during client deletion", tag)
-			}
-		}
+		legacyIDs = append(legacyIDs, row.Id)
 	}
 	for _, chunk := range chunkUintIDs(ids) {
 		if err := tx.Where("client_id IN ?", chunk).Delete(&model.ClientEgressBinding{}).Error; err != nil {
-			return nil, err
+			return false, err
 		}
 	}
-	return current, nil
+	if routePlan.removed {
+		res := tx.Model(&model.Setting{}).
+			Where("id = ? AND key = ? AND value = ?", routePlan.setting.Id, "config", routePlan.setting.Value).
+			Update("value", routePlan.encodedValue)
+		if res.Error != nil {
+			return false, res.Error
+		}
+		if res.RowsAffected != 1 {
+			return false, common.NewError("stored route config changed during client deletion")
+		}
+	}
+	cleanupIDs := make([]uint, 0, len(removed)+len(legacyIDs))
+	for _, binding := range removed {
+		if _, ok := lockedOutbounds[binding.OutboundId]; ok {
+			cleanupIDs = append(cleanupIDs, binding.OutboundId)
+		}
+	}
+	cleanupIDs = append(cleanupIDs, legacyIDs...)
+	if err := cleanupDeletedOutboundIDs(tx, cleanupIDs); err != nil {
+		return false, err
+	}
+	return routePlan.removed || len(removed) > 0, nil
 }
 
 func deleteBindingForOutboundTx(tx *gorm.DB, outboundID uint) error {
@@ -627,31 +621,19 @@ func collectOutboundTags(value any, out map[string]bool) {
 	}
 }
 
-// cleanupDeletedClientOutbounds removes generated outbounds whose bound client
-// was deleted, unless another binding, a manual rule or route.final still uses
-// the tag. All lookups are batched per deletion set; stored config is parsed
-// once. Returns true when the effective config changed.
-func cleanupDeletedClientOutbounds(tx *gorm.DB, removed []model.ClientEgressBinding) (bool, error) {
-	if len(removed) == 0 {
-		return false, nil
+// cleanupDeletedOutboundIDs removes the given stable outbound IDs unless a
+// remaining client binding, a stored route reference/final, or a built-in
+// direct/block type keeps them. IDs are deduplicated and deleted in chunks.
+func cleanupDeletedOutboundIDs(tx *gorm.DB, ids []uint) error {
+	uniqueIDs := normalizeUintList(ids)
+	if len(uniqueIDs) == 0 {
+		return nil
 	}
-	outboundIDs := make([]uint, 0, len(removed))
-	seen := map[uint]bool{}
-	for _, binding := range removed {
-		if !seen[binding.OutboundId] {
-			seen[binding.OutboundId] = true
-			outboundIDs = append(outboundIDs, binding.OutboundId)
-		}
-	}
-	outboundByID := make(map[uint]model.Outbound, len(outboundIDs))
-	for start := 0; start < len(outboundIDs); start += dataQueryChunk {
-		end := start + dataQueryChunk
-		if end > len(outboundIDs) {
-			end = len(outboundIDs)
-		}
+	outboundByID := make(map[uint]model.Outbound, len(uniqueIDs))
+	for _, chunk := range chunkUintIDs(uniqueIDs) {
 		var rows []model.Outbound
-		if err := tx.Where("id IN ?", outboundIDs[start:end]).Find(&rows).Error; err != nil {
-			return false, err
+		if err := tx.Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return err
 		}
 		for _, row := range rows {
 			outboundByID[row.Id] = row
@@ -662,22 +644,18 @@ func cleanupDeletedClientOutbounds(tx *gorm.DB, removed []model.ClientEgressBind
 		OutboundId uint
 		Count      int64
 	}
-	for start := 0; start < len(outboundIDs); start += dataQueryChunk {
-		end := start + dataQueryChunk
-		if end > len(outboundIDs) {
-			end = len(outboundIDs)
-		}
-		var chunk []struct {
+	for _, chunk := range chunkUintIDs(uniqueIDs) {
+		var rows []struct {
 			OutboundId uint
 			Count      int64
 		}
 		if err := tx.Model(&model.ClientEgressBinding{}).
 			Select("outbound_id, COUNT(*) AS count").
-			Where("outbound_id IN ?", outboundIDs[start:end]).
-			Group("outbound_id").Scan(&chunk).Error; err != nil {
-			return false, err
+			Where("outbound_id IN ?", chunk).
+			Group("outbound_id").Scan(&rows).Error; err != nil {
+			return err
 		}
-		countRows = append(countRows, chunk...)
+		countRows = append(countRows, rows...)
 	}
 	for _, row := range countRows {
 		if row.Count > 0 {
@@ -686,10 +664,10 @@ func cleanupDeletedClientOutbounds(tx *gorm.DB, removed []model.ClientEgressBind
 	}
 	referencedTags, err := storedConfigReferencedOutboundTags(tx)
 	if err != nil {
-		return false, err
+		return err
 	}
-	toDelete := make([]uint, 0)
-	for id := range seen {
+	toDelete := make([]uint, 0, len(uniqueIDs))
+	for _, id := range uniqueIDs {
 		outbound, ok := outboundByID[id]
 		if !ok || stillBound[id] || referencedTags[outbound.Tag] {
 			continue
@@ -699,14 +677,27 @@ func cleanupDeletedClientOutbounds(tx *gorm.DB, removed []model.ClientEgressBind
 		}
 		toDelete = append(toDelete, id)
 	}
-	for start := 0; start < len(toDelete); start += dataQueryChunk {
-		end := start + dataQueryChunk
-		if end > len(toDelete) {
-			end = len(toDelete)
+	for _, chunk := range chunkUintIDs(toDelete) {
+		if err := tx.Where("id IN ?", chunk).Delete(&model.Outbound{}).Error; err != nil {
+			return err
 		}
-		if err := tx.Where("id IN ?", toDelete[start:end]).Delete(&model.Outbound{}).Error; err != nil {
-			return false, err
-		}
+	}
+	return nil
+}
+
+// cleanupDeletedClientOutbounds keeps the old helper contract for callers that
+// only have removed binding rows: non-empty removed bindings report changed
+// even when every outbound is retained by a reference or another binding.
+func cleanupDeletedClientOutbounds(tx *gorm.DB, removed []model.ClientEgressBinding) (bool, error) {
+	if len(removed) == 0 {
+		return false, nil
+	}
+	ids := make([]uint, 0, len(removed))
+	for _, binding := range removed {
+		ids = append(ids, binding.OutboundId)
+	}
+	if err := cleanupDeletedOutboundIDs(tx, ids); err != nil {
+		return false, err
 	}
 	return true, nil
 }
