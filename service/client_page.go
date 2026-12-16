@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -944,6 +945,61 @@ func clientRuntimeRates(summary core.ClientRuntimeSnapshot, entry core.ClientRun
 	return &up, &down
 }
 
+// clientRuntimeIdentityView captures the exact live Core/Box/tracker and one
+// immutable authorization snapshot for a bounded read-only panel query. The
+// same verification is used by runtime sampling and stable-ID session reads.
+type clientRuntimeIdentityView struct {
+	core     *core.Core
+	box      *core.Box
+	tracker  *core.SessionTracker
+	ctx      context.Context
+	registry *identity.Registry
+	snapshot *identity.Snapshot
+}
+
+func acquireClientRuntimeIdentityView() (*clientRuntimeIdentityView, bool) {
+	c := corePtr
+	if c == nil || !c.IsRunning() {
+		return nil, false
+	}
+	box := c.GetInstance()
+	if box == nil {
+		return nil, false
+	}
+	tracker := box.SessionTracker()
+	if tracker == nil {
+		return nil, false
+	}
+	ctx := c.GetCtx()
+	registry := identity.RegistryFromContext(ctx)
+	if registry == nil || !tracker.IdentityRegistryMatches(registry) {
+		return nil, false
+	}
+	return &clientRuntimeIdentityView{
+		core:     c,
+		box:      box,
+		tracker:  tracker,
+		ctx:      ctx,
+		registry: registry,
+		snapshot: registry.Acquire(),
+	}, true
+}
+
+// stillValid proves the exact same Core/Box/tracker/authorization snapshot is
+// still live and unchanged after the read-only tracker access.
+func (v *clientRuntimeIdentityView) stillValid() bool {
+	if v == nil || v.core == nil || v.box == nil || v.tracker == nil || v.ctx == nil || v.registry == nil || v.snapshot == nil {
+		return false
+	}
+	c := v.core
+	if corePtr != c || !c.IsRunning() || c.GetInstance() != v.box || c.GetCtx() != v.ctx || v.box.SessionTracker() != v.tracker {
+		return false
+	}
+	return identity.RegistryFromContext(v.ctx) == v.registry &&
+		v.registry.Revision() == v.snapshot.Revision() &&
+		v.tracker.IdentityRegistryMatches(v.registry)
+}
+
 // sampleClientRuntime returns a bounded stable-ID runtime view for the current
 // page. One immutable authorization snapshot plus the same live Core/Box
 // tracker is verified before and after one ClientRuntimeSummarySnapshot read
@@ -958,24 +1014,10 @@ func sampleClientRuntime(targets []clientRuntimeTarget, fallbackMs int64) (map[u
 	if len(targets) > clientRuntimeMaxIDs {
 		targets = targets[:clientRuntimeMaxIDs]
 	}
-	c := corePtr
-	if c == nil || !c.IsRunning() {
+	view, ok := acquireClientRuntimeIdentityView()
+	if !ok {
 		return nil, fallbackMs
 	}
-	box := c.GetInstance()
-	if box == nil {
-		return nil, fallbackMs
-	}
-	tracker := box.SessionTracker()
-	if tracker == nil {
-		return nil, fallbackMs
-	}
-	ctx := c.GetCtx()
-	registry := identity.RegistryFromContext(ctx)
-	if registry == nil || !tracker.IdentityRegistryMatches(registry) {
-		return nil, fallbackMs
-	}
-	snap := registry.Acquire()
 	ids := make([]uint64, 0, len(targets))
 	names := make([]string, 0, len(targets))
 	seen := make(map[uint64]struct{}, len(targets))
@@ -983,7 +1025,7 @@ func sampleClientRuntime(targets []clientRuntimeTarget, fallbackMs int64) (map[u
 		if target.ID == 0 || target.Name == "" {
 			continue
 		}
-		id, ok := snap.Lookup(target.Name)
+		id, ok := view.snapshot.Lookup(target.Name)
 		if !ok || id != uint64(target.ID) {
 			continue
 		}
@@ -997,13 +1039,8 @@ func sampleClientRuntime(targets []clientRuntimeTarget, fallbackMs int64) (map[u
 	if len(ids) == 0 {
 		return nil, fallbackMs
 	}
-	summary := tracker.ClientRuntimeSummarySnapshot(ids, names...)
-	// Prove the exact same Core/Box/tracker/authorization snapshot and that the
-	// core was still running/current when the tracker read finished.
-	if corePtr != c || !c.IsRunning() || c.GetInstance() != box || c.GetCtx() != ctx || box.SessionTracker() != tracker {
-		return nil, fallbackMs
-	}
-	if identity.RegistryFromContext(ctx) != registry || registry.Revision() != snap.Revision() || !tracker.IdentityRegistryMatches(registry) {
+	summary := view.tracker.ClientRuntimeSummarySnapshot(ids, names...)
+	if !view.stillValid() {
 		return nil, fallbackMs
 	}
 	if !summary.Running || summary.Instance == "" || summary.SampledAt <= 0 {
