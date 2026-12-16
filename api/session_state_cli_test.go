@@ -38,13 +38,14 @@ func v6b2b1EnsureValidSessionState(t *testing.T, dir string) uint64 {
 func TestCLIRestoreSessionStateValidationAndAdvance(t *testing.T) {
 	t.Run("missing state allowed without creating then advance creates", func(t *testing.T) {
 		dir := v6b2b1SessionEnv(t)
-		if err := ValidatePanelSessionStateForCLIRestore(); err != nil {
+		binding, err := PrepareCLIRestoreSessionState()
+		if err != nil {
 			t.Fatalf("missing session state rejected: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, ".s-ui-session")); !os.IsNotExist(err) {
 			t.Fatalf("validation created session state: %v", err)
 		}
-		if err := AdvancePanelSessionGenerationForCLIRestore(); err != nil {
+		if err := binding.AdvanceAfterRestoreCommit(); err != nil {
 			t.Fatalf("advance on missing state failed: %v", err)
 		}
 		info, err := os.Stat(filepath.Join(dir, ".s-ui-session"))
@@ -56,7 +57,7 @@ func TestCLIRestoreSessionStateValidationAndAdvance(t *testing.T) {
 			t.Fatalf("created session file mode wrong: info=%v err=%v", info, err)
 		}
 		resetPanelSessionStateForTest()
-		if err := ValidatePanelSessionStateForCLIRestore(); err != nil {
+		if _, err := PrepareCLIRestoreSessionState(); err != nil {
 			t.Fatalf("created state failed validation: %v", err)
 		}
 		if gen, err := currentPanelSessionGeneration(); err != nil || gen == 0 {
@@ -72,17 +73,22 @@ func TestCLIRestoreSessionStateValidationAndAdvance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := ValidatePanelSessionStateForCLIRestore(); err != nil {
+		binding, err := PrepareCLIRestoreSessionState()
+		if err != nil {
 			t.Fatalf("valid session state rejected: %v", err)
 		}
 		afterValidate, err := os.ReadFile(statePath)
 		if err != nil || !bytes.Equal(before, afterValidate) {
 			t.Fatalf("validation wrote session state")
 		}
-		if err := AdvancePanelSessionGenerationForCLIRestore(); err != nil {
+		if err := binding.AdvanceAfterRestoreCommit(); err != nil {
 			t.Fatalf("advance failed: %v", err)
 		}
-		if err := AdvancePanelSessionGenerationForCLIRestore(); err != nil {
+		binding2, err := PrepareCLIRestoreSessionState()
+		if err != nil {
+			t.Fatalf("prepare second advance failed: %v", err)
+		}
+		if err := binding2.AdvanceAfterRestoreCommit(); err != nil {
 			t.Fatalf("second advance failed: %v", err)
 		}
 		resetPanelSessionStateForTest()
@@ -93,7 +99,7 @@ func TestCLIRestoreSessionStateValidationAndAdvance(t *testing.T) {
 		if gen != initial+2 {
 			t.Fatalf("generation = %d, want %d", gen, initial+2)
 		}
-		if err := ValidatePanelSessionStateForCLIRestore(); err != nil {
+		if _, err := PrepareCLIRestoreSessionState(); err != nil {
 			t.Fatalf("advanced state failed validation: %v", err)
 		}
 		info, err := os.Stat(statePath)
@@ -113,11 +119,11 @@ func TestCLIRestoreSessionStateValidationAndAdvance(t *testing.T) {
 		if err := os.WriteFile(statePath, bad, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		err := ValidatePanelSessionStateForCLIRestore()
+		_, err := PrepareCLIRestoreSessionState()
 		if err == nil || !strings.Contains(err.Error(), "session state") || !strings.Contains(err.Error(), "manual verification") {
 			t.Fatalf("corrupt state validation error = %v", err)
 		}
-		if err := AdvancePanelSessionGenerationForCLIRestore(); err == nil {
+		if err := (&CLIRestoreSessionState{}).AdvanceAfterRestoreCommit(); err == nil {
 			t.Fatal("advance accepted corrupt state")
 		}
 		got, err := os.ReadFile(statePath)
@@ -140,7 +146,7 @@ func TestCLIRestoreSessionStateValidationAndAdvance(t *testing.T) {
 			if err := os.Chmod(statePath, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if err := ValidatePanelSessionStateForCLIRestore(); err == nil {
+			if _, err := PrepareCLIRestoreSessionState(); err == nil {
 				t.Fatal("unsafe permissions accepted")
 			}
 			info, err := os.Stat(statePath)
@@ -155,7 +161,7 @@ func TestCLIRestoreSessionStateValidationAndAdvance(t *testing.T) {
 			if err := os.Symlink(outside, link); err != nil {
 				t.Fatal(err)
 			}
-			if err := ValidatePanelSessionStateForCLIRestore(); err == nil {
+			if _, err := PrepareCLIRestoreSessionState(); err == nil {
 				t.Fatal("symlinked session directory accepted")
 			}
 			info, err := os.Lstat(link)
@@ -177,7 +183,7 @@ func TestCLIRestoreSessionStateValidationAndAdvance(t *testing.T) {
 			if err := os.Symlink(outside, link); err != nil {
 				t.Fatal(err)
 			}
-			if err := ValidatePanelSessionStateForCLIRestore(); err == nil {
+			if _, err := PrepareCLIRestoreSessionState(); err == nil {
 				t.Fatal("symlinked state file accepted")
 			}
 			info, err := os.Lstat(link)
@@ -196,7 +202,10 @@ func TestCLIRestoreSessionStateValidationAndAdvance(t *testing.T) {
 				t.Fatal(err)
 			}
 			done := make(chan error, 1)
-			go func() { done <- ValidatePanelSessionStateForCLIRestore() }()
+			go func() {
+				_, err := PrepareCLIRestoreSessionState()
+				done <- err
+			}()
 			select {
 			case err := <-done:
 				if err == nil {

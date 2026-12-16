@@ -158,9 +158,10 @@ func runConfirmedRestoreWithLocks(input, fingerprint string, manifest *database.
 		if err := revalidateRestorePreview(input, fingerprint, manifest); err != nil {
 			return err
 		}
-		// Known-invalid/unsafe panel session state is rejected before any
-		// restore write or intent creation, preserving the original file.
-		if err := api.ValidatePanelSessionStateForCLIRestore(); err != nil {
+		// Read-only preflight binds the exact install-private session state
+		// identity (or its absence) before any restore write or intent creation.
+		sessionState, err := api.PrepareCLIRestoreSessionState()
+		if err != nil {
 			return err
 		}
 		intent, err := service.BeginRestoreIntent(fingerprint)
@@ -203,9 +204,10 @@ func runConfirmedRestoreWithLocks(input, fingerprint string, manifest *database.
 			afterCLIRestoreCommittedHook()
 		}
 		// A committed restore must durably advance the panel session generation
-		// exactly once before the intent may be cleared. Any failure here keeps
-		// the intent blocking panel startup/retries for manual verification.
-		if err := api.AdvancePanelSessionGenerationForCLIRestore(); err != nil {
+		// exactly once against the exact preflight binding before the intent may
+		// be cleared. Any change/failure here keeps the intent blocking panel
+		// startup/retries for manual verification.
+		if err := sessionState.AdvanceAfterRestoreCommit(); err != nil {
 			return &restoreCommittedFinalizationError{reason: "panel session generation update failed"}
 		}
 		if err := intent.Clear(); err != nil {
