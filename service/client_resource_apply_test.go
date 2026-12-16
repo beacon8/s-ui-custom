@@ -514,11 +514,9 @@ func TestClientResourceApplyCrudRunningCore(t *testing.T) {
 		if _, ok := corePtr.ClientIdentities()["apply-alice"]; ok {
 			t.Fatal("disabled identity still mapped")
 		}
-		exchangeOrClosed(t, aliceLong1, true, "alice-long-1-after-disable")
-		exchangeOrClosed(t, aliceLong2, true, "alice-long-2-after-disable")
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port1, uuidAlice), echoPort); ok {
-			t.Fatal("disabled alice credential still authenticated")
-		}
+		clientApplyAssertEstablishedStreamClosed(t, aliceLong1, "alice-long-1-after-disable", "alice long stream 1 after disable")
+		clientApplyAssertEstablishedStreamClosed(t, aliceLong2, "alice-long-2-after-disable", "alice long stream 2 after disable")
+		clientApplyRejectNewMuxCredential(t, port1, uuidAlice, echoPort, "disabled alice credential after disable")
 		bobLong.exchange(t, "bob-after-disable")
 		bobExtra, _ := clientApplyOpenSmuxStream(t, port1, uuidBob, echoPort, "bob-extra-after-disable")
 		defer bobExtra.conn.Close()
@@ -556,7 +554,7 @@ func TestClientResourceApplyCrudRunningCore(t *testing.T) {
 		if _, old := corePtr.ClientIdentities()["apply-alice"]; old || corePtr.ClientIdentities()["apply-alice-renamed"] != uint64(alice.ID) {
 			t.Fatalf("rename identities = %+v", corePtr.ClientIdentities())
 		}
-		exchangeOrClosed(t, aliceReLong, true, "alice-old-name-carrier")
+		clientApplyAssertEstablishedStreamClosed(t, aliceReLong, "alice-old-name-carrier", "alice old-name carrier after rename")
 		aliceRenamedLong, _ := clientApplyOpenSmuxStream(t, port1, uuidAlice, echoPort, "alice-renamed")
 		defer aliceRenamedLong.conn.Close()
 		bobLong.exchange(t, "bob-after-rename")
@@ -578,10 +576,8 @@ func TestClientResourceApplyCrudRunningCore(t *testing.T) {
 		if corePtr.GetInstance() != boxBefore {
 			t.Fatal("inbound shrink reloaded the whole core")
 		}
-		exchangeOrClosed(t, aliceBeforeShrink2, true, "alice-inbound2-after-shrink")
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port2, uuidAlice), echoPort); ok {
-			t.Fatal("credential for removed inbound2 still authenticated")
-		}
+		clientApplyAssertEstablishedStreamClosed(t, aliceBeforeShrink2, "alice-inbound2-after-shrink", "alice inbound2 stream after shrink")
+		clientApplyRejectNewMuxCredential(t, port2, uuidAlice, echoPort, "credential for removed inbound2")
 		aliceRenamedLong.exchange(t, "alice-inbound1-after-shrink")
 		extraInbound1 := iv306aOpenSocks(t, aliceRenamedSocks, echoPort)
 		extraInbound1.exchange(t, "alice-inbound1-extra-after-shrink")
@@ -613,13 +609,9 @@ func TestClientResourceApplyCrudRunningCore(t *testing.T) {
 		if corePtr.GetInstance() != boxBefore {
 			t.Fatal("credential rotation reloaded the whole core")
 		}
-		exchangeOrClosed(t, aliceRenamedLong, true, "alice-old-credential-stream")
-		if ok, _ := tryOpenSocks(t, aliceRenamedSocks, echoPort); ok {
-			t.Fatal("old same-id smux carrier opened a stream after credential rotation")
-		}
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port1, uuidAlice), echoPort); ok {
-			t.Fatal("rotated-out credential still authenticated")
-		}
+		clientApplyAssertEstablishedStreamClosed(t, aliceRenamedLong, "alice-old-credential-stream", "alice old-credential stream after rotation")
+		clientApplyAssertTargetRejected(t, aliceRenamedSocks, echoPort, 4*time.Second, "old same-id smux carrier after credential rotation")
+		clientApplyRejectNewMuxCredential(t, port1, uuidAlice, echoPort, "rotated-out credential after credential rotation")
 		aliceNewCredLong, _ := clientApplyOpenSmuxStream(t, port1, uuidAliceNew, echoPort, "alice-new-cred")
 		defer aliceNewCredLong.conn.Close()
 		bobLong.exchange(t, "bob-after-credential-rotation")
@@ -638,10 +630,8 @@ func TestClientResourceApplyCrudRunningCore(t *testing.T) {
 		if corePtr.GetInstance() != boxBefore {
 			t.Fatal("unbound delete reloaded the whole core")
 		}
-		exchangeOrClosed(t, aliceNewCredLong, true, "alice-deleted-stream")
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port1, uuidAliceNew), echoPort); ok {
-			t.Fatal("deleted credential still authenticated")
-		}
+		clientApplyAssertEstablishedStreamClosed(t, aliceNewCredLong, "alice-deleted-stream", "alice deleted stream")
+		clientApplyRejectNewMuxCredential(t, port1, uuidAliceNew, echoPort, "deleted credential after delete")
 		if _, ok := corePtr.ClientIdentities()["apply-alice-renamed"]; ok {
 			t.Fatalf("deleted identity survived: %+v", corePtr.ClientIdentities())
 		}
@@ -663,9 +653,7 @@ func TestClientResourceApplyCrudRunningCore(t *testing.T) {
 		if corePtr.ClientIdentities()["apply-alice-renamed"] != uint64(recreated.ID) {
 			t.Fatalf("recreated identity = %+v, want id %d", corePtr.ClientIdentities(), recreated.ID)
 		}
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port1, uuidAliceNew), echoPort); ok {
-			t.Fatal("pre-delete credential authenticated after same-name recreate")
-		}
+		clientApplyRejectNewMuxCredential(t, port1, uuidAliceNew, echoPort, "pre-delete credential after same-name recreate")
 		recreatedLong, _ := clientApplyOpenSmuxStream(t, port1, uuidAliceAgain, echoPort, "alice-recreated")
 		defer recreatedLong.conn.Close()
 		bobLong.exchange(t, "bob-after-recreate")
@@ -686,6 +674,75 @@ func clientApplyRawLine(t *testing.T, conn *iv306aEchoConn, msg string) string {
 		t.Fatalf("raw route read: %v", err)
 	}
 	return strings.TrimSpace(line)
+}
+
+func clientApplyAssertTargetRejected(t *testing.T, socksPort, targetPort int, timeout time.Duration, label string) {
+	t.Helper()
+	rejected, detail, err := routeGuardCheckRejected(socksPort, targetPort, timeout)
+	if err != nil {
+		t.Fatalf("%s: rejection probe failed before an explicit target result: %s: %v", label, detail, err)
+	}
+	if !rejected {
+		t.Fatalf("%s: credential was not rejected: %s", label, detail)
+	}
+	t.Logf("%s: explicit target rejection observed (%s)", label, detail)
+}
+
+func clientApplyRejectNewMuxCredential(t *testing.T, inboundPort int, uuid string, targetPort int, label string) {
+	t.Helper()
+	clientApplyAssertTargetRejected(t, startApplySmuxClient(t, inboundPort, uuid), targetPort, 4*time.Second, label)
+}
+
+// clientApplyAssertEstablishedStreamClosed verifies that an already-established
+// echoed long stream closes only via a non-timeout remote EOF/reset/disconnect.
+// Local closure, deadlines, short writes, unclear I/O errors and any returned
+// response bytes fail the assertion instead of being treated as revocation.
+func clientApplyAssertEstablishedStreamClosed(t *testing.T, conn *iv306aEchoConn, msg, label string) {
+	t.Helper()
+	if conn == nil || conn.conn == nil || conn.r == nil {
+		t.Fatalf("%s: no established connection", label)
+	}
+	_ = conn.conn.SetDeadline(time.Now().Add(5 * time.Second))
+	request := []byte(msg + "\n")
+	n, writeErr := conn.conn.Write(request)
+	if writeErr != nil {
+		if routeGuardIsTimeout(writeErr) {
+			t.Fatalf("%s: timeout is not revocation evidence: %v", label, writeErr)
+		}
+		if errors.Is(writeErr, net.ErrClosed) {
+			t.Fatalf("%s: local net.ErrClosed is not revocation evidence: %v", label, writeErr)
+		}
+		if n > 0 && n < len(request) {
+			t.Fatalf("%s: short write %d/%d is not revocation evidence: %v", label, n, len(request), writeErr)
+		}
+		if routeGuardIsNonTimeoutDisconnect(writeErr) {
+			t.Logf("%s: non-timeout peer disconnect on write (%d bytes written): %v", label, n, writeErr)
+			return
+		}
+		t.Fatalf("%s: unclear write error is not revocation evidence: n=%d err=%v", label, n, writeErr)
+	}
+	if n != len(request) {
+		t.Fatalf("%s: short write %d/%d without error", label, n, len(request))
+	}
+	buf := make([]byte, 1)
+	n, readErr := conn.r.Read(buf)
+	if n > 0 {
+		t.Fatalf("%s: connection returned %d response byte(s) after revocation", label, n)
+	}
+	if readErr == nil {
+		t.Fatalf("%s: zero-byte read without close is not revocation evidence", label)
+	}
+	if routeGuardIsTimeout(readErr) {
+		t.Fatalf("%s: read timeout is not revocation evidence: %v", label, readErr)
+	}
+	if errors.Is(readErr, net.ErrClosed) {
+		t.Fatalf("%s: local net.ErrClosed is not revocation evidence: %v", label, readErr)
+	}
+	if routeGuardIsNonTimeoutDisconnect(readErr) {
+		t.Logf("%s: non-timeout peer disconnect on read: %v", label, readErr)
+		return
+	}
+	t.Fatalf("%s: unclear read error is not revocation evidence: %v", label, readErr)
 }
 
 // TestClientResourceApplyRouteGuardMaintenanceAndStopped checks the temporary
@@ -1089,9 +1146,7 @@ func TestClientResourceApplyRouteGuardMaintenanceAndStopped(t *testing.T) {
 		if _, ok := clientApplyEffectiveRuleOutbound(t, "route-bound-renamed"); ok {
 			t.Fatal("deleted bound managed route survived restart")
 		}
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, vlessPort, uuidBound), echoPort); ok {
-			t.Fatal("deleted bound credential authenticated after cleanup restart")
-		}
+		clientApplyRejectNewMuxCredential(t, vlessPort, uuidBound, echoPort, "deleted bound credential after cleanup restart")
 		if got := clientApplyProbeLine(t, vlessPort, uuidPlain, echoPort, "plain-after-delete-bound"); got != "plain-after-delete-bound!" {
 			t.Fatalf("plain direct route after cleanup = %q", got)
 		}
@@ -1324,9 +1379,7 @@ func TestClientResourceApplyDeleteLegacyRouteCleanupGuard(t *testing.T) {
 		}
 		clientApplyExpectIdleApplied(t, db, delVer)
 		clientApplyExpectResultState(t, delVer, "applied")
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidLegacy), echoPort); ok {
-			t.Fatal("deleted legacy route credential authenticated after restart")
-		}
+		clientApplyRejectNewMuxCredential(t, port, uuidLegacy, echoPort, "deleted legacy route credential after restart")
 	})
 }
 
@@ -1502,10 +1555,8 @@ func TestClientResourceApplyPostCommitFailureRetry(t *testing.T) {
 		if err := db.First(&model.Client{}, alice.ID).Error; !errors.Is(err, gorm.ErrRecordNotFound) {
 			t.Fatalf("failed delete rolled back business row: %v", err)
 		}
-		exchangeOrClosed(t, aliceLong, true, "alice-after-failed-delete")
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidAlice), echoPort); ok {
-			t.Fatal("old credential still authenticated after failed delete apply")
-		}
+		clientApplyAssertEstablishedStreamClosed(t, aliceLong, "alice-after-failed-delete", "alice stream after failed delete apply")
+		clientApplyRejectNewMuxCredential(t, port, uuidAlice, echoPort, "old credential after failed delete apply")
 		bobLong.exchange(t, "bob-after-failed-delete")
 		coreApplyApplyHook = nil
 		retried, err := RetryCoreApply()
@@ -1517,9 +1568,7 @@ func TestClientResourceApplyPostCommitFailureRetry(t *testing.T) {
 		if clientApplyAuditCount(t, db, "delete", "apply-alice") != auditDeleteBefore+1 {
 			t.Fatal("delete retry duplicated audit")
 		}
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidAlice), echoPort); ok {
-			t.Fatal("deleted credential authenticated after retry")
-		}
+		clientApplyRejectNewMuxCredential(t, port, uuidAlice, echoPort, "deleted credential after retry")
 		bobLong.exchange(t, "bob-after-delete-retry")
 
 		// Post-commit apply failure on PATCH disable: committed disabled state is
@@ -1548,10 +1597,8 @@ func TestClientResourceApplyPostCommitFailureRetry(t *testing.T) {
 		if got := v7ReloadClient(t, db, carol.ID); got.Enable {
 			t.Fatal("failed disable did not keep committed disabled state")
 		}
-		exchangeOrClosed(t, carolLong, true, "carol-after-failed-disable")
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidCarol), echoPort); ok {
-			t.Fatal("disabled credential authenticated after failed apply")
-		}
+		clientApplyAssertEstablishedStreamClosed(t, carolLong, "carol-after-failed-disable", "carol stream after failed disable apply")
+		clientApplyRejectNewMuxCredential(t, port, uuidCarol, echoPort, "disabled credential after failed apply")
 		bobLong.exchange(t, "bob-after-failed-disable")
 		coreApplyApplyHook = nil
 		retried, err = RetryCoreApply()
@@ -1640,9 +1687,7 @@ func TestClientResourceApplyCommitAckLostUncertainReconcile(t *testing.T) {
 		if corePtr.GetInstance() != boxBefore {
 			t.Fatal("lost-ack create replaced the core box")
 		}
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidAlice), echoPort); ok {
-			t.Fatal("lost-ack create published authorization before reconciliation")
-		}
+		clientApplyRejectNewMuxCredential(t, port, uuidAlice, echoPort, "lost-ack create authorization before reconciliation")
 		bobLong.exchange(t, "bob-after-lost-ack-create")
 		// Watchdog/StartCore reconciles the persisted pending task; no duplicate
 		// write/audit is produced and LastUpdate stays unconfirmed rather than forged.
@@ -1704,10 +1749,8 @@ func TestClientResourceApplyCommitAckLostUncertainReconcile(t *testing.T) {
 		}
 		clientApplyExpectIdleApplied(t, db, patchVersion)
 		clientApplyExpectResultState(t, patchVersion, "applied")
-		exchangeOrClosed(t, aliceLong, true, "alice-after-lost-ack-patch-reconcile")
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidAlice), echoPort); ok {
-			t.Fatal("disabled credential authenticated after lost-ack patch reconcile")
-		}
+		clientApplyAssertEstablishedStreamClosed(t, aliceLong, "alice-after-lost-ack-patch-reconcile", "alice stream after lost-ack patch reconcile")
+		clientApplyRejectNewMuxCredential(t, port, uuidAlice, echoPort, "disabled credential after lost-ack patch reconcile")
 		if n := clientApplyAuditCount(t, db, "patch", "apply-uncertain-alice"); n != auditPatchBefore+1 {
 			t.Fatalf("lost-ack patch reconcile duplicated audit: %d", n)
 		}
@@ -1754,10 +1797,8 @@ func TestClientResourceApplyCommitAckLostUncertainReconcile(t *testing.T) {
 		}
 		clientApplyExpectIdleApplied(t, db, deleteVersion)
 		clientApplyExpectResultState(t, deleteVersion, "applied")
-		exchangeOrClosed(t, carolLong, true, "carol-after-lost-ack-delete-reconcile")
-		if ok, _ := tryOpenSocks(t, startApplySmuxClient(t, port, uuidCarol), echoPort); ok {
-			t.Fatal("deleted credential authenticated after lost-ack delete reconcile")
-		}
+		clientApplyAssertEstablishedStreamClosed(t, carolLong, "carol-after-lost-ack-delete-reconcile", "carol stream after lost-ack delete reconcile")
+		clientApplyRejectNewMuxCredential(t, port, uuidCarol, echoPort, "deleted credential after lost-ack delete reconcile")
 		if n := clientApplyAuditCount(t, db, "delete", "apply-uncertain-carol"); n != auditDeleteBefore+1 {
 			t.Fatalf("lost-ack delete reconcile duplicated audit: %d", n)
 		}
