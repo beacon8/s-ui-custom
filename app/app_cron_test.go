@@ -694,3 +694,151 @@ func appCronRequireCronNotStarted(t *testing.T, a *APP) {
 		t.Fatalf("cleanup probe cron StopAndWait: %v", err)
 	}
 }
+
+type appStopDeadlineBarrierContext struct {
+	entered chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (c *appStopDeadlineBarrierContext) Deadline() (time.Time, bool) {
+	c.once.Do(func() {
+		close(c.entered)
+		<-c.release
+	})
+	return time.Time{}, false
+}
+
+func (c *appStopDeadlineBarrierContext) Done() <-chan struct{} { return nil }
+func (c *appStopDeadlineBarrierContext) Err() error            { return nil }
+func (c *appStopDeadlineBarrierContext) Value(key any) any     { return nil }
+
+func TestAppStopDelayedContextCannotBypassCoreStopFailure(t *testing.T) {
+	webPort, subPort := appCronSeedSettings(t, nil)
+	a := appCronInitSeededRaw(t)
+	injected := errors.New("injected core stop failure during delayed-context claim race")
+	var stopCalls int
+	a.coreStopHook = func() error {
+		stopCalls++
+		if stopCalls == 1 {
+			return injected
+		}
+		return nil
+	}
+	if a.GetCore() == nil || a.GetCore().IsRunning() {
+		t.Fatal("maintenance=true fixture unexpectedly has a running real core")
+	}
+	if err := a.Start(); err != nil {
+		t.Fatalf("Start maintenance=true APP: %v", err)
+	}
+	appCronWaitHTTP(t, webPort, "/app/", "delayed-stop panel")
+	appCronWaitHTTP(t, subPort, "/sub/", "delayed-stop sub")
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseBarrier := func() { releaseOnce.Do(func() { close(release) }) }
+	barrierCtx := &appStopDeadlineBarrierContext{entered: entered, release: release}
+
+	aDone := make(chan error, 1)
+	aStarted := false
+	aJoined := false
+	var aErr error
+	waitA := func(timeout time.Duration) (error, bool) {
+		if !aStarted {
+			return nil, true
+		}
+		if aJoined {
+			return aErr, true
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case err := <-aDone:
+			aErr = err
+			aJoined = true
+			return err, true
+		case <-timer.C:
+			return nil, false
+		}
+	}
+	t.Cleanup(func() {
+		releaseBarrier()
+		if _, ok := waitA(3 * time.Second); !ok {
+			t.Errorf("delayed Stop goroutine did not join; leaving DB open")
+			return
+		}
+		if appCronPortListening(webPort) || appCronPortListening(subPort) {
+			t.Errorf("cleanup after delayed Stop still has active listeners; leaving DB open")
+			return
+		}
+		if a.GetCore() != nil && a.GetCore().IsRunning() {
+			t.Errorf("cleanup after delayed Stop found running core; leaving DB open")
+			return
+		}
+		appCronCloseDB()
+	})
+
+	aStarted = true
+	go func() { aDone <- a.Stop(barrierCtx) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delayed Stop did not reach context Deadline barrier")
+	}
+
+	// While the delayed Stop is parked in the context seam, a concurrent Stop
+	// must not become a second owner or complete a failure that the delayed
+	// call can later overwrite with an empty Stop nil.
+	bCtx, bCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	bErr := a.Stop(bCtx)
+	bCancel()
+	releaseBarrier()
+	if _, ok := waitA(5 * time.Second); !ok {
+		t.Fatal("delayed Stop did not return after releasing context barrier")
+	}
+	if aErr == nil || !errors.Is(aErr, injected) {
+		t.Fatalf("delayed Stop err=%v, want retained injected failure; concurrent Stop err=%v, stop_calls=%d", aErr, bErr, stopCalls)
+	}
+	if bErr == nil || !strings.Contains(bErr.Error(), "already in progress") {
+		t.Fatalf("concurrent Stop while delayed claim held err=%v, want stop already in progress", bErr)
+	}
+	if stopCalls != 1 {
+		t.Fatalf("core stop phase calls=%d, want 1", stopCalls)
+	}
+	if !strings.Contains(aErr.Error(), "core") || !strings.Contains(aErr.Error(), "manual reconciliation") {
+		t.Fatalf("delayed Stop core error lacks core/manual reconciliation context: %v", aErr)
+	}
+
+	expiredCtx, expiredCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	expiredErr := a.Stop(expiredCtx)
+	expiredCancel()
+	if expiredErr == nil || !errors.Is(expiredErr, injected) || expiredErr.Error() != aErr.Error() {
+		t.Fatalf("expired-context Stop after sticky error err=%v, want original sticky error %v", expiredErr, aErr)
+	}
+	delayedStopCtx, delayedStopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	delayedErr := a.Stop(delayedStopCtx)
+	delayedStopCancel()
+	if delayedErr == nil || !errors.Is(delayedErr, injected) || delayedErr.Error() != aErr.Error() {
+		t.Fatalf("later delayed Stop err=%v, want original sticky error %v", delayedErr, aErr)
+	}
+	startErr := a.Start()
+	if startErr == nil || !errors.Is(startErr, injected) || !strings.Contains(startErr.Error(), "manual reconciliation") {
+		t.Fatalf("Start after sticky failure err=%v, want blocked error wrapping injected sentinel", startErr)
+	}
+	restartCtx, restartCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	restartErr := a.RestartApp(restartCtx)
+	restartCancel()
+	if restartErr == nil || !errors.Is(restartErr, injected) || !strings.Contains(restartErr.Error(), "manual reconciliation") {
+		t.Fatalf("RestartApp after sticky failure err=%v, want blocked error wrapping injected sentinel", restartErr)
+	}
+	if stopCalls != 1 {
+		t.Fatalf("core stop phase calls after blocked Start/Restart=%d, want 1", stopCalls)
+	}
+	if appCronPortListening(webPort) || appCronPortListening(subPort) {
+		t.Fatal("blocked Start/Restart after sticky failure opened listeners")
+	}
+	appCronRequireCronNotStarted(t, a)
+	t.Logf("APP_STOP_CLAIM_RACE delayed_stop_err_preserves_injected=true concurrent_err=%q stop_calls=%d later_delayed_stop_preserved=true start_blocked=true restart_blocked=true no_new_listeners=true no_new_cron=true",
+		bErr, stopCalls)
+}

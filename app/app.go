@@ -259,23 +259,25 @@ func (a *APP) Stop(ctx context.Context) error {
 		return errors.New("stop app: app is nil")
 	}
 	a.mu.Lock()
-	stickyCoreErr := a.coreStopErr
-	a.mu.Unlock()
-	if stickyCoreErr != nil {
-		return stickyCoreErr
+	if a.coreStopErr != nil {
+		sticky := a.coreStopErr
+		a.mu.Unlock()
+		return sticky
 	}
-	stopCtx, cancel, err := appBoundedStopContext(ctx)
-	if err != nil {
-		return fmt.Errorf("stop app: context: %w", err)
-	}
-	defer cancel()
-	a.mu.Lock()
 	if a.stopping {
 		a.mu.Unlock()
 		return errors.New("stop app: stop already in progress")
 	}
 	a.stopping = true
 	a.mu.Unlock()
+	stopCtx, cancel, err := appBoundedStopContext(ctx)
+	if err != nil {
+		a.mu.Lock()
+		a.stopping = false
+		a.mu.Unlock()
+		return fmt.Errorf("stop app: context: %w", err)
+	}
+	defer cancel()
 	finish := func(err error) error {
 		a.mu.Lock()
 		a.stopping = false
