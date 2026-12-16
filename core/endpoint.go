@@ -18,6 +18,10 @@ import (
 var coreInboundHandoverAfterCreateHook func(tag string)
 
 func (c *Core) AddInbound(config []byte) error {
+	return c.AddInboundWithProxyAuthOwners(config, nil)
+}
+
+func (c *Core) AddInboundWithProxyAuthOwners(config []byte, owners []ProxyAuthOwner) error {
 	box, err := c.running()
 	if err != nil {
 		return err
@@ -64,7 +68,7 @@ func (c *Core) AddInbound(config []byte) error {
 	}
 	if err = box.inbound.Create(
 		createCtx,
-		box.router,
+		proxyAuthConstructorRouter(box.router, inbound_config.Type, owners),
 		box.logFactory.NewLogger("inbound/"+inbound_config.Type+"["+tag+"]"),
 		tag,
 		inbound_config.Type,

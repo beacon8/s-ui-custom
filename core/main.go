@@ -129,6 +129,10 @@ func (c *Core) running() (*Box, error) {
 // run outside the lock -- they bind listeners and take seconds -- and only the
 // publish is locked, so a half-built box is never visible.
 func (c *Core) Start(sbConfig []byte) error {
+	return c.StartWithProxyAuthOwners(sbConfig, nil)
+}
+
+func (c *Core) StartWithProxyAuthOwners(sbConfig []byte, owners map[string][]ProxyAuthOwner) error {
 	var opt option.Options
 	// Returned, not just logged: an empty option set starts a box with zero
 	// inbounds that reports itself healthy, so the watchdog never retries.
@@ -137,8 +141,9 @@ func (c *Core) Start(sbConfig []byte) error {
 	}
 
 	instance, err := NewBox(Options{
-		Context: c.ctx,
-		Options: opt,
+		Context:         c.ctx,
+		Options:         opt,
+		proxyAuthOwners: owners,
 	})
 	if err != nil {
 		return err

@@ -24,6 +24,7 @@ import (
 	"github.com/sagernet/sing-box/dns/transport/local"
 	"github.com/sagernet/sing-box/dns/transport/mdns"
 	"github.com/sagernet/sing-box/dns/transport/quic"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/anytls"
 	"github.com/sagernet/sing-box/protocol/block"
 	"github.com/sagernet/sing-box/protocol/bridge"
@@ -55,6 +56,7 @@ import (
 	"github.com/sagernet/sing-box/service/resolved"
 	"github.com/sagernet/sing-box/service/ssmapi"
 	_ "github.com/sagernet/sing-box/transport/v2rayquic"
+	"github.com/sagernet/sing/common/auth"
 )
 
 func InboundRegistry() *inbound.Registry {
@@ -65,9 +67,10 @@ func InboundRegistry() *inbound.Registry {
 	redirect.RegisterTProxy(registry)
 	direct.RegisterInbound(registry)
 
-	socks.RegisterInbound(registry)
-	http.RegisterInbound(registry)
-	mixed.RegisterInbound(registry)
+	inbound.Register(registry, "socks", bindProxyAuth(func(o option.SocksInboundOptions) []auth.User { return o.Users }, socks.NewInbound))
+	httpUsers := func(o option.HTTPMixedInboundOptions) []auth.User { return o.Users }
+	inbound.Register(registry, "http", bindProxyAuth(httpUsers, http.NewInbound))
+	inbound.Register(registry, "mixed", bindProxyAuth(httpUsers, mixed.NewInbound))
 
 	suiShadowsocks.RegisterInbound(registry)
 	suiSnell.RegisterInbound(registry)
