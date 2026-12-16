@@ -1040,6 +1040,105 @@ func TestClientResourceActionRotateCredentialFailuresAndUncertainCommit(t *testi
 	})
 }
 
+func TestClientResourceActionRotateNoInboundAndNullConfig(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db, _, _ := setupProductionApplyCore(t, nil)
+		svc := &ClientResourceService{}
+		originalLU := atomic.LoadInt64(&LastUpdate)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, originalLU) })
+		const (
+			uuidNoInbound = "e8000001-0001-4001-8001-000000000001"
+			uuidNull      = "e8000001-0001-4001-8001-000000000002"
+		)
+		noInbound := clientApplyCreateVLESS(t, svc, "action-no-inbound", uuidNoInbound, []uint{}, map[string]any{
+			"config": actionRotationConfig("action-no-inbound", uuidNoInbound),
+		})
+		if v := clientApplyVersionString(t, noInbound.Apply, "applied"); v == 0 {
+			t.Fatal("initial no-inbound version zero")
+		}
+		stateBefore, _ := clientApplyStateParts(t, db)
+		auditBefore := clientApplyAuditCount(t, db, "rotateCredential", "action-no-inbound")
+		atomic.StoreInt64(&LastUpdate, 100)
+		coreApplySkipPublishHook = func(handle CoreApplyHandle) bool { return true }
+		res, ce := svc.ClientAction(noInbound.ID, actionRotateBody(), "admin", "action-no-inbound-key")
+		if ce != nil || res == nil {
+			coreApplySkipPublishHook = nil
+			t.Fatalf("no-inbound rotate nil=%v err=%+v", res == nil, ce)
+		}
+		pendingVer := clientApplyVersionString(t, res.Apply, "pending")
+		statePending, _ := clientApplyStateParts(t, db)
+		if pendingVer != stateBefore.Version+1 || statePending.Version != pendingVer || len(statePending.Pending) != 1 {
+			coreApplySkipPublishHook = nil
+			t.Fatalf("no-inbound rotate state ver:%d pending:%d resultVer:%d before:%d", statePending.Version, len(statePending.Pending), pendingVer, stateBefore.Version)
+		}
+		req := statePending.Pending[0].Req
+		if len(req.InboundIDs) != 0 || !req.IdentityChanged || req.ReloadConfig || req.SyncLimits || len(req.RevokeClientIDs) != 0 {
+			coreApplySkipPublishHook = nil
+			t.Fatalf("no-inbound rotate request = %+v, want identity-only pending", req)
+		}
+		noInboundStored := v7ReloadClient(t, db, noInbound.ID)
+		if noInboundStored.UUID == uuidNoInbound {
+			coreApplySkipPublishHook = nil
+			t.Fatal("no-inbound rotate did not rotate credential")
+		}
+		if atomic.LoadInt64(&LastUpdate) <= 100 || clientApplyAuditCount(t, db, "rotateCredential", "action-no-inbound") != auditBefore+1 {
+			coreApplySkipPublishHook = nil
+			t.Fatal("no-inbound rotate audit/LastUpdate missing")
+		}
+		coreApplySkipPublishHook = nil
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("StartCore no-inbound rotate: %v", err)
+		}
+		clientApplyExpectIdleApplied(t, db, pendingVer)
+		replay, ce := svc.ClientAction(noInbound.ID, actionRotateBody(), "admin", "action-no-inbound-key")
+		if ce != nil || replay == nil {
+			t.Fatalf("no-inbound replay nil=%v err=%+v", replay == nil, ce)
+		}
+		if v := clientApplyVersionString(t, replay.Apply, "applied"); v != pendingVer {
+			t.Fatalf("no-inbound replay version = %d, want %d", v, pendingVer)
+		}
+		if got := v7ReloadClient(t, db, noInbound.ID); got.UUID != noInboundStored.UUID {
+			t.Fatal("no-inbound replay rotated credential")
+		}
+
+		// A reachable null optional protocol config must return an error, never
+		// panic or silently report a fake success.
+		nullBody := clientApplyVLESSBody(t, "action-null-config", uuidNull, []uint{}, map[string]any{
+			"config": map[string]any{
+				"vless": map[string]any{"name": "action-null-config", "uuid": uuidNull, "flow": ""},
+				"mixed": nil,
+			},
+		})
+		nullRes, ce := svc.CreateClient(nullBody, "admin")
+		if ce != nil || nullRes == nil {
+			t.Fatalf("null-config fixture create nil=%v err=%+v", nullRes == nil, ce)
+		}
+		if v := clientApplyVersionString(t, nullRes.Apply, "applied"); v == 0 {
+			t.Fatal("null-config fixture create version zero")
+		}
+		nullBefore := v7ReloadClient(t, db, nullRes.ID)
+		atomic.StoreInt64(&LastUpdate, 100)
+		stateBeforeNull, _ := clientApplyStateParts(t, db)
+		auditBeforeNull := clientApplyAuditCount(t, db, "rotateCredential", "action-null-config")
+		nullAction, ce := svc.ClientAction(nullRes.ID, actionRotateBody(), "admin", "action-null-config-key")
+		if nullAction != nil || ce == nil || ce.Code != "CONFIG_INVALID" {
+			t.Fatalf("null protocol rotate = res:%v ce:%+v, want CONFIG_INVALID", nullAction == nil, ce)
+		}
+		if strings.Contains(strings.ToLower(ce.Message), "null") {
+			t.Fatal("null protocol error message should be generic/config field error without raw config")
+		}
+		nullAfter := v7ReloadClient(t, db, nullRes.ID)
+		stateAfterNull, _ := clientApplyStateParts(t, db)
+		if nullAfter.UUID != nullBefore.UUID || string(nullAfter.Config) != string(nullBefore.Config) ||
+			stateAfterNull.Version != stateBeforeNull.Version || len(stateAfterNull.Pending) != 0 ||
+			atomic.LoadInt64(&LastUpdate) != 100 ||
+			clientApplyAuditCount(t, db, "rotateCredential", "action-null-config") != auditBeforeNull ||
+			clientApplyTableCount(t, db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", "action-null-config-key"), "null-config idempotency row") != 0 {
+			t.Fatal("null protocol rejection changed client/audit/version/LastUpdate/idempotency")
+		}
+	})
+}
+
 // clientApplyStateFromResultEvidence checks evidence rules independent of a
 // fabricated full task state: only applied/superseded watermark proves applied;
 // a higher task failure never retroactively marks an older superseded version failed.
