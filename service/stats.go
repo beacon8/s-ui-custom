@@ -141,7 +141,7 @@ func (s *StatsService) saveStatsWindowLocked(db *gorm.DB, tracker *core.SessionT
 // pending batch. Pending usage is kept keyed by the stable client id captured
 // at its first collection; only the new drained rows use the new identity
 // snapshot, then the two are merged by id.
-func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, drained []model.Stats, enableTraffic bool, bucketSeconds int64) error {
+func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, drained []model.Stats, enableTraffic bool, bucketSeconds int64) (err error) {
 	now := time.Now().Unix()
 	statsMu.Lock()
 	prevStats := pendingStats
@@ -185,6 +185,10 @@ func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, d
 
 	online := &onlines{}
 	restorePending := func() {
+		for i := range batch {
+			// GORM may fill generated history IDs before the outer transaction rolls back.
+			batch[i].Id = 0
+		}
 		statsMu.Lock()
 		pendingStats = batch
 		pendingUsage = mergedUsage
@@ -200,11 +204,27 @@ func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, d
 		restorePending()
 		return tx.Error
 	}
-	fail := func(err error) error {
-		tx.Rollback()
-		restorePending()
-		return err
-	}
+	settlement := statsCommitBatch{db: db, stats: batch, usage: mergedUsage, writeHistory: enableTraffic}
+	commitStarted := false
+	defer func() {
+		if commitStarted {
+			return
+		}
+		if original := recover(); original != nil {
+			defer func() { panic(original) }()
+		}
+		if err == nil {
+			err = errors.New("stats write did not complete before commit")
+		}
+		err = rollbackStatsBatch(func() error {
+			// Read the transaction's actual rollback result instead of GORM's
+			// accumulated error, which may include the original write error.
+			if committer, ok := tx.Statement.ConnPool.(gorm.TxCommitter); ok {
+				return committer.Rollback()
+			}
+			return gorm.ErrInvalidTransaction
+		}, settlement, restorePending, err)
+	}()
 
 	// Record online tags from the merged stats batch in first-appearance order
 	// with O(n) seen maps, then persist usage by stable id in bounded set SQL.
@@ -216,21 +236,19 @@ func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, d
 		})
 	}
 	if err := database.ApplyClientUsageDeltas(tx, usageDeltas); err != nil {
-		return fail(err)
+		return err
 	}
-	var bucket int64
 	if enableTraffic {
 		if bucketSeconds < 1 {
 			bucketSeconds = 1
 		}
-		bucket = now - (now % bucketSeconds)
-		if err := upsertStats(tx, batch, bucket); err != nil {
-			return fail(err)
+		settlement.historyBucket = now - (now % bucketSeconds)
+		if err := upsertStats(tx, batch, settlement.historyBucket); err != nil {
+			return err
 		}
 	}
-	return finishStatsCommit(tx, statsCommitBatch{
-		db: db, stats: batch, usage: mergedUsage, writeHistory: enableTraffic, historyBucket: bucket,
-	}, online, restorePending)
+	commitStarted = true
+	return finishStatsCommit(tx, settlement, online, restorePending)
 }
 
 // aggregateOnlineFromStats collects each resource tag once in first-appearance
