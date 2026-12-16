@@ -104,20 +104,22 @@ func TestClientBatchApplyLifecycleMinimalAndStopped(t *testing.T) {
 				t.Fatalf("batch create identity missing for %s", c.Name)
 			}
 		}
-		var aliceCfg map[string]map[string]any
-		if err := json.Unmarshal(clients[0].Config, &aliceCfg); err != nil {
-			t.Fatal(err)
+		clientUUID := func(raw json.RawMessage) string {
+			var cfg map[string]map[string]any
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			uuid, _ := cfg["vless"]["uuid"].(string)
+			return uuid
 		}
-		var aliceUUID string
-		if v, ok := aliceCfg["vless"]["uuid"].(string); ok {
-			aliceUUID = v
-		}
-		if aliceUUID == "" {
-			t.Fatal("batch create did not generate vless credential")
+		aliceUUID := clientUUID(clients[0].Config)
+		bobUUID := clientUUID(clients[1].Config)
+		if aliceUUID == "" || bobUUID == "" {
+			t.Fatal("batch create did not generate vless credentials")
 		}
 		aliceLong, _ := clientApplyOpenSmuxStream(t, port, aliceUUID, echoPort, "batch-apply-alice")
 		defer aliceLong.conn.Close()
-		bobLong, _ := clientApplyOpenSmuxStream(t, port, clients[1].UUID, echoPort, "batch-apply-bob")
+		bobLong, _ := clientApplyOpenSmuxStream(t, port, bobUUID, echoPort, "batch-apply-bob")
 		defer bobLong.conn.Close()
 
 		// Metadata-only patch -> notRequired, no version/apply/disconnect.
@@ -225,8 +227,15 @@ func TestClientBatchApplyLifecycleMinimalAndStopped(t *testing.T) {
 		if err := db.First(&beforeRenew, clients[0].Id).Error; err != nil {
 			t.Fatal(err)
 		}
+		updates := map[string]any{}
 		if beforeRenew.Expiry == 0 {
-			if err := db.Model(&model.Client{}).Where("id = ?", beforeRenew.Id).Update("expiry", time.Now().Unix()+86400).Error; err != nil {
+			updates["expiry"] = time.Now().Unix() + 86400
+		}
+		if beforeRenew.Volume == 0 {
+			updates["volume"] = int64(2 * (1 << 30))
+		}
+		if len(updates) > 0 {
+			if err := db.Model(&model.Client{}).Where("id = ?", beforeRenew.Id).Updates(updates).Error; err != nil {
 				t.Fatal(err)
 			}
 			db.First(&beforeRenew, clients[0].Id)
@@ -459,7 +468,13 @@ func TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead(t *testing.T) {
 		sqlDB.SetMaxOpenConns(2)
 		t.Cleanup(func() { sqlDB.SetMaxOpenConns(prevMaxOpen) })
 		previousCommit := clientResourceCommit
-		t.Cleanup(func() { clientResourceCommit = previousCommit; coordClearHooks() })
+		previousSkipPublish := coreApplySkipPublishHook
+		coreApplySkipPublishHook = func(handle CoreApplyHandle) bool { return true }
+		t.Cleanup(func() {
+			clientResourceCommit = previousCommit
+			coreApplySkipPublishHook = previousSkipPublish
+			coordClearHooks()
+		})
 		body := batchApplyJSON(t, map[string]any{
 			"target": map[string]any{"ids": []uint{client.Id}}, "action": "patch",
 			"params": map[string]any{"maxConns": 4},
@@ -569,7 +584,7 @@ func TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead(t *testing.T) {
 				t.Fatalf("rollback blocker tx: %v", err)
 			}
 		}
-		if n := clientApplyAuditCount(t, db, "patch", "batch-pool-replay"); n != 1 {
+		if n := clientApplyAuditCount(t, db, "patch", ""); n != 1 {
 			t.Fatalf("same-key concurrent batch audit = %d, want 1", n)
 		}
 		if n := clientApplyTableCount(t, db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", "batch-pool-key"), "batch-pool idempotency"); n != 1 {
@@ -596,3 +611,410 @@ func waitBatchPoolOutcome(t *testing.T, ch <-chan batchPoolOutcome, label string
 
 var _ = errors.Is
 var _ = strings.Contains
+
+func TestClientBatchApplyIdempotencyConcurrencyFailuresAndReplay(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db, inbound, port := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
+		echoPort := iv306aStartEcho(t)
+		svc := &ClientResourceService{}
+		originalLU := atomic.LoadInt64(&LastUpdate)
+		previousCommit := clientResourceCommit
+		t.Cleanup(func() {
+			clientResourceCommit = previousCommit
+			coreApplyApplyHook = nil
+			coreApplySkipPublishHook = nil
+			atomic.StoreInt64(&LastUpdate, originalLU)
+		})
+		auditCreateBefore := clientApplyAuditCount(t, db, "create", "")
+		stateBeforeCreate := batchApplyState(t, db)
+		atomic.StoreInt64(&LastUpdate, 100)
+		createBody := batchApplyJSON(t, map[string]any{
+			"action": "create", "params": map[string]any{"items": []map[string]any{
+				{"name": "batch-conc-a", "enable": true, "group": "conc", "inbounds": []uint{inbound.Id}, "config": map[string]any{"vless": map[string]any{"name": "batch-conc-a", "uuid": "f8100001-0001-4001-8001-000000000001", "flow": ""}}},
+				{"name": "batch-conc-b", "enable": true, "group": "conc", "inbounds": []uint{inbound.Id}, "config": map[string]any{"vless": map[string]any{"name": "batch-conc-b", "uuid": "f8100001-0001-4001-8001-000000000002", "flow": ""}}},
+			}},
+		})
+		start := make(chan struct{})
+		createOut := make(chan batchPoolOutcome, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				<-start
+				res, ce := svc.ClientBatch(createBody, "admin", "batch-conc-create")
+				createOut <- batchPoolOutcome{res, ce}
+			}()
+		}
+		close(start)
+		firstCreate := waitBatchPoolOutcome(t, createOut, "concurrent create 1")
+		secondCreate := waitBatchPoolOutcome(t, createOut, "concurrent create 2")
+		if firstCreate.err != nil || secondCreate.err != nil || firstCreate.res == nil || secondCreate.res == nil {
+			t.Fatalf("concurrent batch create errors: %+v / %+v", firstCreate.err, secondCreate.err)
+		}
+		createVer := clientApplyVersionString(t, firstCreate.res.Apply, "applied")
+		if v := clientApplyVersionString(t, secondCreate.res.Apply, "applied"); v != createVer {
+			t.Fatalf("concurrent create versions differ: %d vs %d", createVer, v)
+		}
+		stateAfterCreate := batchApplyState(t, db)
+		if stateAfterCreate.Version != stateBeforeCreate.Version+1 || len(stateAfterCreate.Pending) != 0 {
+			t.Fatalf("concurrent create state version=%d pending=%d, before=%d", stateAfterCreate.Version, len(stateAfterCreate.Pending), stateBeforeCreate.Version)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.Client{}).Where("name LIKE ?", "batch-conc-%"), "concurrent create clients"); n != 2 {
+			t.Fatalf("concurrent create clients = %d, want 2", n)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.ClientUsage{}).Where("client_id IN (SELECT id FROM clients WHERE name LIKE ?)", "batch-conc-%"), "concurrent create usage"); n != 2 {
+			t.Fatalf("concurrent create usage = %d, want 2", n)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.ClientInbound{}).Where("client_id IN (SELECT id FROM clients WHERE name LIKE ?)", "batch-conc-%"), "concurrent create relations"); n != 2 {
+			t.Fatalf("concurrent create relations = %d, want 2", n)
+		}
+		if clientApplyAuditCount(t, db, "create", "") != auditCreateBefore+1 {
+			t.Fatal("concurrent batch create audit duplicated")
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", "batch-conc-create"), "concurrent create idempotency"); n != 1 {
+			t.Fatal("concurrent batch create idempotency duplicated")
+		}
+		replayLU := atomic.LoadInt64(&LastUpdate)
+		replayCreate, ce := svc.ClientBatch(createBody, "admin", "batch-conc-create")
+		if ce != nil || replayCreate == nil {
+			t.Fatalf("batch create replay nil=%v err=%+v", replayCreate == nil, ce)
+		}
+		if v := clientApplyVersionString(t, replayCreate.Apply, "applied"); v != createVer || atomic.LoadInt64(&LastUpdate) != replayLU {
+			t.Fatal("batch create replay changed version/LastUpdate")
+		}
+		var concRaw []model.Client
+		if err := db.Where("name IN ?", []string{"batch-conc-a", "batch-conc-b"}).Order("name").Find(&concRaw).Error; err != nil || len(concRaw) != 2 {
+			t.Fatalf("load concurrent clients = %d err=%v", len(concRaw), err)
+		}
+		concA, concB := concRaw[0], concRaw[1]
+		var concACfg map[string]map[string]any
+		if err := json.Unmarshal(concA.Config, &concACfg); err != nil {
+			t.Fatal(err)
+		}
+		concAUUID, _ := concACfg["vless"]["uuid"].(string)
+		concLong, _ := clientApplyOpenSmuxStream(t, port, concAUUID, echoPort, "batch-conc-a-long")
+		defer concLong.conn.Close()
+
+		// Concurrent same-key renew must add expiry exactly once.
+		if err := db.Model(&model.Client{}).Where("id = ?", concA.Id).Updates(map[string]any{"expiry": time.Now().Unix() + 86400, "volume": int64(2 * (1 << 30))}).Error; err != nil {
+			t.Fatal(err)
+		}
+		var renewBefore model.Client
+		db.First(&renewBefore, concA.Id)
+		stateRenewBefore := batchApplyState(t, db)
+		auditRenewBefore := clientApplyAuditCount(t, db, "renew", "")
+		renewBody := batchApplyJSON(t, map[string]any{
+			"target": map[string]any{"ids": []uint{concA.Id}}, "action": "renew", "params": map[string]any{"addDays": 1},
+		})
+		start = make(chan struct{})
+		renewOut := make(chan batchPoolOutcome, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				<-start
+				res, ce := svc.ClientBatch(renewBody, "admin", "batch-conc-renew")
+				renewOut <- batchPoolOutcome{res, ce}
+			}()
+		}
+		close(start)
+		r1 := waitBatchPoolOutcome(t, renewOut, "concurrent renew 1")
+		r2 := waitBatchPoolOutcome(t, renewOut, "concurrent renew 2")
+		if r1.err != nil || r2.err != nil || r1.res == nil || r2.res == nil {
+			t.Fatalf("concurrent batch renew errors: %+v / %+v", r1.err, r2.err)
+		}
+		clientApplyVersionString(t, r1.res.Apply, "notRequired")
+		clientApplyVersionString(t, r2.res.Apply, "notRequired")
+		var renewAfter model.Client
+		db.First(&renewAfter, concA.Id)
+		if renewAfter.Expiry != renewBefore.Expiry+86400 {
+			t.Fatalf("concurrent renew expiry=%d, want %d", renewAfter.Expiry, renewBefore.Expiry+86400)
+		}
+		if clientApplyAuditCount(t, db, "renew", "") != auditRenewBefore+1 {
+			t.Fatal("concurrent renew audit duplicated")
+		}
+		if got := batchApplyState(t, db); got.Version != stateRenewBefore.Version || len(got.Pending) != 0 {
+			t.Fatal("pure concurrent renew changed core state")
+		}
+
+		// Actor+key space is shared by batch and action, and differing payloads conflict.
+		sharedBody := batchApplyJSON(t, map[string]any{
+			"target": map[string]any{"ids": []uint{concB.Id}}, "action": "patch", "params": map[string]any{"remark": "shared-batch"},
+		})
+		sharedRes, ce := svc.ClientBatch(sharedBody, "admin", "batch-action-shared")
+		if ce != nil || sharedRes == nil {
+			t.Fatalf("shared batch write nil=%v err=%+v", sharedRes == nil, ce)
+		}
+		if res, ce := svc.ClientAction(concB.Id, actionRotateBody(), "admin", "batch-action-shared"); res != nil || ce == nil || ce.Code != "IDEMPOTENCY_CONFLICT" {
+			t.Fatalf("action reusing batch key = res:%v ce:%+v, want IDEMPOTENCY_CONFLICT", res == nil, ce)
+		}
+		rotRes, ce := svc.ClientAction(concB.Id, actionRotateBody(), "admin", "action-shared-key")
+		if ce != nil || rotRes == nil {
+			t.Fatalf("action shared rotate nil=%v err=%+v", rotRes == nil, ce)
+		}
+		rotVer := clientApplyVersionString(t, rotRes.Apply, "applied")
+		clientApplyExpectIdleApplied(t, db, rotVer)
+		if res, ce := svc.ClientBatch(batchApplyJSON(t, map[string]any{
+			"target": map[string]any{"ids": []uint{concB.Id}}, "action": "patch", "params": map[string]any{"remark": "shared-action"},
+		}), "admin", "action-shared-key"); res != nil || ce == nil || ce.Code != "IDEMPOTENCY_CONFLICT" {
+			t.Fatalf("batch reusing action key = res:%v ce:%+v, want IDEMPOTENCY_CONFLICT", res == nil, ce)
+		}
+		if res, ce := svc.ClientBatch(batchApplyJSON(t, map[string]any{
+			"target": map[string]any{"ids": []uint{concB.Id}}, "action": "patch", "params": map[string]any{"remark": "different-payload"},
+		}), "admin", "batch-action-shared"); res != nil || ce == nil || ce.Code != "IDEMPOTENCY_CONFLICT" {
+			t.Fatalf("batch same key different payload = res:%v ce:%+v, want IDEMPOTENCY_CONFLICT", res == nil, ce)
+		}
+		if corePtr.ClientIdentities()[concB.Name] == 0 {
+			t.Fatal("batch/action shared-key conflict changed identity")
+		}
+
+		// Explicit pre-commit failure proves rollback, leaves no residue, and retry succeeds.
+		atomic.StoreInt64(&LastUpdate, 100)
+		stateBeforeFail := batchApplyState(t, db)
+		auditFailBefore := clientApplyAuditCount(t, db, "patch", "")
+		clientResourceCommit = func(tx *gorm.DB) error { return errors.New("injected batch pre-commit failure") }
+		failBody := batchApplyJSON(t, map[string]any{
+			"target": map[string]any{"ids": []uint{concB.Id}}, "action": "patch", "params": map[string]any{"maxConns": 9},
+		})
+		if res, ce := svc.ClientBatch(failBody, "admin", "batch-commit-fail"); res != nil || ce == nil || ce.Code != "DB_ERROR" {
+			clientResourceCommit = previousCommit
+			t.Fatalf("pre-commit batch failure = res:%v ce:%+v, want DB_ERROR", res == nil, ce)
+		}
+		clientResourceCommit = previousCommit
+		var failClient model.Client
+		db.First(&failClient, concB.Id)
+		if failClient.MaxConns != 0 || batchApplyState(t, db).Version != stateBeforeFail.Version ||
+			atomic.LoadInt64(&LastUpdate) != 100 ||
+			clientApplyAuditCount(t, db, "patch", "") != auditFailBefore ||
+			clientApplyTableCount(t, db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", "batch-commit-fail"), "batch fail idempotency") != 0 {
+			t.Fatal("pre-commit batch failure left business/state/LastUpdate/audit/idempotency residue")
+		}
+		retryFail, ce := svc.ClientBatch(failBody, "admin", "batch-commit-fail")
+		if ce != nil || retryFail == nil {
+			t.Fatalf("batch pre-commit retry nil=%v err=%+v", retryFail == nil, ce)
+		}
+		failVer := clientApplyVersionString(t, retryFail.Apply, "applied")
+		clientApplyExpectIdleApplied(t, db, failVer)
+		db.First(&failClient, concB.Id)
+		if failClient.MaxConns != 9 {
+			t.Fatal("batch pre-commit retry did not apply maxConns")
+		}
+
+		// Lost commit acknowledgement verified by persisted result: pending until
+		// StartCore; replay does not publish or touch LastUpdate.
+		victim := clientApplyCreateVLESS(t, svc, "batch-ack-victim", "f8100001-0001-4001-8001-000000000003", []uint{inbound.Id}, nil)
+		_ = victim
+		var ackRow model.Client
+		if err := db.Where("name = ?", "batch-ack-victim").First(&ackRow).Error; err != nil {
+			t.Fatal(err)
+		}
+		victimOldSocks := startApplySmuxClient(t, port, ackRow.UUID)
+		victimOldLong := iv306aOpenSocks(t, victimOldSocks, echoPort)
+		victimOldLong.exchange(t, "batch-ack-victim-before")
+		atomic.StoreInt64(&LastUpdate, 100)
+		stateBeforeAck := batchApplyState(t, db)
+		auditAckBefore := clientApplyAuditCount(t, db, "patch", "")
+		clientResourceCommit = func(tx *gorm.DB) error {
+			if err := tx.Commit().Error; err != nil {
+				return err
+			}
+			return errors.New("injected lost batch commit acknowledgement")
+		}
+		ackBody := batchApplyJSON(t, map[string]any{
+			"target": map[string]any{"ids": []uint{ackRow.Id}}, "action": "patch", "params": map[string]any{"enable": false},
+		})
+		ackRes, ce := svc.ClientBatch(ackBody, "admin", "batch-ack-lost")
+		clientResourceCommit = previousCommit
+		if ce != nil || ackRes == nil {
+			t.Fatalf("lost-ack batch result nil=%v err=%+v", ackRes == nil, ce)
+		}
+		ackVer := clientApplyVersionString(t, ackRes.Apply, "pending")
+		stateAck := batchApplyState(t, db)
+		if stateAck.Version != stateBeforeAck.Version+1 || len(stateAck.Pending) != 1 || stateAck.Pending[0].Version != ackVer ||
+			atomic.LoadInt64(&LastUpdate) != 100 ||
+			clientApplyAuditCount(t, db, "patch", "") != auditAckBefore+1 {
+			t.Fatalf("lost-ack batch state/LastUpdate/audit mismatch: state=%+v LU=%d", stateAck, atomic.LoadInt64(&LastUpdate))
+		}
+		var ackAfter model.Client
+		db.First(&ackAfter, ackRow.Id)
+		if ackAfter.Enable {
+			t.Fatal("lost-ack batch disable did not commit business row")
+		}
+		victimOldLong.exchange(t, "batch-ack-victim-before-reconcile")
+		ackReplay, ce := svc.ClientBatch(ackBody, "admin", "batch-ack-lost")
+		if ce != nil || ackReplay == nil {
+			t.Fatalf("lost-ack batch pending replay nil=%v err=%+v", ackReplay == nil, ce)
+		}
+		if v := clientApplyVersionString(t, ackReplay.Apply, "pending"); v != ackVer || atomic.LoadInt64(&LastUpdate) != 100 ||
+			clientApplyAuditCount(t, db, "patch", "") != auditAckBefore+1 {
+			t.Fatal("lost-ack batch pending replay published/wrote")
+		}
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("StartCore after lost-ack batch: %v", err)
+		}
+		clientApplyExpectIdleApplied(t, db, ackVer)
+		ackAppliedReplay, ce := svc.ClientBatch(ackBody, "admin", "batch-ack-lost")
+		if ce != nil || ackAppliedReplay == nil {
+			t.Fatalf("lost-ack batch applied replay nil=%v err=%+v", ackAppliedReplay == nil, ce)
+		}
+		if v := clientApplyVersionString(t, ackAppliedReplay.Apply, "applied"); v != ackVer || atomic.LoadInt64(&LastUpdate) != 100 {
+			t.Fatal("lost-ack batch applied replay changed version/LastUpdate")
+		}
+		clientApplyAssertTargetRejected(t, victimOldSocks, echoPort, 4*time.Second, "lost-ack batch old mux")
+		clientApplyAssertEstablishedStreamClosed(t, victimOldLong, "batch-ack-victim-after-reconcile", "lost-ack batch old stream")
+
+		// Commit outcome unknown with no persisted row stays COMMIT_UNCERTAIN.
+		uncBefore := clientApplySnapshot(t, db)
+		stateBeforeUnc := batchApplyState(t, db)
+		auditUncBefore := clientApplyAuditCount(t, db, "patch", "")
+		atomic.StoreInt64(&LastUpdate, 100)
+		clientResourceCommit = func(tx *gorm.DB) error {
+			_ = tx.Rollback()
+			return errors.New("injected uncertain batch commit")
+		}
+		uncBody := batchApplyJSON(t, map[string]any{
+			"target": map[string]any{"ids": []uint{concB.Id}}, "action": "patch", "params": map[string]any{"remark": "uncertain"},
+		})
+		uncRes, ce := svc.ClientBatch(uncBody, "admin", "batch-uncertain")
+		clientResourceCommit = previousCommit
+		if uncRes != nil || ce == nil || ce.Code != "COMMIT_UNCERTAIN" ||
+			strings.Contains(strings.ToLower(ce.Message), "no changes were committed") || strings.Contains(ce.Message, "injected") {
+			t.Fatalf("uncertain batch = res:%v ce:%+v, want sanitized COMMIT_UNCERTAIN", uncRes == nil, ce)
+		}
+		clientApplySnapshotEqual(t, uncBefore, clientApplySnapshot(t, db), "uncertain batch rollback")
+		if batchApplyState(t, db).Version != stateBeforeUnc.Version || atomic.LoadInt64(&LastUpdate) != 100 ||
+			clientApplyAuditCount(t, db, "patch", "") != auditUncBefore ||
+			clientApplyTableCount(t, db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", "batch-uncertain"), "uncertain batch idempotency") != 0 {
+			t.Fatal("uncertain batch left state/LastUpdate/audit/idempotency residue")
+		}
+		uncRetry, ce := svc.ClientBatch(uncBody, "admin", "batch-uncertain")
+		if ce != nil || uncRetry == nil {
+			t.Fatalf("uncertain batch retry nil=%v err=%+v", uncRetry == nil, ce)
+		}
+		clientApplyVersionString(t, uncRetry.Apply, "notRequired")
+
+		// Post-commit apply failure keeps committed delete and version; replay is
+		// failed without retrying, RetryCoreApply reconciles to applied.
+		failDelete := clientApplyCreateVLESS(t, svc, "batch-applyfail", "f8100001-0001-4001-8001-000000000004", []uint{inbound.Id}, nil)
+		_ = failDelete
+		var failDelRow model.Client
+		if err := db.Where("name = ?", "batch-applyfail").First(&failDelRow).Error; err != nil {
+			t.Fatal(err)
+		}
+		failDelLong, _ := clientApplyOpenSmuxStream(t, port, failDelRow.UUID, echoPort, "batch-applyfail-old")
+		defer failDelLong.conn.Close()
+		atomic.StoreInt64(&LastUpdate, 100)
+		stateBeforeApplyFail := batchApplyState(t, db)
+		auditApplyFailBefore := clientApplyAuditCount(t, db, "delete", "")
+		coreApplyApplyHook = func(version uint64, kind, target string) error {
+			if kind == "revoke_invalid_auth" && target == inbound.Tag {
+				return errors.New("injected batch revoke failure")
+			}
+			return nil
+		}
+		delBody := batchApplyJSON(t, map[string]any{
+			"target": map[string]any{"ids": []uint{failDelRow.Id}}, "action": "delete", "params": map[string]any{},
+		})
+		delRes, ce := svc.ClientBatch(delBody, "admin", "batch-applyfail-key")
+		if ce != nil || delRes == nil {
+			coreApplyApplyHook = nil
+			t.Fatalf("batch apply failure result nil=%v err=%+v", delRes == nil, ce)
+		}
+		applyVer := clientApplyVersionString(t, delRes.Apply, "failed")
+		if applyVer != stateBeforeApplyFail.Version+1 {
+			coreApplyApplyHook = nil
+			t.Fatalf("batch apply failure version=%d, want %d", applyVer, stateBeforeApplyFail.Version+1)
+		}
+		clientApplyExpectResultState(t, applyVer, "failed")
+		if n := clientApplyTableCount(t, db.Model(&model.Client{}).Where("id = ?", failDelRow.Id), "batch applyfail deleted client"); n != 0 {
+			coreApplyApplyHook = nil
+			t.Fatal("batch apply failure did not commit delete business row")
+		}
+		if clientApplyAuditCount(t, db, "delete", "") != auditApplyFailBefore+1 || atomic.LoadInt64(&LastUpdate) <= 100 {
+			coreApplyApplyHook = nil
+			t.Fatal("batch apply failure commit audit/LastUpdate mismatch")
+		}
+		applyLU := atomic.LoadInt64(&LastUpdate)
+		failedReplay, ce := svc.ClientBatch(delBody, "admin", "batch-applyfail-key")
+		if ce != nil || failedReplay == nil {
+			coreApplyApplyHook = nil
+			t.Fatalf("batch failed replay nil=%v err=%+v", failedReplay == nil, ce)
+		}
+		if v := clientApplyVersionString(t, failedReplay.Apply, "failed"); v != applyVer || atomic.LoadInt64(&LastUpdate) != applyLU ||
+			clientApplyAuditCount(t, db, "delete", "") != auditApplyFailBefore+1 {
+			coreApplyApplyHook = nil
+			t.Fatal("batch failed replay published/retried/wrote")
+		}
+		coreApplyApplyHook = nil
+		if retried, err := RetryCoreApply(); err != nil || retried.State != "applied" {
+			t.Fatalf("RetryCoreApply after batch failure = %+v err=%v", retried, err)
+		}
+		clientApplyExpectIdleApplied(t, db, applyVer)
+		clientApplyAssertEstablishedStreamClosed(t, failDelLong, "batch-applyfail-after-retry", "batch apply failure retry stream")
+		appliedReplay, ce := svc.ClientBatch(delBody, "admin", "batch-applyfail-key")
+		if ce != nil || appliedReplay == nil {
+			t.Fatalf("batch apply failure applied replay nil=%v err=%+v", appliedReplay == nil, ce)
+		}
+		if v := clientApplyVersionString(t, appliedReplay.Apply, "applied"); v != applyVer || atomic.LoadInt64(&LastUpdate) != applyLU {
+			t.Fatal("batch apply failure applied replay changed version/LastUpdate")
+		}
+
+		// Corrupt version and legacy unversioned stored results have distinct handling.
+		corruptBody := batchApplyJSON(t, map[string]any{
+			"target": map[string]any{"ids": []uint{concB.Id}}, "action": "patch", "params": map[string]any{"remark": "corrupt-seed"},
+		})
+		seedRes, ce := svc.ClientBatch(corruptBody, "admin", "batch-corrupt-key")
+		if ce != nil || seedRes == nil {
+			t.Fatalf("corrupt seed batch nil=%v err=%+v", seedRes == nil, ce)
+		}
+		var storedRow model.ClientIdempotency
+		if err := db.Where("idem_key = ?", "batch-corrupt-key").First(&storedRow).Error; err != nil {
+			t.Fatal(err)
+		}
+		var storedMap map[string]any
+		if err := json.Unmarshal([]byte(storedRow.Result), &storedMap); err != nil {
+			t.Fatal(err)
+		}
+		applyMap, _ := storedMap["apply"].(map[string]any)
+		applyMap["version"] = "01"
+		rawCorrupt, _ := json.Marshal(storedMap)
+		if err := db.Model(&model.ClientIdempotency{}).Where("id = ?", storedRow.Id).Update("result", string(rawCorrupt)).Error; err != nil {
+			t.Fatal(err)
+		}
+		var beforeCorrupt model.Client
+		db.First(&beforeCorrupt, concB.Id)
+		if res, ce := svc.ClientBatch(corruptBody, "admin", "batch-corrupt-key"); res != nil || ce == nil || ce.Code != "IDEMPOTENCY_CORRUPT" {
+			t.Fatalf("corrupt version replay = res:%v ce:%+v, want IDEMPOTENCY_CORRUPT", res == nil, ce)
+		}
+		var afterCorrupt model.Client
+		db.First(&afterCorrupt, concB.Id)
+		if afterCorrupt.Remark != beforeCorrupt.Remark {
+			t.Fatal("corrupt version replay mutated business row")
+		}
+		legacyBody := batchApplyJSON(t, map[string]any{
+			"target": map[string]any{"ids": []uint{concB.Id}}, "action": "patch", "params": map[string]any{"remark": "legacy-seed"},
+		})
+		if res, ce := svc.ClientBatch(legacyBody, "admin", "batch-legacy-key"); ce != nil || res == nil {
+			t.Fatalf("legacy seed batch nil=%v err=%+v", res == nil, ce)
+		}
+		var legacyRow model.ClientIdempotency
+		if err := db.Where("idem_key = ?", "batch-legacy-key").First(&legacyRow).Error; err != nil {
+			t.Fatal(err)
+		}
+		var legacyMap map[string]any
+		if err := json.Unmarshal([]byte(legacyRow.Result), &legacyMap); err != nil {
+			t.Fatal(err)
+		}
+		legacyMap["apply"] = map[string]any{"state": "pending"}
+		rawLegacy, _ := json.Marshal(legacyMap)
+		if err := db.Model(&model.ClientIdempotency{}).Where("id = ?", legacyRow.Id).Update("result", string(rawLegacy)).Error; err != nil {
+			t.Fatal(err)
+		}
+		legacyLU := atomic.LoadInt64(&LastUpdate)
+		legacyStateBefore := batchApplyState(t, db)
+		legacyRes, ce := svc.ClientBatch(legacyBody, "admin", "batch-legacy-key")
+		if ce != nil || legacyRes == nil {
+			t.Fatalf("legacy replay nil=%v err=%+v", legacyRes == nil, ce)
+		}
+		if legacyRes.Apply.State != "pending" || legacyRes.Apply.Version != "" ||
+			atomic.LoadInt64(&LastUpdate) != legacyLU || batchApplyState(t, db).Version != legacyStateBefore.Version {
+			t.Fatalf("legacy replay changed contract/state: %+v LU=%d", legacyRes.Apply, atomic.LoadInt64(&LastUpdate))
+		}
+	})
+}
