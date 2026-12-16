@@ -1023,3 +1023,38 @@ func (c *Core) RetireInboundAuthGenerations(tag string) (InboundAuthRevokeResult
 - 受影响定向 race：`tmp/06a-quic3/affected-race.log` 通过 `go test ./core/quicgrace ./core/usersession ./core/protocol/hysteria ./core/protocol/tuic ./core/protocol/hysteria2 -count=1 -race`；`protocol-race3.log` 通过 TUIC/Hysteria2 真实握手用例 `-count=3 -race`；原 Hysteria 真实回环、原 QUIC 清理/交错/迁移/并发撤权及全部 legacy 断言未修改且通过。
 - 静态：`tmp/06a-quic3/build-vet-diff.log` 记录 `go build ./...`、`go vet ./core/... ./service`、`git diff --check` 与最终 HEAD 干净状态。
 - 未测/边界：本轮新增真实握手仅覆盖 TUIC/Hysteria2 TCP 流；UDP 包路径、特殊 inner listener 和首次认证流前撤权仍不宣称精确支持（legacy 路径保持可用）；未改协议认证代际/结构交接、05/service 接线、数据库/API/前端；无公网/现场/2095/其他工作树操作、无真实 UDP 回环或 5 万/10 万真实并发/吞吐结论。
+
+
+---
+
+# 第十五轮：TUIC/Hysteria2 路由身份与自动精确登记最终证据
+
+## 起点与提交
+
+- 起点：`bb04493e2c2c5a5c2db064f138b4e14a0b61183d`（干净；未合其他 SHA）。
+- 独立提交：
+  - `79b65e6` `test(quic): verify routed principal and exact tracking from production`
+  - `17c332e` `test(quic): assert routed conn carrier identity per stream`
+  - 本文件所在文档提交。
+- 本轮只改 `core/protocol/tuic/carrier_e2e_test.go`、`core/protocol/hysteria2/carrier_e2e_test.go` 与文档；未改任何生产代码、原断言、依赖或版本。
+
+## 1. 路由回调捕获与正向登记证明
+
+- 两份测试的 router 回调现在直接从 `ctx` 读取 `identity.PrincipalFromContext`，并在首次路由回调时同时捕获：
+  - 认证上下文中的 `identity.Principal`（稳定 ClientID 与认证时 Name）及是否成功取得；
+  - 被路由真实 `conn` 解析出的 `quicgrace.Carrier` 及回调当时的 `carrier.ExactTracked()`；
+  - 协议入站上报的真实 `metadata.Source`。
+- 测试先断言 alice（42）、bob（99）、同载体第二/第三条流以及重连后的新 Alice 均已从生产路径自动得到正确 ID/Name、routed conn 精确解析到 carrier、回调时 `ExactTracked()` 为 true，然后才做后续检查；不再手工构造 `identity.Principal` 作为正向注册来源。若保留同 token 断言，只使用已核实的路由 principal，并在此前已证明生产自动精确登记之后调用 `EnsureTracked` 读取既有 token。
+- 实际 source 也被核对：alice 第一条流及同载体后续流、重连后的全新 alice 连接均实际复用同一个固定本地 UDP source 端口，bob 使用另一个固定真实 source 端口；既证明同源复用不是按地址推断 carrier（新连接仍获得不同 carrier/token），也确认测试所声称的端口复用确实发生。
+
+## 2. 旧载体退出证据与非 timeout 关闭检查
+
+- `expectTUICClosed` / `expectHY2Closed` 改为只读旧流并显式拒绝本地 deadline/timeout：若旧流只等到本地读 deadline 或仍可读，测试直接失败；接受的是非 timeout 的关闭/EOF 错误，不把本地超时当作断开证明。
+- `KickClientSessions(42)` 后同时验证：旧流非 timeout 关闭、旧路由服务端流在有限时间内结束时通知（`waitTUICClosedRoutes`/`waitHY2ClosedRoutes`）、旧 carrier `EnsureTracked` 为 false、`KickClientSessions(42)==0`（重连前旧精确条目已注销）、`LiveConnections/LiveCarriers` 只剩 bob 的 1 个载体、bob 长连接继续回显；之后有效凭据的全新 alice 客户端以同一真实 source 端口重新认证并获得新 carrier/token，最终自然退出与 `scope.Close()` 后索引归零。
+- 负对照使用私有 `git archive` 副本（不改正式树、不复制上游、不改依赖）：在副本 `core/protocol/tuic/inbound.go` 临时绕过唯一的自动 `carrier.EnsureTracked` 调用后，TUIC 真实握手用例在首次回调断言即红：`routed alice carrier not exact-tracked by production before test assertion`；正式源未受影响，日志 `tmp/06a-quic4/negative-tuic-registration.log` 不含凭据。
+
+## 3. 验证与边界
+
+- `tmp/06a-quic4/tuic-strict-first.log`、`tmp/06a-quic4/hy2-strict-first.log`：两条真实协议握手用例 `-race` 单次详细通过；`tmp/06a-quic4/strict-race3.log`：TUIC/Hysteria2 `-count=3 -race` 通过。
+- `tmp/06a-quic4/targeted-race.log`：最终两份协议测试 `go test ./core/protocol/tuic ./core/protocol/hysteria2 -count=1 -race` 通过；`tmp/06a-quic4/diff.log`：`git diff --check` 与最终干净 HEAD 记录。
+- 本轮未改生产语义，不重跑大档或其他测试；UDP 包、特殊 listener、首次认证流前撤权仍不宣称精确支持，未改 AnyTLS 或其他协议实现。
