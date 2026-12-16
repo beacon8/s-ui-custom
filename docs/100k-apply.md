@@ -836,3 +836,41 @@ func RetryCoreApply() (CoreApplyResult, error)
   - 红灯：`round14-red/round14_red_base.log`（`28e3a5b` 隔离归档仅复制新测试，PG17 实跑 4 个顶层 / 4 个子项失败：初始缺失 tag 被误报/未提交、并发 config 被覆盖、已绑定目标级联丢失 bob 绑定、null options panic）；另有 `round14_red_base.log` 中间原红。
   - 绿灯：`round14_target_race_dual.log`（SQLite+私有 PG17 UTF8 socket 禁 TCP `-race -v -count=1`：24 个顶层 PASS、21 个子测试 PASS、0 DATA RACE，覆盖本轮 4 项、上轮行锁/替换/删除全部与既有删除/替换契约）；`round14_green_new.log`、`round14_semantic_initial.log` 为中间绿灯；`round14_build.log`、`round14_vet.log`、`round14_gofmt.txt`、`round14_diff_check.txt` 通过。
 - **边界**：本轮仅验证旧客户删除/旧路由清理与 ReplaceServers；未改或联合验证 API/Import 跨写者、06B/09/其他协议；SQLite 仅回归语义，行锁并发证据仅 PG17；未引入生产测试 hook（GORM 暂停回调仅测试内注册并清理）；未跑全包/容量/固定端口/外网。无删除规则时不写 config（不会覆盖并发 config 内容），cleanup 使用当时最新存储 config 引用集合，但未额外对无写 config 情况加 config 行锁；“初始缺失 tag 后插入”路径已验证新行保留，其他并发 config 最末瞬间竞争仍按后续统一协议处理。
+
+---
+
+# 第十三轮收口补充：旧路由精确标签、引用读取错误回滚与锁测试失败隔离
+
+## 起点与提交
+
+- 起点：`7f43209b1df3fdb1ae93b52deacc643826031085`（干净，不合其他 SHA）。写区严格限制为 `service/egress_bindings.go`、`service/outbound_route_lock.go`、`service/core_apply_route_outbound_lock_test.go`、`service/core_apply_route_outbound_round14_test.go`、`docs/100k-apply.md`；未改 `service/outbounds.go` 的 ReplaceServers 请求规范化或其它生产模块。
+- 本轮提交：
+  - `f306e72b42a77e0277fa4a123bc661b4a861a0e5` `fix(core-apply): preserve exact legacy tags and isolate lock test cleanup`
+  - 本文件所在文档提交。
+
+## 精确 legacy tag 与引用错误回滚
+
+- **旧 tag 按原样匹配**：新增 `uniqueExactStrings`（只去重、排序，不 `TrimSpace`、不改变值）并用于 `planClientRouteRemoval` 的候选 tag 与 `loadOutboundsByTagsTx`；旧 `auth_user` 规则引用 `" exit-A "` 时不会把 `"exit-A"` 当候选锁定/删除，旧字面 tag 精确匹配与去重保持原值。`ReplaceServers` 的请求规范化仍在原入口，保持原契约。
+- **引用读取错误不再静默**：`storedConfigReferencedOutboundTags` 两个 JSON 解析错误路径改为返回 `cannot read stored route config` / `cannot read route` 错误，删除清理在无法判断引用时整笔回滚，不再当无引用继续删。
+- **删除兼容壳**：确认无 caller 的旧 `cleanupDeletedClientOutbounds` 兼容壳删除，未改其他生产模块。
+
+## 锁测试共用清理与子进程硬隔离
+
+- **共用清理**：11 处旧 `t.Log("cleanup timed out collecting ...")` 全部移除，统一用 `outboundLockCleanup`：
+  - `finish` 先调用全部释放函数（释放 PG 行锁 holder、关闭 GORM update 回调屏障等），再以 5s 有界计时器等待真实任务 goroutine 的 `done` 通道；
+  - 收齐实际任务后才返回，由 `t.Cleanup` 恢复回调/hook/fixture；若不能有界收齐，在隔离子进程内打印 `CLEANUP TIMEOUT` 并立即 `os.Exit(2)`，不执行任何 `t.Cleanup`（不卸载回调、不还原 hook/LastUpdate、不关库）。
+- **同一 race 二进制子进程硬隔离**：`outboundLockIsolate` 用 `os.Args[0]`（同一 `-race` 测试二进制）启动隔离子进程执行真实测试体（`-test.run=^名称$ -test.v`），父进程 60s `CommandContext` 有界回收并设 5s `WaitDelay`；子进程成功或失败都通过父测试 `t.Log` 保留原始真实子项日志，超时/失败时把原始子进程输出并入失败信息。八项带并发清理的顶层测试均经该隔离执行。
+- **PG 观察有界**：`outboundLockWaitBlockedBy`、`outboundLockActivity`、`tryOutboundRowNowait` 及 `rawCoreApplyState` 等观察查询带 `context.WithTimeout`；`outboundLockWaitResult` 用有界计时器，超时直接失败并保留原测试错误。
+- **失败清理证据**：`TestOutboundLockCleanupFailureIsolation` 启动子进程 `TestOutboundLockCleanupFailureHelperProcess`，用真实 `ConfigService.Save outbounds del` 任务阻塞在外部 PG holder 上（释放钩子被调用但外部锁不释放），同时输出原始场景失败标记；子进程 5s 清理超时后 `os.Exit(2)` 不还原任何 fixture，父进程 30s 有界回收并断言原始错误标记、真实 PG 阻塞日志、释放钩子日志与 `CLEANUP TIMEOUT` 全部保留。非空 helper、不使用 `t.Errorf` 后继续还原。
+
+## 新增/修改测试与证据
+
+- `TestDeleteClientsLegacyExactWhitespaceTagMissingPaddedBothBackends`（SQLite+PG17 真实 `DeleteClients`）：config 规则引用初始缺失的 `" exit-A "`，库中仅有无空格 `"exit-A"`；删除后无空格行 ID/options 原样保留、规则移除、客户删除。
+- `TestDeleteClientsLegacyExactWhitespaceTagDeletesOnlyExactBothBackends`（SQLite+PG17）：同时存在 `" exit-A "` 与 `"exit-A"` 两行；只删精确带空格行，不误删无空格行。
+- `TestDeleteClientsMalformedStoredConfigReferenceRolledBack`（PG17 隔离）：真实 `ClientService.DeleteClients` 在等锁期间存储 config 被独立连接改为损坏 JSON；锁后引用读取返回错误并整笔回滚，不删客户/绑定/outbound，不改 coreApplyState。
+- 原 8 项含 holder/barrier 清理的顶层测试改为隔离子进程执行，原有 PG 锁证据和子项断言不变；`TestDeleteClientsUnifiedLegacyCleanupBothBackends`、`TestReplaceServersRejectsNullAndCorruptStoredOptionsBothBackends` 及既有删除/Replace 契约继续覆盖。
+- 日志（`tmp/05-apply/`，不提交）：
+  - 红灯：`round15-red/round15_red_base.log`（`7f43209` 隔离归档仅复制新测试：精确 tag 双库两项失败于无空格行被删/带空格行未删；malformed config 子进程失败于 `DeleteClients` 返回 nil 并实际删除 outbound）。
+  - 绿灯：`round15_target_race_dual.log`（SQLite+私有 PG17 UTF8 socket 禁 TCP `-race -count=1 -v -shuffle=557`：28 个顶层 PASS、12 个子测试 PASS、0 DATA RACE；含隔离失败清理证据 5.19s）；`round15_target_race_dual_pre_body_rename.log` 保留中间原始运行。
+  - `round15_build.log`、`round15_vet.log`、`round15_gofmt.txt`、`round15_diff_check.txt` 通过。
+- **边界**：只验证本轮受影响删除/标签/清理路径；未改 API/Import/其他生产模块，未跑整包/容量/固定端口/外网；SQLite 仅语义回归，PG 行锁/隔离证据来自私有 PG17（用后停止）；子进程失败路径使用测试内故障夹具模拟外部锁不释放，未改生产 hook。
