@@ -358,11 +358,11 @@ func RetryCoreApply() (CoreApplyResult, error)
   - `255f07eb68f5243be0cff4642a8d4916cd141c27` `test(core-apply): add red coverage for partial replacement receipt and mark-applied failure`（新增最小 `coreApplyMarkAppliedHook` 测试接缝+红灯测试；仅测试/接缝，无修复）
   - `d6e974f58c8ea46af534e9d287d0d44cca1f4fdf` `fix(core-apply): bind replacement completion receipts to box and intent tokens`（修复与新增其余测试）
   - 本文件所在文档提交。
-- 修前红灯日志 `tmp/05-apply/round6_red.log`（SQLite + 私有 PG17 Unix socket 禁 TCP，双库均 FAIL）：
+- 修前红灯日志记录更正（不改原始日志）：`tmp/05-apply/round6_red.log` 的 SQLite 三项是真实业务红灯，但其中三个 PostgreSQL 子项全部是原临时 socket `/tmp/sui100k-apply-pg5.2DiKWt/sock/.s.PGSQL.55447` 不存在，**不能作为 PG 业务失败证据**。规划侧另对精确 `255f07eb68f5243be0cff4642a8d4916cd141c27` 在独立私有 PG17 Unix socket 上复跑，真实 PG 三项失败（含 `new-a-after-retry` EOF、mark 自动尝试 6 次及结果未 failed、启动误报成功与连接 EOF）记录在 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-apply-review-b244b6c/independent-pg-before.log`：
   - A `TestCoreApplyPartialDeferredReplacementReceiptRetry`：两 tag 同轮删除重建、第二个 Add 失败；第一次失败后成功的新实体长连接建立，Retry 时仍按旧 delete intent 退休新实体，`new-a-after-retry` EOF（旧实体的旧 mux 也未复活）。
   - B `TestCoreApplyMarkAppliedFailureReceiptRetry`：重建成功但 `markCoreApplyApplied` 注入失败，DB pending 仍在；首次结果仍显示 `pending`/无错误、自动重试 6 次未封顶、继续重放删除意图导致新实体长连接 EOF。
   - C `TestCoreApplyStartSnapshotMarkFailureDoesNotReplayDelete`：Stop→Start 已用提交快照启动新实体但登记失败时，启动被报告成功，随后 watchdog StartCore 重放旧 delete 关闭新实体连接。
-- 绿灯日志 `tmp/05-apply/round6_green_sqlite.log`、`round6_race_dual.log`、`round6_sqlite_full.log`、`round6_pg_full.log` 全通过。
+- 绿灯证据按实际文件：`tmp/05-apply/round6_sqlite_full.log`（service/core/identity/usersession）、`round6_pg_full.log`（service）、`round6_race_dual.log`（17 项顶层、16 项双库子测试 `-race` 全 PASS、0 DATA RACE）。旧稿引用的 `round6_green_sqlite.log` 从未存在/未见，不作为证据，也未为此重跑或伪造。
 
 ## 修复设计（最小、Box/实体/意图版本绑定、有界）
 
@@ -391,7 +391,7 @@ func RetryCoreApply() (CoreApplyResult, error)
 
 ## 验证命令与结果
 
-- 日志（`tmp/05-apply/`）：`round6_red.log`（红灯双库 FAIL）、`round6_sqlite_full.log`、`round6_pg_full.log`、`round6_race_dual.log`（19 项双库 `-race` 全 PASS、0 DATA RACE）、`round6_build.log`、`round6_vet.log`、`round6_gofmt.txt`、`round6_diff_check.txt`。
+- 日志（`tmp/05-apply/`）：`round6_red.log`（SQLite 真实红灯；PG 子项为 socket 缺失，不作为 PG 业务证据，PG 真实红灯见上述 `independent-pg-before.log`）、`round6_sqlite_full.log`、`round6_pg_full.log`、`round6_race_dual.log`（17 项顶层、16 项双库子测试 `-race` 全 PASS、0 DATA RACE）、`round6_build.log`、`round6_vet.log`、`round6_gofmt.txt`、`round6_diff_check.txt`。
 - 结果：`go test ./service ./core ./core/identity ./core/usersession -count=1`（SQLite）PASS；`SUI_TEST_PG_DSN=<私有 socket> go test ./service -count=1` PASS；双库定向 `-race` PASS；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。
 
 ## 范围与遗留风险
@@ -399,3 +399,61 @@ func RetryCoreApply() (CoreApplyResult, error)
 - **支持**：VLESS 原地/结构重建、同 tag 删除重建的多 tag 部分成功重试、mark-applied 写失败、StartCore/ReloadConfig 已应用快照但登记失败的重试安全、新删除意图覆盖旧 receipt、兼容更新/轮换、pending 压缩/旧格式、原失败回执/重试上限/脱敏。
 - **未接/未改**：其他协议代际仍 `Supported=false`；核心/数据库/API/06B/09 限制/计费/前端不改；规模真实容量未测；未使用 sleep。
 - **残余说明**：完成凭证为当前运行 Box 的进程内状态，Box 变化即失效并由 StartCore 完整快照 receipt 接管；若绕过 `Core.Start`/`ConfigService` 直接启动核心或跨进程只恢复 DB 不经过启动快照路径，则不在凭证覆盖范围。登记写回持续失败达到重试上限后自动重试暂停（状态 failed 可见），需要手动 Retry 或新版本/恢复写回后继续，不无限空转。
+
+
+---
+
+# 第七轮：完成凭证防重放、真实 mark 回报丢失对账与弱引用释放
+
+## 起点、提交与原始红灯
+
+- 起点：`b244b6cdfdba7a8c501de7f69ee10c8c034f7995`（干净，未合并任何 SHA）。写区仅 `service/core_apply.go`、新增 `service/core_apply_round7_test.go`、`service/config.go`（Start/Stop/Restart 的凭证释放与状态返回接缝）、`docs/100k-apply.md`；未改既有测试、core、数据库布局、API 或 06B。
+- 分项提交：
+  - `3e1916291bcf00e6726bc3a7ae785f9e08ff415e` `test(core-apply): add red coverage for snapshot receipt replay and mark ack loss`（新增红灯测试 + 窄 `coreApplyAfterMarkCommitHook` 接缝与空接缝声明）
+  - `4c074d60e696c2a4abad0ab928a087a129ff3ec6` `fix(core-apply): filter snapshot-covered pending intents and keep compact part versions`（第 1 项：旧 reload/restart 不重放、混合压缩保留版本段、新撤权可前进）
+  - `28da509cf2f768d1e81dceed748cad218944d7a1` `fix(core-apply): reconcile lost mark acknowledgements and surface start registration failures`（第 2 项：真实 commit 成功后回报丢失按 DB 证据对账；startCore 登记失败可见）
+  - `cd796e05ad54f2c6b52606db1c48f723511d125e` `fix(core-apply): release box receipts weakly and prune stale replacement entries`（第 3 项：弱引用 Box、停核/重启释放、按 pending 删除意图清理 replacement 凭证）
+  - 本文件所在文档提交。
+- 原始红灯 `tmp/05-apply/round7_red.log`（SQLite + 私有 PG17 Unix socket 禁 TCP，8 项 16 子项全部失败）：
+  - reload/restart 等价场景：解除 mark 写回故障后只轮换 bob 的真实 Save，旧 `ReloadConfig`/`RestartInboundIDs` 被 union 重新带回，reload/restart 次数从 1 变 2 并再次重启整核/入口。
+  - 阻断旧 mark 时新撤权场景：旧 reload 在新 Save 时重放（reloads=2）。
+  - 并发压缩混合场景：pending 被压成无版本段的单/双任务，无法剔除已由当前 Box 应用的旧 reload 部分。
+  - post-commit ack 丢失：真实 mark 事务已提交后接缝返回错误，`applyPendingCore`/观测 mark 仍返回 `core apply state write failed`。
+  - startCore：mark 失败且 pending 到重试上限后 drain 返回 nil，`StartCore` 返回 nil，登记失败被当成成功。
+  - 弱引用/清理：空接缝下 stale replacement receipt 仍保留，无法验证有界清理。
+
+## 修复设计（最小、现有任务结构、Box 局部）
+
+- **按当前 Box snapshot receipt 过滤已完成任务段**：`loadPreparedCoreApply` 只对版本号大于当前 Box snapshot receipt 的 pending 任务/段构造 union 请求与 delete intent 版本；仍保留 `prepared.State.Pending` 供可见性与有界登记重试。`RegisterCoreApplyTx` 在写新任务前把 snapshot receipt 覆盖的旧 pending 任务（及压缩任务中被覆盖的段）对账为 `applied` 并在同一事务保存，因此新版本/压缩不会混入已完成旧意图；`recordCoreApplyFailureWithReconcile` 在新 apply 失败时同样对账已覆盖旧段后只累加未覆盖失败，mark 登记失败路径仍保守保留 failed 可见。
+- **压缩保留版本段（不新增动作日志）**：`coreApplyTask` 增加 `parts [{version, req}]`，仅 `compactPendingLocked` 合并超过上限时按原任务保存版本段；`expandPendingTasksForApply` 在装载/对账/压缩时展开，`unionPendingRequest` 继续使用既有请求结构与 delete token。旧格式无 `parts` 任务完全兼容。压缩/并发提交混合时，旧 reload/显式 restart 段被过滤，新撤销/更新段保留执行，不会丢整条压缩任务，也不会被旧 mark 失败无限阻止新撤权。
+- **真实 mark commit 后回报丢失对账**：新增窄接缝 `coreApplyAfterMarkCommitHook(version)` 位于 `tx.Commit()` 成功之后才返回错误，区别于提交前保存失败的 `coreApplyMarkAppliedHook`。`markCoreApplyAppliedObserved` 收到 mark 错误后先按实际 DB 状态核对 `coreApplyVersionConfirmedApplied`：当 pending 已无 ≤version 任务且 `Applied >= version` 或 outcome 为 applied/noop，确认已提交则清理内存失败并返回成功，不回写 failed、不触碰更高版本 pending；未确认/读取失败则沿用保守 `core apply state write failed` failed 可见路径。`CoreApplyResultOf` 对无 pending 且 `version <= Applied` 的陈旧 pending outcome 归为 applied。
+- **startCore 不把可见登记失败报成功**：`startCoreLocked` 只要 `drainErr != nil` 即返回错误；`coreApplyRegistrationFailureError` 只读核对当前 snapshot receipt 覆盖的 pending 任务是否仍带失败/attempt 记忆，若 mark 失败已到重试上限导致 drain 返回 nil 仍返回可见错误，不增加重试次数。运行中分支 `StartCore` 同样返回该可见错误，直到 `RetryCoreApply` 重置或新版本恢复。
+- **完成凭证改为弱引用并及时清理**：`coreApplyReceiptBox` 改为 `weak.Pointer[core.Box]`，比较时临时取当前运行 Box，全局状态不再强引用退休 Box/tracker/路由/用户表；`startCoreLocked` 启动前、`stopCoreLocked`/`restartCoreWithConfig`/`restartCoreFromPrepared` 实际 Stop 后（无论 Stop 是否返回错误都已 detach）调用 `clearCoreApplyReceipts`；直接 `corePtr.Stop()` 绕过 lifecycle 时弱引用仍可被 GC 回收。版本 0 不记录 snapshot/replacement receipt。
+- **replacement 表有界清理**：`pruneCoreApplyReplacementReceipts(needed)` 在 `loadPreparedCoreApply` 按当前未覆盖 pending delete intent tags 清理不在集合中的旧凭证，无 pending 时清空；只删除不再需要的 tag，不淘汰仍被 pending 删除意图引用的有用凭证。其规模上界为当前 pending 删除意图 tag 集合（并且 Box 变化/snapshot 完整凭证/停机清空），不是全局无限增长；未引入任意 LRU 淘汰，避免误踢仍有效的实体。
+
+## 新增测试（双库 SQLite + 私有 PG17 Unix socket 禁 TCP、本机回环 TCP/smux、无 sleep）
+
+- `TestCoreApplyRound7ReloadMarkFailureThenCompatibleNewSave`：真实 `ReloadConfig` 成功但 mark 失败后建立 alice/bob 新实体长连接；清除 mark 故障后用真实 Save 仅轮换 bob。验证 reload 次数保持 1、Box 指针不变、旧 pending 对账 applied、alice 原流和原载体新流存活、bob 旧代际断且旧 mux 不能开流、新 bob 凭据生效、pending/applied 正确推进。
+- `TestCoreApplyRound7ExplicitRestartMarkFailureThenCompatibleNewSave`：显式 `RestartInboundIDs` 入口重复同样验证：restart 次数保持 1、Box 身份不变、alice 载体/流保留、bob 轮换撤旧且新凭据生效。
+- `TestCoreApplyRound7PostCommitMarkAckLostReconciles`：`coreApplyAfterMarkCommitHook` 在真实 mark 提交后返回错误，验证从实际 DB 对账 applied、无 failed 覆盖/失败内存残留、旧代际断开、新凭据、重复 Retry 不破坏新连接。
+- `TestCoreApplyRound7PostCommitMarkAckLostLeavesHigherPending`：pending 含 V 与更高 W 时 V 的 mark 已提交但回报丢失，验证 V 对账 applied、W 保持 pending/attempts=0/Error 空，不被失败回写；随后 W 正常 applied。
+- `TestCoreApplyRound7StartCoreReportsCappedRegistrationFailure`：Stop→Start 后持续 mark 失败，验证 Start/StartCore 在可见登记失败和 attempts 封顶后均返回非 nil，mark 尝试严格 = `maxCoreApplyTries`，不额外重试；手动 Retry 后恢复 applied。
+- `TestCoreApplyRound7ReceiptWeakReleaseAndPrune`：验证 replacement prune 只删 stale 保留有用、snapshot receipt 不被误删；版本 0 不记录；正常 StopCore 清理凭证并允许旧 Box GC（weak 收集）、新 Box 不继承旧凭证；配置无效导致 Restart 失败（Stop detach 后 Start 失败）清理并 GC；绕过 lifecycle 直接 `corePtr.Stop()` 旧 Box 也可被 GC。
+- `TestCoreApplyRound7ReloadMarkFailureThenNewRevocationWhileMarkBlocked`：旧 reload pending 的 mark 写入持续失败并达到自动上限后，新 Save 轮换 bob 仍能提交并立即撤销旧 bob/安装新凭据、alice 保留、旧 reload 不重放；清故障 Retry 后 pending/applied 收敛。
+- `TestCoreApplyRound7ConcurrentCompactMixedReloadAndRevocation`：reload apply 中用同步屏障并发提交 bob 轮换与超过 `maxCoreApplyPending` 的新任务触发压缩，使旧 reload 与新撤销混在同一压缩任务；验证压缩任务保留 parts、旧 reload 不重放、新 bob 撤权/轮换生效、alice 保留、pending 推进 applied。
+- 原 round4/5/6 所有断言与测试保持未改并继续通过。
+
+## 验证命令、日志与结果
+
+- 日志（`tmp/05-apply/`，不提交，原始 red log 未改）：
+  - `round7_red.log`（红树 SQLite + 私有 PG17 双库 8 项 16 子项真实失败）
+  - `round7_sqlite_full.log`（SQLite：`go test ./service ./core ./core/identity ./core/usersession -count=1` PASS）
+  - `round7_pg_full.log`（私有 PG17 Unix socket 禁 TCP：`SUI_TEST_PG_DSN=<private> go test ./service -count=1` PASS）
+  - `round7_race_dual.log`（25 项定向双库 `-race`、48 子测试、24 个 postgres 子测试 PASS、0 DATA RACE）
+  - `round7_build.log`、`round7_vet.log`、`round7_gofmt.txt`、`round7_diff_check.txt`
+- 结果：SQLite 受影响整包 PASS；PG17 服务整包 PASS；定向双库 `-race` PASS 0 race；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。验证前已确认私有 PG socket 存在且 `select 1` 成功，`-v` 日志显示 sqlite/postgres 子测试实际进入目标路径（真实回环 TCP/smux）。
+
+## 本轮支持范围、未测与遗留
+
+- **支持**：当前 Box 已完成的 snapshot/replacement 凭证防重放；旧 reload/restart 不因后续兼容 Save 重放；压缩/并发混合旧已完成段与新撤销段；真实 mark 提交成功但回报丢失按 DB 证据对账；启动/运行中可见 pending 登记失败不被报成功；弱引用与停核/重启清理；replacement 凭证按 pending 删除意图清理。
+- **未测/未改边界**：非 VLESS 协议、06B 停核/结算、09 定向连接/IP/限速、API 最终接线与前轮未支持路径保持不变；未测真实 UDP 回环、大规模并发/P99。未模拟 mark 提交成功后同时 DB 不可读的未确认路径（代码保守回落 failed 可见，已有提交前失败测试覆盖保守可见，但无独立故障注入测试）。replacement 表上界是“当前 pending 删除意图 tag 数”，单次 pending 删除极多 tag 时仍按实际需要保留，不做可能误踢的任意淘汰。持续 mark 写失败到上限后仍需手动 `RetryCoreApply` 或新版本恢复，不无限重试。
