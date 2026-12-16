@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -183,8 +184,8 @@ func clientRegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHand
 	}
 	handle, err := RegisterCoreApplyTx(tx, req)
 	if err != nil {
-		lower := strings.ToLower(err.Error())
-		if strings.Contains(lower, "configuration rejected") || strings.Contains(lower, "invalid inbound") {
+		var rejected *coreApplyConfigRejectedError
+		if errors.As(err, &rejected) {
 			return handle, clientErr("CONFIG_INVALID", "the resulting configuration is invalid; no changes were committed")
 		}
 		return handle, clientDBError("register core apply", err)

@@ -860,6 +860,57 @@ func compactPendingLocked(state *coreApplyState, version uint64) {
 	setCoreApplyOutcome(state, version, "pending", 0, "")
 }
 
+// Minimal decidable domain errors keep registration callers from guessing
+// rejection classes from an error string. They forward the original error text
+// unchanged for existing callers and APIs.
+type coreApplyVersionConflictError struct {
+	err error
+}
+
+func (e *coreApplyVersionConflictError) Error() string {
+	if e == nil || e.err == nil {
+		return "core apply version conflict"
+	}
+	return e.err.Error()
+}
+
+func (e *coreApplyVersionConflictError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+type coreApplyConfigRejectedError struct {
+	err error
+}
+
+func (e *coreApplyConfigRejectedError) Error() string {
+	if e == nil || e.err == nil {
+		return "configuration rejected"
+	}
+	return e.err.Error()
+}
+
+func (e *coreApplyConfigRejectedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func newCoreApplyVersionConflictError(expected, current uint64) error {
+	return &coreApplyVersionConflictError{err: common.NewErrorf("core apply version conflict: expected %d, current %d", expected, current)}
+}
+
+func newCoreApplyConfigRejectedError(message string) error {
+	return &coreApplyConfigRejectedError{err: common.NewError(message)}
+}
+
+func newCoreApplyConfigRejectedErrorf(format string, args ...interface{}) error {
+	return &coreApplyConfigRejectedError{err: common.NewErrorf(format, args...)}
+}
+
 // RegisterCoreApplyTx registers the post-commit core apply for changes already
 // written in tx. It must be the last database operation before tx.Commit so
 // the locked version row (or SQLite's writer lock) orders versions by commit.
@@ -879,7 +930,7 @@ func RegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHandle, er
 		return CoreApplyHandle{}, err
 	}
 	if req.ExpectedVersion != nil && *req.ExpectedVersion != state.Version {
-		return CoreApplyHandle{}, common.NewErrorf("core apply version conflict: expected %d, current %d", *req.ExpectedVersion, state.Version)
+		return CoreApplyHandle{}, newCoreApplyVersionConflictError(*req.ExpectedVersion, state.Version)
 	}
 	if covered, ok := coreApplySnapshotReceiptFor(); ok {
 		reconcileCoveredPendingState(&state, covered)
@@ -1539,10 +1590,10 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 	if req.ReloadConfig {
 		raw, err := (&ConfigService{}).getConfigFromDB(tx, "")
 		if err != nil {
-			return common.NewError("configuration rejected: invalid core config")
+			return newCoreApplyConfigRejectedError("configuration rejected: invalid core config")
 		}
 		if err := vc.ValidateConfig(*raw); err != nil {
-			return common.NewError("configuration rejected: invalid core config")
+			return newCoreApplyConfigRejectedError("configuration rejected: invalid core config")
 		}
 		// Full config validation already covers inbounds/outbounds/endpoints/
 		// services; do not query/render them a second time.
@@ -1560,10 +1611,10 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 			}
 			config, err := (&InboundService{}).renderInboundConfig(tx, row)
 			if err != nil {
-				return common.NewErrorf("invalid inbound %q: configuration rejected", row.Tag)
+				return newCoreApplyConfigRejectedErrorf("invalid inbound %q: configuration rejected", row.Tag)
 			}
 			if err := vc.ValidateInboundConfig(config); err != nil {
-				return common.NewErrorf("invalid inbound %q: configuration rejected", row.Tag)
+				return newCoreApplyConfigRejectedErrorf("invalid inbound %q: configuration rejected", row.Tag)
 			}
 		}
 	}
@@ -1578,7 +1629,7 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 				return err
 			}
 			if err := vc.ValidateOutbound(encoded); err != nil {
-				return common.NewErrorf("invalid outbound %q: configuration rejected", row.Tag)
+				return newCoreApplyConfigRejectedErrorf("invalid outbound %q: configuration rejected", row.Tag)
 			}
 		}
 	}
@@ -1593,7 +1644,7 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 				return err
 			}
 			if err := vc.ValidateEndpointConfig(encoded); err != nil {
-				return common.NewErrorf("invalid endpoint %q: configuration rejected", row.Tag)
+				return newCoreApplyConfigRejectedErrorf("invalid endpoint %q: configuration rejected", row.Tag)
 			}
 		}
 	}
@@ -1609,7 +1660,7 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 				return err
 			}
 			if err := vc.ValidateServiceConfig(encoded); err != nil {
-				return common.NewErrorf("invalid service %q: configuration rejected", row.Tag)
+				return newCoreApplyConfigRejectedErrorf("invalid service %q: configuration rejected", row.Tag)
 			}
 		}
 	}

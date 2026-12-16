@@ -612,15 +612,15 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 }
 
 func importRegisterFailure(err error) *ImportError {
-	text := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(text, "version conflict"):
+	var conflict *coreApplyVersionConflictError
+	if errors.As(err, &conflict) {
 		return &ImportError{Code: "DB_ERROR", Message: "core apply version conflict; the import was not committed"}
-	case strings.Contains(text, "configuration rejected") || strings.Contains(text, "invalid inbound") || strings.Contains(text, "invalid outbound") || strings.Contains(text, "invalid endpoint") || strings.Contains(text, "invalid service"):
-		return &ImportError{Code: "CONFIG_INVALID", Message: "the resulting configuration could not be registered for core apply"}
-	default:
-		return &ImportError{Code: "DB_ERROR", Message: "the import could not be registered for core apply"}
 	}
+	var rejected *coreApplyConfigRejectedError
+	if errors.As(err, &rejected) {
+		return &ImportError{Code: "CONFIG_INVALID", Message: "the resulting configuration could not be registered for core apply"}
+	}
+	return &ImportError{Code: "DB_ERROR", Message: "the import could not be registered for core apply"}
 }
 
 // proveImportCommit requires exact persisted evidence tying the random batch id
