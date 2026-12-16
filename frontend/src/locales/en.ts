@@ -988,6 +988,7 @@ export default {
     disableAddrTls: "Remove address TLS override",
     enableAddrTls: "Add address TLS override",
     exportTitle: "Node Export Addresses",
+    exportPreview: "Export address preview",
     exportHint: "Enter the IP or domain and port that clients actually connect to. Each row is one route; multiple relay entries are supported.",
     exportAddr: "Export address",
     exportPort: "Export port",
