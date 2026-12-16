@@ -1,6 +1,8 @@
 package api
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/gob"
 	"net"
 	"net/http"
@@ -16,6 +18,7 @@ import (
 const (
 	loginUser       = "LOGIN_USER"
 	loginGeneration = "LOGIN_GENERATION"
+	loginSessionID  = "LOGIN_SESSION_ID"
 )
 
 func init() {
@@ -78,9 +81,14 @@ func SetLoginUser(c *gin.Context, userName string, maxAge int) error {
 	if err != nil {
 		return err
 	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
 	s := sessions.Default(c)
 	s.Set(loginUser, userName)
 	s.Set(loginGeneration, strconv.FormatUint(generation, 10))
+	s.Set(loginSessionID, base64.RawURLEncoding.EncodeToString(nonce[:]))
 	s.Options(sessionOptions(c, maxAge))
 	return s.Save()
 }

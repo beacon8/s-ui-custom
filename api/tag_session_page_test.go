@@ -48,6 +48,10 @@ func TestExactTagSessionPagesWithBothAuthMethods(t *testing.T) {
 		}
 		const token = "isolated-tag-page-fixture-token-001"
 		const expiredToken = "isolated-tag-page-expired-token-002"
+		const otherToken = "isolated-tag-page-other-token-003"
+		if err := db.Create(&model.Tokens{Token: otherToken, UserId: admin.Id}).Error; err != nil {
+			t.Fatal(err)
+		}
 		tokenRow := model.Tokens{Token: token, UserId: admin.Id}
 		if err := db.Create(&tokenRow).Error; err != nil {
 			t.Fatal(err)
@@ -59,6 +63,20 @@ func TestExactTagSessionPagesWithBothAuthMethods(t *testing.T) {
 		store := cookie.NewStore([]byte("tag-session-tests-isolated-secret"))
 		store.Options(BaseSessionOptions(0))
 		engine.Use(sessions.Sessions("s-ui", store))
+		// Issue the same signed session shape that existed before the login nonce.
+		engine.GET("/fixture/legacy-cookie", func(c *gin.Context) {
+			generation, err := currentPanelSessionGeneration()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := sessions.Default(c)
+			s.Set(loginUser, "admin")
+			s.Set(loginGeneration, strconv.FormatUint(generation, 10))
+			if err := s.Save(); err != nil {
+				t.Fatal(err)
+			}
+			c.Status(http.StatusOK)
+		})
 		apiV2 := NewAPIv2Handler(engine.Group("/apiv2"))
 		NewAPIHandler(engine.Group("/api", middleware.SameOrigin()), apiV2)
 
@@ -99,6 +117,7 @@ func TestExactTagSessionPagesWithBothAuthMethods(t *testing.T) {
 			}
 		}
 		start()
+		var bumpLatest func()
 		register := func(user, in, out string) net.Conn {
 			t.Helper()
 			client, peer := net.Pipe()
@@ -126,6 +145,7 @@ func TestExactTagSessionPagesWithBothAuthMethods(t *testing.T) {
 				}
 				transfer(client, tracked, 3)
 				transfer(tracked, client, 4)
+				bumpLatest = func() { transfer(client, tracked, 8) }
 			}
 			return tracked
 		}
@@ -237,6 +257,56 @@ func TestExactTagSessionPagesWithBothAuthMethods(t *testing.T) {
 				}
 			}
 		}
+		sortQuery := func(cursor, direction string) string {
+			return queries("endpoint", tag, "1", cursor) + "&view=tag&sort=" + direction
+		}
+		decodeTagView := func(rec *httptest.ResponseRecorder) service.TagSessionPage {
+			t.Helper()
+			body := decode(rec)
+			var page service.TagSessionPage
+			var shape struct{ Items []map[string]json.RawMessage }
+			if !body.Success || json.Unmarshal(body.Obj, &page) != nil || page.Items == nil || json.Unmarshal(body.Obj, &shape) != nil {
+				t.Fatalf("invalid tag view: %s", rec.Body.String())
+			}
+			for _, item := range shape.Items {
+				if len(item) != 14 || item["tagSide"] == nil || string(item["ruleMatched"]) != "true" || strings.Contains(string(body.Obj), "private-rule-marker") {
+					t.Fatalf("tag view leaked metadata or omitted safe fields: %s", body.Obj)
+				}
+			}
+			return page
+		}
+		liveView := decodeTagView(cookieGet(queries("endpoint", tag, "2", "") + "&view=tag"))
+		checkUsers(liveView, 3, "latest", "second")
+		if liveView.Items[0].TagSide != "outbound" || liveView.Items[1].TagSide != "both" {
+			t.Fatalf("incorrect live tag sides: %+v", liveView.Items)
+		}
+		checkInvalidCursor(cookieGet(queries("endpoint", tag, "2", liveView.NextCursor)))
+		sortedCookie := decodeTagView(cookieGet(sortQuery("", "usageDesc")))
+		sortedToken := decodeTagView(tokenGet(sortQuery("", "usageAsc")))
+		checkUsers(sortedCookie, 3, "latest")
+		checkUsers(sortedToken, 3, "second")
+		loginAgain := invoke(http.MethodPost, "/api/login", url.Values{"user": {"admin"}, "pass": {"admin"}}.Encode(), "", nil)
+		otherSession := findSessionCookie(t, loginAgain.Result())
+		checkInvalidCursor(invoke(http.MethodGet, "/api/sessions/page"+sortQuery(sortedCookie.NextCursor, "usageDesc"), "", "", otherSession))
+		checkInvalidCursor(invoke(http.MethodGet, "/apiv2/sessions/page"+sortQuery(sortedToken.NextCursor, "usageAsc"), "", otherToken, nil))
+		checkInvalidCursor(tokenGet(sortQuery(sortedCookie.NextCursor, "usageDesc")))
+		checkInvalidCursor(cookieGet(sortQuery(sortedCookie.NextCursor, "usageAsc")))
+		legacyCookie := findSessionCookie(t, invoke(http.MethodGet, "/fixture/legacy-cookie", "", "", nil).Result())
+		legacyGet := func(query string) *httptest.ResponseRecorder {
+			return invoke(http.MethodGet, "/api/sessions/page"+query, "", "", legacyCookie)
+		}
+		checkUsers(decodePage(legacyGet(queries("endpoint", tag, "", ""))), 3, "latest", "second", "oldest")
+		legacySorted := decodeTagView(legacyGet(sortQuery("", "usageAsc")))
+		checkUsers(legacySorted, 3, "second")
+		checkUsers(decodeTagView(legacyGet(sortQuery(legacySorted.NextCursor, "usageAsc"))), 3, "oldest")
+		checkInvalidCursor(legacyGet(sortQuery(sortedCookie.NextCursor, "usageDesc")))
+		checkInvalidCursor(cookieGet(sortQuery(legacySorted.NextCursor, "usageAsc")))
+		if rec := invoke(http.MethodGet, "/api/sessions/page"+sortQuery("", "usageAsc"), "", token, nil); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("sort bypassed cookie authentication: %d", rec.Code)
+		}
+		if body := decode(tokenGet(queries("endpoint", tag, "", "") + "&view=tag&sort=invalid")); body.Success {
+			t.Fatal("unknown sort was accepted")
+		}
 		first := decodePage(cookieGet(queries("endpoint", tag, "2", "")))
 		checkUsers(first, 3, "latest", "second")
 		if first.NextCursor == "" || first.Items[0].Upload != 3 || first.Items[0].Download != 4 {
@@ -267,6 +337,25 @@ func TestExactTagSessionPagesWithBothAuthMethods(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkInvalidCursor(cookieGet(queries("endpoint", tag, "2", first.NextCursor)))
+		sortedNext := decodeTagView(cookieGet(sortQuery(sortedCookie.NextCursor, "usageDesc")))
+		checkUsers(sortedNext, 3, "second")
+		if sortedNext.SampledAt != sortedCookie.SampledAt || sortedNext.Items[0].TagSide != "both" {
+			t.Fatalf("sorted continuation changed frozen metadata: %+v", sortedNext)
+		}
+		ascendingNext := decodeTagView(tokenGet(sortQuery(sortedToken.NextCursor, "usageAsc")))
+		checkUsers(ascendingNext, 3, "oldest")
+		bumpLatest()
+		ascendingLast := decodeTagView(tokenGet(sortQuery(ascendingNext.NextCursor, "usageAsc")))
+		checkUsers(ascendingLast, 3, "latest")
+		if ascendingLast.Items[0].Upload != 3 || ascendingLast.SampledAt != sortedToken.SampledAt || ascendingLast.NextCursor != "" {
+			t.Fatalf("continuation used live traffic or changed frozen pagination: %+v", ascendingLast)
+		}
+		fresh := decodeTagView(tokenGet(sortQuery("", "usageDesc")))
+		checkUsers(fresh, 3, "latest")
+		if fresh.Items[0].Upload != 11 {
+			t.Fatalf("refresh did not sample changed traffic: %+v", fresh)
+		}
+		checkUsers(decodeTagView(tokenGet(sortQuery("", "usageAsc"))), 3, "concurrent-newer")
 
 		legacy := decode(invoke(http.MethodGet, "/api/sessions"+queries("endpoint", tag, "", ""), "", "", sessionCookie))
 		var legacyItems []core.SessionInfo
@@ -304,8 +393,11 @@ func TestExactTagSessionPagesWithBothAuthMethods(t *testing.T) {
 		}
 		checkUsers(decodePage(tokenGet(queries("endpoint", tag, "", ""))), 0)
 		checkInvalidCursor(tokenGet(queries("endpoint", tag, "1", active.NextCursor)))
+		checkInvalidCursor(cookieGet(sortQuery(sortedCookie.NextCursor, "usageDesc")))
+		checkUsers(decodeTagView(tokenGet(sortQuery("", "usageDesc"))), 0)
 		start()
 		register("after-restart", tag, tag)
+		checkInvalidCursor(cookieGet(sortQuery(sortedCookie.NextCursor, "usageDesc")))
 		checkInvalidCursor(tokenGet(queries("endpoint", tag, "1", active.NextCursor)))
 		checkUsers(decodePage(tokenGet(queries("endpoint", tag, "", ""))), 1, "after-restart")
 		for range 50 {
@@ -317,6 +409,17 @@ func TestExactTagSessionPagesWithBothAuthMethods(t *testing.T) {
 		}
 		if p := decodePage(tokenGet(queries("endpoint", tag, "100", ""))); len(p.Items) != 51 || p.NextCursor != "" {
 			t.Fatalf("maximum limit returned %d items, cursor=%q", len(p.Items), p.NextCursor)
+		}
+
+		generationPage := decodeTagView(tokenGet(sortQuery("", "usageDesc")))
+		if ok, reason := service.DatabaseSwitchFence.TryEnterSwitch(); !ok {
+			t.Fatal(reason)
+		}
+		service.DatabaseSwitchFence.InvalidateGeneration()
+		service.DatabaseSwitchFence.EndSwitch()
+		checkInvalidCursor(tokenGet(sortQuery(generationPage.NextCursor, "usageDesc")))
+		if fresh := decodeTagView(tokenGet(sortQuery("", "usageDesc"))); fresh.Total != 51 || fresh.NextCursor == "" {
+			t.Fatalf("fresh generation could not sort: %+v", fresh)
 		}
 
 		revoked := decode(invoke(http.MethodPost, "/apiv2/deleteToken", url.Values{"id": {strconv.FormatUint(uint64(tokenRow.Id), 10)}}.Encode(), token, nil))
