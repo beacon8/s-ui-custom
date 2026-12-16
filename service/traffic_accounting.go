@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,7 +10,6 @@ import (
 	"math"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/core"
@@ -64,6 +64,62 @@ var (
 	trafficAccountingBeforeACKHook    func(entry *trafficSpoolEntry) error
 )
 
+// trafficMutex is a standard-library channel mutex (capacity one) shared by
+// all old/new traffic accounting entry points. It preserves Lock/Unlock/TryLock
+// semantics and adds a select-based context-aware acquisition without polling,
+// helper goroutines or a second lock set.
+type trafficMutex struct {
+	ch chan struct{}
+}
+
+func newTrafficMutex() trafficMutex {
+	return trafficMutex{ch: make(chan struct{}, 1)}
+}
+
+func (m *trafficMutex) Lock() {
+	m.ch <- struct{}{}
+}
+
+func (m *trafficMutex) Unlock() {
+	select {
+	case <-m.ch:
+	default:
+		panic("sync: unlock of unlocked traffic mutex")
+	}
+}
+
+func (m *trafficMutex) TryLock() bool {
+	select {
+	case m.ch <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// LockContext waits for the mutex or context cancellation. If acquisition and
+// cancellation race and the token was won first, it rechecks cancellation,
+// releases the acquired token and returns the context error before any caller
+// can touch spool or database state.
+func (m *trafficMutex) LockContext(ctx context.Context) error {
+	if ctx == nil {
+		m.Lock()
+		return nil
+	}
+	select {
+	case m.ch <- struct{}{}:
+		select {
+		case <-ctx.Done():
+			m.Unlock()
+			return ctx.Err()
+		default:
+			return nil
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // trafficAccountingResetMu is the reset/sampling serialization boundary:
 // sampling takes it while reading the tracker snapshot, capturing the current
 // cycle and persisting the spool entry; resets take it through
@@ -71,7 +127,7 @@ var (
 // cutting and settling the tracker's unsampled tail, and running the reset
 // callback. Existing reset callers must be wired to RunTrafficResetBoundary in
 // the follow-up integration pass.
-var trafficAccountingResetMu sync.Mutex
+var trafficAccountingResetMu = newTrafficMutex()
 
 // TrafficAccountingSampleOptions carries the original history switch and bucket
 // width captured with the first sample. Replays always reuse the options stored
@@ -132,7 +188,7 @@ type TrafficReconciliationState struct {
 
 type TrafficAccounting struct {
 	spool *trafficAccountingSpool
-	opMu  sync.Mutex
+	opMu  trafficMutex
 }
 
 func NewTrafficAccounting(spoolDir string) (*TrafficAccounting, error) {
@@ -140,15 +196,18 @@ func NewTrafficAccounting(spoolDir string) (*TrafficAccounting, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &TrafficAccounting{spool: spool}, nil
+	return &TrafficAccounting{spool: spool, opMu: newTrafficMutex()}, nil
 }
 
-// lockOp locks the per-accounting operation mutex and the cross-process spool
-// flock, then validates private spool paths. Callers must hold the reset
-// boundary first when the operation participates in the reset/sampling
-// serialization (all public entry points use boundary -> opMu -> flock order).
-func (a *TrafficAccounting) lockOp() (func(), error) {
-	a.opMu.Lock()
+// lockOpContext locks the per-accounting operation mutex (blocking when ctx is
+// nil) and the cross-process non-blocking spool flock, then validates private
+// spool paths. Callers must hold the reset boundary first when the operation
+// participates in the reset/sampling serialization (all public entry points use
+// boundary -> opMu -> flock order).
+func (a *TrafficAccounting) lockOpContext(ctx context.Context) (func(), error) {
+	if err := a.opMu.LockContext(ctx); err != nil {
+		return nil, err
+	}
 	release, err := a.spool.lock()
 	if err != nil {
 		a.opMu.Unlock()
@@ -163,6 +222,12 @@ func (a *TrafficAccounting) lockOp() (func(), error) {
 		release()
 		a.opMu.Unlock()
 	}, nil
+}
+
+// lockOp preserves the original no-context operation lock behavior used by
+// Sample, Settle and reconciliation/clear entry points.
+func (a *TrafficAccounting) lockOp() (func(), error) {
+	return a.lockOpContext(nil)
 }
 
 func validateTrafficDigestHex(digest string) error {
@@ -329,11 +394,18 @@ func wrapTrafficDBError(err error) error {
 	return fmt.Errorf("%w: %w", ErrTrafficDatabaseUnavailable, err)
 }
 
-func trafficAccountingDBContextErr(db *gorm.DB) error {
-	if db == nil || db.Statement == nil || db.Statement.Context == nil {
+func trafficAccountingDBContext(db *gorm.DB) context.Context {
+	if db == nil || db.Statement == nil {
 		return nil
 	}
-	return db.Statement.Context.Err()
+	return db.Statement.Context
+}
+
+func trafficAccountingDBContextErr(db *gorm.DB) error {
+	if ctx := trafficAccountingDBContext(db); ctx != nil {
+		return ctx.Err()
+	}
+	return nil
 }
 
 func checkTrafficLedgerAnchor(db *gorm.DB, ledger *trafficSpoolLedger) error {
@@ -966,7 +1038,7 @@ func (a *TrafficAccounting) runTrafficBoundaryLocked(tracker *core.SessionTracke
 	if db == nil {
 		return outcome, fmt.Errorf("%w: database handle is nil", ErrTrafficDatabaseUnavailable)
 	}
-	unlock, err := a.lockOp()
+	unlock, err := a.lockOpContext(trafficAccountingDBContext(db))
 	if err != nil {
 		return outcome, err
 	}
@@ -1067,7 +1139,9 @@ func (a *TrafficAccounting) RunTrafficResetBoundary(tracker *core.SessionTracker
 	if a == nil {
 		return errors.New("traffic accounting is nil")
 	}
-	trafficAccountingResetMu.Lock()
+	if err := trafficAccountingResetMu.LockContext(trafficAccountingDBContext(db)); err != nil {
+		return err
+	}
 	defer trafficAccountingResetMu.Unlock()
 	if _, err := a.runTrafficBoundaryLocked(tracker, db, opts, nil); err != nil {
 		return err

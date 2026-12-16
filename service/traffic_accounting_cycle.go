@@ -77,7 +77,9 @@ func (a *TrafficAccounting) RunTrafficCycle(tracker *core.SessionTracker, db *go
 			}
 		}
 	}
-	trafficAccountingResetMu.Lock()
+	if err := trafficAccountingResetMu.LockContext(trafficAccountingDBContext(db)); err != nil {
+		return result, err
+	}
 	defer trafficAccountingResetMu.Unlock()
 
 	outcome, err := a.runTrafficBoundaryLocked(tracker, db, opts, observe)
@@ -185,9 +187,12 @@ type TrafficAccountingFinalSettlementResult struct {
 // durable target/anchor with no pending batch. Repeated calls may advance to a
 // new empty batch checkpoint but never add bytes. Failures retain committed
 // progress and leave retryable pending/ledger state; this entry never retires
-// an instance. The caller must provide a bounded, cancellable ctx; mutex/flock
-// waits themselves are not context-interruptible, while DB operations use
-// db.WithContext(ctx).
+// an instance. The caller must provide a bounded, cancellable ctx. The reset
+// boundary and per-accounting operation mutex waits are context-cancellable
+// through LockContext; the spool flock is non-blocking LOCK_NB (a conflicting
+// holder returns ErrTrafficSpoolLocked immediately and is never waited for or
+// retried), and DB operations use db.WithContext(ctx). Filesystem IO and
+// non-cancellable database work are not claimed to have a hard deadline.
 func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions) (TrafficAccountingFinalSettlementResult, error) {
 	var result TrafficAccountingFinalSettlementResult
 	if a == nil {
@@ -220,7 +225,9 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 		return result, errors.New("traffic final settlement tracker has no instance id")
 	}
 
-	trafficAccountingResetMu.Lock()
+	if err := trafficAccountingResetMu.LockContext(ctx); err != nil {
+		return result, err
+	}
 	defer trafficAccountingResetMu.Unlock()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return result, ctxErr
