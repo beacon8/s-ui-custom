@@ -1259,7 +1259,7 @@ func (a *TrafficAccounting) settleOneLocked(ledger *trafficSpoolLedger, entry *t
 		}
 		historyBucket = sec - (sec % b)
 		if len(historyRows) > 0 {
-			if err := upsertTrafficHistory(tx, historyRows, historyBucket); err != nil {
+			if err := upsertStats(tx, historyRows, historyBucket); err != nil {
 				_ = tx.Rollback().Error
 				return result, wrapTrafficDBError(err)
 			}
@@ -1356,111 +1356,6 @@ func (a *TrafficAccounting) ackLiveTracker(entry *trafficSpoolEntry, tracker *co
 		return false
 	}
 	return tracker.AckTrafficBatch(entry.BatchID)
-}
-
-const (
-	trafficStatsPGChunkRows  = 500000
-	trafficStatsPGChunkBytes = 64 << 20
-)
-
-// upsertTrafficHistory writes 06B history rows in the settlement transaction.
-// SQLite keeps the existing bounded insert (1000 rows) path. PostgreSQL uses
-// bounded set-based jsonb_to_recordset batches: new buckets use the established
-// INSERT ... ON CONFLICT path, while an existing bucket first UPDATEs matched
-// rows in one statement per bounded chunk (avoiding hundreds of speculative
-// unique-index conflict checks) and only inserts keys that did not exist.
-// The exact (resource,tag,date_time,direction) conflict key and additive
-// traffic semantics are preserved; the legacy SaveStats caller still uses
-// upsertStats unchanged.
-func upsertTrafficHistory(tx *gorm.DB, rows []model.Stats, bucket int64) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	if tx.Dialector.Name() != "postgres" {
-		return upsertStats(tx, rows, bucket)
-	}
-	var bucketExists bool
-	if err := tx.Raw(`SELECT EXISTS(SELECT 1 FROM stats WHERE date_time = ?)`, bucket).Scan(&bucketExists).Error; err != nil {
-		return err
-	}
-	if !bucketExists {
-		return upsertStats(tx, rows, bucket)
-	}
-	matched := int64(0)
-	for start := 0; start < len(rows); {
-		end := trafficPGStatsBatchEnd(rows, start)
-		data, err := trafficPGStatsJSON(rows[start:end])
-		if err != nil {
-			return err
-		}
-		res := tx.Exec(`UPDATE stats AS s SET traffic = s.traffic + v.traffic
-			FROM jsonb_to_recordset(?::jsonb) AS v(resource text, tag text, direction boolean, traffic bigint)
-			WHERE s.date_time = ? AND s.resource = v.resource AND s.tag = v.tag AND s.direction = v.direction`, string(data), bucket)
-		if res.Error != nil {
-			return res.Error
-		}
-		matched += res.RowsAffected
-		start = end
-	}
-	if matched == int64(len(rows)) {
-		return nil
-	}
-	// Rare partial-bucket case (new tag/client mid-bucket): insert only keys
-	// that still do not exist, keeping conflict updates additive.
-	for start := 0; start < len(rows); {
-		end := trafficPGStatsBatchEnd(rows, start)
-		data, err := trafficPGStatsJSON(rows[start:end])
-		if err != nil {
-			return err
-		}
-		res := tx.Exec(`INSERT INTO stats (date_time, resource, tag, direction, traffic)
-			SELECT ?, v.resource, v.tag, v.direction, v.traffic
-			FROM jsonb_to_recordset(?::jsonb) AS v(resource text, tag text, direction boolean, traffic bigint)
-			WHERE NOT EXISTS (
-				SELECT 1 FROM stats s WHERE s.date_time = ? AND s.resource = v.resource AND s.tag = v.tag AND s.direction = v.direction
-			)
-			ON CONFLICT (resource, tag, date_time, direction)
-			DO UPDATE SET traffic = stats.traffic + EXCLUDED.traffic`, bucket, string(data), bucket)
-		if res.Error != nil {
-			return res.Error
-		}
-		start = end
-	}
-	return nil
-}
-
-type trafficPGStatsRow struct {
-	Resource  string `json:"resource"`
-	Tag       string `json:"tag"`
-	Direction bool   `json:"direction"`
-	Traffic   int64  `json:"traffic"`
-}
-
-func trafficPGStatsBatchEnd(rows []model.Stats, start int) int {
-	end := start
-	estBytes := 0
-	for end < len(rows) && end-start < trafficStatsPGChunkRows {
-		size := len(rows[end].Resource) + len(rows[end].Tag) + 64
-		if end > start && estBytes+size > trafficStatsPGChunkBytes {
-			break
-		}
-		estBytes += size
-		end++
-	}
-	return end
-}
-
-func trafficPGStatsJSON(rows []model.Stats) ([]byte, error) {
-	payload := make([]trafficPGStatsRow, len(rows))
-	for i := range rows {
-		payload[i] = trafficPGStatsRow{
-			Resource:  rows[i].Resource,
-			Tag:       rows[i].Tag,
-			Direction: rows[i].Direction,
-			Traffic:   rows[i].Traffic,
-		}
-	}
-	return json.Marshal(payload)
 }
 
 // buildTrafficHistoryRows projects a batch into legacy stats rows. Inbound,
