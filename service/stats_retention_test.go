@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -380,6 +381,243 @@ func TestStatsClientHistoryRetentionConcurrentWriterBothBackends(t *testing.T) {
 		}
 		if got := statsRetentionCount(t, db, statsClientResource); got != 0 {
 			t.Fatalf("raw rows after second fold = %d, want 0", got)
+		}
+	})
+}
+
+func TestStatsRetentionPruneWholeDayCoverageBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := setupTrafficAccountingDB(t)
+		if _, err := (&SettingService{}).GetAllSetting(); err != nil {
+			t.Fatalf("GetAllSetting: %v", err)
+		}
+		now := time.Now().Unix()
+		day := statsHistoryFloor(now-10*statsHistoryDaySeconds, statsHistoryDaySeconds)
+		hour1 := day
+		hour2 := day + statsHistoryHourSeconds
+		if err := db.Create(&[]model.Stats{
+			{Resource: statsClientHourResource, Tag: "9", DateTime: hour1, Direction: true, Traffic: 60},
+			{Resource: statsClientHourResource, Tag: "9", DateTime: hour2, Direction: true, Traffic: 60},
+			{Resource: statsClientDayResource, Tag: "9", DateTime: day, Direction: true, Traffic: 80},
+		}).Error; err != nil {
+			t.Fatalf("seed tiers: %v", err)
+		}
+		policy := ClientHistoryRetentionPolicy{
+			RawBefore: now - 2*statsHistoryDaySeconds, HourlyBefore: now - 5*statsHistoryDaySeconds,
+			DailyBefore: now - 30*statsHistoryDaySeconds, BatchSize: 1,
+		}
+		svc := &StatsService{}
+		if _, err := svc.RetainClientHistory(policy); err == nil {
+			t.Fatal("RetainClientHistory succeeded despite daily aggregate below full-day hourly sum")
+		}
+		if got := statsRetentionCount(t, db, statsClientHourResource); got != 2 {
+			t.Fatalf("hourly rows after rejected prune = %d, want both 2 retained", got)
+		}
+		if got := statsRetentionCount(t, db, statsClientDayResource); got != 1 {
+			t.Fatalf("daily rows after rejected prune = %d, want 1", got)
+		}
+		if err := db.Model(&model.Stats{}).
+			Where("resource = ? AND tag = ? AND date_time = ? AND direction = ?", statsClientDayResource, "9", day, true).
+			Update("traffic", 120).Error; err != nil {
+			t.Fatalf("raise daily aggregate: %v", err)
+		}
+		res, err := svc.RetainClientHistory(policy)
+		if err != nil {
+			t.Fatalf("RetainClientHistory with sufficient daily coverage: %v", err)
+		}
+		if res.HourlyRowsPruned != 2 {
+			t.Fatalf("hourly pruned = %d, want 2", res.HourlyRowsPruned)
+		}
+		if got := statsRetentionCount(t, db, statsClientHourResource); got != 0 {
+			t.Fatalf("hourly rows after sufficient coverage = %d, want 0", got)
+		}
+		if up, down := statsRetentionSum(t, db, statsClientDayResource, "9"); up != 120 || down != 0 {
+			t.Fatalf("daily rows after prune = %d/%d, want 120/0", up, down)
+		}
+	})
+}
+
+func TestStatsRetentionCutoffKeepsOverlappingBucketsBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := setupTrafficAccountingDB(t)
+		if _, err := (&SettingService{}).GetAllSetting(); err != nil {
+			t.Fatalf("GetAllSetting: %v", err)
+		}
+		now := time.Now().Unix()
+		day := statsHistoryFloor(now-5*statsHistoryDaySeconds, statsHistoryDaySeconds)
+		prevDay := day - statsHistoryDaySeconds
+		dailyBefore := day + 12*statsHistoryHourSeconds
+		hourlyBefore := dailyBefore + 30*60
+		rawBefore := now - 2*statsHistoryDaySeconds
+		if !(dailyBefore < hourlyBefore && hourlyBefore < rawBefore) {
+			t.Fatalf("unexpected cutoff order: daily=%d hourly=%d raw=%d", dailyBefore, hourlyBefore, rawBefore)
+		}
+		if err := db.Create(&[]model.Stats{
+			{Resource: statsClientHourResource, Tag: "9", DateTime: prevDay + 23*statsHistoryHourSeconds, Direction: true, Traffic: 23},
+			{Resource: statsClientHourResource, Tag: "9", DateTime: day + 11*statsHistoryHourSeconds, Direction: true, Traffic: 11},
+			{Resource: statsClientHourResource, Tag: "9", DateTime: day + 12*statsHistoryHourSeconds, Direction: true, Traffic: 12},
+			{Resource: statsClientHourResource, Tag: "9", DateTime: day + 13*statsHistoryHourSeconds, Direction: true, Traffic: 13},
+			{Resource: statsClientDayResource, Tag: "9", DateTime: prevDay, Direction: true, Traffic: 23},
+			{Resource: statsClientDayResource, Tag: "9", DateTime: day, Direction: true, Traffic: 36},
+		}).Error; err != nil {
+			t.Fatalf("seed tiers: %v", err)
+		}
+		policy := ClientHistoryRetentionPolicy{
+			RawBefore: rawBefore, HourlyBefore: hourlyBefore, DailyBefore: dailyBefore, BatchSize: 1,
+		}
+		res, err := (&StatsService{}).RetainClientHistory(policy)
+		if err != nil {
+			t.Fatalf("RetainClientHistory: %v", err)
+		}
+		if res.HourlyRowsPruned != 2 || res.DailyRowsPruned != 1 {
+			t.Fatalf("pruned counts = %+v, want hourly=2 daily=1", res)
+		}
+		var hourly []model.Stats
+		if err := db.Where("resource = ?", statsClientHourResource).Order("date_time ASC").Find(&hourly).Error; err != nil {
+			t.Fatalf("load hourly: %v", err)
+		}
+		if len(hourly) != 2 || hourly[0].DateTime != day+12*statsHistoryHourSeconds || hourly[0].Traffic != 12 ||
+			hourly[1].DateTime != day+13*statsHistoryHourSeconds || hourly[1].Traffic != 13 {
+			t.Fatalf("remaining hourly rows = %+v, want crossing 12 and newer 13", hourly)
+		}
+		var daily []model.Stats
+		if err := db.Where("resource = ?", statsClientDayResource).Find(&daily).Error; err != nil {
+			t.Fatalf("load daily: %v", err)
+		}
+		if len(daily) != 1 || daily[0].DateTime != day || daily[0].Traffic != 36 {
+			t.Fatalf("remaining daily rows = %+v, want only crossing day with 36", daily)
+		}
+	})
+}
+
+func TestStatsRetentionOverflowBeforeDeleteBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := setupTrafficAccountingDB(t)
+		if _, err := (&SettingService{}).GetAllSetting(); err != nil {
+			t.Fatalf("GetAllSetting: %v", err)
+		}
+		now := time.Now().Unix()
+		day := statsHistoryFloor(now-40*statsHistoryDaySeconds, statsHistoryDaySeconds)
+		olderDay := day - statsHistoryDaySeconds
+		policy := ClientHistoryRetentionPolicy{
+			RawBefore: now - statsHistoryDaySeconds, HourlyBefore: now - 30*statsHistoryDaySeconds,
+			DailyBefore: now - 365*statsHistoryDaySeconds, BatchSize: 2,
+		}
+		svc := &StatsService{}
+		if err := db.Create(&[]model.Stats{
+			{Resource: statsClientResource, Tag: "77", DateTime: day, Direction: true, Traffic: math.MaxInt64},
+			{Resource: statsClientResource, Tag: "77", DateTime: olderDay, Direction: true, Traffic: 1},
+		}).Error; err != nil {
+			t.Fatalf("seed single-batch overflow raw: %v", err)
+		}
+		if _, err := svc.RetainClientHistory(policy); err == nil {
+			t.Fatal("single-batch cross-bucket total overflow returned success after delete")
+		}
+		if got := statsRetentionCount(t, db, statsClientResource); got != 2 {
+			t.Fatalf("raw rows after single-batch overflow = %d, want 2 intact", got)
+		}
+		if got := statsRetentionCount(t, db, statsClientHourResource); got != 0 {
+			t.Fatalf("hourly rows after single-batch overflow = %d, want 0", got)
+		}
+		if got := statsRetentionCount(t, db, statsClientDayResource); got != 0 {
+			t.Fatalf("daily rows after single-batch overflow = %d, want 0", got)
+		}
+		if err := db.Where("resource IN ?", []string{statsClientResource, statsClientHourResource, statsClientDayResource}).Delete(&model.Stats{}).Error; err != nil {
+			t.Fatalf("reset rows: %v", err)
+		}
+		if err := db.Create(&[]model.Stats{
+			{Resource: statsClientResource, Tag: "77", DateTime: olderDay, Direction: true, Traffic: math.MaxInt64},
+			{Resource: statsClientResource, Tag: "77", DateTime: day, Direction: true, Traffic: math.MaxInt64},
+		}).Error; err != nil {
+			t.Fatalf("seed cumulative overflow raw: %v", err)
+		}
+		policy.BatchSize = 1
+		if _, err := svc.RetainClientHistory(policy); err == nil {
+			t.Fatal("multi-batch total overflow returned success after deleting overflowing batch")
+		}
+		if up, down := statsRetentionSum(t, db, statsClientResource, "77"); up != math.MaxInt64 || down != 0 {
+			t.Fatalf("remaining raw after cumulative overflow = %d/%d, want MaxInt64/0", up, down)
+		}
+		if got := statsRetentionCount(t, db, statsClientHourResource); got != 1 {
+			t.Fatalf("hourly rows after cumulative overflow = %d, want only first committed batch", got)
+		}
+		if got := statsRetentionCount(t, db, statsClientDayResource); got != 1 {
+			t.Fatalf("daily rows after cumulative overflow = %d, want only first committed batch", got)
+		}
+		if _, err := svc.RetainClientHistory(policy); err != nil {
+			t.Fatalf("rerun after cumulative overflow rejection: %v", err)
+		}
+		if got := statsRetentionCount(t, db, statsClientResource); got != 0 {
+			t.Fatalf("raw rows after overflow rerun = %d, want 0", got)
+		}
+		var daily []model.Stats
+		if err := db.Where("resource = ? AND tag = ?", statsClientDayResource, "77").Order("date_time ASC").Find(&daily).Error; err != nil {
+			t.Fatalf("load daily after rerun: %v", err)
+		}
+		if len(daily) != 2 || daily[0].DateTime != olderDay || daily[0].Traffic != math.MaxInt64 ||
+			daily[1].DateTime != day || daily[1].Traffic != math.MaxInt64 {
+			t.Fatalf("daily after overflow rerun = %+v, want two MaxInt64 buckets", daily)
+		}
+	})
+}
+
+func TestStatsRetentionBatchDeleteChunkBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		db := setupTrafficAccountingDB(t)
+		if _, err := (&SettingService{}).GetAllSetting(); err != nil {
+			t.Fatalf("GetAllSetting: %v", err)
+		}
+		now := time.Now().Unix()
+		base := statsHistoryFloor(now-30*statsHistoryDaySeconds, statsHistoryDaySeconds)
+		rows := make([]model.Stats, 0, 1000)
+		for i := 0; i < 500; i++ {
+			at := base + int64(i)*statsHistoryHourSeconds
+			rows = append(rows,
+				model.Stats{Resource: statsClientResource, Tag: "5", DateTime: at, Direction: true, Traffic: 1},
+				model.Stats{Resource: statsClientResource, Tag: "5", DateTime: at, Direction: false, Traffic: 1},
+			)
+		}
+		if len(rows) != 1000 {
+			t.Fatalf("seed rows = %d, want 1000", len(rows))
+		}
+		if err := db.CreateInBatches(&rows, 200).Error; err != nil {
+			t.Fatalf("seed 1000 raw rows: %v", err)
+		}
+		policy := ClientHistoryRetentionPolicy{
+			RawBefore: now - 24*3600, HourlyBefore: now - 360*statsHistoryDaySeconds,
+			DailyBefore: now - 370*statsHistoryDaySeconds, BatchSize: 1000,
+		}
+		svc := &StatsService{}
+		prevHook := statsRetentionBatchHook
+		t.Cleanup(func() { statsRetentionBatchHook = prevHook })
+		statsRetentionBatchHook = func(tx *gorm.DB) error {
+			return errors.New("chunked delete rollback")
+		}
+		if _, err := svc.RetainClientHistory(policy); err == nil || !strings.Contains(err.Error(), "chunked delete rollback") {
+			t.Fatalf("RetainClientHistory with rollback hook = %v", err)
+		}
+		statsRetentionBatchHook = nil
+		if got := statsRetentionCount(t, db, statsClientResource); got != 1000 {
+			t.Fatalf("raw rows after multi-chunk rollback = %d, want 1000", got)
+		}
+		if got := statsRetentionCount(t, db, statsClientHourResource) + statsRetentionCount(t, db, statsClientDayResource); got != 0 {
+			t.Fatalf("aggregate rows after multi-chunk rollback = %d, want 0", got)
+		}
+		res, err := svc.RetainClientHistory(policy)
+		if err != nil {
+			t.Fatalf("RetainClientHistory after rollback: %v", err)
+		}
+		if res.RawRowsFolded != 1000 || res.RawUpFolded != 500 || res.RawDownFolded != 500 {
+			t.Fatalf("result after 1000-row fold = %+v, want 1000 raw and 500/500 bytes", res)
+		}
+		if got := statsRetentionCount(t, db, statsClientResource); got != 0 {
+			t.Fatalf("raw rows after successful fold = %d, want 0", got)
+		}
+		if up, down := statsRetentionSum(t, db, statsClientHourResource, "5"); up != 500 || down != 500 {
+			t.Fatalf("hourly bytes after 1000-row fold = %d/%d, want 500/500", up, down)
+		}
+		if up, down := statsRetentionSum(t, db, statsClientDayResource, "5"); up != 500 || down != 500 {
+			t.Fatalf("daily bytes after 1000-row fold = %d/%d, want 500/500", up, down)
 		}
 	})
 }

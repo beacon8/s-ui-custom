@@ -25,6 +25,7 @@ const (
 
 	statsRetentionDefaultBatch = 200
 	statsRetentionMaxBatch     = 1000
+	statsRetentionQueryChunk   = 100
 )
 
 // ClientHistoryTier selects one stable-client aggregate tier for reads.
@@ -163,7 +164,7 @@ func (s *StatsService) RetainClientHistory(policy ClientHistoryRetentionPolicy) 
 	db := database.GetDB()
 
 	for {
-		folded, err := foldStatsClientRawBatch(db, policy.RawBefore, batch)
+		folded, err := foldStatsClientRawBatch(db, policy.RawBefore, batch, result.RawUpFolded, result.RawDownFolded)
 		if err != nil {
 			return result, err
 		}
@@ -173,37 +174,31 @@ func (s *StatsService) RetainClientHistory(policy ClientHistoryRetentionPolicy) 
 		result.RawRowsFolded += folded.rows
 		result.HourlyRowsWritten += folded.hourlyRows
 		result.DailyRowsWritten += folded.dailyRows
-		result.RawUpFolded, err = statsRetentionCheckedAdd(result.RawUpFolded, folded.up)
-		if err != nil {
-			return result, err
-		}
-		result.RawDownFolded, err = statsRetentionCheckedAdd(result.RawDownFolded, folded.down)
-		if err != nil {
-			return result, err
-		}
+		result.RawUpFolded = folded.totalUp
+		result.RawDownFolded = folded.totalDown
 		if folded.rows < batch {
 			break
 		}
 	}
 
 	pruned, err := pruneStatsClientTier(db, statsClientHourResource, policy.HourlyBefore, batch, true)
+	result.HourlyRowsPruned += pruned
 	if err != nil {
 		return result, err
 	}
-	result.HourlyRowsPruned += pruned
 
 	pruned, err = pruneStatsClientTier(db, statsClientDayResource, policy.DailyBefore, batch, false)
+	result.DailyRowsPruned += pruned
 	if err != nil {
 		return result, err
 	}
-	result.DailyRowsPruned += pruned
 	return result, nil
 }
 
 type statsClientFoldBatch struct {
 	rows       int
-	up         int64
-	down       int64
+	totalUp    int64
+	totalDown  int64
 	hourlyRows int
 	dailyRows  int
 }
@@ -212,8 +207,9 @@ func isPostgresDB(db *gorm.DB) bool {
 	return db.Dialector != nil && db.Dialector.Name() == "postgres"
 }
 
-func foldStatsClientRawBatch(db *gorm.DB, rawBefore int64, batch int) (statsClientFoldBatch, error) {
+func foldStatsClientRawBatch(db *gorm.DB, rawBefore int64, batch int, usedUp, usedDown int64) (statsClientFoldBatch, error) {
 	var raw []model.Stats
+	var nextTotalUp, nextTotalDown int64
 	hourlyRows, dailyRows := 0, 0
 	err := db.Transaction(func(tx *gorm.DB) error {
 		q := tx.Where("resource = ? AND date_time < ?", statsClientResource, rawBefore).
@@ -234,6 +230,7 @@ func foldStatsClientRawBatch(db *gorm.DB, rawBefore int64, batch int) (statsClie
 			bucket    int64
 			direction bool
 		}
+		var batchUp, batchDown int64
 		deltas := make(map[aggKey]int64, len(raw)*2)
 		for _, row := range raw {
 			if row.Resource != statsClientResource {
@@ -248,6 +245,19 @@ func foldStatsClientRawBatch(db *gorm.DB, rawBefore int64, batch int) (statsClie
 			if row.Traffic < 0 {
 				return fmt.Errorf("client history retention: raw row %d has negative traffic %d", row.Id, row.Traffic)
 			}
+			if row.Direction {
+				next, err := statsRetentionCheckedAdd(batchUp, row.Traffic)
+				if err != nil {
+					return fmt.Errorf("client history retention: batch up traffic overflow: %w", err)
+				}
+				batchUp = next
+			} else {
+				next, err := statsRetentionCheckedAdd(batchDown, row.Traffic)
+				if err != nil {
+					return fmt.Errorf("client history retention: batch down traffic overflow: %w", err)
+				}
+				batchDown = next
+			}
 			hour := statsHistoryFloor(row.DateTime, statsHistoryHourSeconds)
 			day := statsHistoryFloor(row.DateTime, statsHistoryDaySeconds)
 			for _, key := range []aggKey{
@@ -260,6 +270,16 @@ func foldStatsClientRawBatch(db *gorm.DB, rawBefore int64, batch int) (statsClie
 				}
 				deltas[key] = next
 			}
+		}
+
+		var err error
+		nextTotalUp, err = statsRetentionCheckedAdd(usedUp, batchUp)
+		if err != nil {
+			return fmt.Errorf("client history retention: cumulative up traffic overflow: %w", err)
+		}
+		nextTotalDown, err = statsRetentionCheckedAdd(usedDown, batchDown)
+		if err != nil {
+			return fmt.Errorf("client history retention: cumulative down traffic overflow: %w", err)
 		}
 
 		keys := make([]aggKey, 0, len(deltas))
@@ -337,33 +357,36 @@ func foldStatsClientRawBatch(db *gorm.DB, rawBefore int64, batch int) (statsClie
 	if err != nil {
 		return statsClientFoldBatch{}, err
 	}
-	out := statsClientFoldBatch{rows: len(raw), hourlyRows: hourlyRows, dailyRows: dailyRows}
-	for _, row := range raw {
-		if row.Direction {
-			out.up += row.Traffic
-		} else {
-			out.down += row.Traffic
-		}
-	}
-	return out, nil
+	return statsClientFoldBatch{
+		rows: len(raw), totalUp: nextTotalUp, totalDown: nextTotalDown,
+		hourlyRows: hourlyRows, dailyRows: dailyRows,
+	}, nil
 }
 
 func deleteStatsRowsExact(tx *gorm.DB, rows []model.Stats) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	conds := make([]string, 0, len(rows))
-	args := make([]any, 0, len(rows)*6)
-	for _, row := range rows {
-		conds = append(conds, "(id = ? AND resource = ? AND tag = ? AND date_time = ? AND direction = ? AND traffic = ?)")
-		args = append(args, row.Id, row.Resource, row.Tag, row.DateTime, row.Direction, row.Traffic)
-	}
-	res := tx.Where(strings.Join(conds, " OR "), args...).Delete(&model.Stats{})
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected != int64(len(rows)) {
-		return fmt.Errorf("client history retention: stats batch changed concurrently (deleted %d of %d)", res.RowsAffected, len(rows))
+	// Split the OR predicate into bounded chunks so SQLite expression depth and
+	// bind-variable limits stay well below both engines' ceilings. All chunks
+	// run in the caller's transaction, so a late chunk failure rolls back the
+	// earlier chunk deletes together with the rest of the batch.
+	for start := 0; start < len(rows); start += statsRetentionQueryChunk {
+		end := start + statsRetentionQueryChunk
+		if end > len(rows) {
+			end = len(rows)
+		}
+		chunk := rows[start:end]
+		conds := make([]string, 0, len(chunk))
+		args := make([]any, 0, len(chunk)*6)
+		for _, row := range chunk {
+			conds = append(conds, "(id = ? AND resource = ? AND tag = ? AND date_time = ? AND direction = ? AND traffic = ?)")
+			args = append(args, row.Id, row.Resource, row.Tag, row.DateTime, row.Direction, row.Traffic)
+		}
+		res := tx.Where(strings.Join(conds, " OR "), args...).Delete(&model.Stats{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != int64(len(chunk)) {
+			return fmt.Errorf("client history retention: stats batch changed concurrently (deleted %d of %d)", res.RowsAffected, len(chunk))
+		}
 	}
 	return nil
 }
@@ -391,13 +414,43 @@ func validateStatsClientTierRow(row model.Stats, resource string) error {
 	return nil
 }
 
+func statsHistoryCompleteBucketLimit(before, span int64) (int64, bool) {
+	if before < span {
+		return 0, false
+	}
+	return before - span, true
+}
+
+type statsTierCoverKey struct {
+	tag       string
+	day       int64
+	direction bool
+}
+
+type statsTierPair struct {
+	tag string
+	day int64
+}
+
 func pruneStatsClientTier(db *gorm.DB, resource string, before int64, batch int, needDailyCoverage bool) (int, error) {
+	span := statsHistoryHourSeconds
+	if resource == statsClientDayResource {
+		span = statsHistoryDaySeconds
+	}
+	// Only delete a bucket whose entire UTC interval ends at or before the
+	// cutoff; a cutoff inside an hour/day conservatively retains the crossing
+	// bucket instead of removing bytes that are still inside the retention
+	// window.
+	limit, ok := statsHistoryCompleteBucketLimit(before, span)
+	if !ok {
+		return 0, nil
+	}
 	total := 0
 	for {
 		pruned := 0
 		err := db.Transaction(func(tx *gorm.DB) error {
 			var rows []model.Stats
-			q := tx.Where("resource = ? AND date_time < ?", resource, before).
+			q := tx.Where("resource = ? AND date_time <= ?", resource, limit).
 				Order("date_time ASC, id ASC").Limit(batch)
 			if isPostgresDB(tx) {
 				q = q.Clauses(clause.Locking{Strength: "UPDATE"})
@@ -414,55 +467,106 @@ func pruneStatsClientTier(db *gorm.DB, resource string, before int64, batch int,
 				}
 			}
 			if needDailyCoverage {
-				type coverKey struct {
-					tag       string
-					day       int64
-					direction bool
-				}
-				need := make(map[coverKey]int64)
+				needed := make(map[statsTierCoverKey]struct{})
+				pairs := make(map[statsTierPair]struct{})
 				for _, row := range rows {
 					day := statsHistoryFloor(row.DateTime, statsHistoryDaySeconds)
-					key := coverKey{tag: row.Tag, day: day, direction: row.Direction}
-					next, err := statsRetentionCheckedAdd(need[key], row.Traffic)
-					if err != nil {
-						return err
-					}
-					need[key] = next
+					pairs[statsTierPair{tag: row.Tag, day: day}] = struct{}{}
+					needed[statsTierCoverKey{tag: row.Tag, day: day, direction: row.Direction}] = struct{}{}
 				}
-				type pairKey struct {
-					tag string
-					day int64
-				}
-				pairs := make(map[pairKey]struct{})
-				for key := range need {
-					pairs[pairKey{tag: key.tag, day: key.day}] = struct{}{}
-				}
-				conds := make([]string, 0, len(pairs))
-				args := make([]any, 0, len(pairs)*2+1)
-				args = append(args, statsClientDayResource)
+				pairList := make([]statsTierPair, 0, len(pairs))
 				for pair := range pairs {
-					conds = append(conds, "(tag = ? AND date_time = ?)")
-					args = append(args, pair.tag, pair.day)
+					pairList = append(pairList, pair)
 				}
-				var dailyRows []model.Stats
-				if err := tx.Where("resource = ? AND ("+strings.Join(conds, " OR ")+")", args...).
-					Find(&dailyRows).Error; err != nil {
-					return err
-				}
-				have := make(map[coverKey]int64, len(dailyRows))
-				for _, row := range dailyRows {
-					if err := validateStatsClientTierRow(row, statsClientDayResource); err != nil {
+				sort.Slice(pairList, func(i, j int) bool {
+					if pairList[i].tag != pairList[j].tag {
+						return pairList[i].tag < pairList[j].tag
+					}
+					return pairList[i].day < pairList[j].day
+				})
+
+				// Verify the daily aggregate against every hourly row for the
+				// affected tag/day/direction, not just the current batch, so
+				// batch=1 cannot delete hours whose combined bytes exceed the
+				// daily row. Pair queries are chunked to bound expression depth
+				// and bind parameters on both engines.
+				hourlyTotals := make(map[statsTierCoverKey]int64)
+				for start := 0; start < len(pairList); start += statsRetentionQueryChunk {
+					end := start + statsRetentionQueryChunk
+					if end > len(pairList) {
+						end = len(pairList)
+					}
+					chunk := pairList[start:end]
+					conds := make([]string, 0, len(chunk))
+					args := make([]any, 0, len(chunk)*3+1)
+					args = append(args, statsClientHourResource)
+					for _, pair := range chunk {
+						conds = append(conds, "(tag = ? AND date_time >= ? AND date_time < ?)")
+						args = append(args, pair.tag, pair.day, pair.day+statsHistoryDaySeconds)
+					}
+					var hourlyRows []model.Stats
+					if err := tx.Where("resource = ? AND ("+strings.Join(conds, " OR ")+")", args...).
+						Find(&hourlyRows).Error; err != nil {
 						return err
 					}
-					have[coverKey{tag: row.Tag, day: row.DateTime, direction: row.Direction}] = row.Traffic
+					for _, row := range hourlyRows {
+						if err := validateStatsClientTierRow(row, statsClientHourResource); err != nil {
+							return err
+						}
+						key := statsTierCoverKey{
+							tag: row.Tag, day: statsHistoryFloor(row.DateTime, statsHistoryDaySeconds),
+							direction: row.Direction,
+						}
+						next, err := statsRetentionCheckedAdd(hourlyTotals[key], row.Traffic)
+						if err != nil {
+							return fmt.Errorf("client history retention: hourly row %s day %d total overflow: %w", key.tag, key.day, err)
+						}
+						hourlyTotals[key] = next
+					}
 				}
-				for key, want := range need {
-					got, ok := have[key]
+
+				dailyTotals := make(map[statsTierCoverKey]int64)
+				for start := 0; start < len(pairList); start += statsRetentionQueryChunk {
+					end := start + statsRetentionQueryChunk
+					if end > len(pairList) {
+						end = len(pairList)
+					}
+					chunk := pairList[start:end]
+					conds := make([]string, 0, len(chunk))
+					args := make([]any, 0, len(chunk)*2+1)
+					args = append(args, statsClientDayResource)
+					for _, pair := range chunk {
+						conds = append(conds, "(tag = ? AND date_time = ?)")
+						args = append(args, pair.tag, pair.day)
+					}
+					var dailyRows []model.Stats
+					if err := tx.Where("resource = ? AND ("+strings.Join(conds, " OR ")+")", args...).
+						Find(&dailyRows).Error; err != nil {
+						return err
+					}
+					for _, row := range dailyRows {
+						if err := validateStatsClientTierRow(row, statsClientDayResource); err != nil {
+							return err
+						}
+						key := statsTierCoverKey{tag: row.Tag, day: row.DateTime, direction: row.Direction}
+						if _, exists := dailyTotals[key]; exists {
+							return fmt.Errorf("client history retention: duplicate daily aggregate for %s day %d", key.tag, key.day)
+						}
+						dailyTotals[key] = row.Traffic
+					}
+				}
+
+				for key := range needed {
+					totalHourly, ok := hourlyTotals[key]
+					if !ok {
+						return fmt.Errorf("client history retention: hourly row %s day %d missing from coverage query", key.tag, key.day)
+					}
+					got, ok := dailyTotals[key]
 					if !ok {
 						return fmt.Errorf("client history retention: hourly row %s day %d lacks daily aggregate", key.tag, key.day)
 					}
-					if got < want {
-						return fmt.Errorf("client history retention: hourly row %s day %d exceeds daily aggregate %d < %d", key.tag, key.day, got, want)
+					if got < totalHourly {
+						return fmt.Errorf("client history retention: hourly row %s day %d exceeds daily aggregate %d < %d", key.tag, key.day, got, totalHourly)
 					}
 				}
 			}
