@@ -24,10 +24,12 @@ import (
 // credential. Entry requests are authenticated by client credential hash and
 // forwarded only to that client's bound egress.
 type Node struct {
-	id     NodeID
-	secret []byte
-	now    func() time.Time
-	proxy  *http.Client
+	id             NodeID
+	secret         []byte
+	now            func() time.Time
+	proxy          *http.Client
+	egressDial     func(ctx context.Context, network, addr string) (net.Conn, error)
+	wireAccounting bool
 
 	mu      sync.Mutex
 	clients map[ClientID]*nodeClient
@@ -134,6 +136,59 @@ func (n *Node) Start() error {
 	go func() { _ = n.entryServer.Serve(entryLn) }()
 	go func() { _ = n.controlServer.Serve(controlLn) }()
 	return nil
+}
+
+// SetEgressDialer installs an optional connection hook for egress forwarding.
+// When set, the sample uses one connection per request (keep-alives disabled),
+// accounts the exact wire bytes read and written on that connection (matching
+// a tracker wrapping the same bytes), and waits for the connection lifecycle
+// to close before freezing usage. It must be called before serving requests.
+func (n *Node) SetEgressDialer(dial func(ctx context.Context, network, addr string) (net.Conn, error)) {
+	n.mu.Lock()
+	n.egressDial = dial
+	n.wireAccounting = dial != nil
+	tr := &http.Transport{
+		Proxy:             nil,
+		DialContext:       n.dialEgress,
+		DisableKeepAlives: true,
+		MaxIdleConns:      0,
+	}
+	oldTransport, _ := n.proxy.Transport.(*http.Transport)
+	n.proxy = &http.Client{
+		Transport: tr,
+		Timeout:   5 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	n.mu.Unlock()
+	if oldTransport != nil {
+		oldTransport.CloseIdleConnections()
+	}
+}
+
+func (n *Node) dialEgress(ctx context.Context, network, addr string) (net.Conn, error) {
+	n.mu.Lock()
+	dial := n.egressDial
+	n.mu.Unlock()
+	var (
+		conn net.Conn
+		err  error
+	)
+	if dial != nil {
+		conn, err = dial(ctx, network, addr)
+	} else {
+		conn, err = (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if meter, ok := ctx.Value(wireMeterContextKey{}).(*wireMeter); ok && meter != nil {
+		wc := &countingConn{Conn: conn, meter: meter}
+		meter.attach(wc)
+		return wc, nil
+	}
+	return conn, nil
 }
 
 // EntryAddr is the node's client-facing loopback entry after Start.
@@ -670,6 +725,7 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	gen := st.grant.Generation
+	wireAccounting := n.wireAccounting
 	st.inflight++
 	n.mu.Unlock()
 
@@ -710,6 +766,11 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 		denyEntry(w, http.StatusBadGateway, "egress_unavailable")
 		return
 	}
+	var meter *wireMeter
+	if wireAccounting {
+		meter = newWireMeter()
+		outReq = outReq.WithContext(context.WithValue(outReq.Context(), wireMeterContextKey{}, meter))
+	}
 	if ct := r.Header.Get("Content-Type"); ct != "" {
 		outReq.Header.Set("Content-Type", ct)
 	}
@@ -718,10 +779,12 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 	resp, err := n.proxy.Do(outReq)
 	if err != nil {
 		ambiguity = "egress_forward_failed"
+		if meter != nil {
+			meter.cleanupOnError()
+		}
 		denyEntry(w, http.StatusBadGateway, "egress_unavailable")
 		return
 	}
-	defer resp.Body.Close()
 	for k, values := range resp.Header {
 		if strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Keep-Alive") || strings.EqualFold(k, "Transfer-Encoding") {
 			continue
@@ -732,16 +795,122 @@ func (n *Node) serveEntry(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	down, copyErr := io.Copy(flushWriter{w: w, flusher: flusherOf(w)}, resp.Body)
+	if closeErr := resp.Body.Close(); closeErr != nil && copyErr == nil {
+		copyErr = closeErr
+		ambiguity = "response_close_failed"
+	}
 	if copyErr != nil {
-		ambiguity = "response_copy_failed"
+		if ambiguity == "" {
+			ambiguity = "response_copy_failed"
+		}
+		if meter != nil {
+			meter.cleanupOnError()
+		}
 		return
 	}
 	if r.Context().Err() != nil {
 		ambiguity = "request_canceled"
+		if meter != nil {
+			meter.cleanupOnError()
+		}
 		return
 	}
-	downBytes = down
+	if meter != nil {
+		if !meter.waitClosed(3 * time.Second) {
+			meter.forceClose()
+			ambiguity = "wire_lifecycle_unsettled"
+			return
+		}
+		upBytes = meter.writeBytes.Load()
+		downBytes = meter.readBytes.Load()
+	} else {
+		downBytes = down
+	}
 	outcomeOK = true
+}
+
+type wireMeterContextKey struct{}
+
+type wireMeter struct {
+	mu         sync.Mutex
+	conn       *countingConn
+	closed     chan struct{}
+	closeOnce  sync.Once
+	readBytes  atomic.Int64
+	writeBytes atomic.Int64
+}
+
+func newWireMeter() *wireMeter {
+	return &wireMeter{closed: make(chan struct{})}
+}
+
+func (m *wireMeter) attach(conn *countingConn) {
+	m.mu.Lock()
+	m.conn = conn
+	m.mu.Unlock()
+}
+
+func (m *wireMeter) markClosed() {
+	m.closeOnce.Do(func() { close(m.closed) })
+}
+
+func (m *wireMeter) waitClosed(timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-m.closed:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func (m *wireMeter) forceClose() {
+	m.mu.Lock()
+	conn := m.conn
+	m.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	} else {
+		m.markClosed()
+	}
+}
+
+func (m *wireMeter) cleanupOnError() {
+	m.mu.Lock()
+	attached := m.conn != nil
+	m.mu.Unlock()
+	if !attached {
+		m.markClosed()
+		return
+	}
+	if !m.waitClosed(time.Second) {
+		m.forceClose()
+		_ = m.waitClosed(time.Second)
+	}
+}
+
+type countingConn struct {
+	net.Conn
+	meter *wireMeter
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.meter.readBytes.Add(int64(n))
+	return n, err
+}
+
+func (c *countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.meter.writeBytes.Add(int64(n))
+	return n, err
+}
+
+func (c *countingConn) Close() error {
+	err := c.Conn.Close()
+	c.meter.markClosed()
+	return err
 }
 
 type flushWriter struct {

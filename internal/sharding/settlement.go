@@ -32,6 +32,8 @@ type CommittedSettlementProof struct {
 	CheckpointBatchID uint64
 	CheckpointDigest  string
 	HistoryVerified   bool
+	HistoryDisabled   bool
+	ZeroTraffic       bool
 	HistoryRows       int
 
 	Committed        bool
@@ -130,16 +132,29 @@ func validateCommittedProof(expectedTarget string, req SettlementRequest, proof 
 	if proof.CheckpointBatchID != proof.BatchID || proof.CheckpointDigest != proof.BatchDigest {
 		return fmt.Errorf("%w: proof checkpoint does not match committed batch", ErrSettlementProofInvalid)
 	}
-	if !proof.HistoryVerified || proof.HistoryRows <= 0 {
-		return fmt.Errorf("%w: proof history rows are not verified", ErrSettlementProofInvalid)
+	if proof.HistoryVerified {
+		if proof.HistoryRows <= 0 || proof.HistoryDisabled || proof.ZeroTraffic {
+			return fmt.Errorf("%w: verified history proof has contradictory fields", ErrSettlementProofInvalid)
+		}
+	} else if proof.HistoryDisabled {
+		if proof.HistoryRows != 0 {
+			return fmt.Errorf("%w: history-disabled receipt must not claim history rows", ErrSettlementProofInvalid)
+		}
+	} else if proof.ZeroTraffic {
+		if proof.HistoryRows != 0 || proof.BytesUp != 0 || proof.BytesDown != 0 || proof.HistoryDisabled {
+			return fmt.Errorf("%w: zero-traffic receipt has contradictory fields", ErrSettlementProofInvalid)
+		}
+	} else {
+		return fmt.Errorf("%w: history is neither verified nor explicitly disabled/zero-traffic", ErrSettlementProofInvalid)
 	}
 	return nil
 }
 
 func settlementReceipt(expectedTarget string, req SettlementRequest, proof CommittedSettlementProof) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%d|%d|%d|%s|%d|%s",
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s|%d|%d|%d|%s|%d|%s|v=%t|d=%t|z=%t",
 		proof.Target, req.ClientID, req.NodeID, req.Generation,
-		proof.BytesUp, proof.BytesDown, proof.Instance, proof.BatchID, proof.BatchDigest)))
+		proof.BytesUp, proof.BytesDown, proof.Instance, proof.BatchID, proof.BatchDigest,
+		proof.HistoryVerified, proof.HistoryDisabled, proof.ZeroTraffic)))
 	return "accounting-settlement:" + hex.EncodeToString(sum[:])
 }
 

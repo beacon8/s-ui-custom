@@ -42,13 +42,14 @@ git diff --check
 - 小样主用例 `TestSampleTwoNodeOwnershipForwardAndMigrate`：两用户、两节点、三个不同回环出口，真实经节点入口转发到出口并核对 marker、隔离旧节点、换节点、跨租户不串出口。
 - 排空/取消/上传失败/独占出口/稳定入口/重复迁移/延迟与丢失确认等原 15 项仍通过；新增 `quota_validation_test.go`：配额取严表、已消耗与排空中最后字节扣减后迁移、目标上限更严、旧耗尽 0 不因目标 `-1` 复活、目标上限 0 生效、冻结快照重试不变、迁移激活指令重放被拒且配额不被重置、超限请求 429 且不触达出口；ACK/Status 逐项篡改（客户/节点/代次/指令/序号/操作/冻结标志/额度/负用量/歧义）均阻断确认与目标激活。
 - `settlement_test.go`：中心适配器逐项拒绝未提交/身份/用量/数据库目标/批次摘要/checkpoint/历史不完整，幂等重试、冲突拒绝、并发单飞和缺失来源拒绝。
-- `service/shard_settlement_test.go`（SQLite + 私有 PG17 双后端 `-race`）：单客户独立 `core.SessionTracker` 经真实 `RoutedConnection` 原始计数（3/4 字节）进入 `TrafficAccounting`；同一受管稳定 ID 的旧节点真实回环流量（请求 3 字节、响应 4 字节、初始配额 100）走完整迁移。覆盖：无持久节点/代次绑定拒绝；提交前失败不确认不激活、DB 用量/历史/checkpoint 不前移；提交后丢确认不激活目标且已提交用量/历史仅一次；错误数据库目标拒绝后复用同一已提交批次（`AlreadyCommitted`）不双扣；目标激活后剩余配额 93（100-3-4）而非迁移前上限；适配器幂等重试同回执、篡改用量 `settlement_conflict`、错误节点/代次拒绝；删除后同名重建新稳定 ID 无旧用量、旧 `client/<id>` 历史保留、旧凭证不能确认到新 ID。测试未直接写 SQL 扣费，只读核对状态/历史；未使用模拟回执 ID。
+- `service/shard_settlement_test.go`（SQLite + 私有 PG17 双后端 `-race`）：单客户独立真实 `core.SessionTracker` 通过 `Node.SetEgressDialer` 把旧节点同一 HTTP 请求的真实线上字节（可变长上传/回复内容，含线上头，非固定 3/4）引到 tracker 连接后再交给真实回环出口并返回用户；出口和用户分别收到确切可变内容，tracker 批次增量与节点冻结线上字节严格相等（无第二条等长补数）。数据库预置非零累计/历史基线（100/40 与 1000/2000），`verifyDatabase` 只比较本次增量。覆盖：绑定缺失拒绝；提交前失败不确认不激活且用量/历史/checkpoint 不前移；提交后丢确认不激活目标且已提交用量/历史仅一次；错误数据库目标拒绝后复用 `AlreadyCommitted` 不双扣；目标激活后剩余额度 = 初始 2000 − 实际线上字节，目标后续真实回环请求只再扣其自身负载；适配器幂等重试、篡改用量 `settlement_conflict`、错误节点/代次拒绝；删除同名重建新稳定 ID 无旧用量、旧 `client/<id>` 历史保留、旧证明不能确认到新 ID。
+- `TestShardSettlementExplicitModeReceiptsBothBackends`（双库）：历史关闭（真实 tracker 5/7 字节、非零基线 50/60）与零流量两种真实 `TrafficAccounting` 结算分别只接受显式 `HistoryDisabled` / `ZeroTraffic` 可靠回执，DB 增量正确且不写/不伪造历史行；去掉显式模式标志的证明被适配器拒绝。
 
 ## 4. 未覆盖与精确缺口（下一步生产接入）
 
 - **节点/代次绑定缺口**：06 的 `TrafficBatch`、`traffic_checkpoints`、spool 与 `stats` 只持久化 tracker `Instance`/批次/摘要/稳定 client ID/字节/目标 DB，不保存 shard `NodeID`、`Generation` 或请求次数。适配器要求证明携带这些字段，缺失即拒绝（有测试）；双库测试在采样时用进程内显式 `shardTrackerBinding` 绑定该单客户 tracker 到 `(node-a,gen1)`，生产必须新增持久化绑定记录/日志（不改 schema 现状下未接通）。
-- **真实节点流量接入缺口**：小样节点 HTTP 转发不经过中心 `core.SessionTracker`；双库测试用同稳定 ID 的独立真实 tracker 流量与真实节点回环字节严格相等（3/4）作为凭证，并验证不匹配拒绝，但不是同一连接同时进入 tracker。生产需把旧节点真实流量接入 core tracker/结算消费者，并保证节点快照与 tracker 批次同源。
-- 请求次数 `Usage.Requests` 仅用于排空观察，现有 tracker/批次不持久化请求数，适配器回执只绑定已结算字节，不把请求数写入计费回执。
+- **真实节点流量接入边界**：小样通过可选 `SetEgressDialer` 把节点实际线上字节绕经真实 tracker 再连回环出口，并等待连接生命周期关闭后才冻结；双库测试证明同一请求内容/线上字节只计一次且 tracker/节点/数据库增量一致。生产仍需由真实旧节点连接/核心 tracker 消费者直接采样，不能靠测试侧桥接；跨进程持久证明（重启后仍能把 node/generation 绑定到 tracker 批次）仍缺 schema，仅进程内显式绑定被验证，绑定缺失按失败关闭。
+- 请求次数 `Usage.Requests` 仅用于排空观察，现有 tracker/批次不持久化请求数，适配器回执只绑定已结算线上字节，不把请求数写入计费回执。历史关闭/零流量只在显式可靠回执下允许，否则拒绝迁移；未新增 schema 持久化该模式或节点/代次绑定。
 - 本小样仍是单进程内存控制面/节点状态，无持久化、选主或高可用；`Ambiguous` 代次不能自动清除。排空按 HTTP 请求计数，非完整连接/会话协议层 drain；请求体为 1 MiB 内存副本；本地配额扣减非并发预留。
 - 未做真实公网出口、Linux 安装包兼容性、容量/性能验证；未改生产入口、订阅、cron 或默认计费消费者。
 - 回退：新增代码位于独立 `internal/sharding/`、新增测试 `service/shard_settlement_test.go` 与本文档；未接入生产路径，不接入即无运行时影响。

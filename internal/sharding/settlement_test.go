@@ -64,6 +64,17 @@ func TestAccountingUsageConfirmerValidationAndIdempotency(t *testing.T) {
 		{"checkpoint mismatch", func(p *CommittedSettlementProof) { p.CheckpointDigest = strings.Repeat("b", 64) }, CodeSettlementProofInvalid},
 		{"history not verified", func(p *CommittedSettlementProof) { p.HistoryVerified = false }, CodeSettlementProofInvalid},
 		{"history zero rows", func(p *CommittedSettlementProof) { p.HistoryRows = 0 }, CodeSettlementProofInvalid},
+		{"history disabled fabricated rows", func(p *CommittedSettlementProof) {
+			p.HistoryVerified = false
+			p.HistoryDisabled = true
+			p.HistoryRows = 2
+		}, CodeSettlementProofInvalid},
+		{"zero traffic with nonzero bytes", func(p *CommittedSettlementProof) {
+			p.HistoryVerified = false
+			p.ZeroTraffic = true
+			p.HistoryRows = 0
+		}, CodeSettlementProofInvalid},
+		{"history disabled plus verified conflict", func(p *CommittedSettlementProof) { p.HistoryDisabled = true }, CodeSettlementProofInvalid},
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,6 +162,47 @@ func TestAccountingUsageConfirmerValidationAndIdempotency(t *testing.T) {
 		}
 		if calls.Load() != 1 {
 			t.Fatalf("concurrent confirms called source %d times", calls.Load())
+		}
+	})
+
+	t.Run("explicit history disabled and zero traffic receipts", func(t *testing.T) {
+		zeroReq := SettlementRequest{ClientID: 102, NodeID: "node-a", Generation: 1, Usage: Usage{}}
+		cases := []struct {
+			name   string
+			req    SettlementRequest
+			mutate func(*CommittedSettlementProof)
+		}{
+			{"history disabled explicit", req, func(p *CommittedSettlementProof) {
+				p.HistoryVerified = false
+				p.HistoryDisabled = true
+				p.HistoryRows = 0
+			}},
+			{"zero traffic explicit", zeroReq, func(p *CommittedSettlementProof) {
+				p.HistoryVerified = false
+				p.ZeroTraffic = true
+				p.HistoryRows = 0
+			}},
+		}
+		for _, tc := range cases {
+			source := proofSourceFunc(func(_ context.Context, req SettlementRequest) (CommittedSettlementProof, error) {
+				p := validTestProof(req)
+				tc.mutate(&p)
+				return p, nil
+			})
+			confirmer := NewAccountingUsageConfirmer(target, source)
+			if _, err := confirmer.Confirm(ctx, tc.req); err != nil {
+				t.Fatalf("%s receipt rejected: %v", tc.name, err)
+			}
+		}
+		// Without explicit mode fields the same shapes must fail closed.
+		noReceipt := proofSourceFunc(func(_ context.Context, req SettlementRequest) (CommittedSettlementProof, error) {
+			p := validTestProof(req)
+			p.HistoryVerified = false
+			p.HistoryRows = 0
+			return p, nil
+		})
+		if _, err := NewAccountingUsageConfirmer(target, noReceipt).Confirm(ctx, req); err == nil {
+			t.Fatal("history-disabled shape without explicit receipt was accepted")
 		}
 	})
 
