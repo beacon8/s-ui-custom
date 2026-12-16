@@ -67,7 +67,37 @@ var (
 type StatsService struct {
 }
 
+// Legacy sampling is exclusive with global reset transactions. Resets share
+// the read side so the database still orders concurrent resets and replays.
+// Acquire this before any transaction and before statsMu.
+var legacyStatsSettlementMu sync.RWMutex
+
+func lockLegacyStatsReset() func() {
+	legacyStatsSettlementMu.RLock()
+	return sync.OnceFunc(legacyStatsSettlementMu.RUnlock)
+}
+
+// checkLegacyStatsReset requires the caller to hold the legacy settlement
+// read lock until its transaction has completed.
+func checkLegacyStatsReset() *ClientResourceError {
+	if statsCommitBarrier() != nil {
+		return clientErr("COMMIT_UNCERTAIN", "traffic settlement outcome is unknown; reset is blocked")
+	}
+	statsMu.Lock()
+	hasPending := len(pendingStats) != 0 || len(pendingUsage) != 0
+	statsMu.Unlock()
+	if hasPending {
+		return clientErr("DB_BUSY", "traffic settlement is pending; retry the reset after settlement succeeds")
+	}
+	return nil
+}
+
 func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error {
+	legacyStatsSettlementMu.Lock()
+	defer legacyStatsSettlementMu.Unlock()
+	if statsCommitBarrier() != nil {
+		return errStatsCommitUnknown
+	}
 	if corePtr == nil || !corePtr.IsRunning() {
 		return nil
 	}
@@ -88,7 +118,11 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	if afterStatsDrainHook != nil {
 		afterStatsDrainHook()
 	}
-	return s.saveStatsDrained(db, identity, *drained, enableTraffic, bucketSeconds)
+	err = s.saveStatsDrained(db, identity, *drained, enableTraffic, bucketSeconds)
+	if errors.Is(err, errStatsCommitUnknown) {
+		return errStatsCommitUnknown
+	}
+	return err
 }
 
 // saveStatsDrained persists one drained batch plus any previously failed
@@ -172,20 +206,19 @@ func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, d
 	if err := database.ApplyClientUsageDeltas(tx, usageDeltas); err != nil {
 		return fail(err)
 	}
+	var bucket int64
 	if enableTraffic {
 		if bucketSeconds < 1 {
 			bucketSeconds = 1
 		}
-		bucket := now - (now % bucketSeconds)
+		bucket = now - (now % bucketSeconds)
 		if err := upsertStats(tx, batch, bucket); err != nil {
 			return fail(err)
 		}
 	}
-	if err := statsCommit(tx); err != nil {
-		return fail(err)
-	}
-	publishOnlineResources(online)
-	return nil
+	return finishStatsCommit(tx, statsCommitBatch{
+		db: db, stats: batch, usage: mergedUsage, writeHistory: enableTraffic, historyBucket: bucket,
+	}, online, restorePending)
 }
 
 // aggregateOnlineFromStats collects each resource tag once in first-appearance

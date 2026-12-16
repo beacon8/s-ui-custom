@@ -1341,19 +1341,41 @@ func TestClientDepletionNormalAndBoundaryDualBackend(t *testing.T) {
 					t.Errorf("reset audits=%d want 3", len(audits))
 				}
 
-				// Active transaction caller: ResetClients must not publish early;
-				// caller rollback leaves LastUpdate and data untouched.
+				// Caller-owned transactions can still make delay-start changes
+				// without publishing before the caller commits.
 				LastUpdate = 0
+				tx := db.Begin()
+				if tx.Error != nil {
+					t.Fatal(tx.Error)
+				}
+				if err := tx.Model(&model.Client{}).Where("id = ?", delayNoPeriodic.Id).Update("delay_start", true).Error; err != nil {
+					_ = tx.Rollback().Error
+					t.Fatal(err)
+				}
+				if _, err := (&ClientService{}).ResetClients(tx, dt+1); err != nil {
+					_ = tx.Rollback().Error
+					t.Fatalf("caller-owned delay start: %v", err)
+				}
+				if got := clientTxnReload(t, tx, delayNoPeriodic.Id); got.DelayStart || got.Expiry != dt+1+2*86400 || LastUpdate != 0 {
+					t.Errorf("caller-owned delay start did not stay within its transaction")
+				}
+				if err := tx.Rollback().Error; err != nil {
+					t.Fatal(err)
+				}
+
+				// A due rollover needs a settlement lock that lasts through
+				// commit. A caller-owned transaction receives a retryable error.
 				active := clientTxnSeedClient(t, db, &model.Client{
 					Name: "active-tx-reset", Enable: false, AutoReset: true, ResetDays: 6, NextReset: dt - 1,
 				})
-				tx := db.Begin()
+				tx = db.Begin()
 				if tx.Error != nil {
 					t.Fatalf("begin active tx failed")
 				}
-				if _, err := (&ClientService{}).ResetClients(tx, dt); err != nil {
-					_ = tx.Rollback()
-					t.Errorf("ResetClients active tx failed")
+				_, err = (&ClientService{}).ResetClients(tx, dt)
+				var resetErr *ClientResourceError
+				if !errors.As(err, &resetErr) || resetErr.Code != "DB_BUSY" {
+					t.Errorf("ResetClients active tx due rollover error = %v", err)
 				}
 				if LastUpdate != 0 {
 					t.Errorf("ResetClients active tx published LastUpdate before commit")
@@ -1362,7 +1384,7 @@ func TestClientDepletionNormalAndBoundaryDualBackend(t *testing.T) {
 					t.Fatalf("rollback active tx failed")
 				}
 				if got := clientTxnReload(t, db, active.Id); got.Enable || got.NextReset != dt-1 {
-					t.Errorf("ResetClients active tx rollback left data changed")
+					t.Errorf("active tx refusal left data changed")
 				}
 				if LastUpdate != 0 {
 					t.Errorf("ResetClients active tx rollback published LastUpdate")

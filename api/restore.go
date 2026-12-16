@@ -302,6 +302,12 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 			return common.NewError("not authorized for this restore request")
 		}
 		if ok {
+			// Keep the authorized upload available if legacy traffic still
+			// belongs to the live database. The switch fence is exclusive here.
+			if err := service.CheckLegacyStatsBeforeDatabaseSwitch(); err != nil {
+				pendingRestoreMu.Unlock()
+				return err
+			}
 			if pending.timer != nil {
 				pending.timer.Stop()
 			}
