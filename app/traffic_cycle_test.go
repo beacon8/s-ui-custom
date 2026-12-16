@@ -913,3 +913,98 @@ func appTrafficWaitSuccessReport(t *testing.T, reporter *appTrafficReporter, tim
 		}
 	}
 }
+
+func appTrafficWriteBackup(t *testing.T, dir, name string) (string, *database.BackupManifest) {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.BuildBackup(f, ""); err != nil {
+		_ = f.Close()
+		t.Fatalf("BuildBackup: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := database.InspectBackup(path)
+	if err != nil {
+		t.Fatalf("InspectBackup: %v", err)
+	}
+	return path, manifest
+}
+
+func TestAppTrafficCycleInjectedRestoreGuardBothBackends(t *testing.T) {
+	appTrafficForEachBackend(t, func(t *testing.T) {
+		webPort, subPort := appTrafficSeedSettings(t)
+		a := appTrafficInit(t)
+		acc, _ := appTrafficNewAccounting(t)
+		reporter := newAppTrafficReporter()
+		appTrafficInject(a, t, acc, reporter)
+		if err := a.Start(); err != nil {
+			t.Fatalf("injected Start: %v", err)
+		}
+		appCronWaitHTTP(t, webPort, "/app/", "guard panel")
+		appCronWaitHTTP(t, subPort, "/sub/", "guard sub")
+		appTrafficEnableCore(t, a)
+		a.mu.Lock()
+		guard := a.trafficCycle.restoreGuard
+		a.mu.Unlock()
+		if guard == nil {
+			t.Fatal("injected APP did not install restore guard before web start")
+		}
+
+		backupDir := t.TempDir()
+		oldPath, oldManifest := appTrafficWriteBackup(t, backupDir, "old.suibak")
+		if ok, reason := service.DatabaseSwitchFence.TryEnterSwitch(); !ok {
+			t.Fatalf("enter exclusive for old backup: %s", reason)
+		}
+		oldResult, oldErr := guard(context.Background(), oldPath, oldManifest)
+		service.DatabaseSwitchFence.EndSwitch()
+		if oldErr == nil || !errors.Is(oldErr, service.ErrTrafficRestoredSnapshot) {
+			t.Fatalf("old backup guard result=%+v err=%v want ErrTrafficRestoredSnapshot", oldResult, oldErr)
+		}
+		if a.GetCore().IsRunning() || a.GetCore().GetInstance() != nil {
+			t.Fatal("guard old-backup failure expected confirmed old core stop")
+		}
+		stopCtx, stopCancel := appTrafficBoundedCtx(5)
+		if err := a.cronJob.StopAndWait(stopCtx); err != nil {
+			stopCancel()
+			t.Fatalf("guard did not stop real cron scheduler: %v", err)
+		}
+		stopCancel()
+
+		freshPath, freshManifest := appTrafficWriteBackup(t, backupDir, "fresh.suibak")
+		if ok, reason := service.DatabaseSwitchFence.TryEnterSwitch(); !ok {
+			t.Fatalf("enter exclusive for fresh backup: %s", reason)
+		}
+		freshResult, freshErr := guard(context.Background(), freshPath, freshManifest)
+		if freshErr != nil || freshResult.SafetyBackup == "" {
+			service.DatabaseSwitchFence.EndSwitch()
+			t.Fatalf("fresh backup guard result=%+v err=%v", freshResult, freshErr)
+		}
+		service.DatabaseSwitchFence.InvalidateGeneration()
+		service.DatabaseSwitchFence.EndSwitch()
+
+		// Restore success invalidates the old scheduler generation. RestartApp
+		// must refuse the stale generation, retain the sticky safety block and
+		// report the error rather than starting a new core/runtime.
+		restartCtx, restartCancel := appTrafficBoundedCtx(10)
+		restartErr := a.RestartApp(restartCtx)
+		restartCancel()
+		if restartErr == nil || !strings.Contains(restartErr.Error(), "stale") {
+			t.Fatalf("RestartApp after restore generation invalidation err=%v want stale rejection", restartErr)
+		}
+		if a.coreStopErr == nil {
+			t.Fatal("stale RestartApp did not retain sticky safety block")
+		}
+		if a.GetCore().IsRunning() || a.GetCore().GetInstance() != nil {
+			t.Fatal("stale RestartApp started a new core generation")
+		}
+		if err := a.Start(); err == nil || !strings.Contains(err.Error(), "manual reconciliation") {
+			t.Fatalf("Start after stale RestartApp err=%v want retained block", err)
+		}
+		t.Logf("APP_CYCLE_RESTORE_GUARD old_backup_rejected=true core_stopped=true cron_stopped=true fresh_backup_ok=true stale_restart_blocked=true")
+	})
+}

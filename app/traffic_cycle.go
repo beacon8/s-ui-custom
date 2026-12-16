@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/alireza0/s-ui/cronjob"
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/service"
 
 	"github.com/robfig/cron/v3"
@@ -24,6 +25,7 @@ type appTrafficCycleState struct {
 	statsJob      cron.Job
 	enableTraffic bool
 	bucketSeconds int64
+	restoreGuard  func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error)
 }
 
 // InjectTrafficCycle explicitly wires one isolated accounting ledger and
@@ -64,6 +66,18 @@ func (a *APP) InjectTrafficCycle(accounting *service.TrafficAccounting, reporter
 		job:        cycleJob,
 		generation: generation,
 	}
+	trafficAge, err := a.SettingService.GetTrafficAge()
+	if err != nil {
+		return fmt.Errorf("traffic cycle injection: traffic age: %w", err)
+	}
+	bucketSeconds, err := a.SettingService.GetStatsBucketSeconds()
+	if err != nil {
+		return fmt.Errorf("traffic cycle injection: stats bucket: %w", err)
+	}
+	initialOpts := service.TrafficAccountingSampleOptions{
+		EnableTraffic: trafficAge > 0,
+		BucketSeconds: bucketSeconds,
+	}
 	newCron := cronjob.NewCronJobWithStatsJobFactory(func(saveTraffic bool, bucketSeconds int64) (cron.Job, error) {
 		statsJob, err := cronjob.NewTrafficCycleStatsJob(saveTraffic, bucketSeconds, cycleJob)
 		if err != nil {
@@ -79,9 +93,42 @@ func (a *APP) InjectTrafficCycle(accounting *service.TrafficAccounting, reporter
 		a.mu.Unlock()
 		return statsJob, nil
 	})
+	guard, err := a.buildTrafficRestoreGuard(state, newCron, initialOpts)
+	if err != nil {
+		return fmt.Errorf("traffic cycle injection: restore guard: %w", err)
+	}
 	a.cronJob = newCron
 	a.trafficCycle = state
+	state.restoreGuard = guard
+	if a.webServer == nil {
+		return errors.New("traffic cycle injection: web server is not initialized")
+	}
+	a.webServer.SetTrafficRestoreGuard(guard)
 	return nil
+}
+
+func (a *APP) buildTrafficRestoreGuard(state *appTrafficCycleState, cronJob *cronjob.CronJob, opts service.TrafficAccountingSampleOptions) (func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error), error) {
+	generation, ok, reason := service.DatabaseSwitchFence.CaptureGeneration()
+	if !ok {
+		return nil, fmt.Errorf("database switch fence unavailable: %s", reason)
+	}
+	if generation != state.generation {
+		return nil, fmt.Errorf("database generation changed: have %d want %d", generation, state.generation)
+	}
+	if cronJob == nil {
+		return nil, errors.New("cronjob is nil")
+	}
+	return service.NewTrafficRestoreGuard(service.TrafficRestoreGuardConfig{
+		Lifecycle:     state.lifecycle,
+		Accounting:    state.accounting,
+		SampleOptions: opts,
+		ConfirmSchedulerStopped: func(ctx context.Context) error {
+			// Runs inside the API's existing switch-exclusive section: only
+			// stop the same scheduler within the guard's bounded context. Do
+			// not stop web/sub, reacquire the exclusive, or call APP.Stop.
+			return cronJob.StopAndWait(ctx)
+		},
+	})
 }
 
 // beginTrafficCycleStart reserves one shared database-switch slot for the
@@ -120,9 +167,28 @@ func (a *APP) beginTrafficCycleStart(trafficAge int, statsBucketSeconds int64) (
 		release()
 		return nil, errors.New("traffic cycle configuration changed during start")
 	}
-	state.opts = service.TrafficAccountingSampleOptions{
+	opts := service.TrafficAccountingSampleOptions{
 		EnableTraffic: trafficAge > 0,
 		BucketSeconds: statsBucketSeconds,
+	}
+	state.opts = opts
+	a.mu.Unlock()
+	guard, err := a.buildTrafficRestoreGuard(state, a.cronJob, opts)
+	if err != nil {
+		release()
+		return nil, fmt.Errorf("restore guard: %w", err)
+	}
+	if a.webServer == nil {
+		release()
+		return nil, errors.New("restore guard: web server is not initialized")
+	}
+	// Install the fresh guard bound to this start's real history options before
+	// web.Server initializes routes/listeners; failure leaves the APP stopped
+	// rather than starting an unprotected panel.
+	a.webServer.SetTrafficRestoreGuard(guard)
+	a.mu.Lock()
+	if a.trafficCycle == state {
+		state.restoreGuard = guard
 	}
 	a.mu.Unlock()
 	return release, nil
