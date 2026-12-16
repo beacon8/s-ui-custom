@@ -114,7 +114,7 @@ type routeRuleConstraint struct {
 func parseRouteRuleConstraints(rules []json.RawMessage) ([]routeRuleConstraint, error) {
 	out := make([]routeRuleConstraint, 0, len(rules))
 	for i, raw := range rules {
-		action, outbound, ok := routeRuleSummaryForConstraints(raw)
+		action, outbound, ok := database.RouteRuleSummary(raw)
 		if !ok {
 			return nil, common.NewErrorf("manual rule #%d is not a JSON object", i+1)
 		}
@@ -129,27 +129,6 @@ func parseRouteRuleConstraints(rules []json.RawMessage) ([]routeRuleConstraint, 
 		})
 	}
 	return out, nil
-}
-
-// routeRuleSummaryForConstraints parses one rule once. Action normalization
-// matches the existing route summary contract, while the outbound tag is kept
-// exactly as stored because the compiled sing-box config matches literal tag
-// strings without trimming whitespace.
-func routeRuleSummaryForConstraints(raw json.RawMessage) (action, outbound string, ok bool) {
-	var object map[string]json.RawMessage
-	if json.Unmarshal(raw, &object) != nil {
-		return "", "", false
-	}
-	if rawAction, exists := object["action"]; exists {
-		var value string
-		if json.Unmarshal(rawAction, &value) == nil {
-			action = strings.TrimSpace(value)
-		}
-	}
-	if rawOutbound, exists := object["outbound"]; exists {
-		_ = json.Unmarshal(rawOutbound, &outbound)
-	}
-	return action, outbound, true
 }
 
 type routeConstraintLookup struct {
@@ -543,66 +522,6 @@ func loadBindingRules(db *gorm.DB) ([]managedBindingRule, error) {
 	return rows, nil
 }
 
-// exactManagedRulePair returns the single auth_user/outbound pair only when
-// the rule is exactly a generated managed rule signature using the literal
-// outbound tag (no whitespace trimming, unlike the legacy public helper).
-func exactManagedRulePair(raw json.RawMessage) (user, outbound string, ok bool) {
-	var object map[string]json.RawMessage
-	if json.Unmarshal(raw, &object) != nil {
-		return "", "", false
-	}
-	action := ""
-	if rawAction, exists := object["action"]; exists {
-		var value string
-		if json.Unmarshal(rawAction, &value) == nil {
-			action = strings.TrimSpace(value)
-		}
-	}
-	if action != "" && action != "route" {
-		return "", "", false
-	}
-	if rawType, exists := object["type"]; exists {
-		var ruleType string
-		if json.Unmarshal(rawType, &ruleType) == nil && ruleType == "logical" {
-			return "", "", false
-		}
-	}
-	if rawInvert, exists := object["invert"]; exists {
-		var invert bool
-		if json.Unmarshal(rawInvert, &invert) == nil && invert {
-			return "", "", false
-		}
-	}
-	for key := range object {
-		if key != "auth_user" && key != "action" && key != "outbound" {
-			return "", "", false
-		}
-	}
-	rawUsers, exists := object["auth_user"]
-	if !exists {
-		return "", "", false
-	}
-	var users []string
-	if json.Unmarshal(rawUsers, &users) != nil {
-		var single string
-		if json.Unmarshal(rawUsers, &single) != nil {
-			return "", "", false
-		}
-		users = []string{single}
-	}
-	if len(users) != 1 || users[0] == "" {
-		return "", "", false
-	}
-	rawOutbound, exists := object["outbound"]
-	if !exists {
-		return "", "", false
-	}
-	if json.Unmarshal(rawOutbound, &outbound) != nil || outbound == "" {
-		return "", "", false
-	}
-	return users[0], outbound, true
-}
-
 // injectManagedRouteRules adds the generated auth_user rules for managed
 // bindings after the leading sniff/hijack-dns rules. Generated rules already
 // present in the input are stripped first, so saving the whole config from the
@@ -630,7 +549,7 @@ func injectManagedRouteRules(db *gorm.DB, routeRaw json.RawMessage) (json.RawMes
 	}
 	filtered := make([]json.RawMessage, 0, len(rules))
 	for _, rule := range rules {
-		if user, tag, ok := exactManagedRulePair(rule); ok && pairs[managedBindingRule{ClientName: user, OutboundTag: tag}] {
+		if user, tag, ok := database.ExactManagedRulePair(rule); ok && pairs[managedBindingRule{ClientName: user, OutboundTag: tag}] {
 			continue
 		}
 		filtered = append(filtered, rule)
@@ -724,7 +643,7 @@ func stripManagedRouteRules(db *gorm.DB, data json.RawMessage) (json.RawMessage,
 	rulePairs := make([]parsedPair, len(rules))
 	hasManaged := false
 	for i, rule := range rules {
-		if user, tag, ok := exactManagedRulePair(rule); ok {
+		if user, tag, ok := database.ExactManagedRulePair(rule); ok {
 			pair := managedBindingRule{ClientName: user, OutboundTag: tag}
 			rulePairs[i] = parsedPair{pair: pair, ok: expected[pair]}
 			if rulePairs[i].ok {
