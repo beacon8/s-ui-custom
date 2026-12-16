@@ -603,14 +603,6 @@ func exactManagedRulePair(raw json.RawMessage) (user, outbound string, ok bool) 
 	return users[0], outbound, true
 }
 
-func bindingPairSet(rows []managedBindingRule) [][2]string {
-	pairs := make([][2]string, 0, len(rows))
-	for _, row := range rows {
-		pairs = append(pairs, [2]string{row.ClientName, row.OutboundTag})
-	}
-	return pairs
-}
-
 // injectManagedRouteRules adds the generated auth_user rules for managed
 // bindings after the leading sniff/hijack-dns rules. Generated rules already
 // present in the input are stripped first, so saving the whole config from the
@@ -632,13 +624,13 @@ func injectManagedRouteRules(db *gorm.DB, routeRaw json.RawMessage) (json.RawMes
 			return nil, common.NewError("cannot read route rules: ", err.Error())
 		}
 	}
-	pairs := make(map[string]bool, len(rows))
+	pairs := make(map[managedBindingRule]bool, len(rows))
 	for _, row := range rows {
-		pairs[row.ClientName+"\x00"+row.OutboundTag] = true
+		pairs[row] = true
 	}
 	filtered := make([]json.RawMessage, 0, len(rules))
 	for _, rule := range rules {
-		if user, tag, ok := exactManagedRulePair(rule); ok && pairs[user+"\x00"+tag] {
+		if user, tag, ok := exactManagedRulePair(rule); ok && pairs[managedBindingRule{ClientName: user, OutboundTag: tag}] {
 			continue
 		}
 		filtered = append(filtered, rule)
@@ -721,23 +713,20 @@ func stripManagedRouteRules(db *gorm.DB, data json.RawMessage) (json.RawMessage,
 			return nil, common.NewError("cannot read route rules: ", err.Error())
 		}
 	}
-	expected := make(map[string]bool, len(rows))
-	owner := make(map[string]string, len(rows))
+	expected := make(map[managedBindingRule]bool, len(rows))
 	for _, row := range rows {
-		key := row.ClientName + "\x00" + row.OutboundTag
-		expected[key] = true
-		owner[key] = row.ClientName
+		expected[row] = true
 	}
 	type parsedPair struct {
-		key string
-		ok  bool
+		pair managedBindingRule
+		ok   bool
 	}
 	rulePairs := make([]parsedPair, len(rules))
 	hasManaged := false
 	for i, rule := range rules {
 		if user, tag, ok := exactManagedRulePair(rule); ok {
-			key := user + "\x00" + tag
-			rulePairs[i] = parsedPair{key: key, ok: expected[key]}
+			pair := managedBindingRule{ClientName: user, OutboundTag: tag}
+			rulePairs[i] = parsedPair{pair: pair, ok: expected[pair]}
 			if rulePairs[i].ok {
 				hasManaged = true
 			}
@@ -761,16 +750,16 @@ func stripManagedRouteRules(db *gorm.DB, data json.RawMessage) (json.RawMessage,
 	if insertAt+len(expected) > len(rules) {
 		return nil, common.NewError("the managed route block is incomplete or was moved; keep the generated auth_user rules together after sniff/hijack-dns")
 	}
-	seen := make(map[string]bool, len(expected))
+	seen := make(map[managedBindingRule]bool, len(expected))
 	for i := insertAt; i < insertAt+len(expected); i++ {
 		pair := rulePairs[i]
 		if !pair.ok {
 			return nil, common.NewErrorf("managed route rules were moved or modified at rule #%d; rebind through the exclusive binding instead of editing generated rules", i+1)
 		}
-		if seen[pair.key] {
+		if seen[pair.pair] {
 			return nil, common.NewErrorf("duplicate managed route rule at rule #%d", i+1)
 		}
-		seen[pair.key] = true
+		seen[pair.pair] = true
 	}
 	if len(seen) != len(expected) {
 		return nil, common.NewError("the managed route block is incomplete; all exclusive bindings must keep their generated rules together")
