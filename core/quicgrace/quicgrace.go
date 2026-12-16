@@ -130,8 +130,10 @@ func (c *serverConfig) transport(conn net.PacketConn) (*quic.Transport, *tls.Con
 			carrier := newCarrier(sessions)
 			// The context passed to ConnContext is cancelled when the QUIC
 			// connection closes or its handshake fails, including connections
-			// that never reach Accept.
-			context.AfterFunc(ctx, carrier.onContextDone)
+			// that never reach Accept. Accepted connections stop this pre-accept
+			// callback and are owned by the listener watcher instead, keeping one
+			// context-exit cleanup entry per connection.
+			carrier.setPreAcceptCleanup(context.AfterFunc(ctx, carrier.onContextDone))
 			return context.WithValue(ctx, carrierContextKey{}, carrier), nil
 		}
 	}
@@ -177,16 +179,28 @@ func (l *listener) Accept(ctx context.Context) (*quic.Conn, error) {
 		if l.closed {
 			l.mu.Unlock()
 			if carrier != nil {
+				carrier.stopPreAcceptCleanup()
 				carrier.onContextDone()
 			}
 			_ = conn.CloseWithError(0, "")
 			return nil, quic.ErrServerClosed
 		}
-		if carrier != nil && !carrier.bind(conn) {
-			l.mu.Unlock()
-			carrier.onContextDone()
-			_ = conn.CloseWithError(0, "")
-			continue
+		if carrier != nil {
+			if !carrier.bind(conn) {
+				l.mu.Unlock()
+				carrier.stopPreAcceptCleanup()
+				carrier.onContextDone()
+				_ = conn.CloseWithError(0, "")
+				continue
+			}
+			if !carrier.stopPreAcceptCleanup() {
+				// Pre-accept AfterFunc already started (connection context
+				// closed concurrently): wait its cleanup, discard this conn.
+				l.mu.Unlock()
+				carrier.onContextDone()
+				_ = conn.CloseWithError(0, "")
+				continue
+			}
 		}
 		if l.conns == nil {
 			l.conns = make(map[*quic.Conn]struct{})
@@ -334,18 +348,25 @@ func (c *sessionCloser) Close() error {
 	c.sessions.mu.Lock()
 	var matched []*quic.Conn
 	for conn := range c.sessions.conns {
-		if carrier := carrierFromContext(conn.Context()); carrier != nil && carrier.ExactTracked() {
-			// Legacy packet/name path must never close an exact connection-
-			// bound carrier at the same source address.
+		if M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap().String() != c.source {
 			continue
 		}
-		if M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap().String() == c.source {
-			matched = append(matched, conn)
+		if carrier := carrierFromContext(conn.Context()); carrier != nil {
+			// Claim the irreversible legacy-close disposition atomically against
+			// exact carrier registration. Exact-registered carriers are skipped;
+			// if legacy wins selection first, later exact registration is rejected.
+			if !carrier.claimLegacyClose() {
+				continue
+			}
 		}
+		matched = append(matched, conn)
 	}
 	c.sessions.mu.Unlock()
 	if len(matched) == 0 {
 		return usersession.ErrNotClosed
+	}
+	if hook := currentLegacySelectionHook(); hook != nil {
+		hook(c.source)
 	}
 	for _, conn := range matched {
 		_ = conn.CloseWithError(0, "")
@@ -354,6 +375,47 @@ func (c *sessionCloser) Close() error {
 }
 
 var carrierSequence atomic.Uint64
+
+type legacySelectionHookBox struct {
+	fn func(source string)
+}
+
+type carrierDetachHookBox struct {
+	fn func(c *Carrier)
+}
+
+var legacySelectionHook atomic.Pointer[legacySelectionHookBox]
+var carrierDetachHook atomic.Pointer[carrierDetachHookBox]
+
+func currentLegacySelectionHook() func(source string) {
+	if box := legacySelectionHook.Load(); box != nil {
+		return box.fn
+	}
+	return nil
+}
+
+func currentCarrierDetachHook() func(c *Carrier) {
+	if box := carrierDetachHook.Load(); box != nil {
+		return box.fn
+	}
+	return nil
+}
+
+func setLegacySelectionHookForTest(fn func(source string)) {
+	if fn == nil {
+		legacySelectionHook.Store(nil)
+		return
+	}
+	legacySelectionHook.Store(&legacySelectionHookBox{fn: fn})
+}
+
+func setCarrierDetachHookForTest(fn func(c *Carrier)) {
+	if fn == nil {
+		carrierDetachHook.Store(nil)
+		return
+	}
+	carrierDetachHook.Store(&carrierDetachHookBox{fn: fn})
+}
 
 type carrierContextKey struct{}
 
@@ -367,14 +429,18 @@ type Carrier struct {
 	sessions *Sessions
 	key      string
 
-	mu           sync.Mutex
-	conn         *quic.Conn
-	bound        bool
-	cleaned      bool
-	registry     *usersession.Registry
-	token        uint64
-	invalidated  atomic.Bool
-	exactTracked atomic.Bool
+	mu            sync.Mutex
+	conn          *quic.Conn
+	bound         bool
+	cleaned       bool
+	legacyClosing bool
+	registry      *usersession.Registry
+	token         uint64
+	invalidated   atomic.Bool
+	exactTracked  atomic.Bool
+	preAcceptStop func() bool
+	cleanupOnce   sync.Once
+	cleanupConn   *quic.Conn
 }
 
 func newCarrier(sessions *Sessions) *Carrier {
@@ -416,6 +482,39 @@ func CarrierFromConn(conn any) *Carrier {
 	return nil
 }
 
+func (c *Carrier) setPreAcceptCleanup(stop func() bool) {
+	if c == nil {
+		if stop != nil {
+			stop()
+		}
+		return
+	}
+	c.mu.Lock()
+	if c.cleaned {
+		c.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		return
+	}
+	c.preAcceptStop = stop
+	c.mu.Unlock()
+}
+
+func (c *Carrier) stopPreAcceptCleanup() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	stop := c.preAcceptStop
+	c.preAcceptStop = nil
+	c.mu.Unlock()
+	if stop == nil {
+		return true
+	}
+	return stop()
+}
+
 func (c *Carrier) bind(conn *quic.Conn) bool {
 	if c == nil || conn == nil {
 		return false
@@ -430,13 +529,20 @@ func (c *Carrier) bind(conn *quic.Conn) bool {
 	return true
 }
 
-// Invalidate synchronously makes the carrier permanently unusable for late
-// stream registration. usersession.Registry calls it under its lock before
-// removing an entry and running the closer outside the lock.
-func (c *Carrier) Invalidate() {
+// InvalidateExactCarrier synchronously makes an exact carrier permanently
+// unusable for late stream registration. usersession.Registry calls it under
+// its registry lock, only for exact entries, and it performs only an atomic
+// store. Legacy source closers are never called this way.
+func (c *Carrier) InvalidateExactCarrier() {
 	if c != nil {
 		c.invalidated.Store(true)
 	}
+}
+
+// Invalidate is kept as an exact-carrier compatibility alias for
+// InvalidateExactCarrier; it also performs only an atomic store.
+func (c *Carrier) Invalidate() {
+	c.InvalidateExactCarrier()
 }
 
 // ExactTracked reports whether this carrier was registered through the exact
@@ -445,17 +551,37 @@ func (c *Carrier) ExactTracked() bool {
 	return c != nil && c.exactTracked.Load()
 }
 
+// claimLegacyClose atomically decides between legacy source-close disposition
+// and exact carrier registration while holding the carrier mutex. If legacy
+// claimed first (legacyClosing/invalidated set), EnsureTracked cannot publish
+// a later registry entry; if exact registration already committed, this
+// returns false and the legacy source closer must skip the connection.
+func (c *Carrier) claimLegacyClose() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cleaned || c.invalidated.Load() || c.exactTracked.Load() || c.registry != nil {
+		return false
+	}
+	c.legacyClosing = true
+	c.invalidated.Store(true)
+	return true
+}
+
 // EnsureTracked registers this carrier once with registry under its unique key
 // and returns the registry token for every stream of the same carrier. A
-// revoked/closed carrier rejects late streams and can never be re-registered;
-// connection exit unregisters the carrier independently of stream closes.
+// revoked/closed/legacy-closing carrier rejects late streams and can never be
+// re-registered; connection exit unregisters the carrier independently of
+// stream closes.
 func (c *Carrier) EnsureTracked(registry *usersession.Registry, principal identity.Principal) (uint64, bool) {
 	if c == nil || registry == nil || c.invalidated.Load() {
 		return 0, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.invalidated.Load() || c.cleaned || !c.bound || c.conn == nil {
+	if c.invalidated.Load() || c.cleaned || c.legacyClosing || !c.bound || c.conn == nil {
 		return 0, false
 	}
 	if c.registry != nil {
@@ -485,17 +611,7 @@ func (c *Carrier) Close() error {
 		return nil
 	}
 	c.invalidated.Store(true)
-	conn, registry, key, token := c.detach()
-	if c.sessions != nil {
-		c.sessions.removeCarrier(c)
-	}
-	if registry != nil && token != 0 {
-		registry.UnregisterCarrier(key, token)
-	}
-	if conn != nil {
-		if c.sessions != nil {
-			c.sessions.remove(conn)
-		}
+	if conn, owner := c.cleanup(); owner && conn != nil {
 		_ = conn.CloseWithError(0, "")
 	}
 	return nil
@@ -507,33 +623,52 @@ func (c *Carrier) onContextDone() {
 	if c == nil {
 		return
 	}
-	c.invalidated.Store(true)
-	conn, registry, key, token := c.detach()
-	if registry != nil && token != 0 {
-		registry.UnregisterCarrier(key, token)
-	}
-	if c.sessions != nil {
-		c.sessions.removeCarrier(c)
-		if conn != nil {
-			c.sessions.remove(conn)
-		}
-	}
+	c.cleanup()
 }
 
-func (c *Carrier) detach() (conn *quic.Conn, registry *usersession.Registry, key string, token uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.cleaned {
-		return nil, nil, c.key, 0
+// cleanup detaches carrier state, unregisters the registry entry and removes
+// session/carrier indexes exactly once. It returns the bound connection and
+// whether this caller owned the cleanup. Network CloseWithError is performed
+// only by the owning Carrier.Close after cleanupOnce returns, outside all locks,
+// so context callbacks and explicit closes can never wait on each other. Any
+// concurrent cleanup path waits inside sync.Once until the first owner finishes
+// the actual index release before returning.
+func (c *Carrier) cleanup() (conn *quic.Conn, owner bool) {
+	if c == nil {
+		return nil, false
 	}
-	c.cleaned = true
-	conn = c.conn
-	registry = c.registry
-	key = c.key
-	token = c.token
-	c.conn = nil
-	c.registry = nil
-	c.token = 0
-	c.bound = false
-	return conn, registry, key, token
+	c.cleanupOnce.Do(func() {
+		owner = true
+		c.invalidated.Store(true)
+		c.mu.Lock()
+		conn = c.conn
+		registry := c.registry
+		token := c.token
+		c.conn = nil
+		c.registry = nil
+		c.token = 0
+		c.bound = false
+		c.cleaned = true
+		c.preAcceptStop = nil
+		c.mu.Unlock()
+		if hook := currentCarrierDetachHook(); hook != nil {
+			hook(c)
+		}
+		if registry != nil && token != 0 {
+			registry.UnregisterCarrier(c.key, token)
+		}
+		if c.sessions != nil {
+			c.sessions.removeCarrier(c)
+			if conn != nil {
+				c.sessions.remove(conn)
+			}
+		}
+		c.mu.Lock()
+		c.cleanupConn = conn
+		c.mu.Unlock()
+	})
+	c.mu.Lock()
+	conn = c.cleanupConn
+	c.mu.Unlock()
+	return conn, owner
 }
