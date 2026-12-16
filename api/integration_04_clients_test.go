@@ -1294,10 +1294,21 @@ func TestIntegrationV604RestoreFrozenSelectionInvalidation(t *testing.T) {
 			t.Fatalf("restore did not replace live data: kept=%d mutated=%d", liveCount, mutatedCount)
 		}
 
+		// The successful switch invalidates the old panel Cookie; assert that
+		// rejection explicitly, then re-login the same identity so the original
+		// selection/cursor assertions still see their concrete business errors.
+		oldFirstStatus, _, oldFirstMsg, oldFirstRaw := iv6ExportCall(t, panel, srv.URL, "/api", "", true, map[string]any{"target": target, "limit": 1})
+		oldCursorStatus, _, oldCursorMsg, oldCursorRaw := iv6ExportCall(t, panel, srv.URL, "/api", "", true, map[string]any{"target": target, "cursor": preCursor, "limit": 1})
+		if oldFirstStatus != http.StatusUnauthorized || oldFirstMsg.Success || oldCursorStatus != http.StatusUnauthorized || oldCursorMsg.Success {
+			t.Fatalf("old panel cookie accepted after successful restore: selection(HTTP %d success=%v body=%s) cursor(HTTP %d success=%v body=%s)",
+				oldFirstStatus, oldFirstMsg.Success, oldFirstRaw, oldCursorStatus, oldCursorMsg.Success, oldCursorRaw)
+		}
+		freshPanel := loginClientResource(t, srv)
+
 		// Do NOT call InvalidateClientSelections manually here: the restore entry
 		// itself is expected to invalidate the pre-restore selection and cursor.
-		firstStatus, _, firstMsg, _ := iv6ExportCall(t, panel, srv.URL, "/api", "", true, map[string]any{"target": target, "limit": 1})
-		cursorStatus, _, cursorMsg, _ := iv6ExportCall(t, panel, srv.URL, "/api", "", true, map[string]any{"target": target, "cursor": preCursor, "limit": 1})
+		firstStatus, _, firstMsg, _ := iv6ExportCall(t, freshPanel, srv.URL, "/api", "", true, map[string]any{"target": target, "limit": 1})
+		cursorStatus, _, cursorMsg, _ := iv6ExportCall(t, freshPanel, srv.URL, "/api", "", true, map[string]any{"target": target, "cursor": preCursor, "limit": 1})
 		if firstMsg.Success || cursorMsg.Success {
 			firstObj := iv6DedactedExportSummary(t, firstMsg)
 			cursorObj := iv6DedactedExportSummary(t, cursorMsg)
@@ -1310,6 +1321,10 @@ func TestIntegrationV604RestoreFrozenSelectionInvalidation(t *testing.T) {
 			default:
 				t.Fatalf("unexpected pre-restore rejection codes: selection=%q cursor=%q", iv6ErrorCode(t, firstMsg), iv6ErrorCode(t, cursorMsg))
 			}
+		}
+		replayStatus, _, replayMsg, replayRaw := iv6ExportCall(t, panel, srv.URL, "/api", "", true, map[string]any{"target": target, "limit": 1})
+		if replayStatus != http.StatusUnauthorized || replayMsg.Success {
+			t.Fatalf("old panel cookie replay accepted after fresh login: HTTP %d success=%v body=%s", replayStatus, replayMsg.Success, replayRaw)
 		}
 	})
 }

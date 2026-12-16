@@ -1,16 +1,13 @@
 package api
 
 import (
-	"mime/multipart"
 	"net/http"
 	"strings"
 	"sync"
 
-	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/service"
-	"github.com/alireza0/s-ui/util/common"
 
 	"github.com/gin-gonic/gin"
 )
@@ -18,16 +15,23 @@ import (
 const (
 	databaseSwitchBusyMessage = "another database operation is in progress"
 
-	restoreOutcomeUncertainMessage = "database restore outcome is uncertain: the database may have been changed; manual verification is required before retrying or resuming API operations (do not retry)"
-	importOutcomeUncertainMessage  = "database import outcome is uncertain: the database may have been exchanged; manual verification is required before retrying or resuming API operations (do not retry)"
-	restoreRestartFailedMessage    = "database was restored, but the panel restart could not be scheduled; manual verification and a manual panel restart are required (do not retry the restore)"
-	importPostFailureMessage       = "database was imported, but a required post-import step failed; manual verification and a manual panel restart are required (do not retry the import)"
+	restoreOutcomeUncertainMessage      = "database restore outcome is uncertain: the database may have been changed; manual verification is required before retrying or resuming API operations (do not retry)"
+	importOutcomeUncertainMessage       = "database import outcome is uncertain: the database may have been exchanged; manual verification is required before retrying or resuming API operations (do not retry)"
+	restoreRestartFailedMessage         = "database was restored, but the panel restart could not be scheduled; manual verification and a manual panel restart are required (do not retry the restore)"
+	importPostFailureMessage            = "database was imported, but a required post-import step failed; manual verification and a manual panel restart are required (do not retry the import)"
+	restoreAuthRefreshFailedMessage     = "database was restored, but administrator authentication could not be refreshed; manual verification and re-login are required (do not retry the restore)"
+	importAuthRefreshFailedMessage      = "database was imported, but administrator authentication could not be refreshed; manual verification and re-login are required (do not retry the import)"
+	importCommittedRestartFailedMessage = "database was imported, but the panel restart could not be scheduled; manual verification and a manual panel restart are required (do not retry the import)"
 )
 
 // ensureSubscriptionShortCodesAfterImport is a test seam for the post-import
 // step API performs after database.ImportDB has already replaced the SQLite
 // file. Production always uses the real service function.
 var ensureSubscriptionShortCodesAfterImport = service.EnsureSubscriptionShortCodes
+
+// importDatabaseFile is a test seam around the real database.ImportDB stage
+// error path; production always calls database.ImportDB.
+var importDatabaseFile = database.ImportDB
 
 // databaseSwitchFenceState is the minimal in-process API request fence shared
 // by the /api and /apiv2 route groups. Normal requests hold a shared slot from
@@ -152,40 +156,14 @@ func isDatabaseSwitchRequest(c *gin.Context, switchRoute string) bool {
 func invalidateAfterDatabaseSwitch() {
 	service.InvalidateClientSelections()
 	clearPendingRestores()
+	service.InvalidateMigrationPreviewsAfterDatabaseSwitch()
 }
 
-func quarantineDatabaseSwitch(message string) {
-	invalidateAfterDatabaseSwitch()
+func quarantineDatabaseSwitchAfterCleanup(message string) {
 	databaseSwitchFence.block(message)
 	logger.Warning("database switch outcome requires manual verification; API requests quarantined")
 }
 
 func writeDatabaseSwitchFailure(c *gin.Context, message string) {
 	c.JSON(http.StatusOK, Msg{Success: false, Msg: message})
-}
-
-// precheckImportDBFile proves the obvious pre-write ImportDB rejections before
-// taking the maintenance lock: PostgreSQL mode and non-SQLite headers can never
-// have touched the live file, so they must not invalidate selections or
-// quarantine the panel. Errors after this point come from database.ImportDB
-// without a stage signal and are treated conservatively.
-func precheckImportDBFile(file multipart.File) error {
-	dbType, err := config.GetDBType()
-	if err != nil {
-		return err
-	}
-	if dbType == config.DBPostgres {
-		return common.NewError(database.PostgresImportHint)
-	}
-	valid, err := database.IsSQLiteDB(file)
-	if err != nil {
-		return common.NewErrorf("Error checking db file format: %v", err)
-	}
-	if !valid {
-		return common.NewError("Invalid db file format")
-	}
-	if _, err := file.Seek(0, 0); err != nil {
-		return common.NewErrorf("Error resetting file reader: %v", err)
-	}
-	return nil
 }

@@ -265,6 +265,7 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 	}
 	var result database.RestoreResult
 	outcomeUncertain := false
+	authRefreshFailed := false
 	err := service.WithDatabaseOperation(func() error {
 		cleanupPendingRestores()
 		pendingRestoreMu.Lock()
@@ -296,18 +297,31 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		if restoreErr != nil {
 			if database.IsMigrationCommitUncertain(restoreErr) {
 				outcomeUncertain = true
-				quarantineDatabaseSwitch(restoreOutcomeUncertainMessage)
+				invalidateAfterDatabaseSwitch()
+				abandonDatabaseSwitchAuth(c)
+				quarantineDatabaseSwitchAfterCleanup(restoreOutcomeUncertainMessage)
 				return common.NewError(restoreOutcomeUncertainMessage)
 			}
 			return restoreErr
 		}
-		// Still exclusive here: old selections, continuations and previews from
-		// the replaced database can never be used against the new one.
+		// Still exclusive here: old selections, continuations, previews and
+		// administrator credentials from the replaced database can never be
+		// used against the new one.
 		invalidateAfterDatabaseSwitch()
+		if refreshErr := refreshDatabaseSwitchAuth(c); refreshErr != nil {
+			authRefreshFailed = true
+			abandonDatabaseSwitchAuth(c)
+			quarantineDatabaseSwitchAfterCleanup(restoreAuthRefreshFailedMessage)
+			return common.NewError(restoreAuthRefreshFailedMessage)
+		}
 		return nil
 	})
 	if outcomeUncertain {
 		writeDatabaseSwitchFailure(c, restoreOutcomeUncertainMessage)
+		return
+	}
+	if authRefreshFailed {
+		writeDatabaseSwitchFailure(c, restoreAuthRefreshFailedMessage)
 		return
 	}
 	if err != nil {
@@ -315,7 +329,8 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		return
 	}
 	if restartErr := triggerRestart(); restartErr != nil {
-		quarantineDatabaseSwitch(restoreRestartFailedMessage)
+		abandonDatabaseSwitchAuth(c)
+		quarantineDatabaseSwitchAfterCleanup(restoreRestartFailedMessage)
 		writeDatabaseSwitchFailure(c, restoreRestartFailedMessage)
 		return
 	}

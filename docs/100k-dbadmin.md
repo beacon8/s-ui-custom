@@ -389,7 +389,7 @@ npm run build   # vue-tsc + vite build passed
   - 旧 SQLite importdb 实际 HTTP 上传（Cookie 与 Token 两入口）：同 ID 数据被替换、旧选集与旧预览清理/拒绝、新选集可用、成功不隔离不失效鉴权；`EnsureSubscriptionShortCodes` 写完后失败：数据库已实际替换、旧选集/预览仍清理、响应明确已导入但后置失败需人工核实/手动重启/不重试、不泄露原始错误、后续持续隔离拒绝；非法文件头预检失败保持错误且不失效选集/预览、不隔离。
   - 所有故障隔离测试仅在完成断言后调用包内测试状态重置函数以便同进程后续用例运行；生产无自动或 API 解锁路径。
 - 实际命令与结果（日志保留在树忽略目录 `tmp/v6a-evidence/`）：
-  - 定向双库（含原红灯、新隔离/失效/故障/导入用例）：`SUI_TEST_PG_DSN=... go test ./api -run 'TestRestoreFence|TestRestoreInvalidates|TestRestoreUncertain|TestRestoreDefinite|TestRestoreRestart|TestImportDB|TestIntegrationV604RestoreFrozenSelectionInvalidation' -count=1 -v` → 全通过（`fence-api-targeted-pg.log`）。
+  - 定向双库（含原红灯、新隔离/失效/故障/导入用例）：`SUI_TEST_PG_DSN=... go test ./api -run 'TestRestoreFence|TestRestoreInvalidates|TestRestoreUncertain|TestRestoreDefinite|TestRestoreRestart|TestImportDB|TestIntegrationV604RestoreFrozenSelectionInvalidation' -count=1 -v` → 全通过；实际日志路径为 `tmp/fence-api-targeted-pg.log`（V6-A 交付文本中误写为 `tmp/v6a-evidence/fence-api-targeted-pg.log`，未为改文件名重跑；`tmp/v6a-evidence/v6-restore-groups-pg.log` 覆盖 V6 三组接缝、`tmp/v6a-evidence/v6-red-test-green-pg.log` 覆盖原红灯两库、`tmp/v6a-evidence/race-api-fence.log` 覆盖定向 race）。
   - 原 V6 四组双库与 V5/V5.1/旧恢复回归：`SUI_TEST_PG_DSN=... SUI_SCHEMA_FIXTURE_DIR=... go test ./api ./service ./cmd ./cronjob -count=1`（umask 077）→ api ok 8.131s、service ok 24.296s、cmd ok 1.298s、cronjob 无测试文件（`full-packages-umask077-pg.log`）。
   - `go test ./database -count=1`（umask 077 + PG DSN）→ database ok 17.519s（`full-database-umask077-pg.log`；本树全量 database 已通过，未再复现旧 V2 夹具失败）。
   - 定向 `-race`：`go test -race ./api -run 'TestRestoreFence|TestRestoreInvalidates|TestRestoreUncertain|TestRestoreDefinite|TestRestoreRestart|TestImportDB|TestIntegrationV604RestoreFrozenSelectionInvalidation|TestCookieHTTPRestoreConfirmed|TestRestoreConfirmRejectsReplacedBackupAfterPreview' -count=1`（umask 077 + PG DSN）→ ok 19.792s（`race-api-fence.log`）。
@@ -409,3 +409,120 @@ npm run build   # vue-tsc + vite build passed
 - 后台 cron/订阅/旧流量与核心停启：
   - API fence 只覆盖 HTTP 请求，不覆盖后台 `cronjob`（`WALCheckpointJob`、`depleteJob`、`resetTrafficJob`、`statsJob`、`dynamicLimitJob`、定时备份仅自身走维护锁）、`sub.Server` 订阅请求、核心 `core` 旧连接与旧配置应用；这些可能在恢复期间继续读写旧库或使用旧快照。SIGHUP 的 Stop/Start 发生在维护锁之外并延迟约 3 秒，失败/部分失败与重启后核心状态尚无验证协议。需全局停写/停服屏障、核心与订阅重启健康核对后再恢复流量；当前不宣称整机切库安全。
 - 其它残留：旧 `Save/import` 命名锁与 05 统一提交后应用链未在本轮改动；进程内隔离/故障状态不持久化，完整人工核实路径仍需下一轮与管理员缓存刷新、迁移预览失效、后台停止和核心启停一起收口。`resetDatabaseSwitchFenceForTest` 仅测试使用，生产不得提供自动解锁开关。
+
+
+## 十一、V6-B1：切换后管理员身份切换、迁移预览失效与原始导入阶段
+
+### 1. 起点与日志路径澄清
+
+- 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `9f5ccc7cf643bda55f9435c591657956089feb34`；本轮未合入任何 SHA。
+- V6-A 交付日志澄清：实际定向日志在 `tmp/fence-api-targeted-pg.log`（含 `TestRestoreFence*`、`TestRestoreInvalidates*`、`TestRestoreUncertain*`、`TestRestoreDefinite*`、`TestRestoreRestart*`、`TestImportDB*` 与原 `TestIntegrationV604RestoreFrozenSelectionInvalidation` 两库），不是交付文本写的 `tmp/v6a-evidence/fence-api-targeted-pg.log`；`tmp/v6a-evidence/v6-restore-groups-pg.log` 覆盖 V6 三组接缝（该命令正则未含原红灯测试名），`tmp/v6a-evidence/v6-red-test-green-pg.log` 单独覆盖原红灯两库，`tmp/v6a-evidence/race-api-fence.log` 覆盖含原红灯/恢复/导入的定向 race。未为补文件名重跑 V6-A。
+- 本轮边界：只做 HTTP `restoreConfirm` / 原始 `importdb` 成功或确定失败路径的进程内授权切换、全部面板迁移预览失效、原始 `ImportDB` 最小阶段信号；跨进程 offline 互斥、未知结果跨进程持久阻断、切换意外崩溃窗口仍归 B2，未实现。
+
+### 2. 管理员 Cookie 会话代际与 Token 刷新
+
+- 新增 `api/session_state.go`：安装私有会话状态位于 `<SUI_DB_FOLDER>/.s-ui-session/state.json`，独立于数据库、数据库备份和 `settings.secret`。
+  - 目录由本进程在缺失时创建为 `0700`；已存在目录必须为当前用户拥有、非符号链接的真实 `0700` 目录；父数据目录允许已有运维权限且不 chmod。
+  - 状态文件必须是当前用户拥有、非符号链接、`0600` 普通文件；解析 `version=1`、`generation>0`、32 字节 auth/enc key（base64）。异常类型/权限/属主/损坏内容一律失败关闭（不自动 chmod、不跟随链接）。
+  - 首次创建以 `0600 O_EXCL` 写入并 `fsync`；切换时先推进内存代际（即使后续校验/持久化失败也先使旧 Cookie 失效），再校验目录/文件与签名密钥不变，以临时文件 `0600` + `fsync` + 原子 rename + 目录 `fsync` 更新 generation；调用方在任一步失败时隔离进程并返回人工核实提示。
+  - `web/web.go:initRouter` 的 Cookie store 改为使用 `api.PanelSessionStoreKeys()` 返回的安装私有 auth/enc key，不再用 `settings.secret` 签名/加密管理 Cookie；`service/subscription.go` 仍使用 `settings.secret`，未修改或破坏订阅密文/短码。`web.NoRoute` 继续经 `api.IsLogin` 检查。
+  - Cookie 会话新增 `LOGIN_GENERATION` 字段（与用户名一起由私有 auth/enc key 保护，不含明文口令/hash）；`SetLoginUser` 写入当前代际；`GetLoginUser`/`IsLogin`/`/api` 的 `checkLogin`/`requireDatabaseAdmin`/`web.NoRoute` 共用内存缓存的当前代际校验。普通请求不读盘、不新增每请求管理员扫描；状态按数据目录缓存。
+  - 普通非切换重启（含缓存清空后的新 router/新进程从磁盘读取）保留同密钥和代际，remember-me Cookie 继续有效；成功切换原子推进代际后，旧 Cookie（两个浏览器、旧副本重放、同名重建、同 ID、同签名 secret、旧备份恢复、重建 router/清缓存后）统一 401 或 NoRoute 重定向，必须重新登录；新登录 Cookie 使用新代际。
+- Token 刷新：
+  - `api/auth_switch.go` 在 `APIHandler` 与 `APIv2Handler` 的 `restoreConfirm` / `importdb` 入口设置切换认证 hooks；两个路由组均触发同一刷新流程，并在 API 独占段与维护锁内、成功提交数据库后、独占结束前完成。
+  - `APIv2Handler.reloadTokensAfterDatabaseSwitch` 先清空旧 `tokens` 内存切片，再调用真实 `LoadTokens` + JSON 反序列化后一次性发布；加载/解析失败不会保留旧缓存。`loadTokensForDatabaseSwitch` 仅作为测试内失败注入接缝，生产恒走真实 `service.UserService.LoadTokens`/token 行。没有注入内存 Token。
+  - 刷新后严格以切换后数据库为准：旧库独有、被删除、过期（含 expiry>0 已过期）与孤儿（`Preload("User")` 无用户）Token 均 401；目标库有效 Token（含 `expiry=0`）仍可用；目标库同名重建用户/Token 由真实用户行解析。
+  - 刷新错误在已提交后返回固定“database was restored/imported, but administrator authentication could not be refreshed; manual verification and re-login are required (do not retry ...)”非成功提示（不泄露内部异常/路径），置进程隔离，清空旧 Token 缓存并使旧 Cookie 失效；不会伪报恢复/导入未提交，不自动重试。正常 `ReloadTokens`（改密/增删 Token 后）原行为保留；切换专用严格路径负责清除旧缓存。
+- 会话代际/密钥失败关闭测试：fresh 创建权限、0755 目录、符号链接目录/状态文件、状态文件路径为目录/普通文件、0644 状态文件、损坏 JSON、父目录符号链接、缓存代际不每请求读盘、advance 遇文件篡改失败但仍推进内存代际；以及 production keys 下普通重启 remember-me、NoRoute 检查、切换后旧 Cookie/NoRoute 拒绝与新登录成功。
+
+### 3. 迁移预览失效
+
+- `service/database_admin_migration.go` 新增 `InvalidateMigrationPreviewsAfterDatabaseSwitch()`：在 `migrationSessionsMu` 下取出并删除全部面板 `migrationSessions`、停止各自 timer，解锁后仅调用现有安全 `removeMigrationWorkDir` 删除各自受管 `work-*` 目录，并清空内存 `DataToken`/`WorkDir`。
+- `api/restore_fence.go:invalidateAfterDatabaseSwitch` 现同时调用 `service.InvalidateMigrationPreviewsAfterDatabaseSwitch()`；该点覆盖成功切换、uncertain Commit、导入未知/已提交后失败、认证刷新失败、restart 失败和 Ensure 写完后失败等隔离点。
+- 不删除：managed backups、恢复安全备份 `pre-restore-*`、迁移目标 `migration-targets`、用户源文件、非本面板 `migrationSessions` 的其它目录（测试创建无关 `work-<48hex>` 目录和 marker 验证保留）。
+- busy 维护锁、确定回滚、写前校验失败不经过该失效函数，因此保持原迁移预览/工作目录；旧 `databaseMigrationConfirm`/`databaseMigrationCancel` 即使在切换后以同稳定 actorID 重新登录也返回 `unknown or expired migration request`，不能跨库确认或取消。
+- `TestV6BRestoreMigrationPreviewCleanupAndPreservation` 覆盖 busy 保留、明确回滚保留、成功后清理并保留安全备份/managed 备份/无关目录、重登后旧 confirm/cancel 拒绝；`TestV6BImportDBClearsMigrationPreviews` 与 `TestV6BRestoreUncertainCommitClearsMigrationPreviews` 覆盖 importdb 与不确定恢复同一失效点清理。
+
+### 4. 原始 ImportDB 阶段信号与分类
+
+- `database/backup.go`（仅原始 `ImportDB` 结果阶段及必要测试）新增：
+  - `ImportDBStage`：`ImportDBStageBeforeWrite`（可证明未触碰现场：配置错误/PostgreSQL 模式、非 SQLite 文件头、Seek/临时文件/复制错误、`validateImport` 有效 SQLite 但非 s-ui 库或不完整/损坏）；`ImportDBStageRolledBack`（触碰现场后显式 fallback 恢复成功：rename 回退 + `reopen` 成功）；`ImportDBStageCommitted`（已完成替换与 `InitDB`，随后 `SendSighup` 同步报错）；`ImportDBStageUnknown`（触碰现场后无法证明安全回滚：rename/恢复 fallback 失败或 reopen 失败等）。
+  - `ImportDBError{Stage, Err}` 保留原始错误文本并 `Unwrap`；`ImportDBErrorStage(err)` 用 `errors.As` 取阶段，不解析错误文案。`reopen`/`restoreFallback` 仅增加返回是否成功以支撑阶段判定，WAL/fallback/生命周期行为未扩写，已有风险留给 B2。
+- `api/restore_fence.go` 移除 V6-A 的重复 API 预检 `precheckImportDBFile`，`ImportDb` 直接调用真实 `database.ImportDB`（`importDatabaseFile` 仅为测试阶段注入接缝，生产恒为真实函数）：
+  - `BeforeWrite` / `RolledBack`：保持原错误响应（包含“Not an s-ui database”“PostgreSQL mode cannot import”等真实校验信息），不失效 selection/恢复预览/迁移预览，不清 Cookie/Token，不隔离，旧业务继续可用。
+  - `Unknown`：失效 old selection/恢复预览/迁移预览，清空旧 Token 缓存并推进会话代际，置隔离，返回固定 import outcome uncertain / manual verification / do not retry 提示，不泄露内部错误。
+  - `Committed`（`ImportDB` 写完但重启调度失败）：失效/清理同上，置隔离并返回固定“已导入但 restart 调度失败，需人工核实/手动重启/不重试”提示；不当作未替换、不自动重投。
+  - `ImportDB` 返回 nil 后：先失效旧选择/恢复预览/迁移预览，再刷新管理员 Cookie/Token；随后 `EnsureSubscriptionShortCodes` 失败仍按已提交处理，失效清理隔离并返回固定已导入/后置步骤失败提示，不泄露原始错误；认证刷新失败同样按已提交后失败隔离，不伪报未提交。两个切换动作始终保持 API fence → `WithDatabaseOperation` → 提交 → 失效/清理/认证刷新的顺序，无锁序反转。
+
+### 5. 测试与证据（umask 077、临时 SQLite、PG17 私有 Unix socket 禁 TCP）
+
+- 夹具：`tmp/dbadmin-v5-fixtures/` 与 `VERIFY.txt` 三份 SHA256 全部 `OK`（`tmp/v6b1-evidence/fixture-verify.log`），历史包测试设置 `SUI_SCHEMA_FIXTURE_DIR` 指向该副本；PG 临时集群 `/tmp/sui-dbadmin-pg-*` 仅私有 socket、`-h ''` 禁 TCP，运行后停止删除；未接触现场/2095/真实凭据/其他树/main。
+- 先红（新测试在原实现上真实 HTTP 失败）：
+  - `tmp/v6b1-evidence/red-v6b-tests-dual.log`（SQLite+PG）：旧 Cookie 恢复后仍 200、旧 Token 仍可用、同名/同 ID 旧 Cookie 仍认证、旧迁移 preview confirm 仍成功、有效 SQLite 非 s-ui 被误判 import uncertain 并隔离、明确回滚被误判 uncertain。
+  - `tmp/v6b1-evidence/red-existing-tests-new-contract.log`（新实现后、授权测试更新前，SQLite+PG 整包 api）：精确列出 V6-A 旧 Cookie 继续使用的失败点（均位于特批的 `api/restore_fence_test.go` 与 `TestIntegrationV604RestoreFrozenSelectionInvalidation`；无其他原测试失败）。
+- 再绿（授权测试独立更新：仅在 `api/restore_fence_test.go` 与 `api/integration_04_clients_test.go:TestIntegrationV604RestoreFrozenSelectionInvalidation` 成功切换后先断言旧 Cookie 401/重放拒绝，再真实重新登录同身份继续原 selection/cursor/batch/预览具体业务拒绝；未放宽任何原断言，未改其他原测试）：
+  - 新测试 `api/restore_identity_test.go` + `api/restore_identity_extra_test.go` 覆盖：双浏览器 Cookie 立即失效、旧 Cookie 重放、同名重建/同 ID/新管理员、重建 router、Cookie 与 Token 两路由触发认证切换；两个浏览器/双库 Token 矩阵（保留 expiry=0/未来、删除/旧库独有/过期/孤儿、删除初始 Token、目标新 Token）、真实 LoadTokens/ReloadTokens；Cookie 路由与 Token 路由 importdb 认证切换；Token 刷新失败（Cookie restore 与 Token importdb）已提交后隔离、清旧缓存、不泄露内部错误、不伪报未提交；服务端真实 session state 权限/类型/损坏/父链接失败关闭、remember-me 正常重启、NoRoute 与 handler 旧 Cookie 拒绝；`ImportDB` 写前拒绝（PG/坏头/有效 SQLite 非 s-ui）、真实 explicit rollback（crafted SQLite 通过 `validateImport` 后在 `MigrateDb` 失败并成功 fallback）、Committed/Unknown seam 阶段隔离、原始导入成功/Ensure 写完后失败、认证刷新失败；迁移预览 busy/rollback 保留、成功/不确定/importdb 清理、旧 confirm/cancel 重登拒绝、无关目录/备份保留。
+  - `tmp/v6b1-evidence/green-v6b-tests-dual-final.log`：全部 `TestV6B*` 双库/双路由通过（SQLite+PG）。
+  - `tmp/v6b1-evidence/green-v6b-tests-dual.log` 保留早前完整通过记录；`tmp/v6b1-evidence/green-v6b-tests-dual-partial.log` 为中间运行记录。
+  - `tmp/v6b1-evidence/full-packages-umask077-pg.log`：`(umask 077; SUI_TEST_PG_DSN=... SUI_SCHEMA_FIXTURE_DIR=... go test ./api ./service ./database ./cmd ./cronjob ./web -count=1)` → api ok 18.953s、service ok 36.929s、database ok 27.260s、cmd ok 2.730s、cronjob/web 无测试文件；含原 V5/V5.1、V6 四组、新旧恢复、鉴权、全部新 V6-B1 测试。
+  - `tmp/v6b1-evidence/green-api-full-dual.log`：更新授权测试后单独整包 api 双库通过（11.933s）。
+  - 定向 `-race`：`tmp/v6b1-evidence/race-api-v6b1-pg.log`（`go test -race ./api -run 'TestV6B|TestIntegrationV60|TestIntegrationV50|TestIntegrationV503|TestRestore|TestCookieHTTPRestore|TestImportDB|TestLogin|TestTokenLifecycle|TestAPIv2'`，双库+fixtures，ok 63.087s）；`tmp/v6b1-evidence/race-database-v6b1-pg.log`（新 ImportDB stage + 恢复/兼容/Postgres 拒绝用例，ok 4.117s）；`tmp/v6b1-evidence/race-service-migration-pg.log`（迁移定向 race，ok 6.454s）。
+  - `go build ./api/... ./database/... ./service/... ./cmd/... ./web/...`、`go vet ./api ./database ./service ./cmd ./cronjob ./web`、`git diff --check` 全通过。
+
+### 6. B2 未覆盖与保留风险
+
+- 跨进程/离线互斥与停服切换、CLI 恢复/导入与运行中面板的隔离、切换意外崩溃/持久阻断标记、未知结果跨进程重启后的自动阻断仍属 B2：本轮隔离状态 `databaseSwitchFence.blocked` 仍是进程内状态；`advancePanelSessionGenerationAfterSwitch` 持久化失败时仅推进内存代际并进程隔离，重启后可能从旧状态文件复活旧代际；认证刷新失败后若跨进程重启也不会保留进程隔离标记（Cookie 代际通常已持久前进，但 Token/隔离判断仍应人工核实）。不得把这些进程内保证宣称为跨进程持久保证。
+- 原始 `database.ImportDB` 既有的 WAL checkpoint/关闭连接/`removeSidecars`、秒级时间戳 fallback 命名、fallback 恢复生命周期与崩溃窗口未在本轮扩写；仅补充最小阶段信号与提交后/回滚判定，后续离线生命周期与跨进程互斥由 B2 继续。
+- SIGHUP 仍是异步延迟重载原进程，不是新进程也不等于核心/订阅/缓存核对成功；后台 cron/sub/旧流量/核心停启仍不在此本轮 API fence 内，后台与核心停写屏障、CLI offline 模式及迁移预览/管理员缓存的跨进程一致性归属 B2。
+- 普通请求的既有 `requireDatabaseAdmin` 稳定 user ID 查询、订阅密文/短码和旧业务凭据保持原协议；未改 `service/user.go`、`service/subscription.go`、`service/setting.go`、模型、前端、app、CLI、cron、core、计费及既有 `database` suibak/schema/migration 文件。测试注入的 `loadTokensForDatabaseSwitch`/`importDatabaseFile` 为包内测试接缝，生产恒走真实实现，不读取请求/环境/运行时配置。
+
+## 十二、V6-B1 同进程授权一致性收口（多 router Token 代际与磁盘会话状态复验）
+
+### 1. 起点与红灯
+
+- 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `5b6c6b2178f5409babb128d42ff1d48e2ed6c200`；未合入任何 SHA，未改 database/service/web/CLI/订阅/其他模块/既有测试。
+- 红提交 `b6b2e69`（仅新增 `api/restore_identity_coherence_test.go`，在原实现上真实 HTTP 双库红灯）：
+  - `tmp/v6b1-evidence/red-coherence-dual.log`（SQLite+PG）与 `red-coherence-sqlite.log`：
+    1. 同一安装、同一 DB 下两个真实 router/handler 都通过真实 DB+`ReloadTokens` 验证旧 Token 200；Cookie 入口或 Token 入口任一切换后，未触发切换的旧 router 仍用旧缓存接受旧库独有 Token 200（`router2`/`router1` 失败）。
+    2. Token 刷新失败后 handler 再调用 abandon 发生第二次 session generation 推进写入：磁盘 generation 从 g 变 g+2，测试要求恰好 g+1 失败。
+    3. 磁盘同 authKey 不同 encKey、或磁盘 generation 已为 g+3（> g+1）时，`advancePanelSessionGenerationAfterSwitch` 仍返回成功并覆盖原文件（红灯）。
+- 现有 V6-B1 的刷新失败/旧 Cookie/迁移清理测试未修改；补丁后继续通过。
+
+### 2. 同进程多 router Token 授权代际（`api/auth_switch.go`、`api/apiV2Handler.go`）
+
+- 新增进程内共享原子 `panelTokenEpoch`（初始化 1）；每个 `APIv2Handler` 内存缓存带 `tokenEpoch` 字段并与 `tokens` 同受 `tokensMu` 保护。`findUsername` 在扫描本地缓存前校验 `tokenEpoch != 0 && tokenEpoch == currentPanelTokenEpoch()`，代际不匹配直接 401；普通请求只做一次原子读 + handler 自身 RLock 扫描，不读盘、不扫 DB，普通请求仍并行。没有全局强引用保存旧 handler。
+- 正常 `ReloadTokens` 与切换刷新复用同一套真实路径：`loadTokensSnapshot` 调用真实 `ApiService.LoadTokens()` + JSON 解码；`publishTokensAtEpoch(startEpoch, tokens)` 持锁发布，发布前校验当前进程 epoch 仍等于加载开始 epoch。迟到旧 `LoadTokens`（正常 ReloadTokens 或切换刷新在 epoch 改变后才完成）一律丢弃，不会发布成新代际。`loadTokensForDatabaseSwitch` 接缝签名保持，仅测试可模拟失败，生产仍走真实加载/解码/发布。
+- 正常 `ReloadTokens` 失败语义保留：`LoadTokens`/JSON 失败记录日志并返回，不替换当前缓存；同代际下旧行为仍是保留现有可用 Token，而旧 epoch 缓存因代际不匹配继续 401（测试 `TestV6BCoherenceNormalReloadTokensFailureKeepsCurrentCache`）。
+- 切换授权 hooks 改为单请求一次性状态（`databaseSwitchAuthHooksFor`）：
+  - `refresh`：仅首次调用生效；先推进一次进程 Token epoch，再清空入口 handler 缓存并真实重载切换后 DB 的 Token，再推进一次 session generation。Token 加载与 session 推进在同一过渡内分别尝试一次；任一失败清空入口 Token 缓存并返回第一错误，不进入成功态。
+  - `abandon`：若尚未 refresh（uncertain/unknown/committed 等）则推进一次 Token epoch、清空入口缓存并推进一次 session generation；若此前 refresh 失败则直接返回，绝不重试/追加第二次 session generation 写入去掩盖第一错误；若此前 refresh 成功而后续 Ensure/restart 失败，则只清空入口 Token 缓存用于隔离，不再写第二次 session generation。
+  - 结果：刷新失败场景磁盘 generation 恰好 g+1；session 写入失败场景磁盘原件保持不变且无第二次写。
+- 切换后行为：触发切换的 router 以新 epoch 发布目标库有效 Token；同进程其它旧 router 的缓存仍为旧 epoch，所有 Token 立即 401（旧库独有 Token 不再通过；目标 Token 在旧 router 上也不会被过时代际缓存偷偷接受，需显式 `ReloadTokens()`/重建 router 后才加载目标 Token）；重建 router 或新 handler 通过真实 `NewAPIv2Handler → ReloadTokens` 加载目标 Token。显式回滚/写前失败不推进 epoch/session，两个 router 的旧 Token、Cookie、generation 保持原状。
+- 实际 web 生命周期边界：生产 `web.Server.Start` 在 SIGHUP/重启时先 `Stop` 旧 HTTP server 再重建 router，不会长期同时服务两个监听器；测试中的多 router 用于验证旧 router 仍被调用/路由重建/迟到加载等窗口下的同进程一致性，不代表已有生产多监听事故。本设计仅覆盖同一进程内授权代际；跨进程/CLI/离线场景仍归 B2。
+
+### 3. 磁盘会话状态完整复验与 FIFO 非阻塞（`api/session_state.go`）
+
+- `advancePanelSessionGenerationAfterSwitch` 在内存先推进 generation（失败时旧 Cookie 也在内存失效）后，重新验证目录并读取完整磁盘状态：
+  - 解析并校验 `authKey` 与 `encKey` 字节均与缓存完全一致（不再只比 authKey）；
+  - 要求磁盘 `generation` 与缓存基线 g 完全一致；磁盘为 g+1 以外的值（含 > g+1）或任何 key/generation 不一致都返回错误；
+  - 所有验证都在写临时文件/rename 之前完成，失败时不覆盖、不回退、不 chmod 原文件，保留原件字节/权限/类型；调用方进入人工核实隔离。
+  - 测试 `TestV6BCoherenceSessionStateAdvanceRejectsDiskMismatch` 覆盖同 authKey 不同 encKey 与磁盘 generation=g+3：返回错误、原件字节/0600 不变、内存 generation 大于 g、旧 Cookie 401、磁盘仍为被篡改状态而非我们写入的 g+1。
+- 修复 `O_NOFOLLOW` 打开窗口阻塞风险：`readPanelSessionStateFile` 使用 `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` 打开，Lstat 后若路径被换成 FIFO，open 立即返回而非等待不存在的 writer，随后 `f.Stat()` 因非普通文件拒绝。测试通过 nil 生产接缝 `beforePanelSessionStateOpenForTestHook` 在 Lstat 与 open 间确定性替换成 FIFO，验证 advance 在限时内返回错误、FIFO 保持、内存 generation 前进；另测已存在 FIFO 的新加载失败关闭。
+- 刷新/session 写入失败测试：切换时先将状态文件 chmod 0644 使 advance 验证失败；响应为固定认证刷新失败提示，磁盘字节/0644/原 generation 均不变（无重试写/掩盖），内存代际前进、旧 Cookie 与两个 router 的旧 Token 均失效；`TestV6BSessionStateSecurityRememberMeAndFailClosed` 等既有普通重启 remember-me、权限/类型失败关闭用例继续通过；`settings.secret`/订阅密文未改。
+
+### 4. 复测证据与结果（umask 077、临时 SQLite、PG17 私有 Unix socket 禁 TCP）
+
+- 夹具副本 `tmp/dbadmin-v5-fixtures` 三份 SHA256 全部 OK（`tmp/v6b1-evidence/fixture-verify-coherence.log`）；PG 集群 `/tmp/sui-dbadmin-pg-SxJoDw` 仅私有 socket、`-h ''` 禁 TCP，运行后停止删除；未接触现场/2095/真实凭据/其他树/main。
+- 红：`tmp/v6b1-evidence/red-coherence-dual.log`（SQLite+PG 真实 HTTP，4 个测试组失败：Cookie/Token 两 router 旧 Token、刷新失败 g+2、两种磁盘状态错配）。
+- 绿：
+  - `tmp/v6b1-evidence/green-coherence-and-v6b-dual.log`：`SUI_TEST_PG_DSN=... go test ./api -run 'TestV6BCoherence|TestV6B' -count=1 -v`（umask 077）→ 全 PASS、0 FAIL、0 SKIP；双库真实 HTTP 覆盖 Cookie/Token 两 router 切换、旧/重建 router、刷新失败、明确回滚、迟到普通/切换 LoadTokens、FIFO、session 写失败、正常 ReloadTokens 失败语义，并复跑全部原 V6-B1 测试（无跳过）。
+  - `tmp/v6b1-evidence/full-api-coherence-fix.log`：`SUI_TEST_PG_DSN=... SUI_SCHEMA_FIXTURE_DIR=... go test ./api -count=1`（umask 077）→ ok 15.540s。
+  - `tmp/v6b1-evidence/full-api-coherence-fix-verbose.log`：同命令 `-v` → 顶层测试 **78 PASS / 0 FAIL / 0 SKIP**，PASS ok 13.949s。
+  - `tmp/v6b1-evidence/race-api-coherence-fix.log`：`SUI_TEST_PG_DSN=... go test -race ./api -run 'TestV6BCoherence|TestV6B|TestTokenLifecycle' -count=1`（umask 077）→ ok 39.897s。
+  - `go build ./api/... ./web/...`、`go vet ./api ./web`、`git diff --check` 全通过。
+- 提交：`b6b2e69` 红灯回归测试（新文件）；`7f71d79` 修复实现与补充回归测试；本文件为文档提交。原已有测试未修改，未改 database/service/web/CLI/订阅/其他模块/核心。
+
+### 5. 遗留边界（B2）
+
+- 仍不提供跨进程/离线互斥、CLI 恢复/导入与运行中面板一致性、切换意外崩溃窗口持久阻断、认证刷新失败跨进程持久隔离；进程内 `blocked`/Token epoch 不落盘。`advance` 持久化失败只保证当前进程内存代际前进与进程隔离，重启后仍可能需要人工核实（见第十一节）。
+- 原始 ImportDB 的 WAL/fallback/生命周期风险、后台 cron/订阅/旧流量/核心停启与 SIGHUP 异步重载未在本轮扩展；多 router 测试仅验证同进程授权代际，不代表生产存在多监听器问题。
