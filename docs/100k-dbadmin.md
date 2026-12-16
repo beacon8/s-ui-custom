@@ -733,3 +733,36 @@ npm run build   # vue-tsc + vite build passed
   - `race-v6b2b2.log`：`go test -race ./cmd . -run 'TestV6B2b2|TestCLIBackupRespectsInterprocessLock|TestCLIDBMigrateRespectsInterprocessLock|TestCLIRestoreWaitsWithoutHoldingLockThenRestores|TestV6B2a|TestRunAppBlocksPendingRestoreIntentBeforeInitDB' -count=1 -v`（双库+fixtures，umask 077）→ exit 0，**27 PASS / 0 FAIL / 0 SKIP**。
   - `vet.log`、`build.log`、`build-linux-amd64.log`、`build-linux-386.log`、`build-linux-file.log`、`diff-check.log`：`go vet ./cmd .`、`go build ./cmd/... .`、`GOOS=linux GOARCH=amd64|386 CGO_ENABLED=0 go build .` 均通过（两个静态 x86 ELF）、`git diff --check` 通过。
 - 边界：本轮仅覆盖上述 CLI 的维护锁内意图拒绝/`admin -fresh` 2/退出码与 healthcheck 锁外显式意图拒绝；healthcheck 预检→OpenDB 时间窗与真正只读路径仍待决；不改 `restore` 协议、运行/离线排他锁、HTTP/面板生命周期、后台 cron/订阅/计费/核心与旧流量、原始 ImportDB WAL/fallback；不实现清标记/解锁；未改变 admin/setting/uri 等内部原 DB 错误退出语义，仅对锁/意图守卫拒绝按任务要求非零/2；`uri` 公网查询在锁外进行但生产实现仍沿用原 `getPublicIP`，不宣称离线/隔离环境外网可用性。
+
+## 十七、B2b2 补验：uri/migrate/healthcheck 无参数命令的帮助与解析错误前置
+
+### 1. 起点、脚本核对与红灯
+
+- 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `1eacaf35527deb20735fff6a6e09842289b8e60d`；未合入任何 SHA，未推送/发布/改版本。只改 `cmd/cmd.go`、`cmd/operation_guard_cli_test.go`、新增 `cmd/operation_guard_help_test.go`、本文件；另按授权仅删除全仓无调用的 `cmd/admin.go:updateAdmin` 与 `cmd/setting.go:updateSetting` 外层死包装（保留 `updateAdminLocked`/`updateSettingLocked` 与默认更新再展示的同一维护锁岗位语义），未改其他旧测试、reset/restore 协议、database/service/API/安装器。
+- 已核对调用脚本：`install.sh`（`sui migrate`、`sui uri`）、`s-ui.sh`（`sui uri`）、`entrypoint.sh`（`./sui migrate`）、`Dockerfile` 与 `Dockerfile.frontend-artifact`（`CMD ["./sui", "healthcheck"]`）均不传任何参数；无兼容冲突，无需 ask。原规划证据 `backups/s-ui-custom-dbadmin-review-1eacaf3/independent-help.log` 保持原样，记有旧版 pending 安装 `uri -h`/`migrate -h`/`healthcheck -h` 均 rc=1 进入意图检查，空安装 `migrate -h` rc=0 并创建 `.s-ui-locks/.database-operation.lock`、PG 还走 InitDB。
+- 修复前先在临时 SQLite/私有 UTF8 PG17 Unix socket/随机回环/fake 监听环境下保留红灯（`tmp/v6b2b2-help-evidence/red-help.log`，umask 077；uri 使用测试子进程本地 `getPanelPublicIP` 桩，绝不请求公网）：
+  - 未决意图 SQLite：三个命令 `-h`/`--help`/未知旗标/多余位置参数全部被旧版忽略，进入意图守卫返回 rc=1，并创建 `.s-ui-locks`；健康检查还拨号 fake 回环并尝试打开 SQLite。
+  - 维护忙 SQLite：旧版 `uri`/`migrate` 遇到父进程维护锁返回 busy rc=1；`healthcheck -h` 等忽略参数，继续打开/读取 SQLite 并拨号 fake 监听（输出 listening 而非帮助）。
+  - 空 SQLite 安装：旧版 `uri -h`/`migrate -h`/`healthcheck -h` 及解析错误也执行命令，创建 `.s-ui-locks` 与 `s-ui.db`/`-wal`/`-shm`；`migrate -h` 在空安装 rc=0 而不显示帮助。
+  - 空/未决 PG：旧版 `migrate -h` 等忽略参数仍走维护锁并访问/初始化数据库（PG 空库产生 public 表，未决 PG 同样进入守卫/锁检查而非帮助）。
+  - 红灯结果为 5 个顶层测试失败、60 个子测试失败；旧证据未删改。
+
+### 2. 无业务旗标 FlagSet 前置参数处理（`cmd/cmd.go`）
+
+- 在 `ParseCmd` 的 `uri`、`migrate`、`healthcheck` 分支实际执行函数前调用 `parseNoFlagCommand(name, usage, os.Args[2:])`：
+  - 使用标准 `flag.NewFlagSet(name, flag.ContinueOnError)`、无任何业务旗标，丢弃 FlagSet 自身错误/用法输出，使任意附加旗标或位置参数内容不会回显。
+  - `-h`/`--help`（`flag.ErrHelp`）：向 stderr 输出固定可辨认用法 `Usage: s-ui uri` / `Usage: s-ui migrate` / `Usage: s-ui healthcheck` 及一行说明，返回成功退出 0；不取维护锁、不检查意图/配置、不初始化或读取数据库、不拨号、不查公网 IP。
+  - 未知旗标、多余位置参数（含 `--` 后的位置参数）：输出固定 `s-ui <name>: invalid arguments` 加同一用法，退出 2；不输出原始参数/旗标内容（测试用敏感哨兵值断言不回显）；不取锁、不检查意图、不碰 DB/网络。
+  - 无参数：FlagSet 解析成功且 `NArg()==0`，继续执行原函数，行为完全不变（既有正常 uri/migrate/healthcheck、healthcheck 锁外意图拒绝及维护锁并存语义保留）。
+- 仅针对这三个无参数命令；其他命令原有参数解析路径未改。`updateAdmin`/`updateSetting` 外层死包装删除后默认 `admin`/`setting` 仍经 `updateAndShowAdmin`/`updateAndShowSetting` 单锁回调覆盖更新再展示，`admin -reset` 仍在确认后才拿锁。
+
+### 3. 测试与证据（umask 077、临时 SQLite、私有 PG17 Unix socket 禁 TCP）
+
+- 资源：临时 SQLite、私有 PG17 集群 `/tmp/sui-dbadmin-pg-*` 以 `LC_ALL=C initdb -E UTF8 -U postgres` + `-h ''`/`listen_addresses=''` 仅私有 Unix socket、无 TCP，随机回环 fake 监听与测试子进程本地公网 IP 桩；运行后 PG 集群已停止删除；未接触现场/2095/真实凭据/其他工作树/main。
+- 新增 `cmd/operation_guard_help_test.go` 覆盖：三个命令的 `-h`/`--help` 与未知旗标/多余位置参数，在未决意图、父进程持维护锁、空 SQLite、空 PG、未决 PG 下，均不创建 `.s-ui-locks`/SQLite 文件、不改 SQLite 字节、不建 PG public 表、不拨号 fake 回环、不回显敏感参数；`cmd/operation_guard_cli_test.go` 测试子进程仅在测试环境变量下使用本地公网 IP 桩（生产 `getPanelPublicIP` 仍为 `getPublicIP`，不读环境）。
+- 绿灯日志（`tmp/v6b2b2-help-evidence/`）：
+  - `green-v6b2b2-help-dual.log`：`SUI_TEST_PG_DSN=... go test ./cmd -run '^TestV6B2b2' -count=1 -v`（umask 077）→ 19 个顶层 PASS / 0 FAIL / 0 SKIP，同时回归原有 14 项 B2b2 操作守卫/健康检查/维护锁测试。
+  - `race-v6b2b2-help.log`：`go test -race ./cmd -run '^TestV6B2b2' -count=1 -v`（双库，umask 077）→ 19 PASS / 0 FAIL / 0 SKIP。
+  - `green-existing-cli-smoke.log`：既有 `TestFreshStatusExitCodes`、`TestBackupDbErrorsAndSuccess`、`TestCLIBackupRespectsInterprocessLock`、`TestCLIDBMigrateRespectsInterprocessLock`、`TestCLIRestoreWaitsWithoutHoldingLockThenRestores`、`TestDBMigrateCLIPreflightConfirmAndReplay`、`TestDBMigrateCLICrossProcessState` → 7 PASS / 0 FAIL。
+  - `vet.log`、`build.log`、`build-linux-amd64.log`、`build-linux-386.log`、`diff-check.log`：`go vet ./cmd .`、`go build ./cmd/... .`、Linux amd64/386 静态构建、`git diff --check` 均通过。
+- 边界：本轮仅修正 `uri`/`migrate`/`healthcheck` 帮助与参数错误前置；不改变无参数运行路径、healthcheck 前轮已有“意图检查→OpenDB 时间窗待决只读”边界、维护锁/离线锁协议、restore、HTTP/后台/核心/ImportDB；未新增清标记/解锁/绕过开关；未复跑全仓矩阵。
