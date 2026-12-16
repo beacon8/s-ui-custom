@@ -71,10 +71,12 @@ func (a *APIv2Handler) postHandler(c *gin.Context) {
 	case "subConvert":
 		a.ApiService.SubConvert(c)
 	case "importdb":
+		setDatabaseSwitchAuthHooks(c, a.databaseSwitchAuthHooks())
 		a.ApiService.ImportDb(c)
 	case "restorePreview":
 		a.ApiService.RestorePreview(c)
 	case "restoreConfirm":
+		setDatabaseSwitchAuthHooks(c, a.databaseSwitchAuthHooks())
 		a.ApiService.RestoreConfirm(c)
 	case "databaseBackupNow":
 		a.ApiService.BackupNow(c)
