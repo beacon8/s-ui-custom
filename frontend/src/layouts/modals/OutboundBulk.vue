@@ -6,6 +6,12 @@
     @cancel="closeModal"
   >
     <div style="max-height: 70vh; overflow-y: auto;">
+      <div
+        v-if="errorMessage"
+        class="outbound-batch-error"
+      >
+        {{ errorMessage }}
+      </div>
       <a-form
         v-if="outbounds.length == 0"
         layout="vertical"
@@ -115,9 +121,16 @@
 <script lang="ts">
 import HttpUtils from '@/plugins/httputil'
 import RandomUtil from '@/plugins/randomUtil';
+import { push } from 'notivue'
 import { createOutbound, Outbound } from '@/types/outbounds'
-import outboundApi from '@/outbounds/api'
-import { saveOutbound } from '@/outbounds/save'
+import {
+  OUTBOUND_BATCH_MAX,
+  buildOutboundBatchRequest,
+  createOutboundBatch,
+  createOutboundBatchGuard,
+  parseOutboundBatchError,
+  type OutboundBatchErrorDetail,
+} from '@/outbounds/batch'
 
 export default {
   props: {
@@ -131,6 +144,10 @@ export default {
       outbounds: <Outbound[]>[],
       outChecks: <number[]>[],
       addUrlTest: false,
+      errorMessage: '',
+      applyState: '',
+      batchEpoch: 0,
+      batchGuard: createOutboundBatchGuard(),
     }
   },
   watch: {
@@ -142,70 +159,142 @@ export default {
   },
   methods: {
     resetData() {
+      // Invalidate any in-flight linkCheck/saveChanges so a late response and
+      // its finally cannot touch the reopened modal. The idempotency key is
+      // kept per request payload so retrying the same batch stays idempotent.
+      this.batchEpoch += 1
       this.outbounds = []
       this.outChecks = []
       this.link = ""
       this.addUrlTest = false
       this.loading = false
+      this.errorMessage = ''
+      this.applyState = ''
     },
     closeModal() {
       this.resetData()
       this.$emit('close')
     },
     async linkCheck() {
+      const epoch = ++this.batchEpoch
       this.loading = true
       this.outbounds = []
+      this.outChecks = []
+      this.errorMessage = ''
+      this.applyState = ''
       try {
         const msg = await HttpUtils.post<Outbound[]>('api/subConvert', { link: this.link })
+        if (epoch !== this.batchEpoch) return
         if (msg.success && msg.obj?.length > 0) {
           const incoming = msg.obj.map((o: Outbound) => createOutbound(o.type, o))
-          // Ask the server which candidate tags already exist (outbound or
-          // endpoint) instead of trusting a partial global store.
-          const existing = new Set<string>()
-          const candidateTags = Array.from(new Set(incoming.map(o => o.tag).filter(Boolean))).slice(0, 100)
-          if (candidateTags.length > 0) {
-            const checked = await outboundApi.options({ kind: 'all', tags: candidateTags, limit: candidateTags.length })
-            if (checked.success && checked.obj) {
-              for (const row of checked.obj.items ?? []) if (row?.tag) existing.add(row.tag)
-            }
-          }
-          const added = new Set<string>()
-          incoming.forEach((o: Outbound, index: number) => {
-            if (existing.has(o.tag) || added.has(o.tag)) o.tag = o.tag + "-" + (index + 1)
-            added.add(o.tag)
-            this.outbounds.push(o)
-            this.outChecks.push(0)
-          })
+          const next = [...incoming]
           if (this.addUrlTest) {
-            const urlTestTsg = "urltest-" + RandomUtil.randomSeq(3)
-            this.outbounds.push(createOutbound("urltest", {
-              tag: urlTestTsg,
-              outbounds: this.outbounds.map((o: Outbound) => o.tag),
+            const urlTestTag = "urltest-" + RandomUtil.randomSeq(3)
+            next.push(createOutbound("urltest", {
+              tag: urlTestTag,
+              outbounds: incoming.map((o: Outbound) => o.tag),
               interrupt_exist_connections: false,
               interval: "30s"
             }))
           }
+          this.outbounds = next
+          this.outChecks = next.map(() => 0)
+          if (next.length > OUTBOUND_BATCH_MAX) {
+            this.errorMessage = this.$t('outboundBatch.limitExceeded', { max: OUTBOUND_BATCH_MAX })
+            push.error({ title: this.$t('failed'), message: this.errorMessage })
+          }
         }
       } finally {
-        this.loading = false
+        if (epoch === this.batchEpoch) this.loading = false
       }
     },
+    showBatchFailure(detail: OutboundBatchErrorDetail) {
+      const count = this.outbounds.length
+      if (detail.saved) {
+        // The rows were committed; only the post-commit apply/status step failed.
+        this.outChecks = this.outbounds.map(() => 1)
+        this.applyState = this.$t('outboundBatch.applyFailed', { count })
+        this.errorMessage = this.applyState
+        push.error({ title: this.$t('failed'), message: this.applyState })
+        return
+      }
+      const conflicts = new Set<number>()
+      const lines: string[] = []
+      for (const issue of detail.issues) {
+        if (typeof issue.index === 'number' && issue.index >= 0 && issue.index < count) {
+          conflicts.add(issue.index)
+        }
+        if (lines.length < 5) {
+          const reason = issue.message || detail.code || this.$t('failed')
+          lines.push(typeof issue.index === 'number'
+            ? this.$t('outboundBatch.issueLine', { index: issue.index + 1, reason })
+            : reason)
+        }
+      }
+      this.outChecks = this.outbounds.map((_, index) => conflicts.has(index) ? 2 : 0)
+      if (detail.code === 'COMMIT_UNCERTAIN') {
+        this.errorMessage = this.$t('outboundBatch.uncertain')
+      } else if (lines.length > 0) {
+        this.errorMessage = lines.join('; ') + (detail.issueCount > lines.length ? ' ...' : '')
+      } else {
+        this.errorMessage = detail.message
+      }
+      push.error({ title: this.$t('failed'), message: this.errorMessage })
+    },
     async saveChanges() {
-      if (!this.$props.visible) return
-      // Duplicate tags and stale references are rejected by the server Save;
-      // do not pre-approve rows from the incomplete global store.
+      if (!this.$props.visible || this.loading) return
+      if (this.outbounds.length === 0) return
+      if (this.outbounds.length > OUTBOUND_BATCH_MAX) {
+        this.errorMessage = this.$t('outboundBatch.limitExceeded', { max: OUTBOUND_BATCH_MAX })
+        push.error({ title: this.$t('failed'), message: this.errorMessage })
+        return
+      }
+      const epoch = ++this.batchEpoch
+      this.errorMessage = ''
+      this.applyState = ''
       this.loading = true
+      const request = buildOutboundBatchRequest(this.outbounds)
+      const key = this.batchGuard.keyFor(request)
+      this.outChecks = this.outbounds.map(() => 3)
       try {
-        for (let index = 0; index < this.outbounds.length; index++) {
-          const o = this.outbounds[index]
-          this.outChecks[index] = 3
-          const success = await saveOutbound("new", o)
-          this.outChecks[index] = success ? 1 : 2
+        const msg = await createOutboundBatch(request, key)
+        if (epoch !== this.batchEpoch) return
+        if (!msg.success || !msg.obj) {
+          this.showBatchFailure(parseOutboundBatchError(msg))
+          return
+        }
+        const result = msg.obj
+        if (result.saved !== true) {
+          this.outChecks = this.outbounds.map(() => 0)
+          this.errorMessage = this.$t('outboundBatch.uncertain')
+          push.error({ title: this.$t('failed'), message: this.errorMessage })
+          return
+        }
+        this.outChecks = this.outbounds.map(() => 1)
+        const count = Number(result.count) || this.outbounds.length
+        if (result.applied === true || result.core?.status === 'applied') {
+          push.success({ title: this.$t('success'), message: this.$t('outboundBatch.saved', { count }) })
+        } else {
+          this.applyState = this.$t('outboundBatch.savedPending', { count })
+          push.success({ title: this.$t('success'), message: this.applyState })
         }
       } finally {
-        this.loading = false
+        if (epoch === this.batchEpoch) this.loading = false
       }
     }
   },
 }
 </script>
+
+<style scoped>
+.outbound-batch-error {
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-radius: 4px;
+  background: #fff2f0;
+  border: 1px solid #ffccc7;
+  color: #cf1322;
+  font-size: 12px;
+  word-break: break-word;
+}
+</style>
