@@ -33,6 +33,13 @@ func runApp() {
 	}
 	defer runtimeRelease()
 
+	// A crash between a CLI restore commit and session-generation/finalization
+	// leaves a durable restore intent. Fail closed before app.Init/InitDB (or
+	// any listener) so the operator verifies through the managed procedure.
+	if err := service.CheckPendingRestoreIntent(); err != nil {
+		log.Fatal(err)
+	}
+
 	application := newRuntimeApp()
 	if err := application.Init(); err != nil {
 		log.Fatal(err)
