@@ -1147,3 +1147,76 @@ func RetryCoreApply() (CoreApplyResult, error)
 - 最终定向双库 `-race -count=1 -v`：`tmp/05-apply/round22_target_race_dual.log`（58 顶层 PASS、87 子测试 PASS、1 helper 顶层 SKIP、0 FAIL、0 DATA RACE；覆盖全部 `TestCoreApplyRegistration*`（含 PG 锁/状态写/recorder 正证据/读错/NULL/坏 JSON/最后 SQL）、全部 `TestImport*`、既有单客/批量/版本/计划控制及凭据 BLOB 测试）。
 - 检查：`round22_build.log`、`round22_vet.log`、`round22_gofmt.txt`、`round22_diff_check.txt` 通过；SQLite 077 临时 WAL/默认持久性，PG17 UTF8 私有 077 Unix socket 禁用 TCP，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`，用后停止。无现场/2095/真实凭据/公网/完整面板/其他树/新增智能体/版本/main/推送发布。
 - **边界**：只做定向测试，不跑整包/容量/5万/10万/真实面板/外网；SQLite 仅语义回归，PG 锁/记录证据来自私有 PG17；PG advisory lock 故障按登记读/写错误统一固定安全文案，底层错误仅经 Unwrap 保留；其他模块/直接非登记调用者仍保持原文语义；跨写者 API/Import 联合、手工 auth_user/其他协议与最终规模仍不在本轮验证范围，不能据此宣称可发布。
+
+---
+
+# 第十二轮收口：受管路由绑定关系完整性防御与缺失行证据
+
+## 起点、写区与提交
+
+- 起点：`458ee0b431958ede3fe829173b8cc71439275dc1`（干净，不合并；原 SHA 冻结供 integration）。
+- 分项提交：
+  - `bf443a31e7e424afae79a243be46982396c062ec` `test(core-apply): cover incomplete managed route relations and literal tags`
+  - `f14f7c3c60a36a104bf6911f9631bc78967bae98` `fix(core-apply): fail closed on incomplete managed route bindings`
+  - 本文件所在文档提交。
+- 生产写区严格为 `service/egress_bindings.go` 的 `loadBindingRules`/`injectManagedRouteRules` 相关最小逻辑（`stripManagedRouteRules` 通过共同读取链自然获得分类）；新增 `service/core_apply_route_incomplete_test.go` 与本文档；未改其他生产文件、helper、SQL 文本/次数、锁序、事务、重试、路由优先级、API、Import 或原断言。
+
+## 实际表关系、现有防线与缺失行成因核查
+
+- **DELETE/INSERT 防线（更正：不等于阻断所有 UPDATE 造孤儿，见下一节）**：核对 `database/data_migration.go:143-146,164-167` 及两库实际 schema：
+  - SQLite 建表本身无 FK 约束且 `PRAGMA foreign_keys=0`，但迁移创建了 `trg_client_egress_bindings_client_insert`/`trg_client_egress_bindings_outbound_insert` 阻止插入缺 client/outbound 的绑定，并创建 `trg_clients_delete_client_egress_bindings`/`trg_outbounds_delete_client_egress_bindings` 在删除客户/出站时级联删除绑定。
+  - PG 创建 `fk_client_egress_bindings_client`/`fk_client_egress_bindings_outbound` 两个 `ON DELETE CASCADE` 外键，无触发器。
+- **实证**：隔离测试库中对停核真实受管 VLESS + Bob 环境先验证正常冷启：受管 A/B 走自有 mock marker 出口，Bob 走合法默认 echo；随后直接 DB 删除某个权威绑定所指向的 outbound 行（未执行正常 API、未删除绑定行）：SQLite/PG 均自动级联删除该绑定（`bindingCount=0`），直接再插入同 client_id/outbound_id 的孤儿绑定均被触发器/FK 拒绝（`orphanInsertRejected=true`）；精确数据库/绑定/identity/出站快照前后一致，恢复原出站行与绑定后快照完全还原且冷启 A/B/Bob 回路线路正常。因此该 DELETE/INSERT 路径无法保留孤儿绑定；但这只证明删除父行级联与插入拒绝，不能推出 UPDATE 重新指向无法制造孤儿——下一节实测 SQLite UPDATE 可制造孤儿。本轮未禁用触发器/外键/强删绑定，不把该路由损坏状态伪称正常 API 可造，也不以任意拨号失败宣称保护；初始错误夹具尝试日志保留在 `round23_red_route_incomplete_initial_fixture.log`。
+
+## 实证缺陷与最小修复
+
+- **实际可造缺陷**：数据库并不阻止 client.name / outbound.tag 被直接改为空串（正常 API 有业务校验，但损坏/历史数据可在不破坏关系约束下存在空字段）。原 `loadBindingRules` 用 `INNER JOIN` 取行，`injectManagedRouteRules` 在生成循环中对 `row.ClientName == "" || row.OutboundTag == ""` 静默 `continue`：该绑定仍被权威表保留却丢失生成规则，客户可能落回默认出口；`stripManagedRouteRules` 也把空字段绑定当作正常规则集合参与校验，ConfigService.Save 的 config edit 分支可在不拒绝的情况下成功。
+- **修复**：
+  - `loadBindingRules` 保持单次按 `client_id ASC` 的有序读取与相同投影，改为 `LEFT JOIN clients/outbounds`，用 `sql.NullString` 接收可能缺失的 name/tag，保留每一条权威绑定；逐行校验两侧 join 结果存在且 name/tag 非空（`String == ""`，不 `TrimSpace`，带空白字面标签合法），任何缺失/空字段整批返回固定安全内容错误 `managed route bindings reference incomplete client or outbound data`（不包含 tag/名称/JSON/SQL/凭据）。真实查询错误包裹 `newStorageReadError(err)` 继续 05 存储错误链；关系/内容错误不冒充存储读错误。
+  - `injectManagedRouteRules` 去掉对 `INNER JOIN`/空字段的静默跳过与二次 `newStorageReadError` 包装，直接传播 `loadBindingRules` 的分类结果；空字段/关系异常整次生成安全失败，不猜出口、不修库、不改默认、不禁用客户，也不丢手工规则。`stripManagedRouteRules` 经同一错误链在写入前整笔失败；既有手工规则/顺序/空白字面标签保留语义不变。
+- **双库验证**：`empty-client-name`、`empty-outbound-tag` 在 SQLite/PG 使 inject/strip 均安全拒绝且 `storageRead=false`、错误无 tag/哨兵/SQL/JSON、绑定数不变；`valid-whitespace-literal-and-adjacent-manual-rules` 验证 `" exit-pad "` 字面 outbound 原样生成、前后相邻手工规则与顺序保留、strip 后移除受管规则且保留手工/顶层配置；`query-failure-stays-storage-read-error` 验证 `client_egress_bindings` 读取故障在 inject 与 strip 中均为 `storageReadError` 且 `errors.Is` 可追溯；`config-save-incomplete-binding-keeps-manual-rules` 验证真实 config edit 在空 tag 绑定存在时整笔拒绝、已存手工规则与绑定不变；`missing-relations-blocked-by-production-constraints` 双库验证缺 outbound/client 删除级联与孤儿插入拒绝。
+
+## 验证日志与环境边界
+
+- 红灯：`tmp/05-apply/round23_red_route_incomplete.log`（修复前 empty-client-name/empty-outbound-tag 的 inject 与 strip 均成功返回、strip 查询故障未标 storage、ConfigService.Save config edit 成功；DB 防线子项与空白字面控制通过）；初始夹具尝试日志 `round23_red_route_incomplete_initial_fixture.log` 保留。
+- 中间绿：`tmp/05-apply/round23_green_route_incomplete.log`（2 顶层/8 子测试 PASS）。
+- 最终定向双库 `-race -count=1 -v`：`tmp/05-apply/round23_target_race_dual.log`（17 顶层 PASS、38 子测试 PASS、0 FAIL、0 DATA RACE；覆盖新增双库关系/空字段/字面/查询故障/config save 测试、`TestCoreApplyRegistrationConfigReadFaultsBothBackends`、`TestBinding*`、`TestConfigSave*`、`TestClientRouteDomainExactManagedRuleStripDualBackend`、`TestClientRouteDomainExactTagCompiledDataPlanePG`、`TestClientRouteDomainRouteValidationGuardsDualBackend`、真实冷启接缝 `TestCoreApplyRouteGuardStoppedMaintenanceRenameDeleteRecreate`、`TestImportBindings*`/`TestImportBindingConflictRollsBackWholeTransaction`/`TestImportRejectedWhenImplicitDefaultWouldBeBound`、`TestCoreApplyImport*`）。
+- 检查：`round23_build.log`、`round23_vet.log`、`round23_gofmt.txt`、`round23_diff_check.txt` 通过；SQLite 077 临时 WAL/默认持久性，PG17 UTF8 私有 077 Unix socket 禁用 TCP，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`，用后停止。未触碰现场/2095/公网/凭据/面板/VM/其他树/新增智能体/版本/main/推送发布。
+- **边界**：仅定向测试，不跑整包/容量/5万/10万；SQLite 仅语义回归，PG/触发器证据来自私有 PG17；上轮仅验证 DELETE/INSERT 防线，UPDATE 重新指向可造孤儿的问题由下一节纠正；正常 API 不可制造该损坏状态，空字段损坏/历史数据路径已安全失败；不宣称其他数据库损坏/跨写者/最终规模可发布。
+
+
+---
+
+# 第十三轮收口：UPDATE 造孤儿实证、正式真启回归与 loadBindingRules 单投影
+
+## 起点、提交与写区
+
+- 起点：`fdf4472cf06737b5738143868ac3277914aeced9`（干净，不合并）。
+- 分项提交：
+  - `55919e02a063ecebdca796a35f0e24214bfbb4f3` `test(core-apply): add real null/empty and missing-side route binding regressions`
+  - `41ddc73136b7bc0eb85e84a37b82eff0d05bee5d` `refactor(core-apply): project managed binding rules in one slice`
+  - 本文件所在文档提交。
+- 生产仅改 `service/egress_bindings.go` `loadBindingRules` 单投影最小优化（`injectManagedRouteRules`/`stripManagedRouteRules` 沿同一错误链）；测试仅改 `service/core_apply_route_incomplete_test.go`；未改 database/其他生产文件/helper/原断言；归档夹具仅在 ignored `tmp/`，不提交。
+
+## UPDATE 重新指向造孤儿的旧/新候选实测（安全红绿）
+
+- 在 ignored `tmp/05-apply/round24-archive/` 用 `git archive` 精确旧 `458ee0b431958ede3fe829173b8cc71439275dc1` 与候选 `fdf4472cf06737b5738143868ac3277914aeced9`，两侧复制同一私有最小测试差异 `private_test.go`（保留 `private-test.patch`、`bases.txt`，不提交），真实 SQLite `routeGuardSetup` 停核，将已有客户 A 权威绑定的 `outbound_id` 直接 SQL `UPDATE` 到确证不存在的正 ID（不改客户、原出口及路由，不删绑定行）：
+  - **旧 458ee0b 红证（`round24_archive_old.log`）**：`UPDATE` `RowsAffected=1`、绑定仍为受损行、客户/原出站/绑定数/identity 均未改；真实 `GetConfig` 与 `StartCore` 均成功、核心运行并创建新 Box；真实数据面探针客户 A 返回合法默认 echo `DIRECT-ECHO`（应为自有 `EXIT-RG-A`），客户 B 仍 `EXIT-RG-B`、Bob 仍 `DIRECT-ECHO`；版本状态 `4/4/0` 未推进；原地恢复绑定后 A=`EXIT-RG-A`、B=`EXIT-RG-B`、Bob=`DIRECT-ECHO` 恢复。补测 `UPDATE binding.client_id` 到确证不存在正 ID 同样被旧候选接受并让客户 A 实测 `DIRECT-ECHO`。
+  - **候选 fdf4472 绿证（`round24_archive_new.log`）**：相同 SQLite `UPDATE` 造成同样受损绑定后，真实 `GetConfig`、`StartCore` 均以固定安全内容错误拒绝（`storageRead=false`、`fixedContent=true`、无 sentinel/SQL/JSON/URI），不运行、无新 Box、无水位/状态推进、`GetConfig/StartCore` 后受损绑定与数据库/identity 原样保留；原地恢复原 `outbound_id` 后 exact 快照还原且真实冷启 A/B/Bob 标记全部正确；缺客户 `UPDATE client_id` 同样拒绝并安全返回。
+  - **PG17**：两侧实测 `UPDATE client_egress_bindings SET outbound_id/client_id` 到不存在正 ID 均被现有 `ON DELETE CASCADE` 外键拒绝（`outboundUpdateRejected=true`、`clientUpdateRejected=true`、绑定未变）。
+  - 结论纠正：第 12 轮“不能产生孤儿”仅适用于 DELETE 级联/INSERT 触发器，不适用于 SQLite UPDATE 重新指向（FK 关闭且触发器不覆盖 UPDATE）；该损坏是直接 SQL 故障注入，不能宣称正常 API 可制造；候选左连接+空/NULL 校验已安全失败，不依赖未来数据库 UPDATE 约束修复。
+
+## 正式永久回归、安全日志与 loadBindingRules 单投影
+
+- **真实 NULL/空字段 GetConfig/StartCore 回归**：`TestCoreApplyRouteIncompleteNullAndEmptyFieldsRealStartBothBackends` 双库复用真实受管 VLESS A/B + Bob 停核夹具，分别将客户 A 名或绑定出站 tag 直接改为 `NULL`/空串，真实 `GetConfig` 与 `StartCore` 均固定安全内容错误拒绝（`storageRead=false`、无原始名称/UUID/tag/SQL/JSON 泄露），核心不运行/无新 Box/无虚假 applied/版本状态与配置/绑定/身份/审计快照均不变；原地恢复原值后 exact 快照还原并真实冷启复核 A/B/Bob 出口标记。
+- **历史表左右缺失夹具**：`TestManagedRouteBindingHistoricalFixtureMissingSides` 在独立私有 SQLite 历史最小表（无触发器/FK，不删除/禁用生产约束）验证 `missing-right-outbound`（binding 指向不存在 outbound）与 `missing-left-client`（binding 指向不存在 client）使 `loadBindingRules`/`injectManagedRouteRules`/`stripManagedRouteRules` 全部固定安全内容失败且非 `storageReadError`、无 tag/name/SQL/JSON 泄露；合法按 client_id 排序与空白字面 tag 保留通过。
+- **PG FK UPDATE 正式对照**：`missing-relations-delete-insert-blocked` 中 PG 额外断言 `binding.outbound_id`/`client_id` UPDATE 到不存在正 ID 被 FK 拒绝且绑定不变；日志明确 `pgFkChecked` 与 `pgFkUpdateRejected`，SQLite 不伪报 PG 检查。
+- **注释与安全错误输出纠正**：将第 12 轮过宽注释/日志改为仅声明 DELETE/INSERT 防线并指出 SQLite UPDATE 漏洞已归档复验；新文件所有 `t.Fatal(err)` 原错误回显改为 `routeIncompleteFatal(stage, err)` 安全阶段/分类摘要（仅错误长度/storageRead/字段布尔，不打印原 SQL/错误/凭据/JSON）；已有测试其余失败输出已审计为布尔/计数/安全 marker。
+- **loadBindingRules 单投影**：核查全部调用（injectManagedRouteRules、stripManagedRouteRules、validateBindingsAgainstManualRules、ensureNoBoundImplicitDefault、bindingPairSet）只使用 name/tag，未使用绑定 ID；移除 `managedBindingRule` 的 `ClientId`/`OutboundId` 及 `scanned` 第二份全量切片，改为单次有序 `LEFT JOIN` 直接 `COALESCE(clients.name,'') AS client_name, COALESCE(outbounds.tag,'') AS outbound_tag` Scan 到 `[]managedBindingRule`（按 `client_id ASC`），空/NULL 都变成空串后归属内容拒绝（不 TrimSpace、空白字面合法、不让 NULL 成为存储错误）；真实查询错误仍包 `newStorageReadError(err)` 保留 05 存储错误链；不扩大修改其他 helper。
+
+## 验证日志、环境与边界
+
+- 归档红/绿：`tmp/05-apply/round24_archive_old.log`（旧 SQLite orphan UPDATE 实走默认出口 `DIRECT-ECHO` 红、PG/FK 子项通过）、`tmp/05-apply/round24_archive_new.log`（候选拒绝/恢复与 PG FK 全绿）；可复验 `tmp/05-apply/round24-archive/{private_test.go,private-test.patch,bases.txt,old,new}` 仅 ignored 不提交。
+- 正式测试：`tmp/05-apply/round24_formal_preopt.log`（优化前新增正式回归通过）、`tmp/05-apply/round24_green_route_bindings.log`（优化后 4 顶层/13 子测试 PASS）；最终定向双库 `-race -count=1 -v`：`tmp/05-apply/round24_target_race_dual.log`（53 顶层 PASS、91 子测试 PASS、1 helper 顶层 SKIP、0 FAIL、0 DATA RACE；覆盖新增 NULL/空字段真启、历史表左右缺失、DELETE/INSERT 防线、PG FK UPDATE、字面/手工规则/查询故障/config save、现有登记读取故障、绑定/字面路线、真实冷启接缝及全部 `TestImport*`/`TestCoreApplyImport*`）。
+- 检查：`round24_build.log`、`round24_vet.log`、`round24_gofmt.txt`、`round24_diff_check.txt` 通过；SQLite 私有 077 临时 WAL/默认持久性，PG17 UTF8 私有 077 Unix socket 禁 TCP，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`，用后停止。无现场/2095/真实凭据/公网/面板/VM/其他树/其他智能体/版本/main/推送发布。
+- **边界**：仅新旧归档定点与相关定向测试，不跑整包/容量/5万/10万；SQLite 仅语义回归，PG/触发器/外键证据来自私有 PG17；UPDATE 孤儿为直接 SQL 故障注入，正常 API 不可制造；第 12 轮过宽结论已修正；数据库 constraints 未来修复不在本树；跨写者/其他损坏/最终规模仍不宣称可发布。

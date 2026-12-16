@@ -16,8 +16,6 @@ import (
 const OutboundAddressReasonBinding = "binding"
 
 type managedBindingRule struct {
-	ClientId    uint
-	OutboundId  uint
 	ClientName  string
 	OutboundTag string
 }
@@ -529,12 +527,20 @@ func CreateImportBindings(tx *gorm.DB, clients []*model.Client, outbounds []*mod
 func loadBindingRules(db *gorm.DB) ([]managedBindingRule, error) {
 	var rows []managedBindingRule
 	err := db.Table("client_egress_bindings").
-		Select("client_egress_bindings.client_id, client_egress_bindings.outbound_id, clients.name AS client_name, outbounds.tag AS outbound_tag").
-		Joins("JOIN clients ON clients.id = client_egress_bindings.client_id").
-		Joins("JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
+		Select("COALESCE(clients.name, '') AS client_name, COALESCE(outbounds.tag, '') AS outbound_tag").
+		Joins("LEFT JOIN clients ON clients.id = client_egress_bindings.client_id").
+		Joins("LEFT JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
 		Order("client_egress_bindings.client_id ASC").
 		Scan(&rows).Error
-	return rows, err
+	if err != nil {
+		return nil, newStorageReadError(err)
+	}
+	for _, row := range rows {
+		if row.ClientName == "" || row.OutboundTag == "" {
+			return nil, common.NewError("managed route bindings reference incomplete client or outbound data")
+		}
+	}
+	return rows, nil
 }
 
 // exactManagedRulePair returns the single auth_user/outbound pair only when
@@ -612,7 +618,7 @@ func bindingPairSet(rows []managedBindingRule) [][2]string {
 func injectManagedRouteRules(db *gorm.DB, routeRaw json.RawMessage) (json.RawMessage, error) {
 	rows, err := loadBindingRules(db)
 	if err != nil {
-		return nil, newStorageReadError(err)
+		return nil, err
 	}
 	route := map[string]json.RawMessage{}
 	if len(bytes.TrimSpace(routeRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(routeRaw), []byte("null")) {
@@ -659,9 +665,6 @@ func injectManagedRouteRules(db *gorm.DB, routeRaw json.RawMessage) (json.RawMes
 		merged := make([]json.RawMessage, 0, len(filtered)+len(rows))
 		merged = append(merged, filtered[:insertAt]...)
 		for _, row := range rows {
-			if row.ClientName == "" || row.OutboundTag == "" {
-				continue
-			}
 			encoded, err := json.Marshal(map[string]any{
 				"auth_user": []string{row.ClientName},
 				"action":    "route",
