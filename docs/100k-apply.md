@@ -580,3 +580,63 @@ func RetryCoreApply() (CoreApplyResult, error)
 
 - **上界**：guard 共享后压缩临时分配不再随 oldTag 数 × upsert/restart ID 数平方增长；仍随输入不同 oldTag 数、ID 数、版本桶数线性，持久化状态上界沿用轮次八“不同原子意图数/版本桶”结论。旧布局 part 在“全部配对 upsert/restart 已前移到新版本”时会在旧版本 part 保留一份共享 guard 的完整真实 ID 列表用于阻止误升级删除，这是原旧版本意图的线性留存而非每 tag 复制，且被前缀覆盖时整段过滤。
 - **未测/未改**：未做大规模真实 100k 并发/P99 压测（基准仅小样 8/32/64 档有界测量）；非 VLESS 协议、06B/09/API、真实 UDP 与全仓集成不变；未改持久化 schema/DTO/依赖；未验证旧 state 文件跨操作系统二进制迁移，只按同 schema JSON 重启重开与旧多段/无 Parts 兼容路径验证。
+
+---
+
+# 第十轮：旧 Save 受管改名/删除路由写保护与 V7.3 名称锁合并
+
+## 合并与提交
+
+- 起点主干 `2154309df5536d3cdb7a5d2c36306d99f655399f` 合入精确 V7.3 第二层 `aa6f74a75654efa5fa9be4a17327518f6dc7a55d`：`git merge-base --all` 唯一为起点；`HEAD..aa6f74a` 文件名去重 203 个、`aa6f74a..HEAD` 0 个、交集为空；`git merge --no-ff --no-edit` 无冲突。合并提交 `d99745ca8ad910b40ac0ffa86099993e8c89196d` 双亲 `2154309... + aa6f74a...`，树为 `8e7855c447cf1c7b6cd2f2f0765948e257c2cafe`；未跟随 integration HEAD，未合其他 SHA。
+- 分项提交：
+  - `9242d50069297fefa71252384d48964c85129712` `test(core-apply): add red coverage for legacy managed route writes`（新增 `service/core_apply_route_guard_test.go` 红灯测试）
+  - `50e07c86acdbca9c2e670df34a808fd545063ff3` `fix(core-apply): guard legacy managed route writes before commit`（仅 `service/config.go` 的 `ConfigService.Save` 内改动、新增 `service/core_route_guard.go`、补测试断言）
+  - 本文件所在文档提交。
+- 写区仅 `service/config.go` 的 `ConfigService.Save`、新增 `service/core_route_guard.go`、新增 `service/core_apply_route_guard_test.go`、`docs/100k-apply.md`；未改 API 新单客写文件、core、DB、其他写者、旧测试或 integration 文档。
+
+## 修复设计（仅旧 Save clients 分支）
+
+- **实际改名候选判定**：复用事务内已加载、已按稳定 ID 锁定的 `oldClientFP`/`newClientFP`（`clientCoreFingerprint.Name` 为实际存储名称）。`managedRenamedClientHasBinding` 仅收集 `oldRow.Name != newRow.Name` 的候选 ID，按既有分块 helper `GetBindingByClientIDs(tx, normalizeUintList(candidates))` 一次查询候选绑定；不逐行查库、不查全库、不解析全量有效 `route.rules`。普通未绑定改名、受管不改名的凭据/限额/备注/启停、未绑定删除无需 guard、不设 `ReloadConfig`、走原窄路径。
+- **删除 changed 语义**：`DeleteClients` 的 `changed` 由 `removeClientRoutes` 与 `cleanupDeletedClientOutbounds` 组成；后者在 removed bindings 非空时即使最终保留 outbound 也总是返回 true，因此 `restartForClients` 已覆盖绑定/生成路由变化。本轮 `del`/`delbulk` 直接复用 `routeChanged = restartForClients`，无绑定/无路由变化不拦；有变化才要求停核 guard 并保留/设置 `ReloadConfig`。`edit` 受管改名有绑定候选时同样设置 `ReloadConfig=true`，并追加既有响应刷新提示 `outbounds`/`config`（与删除 changed 路径一致），使新名称与绑定从同一提交快照生效。
+- **停核 guard (`service/core_route_guard.go`)**：新增包内窄 `coreRouteWriteGuard` 与 `tryAcquireCoreRouteWriteGuard()`（与 API 分支的 `clientTryAcquireRouteWriteGuard`/`clientRouteWriteGuard` 命名区分）。在提交前同事务调用：非阻塞 `lifecycleMu.TryLock()`，失败即拒绝；拿到锁后再核实际 `corePtr != nil && corePtr.IsRunning()`（不依赖 maintenance 标志），运行中则释放并拒绝，错误明确提示须停核维护；`nil`/已停核且生命周期稳定才放行。锁按现有顺序只覆盖事务到 commit/rollback，不阻塞等待 DB/coreCommitMu 外的生命周期锁；不持有到 `PublishCoreApply`/`StartCore`。
+- **锁生命周期与收尾**：`ConfigService.Save` 在 `tx.Commit` 成功后立即 `routeGuard.release()`，再更新 `LastUpdate`、释放 `coreCommitMu`、Publish 与按既有约定 StartCore（维护不自启；非维护且 core 已停则提交后由原 Save 路径自动 StartCore，从已提交快照启动并 mark applied）。guard defer 注册在 rollback defer 之前：错误/panic 时先 `tx.Rollback()`，再释放 guard；预验失败、commit hook 失败、commit 失败、panic、名称冲突/校验失败均不遗留 lifecycleMu；保留原 RegisterCoreApplyTx 为最后一个 DB 操作及原锁序/名称冲突错误。
+- **旧 Save 行为保持**：受管改名/删除路由变化在在线（core running）或 lifecycle 占用时整笔拒绝，不静默 pending 成功；事务回滚业务/绑定/订阅/用量/审计/LastUpdate/版本/pending。停核维护期间合法提交产生带 `ReloadConfig` 的 pending，StartCore 启动后新名称与绑定同快照生效。未修改 Import、ReplaceServers、OutboundService.Save/tag rename、手工 auth_user 规则及 API 新批量路径。
+
+## 新增测试（SQLite + 私有 PG17 UTF8 Unix socket 禁 TCP、真实回环 VLESS TCP/smux）
+
+- `TestCoreApplyRouteGuardOnlineManagedChangesRejected`：真实 Import 建 RG-001→EXIT-RG-A、RG-002→EXIT-RG-B、未绑定 Bob→DIRECT-ECHO 并确认初态；在线单改名/混合数组 `editbulk`（受管改名+未绑定改名）均被拒绝、错误含 core/maintenance、持久化客户端/绑定/订阅/用量/审计/LastUpdate/版本/pending 全量不变且 A/B/Bob 真实出口不变；未绑定在线改名、受管不改名凭据轮换+限额/备注、启停切换、未绑定在线删除均走窄路径成功（reload_config 调用数=0、apply pending=0、绑定/订阅/用量保持、旧凭据真实拒绝/新凭据与原出口生效）。
+- `TestCoreApplyRouteGuardOnlineManagedDeletesRejected`：在线单删受管绑定客户与混合 `delbulk`（受管+未绑定）均整笔拒绝，状态与出口完全保持。
+- `TestCoreApplyRouteGuardLifecycleBusyAndRollbackRelease`：真实持有 `lifecycleMu` 时受管改名与删除均拒绝且回滚；停核维护下注入 commit hook 失败、panic 两次均回滚且 guard 已释放（后继 `TryLock` 成功）；名称冲突保留原错误且不泄漏锁。
+- `TestCoreApplyRouteGuardStoppedMaintenanceRenameDeleteRecreate`：维护停核下真实改名成功、响应含 outbounds/config、pending 请求带 `ReloadConfig`、审计/版本/LastUpdate 推进且绑定/订阅/用量保持；混合数组 `editbulk`（受管+未绑定改名）停核合法；维护关闭后 StartCore 从快照启动新名称仍走 EXIT-RG-A、B/Bob 正常；停核删除受管绑定客户产生带 `ReloadConfig` pending、绑定/outbound/订阅成员/用量清理，重启后旧 UUID 真实拒绝；在线同名重建新 UUID 不继承旧出口（走 DIRECT-ECHO）、旧 UUID 拒绝。
+- `TestCoreApplyRouteGuardStoppedNonMaintenanceAutoStarts`：`StopCore()` 非维护场景受管改名被允许，提交后原 Save 自动 StartCore 从已提交快照启动，pending 清空 applied=version，新名称仍走 EXIT-RG-A、B/Bob 正常。
+- `TestCoreRouteWriteGuardStableStoppedConditions`：直接验证 nil/未启动 core 且生命周期空闲可取得 guard、guard 实际持有 lifecycleMu 并在 release 后释放、lifecycle 被占时非阻塞拒绝。
+- 原有协调/应用/路由测试未改断言并继续通过。
+
+## 验证命令、日志与结果
+
+- 日志（`tmp/05-apply/`，不提交，原始保留）：
+  - `round10_red.log`：合并后修前 SQLite+PG17 双库 5 项 10 子项真实失败
+  - `round10_green_route.log`：修后 SQLite+PG17 双库 6 项全通过（含 guard 条件单测）
+  - `round10_race_dual.log`：定向双库 `-race` 18 项顶层（含新旧协调 8 项、V605 两生命周期、V706B、V2 绑定、route guard 6 项）PASS、0 DATA RACE
+  - `round10_service_full_sqlite.log`（SQLite `go test ./service -count=1` PASS）
+  - `round10_service_full_pg.log`（私有 PG17 UTF8 Unix socket 禁 TCP `SUI_TEST_PG_DSN=<private> go test ./service -count=1` PASS）
+  - `round10_build.log`、`round10_vet.log`、`round10_gofmt.txt`、`round10_diff_check.txt`
+- 结果：双库定向 `-race` PASS 0 race；service 整包 SQLite 与 PG17 均 PASS；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。验证使用本树创建临时 SQLite 与私有 PG17 UTF8 socket（077，禁 TCP），仅 127.0.0.1 随机端口回环 mock exit/echo，无外联与真实凭据；临时 PG17 用后停止。
+
+## 未证边界与遗留风险（不宣称全部线路已安全）
+
+- 本轮仅保护旧 `ConfigService.Save` 的 `clients` edit/editbulk 受管改名与 del/delbulk 路由/绑定变化；未改 Import/Reapply、ReplaceServers、OutboundService.Save（含绑定 outbound tag 改名）、手工 `auth_user` 规则、API 新批量/单客文件，后续需继续按路由安全审计处理。普通未绑定客户改名若被手工 `auth_user` 路由引用仍不在本轮 GetBindingByClientIDs 判定范围（未解析全量有效路由，以避免本轮禁止的全量解析与误拦）；停核/重建覆盖的同类残留规则与 06 尾量结清仍未完成。
+- 测试使用真实 Import 建绑定、真实 Save/Start 与 VLESS TCP/smux 回环；未跑前端/浏览器、真实外网、其他协议握手与 50k/100k 压测；未改变 05 全核 reload 对旧连接关闭与 06 尾量的既有边界。
+
+## 第十轮补证：拒绝探针、原长流与提交前持锁实证
+
+- 追加提交（起点 `1391e6a811a5524f1d7447e06a18c59ba23c7e00`）：
+  - `ae75ca94b62601b5ef025eca6e02d1e3287ec511` `test(core-apply): harden route rejection probes and guard evidence`
+  - `c24cb6188527e41f9877f6a090f5d67814698544` `refactor(core-apply): remove redundant legacy route refresh branch`（独立提交；删除互斥 clients 分支间无用的 `routeRefreshAdded`，删除响应顺序与重复 `ReloadConfig` 赋值行为不变）
+  - 本文件所在文档提交。
+- **旧凭据拒绝探针不再用 `tryOpenSocks` 的任意错误当拒绝**：新增测试内 `routeGuardCheckRejected` 逐步骤校验：本地 SOCKS 监听必须真实 dial 成功并完成无认证 greeting（回包必须 `05 00`），再发目标 IPv4 CONNECT；本地 dial 失败、greeting 超时/协议错误、写入失败、尾部读取失败等全部作为测试错误失败，绝不当作“旧凭据拒绝”。只有 CONNECT 明确非零拒绝状态或目标连接后非超时 EOF/reset/broken pipe 才算拒绝；若 CONNECT 成功并写出有效流后读到任何字节立即判定旧凭据仍被接受而失败。
+- **同端口同目标同轮成功对照**：`routeGuardAssertRejectedWithControls` 在每次旧凭据拒绝后，立即在同一 inbound 端口与同一 `echoPort` 目标用法定凭据探测并校验标记（`EXIT-RG-A`/`EXIT-RG-B`/`DIRECT-ECHO`）；同时保留原初始 A/B/Bob 探测与状态/审计/版本/pending/业务快照校验。双库 `-race` 真实日志显示旧凭据拒绝证据均为 `non-timeout stream close after target connect: EOF` 或 `connection reset by peer`（无 timeout 充当拒绝）；停核删除后旧 UUID 拒绝为 reset/EOF，重建后同名新 UUID 走 `DIRECT-ECHO`。
+- **负对照**：`TestCoreApplyRouteGuardRejectionProbeNegativeControls` 用有界本地回环验证关闭端口 dial 失败、畸形 greeting 协议错误、以及仅 80ms deadline 的本地 SOCKS 超时均返回 probe error 而 `rejected=false`；日志明确记录 `timeoutErr=... i/o timeout`，证明本地超时不会被误判为旧凭据拒绝。
+- **真实原 Box/长流观察**：改名为在拒绝前建立一条真实持续回环上行的未绑定 Bob 长流（`iv306aStartEcho` 多行回显，经本机 VLESS TCP/smux + DIRECT 路由），并在每次在线受管改名/混合 editbulk/删除/混合 delbulk/lifecycle 忙拒绝前后对同一连接做真实读写（`bob-long-*`），同时断言 `corePtr.GetInstance()` 原 Box 指针未变；改名/删除未重启 Box，Bob 原长流与 fresh Bob 均继续正常。既有 A/B 回环 mock 为单次应答后关闭，无法保持跨拒绝 A 长流；故按任务允许的边界只证明原 Box 未变、Bob 原长流保活及 A/B 法证新连接仍返回原 A/B 标记，不声称验证了 A/B 服务端长流复用。
+- **提交前守卫持锁与 hook 清理**：受控 `coreApplyCommitHook`/panic hook 内直接调用 `lifecycleMu.TryLock()`，确认返回 false（守卫在提交前仍持有 lifecycleMu），并记录原始注入错误经 Save 返回调用者（`errors.Is` 命中）及 panic hook 命中位；失败/panic 后回滚并验证 `lifecycleMu.TryLock()` 可重新获得；`routeGuardSetup` 注册 cleanup 清理 `coreApplyCommitHook`/`coreApplyApplyHook`，即使测试失败也不遗留全局 hook。
+- 验证日志（`tmp/05-apply/`）：`round10_supp_race_dual.log`（SQLite + 私有 PG17 UTF8 socket 禁 TCP `-race`：9 个顶层 PASS，含 7 项 route guard/负对照与 2 项原 V605 回归，0 DATA RACE；保留上述真实拒绝/对照/Bob 原长流/hook 持锁/负对照日志）；`round10_supp_build.log`、`round10_supp_vet.log`、`round10_supp_gofmt.txt`、`round10_supp_diff_check.txt` 均 PASS。临时 PG17 用后停止。未改其他文件或旧测试断言；未证边界仍为 Import/ReplaceServers/绑定 outbound tag、手工规则、新 API 批量与 06 尾量/其他协议，且 A/B 单次 mock 不支持原长流验证。
