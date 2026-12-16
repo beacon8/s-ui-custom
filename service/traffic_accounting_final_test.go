@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/database"
@@ -457,248 +459,391 @@ type finalEntryOutcome struct {
 	err    error
 }
 
-func TestTrafficAccountingFinalSettlementWaitCancelRetryBothBackends(t *testing.T) {
-	forEachBackend(t, func(t *testing.T) {
-		restoreOnline := cyclePreserveOnlineProjection(t)
-		defer restoreOnline()
-		publishOnlineResources(&onlines{})
+const finalIsolatedCleanupCode = 9
 
-		const uuid = "f6c2f6c2-06c2-406c-806c-06060606c202"
-		const name = "final-wait-retry"
-		db, inbound, inboundPort := setupProductionApplyCore(t, nil)
-		_ = inboundPort
-		row := saveVLESSClientNew(t, name, uuid, []uint{inbound.Id})
-		box := corePtr.GetInstance()
-		if box == nil || box.SessionTracker() == nil {
-			t.Fatal("no production Box/SessionTracker")
-		}
-		tracker := box.SessionTracker()
-		echoPort := iv306aStartEcho(t)
-		client, serverRaw := finalLoopbackPair(t)
-		barrier := newFinalBarrierConn(singbufio.NewExtendedConn(serverRaw))
-		t.Cleanup(func() {
-			barrier.release()
-			_ = client.Close()
-		})
-		var onCloseCalls atomic.Int64
-		onCloseCh := make(chan error, 1)
-		var onCloseOnce sync.Once
-		ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(row.Id), Name: name})
-		metadata := adapter.InboundContext{
-			Inbound:       inbound.Tag,
-			InboundType:   "vless",
-			User:          name,
-			Source:        M.ParseSocksaddr("127.0.0.1:12345"),
-			Destination:   M.ParseSocksaddr(fmt.Sprintf("127.0.0.1:%d", echoPort)),
-			Network:       N.NetworkTCP,
-			RouteOutbound: "direct",
-		}
-		corePtr.GetInstance().Router().RouteConnectionEx(ctx, barrier, metadata, func(err error) {
-			onCloseOnce.Do(func() {
-				onCloseCalls.Add(1)
-				select {
-				case onCloseCh <- err:
-				default:
-				}
-			})
-		})
-		if _, err := client.Write([]byte("a1\n")); err != nil {
-			t.Fatalf("barrier client write: %v", err)
-		}
-		if _, err := cycleAwait(barrier.hit, 3*time.Second, "final barrier hit"); err != nil {
-			t.Fatalf("barrier hit: %v\n%s", err, finalStack())
-		}
-		_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
-		reply := make([]byte, 4)
-		if _, err := io.ReadFull(client, reply); err != nil || string(reply) != "a1!\n" {
-			t.Fatalf("barrier client reply = %q err=%v", reply, err)
-		}
-		_ = client.SetReadDeadline(time.Time{})
-		cycleWaitTrackerUserBytes(t, tracker, name, 3, 0)
-		oldInstance := tracker.UserRuntimeSnapshot(nil).Instance
-		if oldInstance == "" {
-			t.Fatal("old tracker instance empty")
-		}
-		acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		opts := TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}
+func finalIsolatedCleanupFailure(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "FINAL_ISOLATED_CLEANUP_FAILURE "+format+"\n", args...)
+	os.Exit(finalIsolatedCleanupCode)
+}
 
-		tracker.SealTrafficDrain()
-		finalStopCore(t)
+func finalRunIsolatedSubprocessTest(t *testing.T, mode string, timeout time.Duration, marker string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	output, waitErr := cycleRunHelperProcess(ctx, mode)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("FINAL_SUBPROCESS mode=%s exceeded hard timeout %s and was killed: %v\n%s", mode, timeout, waitErr, output)
+	}
+	if waitErr != nil {
+		t.Fatalf("FINAL_SUBPROCESS mode=%s failed: %v\n%s", mode, waitErr, output)
+	}
+	want := cycleExpectedBackendMarkerCount()
+	if got := strings.Count(output, marker); got != want {
+		t.Fatalf("FINAL_SUBPROCESS mode=%s real business marker %q count=%d, want %d\n%s", mode, marker, got, want, output)
+	}
+	t.Logf("FINAL_SUBPROCESS mode=%s hard_timeout=%s parent_context_wait_ok=true business_marker_count=%d output:\n%s",
+		mode, timeout, strings.Count(output, marker), output)
+}
+
+func runFinalIsolatedBothBackends(t *testing.T, scenario func(*testing.T)) {
+	t.Helper()
+	if !t.Run("sqlite", func(t *testing.T) {
+		t.Setenv("SUI_DB_TYPE", "")
+		t.Setenv("SUI_DB_DSN", "")
+		t.Setenv("SUI_DB_FOLDER", t.TempDir())
+		scenario(t)
+	}) {
+		return
+	}
+	if !t.Run("postgres", func(t *testing.T) {
+		dsn := newTestPostgres(t)
+		t.Setenv("SUI_DB_TYPE", config.DBPostgres)
+		t.Setenv("SUI_DB_DSN", dsn)
+		scenario(t)
+	}) {
+		return
+	}
+}
+
+type finalGateContextSnapshot struct {
+	calls       int
+	capturedNil bool
+	returns     []error
+}
+
+// finalGateContext lets a deterministic test observe one Err() read before a
+// target lock: that call captures the real underlying Err (must be nil),
+// signals the test, waits on a barrier, and returns only the previously
+// captured value (still nil) after the test cancels and releases the barrier.
+// Later Err() calls observe the real canceled context.
+type finalGateContext struct {
+	context.Context
+	barrierAt   int
+	mu          sync.Mutex
+	calls       int
+	capturedNil bool
+	returns     []error
+	observed    chan struct{}
+	releaseCh   chan struct{}
+	observeOnce sync.Once
+	releaseOnce sync.Once
+}
+
+func newFinalGateContext(base context.Context, barrierAt int) *finalGateContext {
+	return &finalGateContext{
+		Context:   base,
+		barrierAt: barrierAt,
+		observed:  make(chan struct{}),
+		releaseCh: make(chan struct{}),
+	}
+}
+
+func (c *finalGateContext) Err() error {
+	c.mu.Lock()
+	c.calls++
+	call := c.calls
+	c.mu.Unlock()
+	if call == c.barrierAt {
+		captured := c.Context.Err()
+		c.mu.Lock()
+		c.capturedNil = captured == nil
+		c.mu.Unlock()
+		c.observeOnce.Do(func() { close(c.observed) })
+		<-c.releaseCh
+		c.mu.Lock()
+		c.returns = append(c.returns, captured)
+		c.mu.Unlock()
+		return captured
+	}
+	err := c.Context.Err()
+	c.mu.Lock()
+	c.returns = append(c.returns, err)
+	c.mu.Unlock()
+	return err
+}
+
+func (c *finalGateContext) releaseBarrier() {
+	c.releaseOnce.Do(func() { close(c.releaseCh) })
+}
+
+func (c *finalGateContext) snapshot() finalGateContextSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return finalGateContextSnapshot{
+		calls:       c.calls,
+		capturedNil: c.capturedNil,
+		returns:     append([]error(nil), c.returns...),
+	}
+}
+
+func runFinalWaitCancelRetryScenario(t *testing.T) {
+	restoreOnline := cyclePreserveOnlineProjection(t)
+	publishOnlineResources(&onlines{})
+
+	const uuid = "f6c2f6c2-06c2-406c-806c-06060606c202"
+	const name = "final-wait-retry"
+	db, inbound, inboundPort := setupProductionApplyCore(t, nil)
+	_ = inboundPort
+	row := saveVLESSClientNew(t, name, uuid, []uint{inbound.Id})
+	box := corePtr.GetInstance()
+	if box == nil || box.SessionTracker() == nil {
+		t.Fatal("no production Box/SessionTracker")
+	}
+	tracker := box.SessionTracker()
+	echoPort := iv306aStartEcho(t)
+	client, serverRaw := finalLoopbackPair(t)
+	barrier := newFinalBarrierConn(singbufio.NewExtendedConn(serverRaw))
+	t.Cleanup(func() {
+		barrier.release()
 		_ = client.Close()
-		finalWaitSessions(t, tracker, 0)
-		status := tracker.TrafficDrainStatus()
-		if !status.Sealed || status.InFlightTCP != 1 || status.CompletedTCP != 0 || status.Unhanded != 0 {
-			t.Fatalf("held Stop status = %+v, want sealed inflight=1", status)
-		}
-		finalSetOnlineSentinel()
+	})
+	var onCloseCalls atomic.Int64
+	onCloseCh := make(chan error, 1)
+	var onCloseOnce sync.Once
+	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(row.Id), Name: name})
+	metadata := adapter.InboundContext{
+		Inbound:       inbound.Tag,
+		InboundType:   "vless",
+		User:          name,
+		Source:        M.ParseSocksaddr("127.0.0.1:12345"),
+		Destination:   M.ParseSocksaddr(fmt.Sprintf("127.0.0.1:%d", echoPort)),
+		Network:       N.NetworkTCP,
+		RouteOutbound: "direct",
+	}
+	corePtr.GetInstance().Router().RouteConnectionEx(ctx, barrier, metadata, func(err error) {
+		onCloseOnce.Do(func() {
+			onCloseCalls.Add(1)
+			select {
+			case onCloseCh <- err:
+			default:
+			}
+		})
+	})
+	if _, err := client.Write([]byte("a1\n")); err != nil {
+		t.Fatalf("barrier client write: %v", err)
+	}
+	barrierHit := false
+	barrierDoneCollected := false
+	if _, err := cycleAwait(barrier.hit, 3*time.Second, "final barrier hit"); err != nil {
+		t.Fatalf("barrier hit: %v\n%s", err, finalStack())
+	}
+	barrierHit = true
+	_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+	reply := make([]byte, 4)
+	if _, err := io.ReadFull(client, reply); err != nil || string(reply) != "a1!\n" {
+		t.Fatalf("barrier client reply = %q err=%v", reply, err)
+	}
+	_ = client.SetReadDeadline(time.Time{})
+	cycleWaitTrackerUserBytes(t, tracker, name, 3, 0)
+	oldInstance := tracker.UserRuntimeSnapshot(nil).Instance
+	if oldInstance == "" {
+		t.Fatal("old tracker instance empty")
+	}
+	acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}
 
-		cancelCtx, cancel := context.WithCancel(context.Background())
-		cancel()
-		canceled, cancelErr := acc.RunTrafficFinalSettlement(cancelCtx, tracker, db, opts)
-		if !errors.Is(cancelErr, context.Canceled) || canceled.Succeeded || canceled.Sampled || len(canceled.Settlements) != 0 || canceled.Drain.InFlightTCP != 1 {
-			t.Fatalf("canceled final settlement = result:%+v err:%v, want canceled with no work", canceled, cancelErr)
-		}
-		finalRequireNoConsumption(t, acc, db, tracker, "canceled final settlement")
-		if _, ok := tracker.PendingTrafficBatch(); ok {
-			t.Fatal("canceled final settlement sampled/pending batch")
-		}
-
-		timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-		timedOut, timeoutErr := acc.RunTrafficFinalSettlement(timeoutCtx, tracker, db, opts)
-		timeoutCancel()
-		if !errors.Is(timeoutErr, context.DeadlineExceeded) || timedOut.Succeeded || timedOut.Sampled || len(timedOut.Settlements) != 0 || timedOut.Drain.InFlightTCP != 1 {
-			t.Fatalf("timed-out final settlement = result:%+v err:%v, want deadline with no work", timedOut, timeoutErr)
-		}
-		finalRequireNoConsumption(t, acc, db, tracker, "timed-out final settlement")
-
-		// While entry waits on WaitTrafficDrain it must not hold reset boundary,
-		// opMu or spool flock. A manual context signals entry into the wait
-		// select before these probes; every failure path cancels the entry and
-		// joins the probe/lock owner before failing.
-		manual := newFinalManualContext()
-		entryDone := make(chan finalEntryOutcome, 1)
-		entryStarted := true
-		entryCollected := false
-		probeStarted := false
-		probeCollected := false
-		probeLockCh := make(chan func(), 1)
-		probeErrCh := make(chan error, 1)
-		defer func() {
+	var manual *finalManualContext
+	var entryDone chan finalEntryOutcome
+	entryStarted := false
+	entryCollected := false
+	var probeLockCh chan func()
+	var probeErrCh chan error
+	probeStarted := false
+	probeCollected := false
+	cleanupAsync := func() error {
+		if manual != nil {
 			manual.cancel()
-			barrier.release()
-			if probeStarted && !probeCollected {
-				select {
-				case unlock := <-probeLockCh:
-					probeCollected = true
-					unlock()
-				case <-probeErrCh:
-					probeCollected = true
-				default:
-				}
-			}
-			if entryStarted && !entryCollected {
-				select {
-				case <-entryDone:
-					entryCollected = true
-				case <-time.After(3 * time.Second):
-					t.Errorf("manual entry cleanup did not return\n%s", finalStack())
-				}
-			}
-			if probeStarted && !probeCollected {
-				select {
-				case unlock := <-probeLockCh:
-					probeCollected = true
-					unlock()
-				case <-probeErrCh:
-					probeCollected = true
-				case <-time.After(3 * time.Second):
-					t.Errorf("lockOp probe cleanup did not return\n%s", finalStack())
-				}
-			}
-		}()
-		go func() {
-			res, err := acc.RunTrafficFinalSettlement(manual, tracker, db, opts)
-			entryDone <- finalEntryOutcome{result: res, err: err}
-		}()
-		if _, err := cycleAwait(manual.started, 2*time.Second, "manual wait entered"); err != nil {
-			t.Fatalf("entry did not enter WaitTrafficDrain: %v\n%s", err, finalStack())
 		}
-		if !trafficAccountingResetMu.TryLock() {
-			t.Fatalf("entry held trafficAccountingResetMu while waiting\n%s", finalStack())
-		}
-		trafficAccountingResetMu.Unlock()
-		if !acc.opMu.TryLock() {
-			t.Fatalf("entry held opMu while waiting\n%s", finalStack())
-		}
-		acc.opMu.Unlock()
-		probeStarted = true
-		go func() {
-			unlock, err := acc.lockOp()
-			if err != nil {
-				probeErrCh <- err
-				return
-			}
-			probeLockCh <- unlock
-		}()
-		probeTimer := time.NewTimer(500 * time.Millisecond)
-		select {
-		case unlock := <-probeLockCh:
-			probeTimer.Stop()
-			probeCollected = true
-			unlock()
-		case err := <-probeErrCh:
-			probeTimer.Stop()
-			probeCollected = true
-			t.Fatalf("probe lockOp while entry waiting: %v", err)
-		case <-probeTimer.C:
-			// Leave cleanup to defer: cancel entry first (which releases any
-			// wrongly held locks), then collect and release the probe unlock.
-			manual.cancel()
-			barrier.release()
+		barrier.release()
+		if probeStarted && !probeCollected {
 			select {
 			case unlock := <-probeLockCh:
 				probeCollected = true
 				unlock()
 			case <-probeErrCh:
 				probeCollected = true
-			case <-time.After(3 * time.Second):
-				t.Fatalf("entry held spool flock while waiting and probe did not return\n%s", finalStack())
+			default:
 			}
+		}
+		if entryStarted && !entryCollected {
+			timer := time.NewTimer(3 * time.Second)
 			select {
 			case <-entryDone:
 				entryCollected = true
-			case <-time.After(3 * time.Second):
-				t.Fatalf("manual entry did not return after probe timeout cleanup\n%s", finalStack())
+			case <-timer.C:
+				timer.Stop()
+				return errors.New("manual wait entry goroutine did not join within 3s")
 			}
-			t.Fatalf("entry held spool flock while waiting\n%s", finalStack())
+			timer.Stop()
 		}
-		manual.cancel()
-		waitOut, err := cycleAwait(entryDone, 2*time.Second, "manual cancel entry return")
-		if err != nil {
-			t.Fatalf("manual cancel entry return: %v\n%s", err, finalStack())
+		if probeStarted && !probeCollected {
+			timer := time.NewTimer(3 * time.Second)
+			select {
+			case unlock := <-probeLockCh:
+				probeCollected = true
+				unlock()
+			case <-probeErrCh:
+				probeCollected = true
+			case <-timer.C:
+				timer.Stop()
+				return errors.New("lockOp probe goroutine did not join within 3s")
+			}
+			timer.Stop()
 		}
-		entryCollected = true
-		if !errors.Is(waitOut.err, context.Canceled) || waitOut.result.Succeeded || waitOut.result.Sampled || len(waitOut.result.Settlements) != 0 {
-			t.Fatalf("manual canceled entry = result:%+v err:%v", waitOut.result, waitOut.err)
+		if barrierHit && !barrierDoneCollected {
+			timer := time.NewTimer(3 * time.Second)
+			select {
+			case <-barrier.done:
+				barrierDoneCollected = true
+			case <-timer.C:
+				timer.Stop()
+				return errors.New("held barrier write callback did not finish within 3s")
+			}
+			timer.Stop()
 		}
-		finalRequireNoConsumption(t, acc, db, tracker, "manual canceled final settlement")
+		return nil
+	}
+	cleanupDone := false
+	defer func() {
+		if cleanupDone {
+			return
+		}
+		if err := cleanupAsync(); err != nil {
+			finalIsolatedCleanupFailure("wait_retry cleanup: %v\n%s", err, finalStack())
+		}
+		restoreOnline()
+	}()
 
-		// Release the held write and retry: the same old tracker completes the
-		// waiting lease and the final settlement bills the real byte counts once.
-		barrier.release()
-		if _, err := cycleAwait(barrier.done, 3*time.Second, "barrier release"); err != nil {
-			t.Fatalf("barrier done: %v\n%s", err, finalStack())
-		}
-		retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		res, err := acc.RunTrafficFinalSettlement(retryCtx, tracker, db, opts)
-		retryCancel()
+	tracker.SealTrafficDrain()
+	finalStopCore(t)
+	_ = client.Close()
+	finalWaitSessions(t, tracker, 0)
+	status := tracker.TrafficDrainStatus()
+	if !status.Sealed || status.InFlightTCP != 1 || status.CompletedTCP != 0 || status.Unhanded != 0 {
+		t.Fatalf("held Stop status = %+v, want sealed inflight=1", status)
+	}
+	finalSetOnlineSentinel()
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceled, cancelErr := acc.RunTrafficFinalSettlement(cancelCtx, tracker, db, opts)
+	if !errors.Is(cancelErr, context.Canceled) || canceled.Succeeded || canceled.Sampled || len(canceled.Settlements) != 0 || canceled.Drain.InFlightTCP != 1 {
+		t.Fatalf("canceled final settlement = result:%+v err:%v, want canceled with no work", canceled, cancelErr)
+	}
+	finalRequireNoConsumption(t, acc, db, tracker, "canceled final settlement")
+	if _, ok := tracker.PendingTrafficBatch(); ok {
+		t.Fatal("canceled final settlement sampled/pending batch")
+	}
+
+	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	timedOut, timeoutErr := acc.RunTrafficFinalSettlement(timeoutCtx, tracker, db, opts)
+	timeoutCancel()
+	if !errors.Is(timeoutErr, context.DeadlineExceeded) || timedOut.Succeeded || timedOut.Sampled || len(timedOut.Settlements) != 0 || timedOut.Drain.InFlightTCP != 1 {
+		t.Fatalf("timed-out final settlement = result:%+v err:%v, want deadline with no work", timedOut, timeoutErr)
+	}
+	finalRequireNoConsumption(t, acc, db, tracker, "timed-out final settlement")
+
+	// While entry waits on WaitTrafficDrain it must not hold reset boundary,
+	// opMu or spool flock. A manual context signals entry into the wait select;
+	// all failures cancel/release/join before the isolated child exits.
+	manual = newFinalManualContext()
+	entryDone = make(chan finalEntryOutcome, 1)
+	entryStarted = true
+	go func() {
+		res, err := acc.RunTrafficFinalSettlement(manual, tracker, db, opts)
+		entryDone <- finalEntryOutcome{result: res, err: err}
+	}()
+	if _, err := cycleAwait(manual.started, 2*time.Second, "manual wait entered"); err != nil {
+		t.Fatalf("entry did not enter WaitTrafficDrain: %v\n%s", err, finalStack())
+	}
+	if !trafficAccountingResetMu.TryLock() {
+		t.Fatalf("entry held trafficAccountingResetMu while waiting\n%s", finalStack())
+	}
+	trafficAccountingResetMu.Unlock()
+	if !acc.opMu.TryLock() {
+		t.Fatalf("entry held opMu while waiting\n%s", finalStack())
+	}
+	acc.opMu.Unlock()
+	probeLockCh = make(chan func(), 1)
+	probeErrCh = make(chan error, 1)
+	probeStarted = true
+	go func() {
+		unlock, err := acc.lockOp()
 		if err != nil {
-			t.Fatalf("retry final settlement: %v result=%+v", err, res)
+			probeErrCh <- err
+			return
 		}
-		if !res.Succeeded || !res.Sampled || res.Sample.Instance != oldInstance || len(res.Settlements) != 1 || !res.Drain.Sealed || res.Drain.InFlightTCP != 0 || res.Drain.CompletedTCP != 1 {
-			t.Fatalf("retry final result = %+v drain=%+v", res, res.Drain)
-		}
-		if corePtr.GetInstance() != nil || corePtr.IsRunning() {
-			t.Fatal("final settlement retry restarted or attached core unexpectedly")
-		}
-		cycleRequireSettled(t, res.Settlements, res.Sample.BatchID, res.Sample.Digest, false, "retry final tail")
-		cycleRequireUsage(t, db, row.Id, 3, 4, "retry final tail")
-		cycleRequireHistory(t, db, name, 3, 4, "retry final tail")
-		cycleRequireCheckpoint(t, db, oldInstance, res.Sample.BatchID, res.Sample.Digest, "retry final tail")
-		cycleRequireNoPending(t, acc, tracker, "retry final tail")
-		finalRequireOnlineSentinel(t, "retry final tail must not overwrite online labels")
-		if err := finalWaitFor(2*time.Second, "original onClose once", func() bool { return onCloseCalls.Load() == 1 }); err != nil {
-			t.Fatalf("onClose count: %v", err)
-		}
-		if _, err := cycleAwait(onCloseCh, time.Second, "onClose delivered"); err != nil {
-			t.Fatalf("onClose deliver: %v", err)
-		}
-		t.Logf("FINAL_WAIT_RETRY canceled_no_work=true timed_out_no_work=true locks_free_during_wait=true retry_batch=%d usage=3/4 history=3/4 completed_tcp=1 online_sentinel_preserved=true",
-			res.Sample.BatchID)
-	})
+		probeLockCh <- unlock
+	}()
+	probeTimer := time.NewTimer(500 * time.Millisecond)
+	select {
+	case unlock := <-probeLockCh:
+		probeTimer.Stop()
+		probeCollected = true
+		unlock()
+	case err := <-probeErrCh:
+		probeTimer.Stop()
+		probeCollected = true
+		t.Fatalf("probe lockOp while entry waiting: %v", err)
+	case <-probeTimer.C:
+		t.Fatalf("lockOp probe did not return while entry waiting (entry must not hold spool/opMu)\n%s", finalStack())
+	}
+	manual.cancel()
+	waitOut, err := cycleAwait(entryDone, 2*time.Second, "manual cancel entry return")
+	if err != nil {
+		t.Fatalf("manual cancel entry return: %v\n%s", err, finalStack())
+	}
+	entryCollected = true
+	if !errors.Is(waitOut.err, context.Canceled) || waitOut.result.Succeeded || waitOut.result.Sampled || len(waitOut.result.Settlements) != 0 {
+		t.Fatalf("manual canceled entry = result:%+v err:%v", waitOut.result, waitOut.err)
+	}
+	finalRequireNoConsumption(t, acc, db, tracker, "manual canceled final settlement")
+
+	// Release the held write and retry: the same old tracker completes the
+	// waiting lease and the final settlement bills the real byte counts once.
+	barrier.release()
+	if _, err := cycleAwait(barrier.done, 3*time.Second, "barrier release"); err != nil {
+		t.Fatalf("barrier done: %v\n%s", err, finalStack())
+	}
+	barrierDoneCollected = true
+	retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	res, err := acc.RunTrafficFinalSettlement(retryCtx, tracker, db, opts)
+	retryCancel()
+	if err != nil {
+		t.Fatalf("retry final settlement: %v result=%+v", err, res)
+	}
+	if !res.Succeeded || !res.Sampled || res.Sample.Instance != oldInstance || len(res.Settlements) != 1 || !res.Drain.Sealed || res.Drain.InFlightTCP != 0 || res.Drain.CompletedTCP != 1 {
+		t.Fatalf("retry final result = %+v drain=%+v", res, res.Drain)
+	}
+	if corePtr.GetInstance() != nil || corePtr.IsRunning() {
+		t.Fatal("final settlement retry restarted or attached core unexpectedly")
+	}
+	cycleRequireSettled(t, res.Settlements, res.Sample.BatchID, res.Sample.Digest, false, "retry final tail")
+	cycleRequireUsage(t, db, row.Id, 3, 4, "retry final tail")
+	cycleRequireHistory(t, db, name, 3, 4, "retry final tail")
+	cycleRequireCheckpoint(t, db, oldInstance, res.Sample.BatchID, res.Sample.Digest, "retry final tail")
+	cycleRequireNoPending(t, acc, tracker, "retry final tail")
+	finalRequireOnlineSentinel(t, "retry final tail must not overwrite online labels")
+	if err := finalWaitFor(2*time.Second, "original onClose once", func() bool { return onCloseCalls.Load() == 1 }); err != nil {
+		t.Fatalf("onClose count: %v", err)
+	}
+	if _, err := cycleAwait(onCloseCh, time.Second, "onClose delivered"); err != nil {
+		t.Fatalf("onClose deliver: %v", err)
+	}
+	if err := cleanupAsync(); err != nil {
+		finalIsolatedCleanupFailure("wait_retry final cleanup: %v", err)
+	}
+	cleanupDone = true
+	restoreOnline()
+	t.Logf("FINAL_WAIT_RETRY canceled_no_work=true timed_out_no_work=true locks_free_during_wait=true retry_batch=%d usage=3/4 history=3/4 completed_tcp=1 online_sentinel_preserved=true",
+		res.Sample.BatchID)
+}
+
+func TestTrafficAccountingFinalSettlementWaitCancelRetryBothBackends(t *testing.T) {
+	finalRunIsolatedSubprocessTest(t, "final_wait_cancel_retry", 30*time.Second, "FINAL_WAIT_RETRY ")
 }
 
 func finalTCPMetadata() adapter.InboundContext {
@@ -1606,180 +1751,238 @@ func TestTrafficAccountingFinalSettlementContextBoundaryBothBackends(t *testing.
 	})
 }
 
-func TestTrafficAccountingFinalSettlementCancelWhileResetLockWaitBothBackends(t *testing.T) {
-	forEachBackend(t, func(t *testing.T) {
-		restoreOnline := cyclePreserveOnlineProjection(t)
-		defer restoreOnline()
-		publishOnlineResources(&onlines{})
+func runFinalCancelWhileResetLockWaitScenario(t *testing.T) {
+	restoreOnline := cyclePreserveOnlineProjection(t)
+	publishOnlineResources(&onlines{})
 
-		const uuid = "f6c2f6c2-06c2-406c-806c-06060606c20b"
-		const name = "final-reset-lock-cancel"
-		db, inbound, _, tracker, conn, row := finalFixture(t, false, name, uuid)
-		_ = inbound
-		acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		opts := TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}
-		oldInstance := tracker.UserRuntimeSnapshot(nil).Instance
-		conn.exchange(t, "a1")
-		cycleWaitTrackerUserBytes(t, tracker, name, 3, 4)
-		tracker.SealTrafficDrain()
-		finalStopCore(t)
-		finalWaitSessions(t, tracker, 0)
-		finalSetOnlineSentinel()
+	const uuid = "f6c2f6c2-06c2-406c-806c-06060606c20b"
+	const name = "final-reset-lock-cancel"
+	db, inbound, _, tracker, conn, row := finalFixture(t, false, name, uuid)
+	_ = inbound
+	acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}
+	oldInstance := tracker.UserRuntimeSnapshot(nil).Instance
+	conn.exchange(t, "a1")
+	cycleWaitTrackerUserBytes(t, tracker, name, 3, 4)
+	tracker.SealTrafficDrain()
+	finalStopCore(t)
+	finalWaitSessions(t, tracker, 0)
+	finalSetOnlineSentinel()
 
-		ctx, cancel := context.WithCancel(context.Background())
-		entryDone := make(chan finalEntryOutcome, 1)
-		entryCollected := false
-		resetLocked := true
-		trafficAccountingResetMu.Lock()
-		defer func() {
-			cancel()
-			if resetLocked {
-				trafficAccountingResetMu.Unlock()
-				resetLocked = false
-			}
-			if !entryCollected {
-				select {
-				case <-entryDone:
-				case <-time.After(3 * time.Second):
-					t.Errorf("reset-lock entry cleanup did not return\n%s", finalStack())
-				}
-			}
-		}()
-		go func() {
-			res, err := acc.RunTrafficFinalSettlement(ctx, tracker, db, opts)
-			entryDone <- finalEntryOutcome{result: res, err: err}
-		}()
-		// Give the entry a bounded opportunity to reach the held reset lock;
-		// a fully drained Wait returns immediately and must not complete success.
-		select {
-		case out := <-entryDone:
-			entryCollected = true
-			t.Fatalf("entry returned while reset boundary held: result=%+v err=%v", out.result, out.err)
-		case <-time.After(25 * time.Millisecond):
-		}
+	baseCtx, cancel := context.WithCancel(context.Background())
+	gate := newFinalGateContext(baseCtx, 1)
+	entryDone := make(chan finalEntryOutcome, 1)
+	entryCollected := false
+	resetLocked := false
+	cleanup := func() error {
 		cancel()
-		select {
-		case out := <-entryDone:
-			entryCollected = true
-			t.Fatalf("entry returned before reset lock released: result=%+v err=%v", out.result, out.err)
-		case <-time.After(15 * time.Millisecond):
+		gate.releaseBarrier()
+		if resetLocked {
+			trafficAccountingResetMu.Unlock()
+			resetLocked = false
 		}
-		trafficAccountingResetMu.Unlock()
-		resetLocked = false
-		out, err := cycleAwait(entryDone, 3*time.Second, "reset-lock canceled entry")
-		if err != nil {
-			t.Fatalf("reset-lock canceled entry return: %v\n%s", err, finalStack())
+		if !entryCollected {
+			timer := time.NewTimer(3 * time.Second)
+			select {
+			case <-entryDone:
+				entryCollected = true
+			case <-timer.C:
+				timer.Stop()
+				return errors.New("reset-boundary entry goroutine did not join within 3s")
+			}
+			timer.Stop()
 		}
-		entryCollected = true
-		if !errors.Is(out.err, context.Canceled) || out.result.Succeeded || out.result.Sampled || len(out.result.Settlements) != 0 {
-			t.Fatalf("reset-lock canceled entry = result:%+v err:%v, want Canceled without work", out.result, out.err)
+		return nil
+	}
+	cleanupDone := false
+	defer func() {
+		if cleanupDone {
+			return
 		}
-		finalRequireUntouchedTrackerRejection(t, acc, db, tracker, oldInstance, "reset-lock canceled")
+		if err := cleanup(); err != nil {
+			finalIsolatedCleanupFailure("reset_lock_cancel cleanup: %v\n%s", err, finalStack())
+		}
+		restoreOnline()
+	}()
 
-		retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		retried, err := acc.RunTrafficFinalSettlement(retryCtx, tracker, db, opts)
-		retryCancel()
-		if err != nil || !retried.Succeeded || !retried.Sampled || retried.Sample.Instance != oldInstance || len(retried.Settlements) != 1 {
-			t.Fatalf("reset-lock retry result=%+v err=%v", retried, err)
+	trafficAccountingResetMu.Lock()
+	resetLocked = true
+	go func() {
+		res, err := acc.RunTrafficFinalSettlement(gate, tracker, db, opts)
+		entryDone <- finalEntryOutcome{result: res, err: err}
+	}()
+	if _, err := cycleAwait(gate.observed, 3*time.Second, "reset-boundary pre-lock Err barrier"); err != nil {
+		t.Fatalf("entry did not reach pre-lock Err barrier: %v\n%s", err, finalStack())
+	}
+	snap := gate.snapshot()
+	if !snap.capturedNil {
+		t.Fatalf("pre-lock Err did not capture real nil: %+v", snap)
+	}
+	if len(snap.returns) != 0 {
+		t.Fatalf("pre-lock Err returned before barrier release: %+v", snap)
+	}
+	// Cancel while reset boundary is held; the barrier Err call returns the
+	// previously captured nil, then the post-reset-lock Err sees cancellation.
+	cancel()
+	gate.releaseBarrier()
+	trafficAccountingResetMu.Unlock()
+	resetLocked = false
+	out, err := cycleAwait(entryDone, 3*time.Second, "reset-boundary canceled entry")
+	if err != nil {
+		t.Fatalf("reset-boundary canceled entry return: %v\n%s", err, finalStack())
+	}
+	entryCollected = true
+	if !errors.Is(out.err, context.Canceled) || out.result.Succeeded || out.result.Sampled || len(out.result.Settlements) != 0 {
+		t.Fatalf("reset-boundary canceled entry = result:%+v err:%v, want Canceled without work", out.result, out.err)
+	}
+	snap = gate.snapshot()
+	if snap.calls < 2 || len(snap.returns) < 2 || snap.returns[0] != nil || !errors.Is(snap.returns[1], context.Canceled) {
+		t.Fatalf("reset-boundary context trace = %+v, want pre-lock captured nil then post-lock Canceled", snap)
+	}
+	finalRequireUntouchedTrackerRejection(t, acc, db, tracker, oldInstance, "reset-boundary canceled")
+
+	retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	retried, err := acc.RunTrafficFinalSettlement(retryCtx, tracker, db, opts)
+	retryCancel()
+	if err != nil || !retried.Succeeded || !retried.Sampled || retried.Sample.Instance != oldInstance || len(retried.Settlements) != 1 {
+		t.Fatalf("reset-boundary retry result=%+v err=%v", retried, err)
+	}
+	cycleRequireSettled(t, retried.Settlements, retried.Sample.BatchID, retried.Sample.Digest, false, "reset-boundary retry tail")
+	cycleRequireUsage(t, db, row.Id, 3, 4, "reset-boundary retry")
+	cycleRequireHistory(t, db, name, 3, 4, "reset-boundary retry")
+	cycleRequireCheckpoint(t, db, oldInstance, retried.Sample.BatchID, retried.Sample.Digest, "reset-boundary retry")
+	finalRequireNoPendingAndLedger(t, acc, tracker, "reset-boundary retry")
+	finalRequireOnlineSentinel(t, "reset-boundary retry")
+	if err := cleanup(); err != nil {
+		finalIsolatedCleanupFailure("reset_lock_cancel final cleanup: %v", err)
+	}
+	cleanupDone = true
+	restoreOnline()
+	t.Logf("FINAL_RESET_LOCK_CANCEL reset_mu_held_during_cancel=true pre_lock_err_captured_nil=true pre_lock_err_returned_after_cancel=true post_lock_err_canceled=true canceled_no_work=true batch_mode_untouched=true retry_batch=%d usage=3/4 history=3/4 online_sentinel_preserved=true",
+		retried.Sample.BatchID)
+}
+
+func runFinalCancelWhileOpMuWaitScenario(t *testing.T) {
+	restoreOnline := cyclePreserveOnlineProjection(t)
+	publishOnlineResources(&onlines{})
+
+	const uuid = "f6c2f6c2-06c2-406c-806c-06060606c20c"
+	const name = "final-opmu-lock-cancel"
+	db, inbound, _, tracker, conn, row := finalFixture(t, false, name, uuid)
+	_ = inbound
+	acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}
+	oldInstance := tracker.UserRuntimeSnapshot(nil).Instance
+	conn.exchange(t, "a1")
+	cycleWaitTrackerUserBytes(t, tracker, name, 3, 4)
+	tracker.SealTrafficDrain()
+	finalStopCore(t)
+	finalWaitSessions(t, tracker, 0)
+	finalSetOnlineSentinel()
+
+	baseCtx, cancel := context.WithCancel(context.Background())
+	gate := newFinalGateContext(baseCtx, 2)
+	entryDone := make(chan finalEntryOutcome, 1)
+	entryCollected := false
+	opLocked := false
+	cleanup := func() error {
+		cancel()
+		gate.releaseBarrier()
+		if opLocked {
+			acc.opMu.Unlock()
+			opLocked = false
 		}
-		cycleRequireSettled(t, retried.Settlements, retried.Sample.BatchID, retried.Sample.Digest, false, "reset-lock retry tail")
-		cycleRequireUsage(t, db, row.Id, 3, 4, "reset-lock retry")
-		cycleRequireHistory(t, db, name, 3, 4, "reset-lock retry")
-		cycleRequireCheckpoint(t, db, oldInstance, retried.Sample.BatchID, retried.Sample.Digest, "reset-lock retry")
-		finalRequireNoPendingAndLedger(t, acc, tracker, "reset-lock retry")
-		finalRequireOnlineSentinel(t, "reset-lock retry")
-		t.Logf("FINAL_RESET_LOCK_CANCEL waited_reset_lock=true canceled_no_work=true batch_mode_untouched=true retry_batch=%d usage=3/4 history=3/4 online_sentinel_preserved=true",
-			retried.Sample.BatchID)
-	})
+		if !entryCollected {
+			timer := time.NewTimer(3 * time.Second)
+			select {
+			case <-entryDone:
+				entryCollected = true
+			case <-timer.C:
+				timer.Stop()
+				return errors.New("opMu-boundary entry goroutine did not join within 3s")
+			}
+			timer.Stop()
+		}
+		return nil
+	}
+	cleanupDone := false
+	defer func() {
+		if cleanupDone {
+			return
+		}
+		if err := cleanup(); err != nil {
+			finalIsolatedCleanupFailure("opmu_wait_cancel cleanup: %v\n%s", err, finalStack())
+		}
+		restoreOnline()
+	}()
+
+	acc.opMu.Lock()
+	opLocked = true
+	go func() {
+		res, err := acc.RunTrafficFinalSettlement(gate, tracker, db, opts)
+		entryDone <- finalEntryOutcome{result: res, err: err}
+	}()
+	if _, err := cycleAwait(gate.observed, 3*time.Second, "pre-opMu Err barrier after reset lock"); err != nil {
+		t.Fatalf("entry did not reach pre-opMu Err barrier: %v\n%s", err, finalStack())
+	}
+	snap := gate.snapshot()
+	if !snap.capturedNil || snap.calls != 2 || len(snap.returns) != 1 || snap.returns[0] != nil {
+		t.Fatalf("pre-opMu boundary trace = %+v, want post-Wait nil then blocked pre-opMu nil capture", snap)
+	}
+	if trafficAccountingResetMu.TryLock() {
+		trafficAccountingResetMu.Unlock()
+		t.Fatalf("entry did not hold trafficAccountingResetMu at pre-opMu boundary\n%s", finalStack())
+	}
+	// opMu is held by the test through cancellation and barrier release.
+	cancel()
+	gate.releaseBarrier()
+	acc.opMu.Unlock()
+	opLocked = false
+	out, err := cycleAwait(entryDone, 3*time.Second, "opMu-boundary canceled entry")
+	if err != nil {
+		t.Fatalf("opMu-boundary canceled entry return: %v\n%s", err, finalStack())
+	}
+	entryCollected = true
+	if !errors.Is(out.err, context.Canceled) || out.result.Succeeded || out.result.Sampled || len(out.result.Settlements) != 0 {
+		t.Fatalf("opMu-boundary canceled entry = result:%+v err=%v, want Canceled without work", out.result, out.err)
+	}
+	snap = gate.snapshot()
+	if len(snap.returns) < 3 || snap.returns[0] != nil || snap.returns[1] != nil || !errors.Is(snap.returns[2], context.Canceled) {
+		t.Fatalf("opMu-boundary context trace = %+v, want [nil, captured nil, post-lockOp Canceled]", snap)
+	}
+	finalRequireUntouchedTrackerRejection(t, acc, db, tracker, oldInstance, "opMu-boundary canceled")
+
+	retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	retried, err := acc.RunTrafficFinalSettlement(retryCtx, tracker, db, opts)
+	retryCancel()
+	if err != nil || !retried.Succeeded || !retried.Sampled || retried.Sample.Instance != oldInstance || len(retried.Settlements) != 1 {
+		t.Fatalf("opMu-boundary retry result=%+v err=%v", retried, err)
+	}
+	cycleRequireSettled(t, retried.Settlements, retried.Sample.BatchID, retried.Sample.Digest, false, "opMu-boundary retry tail")
+	cycleRequireUsage(t, db, row.Id, 3, 4, "opMu-boundary retry")
+	cycleRequireHistory(t, db, name, 3, 4, "opMu-boundary retry")
+	cycleRequireCheckpoint(t, db, oldInstance, retried.Sample.BatchID, retried.Sample.Digest, "opMu-boundary retry")
+	finalRequireNoPendingAndLedger(t, acc, tracker, "opMu-boundary retry")
+	finalRequireOnlineSentinel(t, "opMu-boundary retry")
+	if err := cleanup(); err != nil {
+		finalIsolatedCleanupFailure("opmu_wait_cancel final cleanup: %v", err)
+	}
+	cleanupDone = true
+	restoreOnline()
+	t.Logf("FINAL_OPMU_WAIT_CANCEL reset_mu_held_at_pre_opmu_boundary=true pre_boundary_err_captured_nil=true pre_boundary_err_returned_after_cancel=true op_mu_held_until_after_cancel=true post_lockop_err_canceled=true canceled_no_work=true batch_mode_untouched=true retry_batch=%d usage=3/4 history=3/4 online_sentinel_preserved=true",
+		retried.Sample.BatchID)
+}
+
+func TestTrafficAccountingFinalSettlementCancelWhileResetLockWaitBothBackends(t *testing.T) {
+	finalRunIsolatedSubprocessTest(t, "final_reset_lock_cancel", 30*time.Second, "FINAL_RESET_LOCK_CANCEL ")
 }
 
 func TestTrafficAccountingFinalSettlementCancelWhileOpMuWaitBothBackends(t *testing.T) {
-	forEachBackend(t, func(t *testing.T) {
-		restoreOnline := cyclePreserveOnlineProjection(t)
-		defer restoreOnline()
-		publishOnlineResources(&onlines{})
-
-		const uuid = "f6c2f6c2-06c2-406c-806c-06060606c20c"
-		const name = "final-opmu-lock-cancel"
-		db, inbound, _, tracker, conn, row := finalFixture(t, false, name, uuid)
-		_ = inbound
-		acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		opts := TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}
-		oldInstance := tracker.UserRuntimeSnapshot(nil).Instance
-		conn.exchange(t, "a1")
-		cycleWaitTrackerUserBytes(t, tracker, name, 3, 4)
-		tracker.SealTrafficDrain()
-		finalStopCore(t)
-		finalWaitSessions(t, tracker, 0)
-		finalSetOnlineSentinel()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		entryDone := make(chan finalEntryOutcome, 1)
-		entryCollected := false
-		opLocked := true
-		acc.opMu.Lock()
-		defer func() {
-			cancel()
-			if opLocked {
-				acc.opMu.Unlock()
-				opLocked = false
-			}
-			if !entryCollected {
-				select {
-				case <-entryDone:
-				case <-time.After(3 * time.Second):
-					t.Errorf("opMu-wait entry cleanup did not return\n%s", finalStack())
-				}
-			}
-		}()
-		go func() {
-			res, err := acc.RunTrafficFinalSettlement(ctx, tracker, db, opts)
-			entryDone <- finalEntryOutcome{result: res, err: err}
-		}()
-		select {
-		case out := <-entryDone:
-			entryCollected = true
-			t.Fatalf("entry returned while opMu held: result=%+v err=%v", out.result, out.err)
-		case <-time.After(25 * time.Millisecond):
-		}
-		cancel()
-		select {
-		case out := <-entryDone:
-			entryCollected = true
-			t.Fatalf("entry returned before opMu released: result=%+v err=%v", out.result, out.err)
-		case <-time.After(15 * time.Millisecond):
-		}
-		acc.opMu.Unlock()
-		opLocked = false
-		out, err := cycleAwait(entryDone, 3*time.Second, "opMu-wait canceled entry")
-		if err != nil {
-			t.Fatalf("opMu-wait canceled entry return: %v\n%s", err, finalStack())
-		}
-		entryCollected = true
-		if !errors.Is(out.err, context.Canceled) || out.result.Succeeded || out.result.Sampled || len(out.result.Settlements) != 0 {
-			t.Fatalf("opMu-wait canceled entry = result:%+v err:%v, want Canceled without work", out.result, out.err)
-		}
-		finalRequireUntouchedTrackerRejection(t, acc, db, tracker, oldInstance, "opMu-wait canceled")
-
-		retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		retried, err := acc.RunTrafficFinalSettlement(retryCtx, tracker, db, opts)
-		retryCancel()
-		if err != nil || !retried.Succeeded || !retried.Sampled || retried.Sample.Instance != oldInstance || len(retried.Settlements) != 1 {
-			t.Fatalf("opMu-wait retry result=%+v err=%v", retried, err)
-		}
-		cycleRequireSettled(t, retried.Settlements, retried.Sample.BatchID, retried.Sample.Digest, false, "opMu-wait retry tail")
-		cycleRequireUsage(t, db, row.Id, 3, 4, "opMu-wait retry")
-		cycleRequireHistory(t, db, name, 3, 4, "opMu-wait retry")
-		cycleRequireCheckpoint(t, db, oldInstance, retried.Sample.BatchID, retried.Sample.Digest, "opMu-wait retry")
-		finalRequireNoPendingAndLedger(t, acc, tracker, "opMu-wait retry")
-		finalRequireOnlineSentinel(t, "opMu-wait retry")
-		t.Logf("FINAL_OPMU_WAIT_CANCEL waited_opmu=true canceled_no_work=true batch_mode_untouched=true retry_batch=%d usage=3/4 history=3/4 online_sentinel_preserved=true",
-			retried.Sample.BatchID)
-	})
+	finalRunIsolatedSubprocessTest(t, "final_opmu_wait_cancel", 30*time.Second, "FINAL_OPMU_WAIT_CANCEL ")
 }

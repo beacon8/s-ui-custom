@@ -66,15 +66,7 @@ func TestCronJobStartWhilePreviousStopPendingRejected(t *testing.T) {
 	}
 	oldCron := c.cron
 	release, jobDone, entered := cronWaitEnteredAndHold(t, c)
-	t.Cleanup(func() {
-		release()
-		c.Stop()
-		select {
-		case <-jobDone:
-		case <-time.After(3 * time.Second):
-			t.Errorf("cron job cleanup did not finish")
-		}
-	})
+	t.Cleanup(func() { cronCleanupJob(t, c, release, jobDone) })
 	cronAwaitSignal(t, entered, 3*time.Second, "job Run entry")
 	c.Stop()
 	select {
@@ -310,7 +302,7 @@ func TestCronJobStopAndWaitInvalidInputs(t *testing.T) {
 	if err := c.Start(time.UTC, 0, 60); err != nil {
 		t.Fatalf("Start after invalid waits: %v", err)
 	}
-	t.Cleanup(func() { _ = c.StopAndWait(context.Background()) })
+	t.Cleanup(func() { cronCleanupJob(t, c, nil, nil) })
 	if err := c.Start(time.UTC, 0, 60); err == nil {
 		t.Fatal("duplicate Start on running CronJob unexpectedly succeeded")
 	}
