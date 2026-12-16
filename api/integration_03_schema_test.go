@@ -397,7 +397,7 @@ func TestIntegrationV503HistoricalBackupHTTPRestore(t *testing.T) {
 				t.Fatalf("preview response = %+v", preview)
 			}
 			// Preview exposes the historical layout (no marker, legacy table count),
-			// while the normalized restore response below exposes the 20-table layout.
+			// while the normalized restore response below exposes the 21-table layout.
 			if preview.Manifest.SchemaLayout != "" {
 				t.Fatalf("historical preview unexpectedly had schemaLayout=%q", preview.Manifest.SchemaLayout)
 			}
@@ -454,27 +454,27 @@ func TestIntegrationV503HistoricalBackupHTTPRestore(t *testing.T) {
 			if _, err := os.Stat(confirmed.SafetyBackup); err != nil {
 				t.Fatalf("safety backup missing: %v", err)
 			}
-			wantNormalizedTables := 20
+			wantNormalizedTables := 21
 			if len(tc.previewExcluded) > 0 {
 				// Excluded tables are listed under Excluded, not Tables; the
-				// normalized layout still covers the full 20-table set.
-				wantNormalizedTables = 20 - len(tc.previewExcluded)
+				// normalized layout still covers the full 21-table set.
+				wantNormalizedTables = 21 - len(tc.previewExcluded)
 			}
-			if confirmed.Manifest.SchemaLayout != "s-ui-20" || len(confirmed.Manifest.Tables) != wantNormalizedTables {
-				t.Fatalf("normalized confirm manifest = layout:%q tables:%d (want s-ui-20/%d) excluded=%v",
-					confirmed.Manifest.SchemaLayout, len(confirmed.Manifest.Tables), wantNormalizedTables, confirmed.Manifest.Excluded)
+			if confirmed.Manifest.SchemaLayout != "s-ui-21" || len(confirmed.Manifest.Tables) != wantNormalizedTables || !apiManifestHasTable(confirmed.Manifest, "traffic_checkpoints") {
+				t.Fatalf("normalized confirm manifest = layout:%q tables:%d (want s-ui-21/%d) checkpoint:%v excluded=%v",
+					confirmed.Manifest.SchemaLayout, len(confirmed.Manifest.Tables), wantNormalizedTables, apiManifestHasTable(confirmed.Manifest, "traffic_checkpoints"), confirmed.Manifest.Excluded)
 			}
 			if len(tc.previewExcluded) > 0 && fmt.Sprint(confirmed.Manifest.Excluded) != fmt.Sprint(tc.previewExcluded) {
 				t.Fatalf("normalized confirm excluded = %v, want %v", confirmed.Manifest.Excluded, tc.previewExcluded)
 			}
-			// Safety backup is the actual pre-restore current 20-table state,
+			// Safety backup is the actual pre-restore current 21-table state,
 			// including the old stale idempotency row.
 			safetyManifest, err := database.InspectBackup(confirmed.SafetyBackup)
 			if err != nil {
 				t.Fatalf("InspectBackup safety: %v", err)
 			}
-			if safetyManifest.SchemaLayout != "s-ui-20" || len(safetyManifest.Tables) != 20 {
-				t.Fatalf("safety backup manifest = layout:%q tables:%d", safetyManifest.SchemaLayout, len(safetyManifest.Tables))
+			if safetyManifest.SchemaLayout != "s-ui-21" || len(safetyManifest.Tables) != 21 || !apiManifestHasTable(*safetyManifest, "traffic_checkpoints") {
+				t.Fatalf("safety backup manifest = layout:%q tables:%d checkpoint:%v", safetyManifest.SchemaLayout, len(safetyManifest.Tables), apiManifestHasTable(*safetyManifest, "traffic_checkpoints"))
 			}
 			safetyIdem := iv5DecodeTableRows(t, confirmed.SafetyBackup, "client_idempotencies")
 			foundStale := false

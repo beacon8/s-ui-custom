@@ -94,6 +94,9 @@ func TestRestoreBackupConfirmedBindsCurrentAndLegacyManifest(t *testing.T) {
 		if legacyManifestA.SchemaLayout != "" || len(legacyManifestA.Tables) != 16 {
 			t.Fatalf("legacy manifest = layout:%q tables:%d", legacyManifestA.SchemaLayout, len(legacyManifestA.Tables))
 		}
+		if currentManifestA.SchemaLayout != "s-ui-21" || !backupManifestHasTable(currentManifestA, "traffic_checkpoints") {
+			t.Fatalf("current manifest missing s-ui-21 checkpoint table: %+v", currentManifestA)
+		}
 
 		copyToPath := func(t *testing.T, data []byte) string {
 			t.Helper()
@@ -117,11 +120,11 @@ func TestRestoreBackupConfirmedBindsCurrentAndLegacyManifest(t *testing.T) {
 		cases := []tc{
 			{
 				name: "current", aBytes: backupBytes(t, currentA), bBytes: backupBytes(t, currentB),
-				confirmed: &currentManifestA, wantLayout: "s-ui-20",
+				confirmed: &currentManifestA, wantLayout: "s-ui-21",
 			},
 			{
 				name: "legacy16", aBytes: backupBytes(t, legacyA), bBytes: backupBytes(t, legacyB),
-				confirmed: legacyManifestA, wantLayout: "s-ui-20",
+				confirmed: legacyManifestA, wantLayout: "s-ui-21",
 			},
 		}
 		for _, tc := range cases {
@@ -156,7 +159,7 @@ func TestRestoreBackupConfirmedBindsCurrentAndLegacyManifest(t *testing.T) {
 				assertConfirmedRestoreTargetUnchanged(t, db, markerID, staleKey, len(preBefore))
 
 				// Unchanged confirmed A restores successfully (legacy normalizes
-				// from the original manifest to s-ui-20 internally).
+				// from the original manifest to s-ui-21 internally).
 				path = copyToPath(t, tc.aBytes)
 				result, err := database.RestoreBackupConfirmed(path, tc.confirmed)
 				if err != nil {
@@ -164,6 +167,9 @@ func TestRestoreBackupConfirmedBindsCurrentAndLegacyManifest(t *testing.T) {
 				}
 				if result.Manifest.SchemaLayout != tc.wantLayout {
 					t.Fatalf("result layout = %q, want %q", result.Manifest.SchemaLayout, tc.wantLayout)
+				}
+				if !backupManifestHasTable(result.Manifest, "traffic_checkpoints") {
+					t.Fatalf("normalized result missing checkpoint table: %+v", result.Manifest)
 				}
 				if result.SafetyBackup == "" {
 					t.Fatal("confirmed restore did not create safety backup")
@@ -283,7 +289,7 @@ func TestRestoreBackupConfirmedExcludedManifestRepresentations(t *testing.T) {
 				if err != nil {
 					t.Fatalf("RestoreBackupConfirmed(%s) failed without a swap: %v", tc.name, err)
 				}
-				if result.Manifest.SchemaLayout != "s-ui-20" || result.SafetyBackup == "" {
+				if result.Manifest.SchemaLayout != "s-ui-21" || !backupManifestHasTable(result.Manifest, "traffic_checkpoints") || result.SafetyBackup == "" {
 					t.Fatalf("restore result %s = %+v", tc.name, result)
 				}
 				var fixture model.Client

@@ -1488,6 +1488,10 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if err != nil {
 			return fail(err)
 		}
+		sourceLayout, err := resolveBackupLayout(originalManifest, specs)
+		if err != nil {
+			return fail(err)
+		}
 		normPath, normManifest, normCleanup, err := normalizeLegacyBackup(opts.Source.Path, originalManifest, specs)
 		if err != nil {
 			return fail(err)
@@ -1498,8 +1502,14 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, normPath, normManifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
 			return fail(fmt.Errorf("staging source backup: %w", err))
 		}
-		if err := runDataMigration(workDB, config.DBSQLite); err != nil {
-			return fail(err)
+		// Layout 20/21 backups already contain all phase-02 tables; staging
+		// them must not rerun 02 backfills merely because a migration marker is
+		// absent. Older layouts were normalized with their required backfill
+		// above (and carry markers), so only keep the legacy re-check there.
+		if sourceLayout.Key != "20" && sourceLayout.Key != "21" {
+			if err := runDataMigration(workDB, config.DBSQLite); err != nil {
+				return fail(err)
+			}
 		}
 
 	case "postgres":

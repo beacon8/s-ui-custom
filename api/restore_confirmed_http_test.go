@@ -88,6 +88,15 @@ func assertConfirmTargetUnchanged(t *testing.T, markerID uint, staleKey, uploadI
 	}
 }
 
+func apiManifestHasTable(m database.BackupManifest, name string) bool {
+	for _, table := range m.Tables {
+		if table.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 func runCookieRestoreSwapCase(t *testing.T, aBytes, bBytes []byte, wantTables int, wantLayout string, stage string) {
 	t.Helper()
 	srv, client := iv5StartAPIServer(t)
@@ -116,6 +125,9 @@ func runCookieRestoreSwapCase(t *testing.T, aBytes, bBytes []byte, wantTables in
 	}
 	if wantLayout != "" && preview.Manifest.SchemaLayout != wantLayout {
 		t.Fatalf("preview layout=%q want %q", preview.Manifest.SchemaLayout, wantLayout)
+	}
+	if wantLayout == "s-ui-21" && !apiManifestHasTable(preview.Manifest, "traffic_checkpoints") {
+		t.Fatalf("preview manifest missing checkpoint table: %+v", preview.Manifest)
 	}
 	if wantTables > 0 && len(preview.Manifest.Tables) != wantTables {
 		t.Fatalf("preview tables=%d want %d", len(preview.Manifest.Tables), wantTables)
@@ -160,7 +172,7 @@ func runCookieRestoreSwapCase(t *testing.T, aBytes, bBytes []byte, wantTables in
 }
 
 func TestCookieHTTPRestoreConfirmedRejectsReplacementAtOuterBoundary(t *testing.T) {
-	// Current 20-table packages A/B (same backend/version/layout, different content).
+	// Current 21-table packages A/B (same backend/version/layout, different content).
 	srvSeed, clientSeed := iv5StartAPIServer(t)
 	iv5LoginReal(t, srvSeed, clientSeed, "admin", "admin")
 	db := database.GetDB()
@@ -201,7 +213,7 @@ func TestCookieHTTPRestoreConfirmedRejectsReplacementAtOuterBoundary(t *testing.
 		wantTables int
 		wantLayout string
 	}{
-		{name: "current", a: currentA, b: currentB, wantTables: 20, wantLayout: "s-ui-20"},
+		{name: "current", a: currentA, b: currentB, wantTables: 21, wantLayout: "s-ui-21"},
 		{name: "legacy16", a: legacyA, b: legacyB, wantTables: 16, wantLayout: ""},
 	} {
 		for _, stage := range []string{"before_confirm", "after_revalidate"} {
@@ -302,7 +314,7 @@ func TestCookieHTTPRestoreConfirmedCurrentSuccessAndSafetyBackup(t *testing.T) {
 		Manifest   database.BackupManifest `json:"manifest"`
 	}
 	iv5DecodeObj(t, previewMsg, &preview)
-	if preview.UploadID == "" || !preview.Compatible || preview.Manifest.SchemaLayout != "s-ui-20" {
+	if preview.UploadID == "" || !preview.Compatible || preview.Manifest.SchemaLayout != "s-ui-21" || !apiManifestHasTable(preview.Manifest, "traffic_checkpoints") {
 		t.Fatalf("preview = %+v", preview)
 	}
 	status, confirmMsg, confirmRaw := iv5PostAction(t, client, srv.URL, "restoreConfirm", url.Values{"uploadId": {preview.UploadID}})
@@ -321,11 +333,11 @@ func TestCookieHTTPRestoreConfirmedCurrentSuccessAndSafetyBackup(t *testing.T) {
 		t.Fatalf("safety backup missing: %v", err)
 	}
 	safetyManifest, err := database.InspectBackup(confirmed.SafetyBackup)
-	if err != nil || safetyManifest.SchemaLayout != "s-ui-20" {
+	if err != nil || safetyManifest.SchemaLayout != "s-ui-21" || len(safetyManifest.Tables) != 21 || !apiManifestHasTable(*safetyManifest, "traffic_checkpoints") {
 		t.Fatalf("safety backup manifest = %+v err=%v", safetyManifest, err)
 	}
-	if confirmed.Manifest.SchemaLayout != "s-ui-20" {
-		t.Fatalf("confirmed manifest layout=%q", confirmed.Manifest.SchemaLayout)
+	if confirmed.Manifest.SchemaLayout != "s-ui-21" || len(confirmed.Manifest.Tables) != 21 || !apiManifestHasTable(confirmed.Manifest, "traffic_checkpoints") {
+		t.Fatalf("confirmed manifest = %+v", confirmed.Manifest)
 	}
 	var restored model.Client
 	if err := db.Where("name = ?", "confirmed-current-A").First(&restored).Error; err != nil {
@@ -420,7 +432,7 @@ func TestCookieHTTPRestoreConfirmedExcludedManifestRepresentations(t *testing.T)
 				Manifest     database.BackupManifest `json:"manifest"`
 			}
 			iv5DecodeObj(t, confirmMsg, &confirmed)
-			if confirmed.SafetyBackup == "" || confirmed.Manifest.SchemaLayout != "s-ui-20" {
+			if confirmed.SafetyBackup == "" || confirmed.Manifest.SchemaLayout != "s-ui-21" || !apiManifestHasTable(confirmed.Manifest, "traffic_checkpoints") {
 				t.Fatalf("confirm %s = %+v", tc.name, confirmed)
 			}
 			if _, err := os.Stat(confirmed.SafetyBackup); err != nil {

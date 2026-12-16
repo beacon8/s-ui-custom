@@ -57,6 +57,15 @@ func iv5DecodeSuibakRows(t *testing.T, path, table string) []map[string]any {
 	return rows
 }
 
+func iv5ManifestHasTable(m database.BackupManifest, name string) bool {
+	for _, table := range m.Tables {
+		if table.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 func iv5VerifyTargetIdempotencies(t *testing.T, targetDB *gorm.DB, expected []model.ClientIdempotency) {
 	t.Helper()
 	var got []model.ClientIdempotency
@@ -171,7 +180,7 @@ func TestIntegrationV503IdempotencyBackupAndMigration(t *testing.T) {
 		}
 
 		sample := iv4SeedRichSample(t, sourceDB)
-		// Real 20-table business sample plus committed idempotency results for
+		// Real 21-table business sample plus committed idempotency results for
 		// distinct stable admin actors and a shared key across actors.
 		expectedIdem := []model.ClientIdempotency{
 			{ActorId: sample.AdminID, IdemKey: "v5-idem-a", RequestHash: "hash-a", Kind: "batch", Result: `{"clientId":42}`, CreatedAt: 1700001000},
@@ -206,8 +215,8 @@ func TestIntegrationV503IdempotencyBackupAndMigration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("InspectBackup include: %v", err)
 		}
-		if includeManifest.SchemaLayout != "s-ui-20" || len(includeManifest.Tables) != 20 {
-			t.Fatalf("include backup manifest = layout:%q tables:%d, want s-ui-20/20", includeManifest.SchemaLayout, len(includeManifest.Tables))
+		if includeManifest.SchemaLayout != "s-ui-21" || len(includeManifest.Tables) != 21 || !iv5ManifestHasTable(*includeManifest, "traffic_checkpoints") {
+			t.Fatalf("include backup manifest = layout:%q tables:%d checkpoint:%v, want s-ui-21/21 with checkpoint", includeManifest.SchemaLayout, len(includeManifest.Tables), iv5ManifestHasTable(*includeManifest, "traffic_checkpoints"))
 		}
 		includeIdemRows := iv5DecodeSuibakRows(t, includePath, "client_idempotencies")
 		if len(includeIdemRows) != len(expectedIdem) {
@@ -225,8 +234,8 @@ func TestIntegrationV503IdempotencyBackupAndMigration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("InspectBackup exclude: %v", err)
 		}
-		if excludeManifest.SchemaLayout != "s-ui-20" || len(excludeManifest.Tables) != 19 || len(excludeManifest.Excluded) != 1 || excludeManifest.Excluded[0] != "stats" {
-			t.Fatalf("exclude backup manifest = layout:%q tables:%d excluded=%v", excludeManifest.SchemaLayout, len(excludeManifest.Tables), excludeManifest.Excluded)
+		if excludeManifest.SchemaLayout != "s-ui-21" || len(excludeManifest.Tables) != 20 || len(excludeManifest.Excluded) != 1 || excludeManifest.Excluded[0] != "stats" || !iv5ManifestHasTable(*excludeManifest, "traffic_checkpoints") {
+			t.Fatalf("exclude backup manifest = layout:%q tables:%d excluded=%v checkpoint:%v", excludeManifest.SchemaLayout, len(excludeManifest.Tables), excludeManifest.Excluded, iv5ManifestHasTable(*excludeManifest, "traffic_checkpoints"))
 		}
 		excludeIdemRows := iv5DecodeSuibakRows(t, excludePath, "client_idempotencies")
 		if len(excludeIdemRows) != len(expectedIdem) {
