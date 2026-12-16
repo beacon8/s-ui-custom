@@ -8,7 +8,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"runtime"
 	"testing"
 	"time"
 
@@ -22,20 +21,27 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-func crpHTTPRateWaitNextMillis(t *testing.T) {
-	t.Helper()
-	start := time.Now().UnixMilli()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().UnixMilli() == start {
-		if time.Now().After(deadline) {
-			t.Fatal("clock did not advance within bounded wait")
-		}
-		runtime.Gosched()
-	}
-}
-
 func crpHTTPRateExchangeTraffic(t *testing.T, client, tracked net.Conn, up, down int) {
 	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	if err := client.SetDeadline(deadline); err != nil {
+		t.Fatal("set exchange client deadline failed")
+	}
+	if err := tracked.SetDeadline(deadline); err != nil {
+		t.Fatal("set exchange tracked deadline failed")
+	}
+	closeBoth := func() {
+		_ = tracked.Close()
+		_ = client.Close()
+	}
+	waitDone := func(done <-chan error) {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			closeBoth()
+			t.Fatal("synthetic exchange did not finish within bounded wait")
+		}
+	}
 	if up > 0 {
 		done := make(chan error, 1)
 		go func() {
@@ -44,10 +50,20 @@ func crpHTTPRateExchangeTraffic(t *testing.T, client, tracked net.Conn, up, down
 		}()
 		buffer := make([]byte, up)
 		if _, err := io.ReadFull(tracked, buffer); err != nil {
+			closeBoth()
+			waitDone(done)
 			t.Fatal("synthetic upload read failed")
 		}
-		if err := <-done; err != nil {
-			t.Fatal("synthetic upload write failed")
+		select {
+		case err := <-done:
+			if err != nil {
+				closeBoth()
+				t.Fatal("synthetic upload write failed")
+			}
+		case <-time.After(2 * time.Second):
+			closeBoth()
+			waitDone(done)
+			t.Fatal("synthetic upload write not collected")
 		}
 	}
 	if down > 0 {
@@ -58,10 +74,20 @@ func crpHTTPRateExchangeTraffic(t *testing.T, client, tracked net.Conn, up, down
 			done <- err
 		}()
 		if _, err := tracked.Write(make([]byte, down)); err != nil {
+			closeBoth()
+			waitDone(done)
 			t.Fatal("synthetic download write failed")
 		}
-		if err := <-done; err != nil {
-			t.Fatal("synthetic download read failed")
+		select {
+		case err := <-done:
+			if err != nil {
+				closeBoth()
+				t.Fatal("synthetic download read failed")
+			}
+		case <-time.After(2 * time.Second):
+			closeBoth()
+			waitDone(done)
+			t.Fatal("synthetic download read not collected")
 		}
 	}
 }
@@ -114,7 +140,7 @@ func TestClientRuntimePageRateHTTPDualAuthDualBackend(t *testing.T) {
 		srv, token, apiv2 := clientResourceServer(t)
 		apiv2.ReloadTokens()
 		if _, err := (&service.SettingService{}).GetAllSetting(); err != nil {
-			t.Fatalf("seed settings: %v", err)
+			t.Fatal("seed settings failed")
 		}
 		db := database.GetDB()
 		diagCore := core.NewCore()
@@ -122,13 +148,13 @@ func TestClientRuntimePageRateHTTPDualAuthDualBackend(t *testing.T) {
 		t.Cleanup(func() {
 			if diagCore.IsRunning() {
 				if err := cfgSvc.StopCore(); err != nil {
-					t.Errorf("stop diagnostic core: %v", err)
+					t.Error("stop diagnostic core failed")
 				}
 			}
 			service.NewConfigService(nil)
 		})
 		if err := cfgSvc.SetMaintenance(true); err != nil {
-			t.Fatalf("maintenance on: %v", err)
+			t.Fatal("maintenance on failed")
 		}
 		port := crpHTTPFreePort(t)
 		inboundPayload, err := json.Marshal(map[string]any{
@@ -137,14 +163,14 @@ func TestClientRuntimePageRateHTTPDualAuthDualBackend(t *testing.T) {
 			"listen": "127.0.0.1", "listen_port": port,
 		})
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("encode inbound payload failed")
 		}
 		if _, err := cfgSvc.Save("inbounds", "new", inboundPayload, "", "admin", "panel.example"); err != nil {
-			t.Fatalf("save loopback inbound: %v", err)
+			t.Fatal("save loopback inbound failed")
 		}
 		var inbound model.Inbound
 		if err := db.Where("tag = ?", "crp-rate-in").First(&inbound).Error; err != nil {
-			t.Fatal(err)
+			t.Fatal("load loopback inbound failed")
 		}
 		panel := loginClientResource(t, srv)
 		const clientName = "crp-rate-http-alice"
@@ -154,18 +180,31 @@ func TestClientRuntimePageRateHTTPDualAuthDualBackend(t *testing.T) {
 			t.Fatalf("create client status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
 		}
 		var created v76CRUDResult
-		iv5DecodeObj(t, msg, &created)
+		rawCreated, err := json.Marshal(msg.Obj)
+		if err != nil {
+			t.Fatal("encode created client failed")
+		}
+		if err := json.Unmarshal(rawCreated, &created); err != nil {
+			t.Fatal("decode created client failed")
+		}
 		if created.ID == 0 {
 			t.Fatal("create returned no id")
 		}
 		if err := cfgSvc.SetMaintenance(false); err != nil {
-			t.Fatalf("maintenance off/start: %v", err)
+			t.Fatal("maintenance off/start failed")
 		}
 		if !diagCore.IsRunning() || diagCore.ClientIdentities()[clientName] != uint64(created.ID) {
 			t.Fatalf("core start running=%v identityMatch=%v", diagCore.IsRunning(), diagCore.ClientIdentities()[clientName] == uint64(created.ID))
 		}
 		tracker := diagCore.GetInstance().SessionTracker()
 		clientPeer, serverPeer := net.Pipe()
+		initialDeadline := time.Now().Add(10 * time.Second)
+		if err := clientPeer.SetDeadline(initialDeadline); err != nil {
+			t.Fatal("set client deadline failed")
+		}
+		if err := serverPeer.SetDeadline(initialDeadline); err != nil {
+			t.Fatal("set server deadline failed")
+		}
 		ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(created.ID), Name: clientName})
 		metadata := adapter.InboundContext{
 			Inbound:     "crp-rate-in",
@@ -223,23 +262,21 @@ func TestClientRuntimePageRateHTTPDualAuthDualBackend(t *testing.T) {
 
 		// Second consecutive boundary with positive actual duration: numbers on
 		// both auth paths, same page/runtime value.
-		crpHTTPRateWaitNextMillis(t)
 		crpHTTPRateExchangeTraffic(t, clientPeer, tracked, 9, 4)
 		second := tracker.GetStats()
 		if up, down, rows := crpHTTPRateUserStats(*second, clientName); up != 9 || down != 4 || rows != 2 {
 			t.Fatalf("second period up=%d down=%d rows=%d, want 9/4", up, down, rows)
 		}
 		observed := tracker.ClientRuntimeSummarySnapshot([]uint64{uint64(created.ID)}, clientName)
-		if !observed.PeriodComplete || observed.PeriodEndMs <= observed.PeriodStartMs || len(observed.Clients) != 1 {
-			t.Fatal("second observed period metadata incomplete")
+		if !observed.PeriodAvailable || observed.PeriodDuration <= 0 || observed.PeriodDuration > 60*time.Second || observed.PeriodAge < 0 || observed.PeriodAge > 60*time.Second || len(observed.Clients) != 1 {
+			t.Fatalf("second observed period available=%v durationPositive=%v ageValid=%v clients=%d", observed.PeriodAvailable, observed.PeriodDuration > 0, observed.PeriodAge >= 0 && observed.PeriodAge <= 60*time.Second, len(observed.Clients))
 		}
 		entry := observed.Clients[0]
 		if !entry.PeriodKnown || entry.PeriodOverflow || entry.PeriodUp != 9 || entry.PeriodDown != 4 {
 			t.Fatalf("second observed entry known=%v overflow=%v up=%d down=%d", entry.PeriodKnown, entry.PeriodOverflow, entry.PeriodUp, entry.PeriodDown)
 		}
-		duration := observed.PeriodEndMs - observed.PeriodStartMs
-		wantUp := float64(entry.PeriodUp) / (float64(duration) / 1000.0)
-		wantDown := float64(entry.PeriodDown) / (float64(duration) / 1000.0)
+		wantUp := float64(entry.PeriodUp) / observed.PeriodDuration.Seconds()
+		wantDown := float64(entry.PeriodDown) / observed.PeriodDuration.Seconds()
 		for i := 0; i < 2; i++ {
 			checkPage("cookie second", "/api", "", true, false, wantUp, wantDown)
 			checkRuntime("cookie second", "/api", "", true, false, wantUp, wantDown)
@@ -249,21 +286,19 @@ func TestClientRuntimePageRateHTTPDualAuthDualBackend(t *testing.T) {
 
 		// Repeated polls did not consume counters; next boundary shows only the
 		// new increment and updates HTTP rates to the new actual interval.
-		crpHTTPRateWaitNextMillis(t)
 		crpHTTPRateExchangeTraffic(t, clientPeer, tracked, 6, 2)
 		third := tracker.GetStats()
 		if up, down, rows := crpHTTPRateUserStats(*third, clientName); up != 6 || down != 2 || rows != 2 {
 			t.Fatalf("third period up=%d down=%d rows=%d, want 6/2", up, down, rows)
 		}
 		observed3 := tracker.ClientRuntimeSummarySnapshot([]uint64{uint64(created.ID)}, clientName)
-		if !observed3.PeriodComplete || observed3.PeriodEndMs <= observed3.PeriodStartMs || len(observed3.Clients) != 1 ||
+		if !observed3.PeriodAvailable || observed3.PeriodDuration <= 0 || observed3.PeriodDuration > 60*time.Second || observed3.PeriodAge < 0 || observed3.PeriodAge > 60*time.Second || len(observed3.Clients) != 1 ||
 			!observed3.Clients[0].PeriodKnown || observed3.Clients[0].PeriodOverflow ||
 			observed3.Clients[0].PeriodUp != 6 || observed3.Clients[0].PeriodDown != 2 {
 			t.Fatal("third observed period metadata invalid")
 		}
-		duration3 := observed3.PeriodEndMs - observed3.PeriodStartMs
-		wantUp3 := float64(observed3.Clients[0].PeriodUp) / (float64(duration3) / 1000.0)
-		wantDown3 := float64(observed3.Clients[0].PeriodDown) / (float64(duration3) / 1000.0)
+		wantUp3 := float64(observed3.Clients[0].PeriodUp) / observed3.PeriodDuration.Seconds()
+		wantDown3 := float64(observed3.Clients[0].PeriodDown) / observed3.PeriodDuration.Seconds()
 		checkPage("cookie third", "/api", "", true, false, wantUp3, wantDown3)
 		checkRuntime("cookie third", "/api", "", true, false, wantUp3, wantDown3)
 		checkPage("token third", "/apiv2", token, false, false, wantUp3, wantDown3)
