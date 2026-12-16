@@ -20,8 +20,6 @@
     :visible="dnsModal.visible"
     :index="dnsModal.index"
     :data="dnsModal.data"
-    :ts-tags="tsTags"
-    :rslvd-tags="rslvdTags"
     @close="closeDnsModal"
     @save="saveDnsModal"
   />
@@ -31,10 +29,7 @@
     :visible="dnsRuleModal.visible"
     :index="dnsRuleModal.index"
     :data="dnsRuleModal.data"
-    :clients="clients"
-    :in-tags="inboundTags"
     :server-tags="dnsServerTags"
-    :rule-sets="ruleSets"
     @close="closeDnsRuleModal"
     @save="saveDnsRuleModal"
   />
@@ -419,8 +414,9 @@
 </template>
 
 <script lang="ts" setup>
-import Data from '@/store/modules/data'
-import { computed, ref, onBeforeMount } from 'vue'
+import { basicsHidden } from '@/basics/useBasicsOptions'
+import { isPlainObject } from '@/clients/basicsSection'
+import { computed, ref, onBeforeMount, onBeforeUnmount } from 'vue'
 import { push } from 'notivue'
 import { i18n } from '@/locales'
 import DnsVue from '@/layouts/modals/Dns.vue'
@@ -456,16 +452,19 @@ const saveNotice = ref('')
 const applyResult = ref<ConfigSectionApply | undefined>(undefined)
 const applyAlertType = computed(() => configSectionApplyAlertType(applyResult.value))
 let loadSeq = 0
+let alive = true
+const validDns = (value: unknown) => value === null || isPlainObject(value)
 
 const loadDnsSection = async () => {
-  if (loading.value) return
+  if (loading.value || !alive || basicsHidden() || sectionReady.value) return
   const seq = ++loadSeq
   loading.value = true
   errorMessage.value = ''
   try {
     const msg = await getConfigSection<unknown>('dns')
-    if (seq !== loadSeq) return
-    if (!msg.success || !msg.obj) {
+    if (!alive || basicsHidden() || seq !== loadSeq) return
+    const version = typeof msg.obj?.version === 'string' ? msg.obj.version.trim() : ''
+    if (!msg.success || !msg.obj || !version || !validDns(msg.obj.value)) {
       errorMessage.value = msg.msg || i18n.global.t('failed')
       push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
       return
@@ -473,7 +472,7 @@ const loadDnsSection = async () => {
     const loaded = normalizeDns(msg.obj.value)
     dnsDraft.value = cloneConfigSectionValue(loaded, emptyDns())
     savedDns.value = cloneConfigSectionValue(loaded, emptyDns())
-    dnsVersion.value = msg.obj.version
+    dnsVersion.value = version
     saveNotice.value = ''
     applyResult.value = undefined
   } finally {
@@ -481,20 +480,22 @@ const loadDnsSection = async () => {
   }
 }
 
+const onVisibility = () => {
+  if (sectionReady.value) return
+  if (basicsHidden()) {
+    loadSeq++
+    loading.value = false
+  } else {
+    void loadDnsSection()
+  }
+}
 onBeforeMount(() => {
+  document.addEventListener('visibilitychange', onVisibility)
   void loadDnsSection()
 })
-
-const tsTags = computed((): string[] => {
-  return Data().endpoints?.filter(e => e.type == "tailscale").map(e => e.tag)
-})
-
-const rslvdTags = computed((): string[] => {
-  return Data().services?.filter(e => e.type == "resolved").map(e => e.tag)
-})
-
-const clients = computed((): string[] => {
-  return Data().clients.map(c => c.name)
+onBeforeUnmount(() => {
+  alive = false
+  document.removeEventListener('visibilitychange', onVisibility)
 })
 
 const stateChange = computed(() => {
@@ -502,7 +503,7 @@ const stateChange = computed(() => {
 })
 
 const saveConfig = async () => {
-  if (loading.value || !sectionReady.value) return
+  if (!alive || basicsHidden() || loading.value || !sectionReady.value) return
   loading.value = true
   errorMessage.value = ''
   saveNotice.value = ''
@@ -510,7 +511,9 @@ const saveConfig = async () => {
   const requestedDraft = cloneConfigSectionValue(dnsDraft.value, emptyDns())
   try {
     const msg = await saveConfigSection('dns', requestedDraft, dnsVersion.value)
-    if (!msg.success || !msg.obj) {
+    if (!alive) return
+    const version = typeof msg.obj?.version === 'string' ? msg.obj.version.trim() : ''
+    if (!msg.success || !msg.obj || !version || !validDns(msg.obj.value)) {
       errorMessage.value = msg.msg || i18n.global.t('failed')
       push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
       return
@@ -521,7 +524,7 @@ const saveConfig = async () => {
     if (!editedDuringSave) {
       dnsDraft.value = cloneConfigSectionValue(saved, emptyDns())
     }
-    dnsVersion.value = msg.obj.version
+    dnsVersion.value = version
     applyResult.value = msg.obj.apply
     saveNotice.value = configSectionApplyNotice(msg.obj.apply, (key: string) => i18n.global.t(key))
     push.success({ title: i18n.global.t('success'), message: saveNotice.value })
@@ -529,10 +532,6 @@ const saveConfig = async () => {
     loading.value = false
   }
 }
-
-const inboundTags = computed((): string[] => {
-  return [...(Data().inbounds?.map(o => o.tag) ?? []), ...(Data().endpoints?.filter(e => e.listen_port > 0).map(e => e.tag) ?? [])]
-})
 
 const dns = computed((): Dns => {
   return dnsDraft.value
@@ -553,10 +552,6 @@ const finalDns = computed({
 
 const dnsRules = computed((): dnsRule[] => {
   return <dnsRule[]>dns.value.rules
-})
-
-const ruleSets = computed((): string[] => {
-  return Data().config?.route?.rule_set?.map(r => r.tag) ?? []
 })
 
 let delDnsOverlay = ref(new Array<boolean>)

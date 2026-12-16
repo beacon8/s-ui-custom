@@ -104,6 +104,8 @@
       <DialVue
         v-if="!WithoutDial.includes(dnsServer.type)"
         :dial="dnsServer"
+        mode="basics"
+        :options-active="visible"
       />
       <oTlsVue
         v-if="HasTls.includes(dnsServer.type)"
@@ -282,16 +284,9 @@
           >
             <a-select
               v-model:value="dnsServer.endpoint"
-              style="width: 100%"
-            >
-              <a-select-option
-                v-for="item in tsTags"
-                :key="item"
-                :value="item"
-              >
-                {{ item }}
-              </a-select-option>
-            </a-select>
+              v-bind="tailscaleOptions"
+              style="width: 100%;"
+            />
           </a-form-item>
         </a-col>
         <a-col
@@ -306,16 +301,9 @@
           >
             <a-select
               v-model:value="dnsServer.service"
-              style="width: 100%"
-            >
-              <a-select-option
-                v-for="item in rslvdTags"
-                :key="item"
-                :value="item"
-              >
-                {{ item }}
-              </a-select-option>
-            </a-select>
+              v-bind="resolvedOptions"
+              style="width: 100%;"
+            />
           </a-form-item>
         </a-col>
         <a-col
@@ -353,7 +341,8 @@ import DocLink from '@/components/DocLink.vue'
 import oTlsVue from '@/components/tls/OutTLS.vue'
 import Headers from '@/components/Headers.vue'
 import RandomUtil from '@/plugins/randomUtil'
-import { PropType } from 'vue'
+import { defineComponent, ref } from 'vue'
+import { useDnsOptions } from '@/basics/useDnsOptions'
 import { DnsTypes, createDnsServer } from '@/types/dns'
 
 // One row of the predefined-hosts editor: a hostname and its comma-joined
@@ -363,21 +352,24 @@ interface PredefinedHost {
   name: string
   value: string
 }
-export default {
+export default defineComponent({
   components: { DocLink, DialVue, oTlsVue, Headers },
   props: {
     visible: { type: Boolean, required: true },
     // A JSON string of the DNS server being edited, empty when adding one.
     data: { type: String, default: '' },
     index: { type: Number, required: true },
-    tsTags: { type: Array as PropType<string[]>, default: () => [] },
-    rslvdTags: { type: Array as PropType<string[]>, default: () => [] },
   },
   emits: ['close', 'save'],
+  setup(props) {
+    const dnsServer = ref(createDnsServer('local', { tag: 'dns-' + RandomUtil.randomSeq(3) }))
+    const tailscaleOptions = useDnsOptions('tailscale', () => [dnsServer.value.endpoint], () => props.visible && dnsServer.value.type === 'tailscale')
+    const resolvedOptions = useDnsOptions('resolved', () => [dnsServer.value.service], () => props.visible && dnsServer.value.type === 'resolved')
+    return { dnsServer, tailscaleOptions, resolvedOptions }
+  },
   data() {
     return {
       title: "add",
-      dnsServer: createDnsServer("local",{tag: "dns-" + RandomUtil.randomSeq(3)}),
       dnsTypes: Object.keys(DnsTypes).map((key,index) => ({title: key, value: Object.values(DnsTypes)[index]})),
       HasServer: [DnsTypes.TCP, DnsTypes.UDP, DnsTypes.TLS, DnsTypes.QUIC, DnsTypes.HTTPS, DnsTypes.HTTP3],
       HasHeaders: [DnsTypes.HTTPS, DnsTypes.HTTP3],
@@ -467,5 +459,5 @@ export default {
       this.hostsPredefined = pds
     },
   }
-}
+})
 </script>

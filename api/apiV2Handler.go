@@ -55,6 +55,7 @@ func (a *APIv2Handler) initRouter(g *gin.RouterGroup) {
 	registerTlsPageRoutes(g)
 	registerServicesPageRoutes(g)
 	registerEndpointsPageRoutes(g)
+	registerDNSOptionRoutes(g)
 	registerConfigSectionRoutes(g, func(c *gin.Context) string { return a.tokenUsername(c) })
 }
 

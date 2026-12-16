@@ -18,17 +18,10 @@
           >
             <a-select
               v-model:value="rule.inbound"
+              v-bind="inboundOptions"
               mode="tags"
               style="width: 100%;"
-            >
-              <a-select-option
-                v-for="tag in inTags"
-                :key="tag"
-                :value="tag"
-              >
-                {{ tag }}
-              </a-select-option>
-            </a-select>
+            />
           </a-form-item>
         </a-col>
         <a-col
@@ -41,17 +34,10 @@
           >
             <a-select
               v-model:value="rule.auth_user"
+              v-bind="clientOptions"
               mode="tags"
               style="width: 100%;"
-            >
-              <a-select-option
-                v-for="c in clients"
-                :key="c"
-                :value="c"
-              >
-                {{ c }}
-              </a-select-option>
-            </a-select>
+            />
           </a-form-item>
         </a-col>
         <a-col
@@ -340,17 +326,10 @@
           >
             <a-select
               v-model:value="rule.rule_set"
+              v-bind="ruleSetOptions"
               mode="tags"
               style="width: 100%;"
-            >
-              <a-select-option
-                v-for="rs in ruleSets"
-                :key="rs"
-                :value="rs"
-              >
-                {{ rs }}
-              </a-select-option>
-            </a-select>
+            />
           </a-form-item>
         </a-col>
       </a-row>
@@ -415,6 +394,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import type { dnsRule as DnsRuleType } from '@/types/dns'
+import { useBasicsOptions } from '@/basics/useBasicsOptions'
+import { useDnsOptions } from '@/basics/useDnsOptions'
 
 // Only the fields this form reads or writes. The option groups are addressed
 // by key name at runtime, so the shape also carries a string index.
@@ -445,13 +426,11 @@ const model = defineModel<DnsRuleType>('rule', { required: true })
 // here. The computed returns the same object, so edits still reach the parent.
 const rule = computed(() => model.value as unknown as DnsRuleShape)
 
-defineProps<{
-  clients?: string[]
-  inTags?: string[]
-  rsTags?: string[]
-  deleteable?: boolean
-  ruleSets?: string[]
-}>()
+const props = defineProps<{ optionsActive?: boolean }>()
+const active = () => props.optionsActive !== false
+const inboundOptions = useBasicsOptions('inbound', () => rule.value.inbound ?? [], () => active() && rule.value.inbound !== undefined)
+const clientOptions = useBasicsOptions('client', () => rule.value.auth_user ?? [], () => active() && rule.value.auth_user !== undefined)
+const ruleSetOptions = useDnsOptions('rule-set', () => rule.value.rule_set ?? [], () => active() && rule.value.rule_set !== undefined)
 
 const menu = ref(false)
 const domainKeys = ['domain', 'domain_suffix', 'domain_keyword', 'domain_regex']
