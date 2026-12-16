@@ -1091,9 +1091,12 @@ func TestCoreApplyRouteOutboundExactNumericNoOpPreservesPersistedOptions(t *test
 		if string(persistedOpts["large_integer"]) != "9007199254740993" {
 			t.Fatalf("persisted options lost exact integer precision: got %s", persistedOpts["large_integer"])
 		}
-		meta := string(persistedOpts["precision_meta"])
-		if !strings.Contains(meta, `"retain":"yes"`) || !strings.Contains(meta, `"zero":0`) {
-			t.Fatalf("persisted non-dialing metadata lost or altered: %s", meta)
+		var meta map[string]any
+		if err := json.Unmarshal(persistedOpts["precision_meta"], &meta); err != nil {
+			t.Fatalf("persisted precision_meta invalid: %v", err)
+		}
+		if meta["retain"] != "yes" || meta["zero"] != float64(0) {
+			t.Fatalf("persisted non-dialing metadata lost or altered: %v", meta)
 		}
 		after := routeGuardSnapshotNow(t)
 		if after.AuditCount != before.AuditCount+1 || after.LastUpdate == 123 || !reflectEqualBindings(before.Bindings, after.Bindings) {

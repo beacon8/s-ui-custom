@@ -3,11 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"math/big"
-	"reflect"
 
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/util/common"
@@ -74,111 +70,210 @@ func managedRenamedClientHasBinding(tx *gorm.DB, oldFP, newFP map[uint]clientCor
 	return len(bindings) > 0, nil
 }
 
-func decodeJSONObjectNoPrecision(raw []byte) (map[string]interface{}, error) {
+func outboundOptionRawMap(raw []byte) (map[string]json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return map[string]interface{}{}, nil
+		return map[string]json.RawMessage{}, nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	var value interface{}
-	if err := dec.Decode(&value); err != nil {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
 		return nil, err
 	}
-	var extra interface{}
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return nil, fmt.Errorf("trailing JSON value")
-		}
-		return nil, err
-	}
-	obj, ok := value.(map[string]interface{})
-	if !ok {
-		return nil, fmt.Errorf("outbound options must be a JSON object")
+	if obj == nil {
+		obj = map[string]json.RawMessage{}
 	}
 	return obj, nil
 }
 
-func canonicalJSONValue(value interface{}) interface{} {
-	switch typed := value.(type) {
-	case map[string]interface{}:
-		out := make(map[string]interface{}, len(typed))
-		for k, v := range typed {
-			out[k] = canonicalJSONValue(v)
-		}
-		return out
-	case []interface{}:
-		out := make([]interface{}, len(typed))
-		for i, v := range typed {
-			out[i] = canonicalJSONValue(v)
-		}
-		return out
-	case json.Number:
-		if rat, ok := new(big.Rat).SetString(typed.String()); ok {
-			// Canonicalize exact numeric value (1, 1.0, 1e0) without routing
-			// through float64 and losing large integer precision.
-			return json.Number(rat.RatString())
-		}
-		return typed
-	default:
-		return value
+func outboundRequestExactOptionsJSON(raw []byte) (json.RawMessage, error) {
+	obj, err := outboundOptionRawMap(raw)
+	if err != nil {
+		return nil, err
 	}
+	delete(obj, "id")
+	delete(obj, "type")
+	delete(obj, "tag")
+	encoded, err := json.MarshalIndent(obj, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(encoded), nil
 }
 
-func normalizeCanonicalOutboundOptions(obj map[string]interface{}) map[string]interface{} {
-	normalized := canonicalJSONValue(obj).(map[string]interface{})
+func rawJSONStringEquals(raw json.RawMessage, want string) bool {
+	var value string
+	return json.Unmarshal(raw, &value) == nil && value == want
+}
+
+func rawJSONBool(raw json.RawMessage) (bool, bool) {
+	var value bool
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return false, false
+	}
+	return value, true
+}
+
+func normalizeOutboundOptionRawMap(obj map[string]json.RawMessage) map[string]json.RawMessage {
+	normalized := make(map[string]json.RawMessage, len(obj))
+	for k, v := range obj {
+		normalized[k] = v
+	}
 	for _, key := range []string{"username", "password"} {
-		if value, ok := normalized[key].(string); ok && value == "" {
+		if raw, ok := normalized[key]; ok && rawJSONStringEquals(raw, "") {
 			delete(normalized, key)
 		}
 	}
 	// Match model.Outbound.MarshalJSON: disabled TLS is omitted from the
 	// effective config/reference and is equivalent to absent TLS.
-	if tls, ok := normalized["tls"].(map[string]interface{}); ok {
-		if enabled, ok := tls["enabled"].(bool); ok && !enabled {
-			delete(normalized, "tls")
+	if tlsRaw, ok := normalized["tls"]; ok {
+		if tlsObj, err := outboundOptionRawMap(tlsRaw); err == nil {
+			if enabled, ok := rawJSONBool(tlsObj["enabled"]); ok && !enabled {
+				delete(normalized, "tls")
+			}
 		}
 	}
 	return normalized
 }
 
-func canonicalOutboundOptions(raw []byte) (map[string]interface{}, error) {
-	obj, err := decodeJSONObjectNoPrecision(raw)
-	if err != nil {
-		return nil, err
+func rawJSONSemanticEqual(a, b json.RawMessage) (bool, error) {
+	at := bytes.TrimSpace(a)
+	bt := bytes.TrimSpace(b)
+	if len(at) == 0 || len(bt) == 0 {
+		return false, fmt.Errorf("empty JSON value")
 	}
-	return normalizeCanonicalOutboundOptions(obj), nil
+	if at[0] == '{' || bt[0] == '{' {
+		if at[0] != '{' || bt[0] != '{' {
+			return false, nil
+		}
+		am, err := outboundOptionRawMap(at)
+		if err != nil {
+			return false, err
+		}
+		bm, err := outboundOptionRawMap(bt)
+		if err != nil {
+			return false, err
+		}
+		if len(am) != len(bm) {
+			return false, nil
+		}
+		for k, av := range am {
+			bv, ok := bm[k]
+			if !ok {
+				return false, nil
+			}
+			eq, err := rawJSONSemanticEqual(av, bv)
+			if err != nil || !eq {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	if at[0] == '[' || bt[0] == '[' {
+		if at[0] != '[' || bt[0] != '[' {
+			return false, nil
+		}
+		var as, bs []json.RawMessage
+		if err := json.Unmarshal(at, &as); err != nil {
+			return false, err
+		}
+		if err := json.Unmarshal(bt, &bs); err != nil {
+			return false, err
+		}
+		if len(as) != len(bs) {
+			return false, nil
+		}
+		for i := range as {
+			eq, err := rawJSONSemanticEqual(as[i], bs[i])
+			if err != nil || !eq {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	parseScalar := func(raw []byte) (interface{}, error) {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var value interface{}
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		return value, nil
+	}
+	av, err := parseScalar(at)
+	if err != nil {
+		return false, err
+	}
+	bv, err := parseScalar(bt)
+	if err != nil {
+		return false, err
+	}
+	switch x := av.(type) {
+	case nil:
+		return bv == nil, nil
+	case bool:
+		y, ok := bv.(bool)
+		return ok && x == y, nil
+	case string:
+		y, ok := bv.(string)
+		return ok && x == y, nil
+	case json.Number:
+		y, ok := bv.(json.Number)
+		return ok && x.String() == y.String(), nil
+	default:
+		return false, nil
+	}
 }
 
-func outboundEffectiveChanged(existing, edited model.Outbound, rawRequest json.RawMessage) (bool, error) {
+func outboundOptionMapsEqual(a, b map[string]json.RawMessage) (bool, error) {
+	if len(a) != len(b) {
+		return false, nil
+	}
+	for key, av := range a {
+		bv, ok := b[key]
+		if !ok {
+			return false, nil
+		}
+		eq, err := rawJSONSemanticEqual(av, bv)
+		if err != nil || !eq {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func outboundEffectiveChanged(existing, edited model.Outbound) (bool, error) {
 	if existing.Type != edited.Type || existing.Tag != edited.Tag {
 		return true, nil
 	}
-	existingOpts, err := canonicalOutboundOptions(existing.Options)
+	existingRaw, err := outboundOptionRawMap(existing.Options)
 	if err != nil {
 		return false, err
 	}
-	reqObj, err := decodeJSONObjectNoPrecision(rawRequest)
+	editedRaw, err := outboundOptionRawMap(edited.Options)
 	if err != nil {
 		return false, err
 	}
-	delete(reqObj, "id")
-	delete(reqObj, "type")
-	delete(reqObj, "tag")
-	requestOpts := normalizeCanonicalOutboundOptions(reqObj)
-	return !reflect.DeepEqual(existingOpts, requestOpts), nil
+	equal, err := outboundOptionMapsEqual(
+		normalizeOutboundOptionRawMap(existingRaw),
+		normalizeOutboundOptionRawMap(editedRaw),
+	)
+	return !equal, err
 }
 
 func outboundOptionsChanged(existingRaw, candidateRaw []byte) (bool, error) {
-	existingOpts, err := canonicalOutboundOptions(existingRaw)
+	existingObj, err := outboundOptionRawMap(existingRaw)
 	if err != nil {
 		return false, err
 	}
-	candidateOpts, err := canonicalOutboundOptions(candidateRaw)
+	candidateObj, err := outboundOptionRawMap(candidateRaw)
 	if err != nil {
 		return false, err
 	}
-	return !reflect.DeepEqual(existingOpts, candidateOpts), nil
+	equal, err := outboundOptionMapsEqual(
+		normalizeOutboundOptionRawMap(existingObj),
+		normalizeOutboundOptionRawMap(candidateObj),
+	)
+	return !equal, err
 }
 
 func boundOutboundIDs(tx *gorm.DB, ids []uint) (map[uint]bool, error) {

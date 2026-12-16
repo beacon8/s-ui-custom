@@ -73,6 +73,11 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
+		exactOptions, err := outboundRequestExactOptionsJSON(data)
+		if err != nil {
+			return err
+		}
+		outbound.Options = exactOptions
 		outbound.Type = strings.TrimSpace(outbound.Type)
 		outbound.Tag = strings.TrimSpace(outbound.Tag)
 		if outbound.Type == "" || outbound.Tag == "" {
@@ -113,7 +118,7 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			if err = validateNoBoundImplicitDefaultAfterChange(tx, 0, &outbound); err != nil {
 				return err
 			}
-			effectiveChanged, err = outboundEffectiveChanged(existing, outbound, data)
+			effectiveChanged, err = outboundEffectiveChanged(existing, outbound)
 			if err != nil {
 				return err
 			}
