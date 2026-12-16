@@ -15,6 +15,7 @@
     :index="providerModal.index"
     :data="providerModal.data"
     :tags="providerTags"
+    :http-clients="providerHttpClients"
     @close="closeProviderModal"
     @save="saveProviderModal"
   />
@@ -40,18 +41,23 @@
         <a-button
           type="primary"
           class="tls-section-action"
+          :loading="tlsSaving"
           @click="showModal(0)"
         >
           {{ $t('tls.addConfig') }}
         </a-button>
       </div>
 
+      <a-alert v-if="tlsError" type="error" show-icon :message="tlsError" />
+      <a-button v-if="tlsError" :loading="tlsLoading" @click="loadTlsPage">
+        {{ $t('ui.dbAdmin.refresh') }}
+      </a-button>
       <a-row
-        v-if="filteredTlsConfigs.length > 0"
+        v-if="tlsConfigs.length > 0"
         :gutter="[16, 16]"
       >
         <a-col
-          v-for="item in filteredTlsConfigs"
+          v-for="item in tlsConfigs"
           :key="item.id"
           :xs="24"
           :sm="12"
@@ -65,7 +71,7 @@
             :title="item.name"
           >
             <div style="margin-bottom: 8px; opacity: 0.65; font-size: 12px;">
-              {{ item.server?.server_name?.length > 0 ? item.server.server_name : "-" }}
+              {{ item.server?.server_name || '-' }}
             </div>
             <a-row :gutter="[8, 6]">
               <a-col :span="12">
@@ -160,11 +166,18 @@
         </a-col>
       </a-row>
       <p
-        v-else
+        v-else-if="tlsReady"
         class="tls-empty"
       >
         {{ $t('tls.emptyConfigs') }}
       </p>
+      <a-pagination
+        v-if="tlsTotal > 20"
+        v-model:current="tlsPage"
+        :page-size="20"
+        :total="tlsTotal"
+        :show-size-changer="false"
+      />
     </section>
 
     <a-divider class="tls-divider" />
@@ -224,7 +237,7 @@
         :gutter="[16, 16]"
       >
         <a-col
-          v-for="(item, index) in filteredProviders"
+          v-for="item in filteredProviders"
           :key="item.tag"
           :xs="24"
           :sm="12"
@@ -245,7 +258,7 @@
                 {{ $t('rule.domain') }}
               </a-col>
               <a-col :span="12">
-                <template v-if="item.domain?.length > 0">
+                <template v-if="item.type !== 'tailscale' && item.domain?.length">
                   <a-tooltip placement="bottom">
                     <template #title>
                       <div dir="ltr">
@@ -266,7 +279,7 @@
                 {{ $t('objects.tls') }}
               </a-col>
               <a-col :span="12">
-                <template v-if="providerUsers(item.tag).length > 0">
+                <template v-if="providerUsers(item.tag).length > 0 && providerUsers(item.tag).length === providerUsage[item.tag]">
                   <a-tooltip placement="bottom">
                     <template #title>
                       <div dir="ltr">
@@ -276,11 +289,11 @@
                         >{{ t }}<br></span>
                       </div>
                     </template>
-                    <span>{{ providerUsers(item.tag).length }}</span>
+                    <span>{{ providerUsage[item.tag] }}</span>
                   </a-tooltip>
                 </template>
                 <template v-else>
-                  -
+                  {{ providerUsage[item.tag] || '-' }}
                 </template>
               </a-col>
             </a-row>
@@ -291,7 +304,7 @@
                   type="text"
                   shape="circle"
                   :aria-label="$t('actions.edit')"
-                  @click="showProviderModal(index)"
+                  @click="showProviderModal(providers.indexOf(item))"
                 >
                   <template #icon>
                     <AppIcon name="file-edit" />
@@ -301,12 +314,12 @@
               <!-- Deleting a provider a TLS config still references would leave a
                    dangling tag, which stops the core from starting. -->
               <a-popconfirm
-                v-if="providerUsers(item.tag).length == 0"
+                v-if="providerUsage[item.tag] === 0"
                 :title="$t('confirm')"
                 :ok-text="$t('yes')"
                 :cancel-text="$t('no')"
                 ok-type="danger"
-                @confirm="delProvider(index)"
+                @confirm="delProvider(providers.indexOf(item))"
               >
                 <a-tooltip :title="$t('actions.del')">
                   <a-button
@@ -326,7 +339,7 @@
                   type="text"
                   shape="circle"
                   :aria-label="$t('actions.clone')"
-                  @click="cloneProvider(index)"
+                  @click="cloneProvider(providers.indexOf(item))"
                 >
                   <template #icon>
                     <AppIcon name="content-duplicate" />
@@ -350,10 +363,9 @@
 <script lang="ts" setup>
 import TlsVue from '@/layouts/modals/Tls.vue'
 import CertProviderVue from '@/layouts/modals/CertProvider.vue'
-import Data from '@/store/modules/data'
-import { computed, onBeforeMount, ref } from 'vue'
+import { computed, onBeforeMount, onBeforeUnmount, ref, watch } from 'vue'
 import { push } from 'notivue'
-import { Inbound } from '@/types/inbounds'
+import { readTlsName, readTlsPage, readTlsProviderUsage, saveTls, type TlsInboundRef, type TlsSaveAction } from '@/tls/api'
 import { tls, certProvider } from '@/types/tls'
 import { i18n } from '@/locales'
 import {
@@ -367,31 +379,77 @@ import { basicsJsonEqual, cloneJson, isPlainObject } from '@/clients/basicsSecti
 
 const search = ref('')
 
-const filteredTlsConfigs = computed(() => {
-  const q = search.value.trim().toLowerCase()
-  const list = tlsConfigs.value as any[]
-  if (!q) return list
-  return list.filter(t => JSON.stringify(t).toLowerCase().includes(q))
-})
-
 const filteredProviders = computed(() => {
   const q = search.value.trim().toLowerCase()
-  const list = providers.value as any[]
-  if (!q) return list
-  return list.filter(p => JSON.stringify(p).toLowerCase().includes(q))
+  return q ? providers.value.filter(p => JSON.stringify(p).toLowerCase().includes(q)) : providers.value
 })
 
-const tlsConfigs = computed((): tls[] => {
-  return Data().tlsConfigs
+const tlsConfigs = ref<tls[]>([])
+const tlsPage = ref(1)
+const tlsTotal = ref(0)
+const tlsReady = ref(false)
+const tlsLoading = ref(false)
+const tlsSaving = ref(false)
+const tlsError = ref('')
+const inboundRefs = ref<TlsInboundRef[]>([])
+const inboundTagsByTls = computed(() => {
+  const byTls = new Map<number, string[]>()
+  for (const inbound of inboundRefs.value) {
+    const tags = byTls.get(inbound.tls_id) ?? []
+    tags.push(inbound.tag)
+    byTls.set(inbound.tls_id, tags)
+  }
+  return byTls
 })
+const tlsInbounds = (id: number): string[] => inboundTagsByTls.value.get(id) ?? []
 
-const inbounds = computed((): Inbound[] => {
-  return Data().inbounds
-})
+let tlsReadSeq = 0
+let tlsModalSeq = 0
+let alive = true
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+let pollTimer: ReturnType<typeof setInterval> | undefined
+const hidden = () => document.hidden || document.visibilityState === 'hidden'
 
-const tlsInbounds = (id: number): string[] => {
-  return inbounds.value.filter(i => i.tls_id == id).map(i => i.tag)
+const invalidateTlsRead = () => {
+  tlsReadSeq++
+  tlsLoading.value = false
 }
+
+const loadTlsPage = async () => {
+  if (!alive || hidden()) return
+  const seq = ++tlsReadSeq
+  tlsLoading.value = true
+  try {
+    const msg = await readTlsPage(tlsPage.value, search.value.trim())
+    if (!alive || seq !== tlsReadSeq || hidden()) return
+    if (!msg.success || !Array.isArray(msg.obj?.items) || !Array.isArray(msg.obj?.inbounds) || !Number.isInteger(msg.obj?.total)) {
+      tlsError.value = msg.msg || i18n.global.t('failed')
+      return
+    }
+    tlsTotal.value = msg.obj.total
+    const lastPage = Math.max(1, Math.ceil(tlsTotal.value / 20))
+    if (tlsPage.value > lastPage) {
+      tlsPage.value = lastPage
+      return
+    }
+    tlsConfigs.value = msg.obj.items
+    inboundRefs.value = msg.obj.inbounds
+    tlsReady.value = true
+    tlsError.value = ''
+  } finally {
+    if (seq === tlsReadSeq) tlsLoading.value = false
+  }
+}
+
+watch(tlsPage, () => { void loadTlsPage() })
+watch(search, () => {
+  invalidateTlsRead()
+  clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    if (tlsPage.value === 1) void loadTlsPage()
+    else tlsPage.value = 1
+  }, 250)
+})
 
 const modal = ref({
   visible: false,
@@ -400,29 +458,54 @@ const modal = ref({
 })
 
 const showModal = (id: number) => {
+  const record = tlsConfigs.value.find(t => t.id === id)
+  if (id !== 0 && !record) return
+  tlsModalSeq++
   modal.value.id = id
-  modal.value.data = id == 0 ? '{}' : JSON.stringify(tlsConfigs.value.findLast(t => t.id == id))
+  modal.value.data = record ? JSON.stringify(record) : '{}'
   modal.value.visible = true
 }
-const clone = (obj: tls) => {
-  const data = <tls>JSON.parse(JSON.stringify(obj))
-  data.id = 0
-  while (tlsConfigs.value.findIndex(t => t.name == data.name) != -1) {
-    data.name += "-copy"
-  }
-  saveModal(data)
-}
 const closeModal = () => {
+  tlsModalSeq++
   modal.value.visible = false
 }
-const saveModal = async (data: tls) => {
-  const success = await Data().save("tls", data.id > 0 ? "edit" : "new", data)
-  if (success) modal.value.visible = false
+const writeTls = async (action: TlsSaveAction, data: tls | number, copy = false) => {
+  if (tlsSaving.value || !alive || hidden()) return
+  const modalSeq = tlsModalSeq
+  tlsSaving.value = true
+  invalidateTlsRead()
+  tlsError.value = ''
+  try {
+    if (copy && typeof data !== 'number') {
+      data.name += '-copy'
+      for (;;) {
+        const lookup = await readTlsName(data.name)
+        if (!alive || hidden()) return
+        if (!lookup.success || !Number.isInteger(lookup.obj?.total)) {
+          tlsError.value = lookup.msg || i18n.global.t('failed')
+          return
+        }
+        if (lookup.obj.total === 0) break
+        data.name += '-copy'
+      }
+    }
+    const msg = await saveTls(action, data)
+    if (!alive) return
+    if (!msg.success || msg.obj?.saved !== true) {
+      tlsError.value = msg.msg || i18n.global.t('failed')
+      return
+    }
+    if (!copy && action !== 'del' && modalSeq === tlsModalSeq) closeModal()
+    push.success({ title: i18n.global.t('success'), message: i18n.global.t('actions.save') })
+    await loadTlsPage()
+    void refreshProviderUsage()
+  } finally {
+    tlsSaving.value = false
+  }
 }
-
-const delTls = async (id: number) => {
-  await Data().save("tls", "del", id)
-}
+const clone = (item: tls) => writeTls('new', { ...cloneJson(item), id: 0 }, true)
+const saveModal = (data: tls) => writeTls(data.id > 0 ? 'edit' : 'new', data)
+const delTls = (id: number) => writeTls('del', id)
 
 // Certificate providers are their own top-level config array. The page keeps
 // only that array in a local draft/version; TLS entity CRUD stays on the
@@ -444,13 +527,13 @@ const validProvidersPayload = (value: unknown): value is certProvider[] =>
   Array.isArray(value) && value.every(isPlainObject)
 
 const loadProviders = async () => {
-  if (providerLoading.value) return
+  if (providerLoading.value || !alive || hidden()) return
   const seq = ++providerLoadSeq
   providerLoading.value = true
   providerError.value = ''
   try {
     const msg = await getConfigSection<unknown>('certificate_providers')
-    if (seq !== providerLoadSeq) return
+    if (!alive || seq !== providerLoadSeq || hidden()) return
     const version = typeof msg.obj?.version === 'string' ? msg.obj.version.trim() : ''
     if (!msg.success || !msg.obj || !version || !validProvidersPayload(msg.obj.value)) {
       providerError.value = msg.msg || i18n.global.t('failed')
@@ -467,11 +550,76 @@ const loadProviders = async () => {
   }
 }
 
+const providerTags = computed((): string[] => providers.value.map(p => p.tag))
+const providerUsage = ref<Record<string, number>>(Object.create(null))
+let providerUsageSeq = 0
+let usageLoading = false
+
+const getProviderUsage = async (tags: string[], current: () => boolean) => {
+  const counts: Record<string, number> = Object.create(null)
+  for (let offset = 0; offset < tags.length; offset += 100) {
+    if (!current()) return
+    const batch = tags.slice(offset, offset + 100)
+    const msg = await readTlsProviderUsage(batch)
+    if (!current() || !msg.success || !isPlainObject(msg.obj)) return
+    for (const tag of batch) {
+      const count = Object.hasOwn(msg.obj, tag) ? msg.obj[tag] : 0
+      if (!Number.isSafeInteger(count) || count < 0) return
+      counts[tag] = count
+    }
+  }
+  return counts
+}
+
+const refreshProviderUsage = async () => {
+  if (!alive || hidden()) return
+  const seq = ++providerUsageSeq
+  const current = () => alive && !hidden() && seq === providerUsageSeq
+  usageLoading = true
+  try {
+    const counts = await getProviderUsage(providerTags.value, current)
+    if (current()) providerUsage.value = counts ?? Object.create(null)
+  } finally {
+    if (seq === providerUsageSeq) usageLoading = false
+  }
+}
+
+watch(providerTags, () => { void refreshProviderUsage() })
+
+const onVisibilityChange = () => {
+  if (hidden()) {
+    invalidateTlsRead()
+    providerUsageSeq++
+    providerHttpSeq++
+    usageLoading = false
+    if (!providerReady.value) {
+      providerLoadSeq++
+      providerLoading.value = false
+    }
+    return
+  }
+  if (!tlsSaving.value) void loadTlsPage()
+  if (!providerReady.value) void loadProviders()
+  if (providerModal.value.visible) void loadProviderHttpClients(providerModalSeq)
+  void refreshProviderUsage()
+}
+
 onBeforeMount(() => {
-  void loadProviders()
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  onVisibilityChange()
+  pollTimer = setInterval(() => {
+    if (hidden()) return
+    if (!tlsLoading.value && !tlsSaving.value) void loadTlsPage()
+    if (!usageLoading && !tlsSaving.value) void refreshProviderUsage()
+  }, 10000)
 })
 
-const providerTags = computed((): string[] => providers.value.map(p => p.tag))
+onBeforeUnmount(() => {
+  alive = false
+  clearTimeout(searchTimer)
+  clearInterval(pollTimer)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
 
 const providerUsers = (tag: string): string[] =>
   tlsConfigs.value.filter(t => t.server?.certificate_provider == tag).map(t => t.name)
@@ -484,13 +632,28 @@ const providerTypeNames: Record<string, string> = {
 const providerTypeName = (type: string): string => providerTypeNames[type] ?? type
 
 const providerModal = ref({ visible: false, index: -1, data: "" })
+const providerHttpClients = ref<string[]>([])
+let providerHttpSeq = 0
+
+const loadProviderHttpClients = async (modalSeq: number) => {
+  const seq = ++providerHttpSeq
+  const msg = await getConfigSection<unknown>('basics')
+  if (!alive || hidden() || seq !== providerHttpSeq || modalSeq !== providerModalSeq || !msg.success || !isPlainObject(msg.obj?.value)) return
+  const items = msg.obj.value.http_clients
+  if (!Array.isArray(items)) return
+  providerHttpClients.value = items.flatMap(item =>
+    isPlainObject(item) && typeof item.tag === 'string' && item.tag ? [item.tag] : [],
+  )
+}
 
 const showProviderModal = (index: number) => {
-  if (!providerReady.value) return
+  if (!providerReady.value || !alive || hidden()) return
   providerModalSeq++
+  providerHttpClients.value = []
   providerModal.value.index = index
   providerModal.value.data = index == -1 ? '' : JSON.stringify(providers.value[index])
   providerModal.value.visible = true
+  void loadProviderHttpClients(providerModalSeq)
 }
 const closeProviderModal = () => {
   providerModalSeq++
@@ -532,14 +695,26 @@ const delProvider = async (index: number) => {
 }
 
 const saveProviders = async (): Promise<boolean> => {
-  if (!providerReady.value || providerLoading.value) return false
+  if (!providerReady.value || providerLoading.value || !alive || hidden()) return false
   providerLoading.value = true
   providerError.value = ''
   providerNotice.value = ''
   providerApply.value = undefined
   const submitted = cloneJson(providers.value)
   try {
+    const tags = new Set(submitted.map(p => p.tag))
+    const removed = savedProviders.value.filter(p => !tags.has(p.tag)).map(p => p.tag)
+    if (removed.length > 0) {
+      const use = await getProviderUsage(removed, () => alive && !hidden())
+      if (!alive || hidden()) return false
+      if (!use || removed.some(tag => use[tag] > 0)) {
+        providerError.value = i18n.global.t('failed')
+        push.error({ title: providerError.value })
+        return false
+      }
+    }
     const msg = await saveConfigSection('certificate_providers', submitted, providersVersion.value)
+    if (!alive) return false
     const version = typeof msg.obj?.version === 'string' ? msg.obj.version.trim() : ''
     if (!msg.success || !msg.obj || !version || !validProvidersPayload(msg.obj.value)) {
       providerError.value = msg.msg || i18n.global.t('failed')

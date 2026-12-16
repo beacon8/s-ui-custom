@@ -460,6 +460,11 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 			jsonMsg(c, "save", common.NewError("settings response requires object=settings, action=set and no initUsers"))
 			return
 		}
+	case "tlsSaved":
+		if obj != "tls" || (act != "new" && act != "edit" && act != "del") || initUsers != "" {
+			jsonMsg(c, "save", common.NewError("tlsSaved response requires a TLS create, edit or delete without initUsers"))
+			return
+		}
 	default:
 		jsonMsg(c, "save", common.NewError("unsupported response mode"))
 		return
@@ -469,9 +474,8 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 		jsonMsg(c, "save", err)
 		return
 	}
-	if response == "saved" {
-		// Saved means the write transaction committed. It deliberately says
-		// nothing about runtime application and carries no outbound payload.
+	if response == "saved" || response == "tlsSaved" {
+		// Saved confirms the database commit. The caller refreshes its bounded resource.
 		jsonObj(c, map[string]bool{"saved": true}, nil)
 		return
 	}

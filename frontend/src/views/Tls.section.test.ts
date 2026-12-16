@@ -65,8 +65,9 @@ const saveButton = (w: ReturnType<typeof mount>) => {
 }
 
 describe('Tls.vue certificate_providers section draft', () => {
-  it('loads only providers+version, saves array section, and leaves TLS entity CRUD on api/save', async () => {
+  it('loads the provider section and refreshes the bounded TLS page after a save acknowledgement', async () => {
     transport.setHandler((req) => {
+      if (req.url === 'api/tls/page') return ok({ items: [], inbounds: [], total: 0 })
       if (req.method === 'GET' && req.url === 'api/config/sections/certificate_providers') {
         return ok({ section: 'certificate_providers', value: initialProviders, version: 'prov-v1' })
       }
@@ -74,7 +75,7 @@ describe('Tls.vue certificate_providers section draft', () => {
         const value = (req.data as { value: unknown }).value
         return ok({ section: 'certificate_providers', value, version: 'prov-v2', apply: { state: 'applied', version: '3' } })
       }
-      if (req.method === 'POST' && req.url === 'api/save') return ok({ tls: [], config: {} })
+      if (req.method === 'POST' && req.url === 'api/save') return ok({ saved: true })
       return ok({})
     })
     const w = mountTls()
@@ -99,13 +100,14 @@ describe('Tls.vue certificate_providers section draft', () => {
     expect(vm.providerNotice).toBe('Save success · Applied')
     expect(transport.requests.some(r => r.url === 'api/save')).toBe(false)
 
-    // TLS entity CRUD still uses the existing api/save path.
     await vm.saveModal({ id: 1, name: 'tls-entity', server: {}, client: {} })
-    const legacy = transport.find('POST', 'api/save')
-    expect(legacy).toHaveLength(1)
-    const legacyForm = String(legacy[0].data)
-    expect(legacyForm).toContain('object=tls')
-    expect(legacyForm).toContain('action=edit')
+    const writes = transport.find('POST', 'api/save')
+    expect(writes).toHaveLength(1)
+    const form = new URLSearchParams(String(writes[0].data))
+    expect(form.get('object')).toBe('tls')
+    expect(form.get('action')).toBe('edit')
+    expect(form.get('response')).toBe('tlsSaved')
+    expect(transport.find('GET', 'api/tls/page')).toHaveLength(2)
   })
 
   it('keeps provider draft on edit/delete/clone failures and never fakes success', async () => {
@@ -205,7 +207,7 @@ describe('Tls.vue certificate_providers section draft', () => {
     expect(transport.find('POST', 'api/config/sections/certificate_providers')).toHaveLength(0)
     expect(transport.requests.some(r => r.url === 'api/save')).toBe(false)
     expect(vi.mocked(push.error)).toHaveBeenCalled()
-    const refresh = w.findAll('button').find(item => item.text().trim() === i18n.global.t('ui.dbAdmin.refresh'))
+    const refresh = w.findAll('.tls-section')[1].findAll('button').find(item => item.text().trim() === i18n.global.t('ui.dbAdmin.refresh'))
     expect(refresh).toBeTruthy()
     await refresh!.trigger('click')
     await settle()
@@ -222,7 +224,7 @@ describe('Tls.vue certificate_providers section draft', () => {
       if (req.method === 'GET' && req.url === 'api/config/sections/certificate_providers') {
         return new Promise<TransportReply>(resolve => { resolveLoad = resolve })
       }
-      if (req.method === 'POST' && req.url === 'api/save') return ok({ tls: [], config: {} })
+      if (req.method === 'POST' && req.url === 'api/save') return ok({ saved: true })
       return ok({})
     })
     const w = mountTls()
@@ -271,7 +273,7 @@ describe('Tls.vue certificate_providers section draft', () => {
       expect(w.findAll('button').some(item => item.text().trim() === 'Save')).toBe(false)
       expect(await vm.saveProviders()).toBe(false)
       expect(transport.find('POST', 'api/config/sections/certificate_providers')).toHaveLength(0)
-      const refresh = w.findAll('button').find(item => item.text().trim() === i18n.global.t('ui.dbAdmin.refresh'))
+      const refresh = w.findAll('.tls-section')[1].findAll('button').find(item => item.text().trim() === i18n.global.t('ui.dbAdmin.refresh'))
       expect(refresh).toBeTruthy()
       await refresh!.trigger('click')
       await settle()

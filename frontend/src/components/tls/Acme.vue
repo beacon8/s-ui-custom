@@ -328,7 +328,6 @@
 <script lang="ts">
 import { PropType } from 'vue'
 import { acme, certProvider } from '@/types/tls'
-import { httpClientTags } from '@/plugins/httpClient'
 
 // Edits one ACME entry of the config's certificate_providers list. The tag and
 // the type live in the modal around it, since every provider type carries them.
@@ -337,7 +336,8 @@ export default {
     // The modal holds the provider union and picks this form with a v-if on
     // the type, which the template checker cannot follow, so it is narrowed by
     // the computed below.
-    data: { type: Object as PropType<certProvider>, required: true }
+    data: { type: Object as PropType<certProvider>, required: true },
+    httpClients: { type: Array as PropType<string[]>, required: true },
   },
   data() {
     return {
@@ -358,14 +358,11 @@ export default {
     acme(): acme {
       return <acme>this.$props.data
     },
-    httpClients(): string[] {
-      return httpClientTags()
-    },
     // Preselect a declared client so the option never leaves an empty
     // reference behind; with none declared the select simply has nothing.
     optionHttpClient: {
       get(): boolean { return this.acme.http_client != undefined },
-      set(v: boolean) { this.acme.http_client = v ? this.httpClients[0] ?? '' : undefined }
+      set(v: boolean) { this.acme.http_client = v ? this.httpClients[0] : undefined }
     },
     domains: {
       get() { return this.acme.domain ? this.acme.domain.join(',') : "" },
