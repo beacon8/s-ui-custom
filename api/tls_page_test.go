@@ -148,9 +148,8 @@ func TestTlsPageAndSaveBothBackends(t *testing.T) {
 					t.Fatalf("accepted an excessive page limit: %s", raw)
 				}
 
-				post := func(action, response, data string) Msg {
+				postForm := func(form url.Values) Msg {
 					t.Helper()
-					form := url.Values{"object": {"tls"}, "action": {action}, "response": {response}, "data": {data}}
 					req, err := http.NewRequest(http.MethodPost, base+"/save", strings.NewReader(form.Encode()))
 					if err != nil {
 						t.Fatal(err)
@@ -173,17 +172,51 @@ func TestTlsPageAndSaveBothBackends(t *testing.T) {
 					return msg
 				}
 
+				post := func(action, response, data string) Msg {
+					return postForm(url.Values{"object": {"tls"}, "action": {action}, "response": {response}, "data": {data}})
+				}
+				for _, tc := range []struct{ object, action, response, initUsers string }{
+					{"outbounds", "new", "tlsSaved", ""},
+					{"tls", "set", "tlsSaved", ""},
+					{"tls", "new", "tlsSaved", "1"},
+					{"tls", "new", "saved", ""},
+					{"tls", "new", "settings", ""},
+					{"tls", "new", "summary", ""},
+				} {
+					recorder.reset()
+					msg := postForm(url.Values{"object": {tc.object}, "action": {tc.action}, "response": {tc.response}, "initUsers": {tc.initUsers}, "data": {`{"name":"must-not-save","server":{},"client":{}}`}})
+					if msg.Success || len(recorder.all()) != 0 {
+						t.Errorf("invalid save mode reached storage: %+v response=%+v statements=%d", tc, msg, len(recorder.all()))
+					}
+				}
+
+				assertSaved := func(msg Msg) {
+					t.Helper()
+					if !msg.Success {
+						t.Fatalf("small TLS save: %+v", msg)
+					}
+					ack := map[string]bool{}
+					iv5DecodeObj(t, msg, &ack)
+					if len(ack) != 1 || !ack["saved"] {
+						t.Fatalf("save acknowledgement leaked payload or apply state: %+v", msg)
+					}
+					assertBounded(t, false)
+				}
+
 				recorder.reset()
-				msg = post("edit", "tlsSaved", fmt.Sprintf(`{"id":%d,"name":%q,"server":{"enabled":false,"server_name":"one.example","certificate_provider":"offpage","certificate":"inline"},"client":{"alpn":["h2"]}}`, items[0].Id, "saved-"+auth.name))
-				ack := map[string]bool{}
-				if !msg.Success {
-					t.Fatalf("small TLS save: %+v", msg)
+				assertSaved(post("new", "tlsSaved", `{"name":"compact-created","server":{},"client":{}}`))
+				var created model.Tls
+				if err := db.Where("name = ?", "compact-created").First(&created).Error; err != nil {
+					t.Fatalf("compact TLS create did not persist: %v", err)
 				}
-				iv5DecodeObj(t, msg, &ack)
-				if len(ack) != 1 || !ack["saved"] {
-					t.Fatalf("save acknowledgement leaked payload or apply state: %+v", msg)
+				recorder.reset()
+				assertSaved(post("del", "tlsSaved", fmt.Sprint(created.Id)))
+				var remaining int64
+				if err := db.Model(&model.Tls{}).Where("id = ?", created.Id).Count(&remaining).Error; err != nil || remaining != 0 {
+					t.Fatalf("compact TLS delete left %d records: %v", remaining, err)
 				}
-				assertBounded(t, false)
+				recorder.reset()
+				assertSaved(post("edit", "tlsSaved", fmt.Sprintf(`{"id":%d,"name":%q,"server":{"enabled":false,"server_name":"one.example","certificate_provider":"offpage","certificate":"inline"},"client":{"alpn":["h2"]}}`, items[0].Id, "saved-"+auth.name)))
 				var linked model.Inbound
 				if err := db.First(&linked, inbounds[0].Id).Error; err != nil || !strings.Contains(string(linked.OutJson), "one.example") {
 					t.Fatalf("TLS edit did not rebuild the associated inbound: out_json=%s err=%v", linked.OutJson, err)

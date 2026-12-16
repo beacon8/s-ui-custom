@@ -109,7 +109,6 @@
 import { computed, defineComponent, ref, watch, type PropType } from 'vue'
 import { i18n } from '@/locales'
 import HttpUtils from '@/plugins/httputil'
-import Data from '@/store/modules/data'
 import { Outbound } from '@/types/outbounds'
 import { parseOutboundReplaceInput, replaceAddress } from '@/utils/outboundReplace'
 import { push } from 'notivue'
@@ -118,13 +117,6 @@ interface ReplaceReply {
   saved: number
   applied: boolean
   warning?: string
-  outbounds?: Outbound[]
-}
-
-interface ReplyMsg {
-  success: boolean
-  msg: string
-  obj?: ReplaceReply
 }
 
 export default defineComponent({
@@ -201,19 +193,18 @@ export default defineComponent({
         }
       })
       try {
-        const msg = await HttpUtils.post<ReplaceReply>('api/replaceOutbounds', { items }, { headers: { 'Content-Type': 'application/json' } }) as ReplyMsg
-        if (!msg.success) {
+        const msg = await HttpUtils.post<ReplaceReply>('api/replaceOutbounds', { items, response: 'summary' }, {
+          headers: { 'Content-Type': 'application/json' },
+        })
+        if (!msg.success || msg.obj?.saved !== items.length || typeof msg.obj.applied !== 'boolean') {
           submitError.value = msg.msg || i18n.global.t('failed')
           return
         }
-        if (msg.obj?.warning) {
+        if (msg.obj.warning) {
           applyWarning.value = msg.obj.warning
           push.error({ title: i18n.global.t('outboundReplace.savedNotAppliedTitle'), message: msg.obj.warning })
         } else {
-          push.success({ title: i18n.global.t('success'), message: i18n.global.t('outboundReplace.success', { count: msg.obj?.saved ?? props.targets.length }) })
-        }
-        if (msg.obj?.outbounds) {
-          Data().outbounds = msg.obj.outbounds
+          push.success({ title: i18n.global.t('success'), message: i18n.global.t('outboundReplace.success', { count: msg.obj.saved }) })
         }
         emit('done')
         emit('close')

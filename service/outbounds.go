@@ -256,18 +256,38 @@ type ReplaceOutboundItem struct {
 	Password   string `json:"password"`
 }
 
+type ReplaceOutboundsSummary struct {
+	Saved   int    `json:"saved"`
+	Applied bool   `json:"applied"`
+	Warning string `json:"warning,omitempty"`
+}
+
 type ReplaceOutboundsResult struct {
-	Saved     int                      `json:"saved"`
-	Applied   bool                     `json:"applied"`
-	Warning   string                   `json:"warning,omitempty"`
+	ReplaceOutboundsSummary
 	Outbounds []map[string]interface{} `json:"outbounds"`
 }
 
-// ReplaceServers updates server/server_port/username/password in place for a
-// batch of SOCKS/HTTP outbounds. All rows are validated before any write; a bad
-// target rolls the whole batch back. The other options, id, tag and type are
-// preserved byte-for-byte at the JSON value level.
+// ReplaceServers retains the legacy response with the refreshed outbound list.
 func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceOutboundsResult, error) {
+	summary, err := o.ReplaceServersSummary(items)
+	if err != nil {
+		return nil, err
+	}
+	result := &ReplaceOutboundsResult{ReplaceOutboundsSummary: *summary}
+	if list, err := o.GetAll(); err == nil {
+		result.Outbounds = *list
+	} else if result.Warning == "" {
+		result.Warning = fmt.Sprintf("configuration saved, but reloading the outbound list failed: %s", coreApplyErrorSummary(err))
+	}
+	return result, nil
+}
+
+// ReplaceServersSummary updates server/server_port/username/password in place
+// for a batch of SOCKS/HTTP outbounds. All rows are validated before any write;
+// a bad target rolls the whole batch back. The other options, id, tag and type
+// are preserved at the JSON value level. The result reports commit and apply
+// state without loading the outbound list.
+func (o *OutboundService) ReplaceServersSummary(items []ReplaceOutboundItem) (*ReplaceOutboundsSummary, error) {
 	if len(items) == 0 {
 		return nil, common.NewError("no outbound targets")
 	}
@@ -425,7 +445,7 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 	// Release the lifecycle guard after commit/rollback, before PublishCoreApply.
 	routeGuard.release()
 
-	result := &ReplaceOutboundsResult{Saved: len(items)}
+	result := &ReplaceOutboundsSummary{Saved: len(items)}
 	if corePtr == nil {
 		result.Warning = "configuration saved, but the core is not available"
 	} else {
@@ -447,11 +467,6 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 		default:
 			result.Warning = "configuration saved, but applying it failed: core apply result unavailable"
 		}
-	}
-	if list, err := o.GetAll(); err == nil {
-		result.Outbounds = *list
-	} else if result.Warning == "" {
-		result.Warning = fmt.Sprintf("configuration saved, but reloading the outbound list failed: %s", coreApplyErrorSummary(err))
 	}
 	return result, nil
 }
