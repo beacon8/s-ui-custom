@@ -63,6 +63,7 @@ func (o *EndpointService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 
 func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 	var err error
+	plan := coreApplyPlanFrom(tx)
 
 	switch act {
 	case "new", "edit":
@@ -89,17 +90,19 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
-		if corePtr.IsRunning() {
+		var oldTag string
+		if act == "edit" {
+			err = tx.Model(model.Endpoint{}).Select("tag").Where("id = ?", endpoint.Id).Find(&oldTag).Error
+			if err != nil {
+				return err
+			}
+		}
+		if plan == nil && corePtr.IsRunning() {
 			configData, err := endpoint.MarshalJSON()
 			if err != nil {
 				return err
 			}
 			if act == "edit" {
-				var oldTag string
-				err = tx.Model(model.Endpoint{}).Select("tag").Where("id = ?", endpoint.Id).Find(&oldTag).Error
-				if err != nil {
-					return err
-				}
 				err = corePtr.RemoveEndpoint(oldTag)
 				if err != nil && err != os.ErrInvalid {
 					return err
@@ -115,13 +118,18 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
+		if plan != nil {
+			plan.addEndpointUpsert(endpoint.Id, oldTag)
+		}
 	case "del":
 		var tag string
 		err = json.Unmarshal(data, &tag)
 		if err != nil {
 			return err
 		}
-		if corePtr.IsRunning() {
+		if plan != nil {
+			plan.addEndpointDelete(tag)
+		} else if corePtr.IsRunning() {
 			err = corePtr.RemoveEndpoint(tag)
 			if err != nil && err != os.ErrInvalid {
 				return err

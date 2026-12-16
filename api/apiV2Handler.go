@@ -2,7 +2,6 @@ package api
 
 import (
 	"crypto/subtle"
-	"encoding/json"
 	"net/http"
 	"sync"
 	"time"
@@ -23,10 +22,12 @@ const tokenUserKey = "API_TOKEN_USER"
 
 type APIv2Handler struct {
 	ApiService
-	// tokensMu guards tokens. Every request reads the slice while addToken and
-	// deleteToken replace it from a gin handler on another connection.
-	tokensMu sync.RWMutex
-	tokens   []TokenInMemory
+	// tokensMu guards tokens/tokenEpoch. Every request reads the slice while
+	// addToken/deleteToken/switch refresh replace it from another connection.
+	// tokenEpoch binds the cache to the same-process authorization generation.
+	tokensMu   sync.RWMutex
+	tokens     []TokenInMemory
+	tokenEpoch uint64
 }
 
 func NewAPIv2Handler(g *gin.RouterGroup) *APIv2Handler {
@@ -37,11 +38,13 @@ func NewAPIv2Handler(g *gin.RouterGroup) *APIv2Handler {
 }
 
 func (a *APIv2Handler) initRouter(g *gin.RouterGroup) {
+	g.Use(databaseSwitchFenceMiddleware(g.BasePath()))
 	g.Use(func(c *gin.Context) {
 		a.checkToken(c)
 	})
 	g.POST("/:postAction", a.postHandler)
 	g.GET("/:getAction", a.getHandler)
+	registerClientResourceRoutes(g, func(c *gin.Context) string { return a.tokenUsername(c) })
 }
 
 func (a *APIv2Handler) postHandler(c *gin.Context) {
@@ -69,10 +72,12 @@ func (a *APIv2Handler) postHandler(c *gin.Context) {
 	case "subConvert":
 		a.ApiService.SubConvert(c)
 	case "importdb":
+		setDatabaseSwitchAuthHooks(c, a.databaseSwitchAuthHooks())
 		a.ApiService.ImportDb(c)
 	case "restorePreview":
 		a.ApiService.RestorePreview(c)
 	case "restoreConfirm":
+		setDatabaseSwitchAuthHooks(c, a.databaseSwitchAuthHooks())
 		a.ApiService.RestoreConfirm(c)
 	case "databaseBackupNow":
 		a.ApiService.BackupNow(c)
@@ -200,6 +205,9 @@ func (a *APIv2Handler) findUsername(c *gin.Context) string {
 
 	a.tokensMu.RLock()
 	defer a.tokensMu.RUnlock()
+	if a.tokenEpoch == 0 || a.tokenEpoch != currentPanelTokenEpoch() {
+		return ""
+	}
 
 	now := time.Now().Unix()
 	for _, t := range a.tokens {
@@ -246,20 +254,16 @@ func (a *APIv2Handler) tokenUsername(c *gin.Context) string {
 }
 
 func (a *APIv2Handler) ReloadTokens() {
-	tokens, err := a.ApiService.LoadTokens()
+	startEpoch := currentPanelTokenEpoch()
+	newTokens, err := a.loadTokensSnapshot()
 	if err != nil {
+		// Keep the existing normal ReloadTokens failure semantics: a failed
+		// load leaves the current cache untouched (stale epochs remain
+		// unauthenticated because findUsername checks the epoch).
 		logger.Error("unable to load tokens: ", err)
 		return
 	}
-	var newTokens []TokenInMemory
-	if err := json.Unmarshal(tokens, &newTokens); err != nil {
-		// Published only on success. The old code installed the half-filled
-		// slice from a failed unmarshal, which revoked every working token.
-		logger.Error("unable to load tokens: ", err)
-		return
-	}
-
-	a.tokensMu.Lock()
-	a.tokens = newTokens
-	a.tokensMu.Unlock()
+	// If the process epoch advanced while this load was in flight, discard the
+	// late snapshot instead of publishing it as the new generation.
+	a.publishTokensAtEpoch(startEpoch, newTokens)
 }

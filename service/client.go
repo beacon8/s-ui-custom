@@ -3,9 +3,9 @@ package service
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/core"
@@ -52,7 +52,14 @@ func (s *ClientService) GetAll() (*[]model.Client, error) {
 	db := database.GetDB()
 	var clients []model.Client
 	err := db.Model(model.Client{}).
-		Select("`id`, `enable`, `name`, `desc`, `group`, `remark`, `inbounds`, `up`, `down`, `volume`, `expiry`, `created_at`, `online_at`, `max_conns`, `ip_limit`, `up_mbps`, `down_mbps`, `uuid`, `dynamic_down_enabled`, `dynamic_down_threshold_mbps`, `dynamic_down_trigger_seconds`, `dynamic_down_limit_mbps`, `dynamic_down_limit_seconds`, `total_up`, `total_down`").
+		Select(
+			"id", "enable", "name", "desc", "group", "remark", "inbounds",
+			"up", "down", "volume", "expiry", "created_at", "online_at",
+			"max_conns", "ip_limit", "up_mbps", "down_mbps", "uuid",
+			"dynamic_down_enabled", "dynamic_down_threshold_mbps",
+			"dynamic_down_trigger_seconds", "dynamic_down_limit_mbps",
+			"dynamic_down_limit_seconds", "total_up", "total_down",
+		).
 		Scan(&clients).Error
 	if err != nil {
 		return nil, err
@@ -665,97 +672,7 @@ func (s *ClientService) bulkEditPartial(tx *gorm.DB, data json.RawMessage) ([]ui
 	if err := json.Unmarshal(data, &req); err != nil {
 		return nil, err
 	}
-	if len(req.Ids) == 0 {
-		return nil, common.NewErrorf("no clients selected for bulk edit")
-	}
-	if req.AddDays > maxBulkAddDays || req.AddDays < -maxBulkAddDays {
-		return nil, common.NewErrorf("addDays must be between -%d and %d", maxBulkAddDays, maxBulkAddDays)
-	}
-	if req.AddVolume > maxBulkAddGB || req.AddVolume < -maxBulkAddGB {
-		return nil, common.NewErrorf("addVolume must be between -%d and %d GB", maxBulkAddGB, maxBulkAddGB)
-	}
-	clampLimit := func(v *int) *int {
-		if v == nil {
-			return nil
-		}
-		n := *v
-		if n < 0 {
-			n = 0
-		}
-		return &n
-	}
-	req.MaxConns = clampLimit(req.MaxConns)
-	req.IPLimit = clampLimit(req.IPLimit)
-	req.UpMbps = clampLimit(req.UpMbps)
-	req.DownMbps = clampLimit(req.DownMbps)
-	if req.UpMbps != nil && int64(*req.UpMbps) > rateconv.MaxMbps {
-		return nil, common.NewErrorf("upMbps must not exceed %d", rateconv.MaxMbps)
-	}
-	if req.DownMbps != nil && int64(*req.DownMbps) > rateconv.MaxMbps {
-		return nil, common.NewErrorf("downMbps must not exceed %d", rateconv.MaxMbps)
-	}
-	// The whole batch shares one policy, so it is validated once before any
-	// row is touched. A nil pointer means "keep"; enabled=false is a valid
-	// explicit release.
-	if req.DynamicDown != nil {
-		if err := validateDynamicRule(req.DynamicDown.rule()); err != nil {
-			return nil, err
-		}
-	}
-
-	seen := make(map[uint]bool, len(req.Ids))
-	clients := make([]*model.Client, 0, len(req.Ids))
-	for _, id := range req.Ids {
-		if id == 0 {
-			return nil, common.NewErrorf("client id is required for bulk edit")
-		}
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		var client model.Client
-		if err := tx.First(&client, id).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, common.NewErrorf("client #%d no longer exists", id)
-			}
-			return nil, err
-		}
-		if req.MaxConns != nil {
-			client.MaxConns = *req.MaxConns
-		}
-		if req.IPLimit != nil {
-			client.IPLimit = *req.IPLimit
-		}
-		if req.UpMbps != nil {
-			client.UpMbps = *req.UpMbps
-		}
-		if req.DownMbps != nil {
-			client.DownMbps = *req.DownMbps
-		}
-		if req.Enable != nil {
-			client.Enable = *req.Enable
-		}
-		if req.DynamicDown != nil {
-			if req.DynamicDown.Enabled {
-				applyDynamicRule(&client, req.DynamicDown.rule())
-			} else {
-				// Keep the parameters for a later re-enable, but release the
-				// running cap on the next runtime sync.
-				client.DynamicDownEnabled = false
-			}
-		}
-		if req.AddDays != 0 && client.Expiry > 0 {
-			client.Expiry += req.AddDays * 86400
-		}
-		if req.AddVolume != 0 && client.Volume > 0 {
-			client.Volume += req.AddVolume * (1024 * 1024 * 1024)
-		}
-		if err := validateClientRates(&client); err != nil {
-			return nil, err
-		}
-		clients = append(clients, &client)
-	}
-	if err := tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Save(clients).Error; err != nil {
+	if err := applyLegacyBulkEditPartial(tx, req); err != nil {
 		return nil, err
 	}
 	return nil, nil
@@ -1151,7 +1068,7 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 		if err != nil {
 			return nil, err
 		}
-		LastUpdate = dt
+		atomic.StoreInt64(&LastUpdate, dt)
 	}
 
 	return inboundIds, nil
@@ -1259,7 +1176,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 		if err != nil {
 			return nil, err
 		}
-		LastUpdate = dt
+		atomic.StoreInt64(&LastUpdate, dt)
 	}
 	return inboundIds, nil
 }
@@ -1311,7 +1228,7 @@ func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 			}).Error; err != nil {
 				return err
 			}
-			LastUpdate = dt
+			atomic.StoreInt64(&LastUpdate, dt)
 		}
 		return nil
 	})

@@ -109,7 +109,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		engine.Use(middleware.DomainValidator(webDomain))
 	}
 
-	secret, err := s.settingService.GetSecret()
+	authKey, encKey, err := api.PanelSessionStoreKeys()
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +122,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		return nil, err
 	}
 
-	store := cookie.NewStore(secret)
+	store := cookie.NewStore(authKey, encKey)
 	// The per-session options set at login only reach the cookie the login
 	// response writes. Without the same lifetime on the store, every later
 	// response rewrote the cookie as a session cookie, so "remember me" lasted

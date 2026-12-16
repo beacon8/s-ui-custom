@@ -21,7 +21,6 @@ import (
 	"github.com/sagernet/sing-box/transport/v2ray"
 	singmux "github.com/sagernet/sing-mux"
 	"github.com/sagernet/sing-vmess/packetaddr"
-	"github.com/sagernet/sing-vmess/vless"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/bufio"
@@ -43,7 +42,7 @@ type Inbound struct {
 	router     adapter.ConnectionRouterEx
 	logger     logger.ContextLogger
 	listener   *listener.Listener
-	service    *vless.Service[identity.Principal]
+	service    *service
 	identities *identity.Registry
 	sessions   *usersession.Registry
 	tlsConfig  tls.ServerConfig
@@ -64,14 +63,20 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	service := vless.NewService[identity.Principal](logger, adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx))
-	service.UpdateUsers(common.Map(options.Users, func(it option.VLESSUser) identity.Principal {
-		return inbound.identities.Principal(it.Name)
-	}), common.Map(options.Users, func(it option.VLESSUser) string {
-		return it.UUID
-	}), common.Map(options.Users, func(it option.VLESSUser) string {
-		return it.Flow
-	}))
+	service := newService(logger, adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx), tag, inbound.identities)
+	sessions := usersession.NewRegistry()
+	if plan := takeRebuildPlanFromContext(ctx); plan != nil {
+		snapshot, sharedSessions, err := plan.adoptSnapshot(tag, options.Users)
+		if err != nil {
+			return nil, err
+		}
+		service.adoptSnapshot(snapshot)
+		if sharedSessions != nil {
+			sessions = sharedSessions
+		}
+	} else if err := service.UpdateUsers(options.Users); err != nil {
+		return nil, err
+	}
 	inbound.service = service
 	if options.TLS != nil {
 		inbound.tlsConfig, err = tls.NewServerWithOptions(tls.ServerOptions{
@@ -104,7 +109,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		Listen:            options.ListenOptions,
 		ConnectionHandler: inbound,
 	})
-	inbound.sessions = usersession.NewRegistry()
+	inbound.sessions = sessions
 	return inbound, nil
 }
 
@@ -177,7 +182,7 @@ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata a
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
 	principal, loaded := auth.UserFromContext[identity.Principal](ctx)
-	if !loaded {
+	if !loaded || !principal.AuthValidForInbound(h.Tag()) {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}
@@ -193,9 +198,18 @@ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata a
 		// closing this connection. RouteConnectionEx below blocks for as long as
 		// the multiplex session lives, so the deferred untrack is not early.
 		source := metadata.Source.String()
-		h.sessions.Track(source, conn)
-		h.sessions.Bind(user, source)
-		defer h.sessions.Untrack(source)
+		effective := principal
+		if effective.Name == "" {
+			effective.Name = user
+		}
+		token := h.sessions.TrackIdentity(effective, source, conn)
+		if source != "" && token == 0 {
+			// The generation may have been retired between authentication and
+			// registration; reject the late carrier before routing.
+			N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+			return
+		}
+		defer h.sessions.Unregister(source, token)
 	}
 	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
@@ -205,7 +219,7 @@ func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
 	principal, loaded := auth.UserFromContext[identity.Principal](ctx)
-	if !loaded {
+	if !loaded || !principal.AuthValidForInbound(h.Tag()) {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 		return
 	}

@@ -893,6 +893,33 @@ func expireMigrationSession(id string) {
 	}
 }
 
+// InvalidateMigrationPreviewsAfterDatabaseSwitch clears every pending panel
+// migration preview after a successful or uncertain database switch. Callers
+// invoke it inside the same exclusive switch section as the client-selection
+// invalidation. It stops timers, drops confirmation tokens/sessions and removes
+// only the sessions' own panel-private work directories; safety backups, user
+// source files, managed targets and unrelated/CLI directories are untouched.
+func InvalidateMigrationPreviewsAfterDatabaseSwitch() int {
+	migrationSessionsMu.Lock()
+	sessions := make([]*migrationSession, 0, len(migrationSessions))
+	for id, sess := range migrationSessions {
+		delete(migrationSessions, id)
+		if sess != nil {
+			if sess.Timer != nil {
+				sess.Timer.Stop()
+			}
+			sessions = append(sessions, sess)
+		}
+	}
+	migrationSessionsMu.Unlock()
+	for _, sess := range sessions {
+		removeMigrationWorkDir(sess.WorkDir)
+		sess.DataToken = ""
+		sess.WorkDir = ""
+	}
+	return len(sessions)
+}
+
 // ConfirmMigration executes the stored snapshot migration once for the same
 // administrator. Busy lock contention leaves the session available for retry;
 // success, failure, cancellation, expiry or a different administrator consume

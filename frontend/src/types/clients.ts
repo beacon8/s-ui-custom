@@ -47,6 +47,158 @@ export interface Client {
   dynamicDownActive?: boolean
   dynamicDownRemaining?: number
   effectiveDownMbps?: number
+  // Exclusive egress binding from GET clients/:id. Missing/null means no
+  // managed binding; never write 0/null as an implicit unbind.
+  outboundId?: number | null
+  // List-only projections from GET clients/page. They are never written back.
+  outboundAddress?: OutboundAddressLike | null
+  runtime?: ClientRuntime | null
+}
+
+// Kept loose so this type file does not import the outbound utility tree.
+export interface OutboundAddressLike {
+  status: string
+  outbound?: string
+  address?: string
+  port?: number
+  type?: string
+  reason?: string
+  ruleIndex?: number
+  final?: boolean
+  rule?: unknown
+  candidates?: unknown[]
+}
+
+// Runtime sample attached to a page row. Nullable: when sessions/09 has not
+// supplied a trustworthy identity snapshot the server returns null and the UI
+// must show "unavailable", never offline or zero.
+export interface ClientRuntime {
+  online: boolean
+  connections: number
+  ips: number
+  upBps: number | null
+  downBps: number | null
+}
+
+export interface ClientBootstrap {
+  revision: string
+  maintenance: boolean
+  lastLog?: string
+  subURI: string
+  enableTraffic: boolean
+  os: string
+}
+
+export interface ClientCounts {
+  expired: number
+  expiring: number
+  quota: number
+}
+
+export interface ClientPageRow extends Client {
+  id: number
+  runtime: ClientRuntime | null
+}
+
+export interface ClientPageResponse {
+  items: ClientPageRow[]
+  total: number
+  nextCursor: string
+  sampledAt: number
+  counts: ClientCounts
+}
+
+export interface ClientRuntimeItem {
+  id: number
+  runtime: ClientRuntime | null
+  up: number
+  down: number
+  totalUp: number
+  totalDown: number
+  onlineAt: number
+}
+
+export interface ClientRuntimeResponse {
+  sampledAt: number
+  items: ClientRuntimeItem[]
+}
+
+export interface ClientOption {
+  value: number | string
+  label: string
+}
+
+export interface ClientOptionsResponse {
+  items: ClientOption[]
+  nextCursor: string
+}
+
+export interface ClientSelection {
+  selectionId: string
+  count: number
+  expiresAt: number
+}
+
+export interface ClientApply {
+  state: 'notRequired' | 'pending' | 'applied' | 'failed'
+  version?: string
+  error?: string
+}
+
+export interface ClientWriteResult {
+  id: number
+  changes: Record<string, unknown>
+  apply: ClientApply
+}
+
+export interface ClientBatchResult {
+  matched: number
+  changed: number
+  apply: ClientApply
+  selection?: ClientSelection
+}
+
+export interface ClientExportItem {
+  id: number
+  name: string
+  links: Link[]
+  outboundAddress?: OutboundAddressLike | null
+}
+
+export interface ClientExportResponse {
+  items: ClientExportItem[]
+  total: number
+  nextCursor: string
+}
+
+export type ClientFilterState = 'all' | 'disable' | 'expired' | 'expiring7' | 'online'
+export type ClientFilterUsage = 'all' | 'expired' | 'expiring' | 'quota'
+export type ClientFilterMatch = 'contains' | 'prefix' | 'exact'
+export type ClientSortKey = 'id' | 'enable' | 'name' | 'group' | 'inbounds' | 'address' | 'online' | 'connections' | 'ips' | 'volume' | 'speed' | 'onlineAt' | 'desc' | 'expiry'
+export type ClientSortOrder = 'asc' | 'desc'
+
+export interface ClientFilter {
+  q?: string
+  match?: ClientFilterMatch
+  text?: string
+  // Absent/null = all groups; '' = ungrouped; '-' = literal group "-".
+  group?: string | null
+  // Selection-only multi-group filter (exact string values, OR, exclusive with group).
+  groups?: string[]
+  state?: ClientFilterState
+  usage?: ClientFilterUsage
+}
+
+export interface ClientTarget {
+  ids?: number[]
+  selectionId?: string
+  excludeIds?: number[]
+}
+
+export interface ClientBatchRequest {
+  target?: ClientTarget
+  action: 'patch' | 'renew' | 'resetUsage' | 'delete' | 'create'
+  params: Record<string, unknown>
 }
 
 const defaultClient: Client = {

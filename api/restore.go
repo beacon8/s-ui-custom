@@ -123,6 +123,28 @@ func expirePendingRestore(uploadID string) {
 	}
 }
 
+// clearPendingRestores drops every uploaded preview that cannot cross a
+// database switch. Stop timers before deleting entries under the mutex, then
+// remove files outside it so a timer callback cannot deadlock or resurrect a
+// removed preview. Callers invoke this inside the exclusive switch section.
+func clearPendingRestores() {
+	var paths []string
+	pendingRestoreMu.Lock()
+	for id, p := range pendingRestores {
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		delete(pendingRestores, id)
+		if p.path != "" {
+			paths = append(paths, p.path)
+		}
+	}
+	pendingRestoreMu.Unlock()
+	for _, path := range paths {
+		_ = os.Remove(path)
+	}
+}
+
 type restorePreviewResponse struct {
 	UploadID       string                     `json:"uploadId"`
 	Manifest       database.BackupManifest    `json:"manifest"`
@@ -242,6 +264,8 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		return
 	}
 	var result database.RestoreResult
+	outcomeUncertain := false
+	authRefreshFailed := false
 	err := service.WithDatabaseOperation(func() error {
 		cleanupPendingRestores()
 		pendingRestoreMu.Lock()
@@ -270,12 +294,45 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		}
 		restored, restoreErr := database.RestoreBackupConfirmed(pending.path, &pending.manifest)
 		result = restored
-		return restoreErr
+		if restoreErr != nil {
+			if database.IsMigrationCommitUncertain(restoreErr) {
+				outcomeUncertain = true
+				invalidateAfterDatabaseSwitch()
+				abandonDatabaseSwitchAuth(c)
+				quarantineDatabaseSwitchAfterCleanup(restoreOutcomeUncertainMessage)
+				return common.NewError(restoreOutcomeUncertainMessage)
+			}
+			return restoreErr
+		}
+		// Still exclusive here: old selections, continuations, previews and
+		// administrator credentials from the replaced database can never be
+		// used against the new one.
+		invalidateAfterDatabaseSwitch()
+		if refreshErr := refreshDatabaseSwitchAuth(c); refreshErr != nil {
+			authRefreshFailed = true
+			abandonDatabaseSwitchAuth(c)
+			quarantineDatabaseSwitchAfterCleanup(restoreAuthRefreshFailedMessage)
+			return common.NewError(restoreAuthRefreshFailedMessage)
+		}
+		return nil
 	})
+	if outcomeUncertain {
+		writeDatabaseSwitchFailure(c, restoreOutcomeUncertainMessage)
+		return
+	}
+	if authRefreshFailed {
+		writeDatabaseSwitchFailure(c, restoreAuthRefreshFailedMessage)
+		return
+	}
 	if err != nil {
 		databaseAdminError(c, err)
 		return
 	}
-	_ = triggerRestart()
+	if restartErr := triggerRestart(); restartErr != nil {
+		abandonDatabaseSwitchAuth(c)
+		quarantineDatabaseSwitchAfterCleanup(restoreRestartFailedMessage)
+		writeDatabaseSwitchFailure(c, restoreRestartFailedMessage)
+		return
+	}
 	jsonObj(c, map[string]any{"safetyBackup": result.SafetyBackup, "manifest": result.Manifest}, nil)
 }
