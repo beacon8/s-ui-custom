@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,7 @@ type restoreIntentState struct {
 	Version       int    `json:"version"`
 	Operation     string `json:"operation"`
 	BackupSHA256  string `json:"backupSha256"`
+	IntentID      string `json:"intentId"`
 	CreatedAtUnix int64  `json:"createdAtUnix"`
 }
 
@@ -58,6 +60,7 @@ type RestoreIntent struct {
 	dir   string
 	path  string
 	state restoreIntentState
+	raw   []byte
 }
 
 func restoreIntentDirPath() string {
@@ -76,9 +79,18 @@ func validRestoreIntentFingerprint(fingerprint string) bool {
 	return err == nil
 }
 
+func validRestoreIntentID(id string) bool {
+	if len(id) != 32 || id != strings.ToLower(id) {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
 func validateRestoreIntentState(state restoreIntentState) error {
 	if state.Version != restoreIntentVersion || state.Operation != restoreIntentOp ||
-		state.CreatedAtUnix <= 0 || !validRestoreIntentFingerprint(state.BackupSHA256) {
+		state.CreatedAtUnix <= 0 || !validRestoreIntentFingerprint(state.BackupSHA256) ||
+		!validRestoreIntentID(state.IntentID) {
 		return ErrRestoreIntentUnavailable
 	}
 	return nil
@@ -239,10 +251,16 @@ func BeginRestoreIntent(backupSHA256 string) (*RestoreIntent, error) {
 		cleanupFailedRestoreIntent(dir, path, parent, false)
 		return nil, ErrRestoreIntentWrite
 	}
+	var intentIDBytes [16]byte
+	if _, err := rand.Read(intentIDBytes[:]); err != nil {
+		cleanupFailedRestoreIntent(dir, path, parent, false)
+		return nil, ErrRestoreIntentWrite
+	}
 	state := restoreIntentState{
 		Version:       restoreIntentVersion,
 		Operation:     restoreIntentOp,
 		BackupSHA256:  backupSHA256,
+		IntentID:      hex.EncodeToString(intentIDBytes[:]),
 		CreatedAtUnix: time.Now().Unix(),
 	}
 	raw, err := json.Marshal(state)
@@ -283,7 +301,7 @@ func BeginRestoreIntent(backupSHA256 string) (*RestoreIntent, error) {
 		cleanupFailedRestoreIntent(dir, path, parent, true)
 		return nil, ErrRestoreIntentWrite
 	}
-	return &RestoreIntent{dir: dir, path: path, state: state}, nil
+	return &RestoreIntent{dir: dir, path: path, state: state, raw: append([]byte(nil), raw...)}, nil
 }
 
 // Clear removes only the exact valid marker created by this handle. It fails
@@ -295,8 +313,13 @@ func (i *RestoreIntent) Clear() error {
 		return ErrRestoreIntentUnavailable
 	}
 	inspection, err := inspectRestoreIntent()
-	if err != nil || !inspection.exists || inspection.dir != i.dir || inspection.path != i.path || inspection.state != i.state {
+	if err != nil || !inspection.exists || inspection.dir != i.dir || inspection.path != i.path ||
+		inspection.state != i.state || !bytes.Equal(inspection.raw, i.raw) {
 		return ErrRestoreIntentUnavailable
+	}
+	entries, err := os.ReadDir(i.dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != restoreIntentFileName {
+		return errors.New("unable to clear database restore intent; manual verification is required")
 	}
 	if err := os.Remove(i.path); err != nil {
 		return errors.New("unable to clear database restore intent; manual verification is required")
