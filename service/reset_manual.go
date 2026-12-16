@@ -110,8 +110,24 @@ func (s *ClientService) ResetAllClientsTrafficManual(actor string, idemKey *stri
 		}
 	}
 
-	unlockSettlement := lockLegacyStatsReset()
+	var replay *ManualResetResult
+	var needsReset func() (bool, *ClientResourceError)
+	if keyed {
+		needsReset = func() (bool, *ClientResourceError) {
+			var found bool
+			var ce *ClientResourceError
+			replay, found, ce = lookupManualResetReplay(db, actorID, key, hash)
+			return !found && ce == nil, ce
+		}
+	}
+	unlockSettlement, prepared, ce := beginDefaultTrafficResetIf(db, needsReset)
+	if ce != nil {
+		return replay, ce
+	}
 	defer unlockSettlement()
+	if !prepared {
+		return replay, nil
+	}
 	dt := time.Now().Unix()
 	tx := db.Begin()
 	if tx.Error != nil {
@@ -128,7 +144,11 @@ func (s *ClientService) ResetAllClientsTrafficManual(actor string, idemKey *stri
 		if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
 			return nil, replayErr
 		} else if found {
-			return decodeManualResetReplay(stored)
+			result, ce := decodeManualResetReplay(stored)
+			if ce != nil {
+				return result, ce
+			}
+			return result, nil
 		}
 	}
 

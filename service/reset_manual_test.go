@@ -20,6 +20,7 @@ func TestManualResetCoreApplyRecoveryBothBackends(t *testing.T) {
 	t.Run("keyed_apply_failure_replay_retry", func(t *testing.T) {
 		forEachBackend(t, func(t *testing.T) {
 			db, inbound, _ := setupProductionApplyCore(t, nil)
+			bindLegacyResetTestScheduler(t, db, false, 60)
 			prevLast := LastUpdate
 			t.Cleanup(func() {
 				LastUpdate = prevLast
@@ -129,6 +130,7 @@ func TestManualResetCoreApplyRecoveryBothBackends(t *testing.T) {
 	t.Run("keyed_lost_ack_replay_retry", func(t *testing.T) {
 		forEachBackend(t, func(t *testing.T) {
 			db, inbound, _ := setupProductionApplyCore(t, nil)
+			bindLegacyResetTestScheduler(t, db, false, 60)
 			prevLast := LastUpdate
 			prevCommit := clientResourceCommit
 			t.Cleanup(func() {
@@ -368,6 +370,7 @@ func TestManualResetSameKeyConcurrentPostgres(t *testing.T) {
 func TestManualResetRegistrationFailureRollsBackBothBackends(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		db, inbound, _ := setupProductionApplyCore(t, nil)
+		bindLegacyResetTestScheduler(t, db, false, 60)
 		prevLast := LastUpdate
 		t.Cleanup(func() { LastUpdate = prevLast })
 		client := saveVLESSClientMany(t, "manual-reg-fail", "62626262-6262-4262-8262-626262626099", []uint{inbound.Id})

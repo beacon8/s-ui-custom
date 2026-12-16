@@ -36,6 +36,9 @@ const (
 	capacityDefaultActiveCycles = 3
 	capacityDefaultMaxCycleMS   = 120000
 	capacityMaxN                = 100000
+
+	capacitySustainedN              = 30000
+	capacitySustainedHealthySamples = 100
 )
 
 type capacityMemAddr string
@@ -298,11 +301,57 @@ func (t *capacityProfiledTx) Rollback() error {
 }
 
 func capacityUp(idx, cycle int) int64 {
-	return int64(100 + idx%97 + cycle*13)
+	return 100 + int64(idx%97) + int64(cycle)*13
 }
 
 func capacityDown(idx, cycle int) int64 {
-	return int64(200 + idx%89 + cycle*17)
+	return 200 + int64(idx%89) + int64(cycle)*17
+}
+
+type capacityCycleTiming struct {
+	cycle int
+	total time.Duration
+}
+
+type capacityLatencyStats struct {
+	P50, P95, P99, Max time.Duration
+	Over5s, Over10s    int
+}
+
+func capacitySummarizeLatencies(samples []capacityCycleTiming) capacityLatencyStats {
+	var stats capacityLatencyStats
+	if len(samples) == 0 {
+		return stats
+	}
+	ordered := make([]time.Duration, len(samples))
+	for i, sample := range samples {
+		ordered[i] = sample.total
+		if sample.total > 5*time.Second {
+			stats.Over5s++
+		}
+		if sample.total > 10*time.Second {
+			stats.Over10s++
+		}
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+	nearestRank := func(p int) time.Duration {
+		return ordered[(p*len(ordered)+99)/100-1]
+	}
+	stats.P50, stats.P95, stats.P99 = nearestRank(50), nearestRank(95), nearestRank(99)
+	stats.Max = ordered[len(ordered)-1]
+	return stats
+}
+
+func capacityLogLatencyGroup(t *testing.T, backend string, n int, group string, samples []capacityCycleTiming) {
+	t.Helper()
+	stats := capacitySummarizeLatencies(samples)
+	cycles := make([]int, len(samples))
+	valuesNS := make([]int64, len(samples))
+	for i, sample := range samples {
+		cycles[i], valuesNS[i] = sample.cycle, sample.total.Nanoseconds()
+	}
+	t.Logf("CAPACITY_LATENCY backend=%s n=%d group=%s scheduling=offline_closed_loop timing_scope=sample_plus_all_settle_attempts samples=%d p50=%s p95=%s p99=%s max=%s over_5s=%d over_10s=%d cycles=%v values_ns=%v",
+		backend, n, group, len(samples), stats.P50, stats.P95, stats.P99, stats.Max, stats.Over5s, stats.Over10s, cycles, valuesNS)
 }
 
 func capacityBackend(t *testing.T, fn func(*testing.T, string)) {
@@ -830,17 +879,66 @@ func capacityPostgresLockWaitSample(t *testing.T, db *gorm.DB, backend string) i
 	return waiting
 }
 
+func TestTrafficAccountingCapacitySustainedSmall(t *testing.T) {
+	t.Setenv("SUI_TRAFFIC_CAPACITY_BACKEND", "sqlite")
+	// Exercise the complete 102-cycle sequence on one database with three clients.
+	runTrafficAccountingCapacity(t, 3, capacityDefaultActiveCycles, 120*time.Second, false, true)
+}
+
+func TestTrafficAccountingCapacityLatencyStats(t *testing.T) {
+	if got := capacitySummarizeLatencies(nil); got != (capacityLatencyStats{}) {
+		t.Fatalf("empty group: %+v", got)
+	}
+	// Reverse chronological values exercise sorting without changing raw sample order.
+	samples := make([]capacityCycleTiming, 100)
+	for i := range samples {
+		samples[i] = capacityCycleTiming{cycle: i, total: time.Duration(100-i) * 100 * time.Millisecond}
+	}
+	samples[0].total += time.Nanosecond
+	want := capacityLatencyStats{
+		P50: 5 * time.Second, P95: 9500 * time.Millisecond, P99: 9900 * time.Millisecond,
+		Max: 10*time.Second + time.Nanosecond, Over5s: 50, Over10s: 1,
+	}
+	if got := capacitySummarizeLatencies(samples); got != want || samples[0].total != want.Max {
+		t.Fatalf("100 samples: got %+v want %+v, first raw sample %s", got, want, samples[0].total)
+	}
+	samples[0].total = 10 * time.Second
+	if got := capacitySummarizeLatencies(samples[:3]); got.P50 != want.P99 || got.P95 != samples[0].total || got.P99 != samples[0].total || got.Over10s != 0 {
+		t.Fatalf("three samples at threshold: %+v", got)
+	}
+}
+
+// For a scheduled sustained run, select one backend and allow time for all
+// 102 cycles, database setup and full verification (for example, -timeout=45m).
+// This synchronous fixture has no 10-second scheduler or cadence guarantees.
 func TestTrafficAccountingCapacityGated(t *testing.T) {
 	rawN := strings.TrimSpace(os.Getenv("SUI_TRAFFIC_CAPACITY_N"))
 	if rawN == "" {
 		t.Skip("SUI_TRAFFIC_CAPACITY_N not set; gated 06B full-chain capacity test not run")
 	}
 	n, err := strconv.Atoi(rawN)
-	if err != nil || (n != 1000 && n != 50000 && n != 100000) {
-		t.Fatalf("unsupported SUI_TRAFFIC_CAPACITY_N=%q (allowed 1000, 50000, 100000)", rawN)
+	if err != nil || (n != 1000 && n != capacitySustainedN && n != 50000 && n != 100000) {
+		t.Fatalf("unsupported SUI_TRAFFIC_CAPACITY_N=%q (allowed 1000, 30000, 50000, 100000)", rawN)
+	}
+	sustained := false
+	if raw := strings.TrimSpace(os.Getenv("SUI_TRAFFIC_CAPACITY_SUSTAINED")); raw != "" {
+		switch raw {
+		case "1", "true":
+			sustained = true
+		case "0", "false":
+			sustained = false
+		default:
+			t.Fatalf("unsupported SUI_TRAFFIC_CAPACITY_SUSTAINED=%q (want 0/1)", raw)
+		}
+	}
+	if sustained && n != capacitySustainedN {
+		t.Fatalf("SUI_TRAFFIC_CAPACITY_SUSTAINED=1 requires SUI_TRAFFIC_CAPACITY_N=%d, got %d", capacitySustainedN, n)
 	}
 	activeCycles := capacityDefaultActiveCycles
 	if raw := strings.TrimSpace(os.Getenv("SUI_TRAFFIC_CAPACITY_ACTIVE_CYCLES")); raw != "" {
+		if sustained {
+			t.Fatalf("SUI_TRAFFIC_CAPACITY_ACTIVE_CYCLES=%q conflicts with SUI_TRAFFIC_CAPACITY_SUSTAINED=1 (fixed 1 first-write + 1 fault + %d healthy samples)", raw, capacitySustainedHealthySamples)
+		}
 		activeCycles, err = strconv.Atoi(raw)
 		if err != nil || activeCycles < 3 || activeCycles > 5 {
 			t.Fatalf("unsupported SUI_TRAFFIC_CAPACITY_ACTIVE_CYCLES=%q (allowed 3..5)", raw)
@@ -864,27 +962,35 @@ func TestTrafficAccountingCapacityGated(t *testing.T) {
 			t.Fatalf("unsupported SUI_TRAFFIC_CAPACITY_DIAGNOSTIC=%q (want 0/1)", raw)
 		}
 	}
+	runTrafficAccountingCapacity(t, n, activeCycles, time.Duration(maxCycleMS)*time.Millisecond, diagnostic, sustained)
+}
+
+func runTrafficAccountingCapacity(t *testing.T, n, activeCycles int, maxCycleDuration time.Duration, diagnostic, sustained bool) {
+	t.Helper()
 	loggingMode := "production_discard"
 	if diagnostic {
 		loggingMode = "diagnostic_profiled"
 	}
-	maxCycleDuration := time.Duration(maxCycleMS) * time.Millisecond
-	totalCycles := 1 + activeCycles // warmup + active
-	faultCycle := 1                 // one active cycle verifies rollback/replay once
+	if sustained {
+		activeCycles = 1 + capacitySustainedHealthySamples // fault cycle + healthy samples
+	}
+	totalCycles := 1 + activeCycles // first-write warmup + active cycles (fault + healthy)
+	const faultCycle = 1
 
 	capacityBackend(t, func(t *testing.T, backend string) {
 		if n > capacityMaxN {
 			t.Fatalf("capacity N=%d exceeds safety limit %d", n, capacityMaxN)
 		}
+		if sustained {
+			t.Logf("CAPACITY_MODE backend=%s n=%d mode=sustained scheduling=offline_closed_loop real_10s_scheduler=false logging_mode=%s total_cycles=%d healthy_samples=%d max_cycle=%s", backend, n, loggingMode, totalCycles, capacitySustainedHealthySamples, maxCycleDuration)
+			if deadline, ok := t.Deadline(); ok {
+				t.Logf("CAPACITY_TEST_BUDGET backend=%s n=%d remaining=%s", backend, n, time.Until(deadline))
+			}
+		}
 		db := setupTrafficAccountingDB(t)
 		// Production uses logger.Discard when debug is off; never render SQL
 		// parameters during timed Sample/Settle in either mode.
 		db.Logger = gormlogger.Discard
-		if backend == "sqlite" {
-			if err := db.Exec("PRAGMA wal_autocheckpoint=0").Error; err != nil {
-				t.Fatal(err)
-			}
-		}
 
 		// ---- isolated schema + seed data (timed separately from cycles)
 		seedStart := time.Now()
@@ -967,6 +1073,7 @@ func TestTrafficAccountingCapacityGated(t *testing.T) {
 		var prevBucket int64 = -1
 		var prevObservedGrandUp, prevObservedGrandDown int64
 		cycleBuckets := make([]int64, 0, totalCycles)
+		var allTimings, crossBucketTimings []capacityCycleTiming
 		bucketExpectedTraffic := map[int64]int64{}
 		// Diagnostic aggregates for per-stage and per-bucket-write-kind timing.
 		type diagAgg struct {
@@ -996,12 +1103,15 @@ func TestTrafficAccountingCapacityGated(t *testing.T) {
 		}
 
 		prevApplyHook := trafficAccountingAfterApplyHook
+		prevCommitHook := trafficAccountingAfterCommitHook
 		prevAckHook := trafficAccountingBeforeACKHook
 		t.Cleanup(func() {
 			trafficAccountingAfterApplyHook = prevApplyHook
+			trafficAccountingAfterCommitHook = prevCommitHook
 			trafficAccountingBeforeACKHook = prevAckHook
 		})
 		trafficAccountingAfterApplyHook = nil
+		trafficAccountingAfterCommitHook = nil
 		trafficAccountingBeforeACKHook = nil
 
 		for cycle := 0; cycle < totalCycles; cycle++ {
@@ -1114,10 +1224,11 @@ func TestTrafficAccountingCapacityGated(t *testing.T) {
 			// ---- Settle (healthy or intentionally failed once + replay)
 			var settleDur time.Duration
 			var results []TrafficAccountingSettlementResult
-			var failedDur time.Duration
+			var failedDur, lostAckDur time.Duration
 			var failedProf, settleProf capacitySQLProfile
 			var ackDur time.Duration
 			var digestBeforeFailure, digestAfterFailure string
+			loseACK := sustained && isFaultCycle
 			if isFaultCycle {
 				faultBeforeUsage = capacityVerifyUsage(t, db, n, expectedUp, expectedDown, expectedOnlineAt)
 				totalVerify += faultBeforeUsage.Duration
@@ -1165,8 +1276,36 @@ func TestTrafficAccountingCapacityGated(t *testing.T) {
 				}
 			}
 
+			if loseACK {
+				// Commit the replay of the rolled-back batch, then lose its ACK.
+				lostACK := errors.New("injected capacity post-commit ACK loss")
+				trafficAccountingAfterCommitHook = func(*trafficSpoolEntry) error { return lostACK }
+				if diagnostic {
+					profiler.reset()
+				}
+				start := time.Now()
+				_, lossErr := acc.Settle(tracker, db)
+				lostAckDur = time.Since(start)
+				trafficAccountingAfterCommitHook = nil
+				if !errors.Is(lossErr, lostACK) {
+					t.Fatalf("stage=Settle-lost-ACK backend=%s cycle=%d err=%v", backend, cycle, lossErr)
+				}
+				if p, ok := tracker.PendingTrafficBatch(); !ok || p.ID != pending.ID || p.Instance != pending.Instance {
+					t.Fatalf("stage=Settle-lost-ACK backend=%s cycle=%d pending changed", backend, cycle)
+				}
+				if count, _, _ := capacityPendingFiles(t, acc.spool.pendingDir); count != 1 {
+					t.Fatalf("stage=Settle-lost-ACK backend=%s cycle=%d pending files=%d want 1", backend, cycle, count)
+				}
+				cp, err := database.LoadTrafficCheckpoint(db, pending.Instance, false)
+				if err != nil || !cp.Exists || cp.LastBatchID != pending.ID || cp.LastDigest != sampleRes.Digest {
+					t.Fatalf("stage=Settle-lost-ACK backend=%s cycle=%d checkpoint=%+v err=%v", backend, cycle, cp, err)
+				}
+			}
+
 			if diagnostic {
-				profiler.reset()
+				if !loseACK {
+					profiler.reset()
+				}
 				var ackStart time.Time
 				trafficAccountingBeforeACKHook = func(*trafficSpoolEntry) error {
 					ackStart = time.Now()
@@ -1188,7 +1327,8 @@ func TestTrafficAccountingCapacityGated(t *testing.T) {
 			if err != nil {
 				t.Fatalf("stage=Settle backend=%s n=%d cycle=%d fault=%v: %v", backend, n, cycle, isFaultCycle, err)
 			}
-			if len(results) != 1 || results[0].AlreadyCommitted || !results[0].ACKed || !results[0].RemovedEntry {
+			if len(results) != 1 || results[0].AlreadyCommitted != loseACK || !results[0].ACKed || !results[0].RemovedEntry ||
+				results[0].BatchID != pending.ID || results[0].BatchDigest != sampleRes.Digest {
 				t.Fatalf("stage=Settle backend=%s n=%d cycle=%d results=%+v", backend, n, cycle, results)
 			}
 			usageRes := results[0].Usage
@@ -1211,15 +1351,20 @@ func TestTrafficAccountingCapacityGated(t *testing.T) {
 				t.Fatalf("stage=Settle backend=%s n=%d cycle=%d pending spool files=%d after settle", backend, n, cycle, pendingAfter)
 			}
 			wantChunks := (n + database.UsageBatchChunk - 1) / database.UsageBatchChunk
-			if usageRes.AssignedUp != cycleUp || usageRes.AssignedDown != cycleDown || usageRes.ChangedClients != n || usageRes.UnassignedClients != 0 || usageRes.MergedClients != n || usageRes.Chunks != wantChunks {
-				t.Fatalf("stage=Settle backend=%s n=%d cycle=%d usage classification=%+v want chunks=%d up/down=%d/%d", backend, n, cycle, usageRes, wantChunks, cycleUp, cycleDown)
-			}
-			totalUnassigned := usageRes.UnassignedClients
-			observedTotalUnassigned += totalUnassigned
 			wantHistoryRows := 4*n + 2
-			if results[0].HistoryRows != wantHistoryRows {
-				t.Fatalf("stage=Settle backend=%s n=%d cycle=%d history rows=%d want %d", backend, n, cycle, results[0].HistoryRows, wantHistoryRows)
+			if loseACK {
+				if usageRes != (database.UsageBatchResult{}) || results[0].HistoryRows != 0 {
+					t.Fatalf("stage=Settle-ACK-replay backend=%s n=%d cycle=%d reapplied accounting: %+v", backend, n, cycle, results[0])
+				}
+			} else {
+				if usageRes.AssignedUp != cycleUp || usageRes.AssignedDown != cycleDown || usageRes.ChangedClients != n || usageRes.UnassignedClients != 0 || usageRes.MergedClients != n || usageRes.Chunks != wantChunks {
+					t.Fatalf("stage=Settle backend=%s n=%d cycle=%d usage classification=%+v want chunks=%d up/down=%d/%d", backend, n, cycle, usageRes, wantChunks, cycleUp, cycleDown)
+				}
+				if results[0].HistoryRows != wantHistoryRows {
+					t.Fatalf("stage=Settle backend=%s n=%d cycle=%d history rows=%d want %d", backend, n, cycle, results[0].HistoryRows, wantHistoryRows)
+				}
 			}
+			observedTotalUnassigned += usageRes.UnassignedClients
 			cp, err := database.LoadTrafficCheckpoint(db, pending.Instance, false)
 			if err != nil || !cp.Exists || cp.LastBatchID != pending.ID || cp.LastDigest != sampleRes.Digest {
 				t.Fatalf("stage=Settle backend=%s n=%d cycle=%d checkpoint=%+v err=%v want id=%d digest=%s", backend, n, cycle, cp, err, pending.ID, sampleRes.Digest)
@@ -1285,8 +1430,18 @@ func TestTrafficAccountingCapacityGated(t *testing.T) {
 				lockWaitSamples = append(lockWaitSamples, w)
 			}
 
-			successCycle := sampleDur + settleDur
+			successCycle := sampleDur + settleDur + lostAckDur
 			combined := successCycle + failedDur
+			if sustained {
+				timing := capacityCycleTiming{cycle: cycle, total: combined}
+				allTimings = append(allTimings, timing)
+				if writeKind == "cross_bucket_insert" {
+					crossBucketTimings = append(crossBucketTimings, timing)
+				}
+			}
+			if loseACK {
+				t.Logf("CAPACITY_ACK_LOSS backend=%s n=%d cycle=%d committed_attempt=%s ack_replay=%s already_committed=true", backend, n, cycle, lostAckDur, settleDur)
+			}
 			if sampleDur > maxSample {
 				maxSample = sampleDur
 			}
@@ -1388,6 +1543,13 @@ func TestTrafficAccountingCapacityGated(t *testing.T) {
 		}
 
 		// ---- final full verification (usage + per-bucket history) timed separately
+		if sustained && n == capacitySustainedN {
+			// Independent totals for 30,000 clients over cycles 0 through 101.
+			const wantUp, wantDown int64 = 2461673610, 3373620726
+			if expectedGrandUp != wantUp || expectedGrandDown != wantDown {
+				t.Fatalf("sustained traffic totals=%d/%d, want %d/%d", expectedGrandUp, expectedGrandDown, wantUp, wantDown)
+			}
+		}
 		finalUsage := capacityVerifyUsage(t, db, n, expectedUp, expectedDown, expectedOnlineAt)
 		totalVerify += finalUsage.Duration
 		finalDigest := finalUsage.Digest
@@ -1397,6 +1559,9 @@ func TestTrafficAccountingCapacityGated(t *testing.T) {
 		observedGrandDownFinal = finalUsage.ObservedTotalDown
 		histObs := capacityVerifyHistory(t, db, backend, n, cycleBuckets)
 		totalVerify += histObs.Duration
+		if histObs.UserUp != observedGrandUpFinal || histObs.UserDown != observedGrandDownFinal {
+			t.Fatalf("history totals=%d/%d differ from usage=%d/%d", histObs.UserUp, histObs.UserDown, observedGrandUpFinal, observedGrandDownFinal)
+		}
 
 		walAfter := trafficWALLSN(t, db, backend)
 		dbBytesAfter := capacityDBBytes(t, db, backend)
@@ -1407,6 +1572,13 @@ func TestTrafficAccountingCapacityGated(t *testing.T) {
 		elapsed := time.Since(seedStart)
 		if !faultDiffZero || !faultRecoveryVerified {
 			t.Fatalf("fault replay verification incomplete diffZero=%v recovery=%v", faultDiffZero, faultRecoveryVerified)
+		}
+		if sustained {
+			capacityLogLatencyGroup(t, backend, n, "healthy", allTimings[faultCycle+1:])
+			capacityLogLatencyGroup(t, backend, n, "overall", allTimings)
+			capacityLogLatencyGroup(t, backend, n, "first_write", allTimings[:faultCycle])
+			capacityLogLatencyGroup(t, backend, n, "fault", allTimings[faultCycle:faultCycle+1])
+			capacityLogLatencyGroup(t, backend, n, "cross_bucket", crossBucketTimings)
 		}
 		maxLockWait := int64(-1)
 		for _, w := range lockWaitSamples {
