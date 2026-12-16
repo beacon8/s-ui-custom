@@ -69,18 +69,16 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 		})
 	}
 
-	// Recover: robfig/cron does not recover panics by default, and gin only
-	// covers the HTTP side. SkipIfStillRunning: the stats job fires every 10s,
-	// can block that long on the write lock, and overlapping runs each drain
-	// the core's traffic counters. fenceGate is innermost so skipped ticks do
-	// not take a shared slot and every admitted job releases it via defer even
-	// on panic or error before Recover catches it.
+	// SkipIfStillRunning keeps the 10s stats job from draining counters while
+	// the previous run is still writing. Recover runs inside SkipIfStillRunning
+	// so a panic is logged and the skip wrapper can return its running token.
+	// fenceGate stays innermost so skipped ticks never acquire a shared slot.
 	nextCron := cron.New(
 		cron.WithLocation(loc),
 		cron.WithParser(service.CronParser),
 		cron.WithChain(
-			cron.Recover(cron.DefaultLogger),
 			cron.SkipIfStillRunning(cron.DefaultLogger),
+			cron.Recover(cron.DefaultLogger),
 			fenceGate,
 		),
 	)

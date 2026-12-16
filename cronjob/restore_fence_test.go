@@ -245,24 +245,27 @@ func TestCronJobFenceInFlightStaleGenerationPanicSkipAndRestart(t *testing.T) {
 	c.cron.Schedule(&cronOneShotSchedule{}, cron.FuncJob(func() { freshRuns.Add(1) }))
 	cronFenceWaitRuns(t, &freshRuns, 1, "fresh generation tick")
 
-	// Panic and normal completion release the current generation slot; Recover
-	// still catches the panic while the fence is released.
-	panicked := make(chan struct{})
-	c.cron.Schedule(&cronOneShotSchedule{}, cron.FuncJob(func() {
-		close(panicked)
-		panic("injected cron panic")
-	}))
-	cronAwaitSignal(t, panicked, 2*time.Second, "panicking fresh generation job")
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if ok, _ := service.DatabaseSwitchFence.TryEnterSwitch(); ok {
-			service.DatabaseSwitchFence.EndSwitch()
-			break
+	// Run the same wrapped entry twice, with a panic on its first call. The
+	// fence slot and the SkipIfStillRunning token must both be returned.
+	panicRuns := 0
+	panicID, err := c.cron.AddFunc("@every 1h", func() {
+		panicRuns++
+		if panicRuns == 1 {
+			panic("injected cron panic")
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("panic did not release cron fence slot")
-		}
-		time.Sleep(5 * time.Millisecond)
+	})
+	if err != nil {
+		t.Fatalf("register panicking job: %v", err)
+	}
+	panicJob := c.cron.Entry(panicID).WrappedJob
+	panicJob.Run()
+	if ok, reason := service.DatabaseSwitchFence.TryEnterSwitch(); !ok {
+		t.Fatalf("panic did not release cron fence slot: %q", reason)
+	}
+	service.DatabaseSwitchFence.EndSwitch()
+	panicJob.Run()
+	if panicRuns != 2 {
+		t.Fatalf("panicking cron entry ran %d times, want 2", panicRuns)
 	}
 
 	// SkipIfStillRunning remains effective with the fence wrapper and the
@@ -288,7 +291,7 @@ func TestCronJobFenceInFlightStaleGenerationPanicSkipAndRestart(t *testing.T) {
 	}
 	close(burstRelease)
 	cronAwaitSignal(t, burstDone, 2*time.Second, "burst job completion")
-	deadline = time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for {
 		if ok, reason := service.DatabaseSwitchFence.TryEnterSwitch(); ok {
 			service.DatabaseSwitchFence.EndSwitch()
