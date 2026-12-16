@@ -1,5 +1,21 @@
 <template>
+  <a-alert
+    v-if="!sectionReady && errorMessage"
+    type="error"
+    show-icon
+    :message="errorMessage"
+    style="margin-bottom: 12px;"
+  />
+  <a-button
+    v-if="!sectionReady"
+    type="primary"
+    :loading="loading"
+    @click="loadDnsSection"
+  >
+    {{ $t('ui.dbAdmin.refresh') }}
+  </a-button>
   <DnsVue
+    v-if="sectionReady"
     v-model="dnsModal.visible"
     :visible="dnsModal.visible"
     :index="dnsModal.index"
@@ -10,6 +26,7 @@
     @save="saveDnsModal"
   />
   <DnsRuleVue
+    v-if="sectionReady"
     v-model="dnsRuleModal.visible"
     :visible="dnsRuleModal.visible"
     :index="dnsRuleModal.index"
@@ -21,7 +38,22 @@
     @close="closeDnsRuleModal"
     @save="saveDnsRuleModal"
   />
+  <a-alert
+    v-if="sectionReady && errorMessage"
+    type="error"
+    show-icon
+    :message="errorMessage"
+    style="margin-bottom: 12px;"
+  />
+  <a-alert
+    v-if="sectionReady && saveNotice"
+    :type="applyAlertType"
+    show-icon
+    :message="saveNotice"
+    style="margin-bottom: 12px;"
+  />
   <a-row
+    v-if="sectionReady"
     :gutter="[12, 12]"
     justify="center"
     style="margin-bottom: 12px;"
@@ -43,7 +75,7 @@
         <a-button
           type="primary"
           :loading="loading"
-          :disabled="stateChange"
+          :disabled="stateChange || loading"
           @click="saveConfig"
         >
           {{ $t('actions.save') }}
@@ -52,12 +84,16 @@
     </a-col>
   </a-row>
   <a-divider
+    v-if="sectionReady"
     orientation="left"
     style="margin: 12px 0;"
   >
     {{ $t('pages.basics') }}
   </a-divider>
-  <a-form layout="vertical">
+  <a-form
+    v-if="sectionReady"
+    layout="vertical"
+  >
     <a-row
       :gutter="[12, 12]"
       align="middle"
@@ -168,12 +204,16 @@
     </a-row>
   </a-form>
   <a-divider
+    v-if="sectionReady"
     orientation="left"
     style="margin: 16px 0 12px;"
   >
     {{ $t('dns.title') }}
   </a-divider>
-  <a-row :gutter="[12, 12]">
+  <a-row
+    v-if="sectionReady"
+    :gutter="[12, 12]"
+  >
     <a-col
       v-for="(item, index) in <any[]>dns.servers"
       :key="item.id ?? item.tag ?? index"
@@ -249,12 +289,16 @@
     </a-col>
   </a-row>
   <a-divider
+    v-if="sectionReady"
     orientation="left"
     style="margin: 16px 0 12px;"
   >
     {{ $t('dns.rule.title') }}
   </a-divider>
-  <a-row :gutter="[12, 12]">
+  <a-row
+    v-if="sectionReady"
+    :gutter="[12, 12]"
+  >
     <a-col
       v-for="(item, index) in <any[]>dnsRules"
       :key="item.id ?? index"
@@ -377,31 +421,68 @@
 <script lang="ts" setup>
 import Data from '@/store/modules/data'
 import { computed, ref, onBeforeMount } from 'vue'
+import { push } from 'notivue'
+import { i18n } from '@/locales'
 import DnsVue from '@/layouts/modals/Dns.vue'
 import DnsRuleVue from '@/layouts/modals/DnsRule.vue'
-import { Config } from '@/types/config'
 import { actionDnsRuleKeys, Dns, dnsRule, DnsServer } from '@/types/dns'
 import { FindDiff } from '@/plugins/utils'
+import {
+  cloneConfigSectionValue,
+  configSectionApplyAlertType,
+  configSectionApplyNotice,
+  getConfigSection,
+  saveConfigSection,
+  type ConfigSectionApply,
+} from '@/clients/configSections'
 
-const oldConfig = ref(<Partial<Config>>{})
+const emptyDns = (): Dns => ({ servers: [], rules: [] })
+const normalizeDns = (value: unknown): Dns => {
+  const base = cloneConfigSectionValue(value, emptyDns())
+  if (!Array.isArray(base.servers)) base.servers = []
+  if (!Array.isArray(base.rules)) base.rules = []
+  return base
+}
+
+// The draft and its saved baseline belong to this page only. Poll-driven
+// Data().config replacements therefore never overwrite unsaved form inputs.
+const dnsDraft = ref<Dns>(emptyDns())
+const savedDns = ref<Dns>(emptyDns())
+const dnsVersion = ref('')
+const sectionReady = computed(() => dnsVersion.value !== '')
 const loading = ref(false)
+const errorMessage = ref('')
+const saveNotice = ref('')
+const applyResult = ref<ConfigSectionApply | undefined>(undefined)
+const applyAlertType = computed(() => configSectionApplyAlertType(applyResult.value))
+let loadSeq = 0
 
-const appConfig = computed((): Config => {
-  return <Config> Data().config
-})
-
-onBeforeMount( async () => {
-  // fix old configs
-  if (!appConfig.value.dns) appConfig.value.dns = { servers: [], rules: [] }
-  if (!appConfig.value.dns.servers) appConfig.value.dns.servers = []
-  if (!appConfig.value.dns.rules) appConfig.value.dns.rules = []
-
+const loadDnsSection = async () => {
+  if (loading.value) return
+  const seq = ++loadSeq
   loading.value = true
-  while (Data().lastLoad == 0) {
-    await new Promise(resolve => setTimeout(resolve, 100))
+  errorMessage.value = ''
+  try {
+    const msg = await getConfigSection<unknown>('dns')
+    if (seq !== loadSeq) return
+    if (!msg.success || !msg.obj) {
+      errorMessage.value = msg.msg || i18n.global.t('failed')
+      push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
+      return
+    }
+    const loaded = normalizeDns(msg.obj.value)
+    dnsDraft.value = cloneConfigSectionValue(loaded, emptyDns())
+    savedDns.value = cloneConfigSectionValue(loaded, emptyDns())
+    dnsVersion.value = msg.obj.version
+    saveNotice.value = ''
+    applyResult.value = undefined
+  } finally {
+    if (seq === loadSeq) loading.value = false
   }
-  oldConfig.value = JSON.parse(JSON.stringify(Data().config))
-  loading.value = false
+}
+
+onBeforeMount(() => {
+  void loadDnsSection()
 })
 
 const tsTags = computed((): string[] => {
@@ -417,16 +498,36 @@ const clients = computed((): string[] => {
 })
 
 const stateChange = computed(() => {
-  return FindDiff.deepCompare(appConfig.value.dns,oldConfig.value.dns)
+  return FindDiff.deepCompare(dnsDraft.value, savedDns.value)
 })
 
 const saveConfig = async () => {
+  if (loading.value || !sectionReady.value) return
   loading.value = true
-  const success = await Data().save("config", "set", appConfig.value)
-  if (success) {
-    oldConfig.value = JSON.parse(JSON.stringify(Data().config))
+  errorMessage.value = ''
+  saveNotice.value = ''
+  applyResult.value = undefined
+  const requestedDraft = cloneConfigSectionValue(dnsDraft.value, emptyDns())
+  try {
+    const msg = await saveConfigSection('dns', requestedDraft, dnsVersion.value)
+    if (!msg.success || !msg.obj) {
+      errorMessage.value = msg.msg || i18n.global.t('failed')
+      push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
+      return
+    }
+    const saved = normalizeDns(msg.obj.value)
+    const editedDuringSave = !FindDiff.deepCompare(dnsDraft.value, requestedDraft)
+    savedDns.value = cloneConfigSectionValue(saved, emptyDns())
+    if (!editedDuringSave) {
+      dnsDraft.value = cloneConfigSectionValue(saved, emptyDns())
+    }
+    dnsVersion.value = msg.obj.version
+    applyResult.value = msg.obj.apply
+    saveNotice.value = configSectionApplyNotice(msg.obj.apply, (key: string) => i18n.global.t(key))
+    push.success({ title: i18n.global.t('success'), message: saveNotice.value })
+  } finally {
+    loading.value = false
   }
-  loading.value = false
 }
 
 const inboundTags = computed((): string[] => {
@@ -434,7 +535,7 @@ const inboundTags = computed((): string[] => {
 })
 
 const dns = computed((): Dns => {
-  return appConfig.value.dns
+  return dnsDraft.value
 })
 
 const dnsServerTags = computed((): string[] => {
@@ -443,7 +544,10 @@ const dnsServerTags = computed((): string[] => {
 
 const finalDns = computed({
   get() { return dns.value?.final?? '' },
-  set(v:string) { dns.value.final = v.length>0 ? v : undefined }
+  set(v:string) {
+    if (!sectionReady.value) return
+    dns.value.final = v.length>0 ? v : undefined
+  }
 })
 
 
@@ -452,7 +556,7 @@ const dnsRules = computed((): dnsRule[] => {
 })
 
 const ruleSets = computed((): string[] => {
-  return appConfig.value?.route?.rule_set?.map(r => r.tag) ?? []
+  return Data().config?.route?.rule_set?.map(r => r.tag) ?? []
 })
 
 let delDnsOverlay = ref(new Array<boolean>)
@@ -465,6 +569,7 @@ const dnsModal = ref({
 })
 
 const showDnsModal = (index: number) => {
+  if (!sectionReady.value) return
   dnsModal.value.index = index
   dnsModal.value.data = index == -1 ? '' : JSON.stringify(dns.value.servers[index])
   dnsModal.value.visible = true
@@ -475,6 +580,7 @@ const closeDnsModal = () => {
 }
 
 const saveDnsModal = (data:DnsServer) => {
+  if (!sectionReady.value) return
   // New or Edit
   if (dnsModal.value.index == -1) {
     dns.value.servers.push(data)
@@ -485,6 +591,7 @@ const saveDnsModal = (data:DnsServer) => {
 }
 
 const delDns = (index: number) => {
+  if (!sectionReady.value) return
   dns.value.servers.splice(index,1)
   delDnsOverlay.value[index] = false
 }
@@ -496,6 +603,7 @@ const dnsRuleModal = ref({
 })
 
 const showDnsRuleModal = (index: number) => {
+  if (!sectionReady.value) return
   dnsRuleModal.value.index = index
   dnsRuleModal.value.data = index == -1 ? '' : JSON.stringify(dnsRules.value[index])
   dnsRuleModal.value.visible = true
@@ -506,6 +614,7 @@ const closeDnsRuleModal = () => {
 }
 
 const saveDnsRuleModal = (data:dnsRule) => {
+  if (!sectionReady.value) return
   // New or Edit
   if (dnsRuleModal.value.index == -1) {
     dnsRules.value.push(data)
@@ -516,6 +625,7 @@ const saveDnsRuleModal = (data:dnsRule) => {
 }
 
 const delDnsRule = (index: number) => {
+  if (!sectionReady.value) return
   dnsRules.value.splice(index,1)
   delDnsRuleOverlay.value[index] = false
 }
@@ -523,6 +633,7 @@ const delDnsRule = (index: number) => {
 // Dragging is mouse-only: HTML5 drag and drop never starts from a touch in
 // most mobile browsers, so the buttons are the way to reorder there (#1283).
 const moveRule = (index: number, delta: number) => {
+  if (!sectionReady.value) return
   const target = index + delta
   if (target < 0 || target >= dnsRules.value.length) return
   const [item] = dnsRules.value.splice(index, 1)
@@ -536,6 +647,7 @@ const onDragStart = (index: number) => {
 }
 
 const onDrop = (index: number) => {
+  if (!sectionReady.value) return
   if (draggedItemIndex.value !== null) {
     // Swap the dragged item with the dropped one
     const draggedItem = dnsRules.value[draggedItemIndex.value]

@@ -1,5 +1,21 @@
 <template>
+  <a-alert
+    v-if="!sectionReady && errorMessage"
+    type="error"
+    show-icon
+    :message="errorMessage"
+    style="margin-bottom: 12px;"
+  />
+  <a-button
+    v-if="!sectionReady"
+    type="primary"
+    :loading="loading"
+    @click="loadRouteSection"
+  >
+    {{ $t('ui.dbAdmin.refresh') }}
+  </a-button>
   <RuleVue
+    v-if="sectionReady"
     v-model="ruleModal.visible"
     :visible="ruleModal.visible"
     :index="ruleModal.index"
@@ -12,6 +28,7 @@
     @save="saveRuleModal"
   />
   <RulesetVue
+    v-if="sectionReady"
     v-model="rulesetModal.visible"
     :visible="rulesetModal.visible"
     :index="rulesetModal.index"
@@ -21,6 +38,7 @@
     @save="saveRulesetModal"
   />
   <RuleImport
+    v-if="sectionReady"
     v-model="importRulesModal.visible"
     :visible="importRulesModal.visible"
     :existing-rules-count="rules.length"
@@ -30,6 +48,7 @@
     @close="closeImportRule"
   />
   <RulesetImport
+    v-if="sectionReady"
     v-model="importRulesetsModal.visible"
     :visible="importRulesetsModal.visible"
     :out-tags="outboundTags"
@@ -38,6 +57,7 @@
     @close="closeImportRulesets"
   />
   <RulesetPreset
+    v-if="sectionReady"
     v-model="presetRulesetsModal.visible"
     :visible="presetRulesetsModal.visible"
     :out-tags="outboundTags"
@@ -45,7 +65,10 @@
     @save="savePresetRulesets"
     @close="presetRulesetsModal.visible = false"
   />
-  <div class="rules-toolbar">
+  <div
+    v-if="sectionReady"
+    class="rules-toolbar"
+  >
     <div
       class="rules-tabs"
       role="tablist"
@@ -138,17 +161,31 @@
       </a-button>
       <a-button
         type="primary"
-        :loading="tableLoading"
-        :disabled="stateChange"
+        :loading="loading"
+        :disabled="stateChange || loading"
         @click="saveConfig"
       >
         {{ $t('actions.save') }}
       </a-button>
     </div>
   </div>
+  <a-alert
+    v-if="sectionReady && errorMessage"
+    type="error"
+    show-icon
+    :message="errorMessage"
+    style="margin-bottom: 12px;"
+  />
+  <a-alert
+    v-if="sectionReady && saveNotice"
+    :type="applyAlertType"
+    show-icon
+    :message="saveNotice"
+    style="margin-bottom: 12px;"
+  />
 
   <div
-    v-if="settingsOpen"
+    v-if="sectionReady && settingsOpen"
     class="route-settings"
   >
     <a-form layout="vertical">
@@ -288,7 +325,10 @@
     </a-form>
   </div>
 
-  <div class="rules-search">
+  <div
+    v-if="sectionReady"
+    class="rules-search"
+  >
     <a-input
       v-model:value="search"
       allow-clear
@@ -304,7 +344,10 @@
     </span>
   </div>
 
-  <div class="rules-content">
+  <div
+    v-if="sectionReady"
+    class="rules-content"
+  >
     <template v-if="activeTab === 'rules'">
       <a-table
         :columns="ruleHeaders"
@@ -483,6 +526,7 @@
 <script lang="ts" setup>
 import Data from '@/store/modules/data'
 import { httpClientTags } from '@/plugins/httpClient'
+import { push } from 'notivue'
 import { computed, reactive, ref, watch, onBeforeMount, onMounted, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import RuleVue from '@/layouts/modals/Rule.vue'
@@ -491,11 +535,18 @@ import RulesetImport from '@/layouts/modals/RulesetImport.vue'
 import { useListLoading } from '@/composables/useListLoading'
 import RulesetPreset from '@/layouts/modals/RulesetPreset.vue'
 import RuleImport from '@/layouts/modals/RuleImport.vue'
-import { Config } from '@/types/config'
-import { actionKeys, logicalRule, rule, ruleset } from '@/types/rules'
+import { logicalRule, rule, ruleset } from '@/types/rules'
 import { FindDiff } from '@/plugins/utils'
 import { summarizeRule } from '@/utils/ruleSummary'
 import { i18n } from '@/locales'
+import {
+  cloneConfigSectionValue,
+  configSectionApplyAlertType,
+  configSectionApplyNotice,
+  getConfigSection,
+  saveConfigSection,
+  type ConfigSectionApply,
+} from '@/clients/configSections'
 
 // A routing rule as this page moves it around. The rule modal fills in a whole
 // one, but an imported or preset rule carries only the keys it sets, and a
@@ -525,45 +576,101 @@ interface ImportedRouteBlock {
   final?: string
 }
 
-const oldConfig = ref({})
+const emptyRoute = (): RouteBlock => ({ rules: [], rule_set: [] })
+const normalizeRoute = (value: unknown): RouteBlock => {
+  const base = cloneConfigSectionValue<RouteBlock>(value, emptyRoute())
+  if (!Array.isArray(base.rules)) base.rules = []
+  if (!Array.isArray(base.rule_set)) base.rule_set = []
+  return base
+}
+
+// Local route draft/saved baseline: Data().loadData polling can replace the
+// store's config without clobbering unsaved rules edits.
+const routeDraft = ref<RouteBlock>(emptyRoute())
+const savedRoute = ref<RouteBlock>(emptyRoute())
+const routeVersion = ref('')
+const sectionReady = computed(() => routeVersion.value !== '')
 const loading = ref(false)
+const errorMessage = ref('')
+const saveNotice = ref('')
+const applyResult = ref<ConfigSectionApply | undefined>(undefined)
+const applyAlertType = computed(() => configSectionApplyAlertType(applyResult.value))
 const actionMenu = ref(false)
 const activeTab = ref<'rules' | 'rulesets'>('rules')
 const settingsOpen = ref(false)
-const appConfig = computed((): Config => {
-  return <Config> Data().config
+let loadSeq = 0
+
+const loadRouteSection = async () => {
+  if (loading.value) return
+  const seq = ++loadSeq
+  loading.value = true
+  errorMessage.value = ''
+  try {
+    const msg = await getConfigSection<unknown>('route')
+    if (seq !== loadSeq) return
+    if (!msg.success || !msg.obj) {
+      errorMessage.value = msg.msg || i18n.global.t('failed')
+      push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
+      return
+    }
+    const loaded = normalizeRoute(msg.obj.value)
+    routeDraft.value = cloneConfigSectionValue(loaded, emptyRoute())
+    savedRoute.value = cloneConfigSectionValue(loaded, emptyRoute())
+    routeVersion.value = msg.obj.version
+    saveNotice.value = ''
+    applyResult.value = undefined
+  } finally {
+    if (seq === loadSeq) loading.value = false
+  }
+}
+
+onBeforeMount(() => {
+  void loadRouteSection()
 })
 
-onBeforeMount(async () => {
-  loading.value = true
-  while (Data().lastLoad == 0) {
-    await new Promise(resolve => setTimeout(resolve, 100))
-  }
-  oldConfig.value = JSON.parse(JSON.stringify(Data().config))
-  loading.value = false
-})
+const route = computed((): RouteBlock => routeDraft.value)
 
 const routeMark = computed({
   get() { return route.value.default_mark ?? 0 },
   set(v: number | null) {
+    if (!sectionReady.value) return
     if (v && v > 0) route.value.default_mark = v
-    else delete appConfig.value.route.default_mark
+    else delete route.value.default_mark
   }
 })
 
-const stateChange = computed(() => FindDiff.deepCompare(appConfig.value, oldConfig.value))
+const stateChange = computed(() => FindDiff.deepCompare(routeDraft.value, savedRoute.value))
 
 const saveConfig = async () => {
+  if (loading.value || !sectionReady.value) return
   loading.value = true
-  const success = await Data().save("config", "set", appConfig.value)
-  if (success) {
-    oldConfig.value = JSON.parse(JSON.stringify(Data().config))
+  errorMessage.value = ''
+  saveNotice.value = ''
+  applyResult.value = undefined
+  const requestedDraft = cloneConfigSectionValue(routeDraft.value, emptyRoute())
+  try {
+    const msg = await saveConfigSection('route', requestedDraft, routeVersion.value)
+    if (!msg.success || !msg.obj) {
+      errorMessage.value = msg.msg || i18n.global.t('failed')
+      push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
+      return
+    }
+    const saved = normalizeRoute(msg.obj.value)
+    const editedDuringSave = !FindDiff.deepCompare(routeDraft.value, requestedDraft)
+    savedRoute.value = cloneConfigSectionValue(saved, emptyRoute())
+    if (!editedDuringSave) {
+      routeDraft.value = cloneConfigSectionValue(saved, emptyRoute())
+    }
+    routeVersion.value = msg.obj.version
+    applyResult.value = msg.obj.apply
+    saveNotice.value = configSectionApplyNotice(msg.obj.apply, (key: string) => i18n.global.t(key))
+    push.success({ title: i18n.global.t('success'), message: saveNotice.value })
+  } finally {
     loading.value = false
   }
 }
 
 const clients = computed((): string[] => Data().clients.map(c => c.name))
-const route = computed((): RouteBlock => (appConfig.value.route as unknown as RouteBlock) ?? {})
 
 const rules = computed((): RuleEntry[] => {
   const data = route.value
@@ -685,7 +792,7 @@ const rulesetTags = computed((): string[] => rulesets.value.map(rs => rs.tag))
 const httpClients = computed((): string[] => httpClientTags())
 
 const dnsTags = computed((): string[] =>
-  (appConfig.value.dns?.servers ?? []).map(s => s.tag).filter((t: string) => t?.length > 0))
+  (Data().config?.dns?.servers ?? []).map(s => s.tag).filter((t: string) => t?.length > 0))
 
 const outboundTags = computed((): string[] => [
   ...(Data().outbounds?.map(o => o.tag) ?? []),
@@ -699,35 +806,46 @@ const inboundTags = computed((): string[] => [
 
 const ruleModal = ref({ visible: false, index: -1, data: "" })
 const showRuleModal = (index: number) => {
+  if (!sectionReady.value) return
   ruleModal.value.index = index
   ruleModal.value.data = index == -1 ? '' : JSON.stringify(rules.value[index])
   ruleModal.value.visible = true
 }
 const closeRuleModal = () => { ruleModal.value.visible = false }
 const saveRuleModal = (data:RuleEntry) => {
+  if (!sectionReady.value) return
   if (ruleModal.value.index == -1) rules.value.push(data)
   else rules.value[ruleModal.value.index] = data
   ruleModal.value.visible = false
 }
-const delRule = (index: number) => { rules.value.splice(index, 1) }
+const delRule = (index: number) => {
+  if (!sectionReady.value) return
+  rules.value.splice(index, 1)
+}
 
 const rulesetModal = ref({ visible: false, index: -1, data: "" })
 const showRulesetModal = (index: number) => {
+  if (!sectionReady.value) return
   rulesetModal.value.index = index
   rulesetModal.value.data = index == -1 ? '' : JSON.stringify(rulesets.value[index])
   rulesetModal.value.visible = true
 }
 const closeRulesetModal = () => { rulesetModal.value.visible = false }
 const saveRulesetModal = (data:ruleset) => {
+  if (!sectionReady.value) return
   if (rulesetModal.value.index == -1) rulesets.value.push(data)
   else rulesets.value[rulesetModal.value.index] = data
   rulesetModal.value.visible = false
 }
-const delRuleset = (index: number) => { rulesets.value.splice(index, 1) }
+const delRuleset = (index: number) => {
+  if (!sectionReady.value) return
+  rulesets.value.splice(index, 1)
+}
 
 // Dragging is mouse-only: HTML5 drag and drop never starts from a touch in
 // most mobile browsers, so the buttons are the way to reorder there (#1283).
 const moveRule = (index: number, delta: number) => {
+  if (!sectionReady.value) return
   const target = index + delta
   if (target < 0 || target >= rules.value.length) return
   const [item] = rules.value.splice(index, 1)
@@ -737,6 +855,7 @@ const moveRule = (index: number, delta: number) => {
 const draggedItemIndex = ref<number | null>(null)
 const onDragStart = (index: number) => { draggedItemIndex.value = index }
 const onDrop = (index: number) => {
+  if (!sectionReady.value) return
   if (draggedItemIndex.value !== null) {
     const draggedItem = rules.value[draggedItemIndex.value]
     rules.value.splice(draggedItemIndex.value, 1)
@@ -759,6 +878,7 @@ function ruleRowProps(record: RuleRow) {
 const importRulesModal = ref({ visible: false })
 
 function showImportRule() {
+  if (!sectionReady.value) return
   importRulesModal.value.visible = true
 }
 
@@ -767,6 +887,7 @@ function closeImportRule() {
 }
 
 function saveImportRule(block: ImportedRouteBlock, mode: 'merge' | 'replace', applyFinal: boolean) {
+  if (!sectionReady.value) return
   if (mode === 'replace') {
     route.value.rules = block.rules ?? []
     route.value.rule_set = block.rule_set ?? []
@@ -786,6 +907,7 @@ function saveImportRule(block: ImportedRouteBlock, mode: 'merge' | 'replace', ap
 const importRulesetsModal = ref({ visible: false })
 
 function showImportRulesets() {
+  if (!sectionReady.value) return
   importRulesetsModal.value.visible = true
 }
 
@@ -794,6 +916,7 @@ function closeImportRulesets() {
 }
 
 function saveImportRulesets(items: ruleset[]) {
+  if (!sectionReady.value) return
   rulesets.value.push(...items)
   importRulesetsModal.value.visible = false
 }
@@ -801,6 +924,7 @@ function saveImportRulesets(items: ruleset[]) {
 const presetRulesetsModal = ref({ visible: false })
 
 function savePresetRulesets(items: ruleset[], rule: RuleEntry | null) {
+  if (!sectionReady.value) return
   rulesets.value.push(...items)
   if (rule) rules.value.push(rule)
   presetRulesetsModal.value.visible = false
