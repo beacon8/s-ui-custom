@@ -577,3 +577,60 @@ npm run build   # vue-tsc + vite build passed
 - `dbmigrate`：只取维护锁并操作独立目标；可在线预检/执行源快照，未与运行面板或 CLI restore 的 runtime 离线锁互斥，其源快照一致性/面板在线迁移风险归后续。
 - `migrate`、`admin`、`setting`、`uri`、`healthcheck`、`dbtype`：不取 runtime/offline 或维护锁，可能并发访问/修改数据库；不在 B2a 范围。
 - 在线 HTTP `restoreConfirm`/`importdb` 在面板进程内只使用维护锁 + API fence，不重复抢运行锁；CLI restore 与运行面板入口已互斥，但 CLI 恢复后的 Cookie 代际刷新、后台停写/核心启停、持久意图/崩溃核对、原始 ImportDB WAL 风险仍归 B2b。
+
+## 十四、V6-B2b1：CLI 恢复会话代际刷新与持久恢复意图
+
+### 1. 起点、范围与红灯
+
+- 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `2ca25bc52fd1f4f7b688e60ba3b652c1705d67f7`；未合入任何 SHA。仅改 `main.go`（启动前意图检查）、`cmd/restore.go`、`api/session_state.go`（窄 CLI 接口）、新增 `service/database_restore_intent.go`、各自新增专属测试与本文件；未改 `database/`、其他 CLI、HTTP 切换、旧测试、后台 cron/订阅/核心/计费、前端/版本，未 push/发布。
+- 先保留原实现真实红灯（日志在 `tmp/v6b2b1-evidence/`，测试文件随各实现分步提交）：
+  - `red-cli-cookie-intent.log`（SQLite 目标，真实 HTTP router + 真实 CLI 子进程）：
+    1. 成功 CLI restore 后重启面板，旧 Cookie 重放 `GET /api/clients/bootstrap` 仍返回 200 `success:true`（与旧现场/规划复现一致；当时 generation 未变）。
+    2. `MigrationCommitFunc` 真实 Commit 后报错时，旧 CLI 只打印普通 `restore failed:`，无 uncertain/manual verification/do not retry、无安全备份提示、不保留意图；重复 CLI restore 仍成功并再次改写数据库（marker 被覆盖）。
+    3. 已存在 `.s-ui-restore`（有效意图目录或符号链接）时旧 CLI 仍执行恢复并初始化数据库；损坏/不安全权限/符号链接的 `.s-ui-session` 也被接受并写入。
+  - `red-main-runapp-intent.log`：存在待核实恢复意图时，旧 `main.runApp` 仍进入 fake app 的 `Init`/`Start`（打印 `INIT`/`STARTED`）。
+- 修复分步提交：`d5ebb568fc668f50b8a468a1aa4fb3b5fb8114fd`（api 窄会话接口及测试）、`8e6b0172f11359ce1eace265a6b8d9dfa19eb2c4`（service 持久恢复意图助手及测试）、`6ffce60ae4a6fdb94e561ba5bff12339ba7a7c0f`（main/cmd 接线与双库/子进程/失败路径测试）。
+
+### 2. CLI 恢复推进管理会话代际（`api/session_state.go`、`cmd/restore.go`）
+
+- `api/session_state.go` 仅新增两个窄导出入口，复用既有 `.s-ui-session/state.json`（0700 目录/0600 普通文件/属主/完整 key+generation 校验/原子写+目录同步）实现，不复制密钥解析或写盘逻辑，不触碰 `settings.secret`、订阅密文、Token 数据或备份格式：
+  - `ValidatePanelSessionStateForCLIRestore()`：只读检查已有状态；缺失状态允许且绝不创建（无旧 Cookie 可验证）。目录/父目录符号链接、非真实目录、非当前用户属主、非 `0700`/`0600`、FIFO/非普通文件、损坏 JSON、密钥/generation 无效均返回固定 `panel session state is unsafe or unreadable; manual verification is required before restore`，保留原件不 chmod/不覆盖。
+  - `AdvancePanelSessionGenerationForCLIRestore()`：复用 `advancePanelSessionGenerationAfterSwitch()`，成功后磁盘 generation 原子推进一次（临时文件 0600+fsync+rename+目录 fsync）；已有合法状态严格校验磁盘 authKey/encKey/generation 与缓存一致，任何错配/权限/类型异常失败且不写原件。缺失状态首次创建后推进到有效代际（不会出现 0 代际）。
+- CLI 顺序（确认后）：离线锁 → 维护锁 → `CheckPendingRestoreIntent()` → `revalidateRestorePreview`（原确认清单/兼容复验）→ `ValidatePanelSessionStateForCLIRestore()` → `BeginRestoreIntent(fingerprint)` → `database.InitDB` 前仅写意图 → 二次指纹核对/测试接缝 → `RestoreBackupConfirmed` → 提交成功记录/测试接缝 → `AdvancePanelSessionGenerationForCLIRestore()` → `intent.Clear()`。
+- 只有 `RestoreBackupConfirmed` 成功返回（确定已提交）才推进代际；明确回滚/写前校验失败/`InitDB` 或指纹失败均清除本次意图且不推进代际，旧 Cookie 保持有效（不踢旧 Cookie）；`busy` 在进入回调前失败，无任何意图/会话/DB 写入。
+- 成功恢复后：即使备份同名/同管理员 ID/相同 auth/enc key，已持久 generation 前进后旧 Cookie 在重开面板的新进程被 401/拒绝，必须重新登录；新登录有效并可读到恢复后数据；普通非切换重启（未恢复）不推进代际，remember-me 旧 Cookie 继续有效（真实 HTTP router + 新面板子进程双库验证，持有原始 Cookie 重放，而非只看代际数字）。
+- 已提交但收尾失败分类（不解析英文错误文案）：
+  - `RestoreBackupConfirmed` 返回 `database.IsMigrationCommitUncertain(err)` 类型：保留意图、不推进代际、固定输出 `restore outcome is uncertain: the database may have been replaced; manual verification is required and the panel remains blocked; do not retry` 并打印安全备份路径，非零退出。
+  - 已提交但代际写入失败或意图清除失败：返回固定 `restore committed, but finalization failed (...); manual verification is required and the panel remains blocked; do not retry` + 安全备份提示，非零退出；不自动重试/不伪报未提交/不覆盖异常会话原件。
+  - 明确未提交但意图清除失败：返回 `restore did not commit, but the pending restore intent could not be cleared; manual verification is required and panel startup remains blocked; do not retry (...)` 非零退出；不推进代际。
+- 测试接缝：`cmd/restore.go` 新增 `afterCLIRestoreCommittedHook`（生产恒 nil，不读环境/请求/运行时配置，仅子进程测试设置）用于真实 Commit 后、代际推进前模拟退出/显式代际失败/意图清理失败；`database.MigrationCommitFunc` 用于真实 Commit 后回报丢失；原有 `beforeRestoreExecutionHook`/`afterRestorePreviewRevalidate` 保留。
+
+### 3. 持久恢复意图（`service/database_restore_intent.go`、`main.go`）
+
+- 位置：`<SUI_DB_FOLDER>/.s-ui-restore/intent.json`，独立于数据库、备份目录和 `.s-ui-session`。目录 `0700`、文件 `0600`、当前用户所有、真实普通文件（非符号链接/FIFO/设备），大小上限 2048 字节；严格 JSON 字段仅 `version=1`、`operation="cli-restore"`、`backupSha256`（64 位小写 hex）、`createdAtUnix`，不存口令、DSN、Cookie、密钥、路径或备份内容。
+- 安全读写：`Lstat` 预检 + `O_NOFOLLOW|O_NONBLOCK` 打开 + `f.Stat` 复检 + 限量读取 + 严格 JSON 解码；拒绝目录/文件符号链接、异常权限/属主、FIFO（不阻塞）、超长、空目录、损坏 JSON、未知字段、替换成其它有效内容。任何残留/损坏/不可读/不安全/父目录缺失或不可检查状态均 fail closed（固定 `database restore intent state is unsafe, unreadable, or corrupt; manual verification is required` 或 `unresolved database restore intent detected; manual verification is required before starting the panel or retrying restore`）。
+- `CheckPendingRestoreIntent()` 只读，不创建目录/文件；`BeginRestoreIntent(fingerprint)` 用 `Mkdir 0700` + 父目录 fsync + `O_CREATE|O_EXCL|O_NOFOLLOW 0600` 写文件 + `f.Sync` + 目录 fsync + 重新读取校验一致后才返回；`Mkdir`/写/同步失败只清理本次新建项并报错，不覆盖已有标记；没有第二标记、没有按时间自动清理、没有强制清除/bypass 开关。
+- `RestoreIntent.Clear()` 先完整重读目录/文件并比对本次版本/操作/指纹/创建时间的完整身份，再删文件→同步目录→删目录→同步父目录；身份不符/损坏/替换不删除并报错；父目录同步失败返回错误并尝试留下空目录使后续检查继续 fail closed。除明确未替换/回滚后显式清除或成功提交且代际持久推进后显式清除外，不在 `defer` 中无条件删除；崩溃/被杀可能保守留下意图并阻断后续启动。
+- `main.go:runApp`：在取得 runtime 锁之后、`newRuntimeApp()/app.Init/InitDB` 之前调用 `CheckPendingRestoreIntent()`；有任意残留/不安全意图即 `log.Fatal` 非零退出，不初始化数据库、不调用应用 Init/Start、不监听端口；正常无意图启动不写入任何意图文件。
+- `cmd/restore.go`：预览/取消/`-yes` 确认前不取离线锁、不写意图；确认并取得离线锁+维护锁后，在任何 `InitDB`/恢复写入前检查意图；已有意图或会话状态不安全时以非零退出，保留原数据库/意图/异常会话文件不变，重复 CLI restore 不再初始化数据库或创建安全备份。
+
+### 4. 待核实状态识别、验证材料保留与运营边界
+
+- 面板启动或 CLI restore 输出包含 `unresolved database restore intent detected`、`database restore intent state is unsafe, unreadable, or corrupt`、`panel session state is unsafe or unreadable` 等固定提示时，表示存在中断/异常恢复状态，必须人工核对：本仓库不提供 `--force`/环境变量/API/手动删除开关，**不得手工删除、修改、移动或绕过 `.s-ui-restore` 目录/文件**（包括空目录、符号链接或损坏文件）。
+- 保留验证材料：原样保留 `.s-ui-restore/`（若有）、`.s-ui-session/`（即使权限/内容异常）、当前数据库文件/连接目标、全部 `pre-restore-*.suibak` 安全备份、受管 `backups/`、本次输入 `.suibak`、面板/CLI 日志及必要的数据库副本；先按安全备份提示与恢复前状态区分“数据库实际未替换”“数据库已提交但认证/收尾未完成”“仅意图 / 代际残留”，核对后再按另行派单的受管恢复/清理流程处理。本轮只实现阻断与保留，不实现运营清理命令或自动恢复；不要把清除意图当作绕过人工核验。
+- 其他 CLI 风险（本轮未扩改，仍归后续）：`backup` 只取维护锁不取离线锁，仍可能在内部 `InitDB`/schema 升级时与运行面板后台写入交错；`dbmigrate` 只取维护锁、不互斥 runtime/offline 锁；`migrate`、`admin`、`setting`、`uri`、`healthcheck`、`dbtype` 未接入 runtime/offline 锁、意图检查或会话代际；在线 HTTP `restoreConfirm`/`importdb` 仍走进程内 API fence + 维护锁及其既有会话刷新/失效路径，不复用本 CLI 持久意图；后台 cron/订阅/计费/核心与旧流量未停写/停服；原始 `ImportDB` 的 WAL/fallback/崩溃生命周期未改。不得将本轮宣称为 HTTP 切换或全部在线写入者已覆盖，也不得宣称进程内 fence 持久化。
+
+### 5. 测试与证据（umask 077、临时 SQLite、PG17 私有 Unix socket 禁 TCP）
+
+- 夹具：`tmp/dbadmin-v5-fixtures` 与 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-schema-fixtures/` 三份 `.suibak` 的 `VERIFY.txt` SHA256 全部 `OK`（`tmp/v6b2b1-evidence/fixture-verify.log`）；PG 临时集群 `/tmp/sui-dbadmin-pg-3QIb9J` 以 `-h ''`/`listen_addresses=''` 仅私有 Unix socket（`?host=...` DSN）、无 TCP，运行后停止删除；未接触现场/2095/真实凭据/其他树/main。
+- 新增测试：
+  - `api/session_state_cli_test.go`：缺失状态只读不创建、首次推进创建 0700/0600、已有合法状态校验零写入、推进恰好递增两次、损坏/0644/目录链接/文件链接/FIFO 拒绝且保留原件、FIFO 不阻塞。
+  - `service/database_restore_intent_test.go`：清理检查不创建、无效指纹、创建权限/内容无敏感字段、单标记不可覆盖、重复 Begin 保留原文件、Clear 成功/二次失败、损坏与替换意图保留、空目录/目录链接/0755/文件链接/0644/FIFO/超长/父目录缺失全部 fail closed 且不覆盖/不阻塞。
+  - `cmd/restore_intent_cli_test.go`（SQLite+PG 双库真实面板 HTTP 子进程 + 真实 CLI 子进程）：双库登录→忙碌 CLI 拒绝且 DB/generation/意图不变且旧 Cookie 有效→停止面板→明确回滚 CLI 失败且不推进代际/无意图→普通重启旧 Cookie remember-me 有效→成功 CLI restore 输出完成+安全备份（文件存在）、数据库恢复且无意图→重启新面板旧 Cookie 重放 bootstrap 与 page 均被拒、新登录 Cookie 不同且能读到恢复 marker、磁盘 generation 前进；双库 `MigrationCommitFunc` 真实提交后报错输出 uncertain/manual verification/do not retry+安全备份、保留意图、重复 CLI 在 InitDB 前被拦且无二次写；独立子进程真实 Commit 后 `os.Exit(42)` 保留意图、generation 未变、重复 CLI 被拦；显式 generation 写失败（hook chmod 状态 0644）输出已提交/收尾失败/人工核实/不重试+安全备份、保留原状态文件字节/0644/原 generation 与意图、重复 CLI 被拦；显式意图清理失败（提交后 chmod 意图目录）输出已提交收尾失败、代际已推进但意图保留阻断；显式意图写入失败（确认后钩子使数据目录不可写）在 InitDB 前失败且无 DB/意图/会话文件；损坏/0644/符号链接会话状态、有效/符号链接意图均在写前拒绝并保留原件。
+  - `main_restore_intent_test.go`：真实 `runApp` 入口在 runtime 锁后、app.Init/InitDB 前被真实 CLI commit-error 留下的意图阻断（无 INIT/STARTED、marker 未二次写、重复 CLI 被拦且无新安全备份、意图字节不变）；另用直接构造的合法意图验证同一阻断路径。
+- 绿日志（`tmp/v6b2b1-evidence/`）：
+  - `green-cmd-v6b2b1-dual.log`：`SUI_TEST_PG_DSN=... go test ./cmd -run '^TestV6B2b1CLIRestore' -count=1 -v` → SQLite+PG 全部 PASS，0 SKIP。
+  - `green-api-session-dual.log`：`go test ./api -run '^TestCLIRestoreSessionStateValidationAndAdvance$|^TestV6BCoherence|^TestV6BSessionState' -count=1 -v` → 全 PASS；`green-service-intent.log`、`green-main-intent.log` 均 PASS。
+  - `full-affected-packages-verbose.log`：`SUI_TEST_PG_DSN=... SUI_SCHEMA_FIXTURE_DIR=... go test ./service ./cmd ./api . -count=1 -v`（umask 077）→ exit 0，**372 PASS / 0 FAIL / 5 SKIP**；5 个跳过均为既有规模门控（`TestClientPageScaleSynthetic`、`TestClientBatchScaleSynthetic`、`TestClientExportScaleRealRows`、`TestOnlineAggregationScale`、`TestScaleSeedAndQueries`），无新增跳过。
+  - `race-v6b2b1.log`：`go test -race ./service ./cmd ./api . -run 'TestRestoreIntent|TestCLIRestoreSessionStateValidationAndAdvance|TestV6B2b1|TestRunAppBlocksPendingRestoreIntentBeforeInitDB|TestV6B2a' -count=1 -v`（双库+fixtures，umask 077）→ exit 0，24 PASS / 0 FAIL / 0 SKIP。
+  - `vet.log`、`build.log`、`build-linux-amd64.log`、`build-linux-386.log`、`build-linux-file.log`、`diff-check.log`：`go vet ./api ./service ./cmd .`、`go build ./api/... ./service/... ./cmd/... .`、`GOOS=linux GOARCH=amd64|386 CGO_ENABLED=0 go build .` 均通过（两个静态 x86 ELF）、`git diff --check` 通过。
