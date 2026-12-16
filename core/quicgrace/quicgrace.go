@@ -440,7 +440,6 @@ type Carrier struct {
 	exactTracked  atomic.Bool
 	preAcceptStop func() bool
 	cleanupOnce   sync.Once
-	cleanupConn   *quic.Conn
 }
 
 func newCarrier(sessions *Sessions) *Carrier {
@@ -611,9 +610,7 @@ func (c *Carrier) Close() error {
 		return nil
 	}
 	c.invalidated.Store(true)
-	if conn, owner := c.cleanup(); owner && conn != nil {
-		_ = conn.CloseWithError(0, "")
-	}
+	c.cleanup(true)
 	return nil
 }
 
@@ -623,22 +620,21 @@ func (c *Carrier) onContextDone() {
 	if c == nil {
 		return
 	}
-	c.cleanup()
+	c.cleanup(false)
 }
 
 // cleanup detaches carrier state, unregisters the registry entry and removes
-// session/carrier indexes exactly once. It returns the bound connection and
-// whether this caller owned the cleanup. Network CloseWithError is performed
-// only by the owning Carrier.Close after cleanupOnce returns, outside all locks,
-// so context callbacks and explicit closes can never wait on each other. Any
-// concurrent cleanup path waits inside sync.Once until the first owner finishes
-// the actual index release before returning.
-func (c *Carrier) cleanup() (conn *quic.Conn, owner bool) {
+// session/carrier indexes exactly once. closeConn is true only for Carrier.Close:
+// its closure-local conn is closed with CloseWithError after sync.Once returns,
+// outside all locks. Non-owner callers wait inside sync.Once until the first
+// caller finishes the actual index release, but never retain or close conn;
+// context callbacks and explicit closes therefore cannot wait on each other.
+func (c *Carrier) cleanup(closeConn bool) {
 	if c == nil {
-		return nil, false
+		return
 	}
+	var conn *quic.Conn
 	c.cleanupOnce.Do(func() {
-		owner = true
 		c.invalidated.Store(true)
 		c.mu.Lock()
 		conn = c.conn
@@ -663,12 +659,8 @@ func (c *Carrier) cleanup() (conn *quic.Conn, owner bool) {
 				c.sessions.remove(conn)
 			}
 		}
-		c.mu.Lock()
-		c.cleanupConn = conn
-		c.mu.Unlock()
 	})
-	c.mu.Lock()
-	conn = c.cleanupConn
-	c.mu.Unlock()
-	return conn, owner
+	if closeConn && conn != nil {
+		_ = conn.CloseWithError(0, "")
+	}
 }
