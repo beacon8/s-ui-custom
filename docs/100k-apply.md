@@ -345,3 +345,57 @@ func RetryCoreApply() (CoreApplyResult, error)
 - **未支持/保持原边界**：非 VLESS 协议（VMess/Trojan/Shadowsocks multi/TUIC/Hysteria/Hysteria2/AnyTLS/Snell/外部）代际撤旧仍 `Supported=false`，走原行为/不冒充；旧 `plan=nil` 直接 `InboundService.Save` 路径不接结构交接；06B 停核/批次结清、09 定向连接/IP/限速、API 最终接线与大规模真实容量未做。
 - **残余风险（不虚报）**：显式删除+同 tag 新建的 fresh Add 已延后至本轮其他操作全部成功后，避免其他失败重试误关；若 Add 成功后紧随 `markCoreApplyApplied` 状态持久化失败（DB 写失败窗口），pending 仍保留删除意图，下一次重试可能对刚建立的新同 tag 实体执行 `RetireInboundAuthGenerations`。彻底消除该窗口需持久化子步骤完成标记或 core 暴露实体代际标识，本轮未修改 core/数据库，未在测试中模拟该状态写失败组合；其余异常（准备/移除/添加/禁用/重启/ReloadConfig）均已有失败回执与重试覆盖。
 - 未测真实 UDP 回环、50k/100k 真实并发与落库吞吐；所有规模外的真实协议验证均为本机回环小样。
+
+---
+
+# 第六轮：同 tag 删除重建的重试安全、登记写回失败边界与完成凭证
+
+## 起点、提交与原始红灯
+
+- 起点：`fd5c0c11d93af3881f84173993935cf9ebd41980`（干净，未合并任何 SHA）。
+- 规划已独立复验 15 项双库 `-race` 绿（`backups/s-ui-custom-apply-review-fd5c0c1/independent-race.log`），本轮只修同 tag 重建重试安全与登记失败边界；写区仅 `service/core_apply.go`、`service/config.go`（`startCoreLocked`/`restartCoreWithConfig` 成功启动写回接缝）、`service/core_apply_round6_test.go`、既有测试 hook 清理、`docs/100k-apply.md`。未改 core、数据库布局、已有断言/集成测试、API、计费或基础版本。
+- 提交：
+  - `255f07eb68f5243be0cff4642a8d4916cd141c27` `test(core-apply): add red coverage for partial replacement receipt and mark-applied failure`（新增最小 `coreApplyMarkAppliedHook` 测试接缝+红灯测试；仅测试/接缝，无修复）
+  - `d6e974f58c8ea46af534e9d287d0d44cca1f4fdf` `fix(core-apply): bind replacement completion receipts to box and intent tokens`（修复与新增其余测试）
+  - 本文件所在文档提交。
+- 修前红灯日志 `tmp/05-apply/round6_red.log`（SQLite + 私有 PG17 Unix socket 禁 TCP，双库均 FAIL）：
+  - A `TestCoreApplyPartialDeferredReplacementReceiptRetry`：两 tag 同轮删除重建、第二个 Add 失败；第一次失败后成功的新实体长连接建立，Retry 时仍按旧 delete intent 退休新实体，`new-a-after-retry` EOF（旧实体的旧 mux 也未复活）。
+  - B `TestCoreApplyMarkAppliedFailureReceiptRetry`：重建成功但 `markCoreApplyApplied` 注入失败，DB pending 仍在；首次结果仍显示 `pending`/无错误、自动重试 6 次未封顶、继续重放删除意图导致新实体长连接 EOF。
+  - C `TestCoreApplyStartSnapshotMarkFailureDoesNotReplayDelete`：Stop→Start 已用提交快照启动新实体但登记失败时，启动被报告成功，随后 watchdog StartCore 重放旧 delete 关闭新实体连接。
+- 绿灯日志 `tmp/05-apply/round6_green_sqlite.log`、`round6_race_dual.log`、`round6_sqlite_full.log`、`round6_pg_full.log` 全通过。
+
+## 修复设计（最小、Box/实体/意图版本绑定、有界）
+
+- **删除意图 token（`CoreApplyRequest.InboundDeleteIntentTokens map[string]uint64`）**：显式删除意图除 `InboundDeleteTags` 外绑定创建该意图的任务版本 token。`RegisterCoreApplyTx` 对本次新删除 tag 填 `token = next version`；`normalizeCoreApplyRequest` 保留/过滤 token 并确保删除 tag 在 `InboundDeleteTags`/`InboundRemovals`；`unionCoreApplyRequest` 按 tag 取最大 token；`compactPendingLocked` 通过 `normalizePendingTaskRequest` 合并 pending 时保留旧 token（旧格式无 token 的任务回落为该任务原始 Version，并把旧格式 removals-only 任务显式化为删除意图），从而压缩/合并不会把已消费的旧删除意图误当成新删除。旧 pending 兼容继续生效（`TestCoreApplyDeleteRecreateSameTagLegacyPendingWithoutMarker` 保持通过）。
+- **Box 绑定的完成凭证（进程内、随 Box 变化重置）**：
+  - 每个当前运行 `*core.Box` 维护有界 receipt 状态：`replacement[tag] = {entityID, version}` 与单个 `snapshotVersion`；Box 指针变化自动丢弃旧 box 凭证，记录完整快照凭证时清空 per-tag 凭证，因此不会跨重启/跨 Box 无限积累，也不会被全局版本缓存冒充。
+  - `applyDeferredFreshInboundAddsLocked` 的每个 fresh replacement AddInbound 成功后立即记录 `replacement{tag, target DB 入站实体 ID, apply version}`；只有 Add 成功且对应真实新实体生效才有凭证。
+  - 完整 `StartCore` 启动、`restartCoreWithConfig` 启动、以及 `applyPreparedLocked` 整轮成功（含 ReloadConfig）在调用 `markCoreApplyApplied` 之前记录 `snapshotVersion`；因此启动/重载已经用提交快照应用新实体但登记写回失败时，自动/手动重试只重试登记，不重放删除。
+- **有效删除意图判定**：`effectiveDeleteInboundTags` 仅当存在更晚 token 的删除意图、目标实体 ID 与 receipt 不符、或 receipt 不存在时保留删除动作；被 receipt/snapshot 覆盖的旧删除意图不再退休/移除对应新实体，而是按原件类型处理（兼容 upsert 走 `PrepareInboundRebuild→Remove→Add` 保留未变 token/载体，用户更新走原地 `UpdateInboundUsers→RevokeInvalidInboundAuth`）。新提交的同 tag 再次删除重建 token 更新，仍会真实断开当前实体并安装最新实体；不会因旧 tag/存在监听而跳过真实删除。
+- **登记写回失败可观察且有界**：
+  - 新增 `markCoreApplyAppliedObserved(version)`：`markCoreApplyApplied` 失败时返回固定安全摘要 `core apply state write failed`（不猜底层错误类型），在内存失败表与 DB pending 中记 attempts/Error/outcome failed；DB 写也失败时保留内存 attempts/error（可见 failed，不报 applied）。`applyPendingCoreLocked` 在 snapshot receipt 覆盖 pending 时只重试该登记写回；受现有 `maxCoreApplyTries=3` + `coreApplyPendingCapped` 限制，连续失败达上限后自动 drain/watchdog 不再写/不再重放，需手动 `RetryCoreApply`（重置计数）或后续新版本恢复。
+  - `startCoreLocked` 成功 Start 后先记录 snapshot receipt，再 observed mark；若登记持续失败（observed 报错且 drain 也报错）返回错误，不再把登记失败说成启动/登记成功；瞬时失败由随后 drain 重试成功则不报错。核心实际运行；DB pending 仍在、`CoreApplyResultOf` 为 failed/attempts 可见。`restartCoreWithConfig` 同样记录 snapshot receipt 并返回登记错误。
+  - 首轮 apply 成功但 mark 失败时 `Prepare`/replacement 状态已在内存 receipt 中，后续 Retry/自动 drain 只做 record-only mark；DB pending 未提前清空，也未冒充 applied。
+- **pending 不清空/不提前完成**：仅 `markCoreApplyApplied` 成功才从 DB pending 移除版本；per-tag receipt 只覆盖已成功 fresh Add 的 tag，未完成的其他 tag/操作保持 pending；所有原失败回执、跨入口继续、重试上限、脱敏、事务/版本逻辑保持不变。
+
+## 新增/更新测试（双库 SQLite+私有 PG17 Unix socket 禁 TCP、本机回环 VLESS TCP/smux、无 sleep）
+
+- `TestCoreApplyPartialDeferredReplacementReceiptRetry`：同轮两 tag 删除重建，Hook 仅使第二个 replacement `inbound_add` 失败；首次失败后第一新实体长连接/载体可用且旧两实体连接已断/旧 mux 不复活；清故障 Retry 后第二新实体建立、第一新实体原连接与新流/载体继续工作、重复 Retry 不误关，最终 applied/pending=0。
+- `TestCoreApplyMarkAppliedFailureReceiptRetry`：新实体重建成功后注入 `markCoreApplyApplied` 写失败；首次结果 failed/非 applied、错误可观察、DB pending 保留；新实体真实长连接建立后持续失败自动 drain 严格封顶 3 次（mark 调用=3，之后不再调用/不再重放删除），新实体连接/新流存活；清故障手动 Retry 只补登记并 applied，新连接继续，旧凭据连接不复活。
+- `TestCoreApplyStartSnapshotMarkFailureDoesNotReplayDelete`：Stop→Start 从提交快照启动新实体、登记持续失败时 SetMaintenance(false) 返回错误但核心运行；建立新实体连接后多次 watchdog `StartCore` 自动重试有界（mark 调用 ≤3）且不重放旧 delete；清故障 Retry 登记成功，新连接存活。
+- `TestCoreApplyReloadSnapshotMarkFailureDoesNotReplayDelete`：同轮 `ReloadConfig`+删除重建，Stop→Start 重载成功但登记失败；首次 failed/非 applied、旧连接由 Stop 断开；新实体长连接在失败重试中保持；清故障 applied。
+- `TestCoreApplyPartialReceiptThenNewDeleteIntentSameTag`：旧部分失败已有 receipt 后，新版本再次同 tag 删除重建（新 token/新实体 ID）；重试必须撤掉第一替换实体并安装最新实体，不被旧 receipt 跳过。
+- `TestCoreApplyPartialReceiptThenCompatibleRotation`：部分失败 receipt 覆盖新实体后，同实体 bob 凭据轮换作为兼容更新执行：旧 bob 载体/连接撤旧、未变 alice 载体/连接保留；随后清另一入口故障重试，两个新实体/新 bob 正常且无重复误关。
+- `TestCoreApplyPendingCompactionPreservesDeleteIntentTokens`：超过 `maxCoreApplyPending` 时 `compactPendingLocked` 保留旧删除意图 token、较新删除 token 取最大、旧格式 removals-only 任务推断原 Version token。
+- 原有 round4/round5 全部双库/真实回环约束（含结构回退硬断言、删除重建成功/Add 失败/旧 pending、显式 restart/disable/delete/rename、失败中改目标、取消 plan、协议更换、直接 UpdateInboundsUsers、稳定 ID 同名交错、计费守恒）全部保持通过。
+
+## 验证命令与结果
+
+- 日志（`tmp/05-apply/`）：`round6_red.log`（红灯双库 FAIL）、`round6_sqlite_full.log`、`round6_pg_full.log`、`round6_race_dual.log`（19 项双库 `-race` 全 PASS、0 DATA RACE）、`round6_build.log`、`round6_vet.log`、`round6_gofmt.txt`、`round6_diff_check.txt`。
+- 结果：`go test ./service ./core ./core/identity ./core/usersession -count=1`（SQLite）PASS；`SUI_TEST_PG_DSN=<私有 socket> go test ./service -count=1` PASS；双库定向 `-race` PASS；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。
+
+## 范围与遗留风险
+
+- **支持**：VLESS 原地/结构重建、同 tag 删除重建的多 tag 部分成功重试、mark-applied 写失败、StartCore/ReloadConfig 已应用快照但登记失败的重试安全、新删除意图覆盖旧 receipt、兼容更新/轮换、pending 压缩/旧格式、原失败回执/重试上限/脱敏。
+- **未接/未改**：其他协议代际仍 `Supported=false`；核心/数据库/API/06B/09 限制/计费/前端不改；规模真实容量未测；未使用 sleep。
+- **残余说明**：完成凭证为当前运行 Box 的进程内状态，Box 变化即失效并由 StartCore 完整快照 receipt 接管；若绕过 `Core.Start`/`ConfigService` 直接启动核心或跨进程只恢复 DB 不经过启动快照路径，则不在凭证覆盖范围。登记写回持续失败达到重试上限后自动重试暂停（状态 failed 可见），需要手动 Retry 或新版本/恢复写回后继续，不无限空转。
