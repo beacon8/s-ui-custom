@@ -451,10 +451,14 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 	if tx.Error != nil {
 		return nil, clientDBError("begin create", tx.Error)
 	}
-	committed := false
+	settled := false
+	var routeGuard *coreRouteWriteGuard
 	defer func() {
-		if !committed {
-			tx.Rollback()
+		if !settled {
+			_ = tx.Rollback().Error
+		}
+		if routeGuard != nil {
+			routeGuard.release()
 		}
 	}()
 	if ce := validateClientInboundAccess(tx, inbounds); ce != nil {
@@ -495,6 +499,20 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 			return nil, ce
 		}
 	}
+	afterState, err := loadClientCoreStateTx(tx, client.Id)
+	if err != nil {
+		return nil, clientDBError("load created client core state", err)
+	}
+	routeChanged := clientCoreRoutePairOf(afterState) != (clientCoreRoutePair{})
+	if routeChanged {
+		guard, guardErr := clientAcquireRouteWriteGuard()
+		if guard != nil {
+			routeGuard = guard
+		}
+		if guardErr != nil {
+			return nil, guardErr
+		}
+	}
 	changes := map[string]any{}
 	for _, field := range clientFieldNamesFromFields(provided) {
 		switch field {
@@ -510,17 +528,26 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 			changes[field] = clientFieldValue(&client, field)
 		}
 	}
-	apply := ClientApply{State: "pending"}
+	req := clientCoreRequestForCreate(afterState, routeChanged)
 	audit := map[string]any{"id": client.Id, "name": client.Name, "fields": clientFieldNames(changes)}
 	if err := insertClientAudit(tx, canonicalActor, "create", audit); err != nil {
 		return nil, clientDBError("create audit", err)
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		tx.Rollback()
-		return nil, clientDBError("create commit", err)
+	handle, ce := clientRegisterCoreApplyTx(tx, req)
+	if ce != nil {
+		return nil, ce
 	}
-	committed = true
+	commitCe := clientCommitResourceTx(tx, "create")
+	settled = true
+	if commitCe != nil {
+		return nil, commitCe
+	}
+	if routeGuard != nil {
+		routeGuard.release()
+		routeGuard = nil
+	}
 	touchClientResourceLastUpdate()
+	apply := clientApplyResultFromHandle(handle)
 	return &ClientWriteResult{ID: client.Id, Changes: changes, Apply: apply}, nil
 }
 
@@ -834,10 +861,14 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 	if tx.Error != nil {
 		return nil, clientDBError("begin patch", tx.Error)
 	}
-	committed := false
+	settled := false
+	var routeGuard *coreRouteWriteGuard
 	defer func() {
-		if !committed {
-			tx.Rollback()
+		if !settled {
+			_ = tx.Rollback().Error
+		}
+		if routeGuard != nil {
+			routeGuard.release()
 		}
 	}()
 	if clientSingleBeforeRowLockHook != nil {
@@ -866,6 +897,20 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 	oldBinding, hasOldBinding := oldBindings[id]
 	if clientSingleAfterLoadHook != nil {
 		clientSingleAfterLoadHook()
+	}
+	beforeState := &clientCoreState{
+		ID: client.Id, Name: client.Name, Enable: client.Enable, UUID: client.UUID, Config: string(client.Config),
+		MaxConns: client.MaxConns, IPLimit: client.IPLimit, UpMbps: client.UpMbps, DownMbps: client.DownMbps,
+		Dynamic:  dynamicRuleOf(&client),
+		Inbounds: append([]uint{}, oldInbounds...),
+		Bound:    hasOldBinding, OutboundID: oldBinding,
+	}
+	if hasOldBinding {
+		tag, tagErr := clientLoadOutboundTagTx(tx, oldBinding)
+		if tagErr != nil {
+			return nil, clientDBError("load bound outbound", tagErr)
+		}
+		beforeState.OutboundTag = tag
 	}
 
 	updates := map[string]any{}
@@ -1170,7 +1215,9 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 			changes["outboundId"] = oid
 		}
 	}
-	if len(changes) == 0 && len(updates) == 0 && !hasNewInbounds && newOutboundID == nil {
+	if len(changes) == 0 && len(updates) == 0 &&
+		(!hasNewInbounds || equalUintSlices(newInbounds, oldInbounds)) &&
+		(newOutboundID == nil || (hasOldBinding && oldBinding == *newOutboundID)) {
 		return &ClientWriteResult{ID: id, Changes: map[string]any{}, Apply: ClientApply{State: "notRequired"}}, nil
 	}
 	if hasNewInbounds {
@@ -1196,29 +1243,42 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
 	}
-	applyFieldNames := clientFieldNames(changes)
-	for _, sensitive := range []string{"config", "uuid"} {
-		if _, ok := updates[sensitive]; ok {
-			applyFieldNames = append(applyFieldNames, sensitive)
+	afterState, err := loadClientCoreStateTx(tx, id)
+	if err != nil {
+		return nil, clientDBError("load patched client core state", err)
+	}
+	req, routeChanged := clientCoreRequestForPatch(beforeState, afterState)
+	if routeChanged {
+		guard, guardErr := clientAcquireRouteWriteGuard()
+		if guard != nil {
+			routeGuard = guard
+		}
+		if guardErr != nil {
+			return nil, guardErr
 		}
 	}
-	if _, ok := updates["links"]; ok {
-		applyFieldNames = append(applyFieldNames, "links")
-	}
-	apply := clientApplyFor(applyFieldNames)
 	audit := map[string]any{"id": id, "name": candidate.Name, "fields": clientFieldNames(changes)}
 	if err := insertClientAudit(tx, canonicalActor, "patch", audit); err != nil {
 		return nil, clientDBError("patch audit", err)
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		tx.Rollback()
-		return nil, clientDBError("patch commit", err)
+	handle, ce := clientRegisterCoreApplyTx(tx, req)
+	if ce != nil {
+		return nil, ce
 	}
-	committed = true
+	commitCe := clientCommitResourceTx(tx, "patch")
+	settled = true
+	if commitCe != nil {
+		return nil, commitCe
+	}
+	if routeGuard != nil {
+		routeGuard.release()
+		routeGuard = nil
+	}
 	touchClientResourceLastUpdate()
 	if changes == nil {
 		changes = map[string]any{}
 	}
+	apply := clientApplyResultFromHandle(handle)
 	return &ClientWriteResult{ID: id, Changes: changes, Apply: apply}, nil
 }
 
@@ -1247,10 +1307,14 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 	if tx.Error != nil {
 		return nil, clientDBError("begin delete", tx.Error)
 	}
-	committed := false
+	settled := false
+	var routeGuard *coreRouteWriteGuard
 	defer func() {
-		if !committed {
-			tx.Rollback()
+		if !settled {
+			_ = tx.Rollback().Error
+		}
+		if routeGuard != nil {
+			routeGuard.release()
 		}
 	}()
 	if clientSingleBeforeRowLockHook != nil {
@@ -1264,20 +1328,45 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 		return nil, clientDBError("delete load", err)
 	}
 	client := *clientPtr
-	if _, _, err := (&ClientService{}).DeleteClients(tx, []uint{id}); err != nil {
+	inboundIDs, changed, err := (&ClientService{}).DeleteClients(tx, []uint{id})
+	if err != nil {
 		return nil, clientDBError("delete client", err)
 	}
+	// DeleteClients reports any removed legacy generated route/outbound change
+	// and any removed exclusive binding (cleanupDeletedClientOutbounds returns
+	// true whenever bindings were removed, even if the outbound row is kept).
+	// Reuse that transaction-derived result instead of extra global scans.
+	routeChanged := changed
+	if routeChanged {
+		guard, guardErr := clientAcquireRouteWriteGuard()
+		if guard != nil {
+			routeGuard = guard
+		}
+		if guardErr != nil {
+			return nil, guardErr
+		}
+	}
+	req := clientCoreRequestForDelete(inboundIDs, routeChanged)
 	audit := map[string]any{"id": id, "name": client.Name, "fields": []string{"deleted"}}
 	if err := insertClientAudit(tx, canonicalActor, "delete", audit); err != nil {
 		return nil, clientDBError("delete audit", err)
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		tx.Rollback()
-		return nil, clientDBError("delete commit", err)
+	handle, ce := clientRegisterCoreApplyTx(tx, req)
+	if ce != nil {
+		return nil, ce
 	}
-	committed = true
+	commitCe := clientCommitResourceTx(tx, "delete")
+	settled = true
+	if commitCe != nil {
+		return nil, commitCe
+	}
+	if routeGuard != nil {
+		routeGuard.release()
+		routeGuard = nil
+	}
 	touchClientResourceLastUpdate()
-	return &ClientWriteResult{ID: id, Changes: map[string]any{"deleted": true}, Apply: ClientApply{State: "pending"}}, nil
+	apply := clientApplyResultFromHandle(handle)
+	return &ClientWriteResult{ID: id, Changes: map[string]any{"deleted": true}, Apply: apply}, nil
 }
 
 // ---- explicit actions ----------------------------------------------------
