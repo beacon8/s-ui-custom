@@ -1,4 +1,8 @@
-import HttpUtils, { type Msg } from '@/plugins/httputil'
+import HttpUtils, { logout, type Msg } from '@/plugins/httputil'
+import api from '@/plugins/api'
+import axios from 'axios'
+import { push } from 'notivue'
+import { i18n } from '@/locales'
 import type {
   Client,
   ClientBatchRequest,
@@ -11,6 +15,8 @@ import type {
   ClientPageResponse,
   ClientRuntimeResponse,
   ClientSelection,
+  ClientSessionsPage,
+  ClientSessionsQuery,
   ClientSortKey,
   ClientSortOrder,
   ClientTarget,
@@ -210,6 +216,55 @@ const clientApi = {
       // single stuck poll must release the single-flight slot.
       timeout: 10_000,
     }, true)
+  },
+  // Stable-ID read-only session page. Uses a direct silent GET so raw server
+  // error text/codes are never toasted or forwarded; auth expiry keeps the
+  // existing logout path. Callers validate the response identity/shape.
+  async clientSessions(clientId: number, query: ClientSessionsQuery = {}): Promise<Msg<ClientSessionsPage>> {
+    const failure = (status?: number): Msg<ClientSessionsPage> => {
+      const msg: Msg<ClientSessionsPage> = {
+        success: false,
+        msg: '',
+        obj: null as unknown as ClientSessionsPage,
+      }
+      if (status !== undefined) msg.status = status
+      return msg
+    }
+    const rawLimit = query.limit ?? 50
+    const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50
+    const params: Record<string, unknown> = { limit }
+    if (typeof query.cursor === 'string' && query.cursor !== '') params.cursor = query.cursor
+    const handleExpired = (status?: number): Msg<ClientSessionsPage> => {
+      push.error({ title: i18n.global.t('invalidLogin') })
+      void logout()
+      return failure(status)
+    }
+    try {
+      const resp = await api.get<unknown>(`api/clients/${clientId}/sessions`, { params })
+      const data = resp.data
+      if (data && typeof data === 'object' && (data as { success?: unknown }).success === true) {
+        return {
+          success: true,
+          msg: '',
+          obj: (data as { obj: ClientSessionsPage }).obj,
+          status: resp.status,
+        }
+      }
+      const rawMsg = data && typeof data === 'object' ? (data as { msg?: unknown }).msg : undefined
+      if (resp.status === 401 || resp.status === 403 || rawMsg === 'Invalid login') {
+        return handleExpired(resp.status)
+      }
+      return failure(resp.status)
+    } catch (e: unknown) {
+      if (axios.isCancel(e)) return failure()
+      const err = e as { response?: { status?: number; data?: { msg?: unknown } } }
+      const status = err.response?.status
+      const rawMsg = err.response?.data?.msg
+      if (status === 401 || status === 403 || rawMsg === 'Invalid login') {
+        return handleExpired(status)
+      }
+      return failure(status)
+    }
   },
   options(kind: 'inbound' | 'outbound' | 'group', q = '', ids: (number | string)[] = [], cursor = '', limit = 50): Promise<Msg<ClientOptionsResponse>> {
     return HttpUtils.get<ClientOptionsResponse>('api/clients/options', optionsQuery(kind, q, ids, cursor, limit))

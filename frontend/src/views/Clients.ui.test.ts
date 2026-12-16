@@ -262,3 +262,89 @@ describe('Clients.vue runtime unavailable, null-vs-zero and speed units', () => 
     expect(text).not.toContain('Authorization')
   })
 })
+
+
+describe('Clients.vue stable session identity and disabled name-based IP action', () => {
+  const SessionsStub = {
+    name: 'SessionsStub',
+    props: {
+      visible: { type: Boolean, default: false },
+      resource: { type: String, default: '' },
+      tag: { type: String, default: '' },
+      clientId: { type: Number, default: undefined },
+    },
+    template: '<div class="sessions-stub" />',
+  }
+  const UserIpsStub = { name: 'UserIpsStub', template: '<div class="user-ips-stub" />' }
+
+  it('passes the row client ID (not the shared name) from both session entry clicks and never opens IPs by name', async () => {
+    const runtime = (connections: number, ips: number) => ({ online: true, connections, ips, upBps: 1000, downBps: 2000 })
+    const rows = [
+      baseRow(101, { name: 'same-name', runtime: runtime(2, 1) }),
+      baseRow(102, { name: 'same-name', runtime: runtime(3, 2) }),
+    ]
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') return ok(pageResponse(rows, { total: 2 }))
+      if (req.url === 'api/clients/runtime') {
+        return ok({
+          sampledAt: 1700000001234,
+          items: rows.map(r => ({
+            id: r.id, runtime: r.runtime, up: r.up, down: r.down, totalUp: 0, totalDown: 0, onlineAt: 0,
+          })),
+        })
+      }
+      if (req.url === 'api/clients/options') return ok({ items: [], nextCursor: '' })
+      return ok({})
+    })
+    wrapper = mount(Clients, {
+      global: {
+        plugins: [antd, i18n],
+        stubs: {
+          ClientModal: true, ClientAddBulk: true, ClientImportNodes: true, SubscriptionsModal: true,
+          ClientEditBulk: true, ClientNodesExport: true, QrCode: true, Stats: true,
+          Sessions: SessionsStub, UserIps: UserIpsStub,
+        },
+      },
+    })
+    await settle()
+    expect(transport.find('POST', 'api/clients/runtime')).toHaveLength(1)
+    const row101 = wrapper.find('tr[data-row-key="101"]')
+    const row102 = wrapper.find('tr[data-row-key="102"]')
+    expect(row101.exists()).toBe(true)
+    expect(row102.exists()).toBe(true)
+
+    const sessionsStub = wrapper.findComponent({ name: 'SessionsStub' })
+    expect(sessionsStub.props('visible')).toBe(false)
+    const onlineTag101 = row101.findAll('.ant-tag').find(tag => tag.text() === 'Online')
+    expect(onlineTag101).toBeTruthy()
+    await onlineTag101!.trigger('click')
+    expect(sessionsStub.props('visible')).toBe(true)
+    expect(sessionsStub.props('clientId')).toBe(101)
+    expect(sessionsStub.props('tag')).toBe('same-name')
+    expect(sessionsStub.props('resource')).toBe('user')
+
+    // Close then open from the connections cell on the other same-name row.
+    sessionsStub.vm.$emit('close')
+    await settle()
+    expect(sessionsStub.props('visible')).toBe(false)
+    const connectionsTag102 = row102.findAll('.ant-tag').find(tag => tag.text() === '3 / ∞')
+    expect(connectionsTag102).toBeTruthy()
+    await connectionsTag102!.trigger('click')
+    expect(sessionsStub.props('visible')).toBe(true)
+    expect(sessionsStub.props('clientId')).toBe(102)
+    expect(sessionsStub.props('tag')).toBe('same-name')
+
+    // IP cell preserves accurate count but the legacy name-based modal is disabled.
+    const ipTag101 = row101.findAll('.ant-tag').find(tag => tag.text() === '1 / ∞')
+    expect(ipTag101).toBeTruthy()
+    expect(ipTag101!.attributes('title')).toBe(i18n.global.t('client.runtimeUnavailable'))
+    expect(ipTag101!.attributes('aria-disabled')).toBe('true')
+    await ipTag101!.trigger('click')
+    await settle()
+    expect(transport.find('GET', 'api/userIps')).toHaveLength(0)
+    expect(wrapper.findComponent({ name: 'UserIpsStub' }).exists()).toBe(false)
+    expect(wrapper.text()).toContain('1 / ∞')
+    expect(transport.requests.some(r => r.url === 'api/userIps')).toBe(false)
+    expect(transport.requests.some(r => r.url === 'api/closeSessions')).toBe(false)
+  })
+})
