@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"encoding/json"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1085,6 +1084,8 @@ const (
 	clientResetDelayPeriodicCondition   = "enable = true AND delay_start = true AND auto_reset = true AND " + clientCurrentUsageExpr + " > 0"
 	clientPeriodicResetCondition        = "delay_start = false AND auto_reset = true AND reset_days > 0 AND next_reset < ?"
 	clientDepleteCondition              = "enable = true AND ((volume > 0 AND " + clientCurrentUsageExpr + " > volume) OR (expiry > 0 AND expiry < ?))"
+	clientResetCandidateCondition       = "(enable = true AND delay_start = true AND " + clientCurrentUsageExpr + " > 0) OR (" + clientPeriodicResetCondition + ")"
+	clientDepleteCandidateCondition     = clientResetCandidateCondition + " OR (" + clientDepleteCondition + ")"
 )
 
 func clientDBInTransaction(db *gorm.DB) bool {
@@ -1095,42 +1096,19 @@ func clientDBInTransaction(db *gorm.DB) bool {
 	return ok
 }
 
-func sortedUniqueClientIDs(ids []uint) []uint {
-	if len(ids) == 0 {
-		return nil
-	}
-	unique := make([]uint, 0, len(ids))
-	seen := make(map[uint]bool, len(ids))
-	for _, id := range ids {
-		if id == 0 || seen[id] {
-			continue
-		}
-		seen[id] = true
-		unique = append(unique, id)
-	}
-	sort.Slice(unique, func(i, j int) bool { return unique[i] < unique[j] })
-	return unique
+func clientRowsAffectedMismatch() *ClientResourceError {
+	return clientErr("DB_ERROR", "database operation failed; no changes were committed")
 }
 
-func loadClientResetCandidateIDs(tx *gorm.DB, dt int64) ([]uint, *ClientResourceError) {
+func loadClientCandidateIDs(tx *gorm.DB, condition string, args ...any) ([]uint, *ClientResourceError) {
 	var ids []uint
-	condition := "(enable = true AND delay_start = true AND " + clientCurrentUsageExpr + " > 0) OR (" + clientPeriodicResetCondition + ")"
-	if err := tx.Model(&model.Client{}).Where(condition, dt).Order("id ASC").Pluck("id", &ids).Error; err != nil {
-		return nil, clientDBError("reset clients candidates", err)
+	if err := tx.Model(&model.Client{}).Where(condition, args...).Order("id ASC").Pluck("id", &ids).Error; err != nil {
+		return nil, clientDBError("clients candidates", err)
 	}
-	return sortedUniqueClientIDs(ids), nil
+	return ids, nil
 }
 
-func loadClientDepleteCandidateIDs(tx *gorm.DB, dt int64) ([]uint, *ClientResourceError) {
-	var ids []uint
-	condition := "(enable = true AND delay_start = true AND " + clientCurrentUsageExpr + " > 0) OR (" + clientPeriodicResetCondition + ") OR (" + clientDepleteCondition + ")"
-	if err := tx.Model(&model.Client{}).Where(condition, dt, dt).Order("id ASC").Pluck("id", &ids).Error; err != nil {
-		return nil, clientDBError("deplete clients candidates", err)
-	}
-	return sortedUniqueClientIDs(ids), nil
-}
-
-func loadClientResetRows(tx *gorm.DB, lockedIDs []uint, condition string, args ...any) ([]model.Client, *ClientResourceError) {
+func loadLockedClientRows(tx *gorm.DB, lockedIDs []uint, columns, condition string, args ...any) ([]model.Client, *ClientResourceError) {
 	var rows []model.Client
 	for start := 0; start < len(lockedIDs); start += dataQueryChunk {
 		end := start + dataQueryChunk
@@ -1139,33 +1117,12 @@ func loadClientResetRows(tx *gorm.DB, lockedIDs []uint, condition string, args .
 		}
 		var batch []model.Client
 		query := tx.Model(&model.Client{}).
-			Select("id", "name", "enable").
+			Select(columns).
 			Where("id IN ?", lockedIDs[start:end]).
 			Where(condition, args...).
 			Order("id ASC")
 		if err := query.Find(&batch).Error; err != nil {
-			return nil, clientDBError("reset clients load", err)
-		}
-		rows = append(rows, batch...)
-	}
-	return rows, nil
-}
-
-func loadClientDepleteRows(tx *gorm.DB, lockedIDs []uint, dt int64) ([]model.Client, *ClientResourceError) {
-	var rows []model.Client
-	for start := 0; start < len(lockedIDs); start += dataQueryChunk {
-		end := start + dataQueryChunk
-		if end > len(lockedIDs) {
-			end = len(lockedIDs)
-		}
-		var batch []model.Client
-		query := tx.Model(&model.Client{}).
-			Select("id", "name").
-			Where("id IN ?", lockedIDs[start:end]).
-			Where(clientDepleteCondition, dt).
-			Order("id ASC")
-		if err := query.Find(&batch).Error; err != nil {
-			return nil, clientDBError("deplete clients load", err)
+			return nil, clientDBError("clients load after lock", err)
 		}
 		rows = append(rows, batch...)
 	}
@@ -1178,9 +1135,30 @@ func updateClientRowsByID(tx *gorm.DB, ids []uint, fields map[string]any, op str
 		if end > len(ids) {
 			end = len(ids)
 		}
-		if err := tx.Model(&model.Client{}).Where("id IN ?", ids[start:end]).UpdateColumns(fields).Error; err != nil {
-			return clientDBError(op, err)
+		result := tx.Model(&model.Client{}).Where("id IN ?", ids[start:end]).UpdateColumns(fields)
+		if result.Error != nil {
+			return clientDBError(op, result.Error)
 		}
+		if result.RowsAffected != int64(end-start) {
+			return clientRowsAffectedMismatch()
+		}
+	}
+	return nil
+}
+
+func insertClientChanges(tx *gorm.DB, changes []model.Changes, op string) *ClientResourceError {
+	if len(changes) == 0 {
+		return nil
+	}
+	// Keep every audit batch inside the caller's transaction. Without
+	// SkipDefaultTransaction, CreateInBatches opens a nested savepoint when
+	// there is more than one batch.
+	result := tx.Session(&gorm.Session{SkipDefaultTransaction: true}).CreateInBatches(&changes, dataQueryChunk)
+	if result.Error != nil {
+		return clientDBError(op, result.Error)
+	}
+	if result.RowsAffected != int64(len(changes)) {
+		return clientRowsAffectedMismatch()
 	}
 	return nil
 }
@@ -1199,17 +1177,16 @@ func (s *ClientService) resetClientsLocked(tx *gorm.DB, dt int64, lockedIDs []ui
 	if len(lockedIDs) == 0 {
 		return result, nil
 	}
-	lockedIDs = sortedUniqueClientIDs(lockedIDs)
 
-	delayNoPeriodic, ce := loadClientResetRows(tx, lockedIDs, clientResetDelayNoPeriodicCondition)
+	delayNoPeriodic, ce := loadLockedClientRows(tx, lockedIDs, "id, name, enable", clientResetDelayNoPeriodicCondition)
 	if ce != nil {
 		return result, ce
 	}
-	delayPeriodic, ce := loadClientResetRows(tx, lockedIDs, clientResetDelayPeriodicCondition)
+	delayPeriodic, ce := loadLockedClientRows(tx, lockedIDs, "id, name, enable", clientResetDelayPeriodicCondition)
 	if ce != nil {
 		return result, ce
 	}
-	periodic, ce := loadClientResetRows(tx, lockedIDs, clientPeriodicResetCondition, dt)
+	periodic, ce := loadLockedClientRows(tx, lockedIDs, "id, name, enable", clientPeriodicResetCondition, dt)
 	if ce != nil {
 		return result, ce
 	}
@@ -1292,18 +1269,27 @@ func (s *ClientService) resetClientsLocked(tx *gorm.DB, dt int64, lockedIDs []ui
 			return result, clientDBError("reset clients usage", err)
 		}
 	}
-	if len(changes) > 0 {
-		if err := tx.Create(&changes).Error; err != nil {
-			return result, clientDBError("reset clients audit", err)
-		}
+	if ce := insertClientChanges(tx, changes, "reset clients audit"); ce != nil {
+		return result, ce
 	}
-	result.inboundIDs = sortedUniqueClientIDs(inboundIDs)
+	result.inboundIDs = normalizeUintList(inboundIDs)
 	result.changed = len(changes) > 0
 	return result, nil
 }
 
+func (s *ClientService) resetClientsTx(tx *gorm.DB, dt int64) (clientResetTxResult, *ClientResourceError) {
+	candidateIDs, ce := loadClientCandidateIDs(tx, clientResetCandidateCondition, dt)
+	if ce != nil {
+		return clientResetTxResult{}, ce
+	}
+	if err := lockClientResourceRows(tx, candidateIDs); err != nil {
+		return clientResetTxResult{}, clientDBError("reset clients lock", err)
+	}
+	return s.resetClientsLocked(tx, dt, candidateIDs)
+}
+
 func (s *ClientService) depleteClientsTx(tx *gorm.DB, dt int64) ([]uint, bool, *ClientResourceError) {
-	candidateIDs, ce := loadClientDepleteCandidateIDs(tx, dt)
+	candidateIDs, ce := loadClientCandidateIDs(tx, clientDepleteCandidateCondition, dt, dt)
 	if ce != nil {
 		return nil, false, ce
 	}
@@ -1316,7 +1302,7 @@ func (s *ClientService) depleteClientsTx(tx *gorm.DB, dt int64) ([]uint, bool, *
 		return nil, false, ce
 	}
 
-	depleteClients, ce := loadClientDepleteRows(tx, candidateIDs, dt)
+	depleteClients, ce := loadLockedClientRows(tx, candidateIDs, "id, name", clientDepleteCondition, dt)
 	if ce != nil {
 		return nil, false, ce
 	}
@@ -1348,11 +1334,11 @@ func (s *ClientService) depleteClientsTx(tx *gorm.DB, dt int64) ([]uint, bool, *
 		if ce := updateClientRowsByID(tx, depleteIDs, map[string]any{"enable": false}, "deplete clients disable"); ce != nil {
 			return nil, false, ce
 		}
-		if err := tx.Create(&changes).Error; err != nil {
-			return nil, false, clientDBError("deplete clients audit", err)
+		if ce := insertClientChanges(tx, changes, "deplete clients audit"); ce != nil {
+			return nil, false, ce
 		}
 	}
-	return sortedUniqueClientIDs(inboundIDs), resetResult.changed || len(depleteIDs) > 0, nil
+	return normalizeUintList(inboundIDs), resetResult.changed || len(depleteIDs) > 0, nil
 }
 
 func (s *ClientService) DepleteClients() ([]uint, error) {
@@ -1393,14 +1379,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	// publishing LastUpdate; the caller must publish only after its commit
 	// succeeds. A base DB gets one local transaction and commits here.
 	if clientDBInTransaction(tx) {
-		candidateIDs, ce := loadClientResetCandidateIDs(tx, dt)
-		if ce != nil {
-			return nil, ce
-		}
-		if err := lockClientResourceRows(tx, candidateIDs); err != nil {
-			return nil, clientDBError("reset clients lock", err)
-		}
-		result, ce := s.resetClientsLocked(tx, dt, candidateIDs)
+		result, ce := s.resetClientsTx(tx, dt)
 		if ce != nil {
 			return nil, ce
 		}
@@ -1411,16 +1390,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	if runTx.Error != nil {
 		return nil, clientDBError("reset clients begin", runTx.Error)
 	}
-	candidateIDs, ce := loadClientResetCandidateIDs(runTx, dt)
-	if ce != nil {
-		_ = runTx.Rollback().Error
-		return nil, ce
-	}
-	if err := lockClientResourceRows(runTx, candidateIDs); err != nil {
-		_ = runTx.Rollback().Error
-		return nil, clientDBError("reset clients lock", err)
-	}
-	result, ce := s.resetClientsLocked(runTx, dt, candidateIDs)
+	result, ce := s.resetClientsTx(runTx, dt)
 	if ce != nil {
 		_ = runTx.Rollback().Error
 		return nil, ce
