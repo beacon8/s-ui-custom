@@ -45,6 +45,7 @@
     :index="httpClientModal.index"
     :data="httpClientModal.data"
     :tags="httpClientTags"
+    dial-mode="basics"
     @close="httpClientModal.visible = false"
     @save="saveHttpClient"
   />
@@ -210,6 +211,7 @@
       <Dial
         v-if="appConfig.ntp?.enabled"
         :dial="appConfig.ntp"
+        mode="basics"
       />
     </a-collapse-panel>
     <a-collapse-panel
@@ -450,18 +452,11 @@
             >
               <a-select
                 v-model:value="appConfig.experimental.clash_api.external_ui_download_detour"
+                v-bind="clashOptions"
                 allow-clear
                 style="width: 100%"
                 @change="(val: any) => { if (val === undefined && appConfig.experimental.clash_api) delete appConfig.experimental.clash_api.external_ui_download_detour }"
-              >
-                <a-select-option
-                  v-for="tag in outboundTags"
-                  :key="tag"
-                  :value="tag"
-                >
-                  {{ tag }}
-                </a-select-option>
-              </a-select>
+              />
             </a-form-item>
           </a-col>
         </a-row>
@@ -571,17 +566,10 @@
             >
               <a-select
                 v-model:value="appConfig.experimental.v2ray_api.stats.inbounds"
+                v-bind="inboundOptions"
                 mode="multiple"
                 style="width: 100%"
-              >
-                <a-select-option
-                  v-for="tag in inboundTags"
-                  :key="tag"
-                  :value="tag"
-                >
-                  {{ tag }}
-                </a-select-option>
-              </a-select>
+              />
             </a-form-item>
           </a-col>
           <a-col
@@ -594,17 +582,10 @@
             >
               <a-select
                 v-model:value="appConfig.experimental.v2ray_api.stats.outbounds"
+                v-bind="outboundOptions"
                 mode="multiple"
                 style="width: 100%"
-              >
-                <a-select-option
-                  v-for="tag in outboundTags"
-                  :key="tag"
-                  :value="tag"
-                >
-                  {{ tag }}
-                </a-select-option>
-              </a-select>
+              />
             </a-form-item>
           </a-col>
           <a-col
@@ -617,17 +598,10 @@
             >
               <a-select
                 v-model:value="appConfig.experimental.v2ray_api.stats.users"
+                v-bind="clientOptions"
                 mode="multiple"
                 style="width: 100%"
-              >
-                <a-select-option
-                  v-for="name in clientNames"
-                  :key="name"
-                  :value="name"
-                >
-                  {{ name }}
-                </a-select-option>
-              </a-select>
+              />
             </a-form-item>
           </a-col>
         </a-row>
@@ -713,11 +687,11 @@
 </template>
 
 <script lang="ts" setup>
-import Data from '@/store/modules/data'
+import { basicsHidden, useBasicsOptions } from '@/basics/useBasicsOptions'
 import Dial from '@/components/Dial.vue'
 import HttpClientVue from '@/layouts/modals/HttpClient.vue'
 import DocLink from '@/components/DocLink.vue'
-import { computed, ref, onBeforeMount } from 'vue'
+import { computed, ref, onBeforeMount, onBeforeUnmount } from 'vue'
 import { push } from 'notivue'
 import { Config, Ntp } from '@/types/config'
 import { HttpClient } from '@/types/httpClient'
@@ -748,14 +722,15 @@ const saveNotice = ref('')
 const applyResult = ref<ConfigSectionApply | undefined>(undefined)
 const applyAlertType = computed(() => configSectionApplyAlertType(applyResult.value))
 
-// Only the four top-level basics keys live in this page draft. The rest of the
-// config (dns/route/certificate_providers/unknown keys) is never loaded or sent.
+// Keep only the four Basics keys in the versioned draft. Related selectors
+// read their own resources separately when requested.
 const basicsDraft = ref<BasicsDraft>(emptyBasicsDraft())
 const savedBasics = ref<BasicsDraft>(emptyBasicsDraft())
 const basicsPresent = ref<BasicsPresent>({ log: false, ntp: false, experimental: false, http_clients: false })
 const basicsVersion = ref('')
 const sectionReady = computed(() => basicsVersion.value !== '')
 let loadSeq = 0
+let alive = true
 
 const appConfig = computed((): Config => <Config><unknown>basicsDraft.value)
 
@@ -770,13 +745,13 @@ const validBasicsPayload = (value: unknown): boolean => {
 }
 
 const loadBasicsSection = async () => {
-  if (loading.value) return
+  if (loading.value || !alive || basicsHidden()) return
   const seq = ++loadSeq
   loading.value = true
   errorMessage.value = ''
   try {
     const msg = await getConfigSection<unknown>('basics')
-    if (seq !== loadSeq) return
+    if (!alive || basicsHidden() || seq !== loadSeq) return
     const version = typeof msg.obj?.version === 'string' ? msg.obj.version.trim() : ''
     if (!msg.success || !msg.obj || !version || !validBasicsPayload(msg.obj.value)) {
       errorMessage.value = msg.msg || i18n.global.t('failed')
@@ -795,14 +770,29 @@ const loadBasicsSection = async () => {
   }
 }
 
+const onVisibility = () => {
+  if (sectionReady.value) return
+  if (basicsHidden()) {
+    loadSeq++
+    loading.value = false
+  } else {
+    void loadBasicsSection()
+  }
+}
+
 onBeforeMount(() => {
+  document.addEventListener('visibilitychange', onVisibility)
   void loadBasicsSection()
+})
+onBeforeUnmount(() => {
+  alive = false
+  document.removeEventListener('visibilitychange', onVisibility)
 })
 
 const stateChange = computed(() => hasBasicsChanges(savedBasics.value, basicsDraft.value, basicsPresent.value))
 
 const saveConfig = async () => {
-  if (loading.value || !sectionReady.value || !stateChange.value) return
+  if (!alive || basicsHidden() || loading.value || !sectionReady.value || !stateChange.value) return
   loading.value = true
   errorMessage.value = ''
   saveNotice.value = ''
@@ -811,6 +801,7 @@ const saveConfig = async () => {
   try {
     const patch = buildBasicsPatch(savedBasics.value, submitted, basicsPresent.value)
     const msg = await saveConfigSection('basics', patch, basicsVersion.value)
+    if (!alive) return
     const savedVersion = typeof msg.obj?.version === 'string' ? msg.obj.version.trim() : ''
     if (!msg.success || !msg.obj || !savedVersion || !validBasicsPayload(msg.obj.value)) {
       errorMessage.value = msg.msg || i18n.global.t('failed')
@@ -833,18 +824,13 @@ const saveConfig = async () => {
   }
 }
 
-const inboundTags = computed((): string[] => {
-  return [...(Data().inbounds?.map(i => i.tag) ?? []), ...(Data().endpoints?.filter(e => e.listen_port > 0).map(e => e.tag) ?? [])]
-})
-
-const clientNames = computed((): string[] => {
-  const clients = Data().clients
-  return clients?.map(c => c.name)
-})
-
-const outboundTags = computed((): string[] => {
-  return [...(Data().outbounds?.map(o => o.tag) ?? []), ...(Data().endpoints?.map(e => e.tag) ?? [])]
-})
+const clashApi = () => appConfig.value.experimental.clash_api
+const stats = () => appConfig.value.experimental.v2ray_api?.stats
+const statsEnabled = () => stats()?.enabled === true
+const clashOptions = useBasicsOptions('outbound', () => [clashApi()?.external_ui_download_detour], () => !!clashApi())
+const inboundOptions = useBasicsOptions('inbound', () => stats()?.inbounds ?? [], statsEnabled)
+const outboundOptions = useBasicsOptions('outbound', () => stats()?.outbounds ?? [], statsEnabled)
+const clientOptions = useBasicsOptions('client', () => stats()?.users ?? [], statsEnabled)
 
 const levels = ["trace", "debug", "info", "warn", "error", "fatal", "panic"]
 

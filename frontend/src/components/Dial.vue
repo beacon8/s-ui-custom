@@ -22,7 +22,13 @@
             style="margin-bottom: 0;"
           >
             <a-select
-              v-if="!remoteMode"
+              v-if="basicsMode"
+              v-model:value="dial.detour"
+              v-bind="basicsDetourOptions"
+              style="width: 100%;"
+            />
+            <a-select
+              v-else-if="!remoteMode"
               v-model:value="dial.detour"
               style="width: 100%;"
             >
@@ -254,6 +260,13 @@
             style="margin-bottom: 0;"
           >
             <a-select
+              v-if="basicsMode"
+              v-model:value="resolverTag"
+              v-bind="basicsResolverOptions"
+              style="width: 100%;"
+            />
+            <a-select
+              v-else
               v-model:value="dial.domain_resolver"
               style="width: 100%;"
             >
@@ -342,6 +355,8 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Data from '@/store/modules/data'
 import { useOutboundOptions } from '@/outbounds/useOutboundOptions'
+import { useBasicsOptions } from '@/basics/useBasicsOptions'
+import type { Dial as DialConfig } from '@/types/dial'
 
 // The dial options a sing-box object can carry. Only the fields this form
 // reads or writes are listed; the object the parent owns holds plenty more.
@@ -360,7 +375,7 @@ interface DialOptions {
   tcp_keep_alive?: string
   tcp_keep_alive_interval?: string
   udp_fragment?: boolean
-  domain_resolver?: string
+  domain_resolver?: DialConfig['domain_resolver']
 }
 
 // The parent owns the object and this component edits it in place, so it is a
@@ -373,15 +388,38 @@ const model = defineModel<object>('dial', { required: true })
 // follow. The computed returns the same object, so edits still reach the parent.
 const dial = computed(() => model.value as DialOptions)
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   mode?: string
-}>()
+  optionsActive?: boolean
+}>(), { optionsActive: true })
 
 const menu = ref(false)
 
 // Only outbound editors opt into remote, bounded tag options; other routes
 // keep using the already-loaded global store unchanged.
 const remoteMode = computed(() => props.mode === 'outbound')
+const basicsMode = computed(() => props.mode === 'basics')
+const basicsActive = () => basicsMode.value && props.optionsActive
+const pendingDetour = ref(false)
+const pendingResolver = ref(false)
+watch([model, basicsActive], () => {
+  pendingDetour.value = false
+  pendingResolver.value = false
+})
+const resolverTag = computed({
+  get() {
+    const resolver = dial.value.domain_resolver
+    if (typeof resolver === 'string') return resolver
+    return typeof resolver?.server === 'string' ? resolver.server : undefined
+  },
+  set(tag: string | undefined) {
+    if (!tag) return
+    const resolver = dial.value.domain_resolver
+    dial.value.domain_resolver = resolver && typeof resolver === 'object' ? { ...resolver, server: tag } : tag
+  },
+})
+const basicsDetourOptions = useBasicsOptions('outbound', () => [dial.value.detour], basicsActive)
+const basicsResolverOptions = useBasicsOptions('dns', () => [resolverTag.value], basicsActive)
 const {
   options: remoteOptions,
   loading: optionsLoading,
@@ -426,9 +464,12 @@ const routingMark = computed({
 })
 
 const optionDetour = computed({
-  get: (): boolean => dial.value.detour != undefined,
+  get: (): boolean => dial.value.detour != undefined || (basicsMode.value && pendingDetour.value),
   set: (v:boolean) => {
-    if (v) dial.value.detour = remoteMode.value ? (remoteOptions.value[0]?.value ?? '') : (outTags.value[0] ?? '')
+    if (basicsMode.value) {
+      pendingDetour.value = v
+      if (!v) delete dial.value.detour
+    } else if (v) dial.value.detour = remoteMode.value ? (remoteOptions.value[0]?.value ?? '') : (outTags.value[0] ?? '')
     else delete dial.value.detour
   },
 })
@@ -532,8 +573,13 @@ const optionCT = computed({
 })
 
 const optionDR = computed({
-  get: (): boolean => dial.value.domain_resolver != undefined,
-  set: (v:boolean) => { dial.value.domain_resolver = v ? dnsTags.value[0]?? '' : undefined },
+  get: (): boolean => dial.value.domain_resolver != undefined || (basicsMode.value && pendingResolver.value),
+  set: (v:boolean) => {
+    if (basicsMode.value) {
+      pendingResolver.value = v
+      if (!v) delete dial.value.domain_resolver
+    } else dial.value.domain_resolver = v ? dnsTags.value[0] ?? '' : undefined
+  },
 })
 
 const dnsTags = computed((): string[] => Data().config.dns?.servers?.map((d) => d.tag) ?? [])
