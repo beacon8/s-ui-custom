@@ -1237,6 +1237,12 @@ export default {
     Mp: "Mp",
     Gp: "Gp",
     Mbps: "Mbps",
+    scopeClientId: "By client ID",
+    scopeLegacyName: "Legacy by name",
+    scopeIdHint: "History saved for this client ID; a rename keeps it on the same client.",
+    scopeLegacyHint: "Legacy history saved by name \"{name}\". It may include other clients with the same name and is not merged into this client.",
+    clientIdLabel: "Client ID: {id}",
+    missingClientId: "No stable client ID for this entry. Choose legacy name records to view by-name history; they may include other clients and are not tied to this client.",
   },
   relay: {
   "entry": "Relay settings",

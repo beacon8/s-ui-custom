@@ -1235,6 +1235,12 @@ export default {
     Mp: "Mp",
     Gp: "Gp",
     Mbps: "Mbps",
+    scopeClientId: "按客户 ID",
+    scopeLegacyName: "旧按名记录",
+    scopeIdHint: "历史按此客户 ID 保存，改名后仍归同一客户。",
+    scopeLegacyHint: "按名字 \"{name}\" 保存的旧记录，可能包含同名其他身份，不会并入本客户 ID 的历史。",
+    clientIdLabel: "客户 ID：{id}",
+    missingClientId: "此条目缺少稳定客户 ID，不能按 ID 查询。请明确选择旧按名记录查看，这些记录可能包含其他同名身份。",
   },
   relay: {
   "entry": "中转设置",

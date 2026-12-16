@@ -54,6 +54,7 @@
     :visible="stats.visible"
     :resource="stats.resource"
     :tag="stats.tag"
+    :display-name="stats.displayName"
     @close="closeStats"
   />
   <Sessions
@@ -883,7 +884,7 @@
                   shape="circle"
                   size="small"
                   :aria-label="$t('stats.graphTitle')"
-                  @click="showStats(record.name)"
+                  @click="showStats(record)"
                 >
                   <template #icon>
                     <AppIcon name="chart-line" />
@@ -1553,10 +1554,21 @@ const showQrCode = (id: number) => {
 }
 const closeQrCode = () => { qrcode.value.visible = false }
 
-const stats = ref({ visible: false, resource: 'user', tag: '' })
-const showStats = (tag: string) => {
-  stats.value.tag = tag
-  stats.value.visible = true
+const canonicalClientId = (id: unknown): string => {
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) return ''
+  return String(id)
+}
+const stats = ref({ visible: false, resource: 'client', tag: '', displayName: '' })
+const showStats = (row: ClientRow) => {
+  // Stable ID is the new history tag; the name is only the display label and
+  // the explicitly selected legacy by-name scope.
+  const id = canonicalClientId(row.id)
+  stats.value = {
+    visible: true,
+    resource: id ? 'client' : 'user',
+    tag: id || row.name,
+    displayName: row.name,
+  }
 }
 const closeStats = () => { stats.value.visible = false }
 
