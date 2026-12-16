@@ -1032,3 +1032,45 @@ func RetryCoreApply() (CoreApplyResult, error)
 - 仅改授权文件；未修改 API、前端/真实面板、核心锁/全局协议、05 主体、schema 或旧测试断言；未启动真实面板，因此“面板 maintenance=true 与两个不同随机回环端口”前置条件在本轮 service 级测试中未触发，inbound 使用既有随机回环端口且 core 为 nil/禁用状态，未访问外部网络/2095/真实凭据。
 - 只跑受影响定向导入测试及新增 1/100/1000 节点测试，未跑整包、5万/10万规模、容量/固定端口/正式 Release；SQLite 仅语义回归，PG17 证据来自私有 UTF8 Unix socket 禁 TCP 临时实例（已停止）。
 - 跨写者 API 与 Import 联合交错、旧手工 auth_user/其他协议路径、06B 挂接及真实面板/最终规模验证仍未覆盖；出站回读引入有界精确 tag SELECT，其他逐人路径（如订阅成员查询）仍在日志中呈线性增长且按要求仅报告未改；不能据此宣称可发布。
+
+---
+
+# 第九轮收口：登记错误领域分类与配置读取混同边界
+
+## 起点、范围与提交
+
+- 起点：`7bf08e0895fb620552caec20bd1949b1ae113fdd`（干净，不合并其他提交；整合层 `165c497` 不在此树）。
+- 本轮分项提交：
+  - `0deec7da9742aa9e2696e91a78349986651706d8` `test(core-apply): cover registration error masquerade and last-SQL constraints`
+  - `7394986aae77496ca9e5dd7d7344279f3b7ef5a8` `fix(core-apply): classify registration errors by domain type`
+  - 本文件所在文档提交。
+- 写区严格为 `service/core_apply.go`（仅 `RegisterCoreApplyTx` 版本冲突与 `preValidateCoreApplyTx` 既有 `configuration rejected`/`invalid ...` 错误构造及最小类型）、`service/client_resource_apply.go`（仅 `clientRegisterCoreApplyTx`）、`service/import_nodes.go`（仅 `importRegisterFailure`）、新增 `service/core_apply_registration_error_test.go`、`docs/100k-apply.md`；未改业务逻辑、路由、事务/锁序、重试、版本登记时机、API/响应格式、运行时诊断或旧测试。
+
+## 登记错误改为产生点领域类型
+
+- **最小领域错误**：`service/core_apply.go` 新增 `coreApplyVersionConflictError` 与 `coreApplyConfigRejectedError`，分别用原 `common.NewErrorf`/`common.NewError`/`common.NewErrorf` 构造并转发 `Error()`（含原有换行/标签文本）与 `Unwrap()`；未改动其他错误系统。
+  - `RegisterCoreApplyTx` 的 `ExpectedVersion` 不符仅返回 `coreApplyVersionConflictError`，文本仍为 `core apply version conflict: expected %d, current %d`。
+  - `preValidateCoreApplyTx` 仅在原有拒绝构造点包装：ReloadConfig 整配置拒绝 `configuration rejected: invalid core config`、`invalid inbound/outbound/endpoint/service %q: configuration rejected`（含 `renderInboundConfig` 错误与各 `Validate*` 失败），文本逐字保持。`load*ByIDsTx` 查询错误、`row.MarshalJSON()` 错误等仍原样返回未包装，不全面包装底层 DB 错误。
+- **调用方精确分类**：
+  - `clientRegisterCoreApplyTx` 删除英文子串判断，改用 `errors.As(err, *coreApplyConfigRejectedError)` 仅将真正配置拒绝映射为既有 `CONFIG_INVALID`（`the resulting configuration is invalid; no changes were committed`），其他统一走 `clientDBError` 固定脱敏 `DB_ERROR`（`database operation failed; no changes were committed`）。
+  - `importRegisterFailure` 删除英文子串判断，`errors.As` 区分版本冲突（固定 `DB_ERROR` `core apply version conflict; the import was not committed`）与配置拒绝（固定 `CONFIG_INVALID` `the resulting configuration could not be registered for core apply`），其他统一固定 `DB_ERROR` `the import could not be registered for core apply`；不输出底层任意 err/SQL。
+  - `ConfigService.Save`/`RunCoreApplyTx` 等外部调用者仍收到原错误文本；错误类型可穿过 `fmt.Errorf("...: %w", err)` 包装保留分类。
+
+## 配置构造与 renderInboundConfig 既有混同证据（未跨写区修改）
+
+- **已查清事实**：`preValidateCoreApplyTx` 的 ReloadConfig 分支调用 `ConfigService.getConfigFromDB`（`service/config.go`），其内部 `readBaseConfigFromDB`、各资源 `GetAllConfig`、`injectManagedRouteRules` 的存储读取错误都会被本函数转换成 `configuration rejected: invalid core config`；本轮仅按原有语义赋予类型，所以这类配置构造阶段的 DB 读取错误仍会归为 `coreApplyConfigRejectedError`（客户端/Import 得 `CONFIG_INVALID`）。探针日志 `tmp/05-apply/round20_conflation_probe.log`：双库对 `settings` 查询注入错误后走 `getConfigFromDB` 路径，`faultHits=1` 且客户端返回 `CONFIG_INVALID`。
+- **已查清事实**：`preValidateCoreApplyTx` 的 per-inbound 分支调用 `InboundService.renderInboundConfig` → `addUsers` → `fetchUsers`（`service/inbounds.go` 的原始 SQL 存储读取）；其返回错误与 `ValidateInboundConfig` 失败一样被转换成 `invalid inbound %q: configuration rejected`，同样归为配置拒绝类型。
+- **处理边界**：区分这两类存储读取错误需要改 `service/config.go`/`service/inbounds.go`（或改变旧错误契约/跨写区错误分类），不在本轮授权写区；未做跨写区修改、未宣称全部 DB 错误已区分。只有登记路径上未被上述旧构造混同的错误（如 `loadCoreApplyStateTx`/`saveCoreApplyStateTx`、`load*ByIDsTx`、`MarshalJSON` 等）保持未类型化并由调用方脱敏为 `DB_ERROR`；本轮测试注入的是这类设置状态登记写入错误。
+
+## 定向测试与验证证据
+
+- 新增 `service/core_apply_registration_error_test.go`（仅测试文件，无生产 hook）：
+  - 客户端双库冷/热：冷空状态与既有 running-core/客户/version 状态下，在真实 `ClientResourceService.CreateClient` 登记读取 `settings` 路径注入含 `configuration rejected`/`invalid inbound`/`invalid outbound`/`version conflict` 全部英文伪装的 DB 错误；返回值均为固定脱敏 `DB_ERROR`，不误报 `CONFIG_INVALID`/版本冲突、不含 sentinel/SQL；客户/关系/用途/绑定/审计/state/version/pending/LastUpdate 快照全不变、Box 不变、guard 释放。
+  - Import 双库冷/热：冷库 `saveCoreApplyStateTx` 插入与热库已有 state 行的更新真实路径分别注入同款伪装 DB 错误；均为固定默认 `DB_ERROR`，不误报配置无效/版本冲突，批次/客户/出站/绑定/订阅/审计/配置/state/LastUpdate 全无残留、guard 释放；另含原 `route.final` 隐式默认 Import 拒绝控制，行为与无残留保持。
+  - 正例与包装分类：实际坏 outbound/坏 inbound 配置产生逐字原错误文本并映射 `CONFIG_INVALID`；实际 `ExpectedVersion` 不等产生逐字原版本冲突文本并映射客户端脱敏 `DB_ERROR` 与 Import 版本冲突契约；用 `fmt.Errorf("%w", err)` 包装坏配置/版本冲突/伪装 DB 错误后 `errors.As` 分类仍正确（伪装 DB 仍默认 `DB_ERROR`）；检查错误文本与无状态写入。
+  - 既有路径控制：`ClientBatch` 批量缺 mixed 保持原 `CONFIG_INVALID`/文案且无业务、state、审计、幂等残留；Import 原有隐式默认失败保持；新增/既有单客测试覆盖。
+  - 注册最后 SQL：通过测试内 GORM Trace（仅记录阶段）与提交 seam 在真实 `ClientResourceService.CreateClient`、`ClientBatch` 与 Import 冷/热路径的 commit 前瞬间捕获最后 SQL 阶段，均为 `insert.settings`/`update.settings`（coreApplyState 写入），确认登记仍为提交前最后数据库操作且版本/幂等正确。
+- 红灯（修复前）：`tmp/05-apply/round20_red_registration.log`（SQLite+PG17 双库冷/热客户端伪装误报 `CONFIG_INVALID`、冷/热 Import 伪装误报版本冲突、包装伪装错误误分类；控制项通过）。
+- 绿灯（修复后）：`tmp/05-apply/round20_green_registration.log` 本轮新增全部双库通过；最终定向双库 `-race -count=1 -v`：`tmp/05-apply/round20_target_race_dual.log`（13 顶层 PASS、28 子测试 PASS、0 FAIL、0 DATA RACE；覆盖本轮新增及 `TestCoreApplyExpectedVersionRejectsAndRollsBack`、`TestCoreApplyRunTxWithDynamicRequestAndSharedValidation`、`TestCoreApplyPlanVisibleInRealSaveAndNotPollutingNextTx`、`TestCoreApplyImportUnifiedRecoveryAndRetry`、`TestClientResourceApplyPrevalidationAndCommitFailureRollback`、`TestClientBatchCreateMissingMixedRejected`、`TestImportRejectedWhenImplicitDefaultWouldBeBound`、`TestImportBindingsDryRunReplayAndApplyFailure`）。
+- 环境与检查：私有临时 SQLite（WAL/默认持久性、077 目录）与 PG17 UTF8 Unix socket 禁 TCP（目录 077，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`），未触碰现场/2095/真实凭据/公网/完整面板；`round20_build.log`、`round20_vet.log`、`round20_gofmt.txt`、`round20_diff_check.txt` 通过；临时 PG17 已停止。
+- **未证明边界**：仅受影响定向导入/客户/登记测试，未跑整包、容量、5万/10万或真实面板；SQLite 仅语义回归，PG 证据来自私有 PG17；配置构造与 `renderInboundConfig` 的存储错误混同仍如上未区分（需跨写区授权），运行时重试/错误摘要、跨写者锁/路由协议、旧手动 auth_user/其他协议与最终规模验证未覆盖；不能据此宣称可发布。
