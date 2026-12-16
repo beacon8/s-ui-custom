@@ -990,17 +990,9 @@ func PublishCoreApply(handle CoreApplyHandle) CoreApplyResult {
 }
 
 // CoreApplyResultOf reports the state of a registered version.
-func CoreApplyResultOf(version uint64) CoreApplyResult {
+func coreApplyResultFromState(state coreApplyState, version uint64) CoreApplyResult {
 	if version == 0 {
 		return CoreApplyResult{State: "unknown"}
-	}
-	db := database.GetDB()
-	if db == nil {
-		return CoreApplyResult{Version: version, State: "unknown"}
-	}
-	state, err := loadCoreApplyStateTx(db, false)
-	if err != nil {
-		return CoreApplyResult{Version: version, State: "unknown", Error: "core apply state unreadable"}
 	}
 	result := CoreApplyResult{Version: version, AppliedVersion: state.Applied, Pending: len(state.Pending)}
 	found := false
@@ -1053,6 +1045,21 @@ func CoreApplyResultOf(version uint64) CoreApplyResult {
 		}
 	}
 	return result
+}
+
+func CoreApplyResultOf(version uint64) CoreApplyResult {
+	if version == 0 {
+		return CoreApplyResult{State: "unknown"}
+	}
+	db := database.GetDB()
+	if db == nil {
+		return CoreApplyResult{Version: version, State: "unknown"}
+	}
+	state, err := loadCoreApplyStateTx(db, false)
+	if err != nil {
+		return CoreApplyResult{Version: version, State: "unknown", Error: "core apply state unreadable"}
+	}
+	return coreApplyResultFromState(state, version)
 }
 
 // CoreApplyPending reports how many committed tasks are still waiting and the

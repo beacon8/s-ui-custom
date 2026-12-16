@@ -674,6 +674,82 @@ func batchIDOf(batch *model.ImportBatch) string {
 	return batch.BatchId
 }
 
+// loadImportBatchForReapply loads one batch row and validates its stored result
+// identity/evidence. Forbidden and corrupt rows are distinguished by error code.
+func loadImportBatchForReapply(db *gorm.DB, batchID, actor string) (*model.ImportBatch, *ImportResult, importBatchOutboundEvidence, *ImportError) {
+	var evidence importBatchOutboundEvidence
+	if db == nil {
+		return nil, nil, evidence, &ImportError{Code: "INTERNAL", Message: "database is not initialized", BatchID: batchID}
+	}
+	var batch model.ImportBatch
+	if err := db.Where("batch_id = ?", batchID).Limit(1).Find(&batch).Error; err != nil {
+		return nil, nil, evidence, &ImportError{Code: "DB_ERROR", Message: "unable to load the import batch", BatchID: batchID}
+	}
+	if batch.Id == 0 {
+		return nil, nil, evidence, &ImportError{Code: "BATCH_NOT_FOUND", Message: "no such import batch", BatchID: batchID}
+	}
+	if batch.Actor != actor {
+		return nil, nil, evidence, &ImportError{Code: "BATCH_FORBIDDEN", Message: "this batch belongs to another administrator", BatchID: batchID}
+	}
+	var res ImportResult
+	if err := json.Unmarshal([]byte(batch.Result), &res); err != nil {
+		return nil, nil, evidence, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result of this batch cannot be read", BatchID: batchID}
+	}
+	if ierr := validateImportStoredResultIdentity(&batch, &res); ierr != nil {
+		return nil, nil, evidence, ierr
+	}
+	evidence, err := parseImportBatchOutboundEvidence(&batch, len(res.Items))
+	if err != nil {
+		return nil, nil, evidence, &ImportError{Code: "BATCH_CORRUPT", Message: err.Error(), BatchID: batchID}
+	}
+	return &batch, &res, evidence, nil
+}
+
+func (s *ImportService) recordReapplyAndEnrich(db *gorm.DB, batch *model.ImportBatch, res *ImportResult, hostname string, core ImportCoreStatus) (*ImportResult, *ImportError) {
+	if ierr := s.recordImportCoreStatus(batch, res, core); ierr != nil {
+		return nil, ierr
+	}
+	res.Replayed = true
+	s.EnrichImportResult(db, res, hostname, true)
+	return res, nil
+}
+
+func (s *ImportService) reapplyAppliedBatchReadOnly(db *gorm.DB, batch *model.ImportBatch, res *ImportResult, evidence importBatchOutboundEvidence, hostname string) (*ImportResult, *ImportError) {
+	if err := s.verifyBatchData(res, evidence); err != nil {
+		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: err.Error(), BatchID: batch.BatchId}
+	}
+	version := res.Core.ApplyVersion
+	if version == 0 {
+		// Historical applied batches predate recorded core apply versions.
+		// Return them read-only only when their stored status is internally
+		// consistent; never invent a version or an effective timestamp.
+		if res.Core.Status != "applied" || (res.BatchStatus != "" && res.BatchStatus != "applied") {
+			return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "this legacy applied batch has inconsistent historical status", BatchID: batch.BatchId}
+		}
+		res.Core = ImportCoreStatus{Status: "applied", At: batch.AppliedAt, ApplyVersion: 0}
+		res.Replayed = true
+		s.EnrichImportResult(db, res, hostname, true)
+		return res, nil
+	}
+	state, err := loadCoreApplyStateTx(db, false)
+	if err != nil {
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to verify the stored import version", BatchID: batch.BatchId}
+	}
+	if state.Version < version {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored apply version of this batch is not present in the core apply state", BatchID: batch.BatchId}
+	}
+	if !coreApplyVersionConfirmedApplied(state, version) {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the applied batch status is not confirmed by the persisted core apply state", BatchID: batch.BatchId}
+	}
+	if res.Core.Status != "applied" || (res.BatchStatus != "" && res.BatchStatus != "applied") {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the applied batch status is inconsistent with its stored result", BatchID: batch.BatchId}
+	}
+	res.Core = ImportCoreStatus{Status: "applied", At: batch.AppliedAt, ApplyVersion: version}
+	res.Replayed = true
+	s.EnrichImportResult(db, res, hostname, true)
+	return res, nil
+}
+
 // Reapply retries the core application of a batch that already committed. It
 // never recreates clients, outbounds or route rules.
 func (s *ImportService) Reapply(batchID, actor, hostname string) (*ImportResult, *ImportError) {
@@ -684,82 +760,33 @@ func (s *ImportService) Reapply(batchID, actor, hostname string) (*ImportResult,
 	if db == nil {
 		return nil, &ImportError{Code: "INTERNAL", Message: "database is not initialized", BatchID: batchID}
 	}
-	var batch model.ImportBatch
-	if err := db.Where("batch_id = ?", batchID).Limit(1).Find(&batch).Error; err != nil {
-		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to load the import batch", BatchID: batchID}
-	}
-	if batch.Id == 0 {
-		return nil, &ImportError{Code: "BATCH_NOT_FOUND", Message: "no such import batch", BatchID: batchID}
-	}
-	if batch.Actor != actor {
-		return nil, &ImportError{Code: "BATCH_FORBIDDEN", Message: "this batch belongs to another administrator", BatchID: batchID}
-	}
-	var res ImportResult
-	if err := json.Unmarshal([]byte(batch.Result), &res); err != nil {
-		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result of this batch cannot be read", BatchID: batchID}
-	}
-	if ierr := validateImportStoredResultIdentity(&batch, &res); ierr != nil {
+	batch, res, evidence, ierr := loadImportBatchForReapply(db, batchID, actor)
+	if ierr != nil {
 		return nil, ierr
 	}
-	evidence, err := parseImportBatchOutboundEvidence(&batch, len(res.Items))
-	if err != nil {
-		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: err.Error(), BatchID: batchID}
+	if batch.Status == "applied" {
+		return s.reapplyAppliedBatchReadOnly(db, batch, res, evidence, hostname)
 	}
 	version := res.Core.ApplyVersion
-	if batch.Status == "applied" {
-		if err := s.verifyBatchData(&res, evidence); err != nil {
-			return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: err.Error(), BatchID: batchID}
-		}
-		if version == 0 {
-			// Historical applied batches predate recorded core apply versions.
-			// Return them read-only only when their stored status is internally
-			// consistent; never invent a version or an effective timestamp.
-			if res.Core.Status != "applied" || (res.BatchStatus != "" && res.BatchStatus != "applied") {
-				return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "this legacy applied batch has inconsistent historical status", BatchID: batchID}
-			}
-			res.Core = ImportCoreStatus{Status: "applied", At: batch.AppliedAt, ApplyVersion: 0}
-			res.Replayed = true
-			s.EnrichImportResult(db, &res, hostname, true)
-			return &res, nil
-		}
-		state, err := loadCoreApplyStateTx(db, false)
-		if err != nil {
-			return nil, &ImportError{Code: "DB_ERROR", Message: "unable to verify the stored import version", BatchID: batchID}
-		}
-		if state.Version < version {
-			return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored apply version of this batch is not present in the core apply state", BatchID: batchID}
-		}
-		if !coreApplyVersionConfirmedApplied(state, version) {
-			return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the applied batch status is not confirmed by the persisted core apply state", BatchID: batchID}
-		}
-		if res.Core.Status != "applied" || (res.BatchStatus != "" && res.BatchStatus != "applied") {
-			return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the applied batch status is inconsistent with its stored result", BatchID: batchID}
-		}
-		core := ImportCoreStatus{Status: "applied", At: batch.AppliedAt, ApplyVersion: version}
-		res.Core = core
-		res.Replayed = true
-		s.EnrichImportResult(db, &res, hostname, true)
-		return &res, nil
-	}
 	if version == 0 {
-		if err := s.verifyBatchData(&res, evidence); err != nil {
+		if err := s.verifyBatchData(res, evidence); err != nil {
 			return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: err.Error(), BatchID: batchID}
 		}
 		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "this legacy batch has no recorded core apply version; verify the historical state manually and do not retry it blindly", BatchID: batchID}
 	}
-	if err := s.verifyBatchData(&res, evidence); err != nil {
+	if err := s.verifyBatchData(res, evidence); err != nil {
 		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: err.Error(), BatchID: batchID}
 	}
 	if !evidence.hasOutboundIDs {
 		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: "this historical batch has no recorded outbound identity evidence; verify it manually before reapplying", BatchID: batchID}
 	}
 	if applyImportCore != nil {
-		if err := s.applyAndRecord(&batch, &res, version); err != nil {
+		if err := s.applyAndRecord(batch, res, version); err != nil {
 			return nil, err
 		}
 		res.Replayed = true
-		s.EnrichImportResult(db, &res, hostname, true)
-		return &res, nil
+		s.EnrichImportResult(db, res, hostname, true)
+		return res, nil
 	}
 	state, err := loadCoreApplyStateTx(db, false)
 	if err != nil {
@@ -768,8 +795,7 @@ func (s *ImportService) Reapply(batchID, actor, hostname string) (*ImportResult,
 	if state.Version < version {
 		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored apply version of this batch is not present in the core apply state", BatchID: batchID}
 	}
-
-	result := CoreApplyResultOf(version)
+	result := coreApplyResultFromState(state, version)
 	switch result.State {
 	case "applied", "noop":
 		if !coreApplyVersionConfirmedApplied(state, version) {
@@ -778,9 +804,7 @@ func (s *ImportService) Reapply(batchID, actor, hostname string) (*ImportResult,
 		// Already satisfied by the persisted core apply state. Close the batch
 		// bookkeeping read-only even while the core is running; never publish.
 		core := ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version}
-		if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-			return nil, ierr
-		}
+		return s.recordReapplyAndEnrich(db, batch, res, hostname, core)
 	case "failed", "pending":
 		return s.reapplyThroughStoppedColdStart(batchID, actor, hostname)
 	case "superseded":
@@ -788,29 +812,21 @@ func (s *ImportService) Reapply(batchID, actor, hostname string) (*ImportResult,
 		if core.Status == "applied" && !coreApplyVersionConfirmedApplied(state, version) {
 			core = ImportCoreStatus{Status: "pending", Reason: "core apply is pending", ApplyVersion: version, At: nowUnix()}
 		}
-		if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-			return nil, ierr
-		}
+		return s.recordReapplyAndEnrich(db, batch, res, hostname, core)
 	default:
 		// The version is recorded in state but cannot be tied to a specific
 		// pending/failed task (for example an evicted superseded outcome). Do
 		// not infer failed from any higher version; keep it pending.
 		core := ImportCoreStatus{Status: "pending", Reason: "core apply is pending", ApplyVersion: version, At: nowUnix()}
-		if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-			return nil, ierr
-		}
+		return s.recordReapplyAndEnrich(db, batch, res, hostname, core)
 	}
-	res.Replayed = true
-	s.EnrichImportResult(db, &res, hostname, true)
-	return &res, nil
 }
 
 // reapplyThroughStoppedColdStart recovers a pending/failed import by taking the
-// stable stopped-core route guard, revalidating ownership and persisted state
-// without an outer transaction, and explicitly cold-starting the latest
-// committed snapshot through startCoreLocked. It never calls RetryCoreApply
-// (which resets unrelated retry budgets), never reloads a running Box, and
-// releases the guard before recording status or enriching a response.
+// stable stopped-core route guard, revalidating ownership/version without an
+// outer transaction, and explicitly cold-starting the latest committed snapshot
+// through startCoreLocked. The guard is released before status recording or
+// response enriching; errors never enrich a response.
 func (s *ImportService) reapplyThroughStoppedColdStart(batchID, actor, hostname string) (*ImportResult, *ImportError) {
 	db := database.GetDB()
 	if db == nil {
@@ -833,35 +849,18 @@ func (s *ImportService) reapplyThroughStoppedColdStart(batchID, actor, hostname 
 	}
 	defer releaseGuard()
 
-	// Re-read the current batch and revalidate ownership/version under the
-	// stable stopped-core guard, with no outer transaction open.
-	var batch model.ImportBatch
-	if err := db.Where("batch_id = ?", batchID).Limit(1).Find(&batch).Error; err != nil {
-		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to load the import batch", BatchID: batchID}
-	}
-	if batch.Id == 0 {
-		return nil, &ImportError{Code: "BATCH_NOT_FOUND", Message: "no such import batch", BatchID: batchID}
-	}
-	if batch.Actor != actor {
-		return nil, &ImportError{Code: "BATCH_FORBIDDEN", Message: "this batch belongs to another administrator", BatchID: batchID}
-	}
-	var res ImportResult
-	if err := json.Unmarshal([]byte(batch.Result), &res); err != nil {
-		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result of this batch cannot be read", BatchID: batchID}
-	}
-	if ierr := validateImportStoredResultIdentity(&batch, &res); ierr != nil {
+	// Under the stable stopped guard and with no outer transaction, re-read
+	// the current batch and revalidate ownership and persisted version.
+	batch, res, evidence, ierr := loadImportBatchForReapply(db, batchID, actor)
+	if ierr != nil {
 		return nil, ierr
-	}
-	evidence, err := parseImportBatchOutboundEvidence(&batch, len(res.Items))
-	if err != nil {
-		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: err.Error(), BatchID: batchID}
-	}
-	if err := s.verifyBatchData(&res, evidence); err != nil {
-		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: err.Error(), BatchID: batchID}
 	}
 	if batch.Status == "applied" {
 		releaseGuard()
-		return s.Reapply(batchID, actor, hostname)
+		return s.reapplyAppliedBatchReadOnly(db, batch, res, evidence, hostname)
+	}
+	if err := s.verifyBatchData(res, evidence); err != nil {
+		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: err.Error(), BatchID: batchID}
 	}
 	if !evidence.hasOutboundIDs {
 		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: "this historical batch has no recorded outbound identity evidence; verify it manually before reapplying", BatchID: batchID}
@@ -877,161 +876,91 @@ func (s *ImportService) reapplyThroughStoppedColdStart(batchID, actor, hostname 
 	if state.Version < version {
 		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored apply version of this batch is not present in the core apply state", BatchID: batchID}
 	}
-	if coreApplyVersionConfirmedApplied(state, version) {
+	complete := func(core ImportCoreStatus) (*ImportResult, *ImportError) {
 		releaseGuard()
-		core := ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version}
-		if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-			return nil, ierr
-		}
-		res.Replayed = true
-		s.EnrichImportResult(db, &res, hostname, true)
-		return &res, nil
+		return s.recordReapplyAndEnrich(db, batch, res, hostname, core)
 	}
-	result := CoreApplyResultOf(version)
+	if coreApplyVersionConfirmedApplied(state, version) {
+		return complete(ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version})
+	}
+	result := coreApplyResultFromState(state, version)
 	if result.State == "superseded" {
-		releaseGuard()
 		core := importCoreStatusFromResult(version, result)
 		if core.Status == "applied" && !coreApplyVersionConfirmedApplied(state, version) {
 			core = ImportCoreStatus{Status: "pending", Reason: "core apply is pending", ApplyVersion: version, At: nowUnix()}
 		}
-		if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-			return nil, ierr
-		}
-		res.Replayed = true
-		s.EnrichImportResult(db, &res, hostname, true)
-		return &res, nil
+		return complete(core)
 	}
 	if result.State != "failed" && result.State != "pending" {
-		releaseGuard()
 		core := importCoreStatusFromResult(version, result)
 		if core.Status == "applied" {
 			core = ImportCoreStatus{Status: "pending", Reason: "core apply is pending", ApplyVersion: version, At: nowUnix()}
 		}
-		if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-			return nil, ierr
-		}
-		res.Replayed = true
-		s.EnrichImportResult(db, &res, hostname, true)
-		return &res, nil
+		return complete(core)
 	}
 
 	if corePtr == nil {
-		releaseGuard()
-		core := ImportCoreStatus{Status: "skipped", Reason: "core is not initialized", ApplyVersion: version, At: nowUnix()}
-		if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-			return nil, ierr
-		}
-		res.Replayed = true
-		s.EnrichImportResult(db, &res, hostname, true)
-		return &res, nil
+		return complete(ImportCoreStatus{Status: "skipped", Reason: "core is not initialized", ApplyVersion: version, At: nowUnix()})
 	}
-	cfg := &ConfigService{}
 	maintenance, maintenanceErr := (&SettingService{}).GetMaintenance()
 	if maintenanceErr != nil {
 		releaseGuard()
 		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to read the core maintenance setting; the batch was not started", BatchID: batchID}
 	}
 	if maintenance {
-		releaseGuard()
-		core := ImportCoreStatus{Status: "skipped", Reason: "core is stopped for maintenance", ApplyVersion: version, At: nowUnix()}
-		if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-			return nil, ierr
-		}
-		res.Replayed = true
-		s.EnrichImportResult(db, &res, hostname, true)
-		return &res, nil
+		return complete(ImportCoreStatus{Status: "skipped", Reason: "core is stopped for maintenance", ApplyVersion: version, At: nowUnix()})
 	}
 	if coreApplyPublishSkipped(CoreApplyHandle{Version: version}) {
-		releaseGuard()
-		core := ImportCoreStatus{Status: "pending", Reason: "core apply publish skipped", ApplyVersion: version, At: nowUnix()}
-		if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-			return nil, ierr
-		}
-		res.Replayed = true
-		s.EnrichImportResult(db, &res, hostname, true)
-		return &res, nil
+		return complete(ImportCoreStatus{Status: "pending", Reason: "core apply publish skipped", ApplyVersion: version, At: nowUnix()})
 	}
 	if coolingDown() {
-		releaseGuard()
-		core := ImportCoreStatus{Status: "skipped", Reason: "core start is cooling down", ApplyVersion: version, At: nowUnix()}
-		if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-			return nil, ierr
-		}
-		res.Replayed = true
-		s.EnrichImportResult(db, &res, hostname, true)
-		return &res, nil
+		return complete(ImportCoreStatus{Status: "skipped", Reason: "core start is cooling down", ApplyVersion: version, At: nowUnix()})
 	}
 
+	cfg := &ConfigService{}
 	startErr := cfg.startCoreLocked(false)
 	releaseGuard()
 	stateAfter, stateErr := loadCoreApplyStateTx(db, false)
 	if stateErr != nil {
 		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to verify the core apply state after start", BatchID: batchID}
 	}
+	resultAfter := coreApplyResultFromState(stateAfter, version)
 	confirmed := stateAfter.Version >= version && coreApplyVersionConfirmedApplied(stateAfter, version)
 	if startErr != nil {
 		if confirmed {
 			core := ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version}
-			if recErr := s.recordImportCoreStatus(&batch, &res, core); recErr != nil {
+			if recErr := s.recordImportCoreStatus(batch, res, core); recErr != nil {
 				return nil, recErr
 			}
-			res.Replayed = true
-			s.EnrichImportResult(db, &res, hostname, true)
-			return nil, &ImportError{
-				Code:    "CORE_APPLY_FAILED",
-				Message: "core start reported an error after applying this batch; verify the core state",
-				BatchID: batchID,
-				Core:    &core,
-			}
+			return nil, &ImportError{Code: "CORE_APPLY_FAILED", Message: "core start reported an error after applying this batch; verify the core state", BatchID: batchID, Core: &core}
 		}
-		core := importCoreStatusFromResult(version, CoreApplyResultOf(version))
+		core := importCoreStatusFromResult(version, resultAfter)
 		if core.Status == "applied" {
 			core = ImportCoreStatus{Status: "pending", Reason: "core start failed", ApplyVersion: version, At: nowUnix()}
 		}
 		if core.Status == "failed" {
-			if recErr := s.recordImportCoreStatus(&batch, &res, core); recErr != nil {
+			if recErr := s.recordImportCoreStatus(batch, res, core); recErr != nil {
 				return nil, recErr
 			}
-			return nil, &ImportError{
-				Code:    "CORE_APPLY_FAILED",
-				Message: "the core could not be started for this batch; the batch remains failed",
-				BatchID: batchID,
-				Core:    &core,
-			}
+			return nil, &ImportError{Code: "CORE_APPLY_FAILED", Message: "the core could not be started for this batch; the batch remains failed", BatchID: batchID, Core: &core}
 		}
 		core = ImportCoreStatus{Status: "pending", Reason: "core start failed", ApplyVersion: version, At: nowUnix()}
-		if recErr := s.recordImportCoreStatus(&batch, &res, core); recErr != nil {
+		if recErr := s.recordImportCoreStatus(batch, res, core); recErr != nil {
 			return nil, recErr
 		}
-		return nil, &ImportError{
-			Code:    "CORE_APPLY_FAILED",
-			Message: "the core could not be started for this batch; the batch remains pending",
-			BatchID: batchID,
-			Core:    &core,
-		}
+		return nil, &ImportError{Code: "CORE_APPLY_FAILED", Message: "the core could not be started for this batch; the batch remains pending", BatchID: batchID, Core: &core}
 	}
 	if !confirmed {
-		core := importCoreStatusFromResult(version, CoreApplyResultOf(version))
+		core := importCoreStatusFromResult(version, resultAfter)
 		if core.Status == "applied" {
 			core = ImportCoreStatus{Status: "pending", Reason: "core apply is not confirmed", ApplyVersion: version, At: nowUnix()}
 		}
-		if recErr := s.recordImportCoreStatus(&batch, &res, core); recErr != nil {
+		if recErr := s.recordImportCoreStatus(batch, res, core); recErr != nil {
 			return nil, recErr
 		}
-		return nil, &ImportError{
-			Code:    "CORE_APPLY_FAILED",
-			Message: "the core started but this batch version is not confirmed as applied",
-			BatchID: batchID,
-			Core:    &core,
-		}
+		return nil, &ImportError{Code: "CORE_APPLY_FAILED", Message: "the core started but this batch version is not confirmed as applied", BatchID: batchID, Core: &core}
 	}
-	core := ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version}
-	if recErr := s.recordImportCoreStatus(&batch, &res, core); recErr != nil {
-		return nil, recErr
-	}
-	res.Replayed = true
-	s.EnrichImportResult(db, &res, hostname, true)
-	return &res, nil
+	return complete(ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version})
 }
 
 // GetBatch lets a caller locate a committed batch before deciding to reapply.
