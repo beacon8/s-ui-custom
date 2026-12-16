@@ -32,6 +32,7 @@ func registerClientResourceRoutes(g *gin.RouterGroup, actor func(*gin.Context) s
 	g.POST("/clients", h.create)
 	g.GET("/clients/:id", h.detail)
 	g.GET("/clients/:id/sessions", h.sessions)
+	g.POST("/clients/:id/sessions/:sessionId/close", h.closeSession)
 	g.PATCH("/clients/:id", h.patch)
 	g.DELETE("/clients/:id", h.delete)
 	g.POST("/clients/:id/actions", h.action)

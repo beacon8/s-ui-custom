@@ -72,6 +72,7 @@ func crpSessionHTTPOpen(t *testing.T, tracker *core.SessionTracker, targetID uin
 type crpSessionHTTPItem struct {
 	ID          string `json:"id"`
 	ClientID    uint64 `json:"clientId"`
+	SessionRef  string `json:"sessionRef"`
 	Inbound     string `json:"inbound"`
 	User        string `json:"user"`
 	Outbound    string `json:"outbound"`
