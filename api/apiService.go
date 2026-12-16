@@ -493,14 +493,21 @@ func (a *ApiService) SetMaintenance(c *gin.Context) {
 }
 
 func (a *ApiService) ResetTraffic(c *gin.Context) {
-	inboundIds, err := a.ClientService.ResetAllClientsTraffic()
-	if err != nil {
-		jsonMsg(c, "resetTraffic", err)
-		return
+	var idemKey *string
+	if values := c.Request.Header.Values("Idempotency-Key"); len(values) > 0 {
+		key := values[0]
+		idemKey = &key
 	}
-	if len(inboundIds) > 0 {
-		err = a.InboundService.UpdateInboundsUsers(database.GetDB(), inboundIds)
+	actor := ""
+	if idemKey != nil {
+		actor = GetLoginUser(c)
+		if actor == "" {
+			if value, ok := c.Get(tokenUserKey); ok {
+				actor, _ = value.(string)
+			}
+		}
 	}
+	_, err := a.ClientService.ResetAllClientsTrafficManual(actor, idemKey)
 	jsonMsg(c, "resetTraffic", err)
 }
 

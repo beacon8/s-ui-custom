@@ -1516,3 +1516,48 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 - 登记失败与重置失败一样整笔回滚；提交成功后的核心发布失败/进程退出只保留 DB 重置、未来边界与 `coreApplyState` pending 版本，本单复用现有 `RetryCoreApply`/核心恢复路径，不新增自动补偿调度器、表或版本机制；核心恢复仍由运维/后续启动对账触发，不宣称自动后台补齐或面板 UI 已显示 pending 状态。
 - `COMMIT_UNCERTAIN` 真实提交后无法确认时返回错误且不发布 `LastUpdate`/核心；新连接可核实已提交的 pending 版本并用 `RetryCoreApply` 补应用；面板刷新标记可能滞后，需后续对账。手工 API 路径保持原 `ResetAllClientsTraffic` + `UpdateInboundsUsers` 语义；手工与定时并发重置仍按客户行锁/调度边界各自语义，不在本单统一改造。
 - `ResetSettings` 仅在调度写互斥；SQLite 无 advisory 等待证据；核心真实恢复测试使用本地回放假核心/钩子与实际 `RetryCoreApply`，未覆盖真实多主机/外网/容量/整包/面板/VM 与跨进程崩溃瞬间。
+
+## 36. 06 手工全局重置 API 的幂等键、核心应用登记与失败恢复
+
+### 36.1 起点、写区与保留边界
+
+- 起点：`a382f2c5e592b232781b0491a62852fb687f4993`（干净工作树，分支 `beacon8/sui100k-accounting`，无合并）。仅改 `api/apiService.go` 的 `ResetTraffic`、新增 `service/reset_manual.go`、`service/reset_manual_test.go`、`api/reset_manual_test.go` 与本文件；未改 `service/client.go` 旧 `ResetAllClientsTraffic()` 方法约定、`cronjob/`、全局版本机制、schema/database、计费消费者或前端（`Clients.vue` 带键冻结批量 `resetUsage` 未动）。
+- 旧 API 路径为 `ResetAllClientsTraffic()` 提交后，再由 `ResetTraffic` 单独调用 `InboundService.UpdateInboundsUsers(database.GetDB(), inboundIDs)`：核心更新失败时重置已提交，调用方重试会再次清零新累计流量，既不能证明登记/应用与业务原子衔接，也会出现登记和旧调用双执行风险。旧 `ResetAllClientsTraffic()` 仍保留无参签名、返回重新启用入站及调用方自行更新核心的既有服务合同；API 不再走该调用后更新路径。
+
+### 36.2 生产实现
+
+- `api/apiService.go` `ResetTraffic`：
+  - 访问权限、路由入口和成功信封保持原样：仍由既有 `/api`（面板会话）与 `/apiv2`（Token）鉴权中间件保护；成功仍为 `jsonMsg(c, "resetTraffic", nil)`（`success=true`、`msg="resetTraffic"`、`obj=null`），业务/应用错误仍为 `jsonMsg(c, "resetTraffic", err)`（HTTP 200、`success=false`）。
+  - 无 `Idempotency-Key` 头时执行无键手工全量重置兼容路径；显式提供该头（包括空值、超长或冲突键）时不再回退无键执行。带键请求从认证上下文取真实操作者（面板会话用户名优先，其次 Token 认证写入上下文的用户名），交给服务层按稳定用户行解析；不伪造操作者。API 不再调用 `UpdateInboundsUsers`，避免与事务内登记双执行，也不因单次核心应用失败重启整核。
+- `service/reset_manual.go` 新增 `ResetAllClientsTrafficManual(actor string, idemKey *string)`：
+  - 复用既有 `resetAllClientsTrafficTx`（冻结升序客户主键、首写前行锁、锁后新 SELECT 复验、精确客户启用更新、目标 `database.ResetClientUsage`、RowsAffected 校验与单条 reset/all 审计）、共享提交 helper `clientCommitResourceTxOutcome` 与既有核心应用机制 `RegisterCoreApplyTx`/`PublishCoreApply`。
+  - 业务事务内：执行全量重置；若存在真实被重新启用入站，读取/锁定现有 `coreApplyState` 预测下一版本号，先写幂等记录，再用 `clientRegisterCoreApplyTx`（包内既有安全错误映射）将 `CoreApplyRequest{InboundIDs, ExpectedVersion}` 作为**提交前最后一笔数据库操作**登记；仅确认 Commit 成功后才按审计条件发布 `LastUpdate`，并在存在登记版本时提交后调用 `PublishCoreApply`。登记失败、版本校验不一致、配置预校验拒绝或重置/审计/usage 故障均整笔回滚（客户、usage、审计、`LastUpdate`、幂等记录和 core apply 状态不变）。无重新启用入站时仍持久化带键幂等记录（版本 0），不登记核心应用。提交错误经真实回滚确认后返回安全 `DB_ERROR`；提交回报不明返回 `COMMIT_UNCERTAIN`、无结果、不发布核心/`LastUpdate`，不给出盲目重试指引。
+  - 核心应用后结果处理：`PublishCoreApply` 返回 `applied`/`noop` 或应用水位已覆盖版本时返回成功；`failed` 返回安全 `CORE_APPLY_FAILED`，`pending`/未确认返回安全 `CORE_APPLY_PENDING`，消息明确说明流量重置已提交（`traffic reset committed`）、需使用既有 `RetryCoreApply` 补应用/对账、不要再次清零流量；已提交的重置与 pending 版本由现有 `coreApplyState` 保留，后续通过既有 `RetryCoreApply` 补应用，不新增后台守护/表或更改版本机制。应用失败时不把失败包装为可安全再走一次重置。
+  - 显式 `Idempotency-Key`：使用既有 `clientResourceActor`、`clientIdempotencyKeyFrom`、`clientRequestHash`、`clientIdempotencyReplay`、`clientTryStoredReplayTx`、`insertClientIdempotency` 和 `ClientIdempotency` 表，键作用域为 `(actor_id, idem_key)`，哈希绑定 `kind/action = resetTraffic`（含请求体规范空参数）。同一操作者同一键同动作重放只读取并核对既有记录，不执行重置；若记录含应用版本则用 `CoreApplyResultOf` 核对原结果（已应用成功、失败/未确认仍返回已提交需补应用错误），不会重新应用或再注销新流量。跨操作者同键按独立行隔离可各自执行；跨动作/不同哈希复用同键返回既有 `IDEMPOTENCY_CONFLICT` 且不发生重置；空/超长显式键返回 `IDEMPOTENCY_KEY_REQUIRED`/`INVALID_IDEMPOTENCY_KEY`，缺失稳定操作者用户行返回 `UNAUTHORIZED`，均不回退无键路径；损坏记录返回 `IDEMPOTENCY_CORRUPT`。同一操作者同键并发时以唯一索引与事务回滚保证仅一轮重置/审计/版本提交，其余请求回读并重放原结果。
+  - 无键兼容路径复用同一事务内登记/发布/失败分类，但不写 `ClientIdempotency`、不跨请求去重，也不按时间或全局状态猜测是否重放；独立无键调用每次都会重置一次，这是保留的旧接口合同边界（带键调用才提供跨请求幂等）。
+
+### 36.3 测试与验证
+
+- 新增 `service/reset_manual_test.go`（复用 `forEachBackend`/`setupProductionApplyCore`/`saveVLESSClientMany`/`withClientTxnFreshReadDB`/核心故障钩子/触发器/提交 seam）：
+  - `TestManualResetCoreApplyRecoveryBothBackends`（SQLite 与私有 PG17 均实际通过）：
+    - `keyed_apply_failure_replay_retry`：真实核心 VLESS 入站 + 被禁用客户，`coreApplyApplyHook` 使首次发布失败：重置/启用/usage/审计/`LastUpdate` 已提交，幂等行记录预测版本且 pending 版本保留；同键重放返回 `CORE_APPLY_FAILED` 且不再调用应用/不重置随后新增流量；`RetryCoreApply` 只补应用原 pending 版本，之后同键重放成功且不重复重置/审计。
+    - `keyed_lost_ack_replay_retry`：`clientResourceCommit` 真实 `tx.Commit()` 后返回 sentinel：得到 `COMMIT_UNCERTAIN`、无结果、`LastUpdate` 不发布；只读新连接核实客户/usage/审计及 pending core apply 与幂等记录已提交；新流量后同键重放核对为 `CORE_APPLY_PENDING` 且不重置，`RetryCoreApply` 补应用一次后重放成功且新流量保留、审计仅一条。
+    - `TestManualResetRegistrationFailureRollsBackBothBackends`：对 `coreApplyState` 写入注入故障，登记失败回滚客户启用/usage/审计/`LastUpdate`/幂等记录与核心版本；移除故障后同键重试一次成功并仅登记一个版本。
+  - `TestManualResetKeylessAndKeyValidationBothBackends`：无键连续独立调用各重置一次、无幂等行；显式空键/超长键/缺失操作者分别安全拒绝且不重置、不写幂等行。
+  - `TestManualResetSameKeyConcurrentPostgres`：PG17 两并发同操作者同键请求恰好一轮真实重置/一条审计/一条幂等记录，一个执行结果一个重放结果。
+- 新增 `api/reset_manual_test.go`（复用 `clientResourceForEachBackend`/`clientResourceServer`/`loginClientResource` 双鉴权与双库夹具）：
+  - `TestResetTrafficManualAuthKeylessAndIdempotency`：面板 Cookie 与 API Token 双鉴权无键成功信封保持且各执行一次；同一 admin 操作者跨 Cookie/Token 使用同一显式键只执行一次并重放；同键跨操作者（admin 与第二用户 Token）各自隔离执行、原操作者重放不重置新流量；显式空键被拒绝且不回退无键；客户 action 与 resetTraffic 双向跨动作复用同键均冲突且不改变流量。
+  - `TestResetTrafficManualCommittedApplyFailureEnvelope`：在维护模式（核心未运行）下用真实有效 VLESS 入站/禁用客户触发 API 重置：数据库重置已提交且核心应用 pending，API 返回 `success=false` 且消息明确“traffic reset committed / RetryCoreApply / do not reset”；同键再次调用仍返回相同已提交需补应用错误、不再次清零新流量，幂等记录仅一条。
+- 保留旧合同验证：`TestResetAllClientsTrafficReturnsReenabledInbounds` 继续通过（旧服务方法未改）。
+- 最终定向日志（`umask 077`、`GOPROXY=off`、私有 PG17 UTF8/C Unix socket 禁 TCP 且三项持久性开启，均在 ignored `tmp/reset-manual-logs/`；未跑整包/容量/现场/VM/公网）：
+  - `SUI_TEST_PG_DSN=... go test -race ./service -run '^TestManualReset' -count=1 -v -timeout 180s` → PASS，`ok service 3.301s`（`final-service-pg.log`）。
+  - `SUI_TEST_PG_DSN=... go test -race ./api -run '^TestResetTrafficManual' -count=1 -v -timeout 180s` → PASS，`ok api 3.560s`（`final-api-pg.log`）。
+  - 无 PG 负对照：同样命令去掉 `SUI_TEST_PG_DSN` → SQLite 全部通过、PG 场景显式 skip/SKIP（`final-no-pg-service.log`、`final-no-pg-api.log`）。
+  - `go test ./service -run '^TestResetAllClientsTrafficReturnsReenabledInbounds$'`、`go build ./...`、`git diff --check` 均 rc=0（`final-old-contract.log`、`final-build.log`、`final-diff-check.log`）；私有 PG17 已停止（`final-pg-stop.log`）。
+
+### 36.4 边界与未完成
+
+- 无键旧调用仍无跨请求去重：没有显式 `Idempotency-Key` 时无法区分“新一次手工重置”和“上次超时重试”，继续按原独立调用每次执行，不按时间/全局判断猜测；需要防重与故障后核对必须显式带键。
+- 带键绑定依赖现有鉴权提供的用户名可解析到真实用户行；旧会话/Token 对应用户已删除或不存在时拒绝且不伪造操作者。跨操作者同键按既有表唯一索引按 actor 隔离，不承诺阻止不同操作者各自执行重置。
+- 已提交但核心应用失败/未确认时只保留 DB 状态与 pending 版本并明确报错，由现有 `RetryCoreApply`/运维对账补应用；不新增强制后台重试守护、面板 UI 提示或跨进程崩溃恢复协议；不宣称整核重启恢复。`COMMIT_UNCERTAIN` 后未发布 `LastUpdate`/核心，新连接可核对已提交数据与幂等记录，重同键可核对原结果而不重复清零。
+- 旧 `ResetAllClientsTraffic()` 服务方法未改，仍供保留服务调用方沿用原“返回入站、自行更新核心”的合同；API 已切换到事务内登记路径。未改定时任务、全局版本机制、schema、计费消费者、前端 `Clients.vue` 带键批量 `resetUsage`、其它设置删除/调度路径；未测试真实多主机/大容量/现场库/2095/公网。
