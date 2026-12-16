@@ -2,6 +2,9 @@
   <a-modal
     :open="visible"
     :width="800"
+    :closable="!loading"
+    :mask-closable="!loading"
+    :keyboard="!loading"
     @cancel="closeModal"
   >
     <template #title>
@@ -19,7 +22,7 @@
     </template>
 
     <div style="max-height: 70vh; overflow-y: auto; overflow-x: hidden;">
-      <a-form layout="vertical">
+      <a-form layout="vertical" :disabled="loading">
         <a-row :gutter="[12, 12]">
           <a-col
             :xs="24"
@@ -52,22 +55,9 @@
           </a-col>
         </a-row>
 
-        <Listen
-          v-if="!NoListen.includes(srv.type)"
-          :data="srv"
-          :in-tags="inTags"
-        />
-        <Derp
-          v-if="srv.type == srvTypes.DERP"
-          :data="srv"
-          :in-tags="inTags"
-          :ts-tags="tsTags"
-        />
-        <SSMapi
-          v-if="srv.type == srvTypes.SSMAPI"
-          :data="srv"
-          :ss-tags="ssTags"
-        />
+        <ServiceListen v-if="!NoListen.includes(srv.type)" :data="srv" />
+        <Derp v-if="srv.type == srvTypes.DERP" :data="srv" />
+        <SSMapi v-if="srv.type == srvTypes.SSMAPI" :data="srv" />
         <Ocm
           v-if="srv.type == srvTypes.OCM"
           :data="srv"
@@ -88,18 +78,14 @@
           v-if="srv.type == srvTypes.HysteriaRealm"
           :data="srv"
         />
-        <InTLS
-          v-if="HasTls.includes(srv.type)"
-          :inbound="srv"
-          :tls-configs="tlsConfigs"
-          :tls_id="srv.tls_id"
-        />
+        <ServiceTls v-if="HasTls.includes(srv.type)" v-model="srv.tls_id" />
       </a-form>
     </div>
 
     <template #footer>
       <a-button
         type="default"
+        :disabled="loading"
         @click="closeModal"
       >
         {{ $t('actions.close') }}
@@ -116,34 +102,28 @@
 </template>
 
 <script lang="ts">
-import { PropType } from 'vue'
 import { SrvTypes, createSrv, Srv } from '@/types/services'
-import { tls } from '@/types/tls'
 import DocLink from '@/components/DocLink.vue'
 import RandomUtil from '@/plugins/randomUtil'
-import Listen from '@/components/Listen.vue'
+import ServiceListen from '@/components/services/ServiceListen.vue'
 import Derp from '@/components/services/Derp.vue'
 import Ocm from '@/components/services/Ocm.vue'
 import Ccm from '@/components/services/Ccm.vue'
 import Api from '@/components/services/Api.vue'
 import OomKiller from '@/components/services/OomKiller.vue'
 import HysteriaRealm from '@/components/services/HysteriaRealm.vue'
-import InTLS from '@/components/tls/InTLS.vue'
+import ServiceTls from '@/components/services/ServiceTls.vue'
 import SSMapi from '@/components/services/SSMAPI.vue'
-import Data from '@/store/modules/data'
+import { saveService } from '@/components/services/api'
 export default {
-  components: { DocLink, Listen, InTLS, Derp, Ocm, Ccm, SSMapi, Api, OomKiller, HysteriaRealm },
+  components: { DocLink, ServiceListen, ServiceTls, Derp, Ocm, Ccm, SSMapi, Api, OomKiller, HysteriaRealm },
   props: {
     visible: { type: Boolean, required: true },
     // A JSON string of the service being edited, empty when adding a new one.
     data: { type: String, default: '' },
     id: { type: Number, required: true },
-    inTags: { type: Array as PropType<string[]>, default: () => [] },
-    tsTags: { type: Array as PropType<string[]>, default: () => [] },
-    ssTags: { type: Array as PropType<string[]>, default: () => [] },
-    tlsConfigs: { type: Array as PropType<tls[]>, default: () => [] },
   },
-  emits: ['close'],
+  emits: ['close', 'saved'],
   data() {
     return {
       srv: createSrv("derp",{ "tag": "" }),
@@ -157,10 +137,11 @@ export default {
     }
   },
   watch: {
-    visible(v) {
-      if (v) {
-        this.updateData(this.$props.id)
-      }
+    visible: {
+      immediate: true,
+      handler(visible: boolean) {
+        if (visible) this.updateData(this.id)
+      },
     },
   },
   methods: {
@@ -195,30 +176,22 @@ export default {
       this.srv = createSrv(this.srv.type, prevConfig)
     },
     closeModal() {
-      this.updateData(0) // reset
-      this.$emit('close')
+      if (!this.loading) this.$emit('close')
     },
     async saveChanges() {
-      if (!this.$props.visible) return
-
-      // check duplicate tag
-      const isDuplicatedTag = Data().checkTag("service",this.srv.id, this.srv.tag)
-      if (isDuplicatedTag) return
-
-      // A service switched over from a listening type may still carry listen
-      // settings the new type does not accept.
+      if (!this.visible || this.loading) return
+      const payload: Partial<Srv> = { ...this.srv }
       if (this.NoListen.includes(this.srv.type)) {
-        const srv = this.srv as Partial<Srv>
-        delete srv.listen
-        delete srv.listen_port
-        delete srv.tls_id
+        delete payload.listen
+        delete payload.listen_port
+        delete payload.tls_id
       }
-
-      // save data
       this.loading = true
-      const success = await Data().save("services", this.$props.id == 0 ? "new" : "edit", this.srv)
-      if (success) this.closeModal()
-      this.loading = false
+      try {
+        if (await saveService(this.id === 0 ? 'new' : 'edit', payload)) this.$emit('saved')
+      } finally {
+        this.loading = false
+      }
     },
   },
 }

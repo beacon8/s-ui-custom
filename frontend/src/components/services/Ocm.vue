@@ -34,18 +34,7 @@
           :label="$t('dial.detourText')"
           style="margin-bottom: 0;"
         >
-          <a-select
-            v-model:value="data.detour"
-            style="width: 100%"
-          >
-            <a-select-option
-              v-for="item in outTags"
-              :key="item"
-              :value="item"
-            >
-              {{ item }}
-            </a-select-option>
-          </a-select>
+          <ServiceTagSelect v-model="data.detour" kind="outbound" clearable />
         </a-form-item>
       </a-col>
     </a-row>
@@ -118,7 +107,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import Data from '@/store/modules/data'
+import ServiceTagSelect from './ServiceTagSelect.vue'
 import { Srv } from '@/types/services'
 
 // Only the multiplexer fields this form edits.
@@ -137,10 +126,6 @@ const model = defineModel<Srv>('data', { required: true })
 // which the template checker cannot follow, so narrow once here. The computed
 // returns the same object, so edits still reach the parent.
 const data = computed(() => model.value as unknown as MuxData)
-
-const outTags = computed((): string[] => {
-  return [...Data().outbounds?.map((o) => o.tag) ?? [], ...Data().endpoints?.map((e) => e.tag) ?? []]
-})
 
 function addUser() {
   if (!data.value.users) data.value.users = []

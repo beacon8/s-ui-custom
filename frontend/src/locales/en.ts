@@ -1,4 +1,9 @@
 export default {
+  servicePage: {
+    loadError: 'Unable to load services or choices',
+    detailError: 'Unable to open service details',
+    saveUnconfirmed: 'The server did not confirm the change. Refresh to verify it before retrying.',
+  },
   success: "success",
   failed: "failed",
   enable: "Enable",

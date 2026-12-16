@@ -51,19 +51,7 @@
             :label="$t('types.derp.verifyClientEndpoint')"
             style="margin-bottom: 0;"
           >
-            <a-select
-              v-model:value="data.verify_client_endpoint"
-              mode="multiple"
-              style="width: 100%"
-            >
-              <a-select-option
-                v-for="item in tsTags"
-                :key="item"
-                :value="item"
-              >
-                {{ item }}
-              </a-select-option>
-            </a-select>
+            <ServiceTagSelect v-model="data.verify_client_endpoint" kind="tailscale" multiple />
           </a-form-item>
         </a-col>
       </a-row>
@@ -117,7 +105,7 @@
                 >
                   <a-input v-model:value="clientUrl.url" />
                 </a-form-item>
-                <Dial :dial="clientUrl" />
+                <Dial :dial="clientUrl" mode="basics" />
               </a-flex>
             </a-col>
           </a-row>
@@ -208,7 +196,7 @@
                     </a-form-item>
                   </a-col>
                 </a-row>
-                <Dial :dial="mesh" />
+                <Dial :dial="mesh" mode="basics" />
                 <OutTLS :outbound="mesh" />
               </a-flex>
             </a-col>
@@ -268,10 +256,7 @@
           size="small"
           :title="$t('types.derp.stun')"
         >
-          <Listen
-            :data="stun"
-            :in-tags="inTags"
-          />
+          <ServiceListen :data="stun" />
         </a-card>
       </template>
       <a-flex justify="end">
@@ -320,7 +305,8 @@
 import { computed, ref } from 'vue'
 import Dial from '@/components/Dial.vue'
 import OutTLS from '../tls/OutTLS.vue'
-import Listen from '../Listen.vue'
+import ServiceListen from './ServiceListen.vue'
+import ServiceTagSelect from './ServiceTagSelect.vue'
 import { Dial as DialOptions } from '@/types/dial'
 import { Listen as ListenOptions } from '@/types/inbounds'
 import { oTls } from '@/types/tls'
@@ -365,13 +351,7 @@ const model = defineModel<Srv>('data', { required: true })
 // returns the same object, so edits still reach the parent.
 const data = computed(() => model.value as unknown as DerpData)
 
-defineProps<{
-  tsTags: string[]
-  inTags: string[]
-}>()
-
-// Listen.vue edits the listen options of whatever object it is given, and the
-// STUN section only renders once stun exists.
+// The STUN section only renders once stun exists.
 const stun = computed(() => data.value.stun as unknown as Srv)
 
 const menu = ref(false)

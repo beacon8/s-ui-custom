@@ -1,4 +1,9 @@
 export default {
+  servicePage: {
+    loadError: '無法載入服務或選項',
+    detailError: '無法開啟服務詳情',
+    saveUnconfirmed: '伺服器未確認此次修改。請重新整理確認後再試。',
+  },
   success: "成功",
   failed: "失敗",
   enable: "啟用",
