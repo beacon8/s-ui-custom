@@ -1,9 +1,11 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
+	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/service"
 )
 
@@ -40,7 +43,7 @@ func appCronUpdateSetting(t *testing.T, key, value string) {
 	}
 }
 
-func appCronSeedAndStart(t *testing.T) (*APP, int, int) {
+func appCronSeedSettings(t *testing.T, maintenanceWanted bool, mutate func()) (int, int) {
 	t.Helper()
 	t.Setenv("SUI_DB_ENV_FILE", filepath.Join(t.TempDir(), "absent.env"))
 	t.Setenv("SUI_DB_TYPE", "")
@@ -59,7 +62,7 @@ func appCronSeedAndStart(t *testing.T) (*APP, int, int) {
 		subPort = appCronFreePort(t)
 	}
 	for key, value := range map[string]string{
-		"maintenance":  "true",
+		"maintenance":  strconv.FormatBool(maintenanceWanted),
 		"webListen":    "127.0.0.1",
 		"webPort":      strconv.Itoa(webPort),
 		"subListen":    "127.0.0.1",
@@ -68,9 +71,12 @@ func appCronSeedAndStart(t *testing.T) (*APP, int, int) {
 	} {
 		appCronUpdateSetting(t, key, value)
 	}
+	if mutate != nil {
+		mutate()
+	}
 	maintenance, err := settings.GetMaintenance()
-	if err != nil || !maintenance {
-		t.Fatalf("maintenance = %v err=%v, want true", maintenance, err)
+	if err != nil || maintenance != maintenanceWanted {
+		t.Fatalf("maintenance = %v err=%v, want %v", maintenance, err, maintenanceWanted)
 	}
 	if listen, err := settings.GetListen(); err != nil || listen != "127.0.0.1" {
 		t.Fatalf("webListen = %q err=%v, want 127.0.0.1", listen, err)
@@ -90,13 +96,14 @@ func appCronSeedAndStart(t *testing.T) (*APP, int, int) {
 	if sqlDB, err := database.GetDB().DB(); err == nil {
 		_ = sqlDB.Close()
 	}
+	return webPort, subPort
+}
 
+func appCronInitSeeded(t *testing.T) *APP {
+	t.Helper()
 	a := NewApp()
 	if err := a.Init(); err != nil {
 		t.Fatalf("APP.Init: %v", err)
-	}
-	if err := a.Start(); err != nil {
-		t.Fatalf("APP.Start: %v", err)
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -112,6 +119,16 @@ func appCronSeedAndStart(t *testing.T) (*APP, int, int) {
 			}
 		}
 	})
+	return a
+}
+
+func appCronSeedAndStart(t *testing.T) (*APP, int, int) {
+	t.Helper()
+	webPort, subPort := appCronSeedSettings(t, true, nil)
+	a := appCronInitSeeded(t)
+	if err := a.Start(); err != nil {
+		t.Fatalf("APP.Start: %v", err)
+	}
 	return a, webPort, subPort
 }
 
@@ -215,5 +232,225 @@ func TestAppCronStopAndRestartErrorPaths(t *testing.T) {
 			_ = conn.Close()
 			t.Fatalf("port %d still open after final Stop", port)
 		}
+	}
+}
+
+func appCronBlockLogin(t *testing.T, webPort int) (net.Conn, *bufio.Reader, string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", webPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial panel for blocking login: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	body := "user=admin&pass=wrong"
+	headers := fmt.Sprintf("POST /app/api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Requested-With: XMLHttpRequest\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", len(body))
+	if _, err := io.WriteString(conn, headers); err != nil {
+		t.Fatalf("write login headers: %v", err)
+	}
+	reader := bufio.NewReader(conn)
+	statusLine, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "100 Continue") {
+		t.Fatalf("login handler did not enter/expect continue: line=%q err=%v", statusLine, err)
+	}
+	blank, err := reader.ReadString('\n')
+	if err != nil || (blank != "\r\n" && blank != "\n") {
+		t.Fatalf("100 Continue terminator = %q err=%v", blank, err)
+	}
+	return conn, reader, body
+}
+
+func appCronReleaseLogin(t *testing.T, conn net.Conn, reader *bufio.Reader, body string) string {
+	t.Helper()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, body); err != nil {
+		t.Fatalf("release blocked login body: %v", err)
+	}
+	rest, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read login response after release: %v", err)
+	}
+	if len(rest) == 0 {
+		t.Fatal("blocked login produced no HTTP response after release")
+	}
+	return string(rest)
+}
+
+func TestAppCoreStartFailureKeepsPanelAndRestartReportsError(t *testing.T) {
+	webPort, subPort := appCronSeedSettings(t, false, func() {
+		appCronUpdateSetting(t, "config", `{"log":`)
+	})
+	a := appCronInitSeeded(t)
+	if err := a.Start(); err != nil {
+		t.Fatalf("initial Start with core failure err=%v, want nil panel-up semantics", err)
+	}
+	appCronWaitHTTP(t, webPort, "/app/", "initial panel with core error")
+	appCronWaitHTTP(t, subPort, "/sub/", "initial sub with core error")
+	foundCoreLog := false
+	for _, line := range logger.GetLogs(200, "ERROR") {
+		if strings.Contains(line, "unexpected end of JSON input") {
+			foundCoreLog = true
+			break
+		}
+	}
+	if !foundCoreLog {
+		t.Fatal("initial core start error was not visible in application logger")
+	}
+	t.Logf("APP_CORE_FAILURE_INITIAL panel_up=true sub_up=true err_suppressed_for_login=true error_visible_in_logs=true")
+
+	restartCtx, restartCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err := a.RestartApp(restartCtx)
+	restartCancel()
+	if err == nil {
+		t.Fatal("RestartApp with core start failure did not report error")
+	}
+	if !strings.Contains(err.Error(), "core") && !strings.Contains(err.Error(), "sing-box") && !strings.Contains(err.Error(), "start") {
+		t.Fatalf("RestartApp core failure error lacks start/core context: %v", err)
+	}
+	appCronRequireHTTP(t, webPort, subPort, "after SIGHUP core failure restart")
+	t.Logf("APP_CORE_FAILURE_RESTART panel_retained=true error_reported=%v", err)
+}
+
+func TestAppStopHTTPTimeoutBlocksStartAndRetriesThenNewPort(t *testing.T) {
+	a, webPort, subPort := appCronSeedAndStart(t)
+	conn, reader, body := appCronBlockLogin(t, webPort)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer shortCancel()
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- a.Stop(shortCtx) }()
+	select {
+	case err := <-stopDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Stop with blocked HTTP handler err=%v, want DeadlineExceeded", err)
+		}
+	case <-time.After(400 * time.Millisecond):
+		response := appCronReleaseLogin(t, conn, reader, body)
+		err := <-stopDone
+		t.Fatalf("Stop did not honor shared HTTP timeout while handler blocked (err=%v response_len=%d)", err, len(response))
+	}
+
+	if err := a.Start(); err == nil {
+		t.Fatal("Start succeeded while stop was incomplete")
+	}
+	target := fmt.Sprintf("127.0.0.1:%d", webPort)
+	if c, err := net.DialTimeout("tcp", target, 150*time.Millisecond); err == nil {
+		_ = c.Close()
+		t.Fatal("old web listener unexpectedly accepting during incomplete stop")
+	}
+	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", subPort), 150*time.Millisecond); err == nil {
+		_ = c.Close()
+		t.Fatal("sub port still open after Stop progressed past sub stop before web timeout")
+	}
+	response := appCronReleaseLogin(t, conn, reader, body)
+	if len(response) == 0 {
+		t.Fatal("old blocked connection closed without response")
+	}
+
+	retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := a.Stop(retryCtx); err != nil {
+		retryCancel()
+		t.Fatalf("retry Stop after releasing blocked handler: %v", err)
+	}
+	retryCancel()
+	oldPort := webPort
+	newWebPort := appCronFreePort(t)
+	for newWebPort == oldPort || newWebPort == subPort {
+		newWebPort = appCronFreePort(t)
+	}
+	appCronUpdateSetting(t, "webPort", strconv.Itoa(newWebPort))
+	if err := a.Start(); err != nil {
+		t.Fatalf("Start after successful Stop retry: %v", err)
+	}
+	appCronWaitHTTP(t, newWebPort, "/app/", "restarted panel on new port")
+	appCronWaitHTTP(t, subPort, "/sub/", "restarted sub")
+	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", oldPort), 150*time.Millisecond); err == nil {
+		_ = c.Close()
+		t.Fatal("old web port still open after restart on new port")
+	}
+	t.Logf("APP_STOP_HTTP_TIMEOUT error_reported=true start_blocked=true old_conn_closed=true old_port=%d new_port=%d retry_after_release=true", oldPort, newWebPort)
+}
+
+func TestAppStartListenFailureRollsBackAndRetries(t *testing.T) {
+	a, webPort, subPort := appCronSeedAndStart(t)
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := a.Stop(stopCtx); err != nil {
+		stopCancel()
+		t.Fatalf("initial Stop: %v", err)
+	}
+	stopCancel()
+
+	// Direct web listener failure: no cron/watchdog may start, and sub/web
+	// are not left half-started; retry after freeing listener must work.
+	occupiedWeb, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", webPort))
+	if err != nil {
+		t.Fatalf("occupy web port: %v", err)
+	}
+	if err := a.Start(); err == nil {
+		occupiedWeb.Close()
+		t.Fatal("Start with occupied web port unexpectedly succeeded")
+	}
+	appCronRequireCronNotStarted(t, a)
+	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", subPort), 120*time.Millisecond); err == nil {
+		_ = c.Close()
+		_ = occupiedWeb.Close()
+		t.Fatal("sub port left running after web Start failure")
+	}
+	_ = occupiedWeb.Close()
+	if err := a.Start(); err != nil {
+		t.Fatalf("retry Start after freeing web port: %v", err)
+	}
+	appCronWaitHTTP(t, webPort, "/app/", "panel after web retry")
+	appCronWaitHTTP(t, subPort, "/sub/", "sub after web retry")
+	stopCtx, stopCancel = context.WithTimeout(context.Background(), 5*time.Second)
+	if err := a.Stop(stopCtx); err != nil {
+		stopCancel()
+		t.Fatalf("Stop after web retry: %v", err)
+	}
+	stopCancel()
+
+	// Sub listener failure after web succeeds must roll back web and never
+	// leave cron running; next Start after freeing sub must work.
+	newWebPort := appCronFreePort(t)
+	for newWebPort == webPort || newWebPort == subPort {
+		newWebPort = appCronFreePort(t)
+	}
+	appCronUpdateSetting(t, "webPort", strconv.Itoa(newWebPort))
+	occupiedSub, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", subPort))
+	if err != nil {
+		t.Fatalf("occupy sub port: %v", err)
+	}
+	if err := a.Start(); err == nil {
+		occupiedSub.Close()
+		t.Fatal("Start with occupied sub port unexpectedly succeeded")
+	}
+	appCronRequireCronNotStarted(t, a)
+	if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", newWebPort), 120*time.Millisecond); err == nil {
+		_ = c.Close()
+		_ = occupiedSub.Close()
+		t.Fatal("web listener left running after sub Start failure")
+	}
+	_ = occupiedSub.Close()
+	if err := a.Start(); err != nil {
+		t.Fatalf("retry Start after freeing sub port: %v", err)
+	}
+	appCronWaitHTTP(t, newWebPort, "/app/", "panel after sub retry")
+	appCronWaitHTTP(t, subPort, "/sub/", "sub after sub retry")
+	t.Logf("APP_START_ROLLBACK web_failure_no_cron=true sub_failure_web_rolled_back=true retries_succeeded=true")
+}
+
+func appCronRequireCronNotStarted(t *testing.T, a *APP) {
+	t.Helper()
+	if a == nil || a.cronJob == nil {
+		t.Fatal("APP has no cronJob")
+	}
+	if err := a.cronJob.Start(time.UTC, 0, 60); err != nil {
+		t.Fatalf("cron was left running after failed Start: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := a.cronJob.StopAndWait(ctx); err != nil {
+		t.Fatalf("cleanup probe cron StopAndWait: %v", err)
 	}
 }

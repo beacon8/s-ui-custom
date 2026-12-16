@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/config"
@@ -27,6 +28,11 @@ type APP struct {
 	cronJob       *cronjob.CronJob
 	logger        *logging.Logger
 	core          *core.Core
+
+	mu          sync.Mutex
+	started     bool
+	stopping    bool
+	stopPending bool
 }
 
 func NewApp() *APP {
@@ -69,48 +75,113 @@ func (a *APP) Init() error {
 }
 
 func (a *APP) Start() error {
+	coreErr, err := a.start()
+	if err != nil {
+		return err
+	}
+	// Initial startup intentionally leaves a panel/subscription service up when
+	// only the core failed, so the operator can repair configuration instead of
+	// hitting log.Fatal on a panel that never came up. The error is already
+	// logged and RestartApp still returns it to the signal loop.
+	_ = coreErr
+	return nil
+}
+
+func (a *APP) start() (coreErr error, err error) {
+	if a == nil {
+		return nil, errors.New("start app: app is nil")
+	}
+	a.mu.Lock()
+	if a.stopping || a.stopPending {
+		a.mu.Unlock()
+		return nil, errors.New("start app: previous stop incomplete")
+	}
+	if a.started {
+		a.mu.Unlock()
+		return nil, errors.New("start app: already started")
+	}
+	a.mu.Unlock()
+	if a.cronJob == nil || a.webServer == nil || a.subServer == nil || a.configService == nil {
+		return nil, errors.New("start app: app is not initialized")
+	}
 	loc, err := a.SettingService.GetTimeLocation()
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("start app: time location: %w", err)
 	}
-
 	trafficAge, err := a.SettingService.GetTrafficAge()
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("start app: traffic age: %w", err)
 	}
-
 	statsBucketSeconds, err := a.SettingService.GetStatsBucketSeconds()
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("start app: stats bucket: %w", err)
 	}
 
-	err = a.cronJob.Start(loc, trafficAge, statsBucketSeconds)
-	if err != nil {
-		return err
+	// Start listener-facing servers before scheduling cron so a bind/config
+	// failure leaves no fresh cron/watchdog behind. On later failure, roll back
+	// only the services started in this attempt, preserving both errors.
+	webStarted := false
+	subStarted := false
+	if err := a.webServer.Start(); err != nil {
+		return nil, fmt.Errorf("start app: web server: %w", err)
 	}
-
-	err = a.webServer.Start()
-	if err != nil {
-		return err
+	webStarted = true
+	if err := a.subServer.Start(); err != nil {
+		cleanupErr := a.rollbackStarted(webStarted, subStarted)
+		return nil, a.startFailure(fmt.Errorf("start app: sub server: %w", err), cleanupErr)
 	}
-
-	err = a.subServer.Start()
-	if err != nil {
-		return err
+	subStarted = true
+	if err := a.cronJob.Start(loc, trafficAge, statsBucketSeconds); err != nil {
+		cleanupErr := a.rollbackStarted(webStarted, subStarted)
+		return nil, a.startFailure(fmt.Errorf("start app: cron: %w", err), cleanupErr)
 	}
+	a.mu.Lock()
+	a.started = true
+	a.mu.Unlock()
 
 	// StartCore does nothing while maintenance is on, so say why rather than
 	// leave the operator looking at a panel that came up with no core.
 	if maintenance, mErr := a.SettingService.GetMaintenance(); mErr == nil && maintenance {
 		logger.Warning("maintenance mode is on: core not started, clients cannot connect")
 	} else {
-		if err = a.configService.StartCore(); err != nil {
+		if err := a.configService.StartCore(); err != nil {
 			logger.Error(err)
-			return err
+			coreErr = err
 		}
 	}
+	return coreErr, nil
+}
 
-	return nil
+// rollbackStarted reverses services started by this Start attempt using the
+// shared bounded stop budget. It does not touch cron because cron is only
+// started after both listener-facing servers succeed.
+func (a *APP) rollbackStarted(webStarted, subStarted bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), appCronStopWaitBudget)
+	defer cancel()
+	var errs []error
+	if subStarted && a.subServer != nil {
+		if err := a.subServer.StopContext(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("sub server: %w", err))
+		}
+	}
+	if webStarted && a.webServer != nil {
+		if err := a.webServer.StopContext(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("web server: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (a *APP) startFailure(startErr, cleanupErr error) error {
+	if cleanupErr == nil {
+		return startErr
+	}
+	// A failed rollback leaves partially-stopped services in place. Block any
+	// new generation until a later Stop retries and clears this state.
+	a.mu.Lock()
+	a.stopPending = true
+	a.mu.Unlock()
+	return errors.Join(startErr, fmt.Errorf("start rollback: %w", cleanupErr))
 }
 
 var appCronStopWaitBudget = 30 * time.Second
@@ -129,44 +200,64 @@ func appBoundedStopContext(ctx context.Context) (context.Context, context.Cancel
 	return bounded, cancel, nil
 }
 
-// Stop waits for the cron scheduler's already-entered jobs inside the caller's
-// bounded context before touching sub/web/core. If the wait fails, it returns
-// an error without stopping services or releasing the caller's runtime lock,
-// leaving the same CronJob stop state retryable by the next signal.
+// Stop waits for cron inside the caller's context, then drains sub/web using
+// the same shared budget, and finally stops core. A failure is reported with
+// its phase so the caller keeps the runtime lock and can retry the same old
+// services; Start rejects new generations while a stop is incomplete. Core.Stop
+// has no context parameter and is not claimed to honor this deadline.
 func (a *APP) Stop(ctx context.Context) error {
 	if a == nil {
 		return errors.New("stop app: app is nil")
 	}
 	stopCtx, cancel, err := appBoundedStopContext(ctx)
 	if err != nil {
-		return fmt.Errorf("stop app: cron wait context: %w", err)
+		return fmt.Errorf("stop app: context: %w", err)
 	}
 	defer cancel()
+	a.mu.Lock()
+	if a.stopping {
+		a.mu.Unlock()
+		return errors.New("stop app: stop already in progress")
+	}
+	a.stopping = true
+	a.mu.Unlock()
+	finish := func(err error) error {
+		a.mu.Lock()
+		a.stopping = false
+		if err != nil {
+			a.stopPending = true
+		} else {
+			a.stopPending = false
+			a.started = false
+		}
+		a.mu.Unlock()
+		return err
+	}
 	if a.cronJob == nil {
-		return errors.New("stop app: cronjob is not initialized")
+		return finish(errors.New("stop app: cronjob is not initialized"))
 	}
 	if err := a.cronJob.StopAndWait(stopCtx); err != nil {
-		return fmt.Errorf("stop app: cronjob wait: %w", err)
+		return finish(fmt.Errorf("stop app: cron: %w", err))
 	}
 	if err := stopCtx.Err(); err != nil {
-		return fmt.Errorf("stop app: cronjob wait budget exhausted: %w", err)
+		return finish(fmt.Errorf("stop app: cron: wait budget exhausted: %w", err))
 	}
 	if a.subServer != nil {
-		if err := a.subServer.Stop(); err != nil {
-			logger.Warning("stop Sub Server err:", err)
+		if err := a.subServer.StopContext(stopCtx); err != nil {
+			return finish(fmt.Errorf("stop app: sub server: %w", err))
 		}
 	}
 	if a.webServer != nil {
-		if err := a.webServer.Stop(); err != nil {
-			logger.Warning("stop Web Server err:", err)
+		if err := a.webServer.StopContext(stopCtx); err != nil {
+			return finish(fmt.Errorf("stop app: web server: %w", err))
 		}
 	}
 	if a.configService != nil {
 		if err := a.configService.StopCore(); err != nil {
-			logger.Warning("stop Core err:", err)
+			return finish(fmt.Errorf("stop app: core: %w", err))
 		}
 	}
-	return nil
+	return finish(nil)
 }
 
 func (a *APP) initLog() {
@@ -191,8 +282,12 @@ func (a *APP) RestartApp(ctx context.Context) error {
 	if err := a.Stop(ctx); err != nil {
 		return fmt.Errorf("restart app: %w", err)
 	}
-	if err := a.Start(); err != nil {
-		return fmt.Errorf("restart app: start: %w", err)
+	coreErr, err := a.start()
+	if err != nil {
+		return fmt.Errorf("restart app: %w", err)
+	}
+	if coreErr != nil {
+		return fmt.Errorf("restart app: core: %w", coreErr)
 	}
 	return nil
 }
