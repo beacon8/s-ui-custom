@@ -310,6 +310,12 @@ func decodeImportReplay(existing *model.ImportBatch, hash string) (*ImportResult
 	if err := json.Unmarshal([]byte(existing.Result), &stored); err != nil {
 		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result of this idempotency key cannot be read", BatchID: existing.BatchId}
 	}
+	if ierr := validateImportStoredResultIdentity(existing, &stored); ierr != nil {
+		return nil, ierr
+	}
+	if _, err := parseImportBatchOutboundEvidence(existing, len(stored.Items)); err != nil {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: err.Error(), BatchID: existing.BatchId}
+	}
 	stored.Replayed = true
 	if existing.Status == "apply_failed" {
 		core := stored.Core
@@ -652,7 +658,10 @@ func validateImportStoredResultIdentity(batch *model.ImportBatch, res *ImportRes
 	if batch == nil || res == nil || batch.BatchId == "" || res.BatchID != batch.BatchId {
 		return &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result does not match this batch", BatchID: batchIDOf(batch)}
 	}
-	if batch.Count < 0 || res.Count != batch.Count || res.Count != len(res.Items) {
+	if res.Group != batch.Group {
+		return &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result group does not match this batch", BatchID: batch.BatchId}
+	}
+	if batch.Count <= 0 || res.Count <= 0 || len(res.Items) == 0 || res.Count != batch.Count || res.Count != len(res.Items) {
 		return &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result count does not match the batch items", BatchID: batch.BatchId}
 	}
 	return nil
@@ -1048,12 +1057,19 @@ func (s *ImportService) GetBatch(batchID, actor, hostname string) (*ImportBatchV
 		Request:   publicImportRequest(batch.Request),
 	}
 	var res ImportResult
-	if err := json.Unmarshal([]byte(batch.Result), &res); err == nil {
-		view.Core = res.Core
-		// Historical batch views carry subscription ids, never tokens/links.
-		s.EnrichImportResult(db, &res, hostname, false)
-		view.Result = &res
+	if err := json.Unmarshal([]byte(batch.Result), &res); err != nil {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result of this batch cannot be read", BatchID: batchID}
 	}
+	if ierr := validateImportStoredResultIdentity(&batch, &res); ierr != nil {
+		return nil, ierr
+	}
+	if _, err := parseImportBatchOutboundEvidence(&batch, len(res.Items)); err != nil {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: err.Error(), BatchID: batchID}
+	}
+	view.Core = res.Core
+	// Historical batch views carry subscription ids, never tokens/links.
+	s.EnrichImportResult(db, &res, hostname, false)
+	view.Result = &res
 	return view, nil
 }
 
@@ -1137,7 +1153,7 @@ func parseImportBatchOutboundEvidence(batch *model.ImportBatch, itemCount int) (
 		return evidence, nil
 	}
 	var ids []uint
-	if err := json.Unmarshal(raw, &ids); err != nil || len(ids) != itemCount {
+	if err := json.Unmarshal(raw, &ids); err != nil || len(ids) == 0 || len(ids) != itemCount {
 		return evidence, common.NewError("the stored outbound identity evidence of this batch is invalid")
 	}
 	for _, id := range ids {
@@ -2365,10 +2381,65 @@ func storedImportResultWithoutLinks(res *ImportResult) ImportResult {
 	return persisted
 }
 
+func sameImportBatchIdentity(a, b *model.ImportBatch) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Id != 0 && a.Id == b.Id &&
+		a.BatchId != "" && a.BatchId == b.BatchId &&
+		a.Actor == b.Actor &&
+		a.IdemKey == b.IdemKey &&
+		a.RequestHash == b.RequestHash &&
+		a.Request == b.Request &&
+		a.Count == b.Count &&
+		a.Group == b.Group &&
+		a.CreatedAt == b.CreatedAt
+}
+
+func sameImportResultBaseline(a, b *ImportResult) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.BatchID != b.BatchID || a.Prefix != b.Prefix || a.Group != b.Group || a.Count != b.Count ||
+		a.StartID != b.StartID || a.EndID != b.EndID || a.IDWidth != b.IDWidth ||
+		a.DryRun != b.DryRun || a.Valid != b.Valid {
+		return false
+	}
+	if len(a.InboundIDs) != len(b.InboundIDs) || len(a.InboundTags) != len(b.InboundTags) || len(a.Items) != len(b.Items) {
+		return false
+	}
+	for i := range a.InboundIDs {
+		if a.InboundIDs[i] != b.InboundIDs[i] {
+			return false
+		}
+	}
+	for i := range a.InboundTags {
+		if a.InboundTags[i] != b.InboundTags[i] {
+			return false
+		}
+	}
+	if a.GroupSubscription.SubscriptionID != b.GroupSubscription.SubscriptionID ||
+		a.GroupSubscription.Name != b.GroupSubscription.Name ||
+		a.GroupSubscription.Revoked != b.GroupSubscription.Revoked {
+		return false
+	}
+	for i := range a.Items {
+		ai, bi := a.Items[i], b.Items[i]
+		if ai.Index != bi.Index || ai.Line != bi.Line || ai.ClientID != bi.ClientID ||
+			ai.ClientName != bi.ClientName || ai.OutboundTag != bi.OutboundTag ||
+			ai.Protocol != bi.Protocol || ai.Address != bi.Address ||
+			ai.SubscriptionID != bi.SubscriptionID || ai.SubscriptionRevoked != bi.SubscriptionRevoked {
+			return false
+		}
+	}
+	return true
+}
+
 // confirmImportStatusRace performs a read-only re-read after a conditional
-// status update affected zero rows. It accepts a persisted applied row as
-// authoritative (never downgrading it) or an exact match of the target state;
-// all other races report BATCH_STATUS_UNSAVED without looping.
+// status update affected zero rows. It accepts a raced applied row only when the
+// row/batch/request identity, stored result, target version and persisted core
+// apply confirmation all agree; otherwise it reports BATCH_STATUS_UNSAVED
+// without writing or looping. Non-downgrade for confirmed late writes is kept.
 func (s *ImportService) confirmImportStatusRace(batch *model.ImportBatch, res *ImportResult, targetStatus, targetEncoded, targetError string, coreStatus ImportCoreStatus) *ImportError {
 	db := database.GetDB()
 	if db == nil || batch == nil || res == nil {
@@ -2378,9 +2449,32 @@ func (s *ImportService) confirmImportStatusRace(batch *model.ImportBatch, res *I
 	if err := db.Where("batch_id = ? AND actor = ?", batch.BatchId, batch.Actor).Limit(1).Find(&current).Error; err != nil || current.Id == 0 {
 		return importBatchStatusUnsaved(batch)
 	}
+	if !sameImportBatchIdentity(batch, &current) {
+		return importBatchStatusUnsaved(batch)
+	}
 	if current.Status == "applied" {
 		var currentRes ImportResult
 		if err := json.Unmarshal([]byte(current.Result), &currentRes); err != nil {
+			return importBatchStatusUnsaved(batch)
+		}
+		version := currentRes.Core.ApplyVersion
+		if version == 0 || coreStatus.ApplyVersion == 0 || version != coreStatus.ApplyVersion {
+			return importBatchStatusUnsaved(batch)
+		}
+		if currentRes.Core.Status != "applied" || currentRes.BatchStatus != "applied" || currentRes.Core.Error != "" || currentRes.Core.Reason != "" {
+			return importBatchStatusUnsaved(batch)
+		}
+		if ierr := validateImportStoredResultIdentity(&current, &currentRes); ierr != nil {
+			return importBatchStatusUnsaved(batch)
+		}
+		if _, err := parseImportBatchOutboundEvidence(&current, len(currentRes.Items)); err != nil {
+			return importBatchStatusUnsaved(batch)
+		}
+		if !sameImportResultBaseline(res, &currentRes) {
+			return importBatchStatusUnsaved(batch)
+		}
+		state, err := loadCoreApplyStateTx(db, false)
+		if err != nil || state.Version < version || !coreApplyVersionConfirmedApplied(state, version) {
 			return importBatchStatusUnsaved(batch)
 		}
 		res.Core = currentRes.Core
