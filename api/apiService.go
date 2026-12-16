@@ -493,14 +493,28 @@ func (a *ApiService) SetMaintenance(c *gin.Context) {
 }
 
 func (a *ApiService) ResetTraffic(c *gin.Context) {
-	inboundIds, err := a.ClientService.ResetAllClientsTraffic()
-	if err != nil {
-		jsonMsg(c, "resetTraffic", err)
+	values := c.Request.Header.Values("Idempotency-Key")
+	if len(values) > 1 {
+		jsonMsg(c, "resetTraffic", common.NewError("multiple Idempotency-Key headers are not allowed; provide exactly one"))
 		return
 	}
-	if len(inboundIds) > 0 {
-		err = a.InboundService.UpdateInboundsUsers(database.GetDB(), inboundIds)
+	var idemKey *string
+	if len(values) == 1 {
+		key := values[0]
+		idemKey = &key
 	}
+	actor := ""
+	if idemKey != nil {
+		// The Token route's checkToken middleware writes the verified subject
+		// into the context. Only the cookie route (which has no token subject)
+		// uses the verified login session; unverified headers are never used.
+		if value, ok := c.Get(tokenUserKey); ok {
+			actor, _ = value.(string)
+		} else {
+			actor = GetLoginUser(c)
+		}
+	}
+	_, err := a.ClientService.ResetAllClientsTrafficManual(actor, idemKey)
 	jsonMsg(c, "resetTraffic", err)
 }
 
