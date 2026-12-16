@@ -403,13 +403,11 @@ func statsWindowAggregateSQL(sqliteGuard bool) string {
 }
 
 func (s *StatsService) GetStats(resource string, tag string, limit int, start int64, end int64) (any, error) {
-	if resource == statsClientResource {
-		id, err := ParseStatsClientTag(tag)
-		if err != nil {
-			return nil, err
-		}
-		tag = statsClientTag(id)
+	canonicalTag, err := canonicalStatsHistoryTag(resource, tag)
+	if err != nil {
+		return nil, err
 	}
+	tag = canonicalTag
 	// Custom range when both start and end are provided, otherwise the last
 	// `limit` hours up to now.
 	var startTime, endTime int64
