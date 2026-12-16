@@ -924,3 +924,48 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 - 真实 robfig 调度任务阻塞/超时/取消保留/重试/并发等待/重启由 `cronjob/cron_stop_test.go` 的既有测试内注入真实一次性 Job（测试访问既有 unexported scheduler 接缝）证明；APP/真实面板测试没有向真实 APP 的 CronJob 注入阻塞任务（没有不改生产代码的新公共接缝，未新造 hook），因此 APP 层阻塞等待失败由“CronJob 真调度阻塞 + APP/主循环错误传播与有界 ctx 拒绝”分别证明，不宣称端到端实测了 SIGHUP 中断正在运行的真实 StatsJob 的完整路径。真正运行中 cron 任务的持久计费尾量仍依赖后续把 `RunTrafficFinalSettlement` 接入停核/恢复生命周期，未在本单接线。
 - `APP.Start` 中途失败（例如 cron 已启动后 web/sub 绑定失败，或 web 成功而 sub/StartCore 失败）不会回滚此前已启动组件；本单已把错误返回给 caller/main，但半启/半停状态的自动清理/恢复未实现，不宣称完整恢复安全。`APP.Stop` 对 sub/web/core 的 Stop 错误仍沿用 logger.Warning 后继续停止其他组件，不把其作为阻塞信号失败；HTTP 在途请求仍由 `http.Server.Shutdown` 的 30s 超时各自处理（web/sub 内部固定 30s），未纳入本次 cron 预算统一收口。
 - `main.go` 初始 Init/Start 仍 `log.Fatal`（原语义），信号循环不退出直到 SIGTERM Stop 成功；关闭期间新到达的 HTTP 请求/后台 cron 停止后的在途工作与生产计费消费者切换仍未接，未改 app/main 之外任何生产入口。未跑整包、容量前端或 Linux 发行构建；私有 PG17 集群已验证后停止，`tmp/06c2-stop-app/logs` 保留本轮红绿/构建日志；旧 `tmp/06c2-cancel-cron/logs` 原红/绿未改。
+
+## 21. 06C2 P1 复审修复：首次启核错误、共享 HTTP 排空与启动回滚
+
+### 21.1 起点、写区与原始红灯
+
+- 起点：`ad7c27b20326803e10b32b79b3195cf19c4563f7`（干净工作树，分支 `beacon8/sui100k-accounting`），无新合并/未合其他 SHA。仅写允许文件：`web/web.go`、`sub/sub.go`、新增 `web/web_stop_test.go`/`sub/sub_stop_test.go`、`app/app.go`、`app/app_cron_test.go`、`main_cron_lifecycle_test.go` 与本文件；`main.go` 已具备有界信号分派与错误上报，无需再改。未改 `core/`、`service/`、`cronjob/`、数据库/schema/恢复/消费者、依赖或版本；旧诊断目录保留不动。
+- 原始红灯（`tmp/06c2-stop-app/logs/red-app-p1.log`，对修复前 `ad7c27b` 执行 `go test -race -v -count=1 ./app -run '^TestApp(CoreStartFailure|StopHTTPTimeout|StartListenFailure)'`）：
+  1. `TestAppCoreStartFailureKeepsPanelAndRestartReportsError`：修复前 `APP.Start()` 直接返回 `unexpected end of JSON input`，首次 `runApp` 会 `log.Fatal`，面板/订阅未保留；红灯于初始 Start 失败。
+  2. `TestAppStopHTTPTimeoutBlocksStartAndRetriesThenNewPort`：真实登录 handler 经 `Expect: 100-continue` 确认进入并阻塞读 body 后，`APP.Stop(ctx 120ms)` 不尊重共享预算，阻塞在旧无参 `web.Stop()`（内部固定 30s），释放请求后返回 `err=<nil>`；红灯日志 `Stop did not honor shared HTTP timeout while handler blocked (err=<nil> response_len=356)`。
+  3. `TestAppStartListenFailureRollsBackAndRetries`：占用 web 端口后 `a.Start()` 失败但旧实现已先启动 cron，测试探测 `a.cronJob.Start` 得 `cronjob already started`；红灯证明绑定失败遗留新 cron/watchdog。
+- 红灯初次夹具曾未带 `X-Requested-With` 收到 403；补该头后 handler 真正读 body 并发送 100 Continue，以上红日志保留修正后的真实红灯。
+
+### 21.2 web/sub 的共享上下文排空与新一代隔离
+
+- `web.Server` / `sub.Server` 各新增 `mu sync.Mutex` 与 `StopContext(ctx context.Context) error`；原无参 `Stop() error` 保留，内部以独立 30s ctx 调用同一 `StopContext`，已有调用者签名不变。APP 使用同一个有界 `stopCtx` 顺序调用 sub/web，避免两次各自 30s。
+- `StopContext`：nil/已取消/已过期 ctx 在调用 `http.Server.Shutdown` 前拒绝；`Shutdown` 错误（超时/取消）立即返回 `web server stop: ...`/`sub server stop: ...`，**保留同一 `httpServer`/`listener` 引用且不取消旧 `ctx`/`cancel`**；不把监听关闭当作完成。仅 `Shutdown` 成功才在锁下清理 `httpServer/listener/cancel` 并取消旧 ctx；后续重试 `StopContext` 继续等待同一批活动连接。
+- `Start`：`mu` 下拒绝 `httpServer != nil`（已启动或上次停止未完成）；所有初始化/绑定/TLS 在局部变量完成后才一次性写入字段，失败不会留下 `listener/httpServer`；成功时创建全新 `context.WithCancel(context.Background())` 与 `http.Server`，启动 goroutine 只捕获局部 `httpServer/listener`，不读取之后可能被替换的 `s.httpServer`。`GetCtx` 锁下读取。旧 goroutine 不会读取新一代字段，新服务不复用已取消旧 ctx。
+- 直接验证（`tmp/06c2-stop-app/logs/final-web-sub-targeted-race.log`，`go test -race -v -count=1 -shuffle=567 ./web ./sub -run '^TestServer' -timeout 90s`）：web/sub 各 2 个顶层测试全 PASS，`ok web 2.262s`、`ok sub 1.718s`，无 DATA RACE：
+  - 自有阻塞 `http.Handler` 进入后 `StopContext(80ms)` 返回 `DeadlineExceeded`，同一 server/listener 保留、旧 ctx 仍活跃、`Start` 被拒；释放 handler 后重试成功清理并取消旧 ctx，旧 keep-alive 连接读到 `204 No Content` 后 EOF（连接关闭）。
+  - 真实 `Start → StopContext → 改端口 Start → StopContext`：旧 ctx 被取消，新 ctx 为新对象且 Err=nil，旧端口关闭，新端口 `/app/` 或 `/sub/` 可达；日志 `WEB_RESTART old_port=... new_port=... fresh_ctx=true old_ctx_canceled=true`、`SUB_RESTART ...`。
+
+### 21.3 APP 启动顺序、回滚、首次启核语义与错误传播
+
+- `APP` 新增 `mu/started/stopping/stopPending` 状态；`mu` 只用于短暂状态迁移，等待 cron/HTTP 时不持有。
+- `start()` 顺序改为 **web → sub → cron → core**（原 cron→web→sub）。web 启动失败不再遗留新 cron；sub 失败只回滚本代已起的 web；cron 失败回滚已起的 sub 与 web；回滚用共享 30s `rollbackStarted` 并保留原始错误与清理错误（`errors.Join`）；若回滚本身失败则置 `stopPending=true` 阻断新一代，等待后续 `Stop` 重试清理。Step 中设置读取错误、web/sub/cron/绑定错误都按非 nil 返回；核心启动错误例外见下。
+- **首次启动核心错误**：`APP.Start()` 调用内部 `start()`；若 web/sub/cron 已成功而仅 `StartCore` 失败，则 `start()` 记录 `logger.Error(err)` 并保留 `coreErr`，`APP.Start()` 仍返回 `nil`，面板/订阅/cron 继续运行供修复（`started=true` 阻止直接重复 Start）；`APP.RestartApp(ctx)` 则在停旧代后把 `coreErr` 包装成 `restart app: core: ...` 返回主循环。首次错误已写入应用日志缓冲区并在真实子进程测试中可见。
+  - 验证（`final-app-targeted-race.log` 与 `green-app-core-log.log`）：真实 `NewApp/Init/Start` + 临时 SQLite + `maintenance=false` + 无效 `config` JSON，`APP.Start()` 返回 nil、panel/sub HTTP 可达、`logger.GetLogs` 含核心解析错误；`RestartApp` 返回 `restart app: core: unexpected end of JSON input` 且 panel/sub 仍可达。
+  - 真实信号验证（`tmp/06c2-stop-app/logs/final-main-targeted-race.log`，`go test -race -v -count=1 -shuffle=567 . -run '^(TestMainCron|TestV6B2a|TestV6B2b1)' -timeout 120s`）：`TestMainCronRealPanelCoreStartErrorRetainsPanelAndLock` 以 `container=1` 仅令日志输出到 stderr，真实子进程 `runApp`：初始核心错误可见（`ERROR - unexpected end of JSON input`），panel/sub 可达且 runtime lock 持有；SIGHUP 失败日志 `restart failed: restart app: core: unexpected end of JSON input; runtime retained for next signal retry`，进程存活、panel/sub 保留、锁仍持有；SIGTERM 正常退出、锁释放、端口关闭。`maintenance=true` 真实面板 `TestMainCronRealPanelSIGHUPPortsAndLock` 保持 PASS（fresh connection，reload 13ms，锁持有/释放），旧 `TestV6B2a*`/`TestV6B2b1*` 全部 PASS；`ok . 10.056s`，无 DATA RACE。
+- **启动绑定失败回滚验证**（`final-app-targeted-race.log`，`APP_START_ROLLBACK web_failure_no_cron=true sub_failure_web_rolled_back=true retries_succeeded=true`）：占用 web 端口启动失败后探测 `cronJob.Start` 可成功（证明无遗留旧 cron）且 sub 端口关闭，释放端口后重试 Start 成功；占用 sub 端口时 web 先起、sub 失败回滚 web（新 web 端口关闭）且无 cron 遗留，释放后重试成功。测试与现有 `TestAppCronStopAndRestartErrorPaths` 全部通过（`ok app 2.026s`，无 DATA RACE）。
+
+### 21.4 APP.Stop 共享预算、失败上报与可重试半停
+
+- `APP.Stop(ctx)`：
+  1. `appBoundedStopContext` 校验 nil/canceled/expired，无 deadline 时加 30s 预算；已有 deadline 原样复用。
+  2. 仅短暂置 `stopping`，释放 `mu` 后按 **cron → sub → web → core** 执行：`cronJob.StopAndWait(stopCtx)`，检查预算、`subServer.StopContext(stopCtx)`、`webServer.StopContext(stopCtx)`、`configService.StopCore()`。cron/HTTP 使用同一 `stopCtx`；Core.Stop 无 ctx 参数，不被声称为有界/可取消。
+  3. 每阶段失败立即带阶段前缀返回（`stop app: cron/sub server/web server/core: ...`），**不再 logger.Warning 后返回 nil**；`stopPending=true` 阻断任何新 `Start`；调用方（主循环）保留 runtime/offline 锁并等待后续信号。失败的 HTTP/core 保留同一服务引用，下次 Stop 先重试它；已成功停止的阶段（如 cron/sub）幂等跳过。只有全部成功才清 `stopPending/started` 并允许新代。
+  4. 任何失败不宣称所有旧服务仍在或已全部停止：超时时 `http.Server.Shutdown` 可能已关闭 listener，但活动 handler 连接仍存在；已通过的阶段已停止。下一次 `Stop` 重试同一旧代。
+- 验证（`final-app-targeted-race.log`）：真实 APP + 临时 SQLite + 随机回环端口 + 真实 `/app/api/login` handler 经 `Expect: 100-continue` 确认进入后阻塞读 body，`a.Stop(120ms)` 返回 `DeadlineExceeded`（`error_reported=true`），随后 `a.Start()` 被拒（`start_blocked=true`），旧 web listener 不再接受连接、已完成的 sub 端口关闭，但旧活动连接仍待释放；发送剩余 body 释放后，重试同一 `a.Stop` 成功、旧连接读完响应并关闭，更新 webPort 后 `Start` 成功（新端口可达、旧端口关闭、sub 可用）。日志 `APP_STOP_HTTP_TIMEOUT error_reported=true start_blocked=true old_conn_closed=true old_port=59926 new_port=59932 retry_after_release=true`。
+- 现有 `TestAppCronStopAndRestartErrorPaths`（过期/取消 Stop 不停止服务、RestartApp 绑定失败返回错误）与新增用例均 PASS；未改变已有断言。
+
+### 21.5 未测边界与 Core.Stop 错误
+
+- 本轮无数据库/计费/core/cronjob 生产代码变化，未启动私有 PG17，仅临时 SQLite 与随机本机回环端口；未跑整包、容量、前端、Linux/发行构建；`go build ./...` rc=0、`git diff --check` rc=0（`tmp/06c2-stop-app/logs/final-{build,diff-check}.log`）。主循环 runtime/offline 锁仍在信号间持有以排斥离线 restore（旧 `TestV6B2aRealRunAppLifecycleAndCLIRestoreExclusion` PASS）；APP 自身 `mu` 不跨 cron/HTTP 等待持有。
+- **Core.Stop 错误**：`APP.Stop` 现在将 `ConfigService.StopCore()` 错误作为 `stop app: core: ...` 返回并置 `stopPending=true`，不标记成功，不启动新代，主循环不释放 runtime 锁，需后续信号重试/离线核对。但 `ConfigService.StopCore`/`core.Core.Stop` 生产代码未改，`StopCore` 仍会清理 apply receipts 且 `Core.Stop` 无上下文/可能已部分停止，无法从 APP 证明旧 core/计费安全；本轮没有安全受控接缝在不改生产代码的情况下注入 Core.Stop 错误，因此该错误路径**未实测**。若生产出现该错误，不得假设旧计费受保护，应走编排协调/离线恢复核对，而不是重试外的新启动或宣称安全。
+- 启动回滚失败路径（回滚内 web/sub 超时/错误）仅由代码 `errors.Join` + `stopPending` 阻断，未做受控注入测试；APP 首次核心错误以日志可见且返回 nil，直接调用者需通过日志/后续 RestartApp 得知核心错误；真实 panel/SIGHUP/SIGTERM 已验证，但未覆盖真实阻塞 cron job 与 HTTP 同时超时的组合、未覆盖 `APP.Start` 部分启动失败的跨进程恢复。§20.3 中“Start 中途失败不回滚、Stop 吞错、HTTP 各自 30s”已由本节修复；其余未测边界仍适用。
