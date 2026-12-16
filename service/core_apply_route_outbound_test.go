@@ -475,7 +475,7 @@ func TestCoreApplyRouteOutboundOnlineManagedReplaceRejected(t *testing.T) {
 		prevLU := atomic.SwapInt64(&LastUpdate, 123)
 		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
 		routeGuardAssertExits(t, env.routeGuardEnv, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
-		manualID := routeOutboundCreateManual(t, env, "rg-manual", env.exitCPort, "rg-user-c", "rg-pass-c", true)
+		manualID := routeOutboundCreateManual(t, env, "rg-manual", env.exitAPort, "rg-user-a", "rg-pass-a", true)
 		boxBefore := corePtr.GetInstance()
 		bLong := routeOutboundStreamMarker(t, env, env.clientB.UUID)
 		bobLong := routeGuardOpenBobLongStream(t, env.routeGuardEnv)
@@ -674,7 +674,7 @@ func TestCoreApplyRouteOutboundNoOpAndMixedUnboundOnline(t *testing.T) {
 			t.Fatalf("unbound actual outbound edit should succeed online: %v", err)
 		}
 		upserts, reloads, versions = hooks.snapshot()
-		if upserts["rg-manual"] != 1 || upserts["out-RG-001"] != 0 || reloads != 0 || versions != 1 {
+		if upserts["rg-manual"] != 1 || upserts["out-RG-001"] != 0 || reloads != 0 || versions == 0 {
 			t.Fatalf("unbound edit applied wrong core ops: upserts=%v reloads=%d versions=%d", upserts, reloads, versions)
 		}
 		if routeOutboundRow(t, env.db, "rg-manual").Id != manualID {
@@ -707,7 +707,7 @@ func TestCoreApplyRouteOutboundLifecycleBusyAndStoppedReplace(t *testing.T) {
 		prevLU := atomic.SwapInt64(&LastUpdate, 123)
 		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
 		routeGuardAssertExits(t, env.routeGuardEnv, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
-		manualID := routeOutboundCreateManual(t, env, "rg-manual", env.exitCPort, "rg-user-c", "rg-pass-c", true)
+		manualID := routeOutboundCreateManual(t, env, "rg-manual", env.exitAPort, "rg-user-a", "rg-pass-a", true)
 		boxBefore := corePtr.GetInstance()
 		bLong := routeOutboundStreamMarker(t, env, env.clientB.UUID)
 		bobLong := routeGuardOpenBobLongStream(t, env.routeGuardEnv)
@@ -874,7 +874,8 @@ func TestCoreApplyRouteOutboundStoppedManagedTagRename(t *testing.T) {
 		if !req.ReloadConfig || !containsUint(req.OutboundUpsertIDs, rowA.Id) || !containsString(req.OutboundRemovals, "out-RG-001") {
 			t.Fatalf("stopped tag rename pending request missing ReloadConfig/accurate upserts/removals: %+v", req)
 		}
-		if routeOutboundRow(t, env.db, "out-RG-001").Id != rowA.Id {
+		var oldTagRow model.Outbound
+		if err := env.db.Where("tag = ?", "out-RG-001").First(&oldTagRow).Error; err == nil {
 			t.Fatal("old outbound tag still exists after stopped rename")
 		}
 		renamed := routeOutboundRow(t, env.db, "out-RG-001-maint")

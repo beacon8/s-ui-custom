@@ -83,6 +83,8 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		}
 		var existing model.Outbound
 		oldTag := ""
+		bound := false
+		effectiveChanged := true
 		if act == "edit" {
 			if err = tx.Where("id = ?", outbound.Id).First(&existing).Error; err != nil {
 				return common.NewErrorf("outbound #%d not found", outbound.Id)
@@ -104,10 +106,15 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			return common.NewErrorf("outbound tag %q is already in use", outbound.Tag)
 		}
 		if act == "edit" {
-			if err = validateManagedOutboundChange(tx, existing, outbound, outbound.Tag != existing.Tag); err != nil {
+			bound, err = validateManagedOutboundChangeStatus(tx, existing, outbound, outbound.Tag != existing.Tag)
+			if err != nil {
 				return err
 			}
 			if err = validateNoBoundImplicitDefaultAfterChange(tx, 0, &outbound); err != nil {
+				return err
+			}
+			effectiveChanged, err = outboundEffectiveChanged(existing, outbound, data)
+			if err != nil {
 				return err
 			}
 		} else {
@@ -116,7 +123,7 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
-		if plan == nil && corePtr != nil && corePtr.IsRunning() {
+		if plan == nil && corePtr != nil && corePtr.IsRunning() && effectiveChanged {
 			configData, err := outbound.MarshalJSON()
 			if err != nil {
 				return err
@@ -137,8 +144,11 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
-		if plan != nil {
+		if plan != nil && effectiveChanged {
 			plan.addOutboundUpsert(outbound.Id, oldTag)
+			if act == "edit" && bound {
+				plan.markRouteWrite()
+			}
 		}
 	case "del":
 		var tag string
@@ -217,11 +227,13 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 	if len(items) == 0 {
 		return nil, common.NewError("no outbound targets")
 	}
+	var routeGuard *coreRouteWriteGuard
+	defer func() { routeGuard.release() }()
 	var updatedIDs []uint
 	handle, err := RunCoreApplyTxWithRequest(func(tx *gorm.DB) (CoreApplyRequest, error) {
 		seen := make(map[string]bool, len(items))
 		tags := make([]string, 0, len(items))
-		ids := make([]uint, 0, len(items))
+		changedIDs := make([]uint, 0, len(items))
 		for _, item := range items {
 			tag := strings.TrimSpace(item.Tag)
 			if tag == "" {
@@ -264,11 +276,37 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 			if err != nil {
 				return CoreApplyRequest{}, err
 			}
-			if err = tx.Model(model.Outbound{}).Where("id = ?", outbound.Id).
-				Update("options", encoded).Error; err != nil {
+			changed, err := outboundOptionsChanged(outbound.Options, encoded)
+			if err != nil {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q: invalid options", tag)
+			}
+			if changed {
+				if err = tx.Model(model.Outbound{}).Where("id = ?", outbound.Id).
+					Update("options", encoded).Error; err != nil {
+					return CoreApplyRequest{}, err
+				}
+				changedIDs = append(changedIDs, outbound.Id)
+			}
+		}
+		routeChanged := false
+		if len(changedIDs) > 0 {
+			boundSet, err := boundOutboundIDs(tx, changedIDs)
+			if err != nil {
 				return CoreApplyRequest{}, err
 			}
-			ids = append(ids, outbound.Id)
+			for _, id := range changedIDs {
+				if boundSet[id] {
+					routeChanged = true
+					break
+				}
+			}
+			if routeChanged {
+				guard, guardErr := tryAcquireCoreRouteWriteGuard()
+				if guardErr != nil {
+					return CoreApplyRequest{}, guardErr
+				}
+				routeGuard = guard
+			}
 		}
 		// Sanitized audit summary in the same transaction (never store raw
 		// options/credentials).
@@ -282,12 +320,18 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 		}).Error; err != nil {
 			return CoreApplyRequest{}, err
 		}
-		updatedIDs = ids
-		return CoreApplyRequest{OutboundUpsertIDs: ids}, nil
+		updatedIDs = changedIDs
+		req := CoreApplyRequest{OutboundUpsertIDs: changedIDs}
+		if routeChanged {
+			req.ReloadConfig = true
+		}
+		return req, nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	// Release the lifecycle guard after commit/rollback, before PublishCoreApply.
+	routeGuard.release()
 
 	result := &ReplaceOutboundsResult{Saved: len(items)}
 	if corePtr == nil {

@@ -644,43 +644,51 @@ func routeFinalFromStoredConfig(tx *gorm.DB) (string, error) {
 // bound outbound into direct/block, break manual references/route.final by a
 // tag rename, or leave it as the implicit default while route.final is unset.
 func validateManagedOutboundChange(tx *gorm.DB, existing model.Outbound, edited model.Outbound, tagChanged bool) error {
+	_, err := validateManagedOutboundChangeStatus(tx, existing, edited, tagChanged)
+	return err
+}
+
+// validateManagedOutboundChangeStatus validates the existing managed-outbound
+// invariants and also returns whether the row is exclusively bound, so the
+// single-row edit path does not need a second identical binding query.
+func validateManagedOutboundChangeStatus(tx *gorm.DB, existing model.Outbound, edited model.Outbound, tagChanged bool) (bool, error) {
 	bound, err := isBoundOutbound(tx, existing.Id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !bound {
-		return nil
+		return false, nil
 	}
 	kind := strings.ToLower(strings.TrimSpace(edited.Type))
 	if kind == "direct" || kind == "block" {
-		return common.NewErrorf("outbound %q is exclusively bound; it cannot be changed to type %q", existing.Tag, edited.Type)
+		return true, common.NewErrorf("outbound %q is exclusively bound; it cannot be changed to type %q", existing.Tag, edited.Type)
 	}
 	if tagChanged {
 		refs, err := storedConfigReferencedOutboundTags(tx)
 		if err != nil {
-			return err
+			return true, err
 		}
 		if refs[existing.Tag] {
-			return common.NewErrorf("cannot rename exclusively bound outbound %q: the old tag is referenced by a manual route or route.final", existing.Tag)
+			return true, common.NewErrorf("cannot rename exclusively bound outbound %q: the old tag is referenced by a manual route or route.final", existing.Tag)
 		}
 		if refs[edited.Tag] {
-			return common.NewErrorf("cannot rename exclusively bound outbound to %q: the new tag is referenced by a manual route or route.final", edited.Tag)
+			return true, common.NewErrorf("cannot rename exclusively bound outbound to %q: the new tag is referenced by a manual route or route.final", edited.Tag)
 		}
 	}
 	final, err := routeFinalFromStoredConfig(tx)
 	if err != nil {
-		return err
+		return true, err
 	}
 	if final == "" {
 		first, ok, err := firstEffectiveOutbound(tx)
 		if err != nil {
-			return err
+			return true, err
 		}
 		if ok && first.Id == edited.Id {
-			return common.NewErrorf("route.final is unset and outbound %q would remain the implicit default; set route.final before changing an exclusively bound outbound", edited.Tag)
+			return true, common.NewErrorf("route.final is unset and outbound %q would remain the implicit default; set route.final before changing an exclusively bound outbound", edited.Tag)
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // ensureNoBoundImplicitDefault rejects a prospective config where route.final
