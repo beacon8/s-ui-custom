@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -86,7 +88,7 @@ func registrationInstallQueryFault(t *testing.T, db *gorm.DB, table string, err 
 	t.Helper()
 	hits = &atomic.Int32{}
 	name := fmt.Sprintf("test:registration_query_fault_%d", time.Now().UnixNano())
-	if regErr := db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
+	if regErr := db.Callback().Query().After("gorm:query").Register(name, func(tx *gorm.DB) {
 		if tx.Statement == nil {
 			return
 		}
@@ -135,7 +137,7 @@ func registrationInstallSettingsStateWriteFault(t *testing.T, db *gorm.DB, creat
 	name := fmt.Sprintf("test:registration_state_write_fault_%d", time.Now().UnixNano())
 	var regErr error
 	if createOnly {
-		regErr = db.Callback().Create().Before("gorm:create").Register(name, func(tx *gorm.DB) {
+		regErr = db.Callback().Create().After("gorm:create").Register(name, func(tx *gorm.DB) {
 			if tx.Statement == nil {
 				return
 			}
@@ -154,7 +156,7 @@ func registrationInstallSettingsStateWriteFault(t *testing.T, db *gorm.DB, creat
 			_ = tx.AddError(err)
 		})
 	} else {
-		regErr = db.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
+		regErr = db.Callback().Update().After("gorm:update").Register(name, func(tx *gorm.DB) {
 			if tx.Statement == nil {
 				return
 			}
@@ -237,6 +239,9 @@ func registrationSQLPhase(sql string) string {
 		return "unknown.empty"
 	}
 	op := fields[0]
+	if op == "select" && len(fields) > 1 && strings.HasPrefix(fields[1], "pg_advisory_") {
+		return "lock.advisory"
+	}
 	switch op {
 	case "insert":
 		if len(fields) > 2 && fields[1] == "into" {
@@ -698,7 +703,7 @@ func registrationInstallTableRowFault(t *testing.T, db *gorm.DB, table string, e
 	t.Helper()
 	hits = &atomic.Int32{}
 	name := fmt.Sprintf("test:registration_table_row_fault_%d", time.Now().UnixNano())
-	if regErr := db.Callback().Row().Before("gorm:row").Register(name, func(tx *gorm.DB) {
+	if regErr := db.Callback().Row().After("gorm:row").Register(name, func(tx *gorm.DB) {
 		if tx.Statement == nil {
 			return
 		}
@@ -708,6 +713,9 @@ func registrationInstallTableRowFault(t *testing.T, db *gorm.DB, table string, e
 		}
 		if gotTable != table {
 			return
+		}
+		if rows, ok := tx.Statement.Dest.(*sql.Rows); ok && rows != nil {
+			_ = rows.Close()
 		}
 		hits.Add(1)
 		_ = tx.AddError(err)
@@ -727,13 +735,17 @@ func registrationInstallTableRowFault(t *testing.T, db *gorm.DB, table string, e
 }
 
 type registrationFaultSQLRecorder struct {
-	mu          sync.Mutex
-	statements  int
-	writes      int
-	firstErr    bool
-	afterErr    int
-	lastPhase   string
-	writePhases []string
+	mu             sync.Mutex
+	firstErrSeen   bool
+	statements     int
+	writes         int
+	writesAfterErr int
+	errorTraces    int
+	afterErr       int
+	afterNormal    int
+	unknown        int
+	lastPhase      string
+	writePhases    []string
 }
 
 func (r *registrationFaultSQLRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
@@ -747,26 +759,48 @@ func (r *registrationFaultSQLRecorder) Trace(_ context.Context, _ time.Time, fc 
 	sql, _ := fc()
 	phase := registrationSQLPhase(sql)
 	r.mu.Lock()
-	if r.firstErr {
-		r.afterErr++
-	} else if err != nil {
-		r.firstErr = true
+	wasAfterErr := r.isAfterErrLocked()
+	if strings.HasPrefix(phase, "unknown.") || strings.HasSuffix(phase, ".other") || phase == "" {
+		r.unknown++
 	}
 	r.statements++
 	r.lastPhase = phase
-	if strings.HasPrefix(phase, "insert.") || strings.HasPrefix(phase, "update.") || strings.HasPrefix(phase, "delete.") {
+	if err != nil {
+		r.errorTraces++
+	}
+	if wasAfterErr {
+		r.afterErr++
+		if err == nil {
+			r.afterNormal++
+		}
+	}
+	isWrite := strings.HasPrefix(phase, "insert.") || strings.HasPrefix(phase, "update.") || strings.HasPrefix(phase, "delete.")
+	if isWrite {
 		r.writes++
+		if wasAfterErr {
+			r.writesAfterErr++
+		}
 		if len(r.writePhases) < 4 {
 			r.writePhases = append(r.writePhases, phase)
 		}
 	}
+	if err != nil {
+		r.firstErrSeen = true
+	}
 	r.mu.Unlock()
+}
+
+// firstErrSeen is only read/written under mu; kept as a bool field so the
+// recorder remains plain counts/classification state.
+func (r *registrationFaultSQLRecorder) isAfterErrLocked() bool {
+	return r.firstErrSeen
 }
 
 func (r *registrationFaultSQLRecorder) summary() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return fmt.Sprintf("statements=%d writes=%d afterErr=%d lastPhase=%s", r.statements, r.writes, r.afterErr, r.lastPhase)
+	return fmt.Sprintf("statements=%d writes=%d writesAfterErr=%d errorTraces=%d afterErr=%d afterNormal=%d unknown=%d lastPhase=%s",
+		r.statements, r.writes, r.writesAfterErr, r.errorTraces, r.afterErr, r.afterNormal, r.unknown, r.lastPhase)
 }
 
 func TestCoreApplyRegistrationConfigReadFaultsBothBackends(t *testing.T) {
@@ -803,18 +837,19 @@ func TestCoreApplyRegistrationConfigReadFaultsBothBackends(t *testing.T) {
 					remove()
 					t.Fatalf("query fault for table=%s fired before registration", table)
 				}
-				tx := db.Begin()
-				if tx.Error != nil {
-					remove()
-					t.Fatal(tx.Error)
-				}
 				rec := &registrationFaultSQLRecorder{}
 				prevLogger := db.Logger
 				db.Logger = rec
+				tx := db.Begin()
+				if tx.Error != nil {
+					db.Logger = prevLogger
+					remove()
+					t.Fatal(tx.Error)
+				}
 				_, ce := clientRegisterCoreApplyTx(tx, CoreApplyRequest{ReloadConfig: true})
 				remove()
-				db.Logger = prevLogger
 				rbErr := tx.Rollback().Error
+				db.Logger = prevLogger
 				if rbErr != nil {
 					t.Fatalf("rollback after table=%s fault: %v", table, rbErr)
 				}
@@ -824,8 +859,15 @@ func TestCoreApplyRegistrationConfigReadFaultsBothBackends(t *testing.T) {
 				if hits.Load() == 0 {
 					t.Fatalf("full-config storage fault table=%s did not hit target", table)
 				}
-				if rec.writes != 0 || rec.afterErr != 0 {
-					t.Fatalf("full-config storage fault table=%s issued unexpected SQL: %s", table, rec.summary())
+				if rec.statements == 0 || rec.errorTraces == 0 || rec.unknown != 0 || rec.writes != 0 || rec.writesAfterErr != 0 {
+					t.Fatalf("full-config storage fault table=%s missing positive SQL/error evidence: %s", table, rec.summary())
+				}
+				if table == "tls" {
+					if rec.afterNormal != 0 || rec.afterErr > 1 {
+						t.Fatalf("full-config storage fault table=%s nested preload trace exceeded expectation: %s", table, rec.summary())
+					}
+				} else if rec.afterErr != 0 {
+					t.Fatalf("full-config storage fault table=%s issued SQL after fault: %s", table, rec.summary())
 				}
 				importSafetyAssertUnchanged(t, "full-config storage fault "+table, snapshotBefore, importSafetySnapshotNow(t, db))
 			}
@@ -850,18 +892,20 @@ func TestCoreApplyRegistrationConfigReadFaultsBothBackends(t *testing.T) {
 			}
 			snapshotBefore := importSafetySnapshotNow(t, db)
 			remove, hits := registrationInstallRowFault(t, db, errors.New(registrationMasqueradeSentinel))
-			tx := db.Begin()
-			if tx.Error != nil {
-				remove()
-				t.Fatal(tx.Error)
-			}
 			rec := &registrationFaultSQLRecorder{}
 			prevLogger := db.Logger
 			db.Logger = rec
+			tx := db.Begin()
+			if tx.Error != nil {
+				db.Logger = prevLogger
+				remove()
+				t.Fatal(tx.Error)
+			}
 			_, ce := clientRegisterCoreApplyTx(tx, CoreApplyRequest{InboundIDs: []uint{inbound.Id}, IdentityChanged: true})
 			remove()
+			rbErr := tx.Rollback().Error
 			db.Logger = prevLogger
-			if rbErr := tx.Rollback().Error; rbErr != nil {
+			if rbErr != nil {
 				t.Fatal(rbErr)
 			}
 			if ce == nil || ce.Code != "DB_ERROR" || strings.TrimSpace(ce.Message) != "database operation failed; no changes were committed" || strings.Contains(ce.Message, "INJECTED_DB_SENTINEL") {
@@ -870,8 +914,8 @@ func TestCoreApplyRegistrationConfigReadFaultsBothBackends(t *testing.T) {
 			if hits.Load() == 0 {
 				t.Fatal("local render fetchUsers fault did not hit")
 			}
-			if rec.writes != 0 || rec.afterErr != 0 {
-				t.Fatalf("local render storage fault issued unexpected SQL: %s", rec.summary())
+			if rec.statements == 0 || rec.errorTraces == 0 || rec.unknown != 0 || rec.writes != 0 || rec.writesAfterErr != 0 || rec.afterErr != 0 {
+				t.Fatalf("local render storage fault missing positive SQL/error evidence or issued unexpected SQL: %s", rec.summary())
 			}
 			importSafetyAssertUnchanged(t, "local render fetchUsers storage fault", snapshotBefore, importSafetySnapshotNow(t, db))
 			registrationAssertGuardFree(t, "local render fetchUsers storage fault")
@@ -928,8 +972,8 @@ func TestCoreApplyRegistrationConfigReadFaultsBothBackends(t *testing.T) {
 			if hits.Load() == 0 {
 				t.Fatal("ConfigService.Save storage fault did not hit target")
 			}
-			if rec.afterErr != 0 {
-				t.Fatalf("ConfigService.Save storage fault issued SQL after fault: %s", rec.summary())
+			if rec.statements == 0 || rec.errorTraces == 0 || rec.unknown != 0 || rec.writesAfterErr != 0 || rec.afterErr != 0 {
+				t.Fatalf("ConfigService.Save storage fault missing positive SQL/error evidence or issued unexpected SQL: %s", rec.summary())
 			}
 			importSafetyAssertUnchanged(t, "ConfigService.Save storage fault", snapshotBefore, importSafetySnapshotNow(t, db))
 			registrationAssertGuardFree(t, "ConfigService.Save storage fault")
@@ -975,20 +1019,24 @@ func TestCoreApplyRegistrationFetchUsersContentAndStorageContrastBothBackends(t 
 			if install != nil {
 				remove, hits = install()
 			}
-			tx := db.Begin()
-			if tx.Error != nil {
-				remove()
-				t.Fatal(tx.Error)
-			}
 			rec := &registrationFaultSQLRecorder{}
 			prevLogger := db.Logger
 			db.Logger = rec
+			tx := db.Begin()
+			if tx.Error != nil {
+				db.Logger = prevLogger
+				remove()
+				t.Fatal(tx.Error)
+			}
 			handle, ce := clientRegisterCoreApplyTx(tx, CoreApplyRequest{InboundIDs: []uint{inbound.Id}, IdentityChanged: true})
 			remove()
-			db.Logger = prevLogger
 			rbErr := tx.Rollback().Error
+			db.Logger = prevLogger
 			if rbErr != nil {
 				t.Fatal(rbErr)
+			}
+			if rec.statements == 0 || rec.unknown != 0 || rec.writesAfterErr != 0 || rec.afterErr != 0 {
+				t.Fatalf("%s fetchUsers missing positive SQL evidence or observed later SQL: %s", name, rec.summary())
 			}
 			switch name {
 			case "valid":
@@ -998,9 +1046,15 @@ func TestCoreApplyRegistrationFetchUsersContentAndStorageContrastBothBackends(t 
 				if hits != nil && hits.Load() != 0 {
 					t.Fatalf("valid fetchUsers case hit fault")
 				}
+				if rec.errorTraces != 0 {
+					t.Fatalf("valid fetchUsers unexpected error trace: %s", rec.summary())
+				}
 			case "missing-mixed", "explicit-null":
 				if ce == nil || ce.Code != "CONFIG_INVALID" || strings.TrimSpace(ce.Message) != "the resulting configuration is invalid; no changes were committed" {
 					t.Fatalf("%s fetchUsers content rejection changed: %s", name, registrationErrSummary(ce))
+				}
+				if rec.writes != 0 || rec.errorTraces != 0 {
+					t.Fatalf("%s fetchUsers unexpected write/error trace: %s", name, rec.summary())
 				}
 			case "corrupt-json", "read-fault":
 				if ce == nil || ce.Code != "DB_ERROR" || strings.TrimSpace(ce.Message) != "database operation failed; no changes were committed" || strings.Contains(ce.Message, "INJECTED_DB_SENTINEL") {
@@ -1009,8 +1063,8 @@ func TestCoreApplyRegistrationFetchUsersContentAndStorageContrastBothBackends(t 
 				if hits != nil && hits.Load() == 0 {
 					t.Fatalf("%s fetchUsers fault did not hit", name)
 				}
-				if rec.writes != 0 || rec.afterErr != 0 {
-					t.Fatalf("%s fetchUsers issued unexpected SQL: %s", name, rec.summary())
+				if rec.writes != 0 || rec.errorTraces == 0 {
+					t.Fatalf("%s fetchUsers missing error trace evidence or writes: %s", name, rec.summary())
 				}
 			}
 			importSafetyAssertUnchanged(t, "fetchUsers contrast "+name, snapshotBefore, importSafetySnapshotNow(t, db))
@@ -1022,6 +1076,160 @@ func TestCoreApplyRegistrationFetchUsersContentAndStorageContrastBothBackends(t 
 		runCase("corrupt-json", `{not-json`, nil)
 		runCase("read-fault", `{"mixed":{"username":"reg-fault","password":"pw"}}`, func() (func(), *atomic.Int32) {
 			return registrationInstallRowFault(t, db, errors.New(registrationMasqueradeSentinel))
+		})
+	})
+}
+
+func registrationInstallPGKey5Fault(t *testing.T, db *gorm.DB, err error) (remove func(), key5Hits, otherRaw *atomic.Int32) {
+	t.Helper()
+	key5Hits = &atomic.Int32{}
+	otherRaw = &atomic.Int32{}
+	name := fmt.Sprintf("test:registration_pg_key5_fault_%d", time.Now().UnixNano())
+	const key5SQL = "SELECT pg_advisory_xact_lock(1414089025, 5)"
+	if regErr := db.Callback().Raw().Before("gorm:raw").Register(name, func(tx *gorm.DB) {
+		if tx.Statement == nil {
+			otherRaw.Add(1)
+			return
+		}
+		if strings.TrimSpace(tx.Statement.SQL.String()) == key5SQL {
+			key5Hits.Add(1)
+			_ = tx.AddError(err)
+			return
+		}
+		otherRaw.Add(1)
+	}); regErr != nil {
+		t.Fatalf("register pg key5 fault: %v", regErr)
+	}
+	removed := false
+	remove = func() {
+		if removed {
+			return
+		}
+		removed = true
+		_ = db.Callback().Raw().Remove(name)
+	}
+	t.Cleanup(remove)
+	return remove, key5Hits, otherRaw
+}
+
+func TestCoreApplyRegistrationPGStateLockFault(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		if os.Getenv("SUI_DB_TYPE") != "postgres" {
+			t.Skip("postgres advisory lock fault")
+		}
+		registrationSetLastUpdate(t)
+		db := clientPageSetup(t)
+		seedBatchFixtures(t, db)
+		var setting model.Setting
+		if err := db.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil || setting.Id == 0 {
+			t.Fatal("load fixture config failed")
+		}
+		payload := json.RawMessage(setting.Value)
+		sentinel := errors.New(registrationMasqueradeSentinel)
+		snapshotBefore := importSafetySnapshotNow(t, db)
+		remove, key5Hits, otherRaw := registrationInstallPGKey5Fault(t, db, sentinel)
+		rec := &registrationFaultSQLRecorder{}
+		prevLogger := db.Logger
+		db.Logger = rec
+		_, saveErr := (&ConfigService{}).Save("config", "edit", payload, "", "admin", "panel.example")
+		remove()
+		db.Logger = prevLogger
+		if key5Hits.Load() != 1 || otherRaw.Load() == 0 {
+			t.Fatalf("PG key5 fault hit=%d otherRaw=%d", key5Hits.Load(), otherRaw.Load())
+		}
+		if saveErr == nil || strings.TrimSpace(saveErr.Error()) != "core apply database operation failed" || strings.Contains(saveErr.Error(), "INJECTED_DB_SENTINEL") || strings.Contains(strings.ToLower(saveErr.Error()), "select") || strings.Contains(strings.ToLower(saveErr.Error()), "configuration rejected") || strings.Contains(strings.ToLower(saveErr.Error()), "database read failed") {
+			t.Fatalf("PG lock fault Save boundary failed: errorPresent=%t sentinel=%t readText=%t",
+				saveErr != nil, saveErr != nil && strings.Contains(saveErr.Error(), "INJECTED_DB_SENTINEL"), saveErr != nil && strings.Contains(strings.ToLower(saveErr.Error()), "database read failed"))
+		}
+		if !errors.Is(saveErr, sentinel) {
+			t.Fatal("PG lock fault lost original error chain")
+		}
+		if rec.statements == 0 || rec.errorTraces == 0 || rec.unknown != 0 || rec.writesAfterErr != 0 || rec.afterErr != 0 {
+			t.Fatalf("PG lock fault missing positive SQL/error evidence or later SQL: %s", rec.summary())
+		}
+		importSafetyAssertUnchanged(t, "PG lock fault Save", snapshotBefore, importSafetySnapshotNow(t, db))
+		registrationAssertGuardFree(t, "PG lock fault Save")
+	})
+}
+
+func TestCoreApplyRegistrationStateWriteOperationMessageBothBackends(t *testing.T) {
+	t.Run("save-state-create", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			registrationSetLastUpdate(t)
+			db := clientPageSetup(t)
+			seedBatchFixtures(t, db)
+			var setting model.Setting
+			if err := db.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil || setting.Id == 0 {
+				t.Fatal("load fixture config failed")
+			}
+			payload := json.RawMessage(setting.Value)
+			sentinel := errors.New(registrationMasqueradeSentinel)
+			snapshotBefore := importSafetySnapshotNow(t, db)
+			remove, hits := registrationInstallSettingsStateWriteFault(t, db, true, sentinel)
+			rec := &registrationFaultSQLRecorder{}
+			prevLogger := db.Logger
+			db.Logger = rec
+			_, saveErr := (&ConfigService{}).Save("config", "edit", payload, "", "admin", "panel.example")
+			remove()
+			db.Logger = prevLogger
+			if hits.Load() == 0 {
+				t.Fatal("state create fault did not hit")
+			}
+			if saveErr == nil || strings.TrimSpace(saveErr.Error()) != "core apply database operation failed" || strings.Contains(strings.ToLower(saveErr.Error()), "database read failed") || strings.Contains(saveErr.Error(), "INJECTED_DB_SENTINEL") {
+				t.Fatalf("state create Save boundary message wrong: errorPresent=%t readText=%t sentinel=%t",
+					saveErr != nil, saveErr != nil && strings.Contains(strings.ToLower(saveErr.Error()), "database read failed"), saveErr != nil && strings.Contains(saveErr.Error(), "INJECTED_DB_SENTINEL"))
+			}
+			if !errors.Is(saveErr, sentinel) {
+				t.Fatal("state create fault lost original error chain")
+			}
+			if rec.statements == 0 || rec.errorTraces == 0 || rec.unknown != 0 || rec.writesAfterErr != 0 {
+				t.Fatalf("state create fault missing positive SQL/error evidence or later write: %s", rec.summary())
+			}
+			importSafetyAssertUnchanged(t, "state create Save", snapshotBefore, importSafetySnapshotNow(t, db))
+			registrationAssertGuardFree(t, "state create Save")
+		})
+	})
+	t.Run("direct-state-update", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			registrationSetLastUpdate(t)
+			db := clientPageSetup(t)
+			if err := saveCoreApplyStateTx(db, coreApplyState{Version: 7, Applied: 7}); err != nil {
+				t.Fatal(err)
+			}
+			sentinel := errors.New(registrationMasqueradeSentinel)
+			snapshotBefore := importSafetySnapshotNow(t, db)
+			remove, hits := registrationInstallSettingsStateWriteFault(t, db, false, sentinel)
+			rec := &registrationFaultSQLRecorder{}
+			prevLogger := db.Logger
+			db.Logger = rec
+			tx := db.Begin()
+			if tx.Error != nil {
+				db.Logger = prevLogger
+				remove()
+				t.Fatal(tx.Error)
+			}
+			_, err := RegisterCoreApplyTx(tx, CoreApplyRequest{IdentityChanged: true})
+			remove()
+			rbErr := tx.Rollback().Error
+			db.Logger = prevLogger
+			if rbErr != nil {
+				t.Fatal(rbErr)
+			}
+			if hits.Load() == 0 {
+				t.Fatal("state update fault did not hit")
+			}
+			if err == nil || strings.TrimSpace(err.Error()) != "core apply database operation failed" || strings.Contains(strings.ToLower(err.Error()), "database read failed") || strings.Contains(err.Error(), "INJECTED_DB_SENTINEL") {
+				t.Fatalf("state update Register message wrong: errorPresent=%t readText=%t sentinel=%t",
+					err != nil, err != nil && strings.Contains(strings.ToLower(err.Error()), "database read failed"), err != nil && strings.Contains(err.Error(), "INJECTED_DB_SENTINEL"))
+			}
+			if !errors.Is(err, sentinel) {
+				t.Fatal("state update fault lost original error chain")
+			}
+			if rec.statements == 0 || rec.errorTraces == 0 || rec.unknown != 0 || rec.writesAfterErr != 0 {
+				t.Fatalf("state update fault missing positive SQL/error evidence or later write: %s", rec.summary())
+			}
+			importSafetyAssertUnchanged(t, "state update Register", snapshotBefore, importSafetySnapshotNow(t, db))
+			registrationAssertGuardFree(t, "state update Register")
 		})
 	})
 }
