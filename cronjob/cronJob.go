@@ -111,8 +111,15 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	if trafficAge > 0 {
 		addJob("@daily", NewDelStatsJob(trafficAge), "old stats cleanup")
 	}
-	// Start core if it is not running
-	addJob("@every 5s", NewCheckCoreJob(), "core watchdog")
+	// Start core if it is not running. The default path keeps the original
+	// 5s descriptor; the explicit injected stats path offsets the watchdog from
+	// the 10s stats tick so the watchdog's core start does not steal
+	// lifecycleMu on every stats tick.
+	if c.statsJobFactory != nil {
+		nextCron.Schedule(newTrafficCycleWatchdogSchedule(), NewCheckCoreJob())
+	} else {
+		addJob("@every 5s", NewCheckCoreJob(), "core watchdog")
+	}
 	// database WAL checkpoint
 	addJob("@every 10m", NewWALCheckpointJob(), "WAL checkpoint")
 	// Persistent scheduled .suibak backups; the job reads its saved settings

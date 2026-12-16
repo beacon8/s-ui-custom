@@ -737,3 +737,179 @@ func TestAppTrafficCycleRejectsWrongDatabaseBothBackends(t *testing.T) {
 		t.Logf("APP_CYCLE_WRONG_DB rejected=true old_core_untouched_for_cleanup=true")
 	})
 }
+
+func appTrafficOpenClient(t *testing.T, a *APP, name string) (model.Client, net.Conn) {
+	t.Helper()
+	db := database.GetDB()
+	row := model.Client{Name: name, Enable: true}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.ClientUsage{ClientId: row.Id}).Error; err != nil {
+		t.Fatal(err)
+	}
+	tracker := a.GetCore().GetInstance().SessionTracker()
+	conn := &appTrafficMemConn{remaining: 1 << 20}
+	metadata := adapter.InboundContext{
+		Inbound:       "app-tick-in",
+		User:          name,
+		RouteOutbound: "direct",
+		Source:        M.ParseSocksaddr("10.0.0.1:1234"),
+		Destination:   M.ParseSocksaddr("example.com:443"),
+	}
+	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(row.Id), Name: name})
+	return row, tracker.RoutedConnection(ctx, conn, metadata, nil, nil)
+}
+
+func appTrafficPump(t *testing.T, tracked net.Conn, up, down int) {
+	t.Helper()
+	readBuf := make([]byte, 64)
+	remaining := up
+	for remaining > 0 {
+		chunk := readBuf
+		if len(chunk) > remaining {
+			chunk = chunk[:remaining]
+		}
+		n, err := tracked.Read(chunk)
+		if err != nil || n <= 0 {
+			t.Fatalf("pump read n=%d err=%v", n, err)
+		}
+		remaining -= n
+	}
+	writeBuf := make([]byte, 64)
+	for i := range writeBuf {
+		writeBuf[i] = 'd'
+	}
+	remaining = down
+	for remaining > 0 {
+		chunk := writeBuf
+		if len(chunk) > remaining {
+			chunk = chunk[:remaining]
+		}
+		n, err := tracked.Write(chunk)
+		if err != nil || n != len(chunk) {
+			t.Fatalf("pump write n=%d err=%v", n, err)
+		}
+		remaining -= n
+	}
+}
+
+func TestAppTrafficCycleRealSchedulerTwoTicksBothBackends(t *testing.T) {
+	appTrafficForEachBackend(t, func(t *testing.T) {
+		webPort, subPort := appTrafficSeedSettings(t)
+		a := appTrafficInit(t)
+		acc, _ := appTrafficNewAccounting(t)
+		reporter := newAppTrafficReporter()
+		appTrafficInject(a, t, acc, reporter)
+		if err := a.Start(); err != nil {
+			t.Fatalf("injected APP.Start: %v", err)
+		}
+		appCronWaitHTTP(t, webPort, "/app/", "tick panel")
+		appCronWaitHTTP(t, subPort, "/sub/", "tick sub")
+		appTrafficEnableCore(t, a)
+		row, tracked := appTrafficOpenClient(t, a, "app-real-tick")
+		t.Cleanup(func() { _ = tracked.Close() })
+		cleanupDone := false
+		t.Cleanup(func() {
+			if cleanupDone {
+				return
+			}
+			ctx, cancel := appTrafficBoundedCtx(5)
+			_ = a.cronJob.StopAndWait(ctx)
+			_ = a.GetCore().Stop()
+			if a.subServer != nil {
+				_ = a.subServer.StopContext(ctx)
+			}
+			if a.webServer != nil {
+				_ = a.webServer.StopContext(ctx)
+			}
+			cancel()
+		})
+
+		// Real scheduler tick #1 (>=10s): initial traffic 3/4 settles once.
+		appTrafficPump(t, tracked, 3, 4)
+		first := appTrafficWaitSuccessReport(t, reporter, 16*time.Second)
+		if first.Err != nil || !first.Result.Succeeded {
+			t.Fatalf("real tick #1 report=%+v", first)
+		}
+		appTrafficRequireUsage(t, row.Id, 3, 4, "real tick #1")
+		appTrafficRequireHistory(t, row.Id, row.Name, 3, 4, "real tick #1")
+		if reporter.count() != 1 {
+			t.Fatalf("unexpected report count after tick #1 = %d", reporter.count())
+		}
+
+		// New traffic arrives after tick #1; real tick #2 must settle only once.
+		appTrafficPump(t, tracked, 2, 4)
+		second := appTrafficWaitSuccessReport(t, reporter, 16*time.Second)
+		if second.Err != nil || !second.Result.Succeeded {
+			t.Fatalf("real tick #2 report=%+v", second)
+		}
+		if second.Result.Sample.BatchID <= first.Result.Sample.BatchID {
+			t.Fatalf("real tick #2 batch did not advance: first=%+v second=%+v", first.Result.Sample, second.Result.Sample)
+		}
+		appTrafficRequireUsage(t, row.Id, 5, 8, "real tick #2")
+		appTrafficRequireHistory(t, row.Id, row.Name, 5, 8, "real tick #2")
+		if reporter.count() != 2 {
+			t.Fatalf("unexpected report count after tick #2 = %d", reporter.count())
+		}
+		if tracker := a.GetCore().GetInstance().SessionTracker(); tracker == nil || !tracker.TrafficBatchMode() {
+			t.Fatal("real ticks did not use persistent batch consumer")
+		}
+
+		// Stop scheduling converges; no further cycle report arrives.
+		stopCtx, stopCancel := appTrafficBoundedCtx(5)
+		if err := a.cronJob.StopAndWait(stopCtx); err != nil {
+			stopCancel()
+			t.Fatalf("real scheduler StopAndWait: %v", err)
+		}
+		stopCancel()
+		if reporter.count() != 2 {
+			t.Fatalf("stop scheduling report count=%d want 2", reporter.count())
+		}
+
+		// Old database generation is rejected before any seal/stop changes.
+		service.DatabaseSwitchFence.InvalidateGeneration()
+		oldCtx, oldCancel := appTrafficBoundedCtx(5)
+		oldErr := a.Stop(oldCtx)
+		oldCancel()
+		if oldErr == nil || !strings.Contains(oldErr.Error(), "stale") {
+			t.Fatalf("real tick old generation Stop err=%v want stale rejection", oldErr)
+		}
+		if !a.GetCore().IsRunning() {
+			t.Fatal("stale generation rejection stopped old core")
+		}
+
+		cleanupCtx, cleanupCancel := appTrafficBoundedCtx(5)
+		if err := a.GetCore().Stop(); err != nil {
+			t.Fatalf("cleanup direct Stop core: %v", err)
+		}
+		if a.subServer != nil {
+			_ = a.subServer.StopContext(cleanupCtx)
+		}
+		if a.webServer != nil {
+			_ = a.webServer.StopContext(cleanupCtx)
+		}
+		cleanupCancel()
+		_ = tracked.Close()
+		cleanupDone = true
+		t.Logf("APP_CYCLE_REAL_TIMER_TWO_TICKS tick1_batch=%d tick2_batch=%d usage=5/8 history=5/8 reports=2 stop_converged=true stale_gen_rejected=true",
+			first.Result.Sample.BatchID, second.Result.Sample.BatchID)
+	})
+}
+
+func appTrafficWaitSuccessReport(t *testing.T, reporter *appTrafficReporter, timeout time.Duration) service.TrafficCycleJobReport {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case rep := <-reporter.ch:
+			if rep.Err != nil || !rep.Result.Succeeded {
+				t.Fatalf("real scheduler tick failure visible: %+v", rep)
+			}
+			return rep
+		case <-deadline:
+			t.Fatalf("real scheduler timed out waiting for successful tick (reports=%d)", reporter.count())
+			return service.TrafficCycleJobReport{}
+		}
+	}
+}

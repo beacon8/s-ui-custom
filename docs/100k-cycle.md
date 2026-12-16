@@ -28,6 +28,7 @@
 - `app/traffic_cycle.go` 新增显式 `(*APP).InjectTrafficCycle(accounting, reporter)`：要求 APP 已 Init 且未启动/停止，绑定当前 `service.DatabaseSwitchFence` 代次与 `service.NewConfigTrafficCycleLifecycle(a.configService)`，用同一 `*service.TrafficAccounting`、`service.NewTrafficCycleJob`、`cronjob.NewCronJobWithStatsJobFactory` 和 `cronjob.NewTrafficCycleStatsJob` 替换待启动的 `a.cronJob`。默认 `NewApp`/`Init` 不调用此方法，`a.trafficCycle == nil`，cron 仍走原 SaveStats、全部启停行为不变；不得把未受保护恢复/原始导入暴露为可上线配置。
 - APP `start()` 在启动 listener/cron/core 前，仅在注入模式以非阻塞 `TryEnterNormalForGeneration` 取得原代次共享槽并复核 `CaptureGeneration`，把真实 `trafficAge > 0` 与 `statsBucketSeconds` 存入注入状态；槽覆盖本次 Start 并在返回/失败时释放，不等待切库。若切库独占、隔离或代次已变化，启动在 listener/core 前拒绝。
 - APP `Stop`/`RestartApp` 复用同一 `appBoundedStopContext` 预算并保持原顺序：先 `CronJob.StopAndWait` 收齐调度，再按同一 `stopCtx` 停 sub/web；之后注入模式才非阻塞取原代次共享槽、复核原 DB 代次、调用同一 lifecycle 的 `StopCoreAndSettle(stopCtx, accounting, opts)`，完成/失败均释放槽。正常 Stop 不持普通槽等待切库；切库进行中返回 busy 而不阻塞；代次陈旧或错 DB（lifecycle 目标绑定）拒绝且不结算。`Stopped=true` 的尾量结算失败/超时返回可重试错误（保持 `stopPending`、不设 sticky `coreStopErr`，重试经同一 pending 旧代不重复停核）；未确认停核/无 tracker/旧代错库保持 sticky，失败不写新代也不启动。`RestartApp` 在 Stop 失败时直接返回，不进入 start；成功后仍须通过上述 Start 代次/启动互斥复核。
+- 显式注入路径的 `CronJob.Start` 仍复用同一 stats job 位置与 `SkipIfStillRunning`，默认路径保持原 `@every 5s` 看门狗；仅在注入工厂非 nil 时用锚定首次 tick 的 2 秒偏移 5 秒看门狗 schedule（`cronjob/stats_job.go`），使每 5 秒看门狗不与每 10 秒 stats tick 同拍抢 `lifecycleMu`，避免看门狗 `StartCore` 造成连续 `lifecycle unproven` 饥饿。未放松生命周期/切库证明，未重试结算或吞错；真实 `@every 10s` 调度跨周期测试由 `TestAppTrafficCycleRealSchedulerTwoTicksBothBackends` 覆盖（真实 timer 两周期、新流量仅一次入账、停调度收敛、旧代拒绝）。
 - 后续受保护恢复回调接线（当前分支未接 web/api，不依赖未存在的 API）：恢复/导入请求已在 `DatabaseSwitchFence.TryEnterSwitch()` 独占内调用受保护回调时，不得再调用普通 `APP.Stop`（其会尝试重新取共享槽且停 web/sub 会等待当前 HTTP 请求自身退出）。应由持锁回调在同一已持有独占内、替换数据库前，用有界上下文仅调用 `CronJob.StopAndWait` 与同一注入 lifecycle 的 `StopCoreAndSettle` 结清旧核（不重抢切库/普通槽、不停 web/sub），成功后标记旧代已结清，再由现有重启/SIGHUP 路径启动新代；未经该受保护入口不得暴露恢复/导入配置。
 
 ## 生产接线点（尚未接线）
@@ -68,6 +69,7 @@
   - `TestAppTrafficCycleSettlementFailureRetryBothBackends`：真实停核后 spool 权限失败使 `StopCoreAndSettle` 返回可重试结算错误（非 sticky、`stopPending`、不启动新代）；恢复权限后 `RestartApp` 经同一 pending 结清并启动新代，不重复停核。
   - `TestAppTrafficCycleNoTrackerNotSettledStickyBothBackends`：maintenance=true 无 tracker 时 Stop 不判已结清，返回 sticky 错误，二次 Stop 保留同错不重复停核，RestartApp 被阻断。
   - `TestAppTrafficCycleRejectsStaleGenerationBothBackends` / `TestAppTrafficCycleRejectsWrongDatabaseBothBackends`：fence 代次失效与进程 DB 句柄换错库均被 Stop 拒绝并保持旧核由上层人工/后续流程处理，不启动新代。
+  - `TestAppTrafficCycleRealSchedulerTwoTicksBothBackends`：真实 `CronJob.Start` 壁钟调度跨两个 10 秒周期，首个周期入账 3/4 后追加新流量，第二周期只入账新增 2/4（总 5/8，历史同额，batch 递增），注入 reporter 两次成功且失败可见；`StopAndWait` 后调度收敛不再产生报告；随后 fence 代次失效被旧代拒绝且不停止旧核心。
 
 命令示例（本树 `tmp/` 日志；PG17 使用私有 socket 与 `listen_addresses=''`）：
 
