@@ -403,7 +403,7 @@ func validateClientOutboundAssignmentLocked(tx *gorm.DB, clientID uint, clientNa
 		}
 	}
 	for i, raw := range route.Rules {
-		action, tag, ok := database.RouteRuleSummary(raw)
+		action, tag, ok := routeRuleSummaryForConstraints(raw)
 		if !ok {
 			continue
 		}
@@ -1254,10 +1254,10 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 		}
 		if hasOldBinding {
 			oldRow, ok := lockedOutbounds[oldBinding]
-			if !ok || strings.TrimSpace(oldRow.Tag) == "" {
+			if !ok || oldRow.Tag == "" {
 				return nil, clientDBError("load bound outbound", fmt.Errorf("exclusive outbound %d does not exist", oldBinding))
 			}
-			beforeState.OutboundTag = strings.TrimSpace(oldRow.Tag)
+			beforeState.OutboundTag = oldRow.Tag
 		}
 		if outboundRebind {
 			if ce := validateClientOutboundAssignmentLocked(tx, id, candidate.Name, *newOutboundID, lockedOutbounds); ce != nil {

@@ -72,7 +72,7 @@ func parseStoredRouteValue(value string) (storedRouteDefinition, *storedRoutePar
 	if err := json.Unmarshal(rawRoute, &route); err != nil {
 		return out, &storedRouteParseError{Section: "route", Err: err}
 	}
-	out.Final = strings.TrimSpace(route.Final)
+	out.Final = route.Final
 	out.Rules = route.Rules
 	out.RawRoute = append(json.RawMessage(nil), rawRoute...)
 	return out, nil
@@ -133,11 +133,25 @@ func parseRouteRuleConstraints(rules []json.RawMessage) ([]routeRuleConstraint, 
 	return out, nil
 }
 
-// routeRuleSummaryForConstraints is swapped to exact outbound tag parsing by
-// the exact-tag fix; keeping one rule parser ensures both prospective and
-// stored-route validation share identical rule semantics.
+// routeRuleSummaryForConstraints parses one rule once. Action normalization
+// matches the existing route summary contract, while the outbound tag is kept
+// exactly as stored because the compiled sing-box config matches literal tag
+// strings without trimming whitespace.
 func routeRuleSummaryForConstraints(raw json.RawMessage) (action, outbound string, ok bool) {
-	return database.RouteRuleSummary(raw)
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil {
+		return "", "", false
+	}
+	if rawAction, exists := object["action"]; exists {
+		var value string
+		if json.Unmarshal(rawAction, &value) == nil {
+			action = strings.TrimSpace(value)
+		}
+	}
+	if rawOutbound, exists := object["outbound"]; exists {
+		_ = json.Unmarshal(rawOutbound, &outbound)
+	}
+	return action, outbound, true
 }
 
 type routeConstraintLookup struct {
@@ -512,6 +526,66 @@ func loadBindingRules(db *gorm.DB) ([]managedBindingRule, error) {
 	return rows, err
 }
 
+// exactManagedRulePair returns the single auth_user/outbound pair only when
+// the rule is exactly a generated managed rule signature using the literal
+// outbound tag (no whitespace trimming, unlike the legacy public helper).
+func exactManagedRulePair(raw json.RawMessage) (user, outbound string, ok bool) {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil {
+		return "", "", false
+	}
+	action := ""
+	if rawAction, exists := object["action"]; exists {
+		var value string
+		if json.Unmarshal(rawAction, &value) == nil {
+			action = strings.TrimSpace(value)
+		}
+	}
+	if action != "" && action != "route" {
+		return "", "", false
+	}
+	if rawType, exists := object["type"]; exists {
+		var ruleType string
+		if json.Unmarshal(rawType, &ruleType) == nil && ruleType == "logical" {
+			return "", "", false
+		}
+	}
+	if rawInvert, exists := object["invert"]; exists {
+		var invert bool
+		if json.Unmarshal(rawInvert, &invert) == nil && invert {
+			return "", "", false
+		}
+	}
+	for key := range object {
+		if key != "auth_user" && key != "action" && key != "outbound" {
+			return "", "", false
+		}
+	}
+	rawUsers, exists := object["auth_user"]
+	if !exists {
+		return "", "", false
+	}
+	var users []string
+	if json.Unmarshal(rawUsers, &users) != nil {
+		var single string
+		if json.Unmarshal(rawUsers, &single) != nil {
+			return "", "", false
+		}
+		users = []string{single}
+	}
+	if len(users) != 1 || users[0] == "" {
+		return "", "", false
+	}
+	rawOutbound, exists := object["outbound"]
+	if !exists {
+		return "", "", false
+	}
+	if json.Unmarshal(rawOutbound, &outbound) != nil || outbound == "" {
+		return "", "", false
+	}
+	return users[0], outbound, true
+}
+
 func bindingPairSet(rows []managedBindingRule) [][2]string {
 	pairs := make([][2]string, 0, len(rows))
 	for _, row := range rows {
@@ -547,7 +621,7 @@ func injectManagedRouteRules(db *gorm.DB, routeRaw json.RawMessage) (json.RawMes
 	}
 	filtered := make([]json.RawMessage, 0, len(rules))
 	for _, rule := range rules {
-		if user, tag, ok := database.ExactManagedRulePair(rule); ok && pairs[user+"\x00"+tag] {
+		if user, tag, ok := exactManagedRulePair(rule); ok && pairs[user+"\x00"+tag] {
 			continue
 		}
 		filtered = append(filtered, rule)
@@ -647,7 +721,7 @@ func stripManagedRouteRules(db *gorm.DB, data json.RawMessage) (json.RawMessage,
 	rulePairs := make([]parsedPair, len(rules))
 	hasManaged := false
 	for i, rule := range rules {
-		if user, tag, ok := database.ExactManagedRulePair(rule); ok {
+		if user, tag, ok := exactManagedRulePair(rule); ok {
 			key := user + "\x00" + tag
 			rulePairs[i] = parsedPair{key: key, ok: expected[key]}
 			if rulePairs[i].ok {
@@ -1287,7 +1361,7 @@ func ensureNoBoundImplicitDefault(db *gorm.DB, routeRaw json.RawMessage, outboun
 			return common.NewError("cannot read route: ", err.Error())
 		}
 	}
-	if strings.TrimSpace(route.Final) != "" || len(outboundsJSON) == 0 {
+	if route.Final != "" || len(outboundsJSON) == 0 {
 		return nil
 	}
 	var first struct {
