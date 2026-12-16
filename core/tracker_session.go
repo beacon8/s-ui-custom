@@ -2418,6 +2418,60 @@ func (t *SessionTracker) ClientSessionsStrict(clientID uint64, beforeID uint64, 
 	return page
 }
 
+// StrictClientSessionClose is the result of the instance-bound single
+// stable-id session close. Removed is separate from CloseErr: removal from the
+// tracker index happens under the lock, while the slow closer runs outside it.
+type StrictClientSessionClose struct {
+	Instance        string
+	InstanceMatched bool
+	Removed         bool
+	Ambiguous       bool
+	CloseErr        error
+}
+
+// CloseClientSessionStrict removes exactly one live session from the same
+// stable-client index, only when the bound tracker instance and client/session
+// ids still match. The index lookup and removal are one locked operation, so a
+// stale ref can never remove a replacement target; the slow closer runs after
+// unlocking.
+func (t *SessionTracker) CloseClientSessionStrict(clientID uint64, sessionID uint64, expectedInstance string, targetName string) StrictClientSessionClose {
+	out := StrictClientSessionClose{}
+	if clientID == 0 || sessionID == 0 {
+		return out
+	}
+	t.access.Lock()
+	out.Instance = t.instanceID
+	out.InstanceMatched = expectedInstance != "" && expectedInstance == t.instanceID
+	if !out.InstanceMatched {
+		t.access.Unlock()
+		return out
+	}
+	out.Ambiguous = t.hasUnmanagedSameNameActivityLocked(targetName)
+	if out.Ambiguous {
+		t.access.Unlock()
+		return out
+	}
+	var session *Session
+	if index := t.clientSessions[clientID]; index != nil {
+		session = index.live[sessionID]
+	}
+	if session == nil || session.ClientID != clientID {
+		t.access.Unlock()
+		return out
+	}
+	if !t.removeSessionLocked(session) {
+		t.access.Unlock()
+		return out
+	}
+	out.Removed = true
+	closer := session.closer
+	t.access.Unlock()
+	if closer != nil {
+		out.CloseErr = closer.Close()
+	}
+	return out
+}
+
 // ClientRuntimeSnapshot returns live connections, distinct client IPs with
 // details and cumulative traffic for a bounded batch of stable client ids. It
 // is read-only and never touches the batch accounting consumer. Requested
