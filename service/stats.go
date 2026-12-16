@@ -67,7 +67,19 @@ var (
 type StatsService struct {
 }
 
+// Legacy sampling is exclusive with global reset transactions. Resets share
+// the read side so the database still orders concurrent resets and replays.
+// Acquire this before any transaction and before statsMu.
+var legacyStatsSettlementMu sync.RWMutex
+
+func lockLegacyStatsReset() func() {
+	legacyStatsSettlementMu.RLock()
+	return sync.OnceFunc(legacyStatsSettlementMu.RUnlock)
+}
+
 func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error {
+	legacyStatsSettlementMu.Lock()
+	defer legacyStatsSettlementMu.Unlock()
 	if corePtr == nil || !corePtr.IsRunning() {
 		return nil
 	}

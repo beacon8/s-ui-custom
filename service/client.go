@@ -1390,11 +1390,13 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 // unique inbounds of re-enabled clients, whose users the caller updates in the
 // running core.
 func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
-	dt := time.Now().Unix()
 	db := database.GetDB()
 	if db == nil {
 		return nil, clientErr("DB_ERROR", "database is unavailable")
 	}
+	unlockSettlement := lockLegacyStatsReset()
+	defer unlockSettlement()
+	dt := time.Now().Unix()
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, clientDBError("reset all clients begin", tx.Error)
@@ -1413,7 +1415,15 @@ func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 	return inboundIDs, nil
 }
 
+// All callers take the legacy settlement read lock before opening tx. Check
+// pending only for an actual reset, after schedule and idempotency checks.
 func (s *ClientService) resetAllClientsTrafficTx(tx *gorm.DB, dt int64) ([]uint, bool, *ClientResourceError) {
+	statsMu.Lock()
+	hasPending := len(pendingStats) != 0 || len(pendingUsage) != 0
+	statsMu.Unlock()
+	if hasPending {
+		return nil, false, clientErr("DB_BUSY", "traffic settlement is pending; retry the reset after settlement succeeds")
+	}
 	lockedIDs, ce := loadClientCandidateIDs(tx, "1 = 1")
 	if ce != nil {
 		return nil, false, ce
@@ -1511,6 +1521,8 @@ func (s *ClientService) RunScheduledGlobalReset(now time.Time) (ScheduledGlobalR
 	if db == nil {
 		return ScheduledGlobalResetResult{}, clientErr("DB_ERROR", "database is unavailable")
 	}
+	unlockSettlement := lockLegacyStatsReset()
+	defer unlockSettlement()
 	tx := db.Begin()
 	if tx.Error != nil {
 		return ScheduledGlobalResetResult{}, clientDBError("scheduled global reset begin", tx.Error)
@@ -1579,6 +1591,7 @@ func (s *ClientService) RunScheduledGlobalReset(now time.Time) (ScheduledGlobalR
 	if auditNeeded {
 		atomic.StoreInt64(&LastUpdate, dt)
 	}
+	unlockSettlement()
 	result := ScheduledGlobalResetResult{
 		State: ScheduledGlobalResetReset, Spec: spec, NextReset: after,
 		InboundIDs: inboundIDs, CoreApply: coreHandle,
