@@ -344,17 +344,51 @@ func readClientStoredRoute(tx *gorm.DB) (clientStoredRoute, *ClientResourceError
 	return out, nil
 }
 
-// validateClientOutboundAssignment enforces exclusive managed-egress safety
-// before a binding is written: target must be a concrete non-builtin outbound,
-// not bound to another client, not a shared final/implicit default, and not
-// referenced by a manual route for this client or the target tag.
-func validateClientOutboundAssignment(tx *gorm.DB, clientID uint, clientName string, outboundID uint) *ClientResourceError {
-	var outbound model.Outbound
-	if err := tx.Select("id", "type", "tag", "options").Where("id = ?", outboundID).First(&outbound).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return clientFieldErr("OUTBOUND_NOT_FOUND", "outboundId", "outbound does not exist")
+// lockClientOutboundRowsTx locks the given outbound rows in stable ascending ID
+// order, globally deduplicated and chunked. PostgreSQL uses ORDER BY id ASC FOR
+// UPDATE; SQLite relies on its immediate-write transaction. This is the shared
+// coordination row lock for new API binding writes; validation must use these
+// freshly locked rows rather than pre-lock snapshots.
+func lockClientOutboundRowsTx(tx *gorm.DB, outboundIDs []uint) (map[uint]model.Outbound, *ClientResourceError) {
+	ids := normalizeUintList(outboundIDs)
+	byID := make(map[uint]model.Outbound, len(ids))
+	for start := 0; start < len(ids); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(ids) {
+			end = len(ids)
 		}
-		return clientDBError("outbound lookup", err)
+		chunk := ids[start:end]
+		q := tx.Model(&model.Outbound{}).Select("id", "type", "tag", "options").Where("id IN ?", chunk).Order("id ASC")
+		if tx.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var rows []model.Outbound
+		if err := q.Find(&rows).Error; err != nil {
+			return nil, clientDBError("outbound lock", err)
+		}
+		for _, row := range rows {
+			byID[row.Id] = row
+		}
+	}
+	return byID, nil
+}
+
+func validateClientOutboundAssignment(tx *gorm.DB, clientID uint, clientName string, outboundID uint) *ClientResourceError {
+	locked, ce := lockClientOutboundRowsTx(tx, []uint{outboundID})
+	if ce != nil {
+		return ce
+	}
+	return validateClientOutboundAssignmentLocked(tx, clientID, clientName, outboundID, locked)
+}
+
+// validateClientOutboundAssignmentLocked enforces exclusive managed-egress
+// safety before a binding is written: target must be a concrete non-builtin
+// outbound, not bound to another client, not a shared final/implicit default,
+// and not referenced by a manual route for this client or the target tag.
+func validateClientOutboundAssignmentLocked(tx *gorm.DB, clientID uint, clientName string, outboundID uint, locked map[uint]model.Outbound) *ClientResourceError {
+	outbound, ok := locked[outboundID]
+	if !ok {
+		return clientFieldErr("OUTBOUND_NOT_FOUND", "outboundId", "outbound does not exist")
 	}
 	switch strings.ToLower(strings.TrimSpace(outbound.Type)) {
 	case "direct", "block":
@@ -478,6 +512,15 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 	if clientSingleAfterNameCheckHook != nil {
 		clientSingleAfterNameCheckHook()
 	}
+	if outboundID != nil {
+		lockedOutbounds, ce := lockClientOutboundRowsTx(tx, []uint{*outboundID})
+		if ce != nil {
+			return nil, ce
+		}
+		if ce := validateClientOutboundAssignmentLocked(tx, 0, client.Name, *outboundID, lockedOutbounds); ce != nil {
+			return nil, ce
+		}
+	}
 	client.Inbounds = json.RawMessage(`[]`)
 	if err := tx.Omit("inbounds", "up", "down", "total_up", "total_down", "online_at").Create(&client).Error; err != nil {
 		return nil, clientDBError("create client", err)
@@ -492,9 +535,6 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 		return nil, clientDBError("create usage", err)
 	}
 	if outboundID != nil {
-		if ce := validateClientOutboundAssignment(tx, client.Id, client.Name, *outboundID); ce != nil {
-			return nil, ce
-		}
 		if ce := writeClientOutboundBinding(tx, client.Id, *outboundID); ce != nil {
 			return nil, ce
 		}
@@ -898,6 +938,19 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 	if clientSingleAfterLoadHook != nil {
 		clientSingleAfterLoadHook()
 	}
+	updates := map[string]any{}
+	changes := map[string]any{}
+	var newInbounds []uint
+	hasNewInbounds := false
+	var newOutboundID *uint
+	if rawVal, ok := fields["outboundId"]; ok {
+		oid, e := parseClientUintField("outboundId", rawVal)
+		if e != nil {
+			return nil, e
+		}
+		newOutboundID = &oid
+	}
+	outboundRebind := newOutboundID != nil && (!hasOldBinding || oldBinding != *newOutboundID)
 	beforeState := &clientCoreState{
 		ID: client.Id, Name: client.Name, Enable: client.Enable, UUID: client.UUID, Config: string(client.Config),
 		MaxConns: client.MaxConns, IPLimit: client.IPLimit, UpMbps: client.UpMbps, DownMbps: client.DownMbps,
@@ -905,19 +958,13 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 		Inbounds: append([]uint{}, oldInbounds...),
 		Bound:    hasOldBinding, OutboundID: oldBinding,
 	}
-	if hasOldBinding {
+	if hasOldBinding && !outboundRebind {
 		tag, tagErr := clientLoadOutboundTagTx(tx, oldBinding)
 		if tagErr != nil {
 			return nil, clientDBError("load bound outbound", tagErr)
 		}
 		beforeState.OutboundTag = tag
 	}
-
-	updates := map[string]any{}
-	changes := map[string]any{}
-	var newInbounds []uint
-	hasNewInbounds := false
-	var newOutboundID *uint
 
 	// First validate and apply non-relational scalar fields into a copy.
 	candidate := client
@@ -1202,18 +1249,26 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 			changes["inbounds"] = ids
 		}
 	}
-	if rawVal, ok := fields["outboundId"]; ok {
-		oid, e := parseClientUintField("outboundId", rawVal)
-		if e != nil {
-			return nil, e
+	if outboundRebind {
+		lockIDs := []uint{*newOutboundID}
+		if hasOldBinding {
+			lockIDs = append(lockIDs, oldBinding)
 		}
-		newOutboundID = &oid
-		if !hasOldBinding || oldBinding != oid {
-			if ce := validateClientOutboundAssignment(tx, id, candidate.Name, oid); ce != nil {
-				return nil, ce
+		lockedOutbounds, ce := lockClientOutboundRowsTx(tx, lockIDs)
+		if ce != nil {
+			return nil, ce
+		}
+		if hasOldBinding {
+			oldRow, ok := lockedOutbounds[oldBinding]
+			if !ok || strings.TrimSpace(oldRow.Tag) == "" {
+				return nil, clientDBError("load bound outbound", fmt.Errorf("exclusive outbound %d does not exist", oldBinding))
 			}
-			changes["outboundId"] = oid
+			beforeState.OutboundTag = strings.TrimSpace(oldRow.Tag)
 		}
+		if ce := validateClientOutboundAssignmentLocked(tx, id, candidate.Name, *newOutboundID, lockedOutbounds); ce != nil {
+			return nil, ce
+		}
+		changes["outboundId"] = *newOutboundID
 	}
 	if len(changes) == 0 && len(updates) == 0 &&
 		(!hasNewInbounds || equalUintSlices(newInbounds, oldInbounds)) &&
@@ -1500,10 +1555,10 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	}()
 	// Replay/conflict is checked before client existence or parameter parsing
 	// of mutable state so a committed result survives later deletion/expiry.
-	if row, err := findClientIdempotency(tx, actorID, key); err != nil {
-		return nil, clientDBError("action idempotency", err)
-	} else if row != nil {
-		return clientReplayActionResult(row, hash)
+	if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
+		return nil, replayErr
+	} else if found {
+		return clientDecodeActionResult(stored)
 	}
 	if action == "kickSessions" || action == "closeSession" {
 		if action == "closeSession" {
@@ -1537,10 +1592,10 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// Recheck after waiting/failing the row lock so a concurrent same-key
 			// result (including one whose target was later deleted) replays.
-			if row, findErr := findClientIdempotency(tx, actorID, key); findErr != nil {
-				return nil, clientDBError("action idempotency", findErr)
-			} else if row != nil {
-				return clientReplayActionResult(row, hash)
+			if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
+				return nil, replayErr
+			} else if found {
+				return clientDecodeActionResult(stored)
 			}
 			return nil, clientErr("CLIENT_NOT_FOUND", "client does not exist")
 		}
@@ -1549,10 +1604,10 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	client := *clientPtr
 	// Recheck after acquiring the target row lock: another same-key action may
 	// have committed while this transaction waited on the row lock.
-	if row, err := findClientIdempotency(tx, actorID, key); err != nil {
-		return nil, clientDBError("action idempotency", err)
-	} else if row != nil {
-		return clientReplayActionResult(row, hash)
+	if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
+		return nil, replayErr
+	} else if found {
+		return clientDecodeActionResult(stored)
 	}
 	changes := map[string]any{}
 	apply := ClientApply{State: "notRequired"}
@@ -1614,11 +1669,10 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 		result.Apply = ClientApply{State: "pending", Version: strconv.FormatUint(predictedVersion, 10)}
 	}
 	if err := insertClientIdempotency(tx, actorID, key, hash, "action", result); err != nil {
-		settled = true
-		if rbErr := tx.Rollback().Error; rbErr != nil {
-			return nil, clientDBError("action idempotency rollback", err)
+		if rbErr := clientRollbackTxOnce(tx, &settled); rbErr != nil {
+			return nil, clientDBError("action idempotency rollback", errors.Join(err, rbErr))
 		}
-		replay, found, replayErr := clientLookupActionReplay(db, actorID, key, hash)
+		replay, found, replayErr := clientLookupActionResult(db, actorID, key, hash)
 		if found {
 			if replayErr != nil {
 				return nil, replayErr
@@ -1642,7 +1696,7 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	if uncertain {
 		// Only a verifiable committed idempotency result confirms this outcome;
 		// otherwise keep COMMIT_UNCERTAIN and do not publish or write again.
-		if replay, found, replayErr := clientLookupActionReplay(db, actorID, key, hash); found && replayErr == nil {
+		if replay, found, replayErr := clientLookupActionResult(db, actorID, key, hash); found && replayErr == nil {
 			return replay, nil
 		}
 		return nil, commitCe

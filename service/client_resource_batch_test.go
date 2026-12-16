@@ -144,9 +144,20 @@ func TestClientSelectionBatchPatchRenewResetDeleteAndIdempotency(t *testing.T) {
 		}
 
 		// addInbounds is idempotent for already-associated ids; remove preserves order.
+		noopStateBefore, err := loadCoreApplyStateTx(db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
 		noopAdd, ce := svc.ClientBatch(json.RawMessage(fmt.Sprintf(`{"target":{"ids":[%d]},"action":"patch","params":{"addInbounds":[%d]}}`, c1.Id, in2.Id)), "admin", "batch-add-noop")
-		if ce != nil || noopAdd.Changed != 0 || noopAdd.Apply.State != "pending" {
+		if ce != nil || noopAdd.Changed != 0 || noopAdd.Apply.State != "notRequired" || noopAdd.Apply.Version != "" {
 			t.Fatalf("noop add = %+v %+v", noopAdd, ce)
+		}
+		noopStateAfter, err := loadCoreApplyStateTx(db, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if noopStateAfter.Version != noopStateBefore.Version || noopStateAfter.Applied != noopStateBefore.Applied || len(noopStateAfter.Pending) != len(noopStateBefore.Pending) {
+			t.Fatalf("noop add changed core apply state: before=%+v after=%+v", noopStateBefore, noopStateAfter)
 		}
 		remRes, ce := svc.ClientBatch(json.RawMessage(fmt.Sprintf(`{"target":{"ids":[%d]},"action":"patch","params":{"removeInbounds":[%d]}}`, c1.Id, in1.Id)), "admin", "batch-remove-1")
 		if ce != nil || remRes.Changed != 1 {
