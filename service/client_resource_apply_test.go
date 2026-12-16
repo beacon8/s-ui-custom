@@ -1272,6 +1272,125 @@ func TestClientResourceApplyDeleteLegacyRouteCleanupGuard(t *testing.T) {
 	})
 }
 
+func TestClientResourceApplyDeleteBindingKeepsReferencedOutbound(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		v7ClearLeakedStartCooldown(t)
+		db, inbound, _ := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
+		svc := &ClientResourceService{}
+		originalLU := atomic.LoadInt64(&LastUpdate)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, originalLU) })
+		const uuidBound = "a7000001-0001-4001-8001-000000000001"
+		outboundID := clientApplyCreateOutbound(t, "keep-bound-out", 1, "u", "p")
+		if err := (&ConfigService{}).StopCore(); err != nil {
+			t.Fatalf("stop before bound fixture create: %v", err)
+		}
+		bound := clientApplyCreateVLESS(t, svc, "bound-keep-out", uuidBound, []uint{inbound.Id}, map[string]any{"outboundId": outboundID})
+		boundVer := clientApplyVersionString(t, bound.Apply, "pending")
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("start bound fixture: %v", err)
+		}
+		clientApplyExpectIdleApplied(t, db, boundVer)
+
+		// Make the stored base config reference the bound outbound as route.final
+		// (legacy/manual snapshot fixture): deleting the binding must still be
+		// recognized as a route change and guarded even though cleanup keeps the
+		// outbound row.
+		var setting model.Setting
+		if err := db.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(setting.Value), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		route, _ := cfg["route"].(map[string]any)
+		if route == nil {
+			route = map[string]any{}
+		}
+		route["final"] = "keep-bound-out"
+		cfg["route"] = route
+		encoded, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", string(encoded)).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		boxBefore := corePtr.GetInstance()
+		stateBefore, _ := clientApplyStateParts(t, db)
+		auditDeleteBefore := clientApplyAuditCount(t, db, "delete", "bound-keep-out")
+		identityBefore := v7IdentitySnapshot()
+		atomic.StoreInt64(&LastUpdate, 100)
+		if res, ce := svc.DeleteClient(bound.ID, "admin"); res != nil || ce == nil || ce.Code != "DEPENDENCY_UNAVAILABLE" {
+			t.Fatalf("running delete bound kept outbound = res:%+v ce:%+v", res, ce)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.Client{}).Where("id = ?", bound.ID), "client after rejected kept-outbound delete"); n != 1 {
+			t.Fatalf("rejected kept-outbound delete client rows = %d", n)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.ClientEgressBinding{}).Where("client_id = ? AND outbound_id = ?", bound.ID, outboundID), "binding after rejected kept-outbound delete"); n != 1 {
+			t.Fatalf("rejected kept-outbound delete binding rows = %d", n)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.Outbound{}).Where("id = ?", outboundID), "outbound after rejected kept-outbound delete"); n != 1 {
+			t.Fatalf("rejected kept-outbound delete outbound rows = %d", n)
+		}
+		if !strings.Contains(clientApplyStoredRoute(t, db), "keep-bound-out") {
+			t.Fatal("rejected kept-outbound delete removed stored route.final reference")
+		}
+		stateAfter, _ := clientApplyStateParts(t, db)
+		if stateAfter.Version != stateBefore.Version || len(stateAfter.Pending) != 0 ||
+			atomic.LoadInt64(&LastUpdate) != 100 ||
+			clientApplyAuditCount(t, db, "delete", "bound-keep-out") != auditDeleteBefore ||
+			fmt.Sprint(v7IdentitySnapshot()) != fmt.Sprint(identityBefore) ||
+			corePtr.GetInstance() != boxBefore {
+			t.Fatal("rejected kept-outbound delete changed state/LastUpdate/audit/identity/core")
+		}
+
+		if err := (&ConfigService{}).StopCore(); err != nil {
+			t.Fatalf("stop before kept-outbound delete: %v", err)
+		}
+		atomic.StoreInt64(&LastUpdate, 100)
+		delRes, ce := svc.DeleteClient(bound.ID, "admin")
+		if ce != nil {
+			t.Fatalf("stopped delete bound kept outbound: %+v", ce)
+		}
+		delVer := clientApplyVersionString(t, delRes.Apply, "pending")
+		stateDel, _ := clientApplyStateParts(t, db)
+		if len(stateDel.Pending) != 1 || stateDel.Pending[0].Version != delVer || !stateDel.Pending[0].Req.ReloadConfig {
+			t.Fatalf("stopped kept-outbound delete pending = %+v", stateDel.Pending)
+		}
+		if got := atomic.LoadInt64(&LastUpdate); got <= 100 {
+			t.Fatalf("LastUpdate after stopped kept-outbound delete = %d", got)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.Client{}).Where("id = ?", bound.ID), "client after stopped kept-outbound delete"); n != 0 {
+			t.Fatalf("stopped kept-outbound delete left client rows = %d", n)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.ClientEgressBinding{}).Where("client_id = ?", bound.ID), "binding after stopped kept-outbound delete"); n != 0 {
+			t.Fatalf("stopped kept-outbound delete left binding rows = %d", n)
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.Outbound{}).Where("id = ?", outboundID), "kept outbound rows after delete"); n != 1 {
+			t.Fatalf("kept outbound rows = %d, want 1", n)
+		}
+		if !strings.Contains(clientApplyStoredRoute(t, db), "keep-bound-out") {
+			t.Fatal("kept-outbound delete lost stored route.final reference")
+		}
+		if clientApplyAuditCount(t, db, "delete", "bound-keep-out") != auditDeleteBefore+1 {
+			t.Fatal("stopped kept-outbound delete audit missing")
+		}
+		if err := (&ConfigService{}).StartCore(); err != nil {
+			t.Fatalf("start after kept-outbound delete: %v", err)
+		}
+		clientApplyExpectIdleApplied(t, db, delVer)
+		clientApplyExpectResultState(t, delVer, "applied")
+		if _, ok := corePtr.ClientIdentities()["bound-keep-out"]; ok {
+			t.Fatalf("kept-outbound deleted identity survived restart: %+v", corePtr.ClientIdentities())
+		}
+		if n := clientApplyTableCount(t, db.Model(&model.Outbound{}).Where("id = ?", outboundID), "kept outbound after restart"); n != 1 {
+			t.Fatalf("kept outbound after restart rows = %d", n)
+		}
+	})
+}
+
 func TestClientResourceApplyPostCommitFailureRetry(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		v7ClearLeakedStartCooldown(t)

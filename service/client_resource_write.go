@@ -1328,20 +1328,15 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 		return nil, clientDBError("delete load", err)
 	}
 	client := *clientPtr
-	beforeRoute, err := loadClientDeleteRouteSnapshotTx(tx, id)
-	if err != nil {
-		return nil, clientDBError("load client delete route state", err)
-	}
 	inboundIDs, changed, err := (&ClientService{}).DeleteClients(tx, []uint{id})
 	if err != nil {
 		return nil, clientDBError("delete client", err)
 	}
-	afterRoute, err := loadClientDeleteRouteSnapshotTx(tx, id)
-	if err != nil {
-		return nil, clientDBError("load client post-delete route state", err)
-	}
-	actualRouteChanged := clientDeleteRouteChanged(beforeRoute, afterRoute)
-	routeChanged := actualRouteChanged || changed
+	// DeleteClients reports any removed legacy generated route/outbound change
+	// and any removed exclusive binding (cleanupDeletedClientOutbounds returns
+	// true whenever bindings were removed, even if the outbound row is kept).
+	// Reuse that transaction-derived result instead of extra global scans.
+	routeChanged := changed
 	if routeChanged {
 		guard, guardErr := clientTryAcquireRouteWriteGuard()
 		if guard != nil {

@@ -1,7 +1,6 @@
 package service
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"strconv"
 	"strings"
@@ -159,40 +158,6 @@ func clientCoreRequestForDelete(inboundIDs []uint, routeChanged bool) CoreApplyR
 		req.ReloadConfig = true
 	}
 	return req
-}
-
-// clientDeleteRouteSnapshot compares actual route/outbound state inside the
-// delete transaction. Binding removal changes the generated managed route even
-// when the outbound row is kept; stored config/outbound changes cover legacy
-// generated route cleanup as well.
-type clientDeleteRouteSnapshot struct {
-	Bound         bool
-	ConfigHash    [32]byte
-	OutboundCount int64
-}
-
-func loadClientDeleteRouteSnapshotTx(tx *gorm.DB, clientID uint) (clientDeleteRouteSnapshot, error) {
-	var snap clientDeleteRouteSnapshot
-	var bindings []model.ClientEgressBinding
-	if err := tx.Where("client_id = ?", clientID).Limit(1).Find(&bindings).Error; err != nil {
-		return snap, err
-	}
-	snap.Bound = len(bindings) > 0
-	var setting model.Setting
-	if err := tx.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil {
-		return snap, err
-	}
-	snap.ConfigHash = sha256.Sum256([]byte(setting.Value))
-	if err := tx.Model(&model.Outbound{}).Count(&snap.OutboundCount).Error; err != nil {
-		return snap, err
-	}
-	return snap, nil
-}
-
-func clientDeleteRouteChanged(before, after clientDeleteRouteSnapshot) bool {
-	return before.Bound != after.Bound ||
-		before.ConfigHash != after.ConfigHash ||
-		before.OutboundCount != after.OutboundCount
 }
 
 // clientRouteWriteGuard holds lifecycleMu only for a write that actually
