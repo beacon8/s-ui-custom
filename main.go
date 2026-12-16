@@ -67,14 +67,14 @@ func runApp() {
 			err := application.RestartApp(ctx)
 			cancel()
 			if err != nil {
-				log.Printf("restart failed: %v; runtime retained for next signal retry", err)
+				log.Printf("restart failed: %v; runtime lock retained", err)
 			}
 		default:
 			ctx, cancel := context.WithTimeout(context.Background(), runtimeLifecycleWaitBudget)
 			err := application.Stop(ctx)
 			cancel()
 			if err != nil {
-				log.Printf("stop failed: %v; runtime retained for next signal retry", err)
+				log.Printf("stop failed: %v; runtime lock retained", err)
 				continue
 			}
 			return
