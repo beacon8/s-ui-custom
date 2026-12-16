@@ -282,7 +282,7 @@ export interface ClientTarget {
 
 export interface ClientBatchRequest {
   target?: ClientTarget
-  action: 'patch' | 'renew' | 'resetUsage' | 'delete' | 'create'
+  action: 'patch' | 'renew' | 'resetUsage' | 'delete' | 'create' | 'rebindOutbounds'
   params: Record<string, unknown>
 }
 

@@ -34,6 +34,18 @@
             </a-form-item>
           </a-col>
         </a-row>
+        <ClientRebind
+          v-if="actionMode === 'rebind_outbounds'"
+          :model-value="rebindText"
+          :parse-error="rebindParseMessage"
+          :target-error="rebindTargetMessage"
+          :precheck="rebindPrecheck"
+          :error="rebindError"
+          :apply-state="rebindApplyState"
+          :loading="rebindLoading"
+          :done="done"
+          @update:model-value="onRebindTextInput"
+        />
         <a-row
           v-if="actionMode === 'change_limits' || actionMode === 'renew'"
           :gutter="[12, 12]"
@@ -421,7 +433,17 @@
         {{ $t('actions.close') }}
       </a-button>
       <a-button
-        v-if="!done"
+        v-if="!done && actionMode === 'rebind_outbounds'"
+        type="primary"
+        :danger="!!rebindPrecheck"
+        :loading="rebindLoading"
+        :disabled="rebindPrimaryDisabled"
+        @click="onRebindPrimary"
+      >
+        {{ rebindPrimaryLabel }}
+      </a-button>
+      <a-button
+        v-else-if="!done"
         type="primary"
         :loading="loading"
         :disabled="loading || !canSave"
@@ -437,15 +459,21 @@
 <script lang="ts">
 import { i18n } from '@/locales'
 import { push } from 'notivue'
-import clientApi, { IdempotencyGuard, buildClientFilter, clientError, isSelectionUnavailable, isUnknownOutcome, stableStringify } from '@/clients/api'
+import clientApi, { IdempotencyGuard, buildClientFilter, clientError, isSelectionUnavailable, isUnknownOutcome, newIdempotencyKey, stableStringify } from '@/clients/api'
 import { useRemoteOptions } from '@/clients/useRemoteOptions'
-import type { ClientFilter, ClientSelection } from '@/types/clients'
+import { buildRebindRequest, isValidRebindCommitResult, isValidRebindDryRunResult, parseRebindPairs, validateRebindMapping } from '@/clients/rebind'
+import type { RebindDryRunResult, RebindPair, RebindParseResult, RebindTargetValidation } from '@/clients/rebind'
+import type { ClientFilter, ClientSelection, ClientTarget } from '@/types/clients'
+import ClientRebind from './ClientRebind.vue'
 
 // Mirrors the single-client rate limit and validation in Client.vue.
 const RATE_MAX = 17179
 const DYNAMIC_SECONDS_MAX = 2592000
 
 export default {
+  components: {
+    ClientRebind,
+  },
   props: {
     visible: { type: Boolean, required: true },
     selectedIds: { type: Array as () => number[], default: () => [] },
@@ -467,6 +495,7 @@ export default {
         { title: i18n.global.t('bulk.addInbounds'), value: 'add_inbounds' },
         { title: i18n.global.t('bulk.removeInbounds'), value: 'remove_inbounds' },
         { title: i18n.global.t('actions.delbulk'), value: 'delete_bulk' },
+        { title: i18n.global.t('rebind.mode'), value: 'rebind_outbounds' },
       ],
       enableModes: [
         { title: i18n.global.t('bulk.keepState'), value: 'keep' },
@@ -521,6 +550,22 @@ export default {
       errorMessage: '',
       applyState: '',
       done: false,
+      rebindText: '',
+      rebindPrecheck: null as RebindDryRunResult | null,
+      rebindPrecheckFingerprint: '',
+      rebindPrecheckKey: '',
+      rebindConfirmKey: '',
+      rebindPendingConfirm: null as null | {
+        key: string
+        fingerprint: string
+        selectionId: string
+        excludeIds: number[]
+      },
+      rebindError: '',
+      rebindApplyState: '',
+      rebindLoading: false,
+      rebindSeq: 0,
+      rebindPrecheckGuard: new IdempotencyGuard(),
       searchTimer: null as ReturnType<typeof setTimeout> | null,
     }
   },
@@ -661,6 +706,43 @@ export default {
       if (this.actionMode === 'reset_usage' || this.actionMode === 'delete_bulk') return true
       return this.editData.inboundTags.length > 0
     },
+    rebindParsed(): RebindParseResult {
+      return parseRebindPairs(this.rebindText)
+    },
+    rebindParseMessage(): string {
+      if (!String(this.rebindText ?? '').trim()) return ''
+      const parsed = this.rebindParsed
+      return parsed.ok ? '' : this.rebindParseErrorText(parsed)
+    },
+    rebindTargetMessage(): string {
+      const parsed = this.rebindParsed
+      if (!parsed.ok) return ''
+      if (this.targetMode === 'groups' && !this.activeSnapshot) {
+        return this.selectedGroups.length ? '' : this.$t('rebind.errors.noTarget')
+      }
+      const resolved = this.resolveTarget()
+      if (!resolved) return this.$t('rebind.errors.noTarget')
+      if (resolved.snapshot && this.isSnapshotExpired(resolved.snapshot)) {
+        return this.$t('rebind.errors.selectionExpired')
+      }
+      return this.rebindMappingIssue(parsed.pairs, resolved)
+    },
+    rebindPrecheckReady(): boolean {
+      return !this.rebindLoading && !this.done && this.rebindParsed.ok && this.rebindTargetMessage === ''
+    },
+    rebindPrimaryDisabled(): boolean {
+      if (this.rebindLoading || this.done) return true
+      if (this.rebindPrecheck) return false
+      return !this.rebindPrecheckReady
+    },
+    rebindPrimaryLabel(): string {
+      if (this.rebindPrecheck) {
+        return this.rebindPendingConfirm
+          ? this.$t('rebind.retryConfirmButton')
+          : this.$t('rebind.confirmButton')
+      }
+      return this.$t('rebind.precheckButton')
+    },
     hasLimitInput(): boolean {
       return [this.editData.maxConns, this.editData.ipLimit, this.editData.upMbps, this.editData.downMbps]
         .some(v => v !== null && v !== undefined)
@@ -677,6 +759,17 @@ export default {
         this.applyState = ''
         this.done = false
         this.idemGuard.reset()
+        this.rebindSeq++
+        this.rebindText = ''
+        this.rebindPrecheck = null
+        this.rebindPrecheckFingerprint = ''
+        this.rebindPrecheckKey = ''
+        this.rebindConfirmKey = ''
+        this.rebindPendingConfirm = null
+        this.rebindError = ''
+        this.rebindApplyState = ''
+        this.rebindLoading = false
+        this.rebindPrecheckGuard.reset()
         this.localSnapshot = null
         this.localSnapshotMode = ''
         this.localSnapshotGroupsKey = ''
@@ -720,7 +813,13 @@ export default {
         this.closedByUser = true
         this.snapshotSeq++
         this.snapshotLoading = false
+        this.rebindSeq++
+        this.rebindLoading = false
+        this.rebindPrecheckGuard.reset()
       }
+    },
+    rebindText() {
+      this.invalidateRebind()
     },
   },
   methods: {
@@ -733,6 +832,298 @@ export default {
       if (!snapshot || !replay) return false
       if (replay.selectionId !== snapshot.selectionId) return false
       return JSON.stringify(replay.excludeIds ?? []) === JSON.stringify(this.excludeIdsLocal ?? [])
+    },
+    onRebindTextInput(value: string) {
+      this.rebindText = value
+      this.invalidateRebind()
+    },
+    invalidateRebind() {
+      this.rebindSeq++
+      this.rebindLoading = false
+      this.rebindPrecheck = null
+      this.rebindPrecheckFingerprint = ''
+      this.rebindPrecheckKey = ''
+      this.rebindConfirmKey = ''
+      this.rebindPendingConfirm = null
+      this.rebindError = ''
+      this.rebindApplyState = ''
+      this.done = false
+      this.rebindPrecheckGuard.reset()
+    },
+    rebindParseErrorText(result: Extract<RebindParseResult, { ok: false }>): string {
+      switch (result.code) {
+        case 'empty':
+          return this.$t('rebind.errors.empty')
+        case 'columns':
+          return this.$t('rebind.errors.columns', { line: result.line })
+        case 'clientId':
+          return this.$t('rebind.errors.clientId', { line: result.line })
+        case 'expected':
+          return this.$t('rebind.errors.expected', { line: result.line })
+        case 'outbound':
+          return this.$t('rebind.errors.outbound', { line: result.line })
+        case 'duplicateClient':
+          return this.$t('rebind.errors.duplicateClient', { line: result.line, id: result.id })
+        case 'duplicateOutbound':
+          return this.$t('rebind.errors.duplicateOutbound', { line: result.line, id: result.id })
+        default:
+          return this.$t('rebind.errors.precheckFailed')
+      }
+    },
+    rebindTargetErrorText(result: Extract<RebindTargetValidation, { ok: false }>): string {
+      switch (result.code) {
+        case 'noTarget':
+          return this.$t('rebind.errors.noTarget')
+        case 'targetCountMismatch':
+          return this.$t('rebind.errors.targetCountMismatch', { pairs: result.pairs, target: result.target })
+        case 'targetIdsMismatch':
+          return this.$t('rebind.errors.targetIdsMismatch')
+        default:
+          return this.$t('rebind.errors.precheckFailed')
+      }
+    },
+    rebindMappingIssue(pairs: RebindPair[], resolved: { target: Record<string, unknown>, snapshot?: ClientSelection }): string {
+      const explicitIds = Array.isArray(resolved.target.ids)
+        ? (resolved.target.ids as unknown[]).map(Number).filter(id => Number.isSafeInteger(id) && id > 0)
+        : []
+      const validation = validateRebindMapping(pairs, {
+        mode: resolved.snapshot ? 'snapshot' : this.targetMode,
+        explicitIds,
+        targetCount: resolved.snapshot ? this.targetCount : explicitIds.length,
+      })
+      return validation.ok ? '' : this.rebindTargetErrorText(validation)
+    },
+    async onRebindPrimary() {
+      if (this.rebindLoading || this.done) return
+      if (this.rebindPrecheck) {
+        await this.confirmRebind()
+        return
+      }
+      await this.precheckRebind()
+    },
+    async precheckRebind() {
+      if (this.rebindLoading || this.done) return
+      if (this.targetMode === 'groups' && !this.activeSnapshot) {
+        if (!this.selectedGroups.length) {
+          this.rebindError = this.$t('rebind.errors.noTarget')
+          return
+        }
+        this.rebindLoading = true
+        const frozen = await this.freezeTargetSnapshot()
+        if (!this.visible || this.closedByUser) return
+        this.rebindLoading = false
+        if (!frozen || this.snapshotError || !this.activeSnapshot) {
+          this.rebindError = this.snapshotError || this.$t('rebind.errors.selectionExpired')
+          return
+        }
+      }
+      const parsed = parseRebindPairs(this.rebindText)
+      if (!parsed.ok) {
+        this.rebindError = this.rebindParseErrorText(parsed)
+        return
+      }
+      const resolved = this.resolveTarget()
+      if (!resolved) {
+        this.rebindError = this.$t('rebind.errors.noTarget')
+        return
+      }
+      if (resolved.snapshot && this.isSnapshotExpired(resolved.snapshot)) {
+        this.rebindError = this.$t('rebind.errors.selectionExpired')
+        return
+      }
+      const mappingIssue = this.rebindMappingIssue(parsed.pairs, resolved)
+      if (mappingIssue) {
+        this.rebindError = mappingIssue
+        return
+      }
+      const request = buildRebindRequest(resolved.target as ClientTarget, parsed.pairs, true)
+      const key = this.rebindPrecheckGuard.keyFor(request)
+      const seq = ++this.rebindSeq
+      this.rebindLoading = true
+      this.rebindPrecheck = null
+      this.rebindPrecheckFingerprint = ''
+      this.rebindPrecheckKey = ''
+      this.rebindConfirmKey = ''
+      this.rebindPendingConfirm = null
+      this.rebindError = ''
+      this.rebindApplyState = ''
+      try {
+        const msg = await clientApi.batch(request, key)
+        if (seq !== this.rebindSeq || !this.visible || this.closedByUser) return
+        if (!msg.success || !msg.obj) {
+          const detail = clientError(msg, this.$t('rebind.errors.precheckFailed'))
+          if (isSelectionUnavailable(msg)) {
+            this.pendingReplay = null
+            if (resolved.snapshot) {
+              this.localSnapshot = null
+              this.localSnapshotMode = ''
+              this.snapshotError = this.$t('client.selectionExpired')
+              this.$emit('selection-invalid')
+            }
+            this.invalidateRebind()
+            this.rebindError = detail.message || this.$t('rebind.errors.selectionExpired')
+          } else if (isUnknownOutcome(msg)) {
+            this.rebindError = `${detail.message} ${this.$t('rebind.errors.unknownOutcome')}`.trim()
+          } else {
+            this.rebindError = detail.message
+          }
+          push.error({ title: this.$t('failed'), message: this.rebindError })
+          return
+        }
+        if (!isValidRebindDryRunResult(msg.obj)) {
+          this.rebindError = this.$t('rebind.errors.invalidPrecheck')
+          push.error({ title: this.$t('failed'), message: this.rebindError })
+          return
+        }
+        const confirmKey = newIdempotencyKey()
+        this.rebindPrecheck = { matched: msg.obj.matched, changed: msg.obj.changed, dryRun: true }
+        this.rebindPrecheckFingerprint = stableStringify({ target: resolved.target, pairs: parsed.pairs })
+        this.rebindPrecheckKey = key
+        this.rebindConfirmKey = confirmKey === key ? newIdempotencyKey() : confirmKey
+        this.rebindPendingConfirm = null
+      } catch {
+        if (seq === this.rebindSeq && this.visible && !this.closedByUser) {
+          this.rebindError = this.$t('rebind.errors.precheckFailed')
+          push.error({ title: this.$t('failed'), message: this.rebindError })
+        }
+      } finally {
+        if (seq === this.rebindSeq) this.rebindLoading = false
+      }
+    },
+    async confirmRebind() {
+      if (this.rebindLoading || this.done) return
+      if (!this.rebindPrecheck) {
+        this.rebindError = this.$t('rebind.errors.precheckRequired')
+        return
+      }
+      const parsed = parseRebindPairs(this.rebindText)
+      if (!parsed.ok) {
+        this.invalidateRebind()
+        this.rebindError = this.rebindParseErrorText(parsed)
+        return
+      }
+      const resolved = this.resolveTarget()
+      if (!resolved) {
+        this.invalidateRebind()
+        this.rebindError = this.$t('rebind.errors.noTarget')
+        return
+      }
+      const fingerprint = stableStringify({ target: resolved.target, pairs: parsed.pairs })
+      if (fingerprint !== this.rebindPrecheckFingerprint) {
+        this.invalidateRebind()
+        this.rebindError = this.$t('rebind.errors.precheckRequired')
+        return
+      }
+      const mappingIssue = this.rebindMappingIssue(parsed.pairs, resolved)
+      if (mappingIssue) {
+        this.invalidateRebind()
+        this.rebindError = mappingIssue
+        return
+      }
+      if (resolved.snapshot && this.isSnapshotExpired(resolved.snapshot)) {
+        const replay = this.rebindPendingConfirm
+        const allowed = !!replay
+          && replay.fingerprint === fingerprint
+          && replay.selectionId === resolved.snapshot.selectionId
+          && JSON.stringify(replay.excludeIds) === JSON.stringify(this.excludeIdsLocal ?? [])
+        if (!allowed) {
+          this.pendingReplay = null
+          this.localSnapshot = null
+          this.localSnapshotMode = ''
+          this.snapshotError = this.$t('client.selectionExpired')
+          this.$emit('selection-invalid')
+          this.invalidateRebind()
+          this.rebindError = this.$t('rebind.errors.selectionExpired')
+          push.error({ title: this.$t('failed'), message: this.rebindError })
+          return
+        }
+      }
+      const request = buildRebindRequest(resolved.target as ClientTarget, parsed.pairs, false)
+      const key = this.rebindPendingConfirm ? this.rebindPendingConfirm.key : this.rebindConfirmKey
+      if (!key) {
+        this.invalidateRebind()
+        this.rebindError = this.$t('rebind.errors.precheckRequired')
+        return
+      }
+      const seq = ++this.rebindSeq
+      this.rebindLoading = true
+      this.rebindError = ''
+      this.rebindApplyState = ''
+      try {
+        const msg = await clientApi.batch(request, key)
+        if (seq !== this.rebindSeq || !this.visible || this.closedByUser) return
+        if (!msg.success || !msg.obj) {
+          const detail = clientError(msg, this.$t('rebind.errors.confirmFailed'))
+          if (isSelectionUnavailable(msg)) {
+            this.pendingReplay = null
+            if (resolved.snapshot) {
+              this.localSnapshot = null
+              this.localSnapshotMode = ''
+              this.snapshotError = this.$t('client.selectionExpired')
+              this.$emit('selection-invalid')
+            }
+            this.invalidateRebind()
+            this.rebindError = detail.message || this.$t('rebind.errors.selectionExpired')
+            push.error({ title: this.$t('failed'), message: this.rebindError })
+            return
+          }
+          if (isUnknownOutcome(msg)) {
+            this.rebindPendingConfirm = {
+              key,
+              fingerprint,
+              selectionId: resolved.snapshot?.selectionId ?? '',
+              excludeIds: [...(this.excludeIdsLocal ?? [])],
+            }
+            this.rebindError = `${detail.message} ${this.$t('rebind.errors.unknownOutcome')}`.trim()
+            push.error({ title: this.$t('failed'), message: this.rebindError })
+            return
+          }
+          this.invalidateRebind()
+          this.rebindError = detail.message
+          push.error({ title: this.$t('failed'), message: this.rebindError })
+          return
+        }
+        if (!isValidRebindCommitResult(msg.obj)) {
+          this.rebindPendingConfirm = {
+            key,
+            fingerprint,
+            selectionId: resolved.snapshot?.selectionId ?? '',
+            excludeIds: [...(this.excludeIdsLocal ?? [])],
+          }
+          this.rebindError = `${this.$t('rebind.errors.invalidResult')} ${this.$t('rebind.errors.unknownOutcome')}`
+          push.error({ title: this.$t('failed'), message: this.rebindError })
+          return
+        }
+        const result = msg.obj
+        this.rebindPendingConfirm = null
+        this.rebindPrecheckGuard.reset()
+        if (result.apply.state === 'failed') {
+          this.rebindApplyState = this.$t('client.applyFailed')
+          this.rebindError = result.apply.error || this.$t('client.applyFailed')
+          this.done = true
+          push.error({ title: this.$t('failed'), message: this.rebindError })
+          this.$emit('done', { action: 'rebindOutbounds', result })
+          return
+        }
+        if (result.apply.state === 'pending') {
+          this.rebindApplyState = this.$t('client.applyPending')
+          this.done = true
+          push.success({ title: this.$t('success'), message: this.$t('client.applyPendingSaved') })
+          this.$emit('done', { action: 'rebindOutbounds', result })
+          return
+        }
+        this.rebindApplyState = this.$t(result.apply.state === 'applied' ? 'client.applyApplied' : 'client.applyNotRequired')
+        this.done = true
+        push.success({ title: this.$t('success'), message: this.$t('rebind.applied') })
+        this.$emit('done', { action: 'rebindOutbounds', result })
+      } catch {
+        if (seq === this.rebindSeq && this.visible && !this.closedByUser) {
+          this.rebindError = this.$t('rebind.errors.confirmFailed')
+          push.error({ title: this.$t('failed'), message: this.rebindError })
+        }
+      } finally {
+        if (seq === this.rebindSeq) this.rebindLoading = false
+      }
     },
     onInboundSearch(q: string) { this.inboundRemote.search(q) },
     onGroupSearch(q: string) { this.groupRemote.search(q) },
@@ -757,6 +1148,7 @@ export default {
       return JSON.stringify(this.selectedGroups ?? [])
     },
     onGroupsChange(values: (string | number)[]) {
+      if (this.actionMode === 'rebind_outbounds') this.invalidateRebind()
       this.pendingReplay = null
       this.snapshotSeq++
       this.snapshotLoading = false
@@ -791,6 +1183,7 @@ export default {
       this.errorMessage = ''
       this.applyState = ''
       this.done = false
+      this.invalidateRebind()
       if ((this.actionMode === 'add_inbounds' || this.actionMode === 'remove_inbounds')
         && !this.inboundRemote.options.length) {
         void this.inboundRemote.searchNow('')
@@ -807,6 +1200,7 @@ export default {
       }
     },
     onTargetModeChange() {
+      if (this.actionMode === 'rebind_outbounds') this.invalidateRebind()
       this.pendingReplay = null
       this.snapshotSeq++
       this.snapshotLoading = false
@@ -833,16 +1227,18 @@ export default {
       }
     },
     onTargetIdsChange(values: (number | string)[]) {
+      if (this.actionMode === 'rebind_outbounds') this.invalidateRebind()
       this.selectedClientIds = values.map(Number).filter(id => Number.isInteger(id) && id > 0)
     },
     onExcludeChange(values: (number | string)[]) {
+      if (this.actionMode === 'rebind_outbounds') this.invalidateRebind()
       this.pendingReplay = null
       this.excludeIdsLocal = values.map(Number).filter(id => Number.isInteger(id) && id > 0)
       if (this.targetMode === 'snapshot' && this.snapshot) {
         this.$emit('update:excludeIds', [...this.excludeIdsLocal])
       }
     },
-    async freezeTargetSnapshot() {
+    async freezeTargetSnapshot(): Promise<boolean> {
       const seq = ++this.snapshotSeq
       const mode = this.targetMode
       const groupsKey = this.groupsKey()
@@ -852,7 +1248,7 @@ export default {
         if (mode === 'groups' && !this.selectedGroups.length) {
           this.snapshotError = i18n.global.t('bulk.missingTarget')
           this.localSnapshot = null
-          return
+          return false
         }
         const filterInput = mode === 'all'
           ? {}
@@ -867,7 +1263,7 @@ export default {
             this.snapshotError = error instanceof Error ? error.message : String(error)
             this.localSnapshot = null
           }
-          return
+          return false
         }
         const msg = await clientApi.selection(built)
         const stale = seq !== this.snapshotSeq
@@ -875,13 +1271,13 @@ export default {
           || this.closedByUser
           || this.targetMode !== mode
           || (mode === 'groups' && this.groupsKey() !== groupsKey)
-        if (stale) return
+        if (stale) return false
         if (!msg.success || !msg.obj) {
           const detail = clientError(msg, 'selection')
           this.snapshotError = detail.message
           this.localSnapshot = null
           this.localSnapshotMode = ''
-          return
+          return false
         }
         this.localSnapshot = msg.obj
         this.localSnapshotMode = mode
@@ -891,6 +1287,8 @@ export default {
         if (mode === 'snapshot') {
           this.$emit('update:snapshot', msg.obj)
         }
+        if (this.actionMode === 'rebind_outbounds') this.invalidateRebind()
+        return true
       } finally {
         if (seq === this.snapshotSeq) this.snapshotLoading = false
       }
@@ -948,6 +1346,9 @@ export default {
       this.closedByUser = true
       this.snapshotSeq++
       this.snapshotLoading = false
+      this.rebindSeq++
+      this.rebindLoading = false
+      this.rebindPrecheckGuard.reset()
       this.$emit('close')
     },
     validateLimits(): string | null {
@@ -1144,6 +1545,7 @@ export default {
   beforeUnmount() {
     this.closedByUser = true
     this.snapshotSeq++
+    this.rebindSeq++
     this.groupRemote.cancel()
     this.inboundRemote.cancel()
     if (this.searchTimer !== null) clearTimeout(this.searchTimer)
