@@ -10,7 +10,9 @@ package identity
 
 import (
 	"context"
+	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 // Principal is an authenticated account key. ClientID 0 means the traffic is
@@ -22,6 +24,83 @@ type Principal struct {
 	// Index preserves the numeric fallback display name of protocols whose
 	// user list is indexed (shadowsocks/snell). It is not part of accounting.
 	Index int `json:"-"`
+	// authGen is an opaque process-local authentication generation token
+	// captured from the protocol auth table at authentication. It is nil for
+	// protocols without generation-aware auth (legacy compatibility) and is
+	// never serialized, logged, billed or exposed by SessionInfo.
+	authGen *AuthGeneration
+}
+
+// String keeps internal auth-generation pointers out of ordinary %v/%+v logs.
+func (p Principal) String() string {
+	return fmt.Sprintf("principal{id=%d,name=%q}", p.ClientID, p.Name)
+}
+
+// AuthGeneration is an unforgeable, process-local authentication generation
+// token. Only the protocol auth table that created it can retire it; clients
+// cannot supply or derive it from a name, UUID, JSON or wire request.
+type AuthGeneration struct {
+	inbound string
+	retired atomic.Bool
+}
+
+// NewAuthGeneration allocates a fresh valid generation token scoped to one
+// inbound instance. Tokens are compared by pointer identity inside the process.
+func NewAuthGeneration(inbound string) *AuthGeneration {
+	return &AuthGeneration{inbound: inbound}
+}
+
+// Retire permanently invalidates the generation. It returns true only on the
+// first valid-to-retired transition so callers can close each token once.
+func (g *AuthGeneration) Retire() bool {
+	if g == nil {
+		return false
+	}
+	return g.retired.CompareAndSwap(false, true)
+}
+
+// Retired reports whether the token has been permanently retired. A nil token
+// is not retired (legacy principals have no generation).
+func (g *AuthGeneration) Retired() bool {
+	return g != nil && g.retired.Load()
+}
+
+// Inbound returns the inbound tag captured when the generation was created.
+func (g *AuthGeneration) Inbound() string {
+	if g == nil {
+		return ""
+	}
+	return g.inbound
+}
+
+// WithAuthGeneration returns a copy of p bound to the captured token. It is
+// only called by protocol auth code when building its auth table.
+func (p Principal) WithAuthGeneration(gen *AuthGeneration) Principal {
+	p.authGen = gen
+	return p
+}
+
+// AuthGeneration returns the captured process-local auth token, or nil.
+func (p Principal) AuthGeneration() *AuthGeneration { return p.authGen }
+
+// AuthInbound returns the inbound tag captured with the auth token, if any.
+func (p Principal) AuthInbound() string { return p.authGen.Inbound() }
+
+// AuthValidForInbound reports whether this principal may still register or
+// route traffic for inbound. Legacy principals without a captured generation
+// remain valid. A bound generation is invalid once retired or when checked
+// against a different non-empty inbound tag.
+func (p Principal) AuthValidForInbound(inbound string) bool {
+	if p.authGen == nil {
+		return true
+	}
+	if p.authGen.retired.Load() {
+		return false
+	}
+	if inbound != "" && p.authGen.inbound != "" && inbound != p.authGen.inbound {
+		return false
+	}
+	return true
 }
 
 // Managed reports whether this principal has a stable client row.
@@ -151,4 +230,80 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 	}
 	principal, ok := ctx.Value(principalKey{}).(Principal)
 	return principal, ok
+}
+
+// Snapshot is an immutable view of one authorization registry version. A
+// panel/page read that resolves several names must take one Snapshot and use it
+// for every Lookup and ForEachName in that read; mixing live Registry calls
+// across a Replace can attribute one page to two different authorization
+// versions.
+type Snapshot struct {
+	byName   map[string]uint64
+	revision uint64
+}
+
+// Acquire returns the current immutable authorization snapshot. The returned
+// value stays valid across later Replace calls and is safe for concurrent use.
+func (r *Registry) Acquire() *Snapshot {
+	if r == nil {
+		return &Snapshot{byName: map[string]uint64{}}
+	}
+	r.mu.RLock()
+	snap := &Snapshot{byName: r.byName, revision: r.revision}
+	r.mu.RUnlock()
+	return snap
+}
+
+// Revision is the registry revision this snapshot observed.
+func (s *Snapshot) Revision() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.revision
+}
+
+// Lookup reports the stable id authorized for name in this snapshot.
+func (s *Snapshot) Lookup(name string) (uint64, bool) {
+	if s == nil || name == "" {
+		return 0, false
+	}
+	id, ok := s.byName[name]
+	return id, ok && id != 0
+}
+
+// Principal builds the auth key for name from this immutable snapshot, using
+// the same semantics as Registry.Principal without consulting later Replace
+// calls. Protocols that resolve a whole user table must Acquire once and use
+// this method for every row so one table never mixes two identity versions.
+func (s *Snapshot) Principal(name string) Principal {
+	if s == nil || name == "" {
+		return Principal{Name: name}
+	}
+	return Principal{ClientID: s.byName[name], Name: name}
+}
+
+// ForEachName visits every authorized name in this snapshot without locking
+// the live registry.
+func (s *Snapshot) ForEachName(fn func(name string, id uint64)) {
+	if s == nil || fn == nil {
+		return
+	}
+	for name, id := range s.byName {
+		if name == "" || id == 0 {
+			continue
+		}
+		fn(name, id)
+	}
+}
+
+// Snapshot returns the snapshot view (same immutable map, no copy).
+func (s *Snapshot) Snapshot() map[string]uint64 {
+	out := make(map[string]uint64)
+	if s == nil {
+		return out
+	}
+	for name, id := range s.byName {
+		out[name] = id
+	}
+	return out
 }

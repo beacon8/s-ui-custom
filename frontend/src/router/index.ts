@@ -86,6 +86,38 @@ const router = createRouter({
 })
 
 let intervalId: ReturnType<typeof setInterval> | undefined
+let pollMode: 'none' | 'clients' | 'full' = 'none'
+
+// The clients route has its own lightweight bootstrap poll. Other (not yet
+// migrated) routes keep the full api/load poll for compatibility; switching
+// routes replaces the one interval rather than stacking a second timer.
+const pollOnce = () => {
+  if (pollMode === 'clients') {
+    void Data().loadClientsBootstrap()
+  } else if (pollMode === 'full') {
+    void Data().loadData()
+  }
+}
+
+const stopDataInterval = () => {
+  if (intervalId) {
+    clearInterval(intervalId)
+    intervalId = undefined
+  }
+  pollMode = 'none'
+}
+
+const startDataInterval = (mode: 'clients' | 'full') => {
+  if (intervalId && pollMode === mode) return
+  const previous = pollMode
+  stopDataInterval()
+  // Leaving the clients route must leave unmigrated pages with a complete
+  // global store; they must never see a stale partial snapshot.
+  if (mode === 'full' && previous === 'clients') Data().lastLoad = 0
+  pollMode = mode
+  pollOnce()
+  intervalId = setInterval(pollOnce, 10000)
+}
 
 // Navigation guard to check authentication state
 router.beforeEach((to) => {
@@ -102,22 +134,13 @@ router.beforeEach((to) => {
   }
 
   // Load default data
-  if (to.path !== '/login') {
-    loadDataInterval()
+  if (to.path === '/login') {
+    stopDataInterval()
+  } else if (to.path === '/clients') {
+    startDataInterval('clients')
   } else {
-    if (intervalId) {
-      clearInterval(intervalId)
-      intervalId = undefined
-    }
+    startDataInterval('full')
   }
 })
-
-const loadDataInterval = () => {
-  if (intervalId) return
-  Data().loadData()
-  intervalId = setInterval(() => {
-    Data().loadData()
-  }, 10000)
-}
 
 export default router

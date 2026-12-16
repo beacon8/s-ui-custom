@@ -37,11 +37,13 @@ func NewAPIv2Handler(g *gin.RouterGroup) *APIv2Handler {
 }
 
 func (a *APIv2Handler) initRouter(g *gin.RouterGroup) {
+	g.Use(databaseSwitchFenceMiddleware(g.BasePath()))
 	g.Use(func(c *gin.Context) {
 		a.checkToken(c)
 	})
 	g.POST("/:postAction", a.postHandler)
 	g.GET("/:getAction", a.getHandler)
+	registerClientResourceRoutes(g, func(c *gin.Context) string { return a.tokenUsername(c) })
 }
 
 func (a *APIv2Handler) postHandler(c *gin.Context) {

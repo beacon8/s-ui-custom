@@ -1,0 +1,525 @@
+# 100k apply 分支执行记录（05 核心应用）
+
+## 状态与边界
+
+- 分支：`beacon8/sui100k-apply`，工作树 `/Users/yuzai/orca/workspaces/s-ui-custom/sui100k-apply`
+- 起点：`2bbcff85dec2bc9e6fe3c7afa9fb2af445648760`（V3 02C/06A/09 联测 SHA；未合入其他分支或 SHA）
+- 仅本地提交，未推送、未合 main、未发布、未改版本；未触碰现场库、2095、外部代理或真实凭据。
+- 提交：
+  - `14e35754eda7f80f6029fe15605933723ad8eabd` `feat(identity): immutable authorization snapshot views`
+  - `3005f47b2c9646d5d54efc32eab8ae45f90081f8` `feat(core-apply): commit-ordered durable core apply with post-commit publish`
+  - 本文件所在文档提交。
+- 改动文件：`core/identity/identity.go`（Snapshot 视图）、`core/identity/snapshot_test.go`、`core/inbound_users.go`（提交前配置校验方法）、`service/core_apply.go`（新增）、`service/core_apply_test.go`（新增）、`service/config.go`、`service/inbounds.go`、`service/outbounds.go`、`service/endpoints.go`、`service/services.go`、`service/import_nodes.go`（仅 `LastUpdate` 原子写）、`service/setting.go`（仅 `ResetSettings` 保留内部状态行）、`service/client.go`（按补充授权仅原 3 处 `LastUpdate` 与必要 import）。未改 `stats.go`、`dynamic_limit.go`、`tracker*`、`client_resource*`、`client_page*`、协议、API、cron、前端、数据库结构/备份及原集成测试。
+
+## 持久化位置与版本
+
+- **没有新增或注册数据库表**。沿用已有 `settings` 表的 bookkeeping 行：`key = "coreApplyState"`（同 `migrated*` 旧模式）。
+- 该 key 不在 `defaultValueMap`：`SettingService.GetAllSetting` 过滤未知 key，`SettingService.Save` 拒绝未知 key（`unknown setting`），不会通过设置接口泄露或被覆盖。
+- 按补充授权，`service/setting.go` 的 `ResetSettings` 只额外保留 `coreApplyState`（与 `version` 同留），其他重置行为不变。
+- 值为小 JSON：`{"version":N,"applied":M,"pending":[...],"outcomes":[...]}`：
+  - `version` 每次业务提交递增；`applied` 为已确认生效版本；`pending` 为已提交未应用任务及重试次数/最近错误；`outcomes` 保留最近 128 个版本的 `noop|pending|applied|failed|superseded` 状态。
+  - 版本顺序不是时间秒或 `Max(changes.id)`：`ConfigService.Save` 与 `RunCoreApplyTx` 在事务提交期间持有进程内 `coreCommitMu`；`RegisterCoreApplyTx` 在事务内最后一步对状态行做 `FOR UPDATE`（PG）或依赖 SQLite writer 锁递增并写回，因此版本递增顺序即提交顺序。
+  - 支持 `CoreApplyRequest.ExpectedVersion` 乐观校验；冲突回滚调用方事务。
+- 备份/恢复：`settings` 已随现有备份复制；旧备份/恢复缺少该行为空状态（版本从 0 开始，启动时由完整快照对齐）。`pending` 最多 32 条，超出时合并为最新版本的统一对账任务并把旧版本标为 `superseded`；自动重试上限 `maxCoreApplyTries=3`，`RetryCoreApply` 重置重试计数。
+
+## 事务、提交后发布与状态机
+
+- `ConfigService.Save` 已移除 defer 内吞错的 `tx.Commit()`：改为显式 `Commit` 并检查错误；提交失败（含测试注入）向调用者返回错误、回滚、不发布、不启动/重启、不置 `LastUpdate`。`LastUpdate` 保留 `int64` 与秒级语义，生产读写改为 `sync/atomic.LoadInt64/StoreInt64`（config.go、import_nodes.go、特批 client.go 三处；api 自有 touch 待联测）。
+- `plan` 通过事务 `context` 注入（`WithContext`），不是 `tx.Set`：GORM `Set` 返回 clone=0 的新 DB，会破坏事务逐操作 statement 克隆（真实 Save 复现导致 `Table not set`/类型错误）；context 方案保持 clone=1，服务 Save 内可见，且不污染连接池 DB/下一事务（`TestCoreApplyPlanVisibleInRealSaveAndNotPollutingNextTx` 真实 Save 证明）。
+- 同一事务内完成：各资源业务校验、`InboundService/OutboundService/EndpointService/ServicesService/TlsService.Save` 的业务变更、脱敏审计（`sanitizeAuditData` 递归掩码 password/secret/uuid/private_key/auth_str/userkey/pre_shared_key/psk）、期望版本、提交前 core 配置解码校验（`preValidateCoreApplyTx` + `Core.ValidateInboundConfig/EndpointConfig/ServiceConfig/ValidateOutbound/ValidateConfig`）、待应用记录写回。`GetConfig` 改为单一只读快照事务（PG repeatable-read read-only；SQLite 事务）组装 base config + 各类资源 + route + identities，不再多次读全局 DB 混配。
+- 事务提交后 `PublishCoreApply(handle)` 按 committed snapshot 应用：normal 路径同步尝试应用；若 `lifecycleMu` 正被启动/重启/维护序列占用则 `TryLock` 返回，任务保持已持久化 `pending`，由下一次保存、`RetryCoreApply` 或 watchdog 的 `StartCore`（核心已运行时也会 drain pending）继续。没有 detached goroutine/sleep 可靠队列，没有无条件重启。
+- 状态明确区分：`noop`（纯备注等无 core 影响，不替换 registry、不加载全量限速）、`pending`（未启动/维护模式/生命周期锁忙/等待重试）、`applied`、`failed`（已提交但应用失败，不把业务保存标为回滚；错误与尝试次数可查）、`superseded`（合并后旧任务）。
+- 维护模式/未启动：保存只提交并留待办；`SetMaintenance(false)`/`StartCore`/`RestartCore` 从同一已提交快照加载 base config、inbounds/outbounds/endpoints/services/route、identities（`clients.enable=true` 的 name→id）、连接/IP/速率限制、IP 前缀/dry-run、PROXY policy；先 `SetClientIdentities` 再 `core.Start`，成功后把 ≤ 快照版本的待办标为 `applied`。启动失败不标记；重启（含模拟新 Core 进程）可对账。
+- 失败与撤销优先：`applyInboundUsersLocked` 先尝试 in-place `UpdateInboundUsers`；协议不支持或失败时回退为去除监听并重建 inbound。若重建也失败，监听保持关闭、被撤销用户的踢下线先于移除执行，任务记为 `failed` 等重试；无关用户的已建立长连接不被误踢（`TestCoreApplyApplyFailureRevokesAndRetryRestores` 实测 bob 长连接存活、alice 断开、新连接被拒，清故障后 `RetryCoreApply` 恢复）。`inbound_users` 批量按 inbound ID 去重，同一批每入站至多调用一次（`TestCoreApplyConcurrentOrderingNoGapsAndPerInboundOnce` 实测每入站计数=1）；并发保存版本连续无缺口。
+- 最小变化：纯备注 `noop`（仅比较受影响 client 指纹，不加载全量限速）；启停/关联按目标入站合并；限速只在限制/动态规则确实变化时重建完整集合（现有 `Core.setUser*` 接口不含单用户增量入口，动态 tick 的窄更新仍走 09 的 `SetUserRateChanges`，未改 tracker/dynamic_limit）；TLS 仅重建受影响 inbound/service；base config 修改或删除带路由/出站的 client 才整核重载。手工路由校验、默认出口保护、维护开关、watchdog、冷却、版本防倒退逻辑均保留。
+- 旧导入/换出口返回兼容：`ImportService` 的 dry-run、幂等、已提交/重试状态与 `applyImportCore` seam 未改；导入后通过 `RestartCore` 的生产快照路径下发 identities 和有效配置（`TestCoreApplyImportWiresIdentities` 双库实测）。`OutboundService.ReplaceServers` 返回结构与 warning 语义未改；其提交后重启共用修复后的快照路径。`InboundService.UpdateInboundsUsers` 的直接生产调用（API 重置流量、cron 到期/耗尽）改为窄的版本化登记+提交后发布；在 `ConfigService.Save` 事务内只登记不触核。
+
+## 供 03 / 06 调用的共享入口（已可编译可测）
+
+```go
+type CoreApplyRequest struct {
+    InboundIDs        []uint   // 渲染用户列表变化的入站（客户新建/改名/凭据/启停/删除/关联）
+    InboundUpsertIDs  []uint   // 入站自身新增/编辑
+    InboundRemovals   []string // 旧 tag 移除（删除/改名/停用前的旧 tag）
+    RestartInboundIDs []uint   // TLS 变化等需重建的入站
+    OutboundUpsertIDs []uint
+    OutboundRemovals  []string
+    EndpointUpsertIDs []uint
+    EndpointRemovals  []string
+    ServiceUpsertIDs  []uint
+    ServiceRemovals   []string
+    RestartServiceIDs []uint
+    SyncLimits        bool // 连接/IP/速率限制或 IP 前缀变化
+    SyncProxyPolicies bool
+    ReloadConfig      bool // base config 变更或需要整核重载的路由/出站删除
+    IdentityChanged   bool // name->id 授权快照变化（客户名/启用状态/创建/删除）
+    ExpectedVersion   *uint64
+}
+
+func RunCoreApplyTx(req CoreApplyRequest, fn func(tx *gorm.DB) error) (CoreApplyHandle, error)
+func RegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHandle, error)
+func PublishCoreApply(handle CoreApplyHandle) CoreApplyResult
+func CoreApplyResultOf(version uint64) CoreApplyResult
+func CoreApplyPending() (pending int, version, applied uint64, err error)
+func RetryCoreApply() (CoreApplyResult, error)
+```
+
+- 03 客户资源/批量与 06 到期重置：在业务事务中调用 `RunCoreApplyTx(req, func(tx) error { ...业务写...; return nil })`（或自己在事务最后一步 `RegisterCoreApplyTx` 并自行提交）；**Commit 成功后才调用 `PublishCoreApply(handle)`**；失败/冲突不发布。结果用 `CoreApplyResultOf(handle.Version)` 查询，失败可用 `RetryCoreApply()`。批量操作按一次逻辑提交合并全部目标 inbound ID（可重复，内部去重），不要逐人登记。
+- 待其他分支接线（尚未接通，不宣称端到端完成）：api 新客户资源/批量/到期路径接入上述调用；api 自有新 `touchClientResourceLastUpdate` 与 `LastUpdate` 原子读写联测；`ImportBatch` 状态与统一 coreApply 状态的映射由集成决定；03 单会话关闭仍用 09；06B 持久结算见下。
+
+## 生产身份接线与协议隔离能力
+
+- 启动/重启/导入/更新入站用户均来自同一已提交版本快照（见上）；`SetClientIdentities` 一定先于 `Start` 与 `UpdateInboundUsers`，失败不发布半套授权，撤销/重建失败保持监听关闭。旧会话/多路复用载体已在认证时把 `identity.Principal{ClientID,Name}` 嵌入协议认证表键，不按最新 name 反查结算；不修改用户外部凭据，不擅自禁用现有协议。
+- 生产接线实测（双库 SQLite+PG）：VLESS TCP 与 smux 经真实 `ConfigService.Save/StartCore` 回环验证：认证→生效身份、凭据轮换同 ID（旧载体保留捕获身份、旧凭据新连接被拒）、改名（旧连接/载体切断，新连接新名同 ID）、删除+同名重建（新 ID、旧连接切断、旧凭据拒绝）、禁用/撤权（连接切断）、失败回退（bob 无关长连接存活）。未手工 `SetClientIdentities` 作为交付路径（仅 V3 原测试保留其 test seam）。
+- 明确隔离边界：AnyTLS 及 sing-box 上游 SOCKS/HTTP/Mixed/Naive/ShadowTLS 等仅提供名字/无嵌入 Principal 的入口，认证结果保持 `Unmanaged`（ClientID=0），不冒充受管客户；跨入站同名非受管流量不会结算到受管 ID；同名重建旧会话不会认领新 ID（生产路径对删除/禁用/改名按 keep 集合切断旧连接，同名重建旧连接因旧凭据撤销而无法新建，旧会话若仍存在只保留旧 ID）。协议实现本身未修改。
+
+## Tracker 需 sessions 接手的精确要求（本分支未改 tracker*）
+
+`core/identity` 已提供不可变快照：`snap := registry.Acquire()`（`Snapshot.Lookup/ForEachName/Revision/Snapshot`，跨 `Replace` 有效，读不持锁）。现有 `core/tracker_session.go` 仍有跨版本混用风险，需 sessions 修改：
+
+1. `fullUserTrafficLocked`（约 :1328-1350）：先 `registry.ForEachName(...)` 再在 unmanaged 循环里逐个 `registry.Lookup(name)`；两次调用之间可发生 `Replace`，旧快照名字可能被当作当前名后又按新快照判定为 unmanaged，导致同页混算/重复。要求在该函数开头只 `Acquire()` 一次，整个函数统一使用同一个 `Snapshot` 的 `ForEachName` 与 `Lookup`。
+2. `userTrafficLocked`（约 :1306）与 `UserSpeedSnapshot`/`UserRuntimeSnapshot`（约 :1398/:1430）：当前对每个请求用户各自 Load registry/Lookup；同一页面/全量读取在并发 `Replace` 时可能不同用户看到不同授权版本。要求两个公开读取入口在循环前 `Acquire()` 一次并把同一 `*identity.Snapshot` 传遍所有查找（含 `MappedRenameHistory`/unmanaged 分支）。
+3. `identityTrafficByIDLocked` 的 ID 桶读取仅依赖传入快照给出的 ID；若后续连接/IP/限速键要按稳定 ID，需另行设计（本轮仍按 name 索引，未越界修改）。
+
+## 06B 停核前对接点（本分支不调用 ReadTrafficBatch/GetStats/Ack/不清计数）
+
+- 本分支只做配置/授权应用，未改 tracker、未消费任何流量计数；`Core` 重建/停止会丢失未确认批次。
+- 06B 接入时需在以下会停止/重建核心或移除入站的入口之前，先结清（按原 `(Instance, ID, payload)` 提交成功后 `AckTrafficBatch`）当前待确认批次或确认可恢复：`ConfigService.stopCoreLocked`（`StopCore`、`SetMaintenance(true)`、`RestartCore` stop 段）、`restartCoreWithConfig`、`core_apply.restartCoreFromPrepared`（base config/整核重载）、`Core.Stop` 本身，以及 clone/重建入站或重启进程前；批量到期/重置触发的 `UpdateInboundsUsers` 若导致 in-place 失败重建也应遵循同一停核前对账点。失败时保留 pending 任务与未确认批次，不静默丢弃。
+
+## 验证与证据
+
+- 证据目录（本分支临时输出，不提交）：`tmp/05-apply/`（日志）。
+- 环境：Apple M5 Pro darwin/arm64 go1.27.3；测试使用专属临时 `SUI_DB_FOLDER`/`SUI_DB_ENV_FILE` 和临时 SQLite；PostgreSQL 17.10 私有 Unix socket（`-h ''` 禁 TCP）临时集群，`SUI_TEST_PG_DSN` 仅经 socket，每测试新建/清理临时库；未触碰现场库。
+- `go test ./service ./core ./core/identity -count=1`（SQLite + 未设 PG DSN 时 PG skip）：通过。
+- `SUI_TEST_PG_DSN=<私有 socket DSN> go test ./service -count=1`（全部 service 测试含 V2/V3、新 core apply 测试双库）：通过（日志 `tmp/05-apply/service_pg_full.log`；SQLite 日志 `tmp/05-apply/service_sqlite_full.log`）。
+- 定向 `SUI_TEST_PG_DSN=... go test ./service -run 'TestCoreApply' -count=1 -v`：12 项（含导入）双库 PASS。
+- 定向 `go test ./service -run 'TestCoreApply(CommitFailure|RemarkNoop|Maintenance|Concurrent|Expected|Settings|PlanVisible|RetryCap)' -count=1 -race`：PASS；`go test ./core/identity -count=1 -race`：PASS。
+- 真实 VLESS TCP/smux 生产接线测试（非 `-race` 运行）：`TestCoreApplyVlessTCPProductionLifecycle`、`TestCoreApplyVlessSmuxProductionLifecycle`、`TestCoreApplyImportWiresIdentities` 双库 PASS。`-race` 下真实连接触发上游 `sing/sing-box CachedConn.Close/Read` 既有数据竞争（关闭会话与路由 copy 并发，路径为既有 `CloseByInboundUsers`，非本分支新增写路径），已单列；本分支逻辑/状态机测试的 `-race` 全通过。
+- `go build ./...`、`go vet ./service ./core/...`、`git diff --check`：通过（最终复跑结果见交付）。
+- 新测试覆盖：提交失败回滚/不发布/不置 LastUpdate/不发布身份/不启动、纯备注 noop 不替换 registry、维护模式待办+模拟新 Core 重启对账、VLESS TCP/smux 真实回环全生命周期、应用失败撤权+无关长连接+重试恢复、并发版本连续无缺口+每入站每批一次、ExpectedVersion 冲突回滚、按页/设置隔离与 ResetSettings 保留待办、真实 Save 中 plan 可见且不污染下一事务、重试上限与手工重试、导入后身份/有效配置。
+
+## 未测项与遗留风险
+
+- 仅在隔离小样/合成数据验证；未在 5 万/10 万真实用户/连接上测 P99、SQL、内存、锁等待；普通提交至确认目标 P99≤5 秒未实测，仅结构上同步应用（生命周期锁忙时转 pending 由 watchdog/下次操作 drain）。
+- 未逐一真实握手 VMess/Trojan/Shadowsocks multi/Snell/Hysteria/Hysteria2/TUIC/AnyTLS；仅沿用 V3 协议替换与 VLESS TCP/smux 实跑。
+- 跨进程并发写者未实测；同进程提交顺序由 `coreCommitMu` + 行锁保证，跨进程依赖 PG 行锁/SQLite 写锁及 ExpectedVersion 调用约定。
+- 备份恢复若来自无 `coreApplyState` 的旧快照，版本/待办从空开始，启动全量快照对齐；待 02D 安全修复/备份集成验收确认旧备份兼容。
+- 真实连接 `-race` 的上游 `CachedConn` 竞争需上游或 sessions/core 侧另行处理；本分支未改 tracker 关闭路径。
+- 03/04/06 的 API、批量调用方、到期重置、06B 结算及前端尚未接线；`LastUpdate` 的 api 新 touch 与 service 原子读写待联测。
+
+---
+
+# 第二轮返修（05-apply-review 四项）
+
+## 起点、提交与边界
+
+- 起点：`8942f5545e274ffead3abbbbda1c8ee5950c77c6`（干净）。
+- 代码提交：`ccb8380c72b5f43f25b3da4d098a9523ff2323c0` `fix(core-apply): serialize registration, harden partial revocation and unify import/replace`；本文件所在提交为文档提交。
+- 仍只改 05 写区：`service/core_apply.go`、`service/core_apply_test.go`、新增 `service/core_apply_rework_test.go`、`service/config.go`、`service/import_nodes.go`、`service/outbounds.go`；未改 tracker、协议、identity 快照接口、client.go、API、cron、database/、前端、原集成用例、其他工作树或依赖缓存。
+- 已知三项 VLESS `-race` 上游 `CachedConn.Close/Read` 红灯按规划保留原始用例和证据，不再重跑该已知红灯；本轮状态/并发测试定向 `-race` 通过（见验证）。
+
+## 1. 注册并发有序、失败写回与审计/错误脱敏
+
+- **首次无行并发注册**：`loadCoreApplyStateTx(tx, true)` 在 PostgreSQL 先执行 `pg_advisory_xact_lock(1414089025, 5)` 再 `SELECT ... FOR UPDATE`；advisory xact lock 持有到提交/回滚，因此无行可锁时两个已有事务也会串行，版本顺序严格等于提交顺序。SQLite 由 `_txlock=immediate` 写事务锁串行化。没有新增 schema/表，仍用 `settings.key=coreApplyState` 单行。
+- `loadCoreApplyStateTx`/`saveCoreApplyStateTx` 用 `ORDER BY id ASC LIMIT 2` 检测并拒绝重复行；保存时按已确认的单行 id 更新（`RowsAffected != 1` 报错），创建前在锁内再确认 0 行，避免覆盖/重复插入。
+- `RegisterCoreApplyTx` 现在对所有入口统一执行 `preValidateCoreApplyTx`（ConfigService.Save、直接 Register、RunCoreApplyTx 都经同一校验）；`RunCoreApplyTxWithRequest(func(tx) (CoreApplyRequest, error))` 可在事务内根据动态受影响的入站/资源 ID 计算请求后再登记，`RunCoreApplyTx` 作为静态请求包装，一次事务即可涵盖“业务写→动态查询受影响 ID→校验→版本/待办同事务→提交后发布”。
+- 双库独立两连接测试 `TestCoreApplyRegisterConcurrentFirstRowAndOrdering`：首次无行两事务（不经过 `coreCommitMu`）一边登记后另一事务阻塞在注册，首提交后得到 v2，单行且两条待办齐全；首事务回滚时等待方得到 v1 且行数=1；已有行时 ExpectedVersion 冲突一方报错回滚不覆盖；`TestCoreApplyRunTxWithDynamicRequestAndSharedValidation` 验证动态请求与无效 outbound 校验回滚不登记。
+- `recordCoreApplyFailure` 改为返回错误（不再静默丢弃 Begin/Load/Save/Commit 错误）：应用失败时记录安全摘要与尝试次数；写回自身失败时 `applyPendingCoreLocked` 返回 `"<summary>; failure state not persisted"`，日志/结果只含安全摘要，不再误报 applied，也不把业务提交标为回滚。新增进程内失败覆盖 `coreApplyMemFailures`（按 pending 版本剪枝，避免测试/切换库版本碰撞）：即使 DB 写回失败，`CoreApplyResultOf` 仍返回 `failed`、尝试次数和错误摘要，自动尝试受 `maxCoreApplyTries=3` 上限约束，不空转；`RetryCoreApply` 清内存计数与 DB 计数。失败写回只更新 `Version <= 失败批次快照` 的任务，较新待办不被覆盖（`TestCoreApplyFailureWritebackObservableNotOverwritingLater` 两阶段验证，含写回失败哨兵不泄漏、自动尝试不超 3 次、手工重试恢复）。
+- **审计最小字段摘要**：`sanitizeAuditData` 从黑名单递归改为白名单字段摘要：只保留 id/ids/name/names/tag/tags/type/enable/group/desc/remark/count/startId/endId/idWidth/prefix/protocol/address/port/server/serverPort/volume/expiry/maxConns/ipLimit/upMbps/downMbps/inbounds 等安全字段；`config`/`links`/`uuid`/`password`/`token`/嵌套未知对象全部丢弃；字符串含 `://`/`data:` 等 URI 形态掩码为 `***`；非 JSON 载荷只存 `{redacted:true,bytes:N}`。真实 `ConfigService.Save`/`OutboundService.ReplaceServers` 审计行实测不含凭据/订阅 URI/原始配置（`TestCoreApplyAuditAndErrorSanitized`、`TestCoreApplyReplaceServersUnifiedTransaction`）。
+- **错误脱敏**：`coreApplyErrorSummary` 仅按错误类别输出有限摘要（inbound/outbound/endpoint/service/config/limit/state/core apply failed），不持久化/不返回原始 `cause.Error()` 中的凭据、订阅 URI 或原始配置。校验错误改为通用拒绝消息（Import 保留旧 `route.final` 等非敏感业务校验文本）。负断言使用合成哨兵覆盖：审计、pending/outcomes `LastError`、`CoreApplyResultOf.Error`、Import 失败 `Core.Error`/batch.Error、ReplaceServers warning；均不含哨兵（`TestCoreApplyAuditAndErrorSanitized`、`TestCoreApplyImportUnifiedRecoveryAndRetry`、`TestCoreApplyReplaceServersUnifiedTransaction`）。
+
+## 2. 真实故障路径：部分失败不阻断其他入口撤权
+
+- `applyPreparedLocked` 重排为：先替换身份快照（若 `IdentityChanged`）→ 结构入站移除/重建 → **所有** `UsersOnly` 入站逐个更新（出错记录后继续下一个）→ 稳定 ID 会话关闭 → 出站/端点/服务逐项独立（出错继续）→ 限速/proxy 策略；所有独立错误用 `errors.Join` 聚合返回，任一错误都使任务保持 `failed`、绝不标 `applied`。不相关资源/入站继续完成，不会因前面失败留下未撤权入口。
+- 失败回退保持监听关闭：`applyInboundUsersLocked` in-place 失败或协议不支持时，先踢撤销用户协议会话、移除入站（停监听）、按 `KeepNames` 只切被撤销用户的已建立连接（不误踢同入站无关用户），重建失败保持监听关闭并返回错误；故障清除后 `RetryCoreApply` 重建恢复。
+- **旧 ID 同名重建合并轮**：根据替换前 registry 与提交后 identities 计算 `revokedIDs`（旧 ID 不在新 ID 集合）与 `reusedNames`（旧名字仍存在但 ID 已变）。即使仅靠 `KeepNames` 会保留同名旧连接，也会在用户更新后按捕获的稳定 `ClientID` 遍历 `SessionTracker.Sessions()` 并用现有 `CloseSession(user,id)` 精确切断旧 ID 路由会话；对复用名字的协议级载体调用 `KickUserSessions(name)` 兜底切断（会同时切断该同名旧/新载体，属保守撤权；协议层按稳定 ID 的精确断连接口由 sessions 独立实现，本分支未改 tracker/协议，列为待集成项，后续可替换该兜底而不改本事务语义）。
+- 双库实测（本地回环 VLESS）：
+  - `TestCoreApplyTwoInboundsRevocationFailureStillBlocksSecond`：同一被撤权客户绑定两个本地入站；第一个入站 in-place 与重建都失败时，第二个入站仍撤权；旧连接全部切断、旧凭据在两入口均被拒、无关 bob 两条长连接存活；清故障重试后第一个监听恢复、被撤销凭据仍拒。
+  - `TestCoreApplyEarlierIndependentTaskFailureDoesNotBlockRevocation`：先提交的出站任务（版本更早）与后提交的客户撤权均不发布，清故障后同一轮应用；出站任务失败仍完成两入口撤权，`RetryCoreApply` 报错不误报成功，再清除后恢复。
+  - `TestCoreApplySameNameRecreateMergedRoundCutsOldSession` 与 `TestCoreApplySameNameRecreateMergedCutsOldSmuxCarrier`：删除旧 ID + 同名新 ID 合并在同一轮，成功轮与失败轮都切断旧连接/旧 smux 载体、旧凭据新连接被拒、新凭据按新 ID 认证、无关 bob 长连接保留；失败轮保持 `failed` 不标 applied，重试后生效。原 VLESS TCP/smux 生产生命周期用例保持通过。
+
+## 3. 导入与 ReplaceServers 纳入统一版本/待办
+
+- `ImportService.Import`：在写 clients/outbounds/base config/订阅/batch/审计的同一事务内调用 `RegisterCoreApplyTx(CoreApplyRequest{ReloadConfig:true, IdentityChanged:true, SyncLimits:true})`，`ImportCoreStatus` 新增 `ApplyVersion` 并在提交前写入 batch.Result；提交后才发布。生产路径（`applyImportCore==nil`）按核心状态返回：核心未初始化/维护模式保留旧 `skipped` 语义且待办留待启动/看门狗应用；核心忙为 `pending`；`PublishCoreApply` 结果 `applied/noop` 才是 `applied`（batch applied）；`failed` 返回旧 `CORE_APPLY_FAILED` 与 batch `apply_failed`；未知结果不报 applied。旧 `applyImportCore` 测试 seam 与 `Reapply` 旧状态/错误语义保留；版本化批次的 `Reapply` 直接查询/发布已有版本，不重新登记、不重放业务写入，若统一任务已 applied 只补 batch 记账；失败时走统一 `RetryCoreApply` 重试且客户数不重复。提交失败（测试注入）回滚 clients/batch/审计/状态，不发布。
+- `OutboundService.ReplaceServers`：改用 `RunCoreApplyTxWithRequest` 在单事务内完成校验/原地更新 options、写脱敏审计（Key=`outbounds`, Action=`replace`, Obj 仅 count/tags）、登记 `OutboundUpsertIDs` 后提交；提交后仅发布目标出站增量应用（不再直接 `RestartCore` 全量重启）。返回结构保持 `Saved/Applied/Warning/Outbounds`：核心不可用/维护/未运行/发布跳过时 `Applied=false` 且有 warning；应用失败 warning 含脱敏原因；成功应用才 `Applied=true`。手工/受管出口校验与优先级逻辑未改（V2/V3 原测通过）。
+- `TestCoreApplyReplaceServersUnifiedTransaction` 双库覆盖：提交后跳过发布（状态 pending、审计已提交、数据库已更新、核心未应用）→ 看门狗同一路径 `StartCore`（`cronjob/checkCoreJob.go` 每 5s 调用的就是它）在核心运行时收敛 pending 且每个出站仅应用一次；再次 `StartCore`/`PublishCoreApply` 不重复应用；应用失败返回 warning 非 Applied=true、状态 failed 可查且不泄漏凭据/哨兵；`RetryCoreApply` 手工重试成功一次；提交失败回滚数据/审计/状态。`TestCoreApplyImportUnifiedRecoveryAndRetry` 双库覆盖：提交后跳过发布→看门狗 `StartCore` 收敛（reload 仅一次、身份/有效配置生效）、`Reapply` 不重复执行/不重复建客户；应用失败保持已提交数据并返回 `CORE_APPLY_FAILED`（状态 failed、无哨兵）、手工 `Reapply` 重试成功且再次重放不再执行；提交失败无残留；旧 `applyImportCore` seam 的原导入/重放测试全通过。
+- 中断恢复：统一待办/版本与业务同事务持久化，提交后未发布由重启/看门狗 `StartCore` 快照对齐并在总版本下清除待办；`ImportBatch` 的旧 committed/apply_failed/applied 重放兼容未削弱。
+
+## 4. 范围开销与 SQL 证据
+
+- `loadPreparedCoreApply` 仅在 `IdentityChanged`（规范化为：任一 inbound IDs/upsert/restart 或 ReloadConfig）时加载全量 `clients.enable=true` 身份映射；单出站/端点/服务变更与纯限额变更不再加载身份全表。ReloadConfig 只构建完整配置+身份+限制/策略，不再重复渲染各资源；`preValidateCoreApplyTx` 在 ReloadConfig 时只校验完整配置，不再二次逐资源渲染/查询。
+- 新增分块加载 `loadInboundsByIDsTx/loadOutboundsByIDsTx/loadEndpointsByIDsTx/loadServicesByIDsTx` 与 `loadClientFingerprints` 统一按 `coreApplyQueryChunk=400` 分块，避免 SQLite/PG 参数上限与无界 IN；`chunkUintIDs` 单测验证 805 IDs → 400/400/5。每入站仍为 2 条有界查询（渲染用户配置、enabled keep 名单），无全表身份扫描；提交前校验与提交后应用各一次（不同快照，必要）。
+- `TestCoreApplySQLScopeEvidenceAndChunking` 双库记录三类 SQL（详细语句在日志 `tmp/05-apply/rework_sql_scope.log`）：
+  - 只改一条出站（SQLite 20 条）：无 `SELECT id, name FROM clients WHERE enable = true`，只有单行 outbound 查询/校验、审计、状态及 apply 出站行；
+  - 仅用户限额（SQLite 29 条）：无身份全表查询；只有 `SELECT name,max_conns`/速率列投影/`SELECT name,ip_limit` 及配置读取；
+  - 认证变化（SQLite 35 条）：出现 `SELECT id, name FROM clients WHERE enable = true`、受影响 inbound 渲染与 keep 名单查询；后续 `1` 条入站配置/更新。PG 同用例通过（语句计数与占位符形式不同，结构一致）。
+- **09 接口依赖交接（未宣称完成）**：当前 `Core.SetUserLimits`/`SetUserRates`/`SetUserIPLimits` 仅提供完整 map 替换；仅限额保存仍需加载全量限额投影并按现有能力整体替换。动态 tick 已使用 09 的 `SetUserRateChanges`；若要对连接/IP/固定速率做单用户定向更新，需要 09 提供窄入口，建议签名：`Core.SetUserLimitChanges(changes map[string]int)`、`Core.SetUserIPLimitChanges(changes map[string]int)`（固定速率已有 `SetUserRateChanges`，但需确认与动态规则合并语义）；service 侧已只在指纹变化时触发 `SyncLimits`，未越界修改 tracker。
+
+## 第二轮验证与证据
+
+- 环境与隔离：本树临时 `SUI_DB_FOLDER`/`SUI_DB_ENV_FILE`/临时 SQLite；PostgreSQL 17.10 私有 Unix socket 临时集群 `-h '' -c listen_addresses=''` 禁 TCP，每测试建/删临时库；未触碰现场库、2095、真实凭据。
+- 日志（本分支 `tmp/05-apply/`，不提交）：
+  - `rework_sqlite_full.log`、`rework_pg_full.log`（全 `./service` 双库回归）
+  - `rework_core_apply_pg.log`（全部 `TestCoreApply*` 双库 PASS）
+  - `rework_race.log`（定向状态/并发 `-race` PASS）
+  - `rework_sql_scope.log`（三类 SQL 证据）
+- 命令与结果：
+  - `go test ./service ./core ./core/identity -count=1`（SQLite）：PASS。
+  - `SUI_TEST_PG_DSN=<私有 socket> go test ./service -count=1`（含 V2/V3 原回归与全部新用例）：PASS。
+  - `go test ./service -run 'TestCoreApply(RegisterConcurrent|ReplaceServersUnified|ImportUnified|AuditAndError|FailureWriteback|SQLScope|ConcurrentOrdering|Maintenance|Settings|PlanVisible|RetryCap)' -count=1 -race`：PASS。
+  - `go build ./...`、`go vet ./service ./core/...`、`git diff --check`：通过（日志见 `tmp/05-apply/rework_*.log`）。
+- 本轮新增测试覆盖：先无行并发注册/回滚/单行/ExpectedVersion；两入站首失败仍撤权、早任务失败不阻断撤权、失败不标 applied、无关长连接；同名重建合并成功/失败与 smux 载体切断；Import/Replace 提交后未发布、看门狗 `StartCore` 收敛、应用失败与手工重试、重复重放不二次执行、提交失败回滚、旧 seam 兼容；审计/错误哨兵负断言与真实 Save 审计；写回失败可观察、有界重试、不覆盖较新任务；SQL 范围与分块证据；动态请求 helper 与共享校验。
+
+## 第二轮未测项与待集成
+
+- 协议级按稳定 ID 断连接口：当前路由连接已按捕获 `ClientID` 精确关闭；协议载体在复用同名时仍用 `KickUserSessions(name)` 兜底（安全但可能同时踢同源同名新连接），待 sessions 提供按 `ClientID` 的协议会话关闭接口后替换兜底（本分支不改 tracker/协议，未宣称已接通）。
+- 09 定向连接/IP/固定速率更新接口未提供，仍按完整 map 替换限额；见上文建议签名。
+- 03/04/06 的 API/批量/到期调用方与 06B 停核前批次结清仍未接线；导入/Replace 的 API 审计 actor 目前为空（API 分支负责传入登录主体或后续窄方法），不影响文件/方法兼容。
+- 真实连接 `-race` 上游 `CachedConn.Close/Read` 竞争仍存在（原规划已复现并派 sessions 修复）；本轮未重复运行已知红灯，真实连接用例均在双库非 `-race` 下通过。
+- 规模 P99/10 万真实连接、旧备份无状态行迁移、跨进程并发应用（除注册行锁）仍未测。
+
+---
+
+# 第三轮返修（合并 sessions 稳定 ID 载体入口后的 05 接线）
+
+## 起点、授权合并与提交
+
+- 起点：`3e2a80ba337c14ae3182e557c2c77cc28b7f8838`（干净）。
+- 按授权仅合并 `b35365c20385e3923bf56d93bf1a2b72f6a9fde7`：`git merge --no-ff --no-edit` 无冲突，合并提交 `f98596cd718e6133b3900bd0e77a75c796b7d753`，双亲为 `3e2a80ba337c14ae3182e557c2c77cc28b7f8838`（本线）与 `b35365c20385e3923bf56d93bf1a2b72f6a9fde7`（sessions）。已核对共同祖先 `8942f5545e274ffead3abbbbda1c8ee5950c77c6`；sessions `d4b83f35045d6561bf0bfa3a00b8d1ee5295cd7e` 双亲为 `6998f0acaa006e916389bc0e4c1197e62f710aac` 与 `8942f5545e274ffead3abbbbda1c8ee5950c77c6`，后继 `b95fd83→ffb1abd→2275e7e→9ed9fa1→b3ccef2→b35365c`；`8942f55..b35365c` 与本线 `8942f55..3e2a80b` 差异文件交集为空。未合其他 SHA。
+- 本线代码提交：`e5a4c5aa60c7df67846ffea4039043c2a8682931` `fix(core-apply): wire stable-id revocation and harden merged failure recovery`；本文件所在提交为文档提交。仅改 `service/core_apply.go` 与本线新增测试 `service/core_apply_round3_test.go`、`service/core_apply_round3_boundary_test.go`、`docs/100k-apply.md`；未改 tracker、协议、session_index、identity、API、数据库、原集成或他人测试。
+- 合并基线先跑（改动前）双库 `-race`（SQLite + 私有 PG17 Unix socket 禁 TCP）：`TestCoreApplyVlessTCPProductionLifecycle`、`TestCoreApplyVlessSmuxProductionLifecycle`、`TestCoreApplyApplyFailureRevokesAndRetryRestores` 原真实三例 + `TestCoreApplyTwoInboundsRevocationFailureStillBlocksSecond`、`TestCoreApplyEarlierIndependentTaskFailureDoesNotBlockRevocation` 新两入口 + `TestCoreApplySameNameRecreateMergedCutsOldSmuxCarrier`、`TestCoreApplySameNameRecreateMergedRoundCutsOldSession` 共 14 子项 PASS、0 DATA RACE，原始结果 `tmp/05-apply/round3_baseline_race.log`。
+
+## 1. 稳定 ID 批量撤权接线（替换全量扫描与按名兜底）
+
+- `closeRevokedClientSessions` 已移除 `tracker.Sessions()` 全量遍历与 `KickUserSessions(name)`；改为一次批量调用合并后的 `(&SessionIndexService{}).RevokeClientSessions(ids)`（永久撤权语义、按唯一稳定 `ClientID` 索引关闭路由连接并在单次 inbound 遍历中关闭 ID-indexed 协议载体；忽略 0/重复，不按最新名字反查）。hook `revoke_client_sessions` 仅作为可暂停/故障同步点，撤权调用始终执行。
+- 仅在确有认证更新/删除/停用等身份范围变化时执行：`revokedIDs` 来自提交前旧 identity 快照与提交后快照的差集（旧 ID 不再存在）以及调用方显式 `CoreApplyRequest.RevokeClientIDs`（新增窄字段，供 03/06 显式登记凭据撤销类变更；当前 ConfigService 身份删除/停用/同名重建由快照差集产生）。手工主动踢下线仍走 `SessionIndexService.CloseClientSessions`（临时 kick 语义），apply 不调用；纯备注/限额/出站保存不触发撤权（`TestCoreApplyRevocationNotCalledForNonRevocationChanges` 断言撤权调用 0 次）。
+- 同名新 ID / 非受管保护与可控交错：`TestCoreApplySameNameInterleavedNewCarrierSurvivesRevoke` 在 apply 完成 auth 表更新后、旧 ID 关闭前的 `revoke_client_sessions` 同步点暂停，先建立同名新 ID 的 smux 载体与多条流，再释放撤权：旧连接切断、旧凭据无法新开流/新载体，新 ID 复用载体继续开流、无关 bob 长连接持续；重复 `RetryCoreApply`/发布不再触发撤权/误关（revoke hook 计数=1）；用 `ClientRuntimeSnapshot` 精确核对旧 ID 撤权后无新增字节、新 ID 只含自身字节、计费不串 ID。原同名 TCP/smux 用例继续通过。
+- 已知边界保持明确不伪报：AnyTLS 与外部仅名协议无稳定 ID 载体入口，不再用全局同名踢兜底；QUIC 无法定位载体按 sessions 的永久 block 语义；`TestCoreApplyCredentialRotationOldMuxBoundary` 实测并记录凭据轮换边界——同一稳定 ID/同名/不同凭据时，旧凭据不能新建载体，但**撤权前已认证的旧 mux 载体仍可按捕获 Principal 继续开流**。`usersession.ClientCloser` 只按捕获 `ClientID` 索引，没有凭据代际/指纹；要精确只关旧凭据载体而不误断同 ID 新凭据已建载体，最小依赖是 sessions 在认证时把凭据代际/指纹纳入 Principal/注册表并提供按 `(ClientID, generation)` 关闭入口；已按任务 ask 协调者裁决（不假称已解决，不按名字兜底）。
+
+## 2. 合并待办与准备失败的真实故障路径
+
+- 先红后绿（双库 SQLite + PG17）：
+  - `TestCoreApplyMergedReloadConfigFailureStillRevokes`（修前失败日志 `tmp/05-apply/round3_req2_before.log`）：同一待办合并 `ReloadConfig` 与客户撤权，故意使 reload 失败；修前直接 return 导致旧凭据仍可用/旧连接不断。修后 `applyPreparedLocked` 先计算 `revokedIDs`；reload 失败且旧 core 仍在运行时，执行入站撤权/用户更新阶段（含 `RevokeClientSessions`），旧连接/凭据被撤而 bob 无关连接保留，任务保持 failed 不标 applied；清故障重试成功后整核重载生效（bob 重新建连，alice 仍拒）。
+  - `TestCoreApplyMergedRestartInboundFailureStillRevokes` 与 `TestCoreApplyMergedRestartInboundTaskFailureStillRevokes`：同一入站同时有待更新的 `InboundIDs` 与 upsert/restart 结构任务，故意使结构任务失败；修前 `UsersOnly` 被跳过、旧凭据仍可认证。修后 `preparedInbound.NeedsUsers` 独立于 Upsert/Restart，结构失败未完成时仍对该入站执行 `applyInboundUsersLocked`（in-place 或回退重建/停监听撤权），其他入站继续；bob 长连接保留，失败不标 applied，清理故障重试成功。
+  - `TestCoreApplyPrepareFailureBoundedByWatchdog`（修前失败日志 `tmp/05-apply/round3_req2_prepare_before.log`）：损坏入站 options 使 `loadPreparedCoreApply` 每次失败；修前 5 次 watchdog 调用均返回错误且 attempts 永远 0，无重试上限。修后 `loadPreparedCoreApply` 在已加载 state 后失败返回 `prepared+err`，由 apply 层按 state.Version 记录脱敏失败摘要/attempts；state 本身不可读时用内存 prepare 失败计数同样封顶 `maxCoreApplyTries=3`，达到上限后自动调用静默跳过（不再每 5s 空转查询），新版本登记/Run 事务或 `RetryCoreApply` 重置计数。修复数据后手动重试恢复 applied。
+  - `TestCoreApplyPrepareFailureMaintenanceAndNewVersion`：旧失败任务 attempts=1 后开启维护模式并提交新版本，新任务 attempts=0/LastError 为空不被旧故障覆盖；修复数据后新 Core 启动完整快照对账清除全部 pending 并 applied，维护模式与后续版本不被旧故障阻塞。
+- 原诊断脱敏/统一登记不退化：`loadPreparedCoreApply` 失败只写 `coreApplyErrorSummary` 安全类别；`recordCoreApplyFailure` 仍仅更新 `Version <= 失败快照版本` 的任务且保留写回失败可观察/内存封顶逻辑；`RegisterCoreApplyTx` 单行/advisory lock/统一提交前校验未改。
+
+## 第三轮验证与证据
+
+- 环境：本树临时 SQLite、`SUI_DB_ENV_FILE`、`SUI_DB_FOLDER`；私有 PG17 Unix socket 临时集群 `-h '' -c listen_addresses=''` 禁 TCP；应用仅本地回环 VLESS TCP/smux；未触碰现场库、2095、真实凭据、其他工作树、main 或发布。
+- 日志（`tmp/05-apply/`，不提交）：`round3_baseline_race.log`（改动前基线双库 `-race`）、`round3_req2_before.log`/`round3_req2_prepare_before.log`（修前红灯）、`round3_sqlite_full.log`、`round3_pg_full.log`、`round3_race_dual.log`（修后全量/定向）、`round3_cred_rotation_boundary.log`、`round3_build.log`、`round3_vet.log`、`round3_gofmt.txt`、`round3_diff_check.txt`。
+- 命令与结果：
+  - `go test ./service ./core ./core/identity ./core/usersession -count=1`（SQLite）：PASS。
+  - `SUI_TEST_PG_DSN=<私有 socket> go test ./service -count=1`（全部 service 含合并后的 sessions 测试、V2/V3、本线新旧用例）：PASS。
+  - `SUI_TEST_PG_DSN=<私有 socket> go test ./service -run '<原真实三例+新两入口+同名smux+交错/故障/准备失败等>' -count=1 -race -timeout 240s -v`：双库全部 PASS、0 DATA RACE（`round3_race_dual.log`）。
+  - `go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check`：通过。
+- 新增测试覆盖：稳定 ID 批量撤权替换全量/按名；可控交错同名新 ID 载体存活、重复撤权不重发、计费精确归 ID；非撤权变更不调用撤权、手工踢不触发永久撤权；凭据轮换旧 mux 边界显式探针；合并 ReloadConfig/upsert/restart 失败仍撤权；prepare 失败状态级/内存级重试上限与维护/新版本/手动重试恢复。
+
+## 第三轮未决问题（协调者裁决：选 B，阻塞保留）
+
+- 凭据轮换（同 ID/同名/不同凭据）旧 mux 载体继续开流：协调者选择 **B**——不采用对该 ID 调 `RevokeClientSessions` 的 ID 范围全踢（会误伤同 ID 新凭据已建载体或仍授权入口）；按同一客户、对应入站、认证代际精确撤旧。
+- **明确列为未解决阻塞，不计轮换生效**：保留本轮边界探针 `TestCoreApplyCredentialRotationOldMuxBoundary`、原始边界日志与原 `VlessSmuxProductionLifecycle` 既有断言；旧凭据无法新建载体，但撤权前已认证的旧 mux 载体仍能开新流属于未解决缺陷。待 sessions 先补认证代际/指纹及迟到登记判据后，再由协调者单独授权本线接线并修改旧契约为「拒绝旧载体、保留同时存活的新载体」。
+- 06B 停核/批次结清、09 定向连接/IP/限速更新、QUIC 清理与 API 最终接线仍按总单另派。
+
+---
+
+# 第四轮：VLESS 原地认证表切换后的按代际精准撤旧（05 生产接线）
+
+## 起点、授权合并与提交
+
+- 起点：`9cf9e6d580b52462545b6f80da02f6b7a195fd07`（干净）。
+- 按授权仅合并 `e9e4b81fdaf22c6488c05781d57ec0bf0c95ab40`：`git merge --no-ff --no-edit` 无冲突，合并提交 `4852abd3175c887a946a329c0ec67be71fa9a85e`，双亲为 `9cf9e6d580b52462545b6f80da02f6b7a195fd07`（本线）与 `e9e4b81fdaf22c6488c05781d57ec0bf0c95ab40`（sessions）。核对 `git merge-base --all HEAD e9e4b81` 唯一为 `b35365c20385e3923bf56d93bf1a2b72f6a9fde7`；对方链 `e441944→af5f5cb→767ac54→596cc60→a013176→f868d07→af31823→e9e4b81` 相对共同祖先仅 17 文件，与本线 `b35365c..9cf9e6d` 差异文件交集为空。未合其他 SHA。
+- 已独立验证 e9e4b81 核心 20 项 race；本线保持失败恢复/原身份契约，不改 core、API、旧集成、其他模块；写区仅 `service/core_apply.go`、本线测试与 `docs/100k-apply.md`。
+- 提交链（本线）：
+  - `1ffb66de32b70c0b6a1eedef4133ff18d4ae5d7c` `test(core-apply): update credential-rotation assertions to generation-revoke contract`（仅按特批改两条旧契约断言，先证明不接线时失败；保留所有其他断言）
+  - `967e1c21de7d7d30b74737cdebf2eb1eccce7ed5` `feat(core-apply): revoke invalid VLESS auth generations after in-place user switch`（生产接线与本轮新增测试）
+  - 本文件所在文档提交。
+- 原始证据保留：合并后未接线基线 `tmp/05-apply/round4_baseline_unwired.log`（原探针/真实生命周期双库 `-race` PASS、旧 mux 仍开新流）；改断言但未接线的红灯 `tmp/05-apply/round4_new_assert_unwired_red.log`（双库两例 FAIL：旧连接仍返回回显）；接线后绿日志见下。
+
+## 1. 05 生产接线与最小调用顺序
+
+- VLESS 原地用户表更新成功分支（`service/core_apply.go` `applyInboundUsersLocked`）在 `UpdateInboundUsers` 返回 `handled=true, err=nil` 后显式按顺序执行：
+  ```go
+  handled, err := corePtr.UpdateInboundUsers(item.Config)
+  if err == nil && handled {
+      // optional sync test hook (production nil)
+      result, revokeErr := corePtr.RevokeInvalidInboundAuth(item.Tag)
+      if revokeErr != nil { return fmt.Errorf("inbound %s auth generation revoke failed: %w", item.Tag, revokeErr) }
+      closeStaleInboundUsers(item.Tag, item.KeepNames) // 保留真正改名/删除的既有按名 keep 语义
+  }
+  ```
+  - `UpdateInboundUsers` 失败不调用 `RevokeInvalidInboundAuth`，仍沿用原有 in-place 失败→重建/停监听回退，不伪装按代际成功，也不以全局重启兜底。
+  - `RevokeInvalidInboundAuth` 失败会返回安全摘要 `inbound auth revoke failed`，任务保持 `failed` 不标 `applied` 且保留待撤（VLESS `pendingStale` 在后续重发/覆盖中累积不丢），自动重试受 `maxCoreApplyTries=3` 上限、手动 `RetryCoreApply` 重置并成功撤旧；错误/审计继续仅输出脱敏摘要。
+  - `Supported:false`（未接代际的协议、未命中入站）不视为按代际成功，也不回退为按名或 ClientID 全踢；仅保留既有按名 keep 行为与文档边界。
+  - 真正整户删除/停用/同名重建仍由 identity 快照差集走 `SessionIndexService.RevokeClientSessions` 稳定 ID 永久撤权；同 ID 同名校验凭据轮换不再走 ClientID 全踢，仅按 VLESS 入站认证代际精准撤旧（`revoke_client_sessions` 调用 0 次）。手工踢下线仍走 `CloseClientSessions`（active-kick）未改。
+- 多个入口同轮应用：每个入站独立更新并独立撤旧；一个入口的 `RevokeInvalidInboundAuth` 失败不会阻止其他入口撤旧；下一轮重试对已成功入口幂等（返回 0）并继续撤未完成入口。
+
+## 2. 本轮验收用例（全部双库 SQLite + 私有 PG17 socket 禁 TCP、真实本机回环 VLESS TCP/smux、无 sleep）
+
+- `TestCoreApplyAuthGenerationControlledInterleaveSameID`：`ConfigService.Save` 中在同 ID/同名凭据轮换的 `revoke_invalid_auth` 同步点暂停（认证表已切到新凭据，旧代际尚未退役）：验证旧连接/旧 mux 仍能发流同时新凭据已建立 smux 载体与多条流；释放撤旧后旧连接/旧 mux 新流全断、旧凭据无法新建、新凭据既有载体继续开流，无关 bob 长连接保留；重复 `RetryCoreApply`/发布不重复撤权；按稳定 ID 双向字节守恒精确。
+- `TestCoreApplyAuthGenerationScopedUnchangedOtherInbound`：同一稳定 ID 绑定两个 VLESS smux 入口，仅入口 A 切换新凭据；`RevokeInvalidInboundAuth` 仅对 A 调用（结果钩子只记录 A），A 旧载体/连接断且旧凭据不可新建、A 新凭据工作；另一入口 B 同 ID 旧凭据未变，既有载体、新流与新载体全程保留，无关 bob 不掉，原双向流量精确守恒；整户撤权调用 0 次。
+- `TestCoreApplyAuthGenerationSequenceResendAndAReturn`：A→B→A 连续轮换；A→B 撤旧 `Carriers>=1`；无变化重发（`RunCoreApplyTx` 重新下发同表）撤旧返回 `Supported=true, Carriers=0, Sessions=0`，当前载体不被滚动/断开；B→A 撤 B 旧代 `Carriers>=1`，首个已撤 A 代连接保持死亡不复活，新 A 凭据建立新载体并计同一稳定 ID；无关 bob 全程存活。
+- `TestCoreApplyAuthGenerationRevokeFailureRetryPreservesNewCarrier`：注入 `revoke_invalid_auth` 失败：认证表已切换、旧代未退役时状态 failed/错误可观测（含 `auth` 摘要），失败未调用结果钩子；期间建立的新凭据载体存活、旧凭据无法新建；自动重试封顶 3 次（失败 hook 计数=3，之后 `applyPendingCore` 返回 nil 不空转）；清故障手动重试重发同表仍撤销保留的旧代：旧载体/旧连接断、新凭据既有载体存活并可开新流，重复重试不再撤；双向字节守恒。
+- `TestCoreApplyAuthGenerationOverwriteKeepsPendingStale`：连续两轮失败覆盖（A→B 失败，B→C 新版本提交覆盖待办）期间旧 A/B 载体均存活且新 C 已可用；重试最新快照 C 时，重发同表仍把 A、B 两个历史待撤代次一并退役/关闭（结果 `Carriers>=2`），旧 A/B 连接/新流全断，C 载体存活，守恒；验证覆盖不会遗忘某入口的待撤。
+- `TestCoreApplyAuthGenerationOtherInboundFailureDoesNotBlockRevoke`：同一客户绑定 A/B 两 smux 入口，注入入口 A 的 `revoke_invalid_auth` 失败；同轮 A 失败仍完成入口 B 的旧代撤旧（B 旧连接/载体断、B 新凭据正常，结果钩子 A=0/B=1），任务 failed；重试后 A 旧代补撤（A=1/B=2，B 幂等返回 0），A/B 新凭据载体、bob 长连接全程保留，双向守恒。
+- `TestCoreApplyAuthGenerationUpdateFailureFallbackAndRetry`：注入 `inbound_users` 与回退重建均失败：任务 failed 不标 applied、不调用撤旧结果钩子、监听关闭，无关 bob 连接保留；清故障重试通过结构回退重建生效、新凭据可认证、旧凭据不能新建；**结构回退边界**：旧入站对象上已认证的旧载体在重试后仍可存活（日志 `oldCarrierStillAlive=true`），这是未接代际的结构重建路径，不伪装按代际撤旧。
+- `TestCoreApplyAuthGenerationUnsupportedProtocolNotFaked`：VMess 入站原地更新成功但 `RevokeInvalidInboundAuth` 返回 `Supported=false, Carriers=0, Sessions=0`；任务仍按旧契约 applied、不调用整户 `RevokeClientSessions`、不以按名/ID 兜底；未命中 tag 返回 `Supported=false` 零值。
+- `TestCoreApplyAuthGenerationStructuralRebuildDoesNotFakePerGeneration`：入站结构编辑（Remove/Add upsert）与 base config 全量重载/重启均不调用按代际撤旧结果（计数 0），不冒充代际成功。
+- 原 05 真实三例、稳定 ID 同名交错（`TestCoreApplySameNameInterleavedNewCarrierSurvivesRevoke` 改用新的 `revoke_invalid_auth` 同步点，保留同名新 ID 载体交错与计费断言）及既有应用/恢复/维护/限速/导入测试全部通过；特批修改的两条断言已转为新安全语义，其余新旧凭据/改名/停用删除/计费断言未移除。
+
+## 第三/四轮验证命令与证据
+
+- 环境：本树临时 SQLite、`SUI_DB_ENV_FILE`、`SUI_DB_FOLDER`；私有 PG17 Unix socket 临时集群 `-h '' -c listen_addresses=''` 禁 TCP；真实协议仅本机回环 VLESS TCP/smux；无 sleep，全部用通道/钩子控制顺序。未触碰 2095、现场库、真实凭据、其他工作树、main 或发布。
+- 日志（`tmp/05-apply/`，不提交）：
+  - `round4_baseline_unwired.log`（未接线基线双库 `-race`，旧行为）
+  - `round4_new_assert_unwired_red.log`（改断言未接线双库 FAIL，红）
+  - `round4_sqlite_full.log`、`round4_pg_full.log`（含合并后 sessions 测试、本线新旧全部测试）
+  - `round4_race_dual.log`（双库定向 `-race`：原真实三例 + 新两入口 + 同名交错 + 本轮 11 项，全 PASS/0 DATA RACE）
+  - `round4_core_full.log`、`round4_core_unit_race.log`（core/identity/usersession/vless 全包与定向 race）
+  - `round4_build.log`、`round4_vet.log`、`round4_gofmt.txt`、`round4_diff_check.txt`
+- 结果：`go test ./service ./core ./core/identity ./core/usersession -count=1`（SQLite）PASS；`SUI_TEST_PG_DSN=<私有 socket> go test ./service -count=1` PASS；双库定向 `-race` PASS；`go test ./core/... -count=1` 及 `./core/identity ./core/usersession ./core/protocol/vless -count=1 -race` PASS；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。
+
+## 本轮范围、未接与依赖（不假称完成）
+
+- **已接范围**：仅 VLESS **原地** `UpdateInboundUsers`（`handled=true, err=nil`）路径按入站退役失效认证代际并关闭旧载体/旧路由会话；其余协议/入口返回 `Supported:false`，保持原行为不冒充。
+- **未接**：VMess/Trojan/Shadowsocks multi/TUIC/Hysteria/Hysteria2/AnyTLS/Snell 的协议级认证代际（上游仍按名或未接）；AnyTLS/外部仅名协议/QUIC 清理；VLESS 结构重建（upsert/restart）、`ReloadConfig` 全量替换/重启、及 `UpdateInboundUsers` 失败后的结构回退重建。结构路径中旧入站对象上的旧载体不会由代际入口关闭（实测 `oldCarrierStillAlive=true`），后续需要 core 在结构重建/回退时退役旧入站全部代际或提供结构代际交接，不能以全局重启/按名/ClientID 全踢兜底；本轮未改 core，不伪造成功。
+- 06B 停核/批次结清、09 定向连接/IP/限速更新、API 最终接线与规模真实容量验收仍按总单另派；本轮只做回环小样与定向回归，无 5 万/10 万真实并发或落库吞吐结论。
+
+---
+
+# 第五轮：VLESS 结构交接/显式退役的 05 生产接线
+
+## 起点、授权合并与提交链
+
+- 起点：`7d16822e24becb8c9fa4fd99e7d9eb001a8321a4`（干净）。
+- 按授权仅合并 `ec66f824220714e0c8a75623fa3d9c7745e5ff7a`：无冲突 `--no-ff` 合并提交 `182c73cd0b5df1588a9a9fd135b3425ffb1327e4`，双亲为 `7d16822e24becb8c9fa4fd99e7d9eb001a8321a4`（本线）与 `ec66f824220714e0c8a75623fa3d9c7745e5ff7a`（sessions）。核对 `git merge-base --all` 唯一为 `7d16822...`；`3fdea413819c5c295cf09f2b69633b3b676e0a80` 双亲 `e9e4b81+7d16822` 且树与 `7d16822` 一致；后继 `3f8ca27→1f2f1ec→4659bf8→7df6fd1→3ffe339→efb7505→ec66f82`；相对共同祖先 12 文件仅在 `core/{box,endpoint,inbound_users,main}.go`、`core/protocol/vless/`、新增 handover/rebuild 测试与 `docs/100k-sessions.md`。合后 HEAD tree 与 `ec66f82` 一致（`55a141a3a4a8d4761922057e12d69072dd2d1507`）；未合其他 SHA。
+- 独立提交：
+  - `a766ff484bda854d1f08224b4032bfc67a21d4b3` `test(core-apply): harden structural fallback assertions for old carrier revocation`（特批把原探针旧流/旧载体不可用改为硬断言，并增强结构测试实际流断言；未接线时双库红灯见 `tmp/05-apply/round5_new_assert_unwired_red.log`）
+  - `498a610f8a02d9a93b0922520527363ea15aa853` `feat(core-apply): wire VLESS structural auth handover and explicit retire paths`（生产接线与本轮新增测试 `service/core_apply_round5_test.go`）
+  - 本文件所在文档提交。
+- 未接线基线（合并后、任何生产改动前）双库 `-race` 重跑 `TestCoreApplyAuthGenerationUpdateFailureFallbackAndRetry`：`tmp/05-apply/round5_baseline_unwired.log`，SQLite/PG 均复现 `oldAlive=true bobAlive=true`、重试后 `oldCarrierStillAlive=true`；接线后旧连接/旧载体/旧 mux 新流均为不可用硬断言，bob 原载体与长连接保留。
+
+## 1. 05 生产接线与核心接口调用顺序
+
+- **原地更新成功路径不变**：`UpdateInboundUsers(handled=true, err=nil)` → `Core.RevokeInvalidInboundAuth(tag)` → `closeStaleInboundUsers`；错误与重试上限/脱敏延续第四轮。
+- **仍启用同 VLESS 入站兼容 upsert / 原地更新失败回退**：
+  1. `prep, err := corePtr.PrepareInboundRebuild(item.Config)`（已提交目标配置+统一身份快照）。
+  2. `err != nil`（busy/sealed/取消/准备失败等，不按英文错误字符串猜类型）→ 记录错误，不调用 `RemoveInbound`/`AddInbound`，任务保持 failed，待办由既有有界重试。
+  3. `prep.Supported == true` → `RemoveInbound(tag)`（仅忽略既有 `os.ErrInvalid` 哨兵）→ `AddInbound(item.Config)`（自动采用 pending plan/共享注册表）；Add 失败错误返回、plan 保留，重试按最新已提交目标再 `PrepareInboundRebuild` 触发 Replan，旧对象可能已不在 manager 仍可恢复。成功后 `closeStaleInboundUsers` 保留真实改名语义。Prepare 时旧变更/删除凭据立即退役/断载体，未改凭据 bob 的旧载体/长连接保留；新目标变化时 Replan 精确撤中途又变化的用户（含旧 bob 登录）。
+  4. `prep.Supported == false`（非 VLESS 目标/旧非 VLESS/未命中且无 pending plan）→ 先 `RetireInboundAuthGenerations(tag)`（对旧 VLESS→其他协议更换等退休旧代；错误不继续裸移除）→ 原语义 `CloseInboundUserSessions`/`RemoveInbound`/`CloseByInboundUsers`/`AddInbound` 回退，不冒充代际成功。
+- **显式 restart（`RestartInboundIDs`）、删除、禁用、旧 tag 移除/改名、协议更换、取消 pending plan**：统一先 `RetireInboundAuthGenerations(tag)`（保证错误时不裸 Remove）→ `RemoveInbound(tag)` → 按原语义（必要时）`AddInbound(config)`。`AddInbound` 新实例使用全新代际；旧入站全部载体/路由会话（包括 bob）先退役关闭；其他入站/同 ID 另一入口不受影响。
+- **删除后同 tag 新建显式意图**：`CoreApplyRequest` 增加最窄 `InboundDeleteTags []string`，`plan.addInboundDelete` 同时写入 `InboundRemovals` 与 `InboundDeleteTags`；`normalizeCoreApplyRequest` 保证 removals 包含 delete tags。`loadPreparedCoreApply` 还兼容旧 pending 任务：同一任务有 removals 且无 upsert/restart id 视为旧版删除意图；不按 tag 名称猜实体。显式删除走 removal 阶段 `RetireInboundAuthGenerations`→`RemoveInbound`→`CloseByInbound`；同 tag 的 replacement `AddInbound` 延迟到本轮回其他操作全部成功之后执行（fresh 无 plan、全新代际，不继承旧实体 carrier/token）。若本轮其他操作失败或 replacement Add 失败，旧实体已删且新实体尚未创建，重试不会误关新实例；成功后再重复 Retry/Publish 不重复关闭新实体。兼容旧 pending 的无标记形态有专门测试。
+- **`ReloadConfig`/整核重启**：仍使用现有 `Core.Stop`→`Core.Start`（Stop 内退役旧 box 的 VLESS 代际/pending plan 与 carrier）；失败时旧核仍运行则沿用同轮撤权/结构阶段回退，不因单入口失败改为全核重启。
+- **直接调用路径核对**：`InboundService.UpdateInboundsUsers(db, ids)`（cron/reset/API 重置流量）仍经 `RunCoreApplyTx`+`PublishCoreApply` 走原地 `UpdateInboundUsers`→`RevokeInvalidInboundAuth`，有新增双库真实回环测试；旧 `plan=nil` 直接 `InboundService.Save(tx,...)` 仍是 legacy 核心调用路径，不在 `ConfigService.Save` 生产事务路径上，未扩展结构交接（保持既有兼容，记录为未接路径）。
+- 保持现有提交后执行、`lifecycleMu`、版本/有界失败回执、跨入口独立（错误继续其他入口）、同名不同 ID 隔离、整户停用/删除 `RevokeClientSessions`；未以按名/ClientID 全踢兜底，未修改 core/协议/DB/API/06B/原集成测试。
+
+## 2. 本轮测试与双库证据（SQLite + 私有 PG17 Unix socket 禁 TCP、真实本机回环 VLESS TCP/smux、无 sleep）
+
+- 特批硬断言 `TestCoreApplyAuthGenerationUpdateFailureFallbackAndRetry`：失败期间监听已停、旧 alice 流不可交换、旧 mux 不能开新流、旧凭据不能新建，bob 原长连接/载体/新流继续；重试成功后新 alice 可用、旧流/旧 mux/旧凭据仍全部拒绝、bob 原载体继续；随后再轮换 bob，旧 bob 所有遗留载体/连接被关闭、旧 bob mux 不能开新流，新 bob 凭据可用，alice 新载体不受影响；结构回退未伪造原地撤旧回执（`revokeResults` 0→bob 轮换后 1）。
+- 增强 `TestCoreApplyAuthGenerationStructuralRebuildDoesNotFakePerGeneration`：同配置 VLESS 结构 upsert 二维码真实 TCP/smux 流、既有载体与新流在 alice/bob 上均存活且不产生原地 `RevokeInvalidInboundAuth` 回执；随后 `ReloadConfig` Stop→Start 关闭旧连接，新凭据/连接正常且仍不回执原地撤旧。
+- `TestCoreApplyStructuralExplicitRestartDisableDeleteAndRename`：双入口同 ID 下显式 restart、禁用、重新启用、改名旧 tag 移除、删除；每步旧入口连接全断、禁用/删除监听关闭、新实例/新 tag 可用、另一入口 alice 原载体/新流存活、未伪造原地回执。
+- `TestCoreApplyDeleteAndRecreateSameTagFreshEntity`：真实 `ConfigService.Save` 提交删旧入站+同 tag 新建（同名同凭据、新入站实体 ID）受控暂缓 publish；应用后旧实体连接先断、同 tag 新实体 alice/bob 工作、另一入口同 ID 保留、重复 Retry/Publish 不误关新实体。
+- `TestCoreApplyDeleteAndRecreateSameTagRetryAfterAddFailure`：replacement Add 注入失败：旧连接已断、新监听未起/未标 applied；清故障重试后新实体 fresh 建立，重复 Retry 不误关。
+- `TestCoreApplyDeleteRecreateSameTagLegacyPendingWithoutMarker`：剥离新 `InboundDeleteTags` 模拟旧 pending（removals-only 删除任务+新建任务），仍正确退役旧实体并建立新实体，重试安全。
+- `TestCoreApplyStructuralHandoverTargetChangesDuringRetry`：第一次原地/回退重建失败留下 pending plan（alice 已切新代、bob 旧代保留）；期间 bob 再轮换提交新版本，重试对已有 plan Replan 撤掉中途变化 bob 旧载体/旧流、保留 alice 当前代、新目标 alice/bob 可用，旧 alice/bob 凭据均拒。
+- `TestCoreApplyCancelPendingRebuildPlanOnDisable`：失败 pending plan 通过禁用入站取消，`RetireInboundAuthGenerations` 关闭计划中保留的旧 bob 载体、监听关闭；后续 Retry 不复活旧 plan。
+- `TestCoreApplyProtocolChangeRetiresOldVlessGenerations`：VLESS→VMess 同 tag 编辑，旧 VLESS 载体/连接退役、旧 mux 不能开流，新协议监听正常启动。
+- `TestCoreApplyDirectUpdateInboundsUsersStillRevokesVless`：直接 cron/reset 入口 `InboundService.UpdateInboundsUsers(db, ids)` 在低层 client 提交后仍通过版本化 apply 完成原地切换与代际撤旧，bob 保留、新 alice 可用。
+- 原有真实三例、同名交错、稳定 ID、轮换失败/覆盖/跨入口、维护/恢复/导入/限额/设置等全部 05 回归与合并后 sessions/core 测试继续通过；未移除其他断言。
+
+## 验证命令、日志与结果
+
+- 日志（`tmp/05-apply/`，不提交）：
+  - `round5_baseline_unwired.log`（合并后未接线旧行为双库：oldAlive/oldCarrierStillAlive=true）
+  - `round5_new_assert_unwired_red.log`（硬断言未接线双库 FAIL 红）
+  - `round5_sqlite_full.log`、`round5_pg_full.log`（全 `./service` + core/identity/usersession 双库）
+  - `round5_race_dual.log`（22 项定向双库 `-race` 全 PASS、0 DATA RACE）
+  - `round5_core_all.log`、`round5_core_race.log`（`./core/...` 与 core handover/rebuild/authgen 定向 `-race`）
+  - `round5_build.log`、`round5_vet.log`、`round5_gofmt.txt`、`round5_diff_check.txt`
+- 结果：`go test ./service ./core ./core/identity ./core/usersession -count=1`（SQLite）PASS；`SUI_TEST_PG_DSN=<私有 socket> go test ./service -count=1` PASS；双库定向 `-race` PASS；`go test ./core/... -count=1` 与 core 定向 `-race` PASS；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。
+
+## 本轮支持范围、未接与风险
+
+- **支持**：VLESS 原地更新/撤销与 VLESS 结构重建（兼容 upsert、原地失败回退、失败重试/目标变化 Replan、显式 restart/disable/delete/oldTag 移除/协议更换/取消 pending、删除后同 tag 新建 fresh 实体、整核 ReloadConfig/Stop）；同协议一致身份/配置下仅撤变化代际，保留未改凭证 bob；旧 pending 无显式删除字段兼容。
+- **未支持/保持原边界**：非 VLESS 协议（VMess/Trojan/Shadowsocks multi/TUIC/Hysteria/Hysteria2/AnyTLS/Snell/外部）代际撤旧仍 `Supported=false`，走原行为/不冒充；旧 `plan=nil` 直接 `InboundService.Save` 路径不接结构交接；06B 停核/批次结清、09 定向连接/IP/限速、API 最终接线与大规模真实容量未做。
+- **残余风险（不虚报）**：显式删除+同 tag 新建的 fresh Add 已延后至本轮其他操作全部成功后，避免其他失败重试误关；若 Add 成功后紧随 `markCoreApplyApplied` 状态持久化失败（DB 写失败窗口），pending 仍保留删除意图，下一次重试可能对刚建立的新同 tag 实体执行 `RetireInboundAuthGenerations`。彻底消除该窗口需持久化子步骤完成标记或 core 暴露实体代际标识，本轮未修改 core/数据库，未在测试中模拟该状态写失败组合；其余异常（准备/移除/添加/禁用/重启/ReloadConfig）均已有失败回执与重试覆盖。
+- 未测真实 UDP 回环、50k/100k 真实并发与落库吞吐；所有规模外的真实协议验证均为本机回环小样。
+
+---
+
+# 第六轮：同 tag 删除重建的重试安全、登记写回失败边界与完成凭证
+
+## 起点、提交与原始红灯
+
+- 起点：`fd5c0c11d93af3881f84173993935cf9ebd41980`（干净，未合并任何 SHA）。
+- 规划已独立复验 15 项双库 `-race` 绿（`backups/s-ui-custom-apply-review-fd5c0c1/independent-race.log`），本轮只修同 tag 重建重试安全与登记失败边界；写区仅 `service/core_apply.go`、`service/config.go`（`startCoreLocked`/`restartCoreWithConfig` 成功启动写回接缝）、`service/core_apply_round6_test.go`、既有测试 hook 清理、`docs/100k-apply.md`。未改 core、数据库布局、已有断言/集成测试、API、计费或基础版本。
+- 提交：
+  - `255f07eb68f5243be0cff4642a8d4916cd141c27` `test(core-apply): add red coverage for partial replacement receipt and mark-applied failure`（新增最小 `coreApplyMarkAppliedHook` 测试接缝+红灯测试；仅测试/接缝，无修复）
+  - `d6e974f58c8ea46af534e9d287d0d44cca1f4fdf` `fix(core-apply): bind replacement completion receipts to box and intent tokens`（修复与新增其余测试）
+  - 本文件所在文档提交。
+- 修前红灯日志记录更正（不改原始日志）：`tmp/05-apply/round6_red.log` 的 SQLite 三项是真实业务红灯，但其中三个 PostgreSQL 子项全部是原临时 socket `/tmp/sui100k-apply-pg5.2DiKWt/sock/.s.PGSQL.55447` 不存在，**不能作为 PG 业务失败证据**。规划侧另对精确 `255f07eb68f5243be0cff4642a8d4916cd141c27` 在独立私有 PG17 Unix socket 上复跑，真实 PG 三项失败（含 `new-a-after-retry` EOF、mark 自动尝试 6 次及结果未 failed、启动误报成功与连接 EOF）记录在 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-apply-review-b244b6c/independent-pg-before.log`：
+  - A `TestCoreApplyPartialDeferredReplacementReceiptRetry`：两 tag 同轮删除重建、第二个 Add 失败；第一次失败后成功的新实体长连接建立，Retry 时仍按旧 delete intent 退休新实体，`new-a-after-retry` EOF（旧实体的旧 mux 也未复活）。
+  - B `TestCoreApplyMarkAppliedFailureReceiptRetry`：重建成功但 `markCoreApplyApplied` 注入失败，DB pending 仍在；首次结果仍显示 `pending`/无错误、自动重试 6 次未封顶、继续重放删除意图导致新实体长连接 EOF。
+  - C `TestCoreApplyStartSnapshotMarkFailureDoesNotReplayDelete`：Stop→Start 已用提交快照启动新实体但登记失败时，启动被报告成功，随后 watchdog StartCore 重放旧 delete 关闭新实体连接。
+- 绿灯证据按实际文件：`tmp/05-apply/round6_sqlite_full.log`（service/core/identity/usersession）、`round6_pg_full.log`（service）、`round6_race_dual.log`（17 项顶层、16 项双库子测试 `-race` 全 PASS、0 DATA RACE）。旧稿引用的 `round6_green_sqlite.log` 从未存在/未见，不作为证据，也未为此重跑或伪造。
+
+## 修复设计（最小、Box/实体/意图版本绑定、有界）
+
+- **删除意图 token（`CoreApplyRequest.InboundDeleteIntentTokens map[string]uint64`）**：显式删除意图除 `InboundDeleteTags` 外绑定创建该意图的任务版本 token。`RegisterCoreApplyTx` 对本次新删除 tag 填 `token = next version`；`normalizeCoreApplyRequest` 保留/过滤 token 并确保删除 tag 在 `InboundDeleteTags`/`InboundRemovals`；`unionCoreApplyRequest` 按 tag 取最大 token；`compactPendingLocked` 通过 `normalizePendingTaskRequest` 合并 pending 时保留旧 token（旧格式无 token 的任务回落为该任务原始 Version，并把旧格式 removals-only 任务显式化为删除意图），从而压缩/合并不会把已消费的旧删除意图误当成新删除。旧 pending 兼容继续生效（`TestCoreApplyDeleteRecreateSameTagLegacyPendingWithoutMarker` 保持通过）。
+- **Box 绑定的完成凭证（进程内、随 Box 变化重置）**：
+  - 每个当前运行 `*core.Box` 维护有界 receipt 状态：`replacement[tag] = {entityID, version}` 与单个 `snapshotVersion`；Box 指针变化自动丢弃旧 box 凭证，记录完整快照凭证时清空 per-tag 凭证，因此不会跨重启/跨 Box 无限积累，也不会被全局版本缓存冒充。
+  - `applyDeferredFreshInboundAddsLocked` 的每个 fresh replacement AddInbound 成功后立即记录 `replacement{tag, target DB 入站实体 ID, apply version}`；只有 Add 成功且对应真实新实体生效才有凭证。
+  - 完整 `StartCore` 启动、`restartCoreWithConfig` 启动、以及 `applyPreparedLocked` 整轮成功（含 ReloadConfig）在调用 `markCoreApplyApplied` 之前记录 `snapshotVersion`；因此启动/重载已经用提交快照应用新实体但登记写回失败时，自动/手动重试只重试登记，不重放删除。
+- **有效删除意图判定**：`effectiveDeleteInboundTags` 仅当存在更晚 token 的删除意图、目标实体 ID 与 receipt 不符、或 receipt 不存在时保留删除动作；被 receipt/snapshot 覆盖的旧删除意图不再退休/移除对应新实体，而是按原件类型处理（兼容 upsert 走 `PrepareInboundRebuild→Remove→Add` 保留未变 token/载体，用户更新走原地 `UpdateInboundUsers→RevokeInvalidInboundAuth`）。新提交的同 tag 再次删除重建 token 更新，仍会真实断开当前实体并安装最新实体；不会因旧 tag/存在监听而跳过真实删除。
+- **登记写回失败可观察且有界**：
+  - 新增 `markCoreApplyAppliedObserved(version)`：`markCoreApplyApplied` 失败时返回固定安全摘要 `core apply state write failed`（不猜底层错误类型），在内存失败表与 DB pending 中记 attempts/Error/outcome failed；DB 写也失败时保留内存 attempts/error（可见 failed，不报 applied）。`applyPendingCoreLocked` 在 snapshot receipt 覆盖 pending 时只重试该登记写回；受现有 `maxCoreApplyTries=3` + `coreApplyPendingCapped` 限制，连续失败达上限后自动 drain/watchdog 不再写/不再重放，需手动 `RetryCoreApply`（重置计数）或后续新版本恢复。
+  - `startCoreLocked` 成功 Start 后先记录 snapshot receipt，再 observed mark；若登记持续失败（observed 报错且 drain 也报错）返回错误，不再把登记失败说成启动/登记成功；瞬时失败由随后 drain 重试成功则不报错。核心实际运行；DB pending 仍在、`CoreApplyResultOf` 为 failed/attempts 可见。`restartCoreWithConfig` 同样记录 snapshot receipt 并返回登记错误。
+  - 首轮 apply 成功但 mark 失败时 `Prepare`/replacement 状态已在内存 receipt 中，后续 Retry/自动 drain 只做 record-only mark；DB pending 未提前清空，也未冒充 applied。
+- **pending 不清空/不提前完成**：仅 `markCoreApplyApplied` 成功才从 DB pending 移除版本；per-tag receipt 只覆盖已成功 fresh Add 的 tag，未完成的其他 tag/操作保持 pending；所有原失败回执、跨入口继续、重试上限、脱敏、事务/版本逻辑保持不变。
+
+## 新增/更新测试（双库 SQLite+私有 PG17 Unix socket 禁 TCP、本机回环 VLESS TCP/smux、无 sleep）
+
+- `TestCoreApplyPartialDeferredReplacementReceiptRetry`：同轮两 tag 删除重建，Hook 仅使第二个 replacement `inbound_add` 失败；首次失败后第一新实体长连接/载体可用且旧两实体连接已断/旧 mux 不复活；清故障 Retry 后第二新实体建立、第一新实体原连接与新流/载体继续工作、重复 Retry 不误关，最终 applied/pending=0。
+- `TestCoreApplyMarkAppliedFailureReceiptRetry`：新实体重建成功后注入 `markCoreApplyApplied` 写失败；首次结果 failed/非 applied、错误可观察、DB pending 保留；新实体真实长连接建立后持续失败自动 drain 严格封顶 3 次（mark 调用=3，之后不再调用/不再重放删除），新实体连接/新流存活；清故障手动 Retry 只补登记并 applied，新连接继续，旧凭据连接不复活。
+- `TestCoreApplyStartSnapshotMarkFailureDoesNotReplayDelete`：Stop→Start 从提交快照启动新实体、登记持续失败时 SetMaintenance(false) 返回错误但核心运行；建立新实体连接后多次 watchdog `StartCore` 自动重试有界（mark 调用 ≤3）且不重放旧 delete；清故障 Retry 登记成功，新连接存活。
+- `TestCoreApplyReloadSnapshotMarkFailureDoesNotReplayDelete`：同轮 `ReloadConfig`+删除重建，Stop→Start 重载成功但登记失败；首次 failed/非 applied、旧连接由 Stop 断开；新实体长连接在失败重试中保持；清故障 applied。
+- `TestCoreApplyPartialReceiptThenNewDeleteIntentSameTag`：旧部分失败已有 receipt 后，新版本再次同 tag 删除重建（新 token/新实体 ID）；重试必须撤掉第一替换实体并安装最新实体，不被旧 receipt 跳过。
+- `TestCoreApplyPartialReceiptThenCompatibleRotation`：部分失败 receipt 覆盖新实体后，同实体 bob 凭据轮换作为兼容更新执行：旧 bob 载体/连接撤旧、未变 alice 载体/连接保留；随后清另一入口故障重试，两个新实体/新 bob 正常且无重复误关。
+- `TestCoreApplyPendingCompactionPreservesDeleteIntentTokens`：超过 `maxCoreApplyPending` 时 `compactPendingLocked` 保留旧删除意图 token、较新删除 token 取最大、旧格式 removals-only 任务推断原 Version token。
+- 原有 round4/round5 全部双库/真实回环约束（含结构回退硬断言、删除重建成功/Add 失败/旧 pending、显式 restart/disable/delete/rename、失败中改目标、取消 plan、协议更换、直接 UpdateInboundsUsers、稳定 ID 同名交错、计费守恒）全部保持通过。
+
+## 验证命令与结果
+
+- 日志（`tmp/05-apply/`）：`round6_red.log`（SQLite 真实红灯；PG 子项为 socket 缺失，不作为 PG 业务证据，PG 真实红灯见上述 `independent-pg-before.log`）、`round6_sqlite_full.log`、`round6_pg_full.log`、`round6_race_dual.log`（17 项顶层、16 项双库子测试 `-race` 全 PASS、0 DATA RACE）、`round6_build.log`、`round6_vet.log`、`round6_gofmt.txt`、`round6_diff_check.txt`。
+- 结果：`go test ./service ./core ./core/identity ./core/usersession -count=1`（SQLite）PASS；`SUI_TEST_PG_DSN=<私有 socket> go test ./service -count=1` PASS；双库定向 `-race` PASS；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。
+
+## 范围与遗留风险
+
+- **支持**：VLESS 原地/结构重建、同 tag 删除重建的多 tag 部分成功重试、mark-applied 写失败、StartCore/ReloadConfig 已应用快照但登记失败的重试安全、新删除意图覆盖旧 receipt、兼容更新/轮换、pending 压缩/旧格式、原失败回执/重试上限/脱敏。
+- **未接/未改**：其他协议代际仍 `Supported=false`；核心/数据库/API/06B/09 限制/计费/前端不改；规模真实容量未测；未使用 sleep。
+- **残余说明**：完成凭证为当前运行 Box 的进程内状态，Box 变化即失效并由 StartCore 完整快照 receipt 接管；若绕过 `Core.Start`/`ConfigService` 直接启动核心或跨进程只恢复 DB 不经过启动快照路径，则不在凭证覆盖范围。登记写回持续失败达到重试上限后自动重试暂停（状态 failed 可见），需要手动 Retry 或新版本/恢复写回后继续，不无限空转。
+
+
+---
+
+# 第七轮：完成凭证防重放、真实 mark 回报丢失对账与弱引用释放
+
+## 起点、提交与原始红灯
+
+- 起点：`b244b6cdfdba7a8c501de7f69ee10c8c034f7995`（干净，未合并任何 SHA）。写区仅 `service/core_apply.go`、新增 `service/core_apply_round7_test.go`、`service/config.go`（Start/Stop/Restart 的凭证释放与状态返回接缝）、`docs/100k-apply.md`；未改既有测试、core、数据库布局、API 或 06B。
+- 分项提交：
+  - `3e1916291bcf00e6726bc3a7ae785f9e08ff415e` `test(core-apply): add red coverage for snapshot receipt replay and mark ack loss`（新增红灯测试 + 窄 `coreApplyAfterMarkCommitHook` 接缝与空接缝声明）
+  - `4c074d60e696c2a4abad0ab928a087a129ff3ec6` `fix(core-apply): filter snapshot-covered pending intents and keep compact part versions`（第 1 项：旧 reload/restart 不重放、混合压缩保留版本段、新撤权可前进）
+  - `28da509cf2f768d1e81dceed748cad218944d7a1` `fix(core-apply): reconcile lost mark acknowledgements and surface start registration failures`（第 2 项：真实 commit 成功后回报丢失按 DB 证据对账；startCore 登记失败可见）
+  - `cd796e05ad54f2c6b52606db1c48f723511d125e` `fix(core-apply): release box receipts weakly and prune stale replacement entries`（第 3 项：弱引用 Box、停核/重启释放、按 pending 删除意图清理 replacement 凭证）
+  - 本文件所在文档提交。
+- 原始红灯 `tmp/05-apply/round7_red.log`（SQLite + 私有 PG17 Unix socket 禁 TCP，8 项 16 子项全部失败）：
+  - reload/restart 等价场景：解除 mark 写回故障后只轮换 bob 的真实 Save，旧 `ReloadConfig`/`RestartInboundIDs` 被 union 重新带回，reload/restart 次数从 1 变 2 并再次重启整核/入口。
+  - 阻断旧 mark 时新撤权场景：旧 reload 在新 Save 时重放（reloads=2）。
+  - 并发压缩混合场景：pending 被压成无版本段的单/双任务，无法剔除已由当前 Box 应用的旧 reload 部分。
+  - post-commit ack 丢失：真实 mark 事务已提交后接缝返回错误，`applyPendingCore`/观测 mark 仍返回 `core apply state write failed`。
+  - startCore：mark 失败且 pending 到重试上限后 drain 返回 nil，`StartCore` 返回 nil，登记失败被当成成功。
+  - 弱引用/清理：空接缝下 stale replacement receipt 仍保留，无法验证有界清理。
+
+## 修复设计（最小、现有任务结构、Box 局部）
+
+- **按当前 Box snapshot receipt 过滤已完成任务段**：`loadPreparedCoreApply` 只对版本号大于当前 Box snapshot receipt 的 pending 任务/段构造 union 请求与 delete intent 版本；仍保留 `prepared.State.Pending` 供可见性与有界登记重试。`RegisterCoreApplyTx` 在写新任务前把 snapshot receipt 覆盖的旧 pending 任务（及压缩任务中被覆盖的段）对账为 `applied` 并在同一事务保存，因此新版本/压缩不会混入已完成旧意图；`recordCoreApplyFailureWithReconcile` 在新 apply 失败时同样对账已覆盖旧段后只累加未覆盖失败，mark 登记失败路径仍保守保留 failed 可见。
+- **压缩保留版本段（不新增动作日志）**：`coreApplyTask` 增加 `parts [{version, req}]`，仅 `compactPendingLocked` 合并超过上限时按原任务保存版本段；`expandPendingTasksForApply` 在装载/对账/压缩时展开，`unionPendingRequest` 继续使用既有请求结构与 delete token。旧格式无 `parts` 任务完全兼容。压缩/并发提交混合时，旧 reload/显式 restart 段被过滤，新撤销/更新段保留执行，不会丢整条压缩任务，也不会被旧 mark 失败无限阻止新撤权。
+- **真实 mark commit 后回报丢失对账**：新增窄接缝 `coreApplyAfterMarkCommitHook(version)` 位于 `tx.Commit()` 成功之后才返回错误，区别于提交前保存失败的 `coreApplyMarkAppliedHook`。`markCoreApplyAppliedObserved` 收到 mark 错误后先按实际 DB 状态核对 `coreApplyVersionConfirmedApplied`：当 pending 已无 ≤version 任务且 `Applied >= version` 或 outcome 为 applied/noop，确认已提交则清理内存失败并返回成功，不回写 failed、不触碰更高版本 pending；未确认/读取失败则沿用保守 `core apply state write failed` failed 可见路径。`CoreApplyResultOf` 对无 pending 且 `version <= Applied` 的陈旧 pending outcome 归为 applied。
+- **startCore 不把可见登记失败报成功**：`startCoreLocked` 只要 `drainErr != nil` 即返回错误；`coreApplyRegistrationFailureError` 只读核对当前 snapshot receipt 覆盖的 pending 任务是否仍带失败/attempt 记忆，若 mark 失败已到重试上限导致 drain 返回 nil 仍返回可见错误，不增加重试次数。运行中分支 `StartCore` 同样返回该可见错误，直到 `RetryCoreApply` 重置或新版本恢复。
+- **完成凭证改为弱引用并及时清理**：`coreApplyReceiptBox` 改为 `weak.Pointer[core.Box]`，比较时临时取当前运行 Box，全局状态不再强引用退休 Box/tracker/路由/用户表；`startCoreLocked` 启动前、`stopCoreLocked`/`restartCoreWithConfig`/`restartCoreFromPrepared` 实际 Stop 后（无论 Stop 是否返回错误都已 detach）调用 `clearCoreApplyReceipts`；直接 `corePtr.Stop()` 绕过 lifecycle 时弱引用仍可被 GC 回收。版本 0 不记录 snapshot/replacement receipt。
+- **replacement 表有界清理**：`pruneCoreApplyReplacementReceipts(needed)` 在 `loadPreparedCoreApply` 按当前未覆盖 pending delete intent tags 清理不在集合中的旧凭证，无 pending 时清空；只删除不再需要的 tag，不淘汰仍被 pending 删除意图引用的有用凭证。其规模上界为当前 pending 删除意图 tag 集合（并且 Box 变化/snapshot 完整凭证/停机清空），不是全局无限增长；未引入任意 LRU 淘汰，避免误踢仍有效的实体。
+
+## 新增测试（双库 SQLite + 私有 PG17 Unix socket 禁 TCP、本机回环 TCP/smux、无 sleep）
+
+- `TestCoreApplyRound7ReloadMarkFailureThenCompatibleNewSave`：真实 `ReloadConfig` 成功但 mark 失败后建立 alice/bob 新实体长连接；清除 mark 故障后用真实 Save 仅轮换 bob。验证 reload 次数保持 1、Box 指针不变、旧 pending 对账 applied、alice 原流和原载体新流存活、bob 旧代际断且旧 mux 不能开流、新 bob 凭据生效、pending/applied 正确推进。
+- `TestCoreApplyRound7ExplicitRestartMarkFailureThenCompatibleNewSave`：显式 `RestartInboundIDs` 入口重复同样验证：restart 次数保持 1、Box 身份不变、alice 载体/流保留、bob 轮换撤旧且新凭据生效。
+- `TestCoreApplyRound7PostCommitMarkAckLostReconciles`：`coreApplyAfterMarkCommitHook` 在真实 mark 提交后返回错误，验证从实际 DB 对账 applied、无 failed 覆盖/失败内存残留、旧代际断开、新凭据、重复 Retry 不破坏新连接。
+- `TestCoreApplyRound7PostCommitMarkAckLostLeavesHigherPending`：pending 含 V 与更高 W 时 V 的 mark 已提交但回报丢失，验证 V 对账 applied、W 保持 pending/attempts=0/Error 空，不被失败回写；随后 W 正常 applied。
+- `TestCoreApplyRound7StartCoreReportsCappedRegistrationFailure`：Stop→Start 后持续 mark 失败，验证 Start/StartCore 在可见登记失败和 attempts 封顶后均返回非 nil，mark 尝试严格 = `maxCoreApplyTries`，不额外重试；手动 Retry 后恢复 applied。
+- `TestCoreApplyRound7ReceiptWeakReleaseAndPrune`：验证 replacement prune 只删 stale 保留有用、snapshot receipt 不被误删；版本 0 不记录；正常 StopCore 清理凭证并允许旧 Box GC（weak 收集）、新 Box 不继承旧凭证；配置无效导致 Restart 失败（Stop detach 后 Start 失败）清理并 GC；绕过 lifecycle 直接 `corePtr.Stop()` 旧 Box 也可被 GC。
+- `TestCoreApplyRound7ReloadMarkFailureThenNewRevocationWhileMarkBlocked`：旧 reload pending 的 mark 写入持续失败并达到自动上限后，新 Save 轮换 bob 仍能提交并立即撤销旧 bob/安装新凭据、alice 保留、旧 reload 不重放；清故障 Retry 后 pending/applied 收敛。
+- `TestCoreApplyRound7ConcurrentCompactMixedReloadAndRevocation`：reload apply 中用同步屏障并发提交 bob 轮换与超过 `maxCoreApplyPending` 的新任务触发压缩，使旧 reload 与新撤销混在同一压缩任务；验证压缩任务保留 parts、旧 reload 不重放、新 bob 撤权/轮换生效、alice 保留、pending 推进 applied。
+- 原 round4/5/6 所有断言与测试保持未改并继续通过。
+
+## 验证命令、日志与结果
+
+- 日志（`tmp/05-apply/`，不提交，原始 red log 未改）：
+  - `round7_red.log`（红树 SQLite + 私有 PG17 双库 8 项 16 子项真实失败）
+  - `round7_sqlite_full.log`（SQLite：`go test ./service ./core ./core/identity ./core/usersession -count=1` PASS）
+  - `round7_pg_full.log`（私有 PG17 Unix socket 禁 TCP：`SUI_TEST_PG_DSN=<private> go test ./service -count=1` PASS）
+  - `round7_race_dual.log`（25 项定向双库 `-race`、48 子测试、24 个 postgres 子测试 PASS、0 DATA RACE）
+  - `round7_build.log`、`round7_vet.log`、`round7_gofmt.txt`、`round7_diff_check.txt`
+- 结果：SQLite 受影响整包 PASS；PG17 服务整包 PASS；定向双库 `-race` PASS 0 race；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。验证前已确认私有 PG socket 存在且 `select 1` 成功，`-v` 日志显示 sqlite/postgres 子测试实际进入目标路径（真实回环 TCP/smux）。
+
+## 本轮支持范围、未测与遗留
+
+- **支持**：当前 Box 已完成的 snapshot/replacement 凭证防重放；旧 reload/restart 不因后续兼容 Save 重放；压缩/并发混合旧已完成段与新撤销段；真实 mark 提交成功但回报丢失按 DB 证据对账；启动/运行中可见 pending 登记失败不被报成功；弱引用与停核/重启清理；replacement 凭证按 pending 删除意图清理。
+- **未测/未改边界**：非 VLESS 协议、06B 停核/结算、09 定向连接/IP/限速、API 最终接线与前轮未支持路径保持不变；未测真实 UDP 回环、大规模并发/P99。未模拟 mark 提交成功后同时 DB 不可读的未确认路径（代码保守回落 failed 可见，已有提交前失败测试覆盖保守可见，但无独立故障注入测试）。replacement 表上界是“当前 pending 删除意图 tag 数”，单次 pending 删除极多 tag 时仍按实际需要保留，不做可能误踢的任意淘汰。持续 mark 写失败到上限后仍需手动 `RetryCoreApply` 或新版本恢复，不无限重试。
+
+---
+
+# 第八轮：压缩后隐藏的无界 pending 段历史收敛
+
+## 起点、提交与原始红灯
+
+- 起点：`fd41ab3fb0a1b49f7382ac3bfc6957dbc9237e70`（干净，未合并任何 SHA）。写区仅 `service/core_apply.go`、新增 `service/core_apply_round8_test.go`、`docs/100k-apply.md`；未改既有 round7 测试、core、数据库布局、API 或 06B。
+- 分项提交：
+  - `15099ac2eed4dfffd85097dc49c6c875e671f997` `test(core-apply): add red coverage for unbounded compacted part history`（新增纯函数/真实 DB/真实 reload+restart 红灯测试；`parts` 结构/协议未改）
+  - `48b1d68998a194c1707465b3d00478294501c1c8` `fix(core-apply): coalesce compacted pending intents to latest versions`（在现有 `coreApplyState`/`coreApplyTask.Parts` 内按原子意图最新必要版本归并；补旧多段/无 parts/delete token 兼容测试与绿灯断言校准）
+  - `4c23a2bec22078218492a1b1605a3a0092ea15ad` `fix(core-apply): align compacted removal slot with delete intent token version`（删除意图 token 大于原 part 版本时对齐 removal 版本桶，避免产生无 delete tag 的孤立旧 removal 段）
+  - 本文件所在文档提交。
+- 原始红灯 `tmp/05-apply/round8_red.log`（SQLite + 私有 PG17 Unix socket 禁 TCP，双库真实进入业务）：
+  - `TestCoreApplyRound8CompactionRepeatedIntentBounded`：同一 `IdentityChanged` 连续提交在不同压缩轮次留下 `pending=1` 但内部 `parts/intents` 分别为 33/65/97/129/161/257/513，`pendingBytes` 从 1566 增长到 24061，`stateBytes` 从 2792 增长到 28845（257 起已超过上限 16384）；同一 ID 反复 321 次留下 321 段；不同 ID/tag 循环 161 次留下 161 段而非按不同意图收敛。
+  - `TestCoreApplyRound8CompactionRealDBBounded`：真实 SQLite 与 PG17 提交 33/65 次后，DB 外层 pending 均为 1，但内部 parts=33/65、pendingBytes=1567/3039、持久化 state 字节=2826/5450。
+  - `TestCoreApplyRound8CompactionKeepsFreshReloadAndRestart`：真实新 reload 先压缩两轮后内部 parts=65（未通过上界检查）。
+  - `TestCoreApplyRound8CompactionSnapshotBoundaries` 在红树只是边界过滤器通过，不能证明历史有界（绿灯保留该语义检查）。
+
+## 修复设计（按原子意图最新必要版本归并，现有结构内）
+
+- **原子意图模型（不新增持久化表/动作日志/依赖）**：`compactCoreApplyParts` 先把 `taskApplyParts` 展开（兼容无 `parts` 旧任务与上一版多段任务），对每段调用既有 `normalizePendingTaskRequest`（保留旧格式 removals-only 删除意图 token 推断），再按动作字段提取原子意图并只保留其**最新版本**：
+  - 列表字段按 field+值（inbound/outbound/endpoint/service ID、removal/restart tag、client ID）聚合最新版本；同一 ID/tag 重复更新覆盖版本而不是追加历史段。
+  - `InboundDeleteTags` 按 tag 保留最大 intent token 与最新段版本；旧 token 被新删除意图覆盖时按既有取最大语义保留最新有效 token。
+  - `SyncLimits`、`SyncProxyPolicies`、`ReloadConfig`、`IdentityChanged` 各保留最新版本；同一动作在覆盖点前后均有请求时保留较新版本。
+  - 重建 `Parts` 时按最新版本桶合并，字段列表由既有归一化排序去重；外层 `Req` 仍由 `unionPendingRequest` 从这些段合成，执行与快照 receipt 过滤语义保持既有约定。
+- **旧 oldTag removal 兼容保护**：旧 `addInboundUpsert(id, oldTag)` 会同时带 `InboundUpsertIDs` 与 `InboundRemovals`（无 delete tag）；拆分后若其 upsert 最新版本前移，单独保留 removal 段会被旧格式规则误判为显式删除。新实现为每个非删除 removal tag 记录其最新出现段的 upsert/restart 配对 guard，并在该版本段内保留配对 ID；该 guard 仅是同一最新意图的重复字段，不会增加未覆盖 union 的动作种类或新版本段。旧无 `parts` removals-only 删除任务仍按原版本推断 token；旧多段任务同样先归一化再归并。
+- **上界与不同实体/版本段关系**：压缩后的 `Parts` 数量不超过“各最新版本桶数”，而每个非空段至少含一个原子意图，因此 `parts <= 原子意图总数`。原子意图总数 = 12 个列表动作字段（inbound IDs/upsert/removal/restart、outbound、endpoint、service、client revoke）+ delete tag token 条目 + 4 个布尔标志所涉及的不同待办实体/tag 数量；同一意图重复提交 N 次仍为 1 个意图/1 个版本段，不同 ID/tag 则与必要待办实体数线性相关（这些实体本来就必须在 pending 中存在），与提交次数/压缩轮数无关。外层 `Pending` 仍由既有 `maxCoreApplyPending=32` 限制（压缩后 1 个合并任务 + 后续新任务），`Outcomes` 仍由既有 `maxCoreApplyResults=128` 限制；没有再引入任意截断或 LRU。
+- **快照覆盖/新动作安全**：快照覆盖点以下的所有旧意图因最新版本 ≤ 覆盖版本被过滤；若同一动作（reload/restart/delete/ID 更新）在覆盖点后再次提交，其最新版本 > 覆盖版本，仍会执行一次；旧 reload/restart 不会因新兼容变更重放，新 reload/restart、新删除意图 token 不会丢失；删除后重建/deferred fresh Add、实际轮换/撤权仍走原有 apply 路径，未回退为整核全局重启。未在内存暂存状态或新锁上做文章，不改 `lifecycleMu`/事务等待顺序。
+
+## 新增测试（双库 SQLite+PG17 私有 Unix socket 禁 TCP，真实回环 TCP/smux 沿用原 round7 断言）
+
+- `TestCoreApplyRound8CompactionRepeatedIntentBounded`：纯函数多轮压缩到 33/65/97/129/161/257/513 次同一 `IdentityChanged`，记录并断言 `pending=1`、`parts=1`、`intents=1`、`pendingBytes` 常量（103/105）与完整 state 字节受既有 outcomes 上限约束（257/513 均 4889，不再随提交增长）；另覆盖同一 inbound ID 反复 321 次收敛为 1 段/1 意图、不同 3 ID+2 tag 循环 161 次仅 3 段/3 意图且每个 tag 删除 token 为最新版本。
+- `TestCoreApplyRound8CompactionSnapshotBoundaries`：多轮压缩后按覆盖点过滤：旧 reload/旧 ID/旧 restart/旧 delete 被过滤，较新重复 identity 保留；同一 reload 在覆盖点前后均有请求时较新 reload 保留、全部覆盖后清空；旧 restart 与旧 delete 过滤而新 restart/新删除保留且 token 正确。
+- `TestCoreApplyRound8CompactionPreservesOldMultipartAndDeleteTokens`：构造上一版无 `parts` 与应用旧多段 `Parts` 混合（含旧格式 removals-only 删除、旧 reload、oldTag removal 配对 upsert、旧/新显式删除 tag），跨 110 次压缩后仅 7 段/7 意图，所有 delete token（1/35/65/80）与 oldTag 非删除分类保持，覆盖点过滤正确且不误删新删除意图。
+- `TestCoreApplyRound8CompactionRealDBBounded`：真实 SQLite 与 PG17 小样提交 33/65 次，停止/无 snapshot receipt 下记录外层 pending=1、parts=1、pendingBytes=103 恒定，持久化字节 1362/2514（增长仅来自既有有界 outcomes，pending 历史不增长）。
+- `TestCoreApplyRound8CompactionKeepsFreshReloadAndRestart`：真实 `ConfigService.Save` reload 与真实 `RestartInboundIDs` 各自在 64 个 identity 提交触发两轮压缩后，先注入一次 apply 失败再手动 Retry；验证失败时 pending 仍收敛（reload/restart<=2 段、pendingBytes<=512）、恢复后成功 reload/restart 恰执行一次、Box 身份变化/保持符合语义、旧/新连接行为与原 round7 一致。
+- 原有 round4/5/6/7 全部测试（包括真实 TCP/smux、同 tag 重建、mark 回报丢失、弱引用）未改断言并全部继续通过。
+
+## 验证命令、日志、增长数据与结果
+
+- 日志（`tmp/05-apply/`，原始日志未改）：
+  - `round8_red.log`（红树 SQLite+PG17 双库真实失败，含增长数据；旧多段兼容测试属于修复提交新增）
+  - `round8_green_growth.log`（双库 `TestCoreApplyRound8*` 绿与完整 metrics）
+  - `round8_sqlite_full.log`（`go test ./service ./core ./core/identity ./core/usersession -count=1` PASS）
+  - `round8_pg_full.log`（私有 PG17 Unix socket：`SUI_TEST_PG_DSN=<private> go test ./service -count=1` PASS）
+  - `round8_race_dual.log`（30 项定向 `-race`、52 子测试、26 个 postgres 子测试 PASS、0 DATA RACE）
+  - `round8_build.log`、`round8_vet.log`、`round8_gofmt.txt`、`round8_diff_check.txt`
+- 同一 `IdentityChanged` 纯函数多轮（红 → 绿）：
+  - 提交 33：red parts=33 pendingBytes=1566 stateBytes=2792 → green parts=1 pendingBytes=103 stateBytes=1329
+  - 提交 65：red parts=65 pendingBytes=3038 stateBytes=5416 → green parts=1 pendingBytes=103 stateBytes=2481
+  - 提交 97：red parts=97 pendingBytes=4510 stateBytes=8040 → green parts=1 pendingBytes=103 stateBytes=3633
+  - 提交 129：red parts=129 pendingBytes=6013 stateBytes=10691 → green parts=1 pendingBytes=105 stateBytes=4783
+  - 提交 161：red parts=161 pendingBytes=7517 stateBytes=12235 → green parts=1 pendingBytes=105 stateBytes=4823
+  - 提交 257：red parts=257 pendingBytes=12029 stateBytes=16813 → green parts=1 pendingBytes=105 stateBytes=4889
+  - 提交 513：red parts=513 pendingBytes=24061 stateBytes=28845 → green parts=1 pendingBytes=105 stateBytes=4889（outcomes 达既有 128 上限后整态字节平台）
+- 真实 DB 小样（SQLite 与 PG17 数值一致）：
+  - 提交 33：red pending=1 parts=33 pendingBytes=1567 persistedBytes=2826 → green pending=1 parts=1 pendingBytes=103 persistedBytes=1362
+  - 提交 65：red pending=1 parts=65 pendingBytes=3039 persistedBytes=5450 → green pending=1 parts=1 pendingBytes=103 persistedBytes=2514
+- 结果：SQLite 受影响整包 PASS；PG17 服务整包 PASS；双库定向 `-race` PASS 0 race；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。验证前已确认私有 PG socket `select 1` 成功，日志包含 sqlite/postgres 子测试实际进入。
+
+## 范围边界与未测
+
+- **支持**：现有状态结构内重复意图、不同 ID/tag、旧无 `parts`/旧多段任务、删除 token、覆盖点前后同动作、混合失败、真实新 reload/restart 的多轮压缩有界化；原 round7 真实 TCP/smux 行为不回退。
+- **上界性质**：不是常量上界；当一次或多次待办涉及大量不同实体 ID/tag 时，pending 段数/序列化大小仍随这些**必要待办实体/意图数**增长。相同意图重复提交不再增长 pending 段或 pending 字节；完整 state 字节还包含既有有界 `Outcomes`（最多 128 条）与最多 32 个后续未压缩任务。
+- **未测/未改**：非 VLESS 协议、06B 停核/结算、09 定向连接/IP/限速、API 最终接线、真实 UDP 回环、50k/100k 持续并发/P99 不变；未做跨进程 long-running 内存/磁盘 P95 压测，所有规模外真实协议验证仍为本机回环小样。没有持久化新表、依赖或另一套动作日志。

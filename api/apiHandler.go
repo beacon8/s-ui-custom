@@ -1,6 +1,7 @@
 package api
 
 import (
+	"net/http"
 	"strings"
 
 	"github.com/alireza0/s-ui/util/common"
@@ -21,14 +22,20 @@ func NewAPIHandler(g *gin.RouterGroup, a2 *APIv2Handler) {
 }
 
 func (a *APIHandler) initRouter(g *gin.RouterGroup) {
+	g.Use(databaseSwitchFenceMiddleware(g.BasePath()))
 	g.Use(func(c *gin.Context) {
 		path := c.Request.URL.Path
-		if !strings.HasSuffix(path, "login") && !strings.HasSuffix(path, "logout") {
+		base := strings.TrimSuffix(g.BasePath(), "/")
+		rel := strings.TrimPrefix(path, base)
+		exempt := (c.Request.Method == http.MethodPost && rel == "/login") ||
+			(c.Request.Method == http.MethodGet && rel == "/logout")
+		if !exempt {
 			checkLogin(c)
 		}
 	})
 	g.POST("/:postAction", a.postHandler)
 	g.GET("/:getAction", a.getHandler)
+	registerClientResourceRoutes(g, func(c *gin.Context) string { return GetLoginUser(c) })
 }
 
 func (a *APIHandler) postHandler(c *gin.Context) {

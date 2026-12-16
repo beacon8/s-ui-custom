@@ -340,3 +340,72 @@ npm run build   # vue-tsc + vite build passed
 ### 4. 恢复结果未知与旧快照交接补充
 
 - 明确：恢复结果未知或失败时，不可把旧快照/旧库缓存当作有效状态继续写入。后续组合树须先隔离旧库相关的可写选择（client selection/路由选择等）和缓存，核实实际数据库状态（成功/失败/安全备份）后再恢复服务；本轮不改接线、API/CLI、05、schema 或其他工作树。
+
+## 十、V6-A：合入 V6 候选，进程内 API 请求隔离与恢复结果分类
+
+### 1. 合入核对
+
+- 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `58d65f5c1ebd7d96649f049771f05a5915717583`。
+- 仅执行授权合并 `git merge --no-ff --no-edit 7b45011dae583ecfb50c829d8d8583e2ff736960`，无冲突、无其他 SHA 合入。
+  - `git merge-base --all HEAD 7b45011` 唯一为 `58d65f5c1ebd7d96649f049771f05a5915717583`；`9795aa3^{tree}` 与合并前 HEAD 树相同（`cd504e050de4c54d1fc62c64c240ee116eeead8d`）。
+  - 目标父链核对：`516d823→0cf238a→326e890→5c44f40→b388bbb→86839a2→cb4aaa0→7b45011`。
+  - 相对合并前共 68 个改动文件（V5.1 集成测试/文档、V6 客户 API/UI、service/client* 与 user、两个 handler、接缝测试/文档）；`git diff --name-only HEAD..7b45011 -- database cmd` 为空，未改 data 的 `database/` 或 `cmd/`。
+  - 合并提交 `9445e6b5ef6d1dc749a97c7cba9b1236912885f3`，双亲 `58d65f5c... + 7b45011d...`；合并后树 SHA `42a3c7e1e0aadb7f0cae65baf5e11957d3df7082` 与 `7b45011` 树相同；合并后工作区干净。
+- `7b45011` 是含红灯的 V6 候选，不是通过版本：原 `TestIntegrationV604RestoreFrozenSelectionInvalidation` 在 SQLite/PG 两库均失败，旧选集和 cursor 恢复后仍返回 HTTP 200（归档证据 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-v6-7b45011/independent-race.log`：selection 读 `[1]`、cursor 读 `[2]`）。本轮不修改该测试，按原断言修绿。
+
+### 2. 实现
+
+- 新增 `api/restore_fence.go` 共用请求隔离与故障状态：
+  - 路由判定使用 Gin 真正命中的完整路由模板、方法与 action 参数精确匹配（`POST` + `c.FullPath() == <base>/:postAction` + `action ∈ {restoreConfirm, importdb}`），不使用路径包含/前缀猜测；只把同库恢复确认与原始 SQLite importdb 归为切换，`restorePreview`、备份、旧 `getdb`、迁移预检/独立空目标确认及全部客户资源路径均为普通共享请求。
+  - 两个路由组 `api/apiHandler.go`、`api/apiV2Handler.go` 均在鉴权中间件之前注册 `databaseSwitchFenceMiddleware`，覆盖新旧资源、POST/PATCH/DELETE、旧 save/import/换绑/读取以及 Cookie/Token 两种鉴权，从主体解析前保持到整个 handler 返回。
+  - 普通请求只取共享计数，可并行；切换请求非阻塞获取独占槽：有在途普通请求或已有切换时立即返回 `another database operation is in progress`（不消费预览、不排队、不等待）；切换期间新普通请求同样被非阻塞拒绝；无重入（第二切换直接 busy）、无固定延时屏障。保持既有 `WithDatabaseOperation` 调用顺序（API fence → 维护锁），无锁序反转；busy 仍在取锁处保留预览，锁内复验与一次性确认语义不变。
+  - 成功后仍在独占与维护锁内调用 `service.InvalidateClientSelections()` 并清理全部待确认恢复预览（`clearPendingRestores`：在 `pendingRestoreMu` 下停 timer、删除表项，解锁后删除暂存文件；当前请求的 `defer os.Remove` 也在维护锁回调返回前执行）。失败分类前不清理其它有效预览。
+  - 故障隔离状态 `blocked/blockedMessage` 持久保留在进程内：一旦置位，后续普通和切换请求均被明确提示人工核实并拒绝；不提供运行时自动解锁/重试开关。`resetDatabaseSwitchFenceForTest` 仅为测试内无环境/请求入口的状态清理，生产恢复必须人工核实并重启进程。
+- 新增 `database/restore_uncertain.go`（仅该小文件，未改 data 的 suibak/schema/migration 文件）：`IsMigrationCommitUncertain(err)` 用 `errors.As` 识别既有 `migrationCommitUncertainError`，不解析英文错误文案。
+- `api/restore.go`：
+  - 成功提交后立即在维护锁回调/切换独占内失效旧 client selection、续页会话并清理所有旧恢复预览；成功响应保持原 `{safetyBackup, manifest}` 约定。
+  - `RestoreBackupConfirmed` 返回不确定 Commit 类型时：按保守结果处理，失效旧选择与预览、置故障隔离、返回固定“outcome uncertain / manual verification / do not retry”提示，不泄露内部错误或路径，不调用重启；实际可能已提交的数据由运维核实。
+  - 确定未写入的校验失败与明确回滚（非不确定类型错误）不失效选集、不清理其它预览、不隔离，也不触发重启。
+  - `triggerRestart` 同步错误不再忽略：数据库已提交时仍保留失效/清理结果，返回固定“已恢复但重启调度失败，需人工核实并手动重启、不要重试”非成功提示并对进程置故障隔离，不泄露原始异常；异步 SIGHUP 调度成功仍保留原成功响应，但仅表示已调度，不等于重启或核对成功。
+- `api/apiService.go` 仅 `ImportDb` 入口：
+  - 进入维护锁前预检 PostgreSQL 模式与非 SQLite 文件头：这些可证明未写盘的情况保持原错误，不失效选集、不隔离。
+  - 入口预检后 `database.ImportDB` 无阶段信号，任何非 nil 错误均无法证明是否已替换/是否已回滚成功，按保守策略失效旧选择/清理旧预览、置故障隔离并返回固定“import outcome uncertain / manual verification / do not retry”提示，不泄露原始异常；未改 `database/backup.go`（若下轮要精确区分“有效 SQLite 但非 s-ui 库”等写前校验失败，需先协调新增窄阶段信号）。
+  - `database.ImportDB` 返回 nil 即已替换：即使随后 `EnsureSubscriptionShortCodes` 失败，仍先失效旧选择并清理旧预览，再置故障隔离并返回固定“已导入但后置步骤失败，需人工核实并手动重启、不要重试”提示；不再当作未替换/可重试。`ImportDB` 内部同步重启错误同样落入保守分支，异步 SIGHUP 调度成功不等于已完成重启核对。
+  - 用包内 `ensureSubscriptionShortCodesAfterImport` 测试接缝模拟写完后失败；生产始终调用真实 `service.EnsureSubscriptionShortCodes`。
+- 新增 `service/restore_fence_hooks.go`：仅把既有 `clientSingleAfterLoadHook` / `clientBatchAfterVerifyHook` 包成测试可用的暂停适配器，生产保持 nil，不读取请求/环境/运行时配置，用于跨包 API 集成测试构造真实在途 PATCH/批写屏障。
+- 说明：本轮仅实现进程内 API 层在途请求隔离与结果分类，不实施 V6-B，不宣称整机切库安全。
+
+### 3. 测试与证据（umask 077、临时 SQLite、PG17 私有 Unix socket 禁 TCP）
+
+- 夹具：使用树内忽略副本 `tmp/dbadmin-v5-fixtures/`，已与 `/Users/yuzai/Tools/ip_api/backups/s-ui-custom-schema-fixtures/VERIFY.txt` 三份 SHA256 逐一核对一致；历史包测试设置 `SUI_SCHEMA_FIXTURE_DIR` 指向该副本。PG 使用临时私有 socket 集群 `/tmp/sui-dbadmin-pg-*`（`-h ''` 禁 TCP，运行后停止删除），独立临时 `SUI_DB_FOLDER`/`SUI_DB_ENV_FILE`；未接触现场库、2095、真实凭据或共享服务。
+- 原红灯修绿：`TestIntegrationV604RestoreFrozenSelectionInvalidation`（测试未修改）SQLite/PG 两库均由原 HTTP 200 变为拒绝，见 `tmp/v6a-evidence/v6-red-test-green-pg.log`；原归档红灯见上述 `independent-race.log`。
+- 新增 `api/restore_fence_test.go`（SQLite + PG17 双库真实 Cookie 登录与真实数据库 Token 双入口）：
+  - 在途 PATCH（Token 发起）阻止 Cookie restore、在途批量写（Cookie 发起）阻止 Token restore：切换非阻塞 busy、预览与文件保留、并发普通读取仍成功，写完成后重试恢复成功。
+  - 独占段内 Cookie/Token 普通读取、selection、PATCH、批写，以及重入 restoreConfirm 与 importdb 全部 busy 拒绝；其它待确认预览不被重入请求消费；独占恢复成功后旧预览清空、文件删除、确认拒绝，普通 API 恢复可用。
+  - 成功恢复后：旧 selection、selection cursor、显式 IDs cursor 在两入口均失效；旧 selection 的未执行批写被拒；另一待确认预览文件与 timer 被清理且确认拒绝；成功响应保持 `safetyBackup` 与 `s-ui-20` manifest；恢复后新 selection 正常服务，同一 ID 读到恢复后的不同数据（备份中的旧名称而非恢复前变更名称）。
+  - 真实提交后回报丢失（`database.MigrationCommitFunc` 先 Commit 再返回错误）：两库、两入口响应均明确 uncertain/manual verification/do not retry、不泄露原始错误或路径、不调用重启；数据库实际已提交；旧选集与预览清理；随后 Cookie/Token 普通 GET/PATCH、重试 restoreConfirm、importdb 持续被隔离拒绝；测试内重置后才确认旧 selection 已失效、新 selection 可用。
+  - 明确回滚（`MigrationCommitHook` 注入）与写前校验失败（预览文件被替换）：原选集仍可用、无关待确认预览保留且后续可成功、不触发重启/隔离。
+  - `triggerRestart` 同步报错：恢复已提交、响应明确已恢复但重启调度失败需人工核实/手动重启/不重试、不泄露原始错误；旧选择与预览已清理，后续两入口请求持续隔离拒绝。
+  - 旧 SQLite importdb 实际 HTTP 上传（Cookie 与 Token 两入口）：同 ID 数据被替换、旧选集与旧预览清理/拒绝、新选集可用、成功不隔离不失效鉴权；`EnsureSubscriptionShortCodes` 写完后失败：数据库已实际替换、旧选集/预览仍清理、响应明确已导入但后置失败需人工核实/手动重启/不重试、不泄露原始错误、后续持续隔离拒绝；非法文件头预检失败保持错误且不失效选集/预览、不隔离。
+  - 所有故障隔离测试仅在完成断言后调用包内测试状态重置函数以便同进程后续用例运行；生产无自动或 API 解锁路径。
+- 实际命令与结果（日志保留在树忽略目录 `tmp/v6a-evidence/`）：
+  - 定向双库（含原红灯、新隔离/失效/故障/导入用例）：`SUI_TEST_PG_DSN=... go test ./api -run 'TestRestoreFence|TestRestoreInvalidates|TestRestoreUncertain|TestRestoreDefinite|TestRestoreRestart|TestImportDB|TestIntegrationV604RestoreFrozenSelectionInvalidation' -count=1 -v` → 全通过（`fence-api-targeted-pg.log`）。
+  - 原 V6 四组双库与 V5/V5.1/旧恢复回归：`SUI_TEST_PG_DSN=... SUI_SCHEMA_FIXTURE_DIR=... go test ./api ./service ./cmd ./cronjob -count=1`（umask 077）→ api ok 8.131s、service ok 24.296s、cmd ok 1.298s、cronjob 无测试文件（`full-packages-umask077-pg.log`）。
+  - `go test ./database -count=1`（umask 077 + PG DSN）→ database ok 17.519s（`full-database-umask077-pg.log`；本树全量 database 已通过，未再复现旧 V2 夹具失败）。
+  - 定向 `-race`：`go test -race ./api -run 'TestRestoreFence|TestRestoreInvalidates|TestRestoreUncertain|TestRestoreDefinite|TestRestoreRestart|TestImportDB|TestIntegrationV604RestoreFrozenSelectionInvalidation|TestCookieHTTPRestoreConfirmed|TestRestoreConfirmRejectsReplacedBackupAfterPreview' -count=1`（umask 077 + PG DSN）→ ok 19.792s（`race-api-fence.log`）。
+  - `go build ./api/... ./database/... ./service/... ./cmd/...`、`go vet ./api ./database ./service ./cmd ./cronjob`、`git diff --check` 全通过。
+
+### 4. V6-B 交接（本轮只调查并记录，不实现）
+
+- 管理员 Cookie/Token 缓存刷新：
+  - 现有接入点：`web/web.go:initRouter` 每次 `webServer.Start` 读取恢复库的 `settings.secret`（`SettingService.GetSecret`）构造 `cookie.NewStore`，并 `api.NewAPIv2Handler` → `ReloadTokens` 从 `tokens` 表重新加载内存切片；`app/app.go:RestartApp` 是 Stop/Start，SIGHUP 后约 3 秒才触发，期间当前进程仍使用旧 `APIv2Handler.tokens` 与旧 cookie store secret。`api/session.go` 的 Cookie 只有 `LOGIN_USER` 用户名，未绑定稳定 user ID/session 版本；`api/database_admin.go:requireDatabaseAdmin` 每次按用户名查当前库 users 行（同名重建可得到新 ID，但旧 Cookie 本身仍可能以新身份通过）。
+  - 旧 Token 测试夹具：`api/apiv2_e2e_test.go`（`test-valid-api-token-32-chars!!`）与 `api/client_resource_test.go`（`client-resource-api-token-32chars!!`）都是插入 `model.Tokens` 行后调用真实 `ReloadTokens()`，不是内存注 Token；后续可直接复用并扩展“恢复后旧 Token 被删除/替换/同名重建”场景。
+  - 后续风险：恢复成功响应到 SIGHUP 完成之间旧 Token/旧 Cookie 仍可用；SIGHUP 调度失败/重启失败或 `ReloadTokens` 失败时缓存不刷新；`RestartApp` 不是原子事务，Stop/Start 中途失败可能留下部分服务停机。需在独占切换内确定性地刷新/撤销管理员 Cookie 与 Token 缓存、处理 reload 错误，并补真实 Token 生命周期双库测试；本轮未改 `service/user.go` 或 web/api 鉴权缓存。
+- 迁移预览失效：
+  - `service/database_admin_migration.go` 有内存 `migrationSessions` map、TTL timer、确认 token、私有 `migration-work` 目录与 `lastMigration` 持久化设置；`api/restore.go` 仅清理同库恢复预览。恢复/importdb 切换后旧迁移预检/确认不能跨库，需要按同类锁边界停止 timer、清理暂存、作废确认 ID，并补跨库切换后的拒绝测试；本轮未改迁移代码。
+  - 如要精确区分原始 importdb 的有效 SQLite 写前校验失败（例如非 s-ui 库）而避免保守隔离，需要协调者在 `database/backup.go`/API 边界授权窄阶段信号；本轮按授权仅做保守处理，未改该文件。
+- CLI 独立进程与离线互斥/应用生命周期：
+  - 现有 `cmd/restore.go`/`cmd/backup.go`/`cmd/cmd.go` 通过 `service.WithDatabaseOperation` 的文件 flock 与面板维护操作互斥，但 CLI 是独立进程，无法清空正在运行面板的 `clientSelections`、fence 隔离状态、Cookie/Token 缓存；面板 API fence 也不能感知 CLI 的磁盘替换。CLI 恢复后 `SIGHUP` 只作用于原 API 进程，不能通知 CLI 进程；SIGHUP `RestartApp` 只原进程 Stop/Start，且 `app.Start` 不重新 `database.InitDB`。需要同安装离线互斥/停服切换、面板生命周期（停核心/子服务/cron/HTTP）与重新核对数据库文件的协议。
+- 后台 cron/订阅/旧流量与核心停启：
+  - API fence 只覆盖 HTTP 请求，不覆盖后台 `cronjob`（`WALCheckpointJob`、`depleteJob`、`resetTrafficJob`、`statsJob`、`dynamicLimitJob`、定时备份仅自身走维护锁）、`sub.Server` 订阅请求、核心 `core` 旧连接与旧配置应用；这些可能在恢复期间继续读写旧库或使用旧快照。SIGHUP 的 Stop/Start 发生在维护锁之外并延迟约 3 秒，失败/部分失败与重启后核心状态尚无验证协议。需全局停写/停服屏障、核心与订阅重启健康核对后再恢复流量；当前不宣称整机切库安全。
+- 其它残留：旧 `Save/import` 命名锁与 05 统一提交后应用链未在本轮改动；进程内隔离/故障状态不持久化，完整人工核实路径仍需下一轮与管理员缓存刷新、迁移预览失效、后台停止和核心启停一起收口。`resetDatabaseSwitchFenceForTest` 仅测试使用，生产不得提供自动解锁开关。
