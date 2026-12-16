@@ -452,13 +452,13 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 		return nil, clientDBError("begin create", tx.Error)
 	}
 	settled := false
-	var routeGuard *clientRouteWriteGuard
+	var routeGuard *coreRouteWriteGuard
 	defer func() {
 		if !settled {
 			_ = tx.Rollback().Error
 		}
 		if routeGuard != nil {
-			routeGuard.Release()
+			routeGuard.release()
 		}
 	}()
 	if ce := validateClientInboundAccess(tx, inbounds); ce != nil {
@@ -505,7 +505,7 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 	}
 	routeChanged := clientCoreRoutePairOf(afterState) != (clientCoreRoutePair{})
 	if routeChanged {
-		guard, guardErr := clientTryAcquireRouteWriteGuard()
+		guard, guardErr := clientAcquireRouteWriteGuard()
 		if guard != nil {
 			routeGuard = guard
 		}
@@ -543,7 +543,7 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 		return nil, commitCe
 	}
 	if routeGuard != nil {
-		routeGuard.Release()
+		routeGuard.release()
 		routeGuard = nil
 	}
 	touchClientResourceLastUpdate()
@@ -862,13 +862,13 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 		return nil, clientDBError("begin patch", tx.Error)
 	}
 	settled := false
-	var routeGuard *clientRouteWriteGuard
+	var routeGuard *coreRouteWriteGuard
 	defer func() {
 		if !settled {
 			_ = tx.Rollback().Error
 		}
 		if routeGuard != nil {
-			routeGuard.Release()
+			routeGuard.release()
 		}
 	}()
 	if clientSingleBeforeRowLockHook != nil {
@@ -1249,7 +1249,7 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 	}
 	req, routeChanged := clientCoreRequestForPatch(beforeState, afterState)
 	if routeChanged {
-		guard, guardErr := clientTryAcquireRouteWriteGuard()
+		guard, guardErr := clientAcquireRouteWriteGuard()
 		if guard != nil {
 			routeGuard = guard
 		}
@@ -1271,7 +1271,7 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 		return nil, commitCe
 	}
 	if routeGuard != nil {
-		routeGuard.Release()
+		routeGuard.release()
 		routeGuard = nil
 	}
 	touchClientResourceLastUpdate()
@@ -1308,13 +1308,13 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 		return nil, clientDBError("begin delete", tx.Error)
 	}
 	settled := false
-	var routeGuard *clientRouteWriteGuard
+	var routeGuard *coreRouteWriteGuard
 	defer func() {
 		if !settled {
 			_ = tx.Rollback().Error
 		}
 		if routeGuard != nil {
-			routeGuard.Release()
+			routeGuard.release()
 		}
 	}()
 	if clientSingleBeforeRowLockHook != nil {
@@ -1338,7 +1338,7 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 	// Reuse that transaction-derived result instead of extra global scans.
 	routeChanged := changed
 	if routeChanged {
-		guard, guardErr := clientTryAcquireRouteWriteGuard()
+		guard, guardErr := clientAcquireRouteWriteGuard()
 		if guard != nil {
 			routeGuard = guard
 		}
@@ -1361,7 +1361,7 @@ func (s *ClientResourceService) DeleteClient(id uint, actor string) (*ClientWrit
 		return nil, commitCe
 	}
 	if routeGuard != nil {
-		routeGuard.Release()
+		routeGuard.release()
 		routeGuard = nil
 	}
 	touchClientResourceLastUpdate()

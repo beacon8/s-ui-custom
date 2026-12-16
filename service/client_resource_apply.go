@@ -160,30 +160,15 @@ func clientCoreRequestForDelete(inboundIDs []uint, routeChanged bool) CoreApplyR
 	return req
 }
 
-// clientRouteWriteGuard holds lifecycleMu only for a write that actually
-// changes managed route/outbound state. It never stops the core or changes
-// maintenance; it refuses unless the core lifecycle was already idle and the
-// core is provably stopped (including uninitialized).
-type clientRouteWriteGuard struct {
-	held bool
-}
-
-func clientTryAcquireRouteWriteGuard() (*clientRouteWriteGuard, *ClientResourceError) {
-	if !lifecycleMu.TryLock() {
-		return nil, clientErr("DEPENDENCY_UNAVAILABLE", "client route or exclusive egress changes require an idle core lifecycle; stop the core for maintenance and retry")
-	}
-	guard := &clientRouteWriteGuard{held: true}
-	if corePtr != nil && corePtr.IsRunning() {
-		return guard, clientErr("DEPENDENCY_UNAVAILABLE", "client route or exclusive egress changes require the core to be stopped for maintenance; stop the core and retry")
+func clientAcquireRouteWriteGuard() (*coreRouteWriteGuard, *ClientResourceError) {
+	guard, err := tryAcquireCoreRouteWriteGuard()
+	if err != nil {
+		if guard != nil {
+			guard.release()
+		}
+		return nil, clientErr("DEPENDENCY_UNAVAILABLE", err.Error())
 	}
 	return guard, nil
-}
-
-func (g *clientRouteWriteGuard) Release() {
-	if g != nil && g.held {
-		g.held = false
-		lifecycleMu.Unlock()
-	}
 }
 
 func clientRegisterCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) (CoreApplyHandle, *ClientResourceError) {
