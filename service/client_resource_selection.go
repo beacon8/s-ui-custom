@@ -74,6 +74,7 @@ func InvalidateClientSelections() {
 	clientExportSessions.secret = newClientExportCursorSecret()
 	clientSelections.generation++
 	clientSelections.mu.Unlock()
+	invalidateClientRuntimeSnapshots()
 }
 
 func (s *clientSelectionStore) currentGeneration() uint64 {
@@ -255,6 +256,57 @@ func (s *clientSelectionStore) create(actorID uint, filter ClientPageFilter, _ s
 	return &ClientSelectionResult{SelectionID: selectionID, Count: len(ids), ExpiresAt: snap.expiresAt}, nil
 }
 
+// createFrozen publishes a selection whose stable IDs were already frozen by a
+// valid runtime page snapshot; it performs no full-table scan and checks the
+// restore generation before publication.
+func (s *clientSelectionStore) createFrozen(actorID uint, filter ClientPageFilter, ids []uint, changeID int64, generation uint64) (*ClientSelectionResult, *ClientResourceError) {
+	idSet := make(map[uint]struct{}, len(ids))
+	copied := make([]uint, 0, len(ids))
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if _, exists := idSet[id]; exists {
+			continue
+		}
+		idSet[id] = struct{}{}
+		copied = append(copied, id)
+	}
+	sort.Slice(copied, func(i, j int) bool { return copied[i] < copied[j] })
+	var rawID [24]byte
+	if _, err := rand.Read(rawID[:]); err != nil {
+		return nil, clientErr("INTERNAL", "unable to create selection id")
+	}
+	selectionID := "sel_" + base64.RawURLEncoding.EncodeToString(rawID[:])
+	now := clientResourceNow().Unix()
+	snap := &clientSelectionSnapshot{
+		id: selectionID, actorID: actorID, ids: copied, idSet: idSet,
+		filterHash: clientFilterFingerprint(filter),
+		createdAt:  now, expiresAt: now + clientSelectionTTL, createdChange: changeID,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != generation {
+		return nil, clientRuntimeSnapshotStale()
+	}
+	s.pruneExpiredLocked(now)
+	perActor := 0
+	for _, existing := range s.byID {
+		if existing.actorID == actorID {
+			perActor++
+		}
+	}
+	if perActor >= clientSelectionMaxPer {
+		return nil, &ClientResourceError{Code: "SELECTION_LIMIT", Message: "too many active selections for this administrator; confirm or wait for older snapshots to expire"}
+	}
+	if len(s.byID) >= clientSelectionMaxAll || s.totalIDs+len(copied) > clientSelectionMaxTotalIDs {
+		return nil, &ClientResourceError{Code: "SELECTION_LIMIT", Message: "selection snapshot capacity reached; wait for older snapshots to expire"}
+	}
+	s.byID[selectionID] = snap
+	s.totalIDs += len(copied)
+	return &ClientSelectionResult{SelectionID: selectionID, Count: len(copied), ExpiresAt: snap.expiresAt}, nil
+}
+
 func (s *clientSelectionStore) lookup(actorID uint, selectionID string) (*clientSelectionSnapshot, *ClientResourceError) {
 	selectionID = strings.TrimSpace(selectionID)
 	if selectionID == "" {
@@ -289,9 +341,21 @@ func (s *ClientResourceService) CreateClientSelection(raw json.RawMessage, actor
 	if ce != nil {
 		return nil, ce
 	}
+	runtimeSnapshotToken := ""
 	for key := range fields {
-		if key != "filter" {
-			return nil, clientFieldErr("BAD_REQUEST", key, "only filter is accepted; pagination and sorting are not part of selection")
+		switch key {
+		case "filter":
+		case "runtimeSnapshot":
+			if ce := rejectNullField("runtimeSnapshot", fields[key]); ce != nil {
+				return nil, ce
+			}
+			var token string
+			if err := json.Unmarshal(fields[key], &token); err != nil || strings.TrimSpace(token) == "" {
+				return nil, clientFieldErr("BAD_REQUEST", "runtimeSnapshot", "runtimeSnapshot must be a non-empty string")
+			}
+			runtimeSnapshotToken = strings.TrimSpace(token)
+		default:
+			return nil, clientFieldErr("BAD_REQUEST", key, "only filter and runtimeSnapshot are accepted; pagination and sorting are not part of selection")
 		}
 	}
 	rawFilter, ok := fields["filter"]
@@ -380,6 +444,46 @@ func (s *ClientResourceService) CreateClientSelection(raw json.RawMessage, actor
 	}
 	if hasGroup && hasGroups {
 		return nil, clientFieldErr("INVALID_FILTER", "filter.groups", "filter.group and filter.groups are mutually exclusive")
+	}
+	if ce := func() *ClientResourceError {
+		_, ce := normalizeClientPageFilter(filter)
+		return ce
+	}(); ce != nil {
+		return nil, ce
+	}
+	if runtimeSnapshotToken != "" || strings.EqualFold(strings.TrimSpace(filter.State), "online") {
+		db := database.GetDB()
+		actorID, _, ce := clientResourceActor(db, actor)
+		if ce != nil {
+			return nil, ce
+		}
+		if runtimeSnapshotToken == "" {
+			if _, ok := acquireClientRuntimeIdentityView(); !ok {
+				return nil, clientFieldErr("DEPENDENCY_UNAVAILABLE", "filter.state", "online filtering requires a running stable core session index")
+			}
+			return nil, clientRuntimeSnapshotStale()
+		}
+		norm, ce := normalizeClientPageFilter(filter)
+		if ce != nil {
+			return nil, ce
+		}
+		now := clientResourceNow().Unix()
+		snap, ce := clientRuntimeSnapshots.lookup(actorID, runtimeSnapshotToken, now)
+		if ce != nil {
+			return nil, ce
+		}
+		if snap.filterHash != clientFilterFingerprint(norm) {
+			return nil, clientRuntimeSnapshotStale()
+		}
+		view, ok := acquireClientRuntimeIdentityView()
+		if !ok || !view.stillValid() || view.tracker.RuntimeInstanceID() != snap.trackerInstance || view.snapshot.Revision() != snap.authRevision {
+			return nil, clientRuntimeSnapshotStale()
+		}
+		ids := make([]uint, 0, len(snap.entries))
+		for _, entry := range snap.entries {
+			ids = append(ids, entry.ID)
+		}
+		return clientSelections.createFrozen(actorID, norm, ids, snap.changeID, generation)
 	}
 	db := database.GetDB()
 	actorID, canonicalActor, ce := clientResourceActor(db, actor)

@@ -240,10 +240,70 @@ func TestClientRuntimePageHTTPDualAuthDualBackend(t *testing.T) {
 		rt, _ = item["runtime"].(map[string]any)
 		checkOnline("token page offline", rt, false, 0)
 
-		// Live sorting remains unavailable on both auth paths.
-		status, _, msg, _ = iv6Req(t, panel, http.MethodGet, srv.URL+"/api/clients/page?limit=10&sort=online", "", "", "", true)
-		if status != http.StatusOK || msg.Success || iv6ErrorCode(t, msg) != "DEPENDENCY_UNAVAILABLE" {
-			t.Fatalf("live sort status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
+		// Live runtime filtering and sorting are available on both auth paths with an opaque snapshot.
+		status, _, msg, _ = iv6Req(t, panel, http.MethodGet, srv.URL+"/api/clients/page?limit=10&state=online", "", "", "", true)
+		if status != http.StatusOK || !msg.Success || iv6ErrorCode(t, msg) != "" {
+			t.Fatalf("online filter status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
+		}
+		onlineObj := iv6ObjMap(t, msg)
+		if onlineObj["total"] != float64(0) {
+			t.Fatalf("online filter total=%v want 0", onlineObj["total"])
+		}
+		onlineSnap, _ := onlineObj["runtimeSnapshot"].(string)
+		if onlineSnap == "" {
+			t.Fatal("online filter response missing runtimeSnapshot")
+		}
+		status, _, msg, _ = iv6Req(t, panel, http.MethodGet, srv.URL+"/api/clients/page?limit=1&sort=connections&order=desc", "", "", "", true)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("runtime sort page1 status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
+		}
+		runtimeObj := iv6ObjMap(t, msg)
+		runtimeSnap, _ := runtimeObj["runtimeSnapshot"].(string)
+		pageItems, _ := runtimeObj["items"].([]any)
+		if runtimeSnap == "" || len(pageItems) != 1 || runtimeObj["total"] != float64(2) {
+			t.Fatalf("runtime sort page1 snapshotSet=%v items=%d total=%v", runtimeSnap != "", len(pageItems), runtimeObj["total"])
+		}
+		if got, _ := pageItems[0].(map[string]any)["id"].(float64); uint(got) != created.ID {
+			t.Fatalf("runtime sort page1 first id=%v want %d", got, created.ID)
+		}
+		sampledAt, _ := runtimeObj["sampledAt"].(float64)
+		status, _, msg, _ = iv6Req(t, tokenClient, http.MethodGet, srv.URL+"/apiv2/clients/page?limit=1&sort=connections&order=desc&page=2&runtimeSnapshot="+runtimeSnap, token, "", "", false)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("runtime sort page2 token status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
+		}
+		page2Obj := iv6ObjMap(t, msg)
+		page2Items, _ := page2Obj["items"].([]any)
+		if page2Obj["runtimeSnapshot"] != runtimeSnap || len(page2Items) != 1 || page2Obj["sampledAt"] != sampledAt {
+			t.Fatal("runtime page2 did not preserve snapshot/order/total")
+		}
+		if got, _ := page2Items[0].(map[string]any)["id"].(float64); uint(got) != ghost.Id {
+			t.Fatalf("runtime sort page2 id=%v want ghost %d", got, ghost.Id)
+		}
+		// Changed query/page-size/expired or invalid token must ask for refresh, never silently re-select.
+		for _, path := range []string{
+			"/api/clients/page?limit=2&sort=connections&order=desc&runtimeSnapshot=" + runtimeSnap,
+			"/api/clients/page?limit=1&sort=ips&order=desc&runtimeSnapshot=" + runtimeSnap,
+			"/api/clients/page?limit=1&sort=connections&order=desc&state=online&runtimeSnapshot=" + runtimeSnap,
+			"/api/clients/page?limit=1&sort=connections&order=desc&runtimeSnapshot=not-a-token",
+		} {
+			status, _, msg, _ = iv6Req(t, panel, http.MethodGet, srv.URL+path, "", "", "", true)
+			if status != http.StatusOK || msg.Success || iv6ErrorCode(t, msg) != "RUNTIME_SNAPSHOT_STALE" {
+				t.Fatalf("stale runtime snapshot path=%s status=%d success=%v code=%s", path, status, msg.Success, iv6ErrorCode(t, msg))
+			}
+		}
+		// Select-all runtime query freezes the same batch using the snapshot at top level.
+		selectionBody := fmt.Sprintf(`{"filter":{"state":"online"},"runtimeSnapshot":%q}`, onlineSnap)
+		status, _, msg, _ = iv6Req(t, panel, http.MethodPost, srv.URL+"/api/clients/selection", "", "", selectionBody, true)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("runtime selection status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
+		}
+		selObj := iv6ObjMap(t, msg)
+		if selObj["selectionId"] == "" || selObj["count"] != float64(0) || selObj["expiresAt"] == nil {
+			t.Fatal("runtime selection response shape invalid")
+		}
+		status, _, msg, _ = iv6Req(t, tokenClient, http.MethodPost, srv.URL+"/apiv2/clients/selection", token, "", fmt.Sprintf(`{"filter":{"state":"all"},"runtimeSnapshot":%q}`, onlineSnap), false)
+		if status != http.StatusOK || msg.Success || iv6ErrorCode(t, msg) != "RUNTIME_SNAPSHOT_STALE" {
+			t.Fatalf("runtime selection cross-filter status=%d success=%v code=%s", status, msg.Success, iv6ErrorCode(t, msg))
 		}
 	})
 }
