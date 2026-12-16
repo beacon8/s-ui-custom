@@ -28,6 +28,9 @@ var (
 	failMu            sync.Mutex
 	lastStartFailTime time.Time
 	startCooldown     = 15 * time.Second
+
+	manualMaintenanceMu sync.Mutex
+	manualMaintenanceDB *gorm.DB
 )
 
 type ConfigService struct {
@@ -88,6 +91,17 @@ func (s *ConfigService) GetConfig(data string) (*[]byte, error) {
 }
 
 func (s *ConfigService) getConfigFromDB(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner) (*[]byte, error) {
+	return s.getConfigFromDBWithManaged(db, data, owners, true)
+}
+
+// getCoreConfigFromDB renders the config consumed by the running core. Managed
+// auth_user rules are not injected here because the core owns them through
+// its hot-switchable runtime route table and sentinel rule.
+func (s *ConfigService) getCoreConfigFromDB(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner) (*[]byte, error) {
+	return s.getConfigFromDBWithManaged(db, data, owners, false)
+}
+
+func (s *ConfigService) getConfigFromDBWithManaged(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner, includeManagedRules bool) (*[]byte, error) {
 	var err error
 	if len(data) == 0 {
 		data, err = readBaseConfigFromDB(db)
@@ -117,9 +131,11 @@ func (s *ConfigService) getConfigFromDB(db *gorm.DB, data string, owners map[str
 	if err != nil {
 		return nil, err
 	}
-	singboxConfig.Route, err = injectManagedRouteRules(db, singboxConfig.Route)
-	if err != nil {
-		return nil, err
+	if includeManagedRules {
+		singboxConfig.Route, err = injectManagedRouteRules(db, singboxConfig.Route)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err = ensureDefaultHTTPClient(&singboxConfig); err != nil {
 		return nil, err
@@ -235,7 +251,32 @@ func isEmptyRawJSON(raw json.RawMessage) bool {
 // paths start the core -- boot, the five-second watchdog, every config save,
 // the scheduled traffic reset and a base config change -- and a maintenance
 // mode that any one of them could undo would not be one.
+func manualMaintenanceActive() bool {
+	manualMaintenanceMu.Lock()
+	defer manualMaintenanceMu.Unlock()
+	return manualMaintenanceDB != nil && manualMaintenanceDB == database.GetDB()
+}
+
+func setManualMaintenance(enabled bool) {
+	manualMaintenanceMu.Lock()
+	defer manualMaintenanceMu.Unlock()
+	if enabled {
+		manualMaintenanceDB = database.GetDB()
+	} else {
+		manualMaintenanceDB = nil
+	}
+}
+
 func (s *ConfigService) inMaintenance() bool {
+	if !manualMaintenanceActive() {
+		if stored, err := s.SettingService.GetMaintenance(); err == nil && stored {
+			logger.Warning("legacy maintenance=true setting detected; clearing it for active core recovery")
+			if setErr := s.SettingService.SetMaintenance(false); setErr != nil {
+				logger.Warning("unable to clear legacy maintenance setting:", setErr)
+			}
+		}
+		return false
+	}
 	maintenance, err := s.SettingService.GetMaintenance()
 	if err != nil {
 		logger.Warning("unable to read maintenance setting, assuming off:", err)
@@ -293,7 +334,7 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	}
 	clearCoreApplyReceipts()
 	publishStartSnapshot(snapshot)
-	if err = corePtr.StartWithProxyAuthOwners(snapshot.RawConfig, snapshot.ProxyAuthOwners); err != nil {
+	if err = corePtr.StartWithRuntimeState(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.ManagedRoutes); err != nil {
 		failMu.Lock()
 		lastStartFailTime = time.Now()
 		failMu.Unlock()
@@ -390,7 +431,7 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 		clearCoreApplyReceipts()
 	}
 	publishStartSnapshot(snapshot)
-	if err := corePtr.StartWithProxyAuthOwners(snapshot.RawConfig, snapshot.ProxyAuthOwners); err != nil {
+	if err := corePtr.StartWithRuntimeState(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.ManagedRoutes); err != nil {
 		logger.Error("restart sing-box err (start):", err.Error())
 		return err
 	}
@@ -467,6 +508,7 @@ func (s *ConfigService) SetMaintenance(enabled bool) error {
 	if err := s.SettingService.SetMaintenance(enabled); err != nil {
 		return err
 	}
+	setManualMaintenance(enabled)
 	if enabled {
 		if !corePtr.IsRunning() {
 			return nil
@@ -547,10 +589,6 @@ func (s *ConfigService) saveWithInboundSelection(obj string, act string, data js
 			coreCommitMu.Unlock()
 		}
 	}()
-	var routeGuard *coreRouteWriteGuard
-	// Registered before the rollback defer: on panic/error, rollback runs
-	// first, then the lifecycle guard releases, then coreCommitMu unlocks.
-	defer func() { routeGuard.release() }()
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, tx.Error
@@ -591,9 +629,13 @@ func (s *ConfigService) saveWithInboundSelection(obj string, act string, data js
 			ids, err = clientDeleteIDs(act, data)
 			if err == nil {
 				var changed bool
-				inboundIds, changed, err = s.ClientService.DeleteClients(tx, ids)
-				restartForClients = changed
-				if changed {
+				var removedTags []string
+				inboundIds, changed, removedTags, err = s.ClientService.deleteClientsTrace(tx, ids)
+				restartForClients = changed || len(removedTags) > 0
+				for _, tag := range removedTags {
+					plan.addOutboundDelete(tag)
+				}
+				if restartForClients {
 					// Let the caller refresh the outbound list and route config
 					// in the same response instead of showing stale data.
 					objs = append(objs, "outbounds", "config")
@@ -740,23 +782,11 @@ func (s *ConfigService) saveWithInboundSelection(obj string, act string, data js
 			}
 		}
 		if routeChanged {
-			plan.req.ReloadConfig = true
-			guard, guardErr := tryAcquireCoreRouteWriteGuard()
-			if guardErr != nil {
-				return nil, guardErr
-			}
-			routeGuard = guard
+			plan.req.ManagedRoutes = true
 		}
 	}
 	if plan.routeWrite {
-		plan.req.ReloadConfig = true
-		if routeGuard == nil {
-			guard, guardErr := tryAcquireCoreRouteWriteGuard()
-			if guardErr != nil {
-				return nil, guardErr
-			}
-			routeGuard = guard
-		}
+		plan.req.ManagedRoutes = true
 	}
 
 	auditData := data
@@ -795,10 +825,6 @@ func (s *ConfigService) saveWithInboundSelection(obj string, act string, data js
 		return nil, common.NewErrorf("failed to commit config save: %v", cErr)
 	}
 	committed = true
-	// The route write guard must cover the complete transaction through
-	// commit/rollback, but must never be held across PublishCoreApply or
-	// StartCore below.
-	routeGuard.release()
 	atomic.StoreInt64(&LastUpdate, time.Now().Unix())
 	coreCommitMu.Unlock()
 	unlocked = true

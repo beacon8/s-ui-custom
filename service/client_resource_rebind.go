@@ -446,5 +446,5 @@ func (s *ClientResourceService) batchRebindOutbounds(tx *gorm.DB, targetIDs []ui
 	if len(changed) == 0 {
 		return result, CoreApplyRequest{}, false, audit, false, nil
 	}
-	return result, CoreApplyRequest{ReloadConfig: true}, true, audit, false, nil
+	return result, CoreApplyRequest{ManagedRoutes: true}, true, audit, false, nil
 }

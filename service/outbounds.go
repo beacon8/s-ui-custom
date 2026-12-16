@@ -291,8 +291,6 @@ func (o *OutboundService) ReplaceServersSummary(items []ReplaceOutboundItem) (*R
 	if len(items) == 0 {
 		return nil, common.NewError("no outbound targets")
 	}
-	var routeGuard *coreRouteWriteGuard
-	defer func() { routeGuard.release() }()
 	handle, err := RunCoreApplyTxWithRequest(func(tx *gorm.DB) (CoreApplyRequest, error) {
 		type replacePlan struct {
 			tag     string
@@ -399,13 +397,6 @@ func (o *OutboundService) ReplaceServersSummary(items []ReplaceOutboundItem) (*R
 					break
 				}
 			}
-			if routeChanged {
-				guard, guardErr := tryAcquireCoreRouteWriteGuard()
-				if guardErr != nil {
-					return CoreApplyRequest{}, guardErr
-				}
-				routeGuard = guard
-			}
 		}
 		// All validation, fresh-row checks, diffs and binding checks completed
 		// under the outbound row locks before any UPDATE/audit write.
@@ -435,16 +426,13 @@ func (o *OutboundService) ReplaceServersSummary(items []ReplaceOutboundItem) (*R
 		}
 		req := CoreApplyRequest{OutboundUpsertIDs: changedIDs}
 		if routeChanged {
-			req.ReloadConfig = true
+			req.ManagedRoutes = true
 		}
 		return req, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	// Release the lifecycle guard after commit/rollback, before PublishCoreApply.
-	routeGuard.release()
-
 	result := &ReplaceOutboundsSummary{Saved: len(items)}
 	if corePtr == nil {
 		result.Warning = "configuration saved, but the core is not available"

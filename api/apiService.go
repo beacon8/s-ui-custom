@@ -577,17 +577,11 @@ func (a *ApiService) RestartSb(c *gin.Context) {
 	jsonMsg(c, "restartSb", err)
 }
 
-// SetMaintenance stops the core and keeps it stopped, or starts it again. The
-// five-second watchdog would undo a plain stop, so this is the only way to hold
-// the core down from the panel.
+// SetMaintenance is kept only so stale clients get an explicit error instead
+// of silently stopping the core. Managed route edits apply online now, so the
+// panel no longer exposes a manual core stop.
 func (a *ApiService) SetMaintenance(c *gin.Context) {
-	enabled, err := strconv.ParseBool(c.Request.FormValue("enable"))
-	if err != nil {
-		jsonMsg(c, "maintenance", common.NewError("missing or invalid parameter: enable"))
-		return
-	}
-	err = a.ConfigService.SetMaintenance(enabled)
-	jsonMsg(c, "maintenance", err)
+	jsonMsg(c, "maintenance", common.NewError("manual core maintenance stop has been removed"))
 }
 
 func (a *ApiService) ResetTraffic(c *gin.Context) {

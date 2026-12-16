@@ -115,7 +115,7 @@ func clientCoreRequestForCreate(after *clientCoreState, routeChanged bool) CoreA
 		SyncLimits:      true,
 	}
 	if routeChanged {
-		req.ReloadConfig = true
+		req.ManagedRoutes = true
 	}
 	return req
 }
@@ -143,7 +143,7 @@ func clientCoreRequestForPatch(before, after *clientCoreState) (CoreApplyRequest
 	}
 	routeChanged := clientCoreRoutePairOf(before) != clientCoreRoutePairOf(after)
 	if routeChanged {
-		req.ReloadConfig = true
+		req.ManagedRoutes = true
 	}
 	return req, routeChanged
 }
@@ -155,7 +155,7 @@ func clientCoreRequestForDelete(inboundIDs []uint, routeChanged bool) CoreApplyR
 		SyncLimits:      true,
 	}
 	if routeChanged {
-		req.ReloadConfig = true
+		req.ManagedRoutes = true
 	}
 	return req
 }

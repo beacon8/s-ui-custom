@@ -153,6 +153,27 @@ func (c *Core) AddOutbound(config []byte) error {
 		outbound_config.Options)
 }
 
+// UpsertOutbound atomically replaces an existing outbound with the same tag or
+// creates a new one. A failed replacement leaves the old instance serving.
+func (c *Core) UpsertOutbound(config []byte) error {
+	box, err := c.running()
+	if err != nil {
+		return err
+	}
+	var outbound_config option.Outbound
+	if err = outbound_config.UnmarshalJSONContext(box.scope.Context(), config); err != nil {
+		return err
+	}
+	outboundCtx := adapter.WithContext(box.scope.Context(), &adapter.InboundContext{
+		Outbound: outbound_config.Tag,
+	})
+	logger := box.logFactory.NewLogger("outbound/" + outbound_config.Type + "[" + outbound_config.Tag + "]")
+	if _, loaded := box.outbound.Outbound(outbound_config.Tag); loaded {
+		return box.outbound.Replace(outboundCtx, box.router, logger, outbound_config.Tag, outbound_config.Type, outbound_config.Options)
+	}
+	return box.outbound.Create(outboundCtx, box.router, logger, outbound_config.Tag, outbound_config.Type, outbound_config.Options)
+}
+
 func (c *Core) RemoveOutbound(tag string) error {
 	box, err := c.running()
 	if err != nil {

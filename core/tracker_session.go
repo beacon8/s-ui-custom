@@ -1214,6 +1214,9 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 	// trackers, so both are reused rather than formatted a second time: a rule's
 	// String() is not free and this runs per connection.
 	outbound := metadata.RouteOutbound
+	if target := managedRouteTargetFromContext(ctx); target != "" {
+		outbound = target
+	}
 	if outbound == "" && matchOutbound != nil {
 		outbound = matchOutbound.Tag()
 	}

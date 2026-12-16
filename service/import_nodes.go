@@ -370,14 +370,9 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		return nil, &ImportError{Code: "DB_BUSY", Message: "unable to start the import transaction"}
 	}
 	finalized := false
-	var routeGuard *coreRouteWriteGuard
 	defer func() {
 		if !finalized {
 			_ = tx.Rollback().Error
-		}
-		if routeGuard != nil {
-			routeGuard.release()
-			routeGuard = nil
 		}
 	}()
 
@@ -467,19 +462,6 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		}
 	}
 
-	// A real import creates managed bindings and route-shaping data. It must
-	// run only with a stable stopped core; TryLock never waits for lifecycle or
-	// coreCommitMu, and the guard is held through commit/rollback and released
-	// before LastUpdate/Publish/Enrich.
-	guard, guardErr := tryAcquireCoreRouteWriteGuard()
-	if guardErr != nil {
-		if guard != nil {
-			guard.release()
-		}
-		return nil, &ImportError{Code: "DEPENDENCY_UNAVAILABLE", Message: guardErr.Error()}
-	}
-	routeGuard = guard
-
 	// Lock the core apply version in this transaction, reject overflow, and
 	// write the batch/audit rows with the predicted positive version before the
 	// final RegisterCoreApplyTx call.
@@ -539,11 +521,19 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to save the import audit record"}
 	}
 
+	outboundIDs := make([]uint, 0, len(prepared.outbounds))
+	for _, outbound := range prepared.outbounds {
+		if outbound != nil && outbound.Id != 0 {
+			outboundIDs = append(outboundIDs, outbound.Id)
+		}
+	}
 	coreHandle, err := RegisterCoreApplyTx(tx, CoreApplyRequest{
-		ReloadConfig:    true,
-		IdentityChanged: true,
-		SyncLimits:      true,
-		ExpectedVersion: &expectedVersion,
+		InboundIDs:        append([]uint{}, prepared.inboundIDs...),
+		OutboundUpsertIDs: outboundIDs,
+		ManagedRoutes:     true,
+		IdentityChanged:   true,
+		SyncLimits:        true,
+		ExpectedVersion:   &expectedVersion,
 	})
 	if err != nil {
 		return nil, importRegisterFailure(err)
@@ -562,8 +552,6 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		rollbackErr := tx.Rollback().Error
 		finalized = true
 		if rollbackErr == nil {
-			routeGuard.release()
-			routeGuard = nil
 			return nil, &ImportError{Code: "DB_ERROR", Message: "database commit failed"}
 		}
 		// Rollback could not prove the transaction absent. Only strict
@@ -571,10 +559,6 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		// can confirm the commit; otherwise report COMMIT_UNCERTAIN without
 		// publishing, recreating, or overwriting anything.
 		proofBatch, proofRes, proofOK := proveImportCommit(db, batchID, actor, storedKey, hash, predictedVersion)
-		if routeGuard != nil {
-			routeGuard.release()
-			routeGuard = nil
-		}
 		if !proofOK {
 			return nil, &ImportError{Code: "COMMIT_UNCERTAIN", Message: "the commit result could not be confirmed; inspect the stored data before retrying and do not repeat this import blindly"}
 		}
@@ -598,8 +582,6 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		}
 	} else {
 		finalized = true
-		routeGuard.release()
-		routeGuard = nil
 	}
 	atomic.StoreInt64(&LastUpdate, nowUnix())
 
@@ -824,41 +806,21 @@ func (s *ImportService) Reapply(batchID, actor, hostname string) (*ImportResult,
 	}
 }
 
-// reapplyThroughStoppedColdStart recovers a pending/failed import by taking the
-// stable stopped-core route guard, revalidating ownership/version without an
-// outer transaction, and explicitly cold-starting the latest committed snapshot
-// through startCoreLocked. The guard is released before status recording or
-// response enriching; errors never enrich a response.
+// reapplyThroughStoppedColdStart recovers a pending/failed import. A running
+// core retries the committed task in place without a restart; a stopped core
+// cold-starts from the latest committed snapshot under the lifecycle lock.
 func (s *ImportService) reapplyThroughStoppedColdStart(batchID, actor, hostname string) (*ImportResult, *ImportError) {
 	db := database.GetDB()
 	if db == nil {
 		return nil, &ImportError{Code: "INTERNAL", Message: "database is not initialized", BatchID: batchID}
 	}
-	guard, guardErr := tryAcquireCoreRouteWriteGuard()
-	if guardErr != nil {
-		if guard != nil {
-			guard.release()
-		}
-		return nil, &ImportError{Code: "DEPENDENCY_UNAVAILABLE", Message: guardErr.Error(), BatchID: batchID}
-	}
-	released := false
-	releaseGuard := func() {
-		if !released && guard != nil {
-			guard.release()
-			guard = nil
-		}
-		released = true
-	}
-	defer releaseGuard()
 
-	// Under the stable stopped guard and with no outer transaction, re-read
-	// the current batch and revalidate ownership and persisted version.
+	// Re-read the current batch and revalidate ownership and persisted version.
 	batch, res, evidence, ierr := loadImportBatchForReapply(db, batchID, actor)
 	if ierr != nil {
 		return nil, ierr
 	}
 	if batch.Status == "applied" {
-		releaseGuard()
 		return s.reapplyAppliedBatchReadOnly(db, batch, res, evidence, hostname)
 	}
 	if err := s.verifyBatchData(res, evidence); err != nil {
@@ -879,7 +841,6 @@ func (s *ImportService) reapplyThroughStoppedColdStart(batchID, actor, hostname 
 		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored apply version of this batch is not present in the core apply state", BatchID: batchID}
 	}
 	complete := func(core ImportCoreStatus) (*ImportResult, *ImportError) {
-		releaseGuard()
 		return s.recordReapplyAndEnrich(db, batch, res, hostname, core)
 	}
 	if coreApplyVersionConfirmedApplied(state, version) {
@@ -904,31 +865,38 @@ func (s *ImportService) reapplyThroughStoppedColdStart(batchID, actor, hostname 
 	if corePtr == nil {
 		return complete(ImportCoreStatus{Status: "skipped", Reason: "core is not initialized", ApplyVersion: version, At: nowUnix()})
 	}
-	maintenance, maintenanceErr := (&SettingService{}).GetMaintenance()
-	if maintenanceErr != nil {
-		releaseGuard()
-		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to read the core maintenance setting; the batch was not started", BatchID: batchID}
-	}
-	if maintenance {
+	if inMaintenanceSafe() {
 		return complete(ImportCoreStatus{Status: "skipped", Reason: "core is stopped for maintenance", ApplyVersion: version, At: nowUnix()})
 	}
 	if coreApplyPublishSkipped(CoreApplyHandle{Version: version}) {
 		return complete(ImportCoreStatus{Status: "pending", Reason: "core apply publish skipped", ApplyVersion: version, At: nowUnix()})
 	}
-	if coolingDown() {
-		return complete(ImportCoreStatus{Status: "skipped", Reason: "core start is cooling down", ApplyVersion: version, At: nowUnix()})
-	}
 
-	cfg := &ConfigService{}
-	startErr := cfg.startCoreLocked(false)
-	releaseGuard()
+	var applyErr error
+	if corePtr.IsRunning() {
+		_, applyErr = RetryCoreApply()
+	} else {
+		if coolingDown() {
+			return complete(ImportCoreStatus{Status: "skipped", Reason: "core start is cooling down", ApplyVersion: version, At: nowUnix()})
+		}
+		guard, guardErr := tryAcquireCoreRouteWriteGuard()
+		if guardErr != nil {
+			if guard != nil {
+				guard.release()
+			}
+			return nil, &ImportError{Code: "DEPENDENCY_UNAVAILABLE", Message: guardErr.Error(), BatchID: batchID}
+		}
+		cfg := &ConfigService{}
+		applyErr = cfg.startCoreLocked(false)
+		guard.release()
+	}
 	stateAfter, stateErr := loadCoreApplyStateTx(db, false)
 	if stateErr != nil {
 		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to verify the core apply state after start", BatchID: batchID}
 	}
 	resultAfter := coreApplyResultFromState(stateAfter, version)
 	confirmed := stateAfter.Version >= version && coreApplyVersionConfirmedApplied(stateAfter, version)
-	if startErr != nil {
+	if applyErr != nil {
 		if confirmed {
 			core := ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version}
 			if recErr := s.recordImportCoreStatus(batch, res, core); recErr != nil {
@@ -2347,7 +2315,7 @@ func applyUnifiedImportCore(version uint64) ImportCoreStatus {
 		base.Reason = "core is not initialized"
 		return base
 	}
-	if maintenance, err := (&SettingService{}).GetMaintenance(); err == nil && maintenance {
+	if inMaintenanceSafe() {
 		base.Status = "skipped"
 		base.Reason = "core is stopped for maintenance"
 		return base
@@ -2590,7 +2558,7 @@ func applyImportCoreStatus() ImportCoreStatus {
 	if corePtr == nil {
 		return ImportCoreStatus{Status: "skipped", Reason: "core is not initialized", At: nowUnix()}
 	}
-	if maintenance, err := (&SettingService{}).GetMaintenance(); err == nil && maintenance {
+	if inMaintenanceSafe() {
 		return ImportCoreStatus{Status: "skipped", Reason: "core is stopped for maintenance", At: nowUnix()}
 	}
 	if err := (&ConfigService{}).RestartCore(); err != nil {

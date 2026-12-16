@@ -88,6 +88,37 @@ func (c *Core) ClientIdentities() map[string]uint64 {
 	return c.identities.Snapshot()
 }
 
+// SetManagedRoutes replaces the running box's managed route snapshot
+// atomically. Existing connections keep the target they resolved when routed;
+// new connections observe either the complete old or complete new snapshot.
+func (c *Core) SetManagedRoutes(routes map[string]string) {
+	if c == nil {
+		return
+	}
+	c.mu.RLock()
+	instance := c.instance
+	running := c.isRunning
+	c.mu.RUnlock()
+	if !running || instance == nil || instance.managedRoutes == nil {
+		return
+	}
+	instance.managedRoutes.Replace(routes)
+}
+
+func (c *Core) ManagedRoutes() map[string]string {
+	if c == nil {
+		return map[string]string{}
+	}
+	c.mu.RLock()
+	instance := c.instance
+	running := c.isRunning
+	c.mu.RUnlock()
+	if !running || instance == nil || instance.managedRoutes == nil {
+		return map[string]string{}
+	}
+	return instance.managedRoutes.Snapshot()
+}
+
 // SetProxyProtocolPolicies replaces the per-listen-port PROXY policy. It takes
 // effect on the next accepted connection; existing connections keep the
 // address they were admitted with.
@@ -133,17 +164,31 @@ func (c *Core) Start(sbConfig []byte) error {
 }
 
 func (c *Core) StartWithProxyAuthOwners(sbConfig []byte, owners map[string][]ProxyAuthOwner) error {
+	return c.StartWithRuntimeState(sbConfig, owners, nil)
+}
+
+// StartWithRuntimeState starts a box with both construction-time proxy
+// auth owners and the initial managed route snapshot. A non-nil routes map
+// enables the runtime managed route sentinel even when empty, so later
+// bindings can hot-switch without rebuilding the router.
+func (c *Core) StartWithRuntimeState(sbConfig []byte, owners map[string][]ProxyAuthOwner, routes map[string]string) error {
+	prepared, err := prepareManagedRouteConfig(sbConfig, routes)
+	if err != nil {
+		return common.NewErrorf("unmarshal config: %v", err)
+	}
 	var opt option.Options
 	// Returned, not just logged: an empty option set starts a box with zero
 	// inbounds that reports itself healthy, so the watchdog never retries.
-	if err := opt.UnmarshalJSONContext(c.ctx, sbConfig); err != nil {
+	if err := opt.UnmarshalJSONContext(c.ctx, prepared.RawConfig); err != nil {
 		return common.NewErrorf("unmarshal config: %v", err)
 	}
 
 	instance, err := NewBox(Options{
-		Context:         c.ctx,
-		Options:         opt,
-		proxyAuthOwners: owners,
+		Context:              c.ctx,
+		Options:              opt,
+		proxyAuthOwners:      owners,
+		managedRoutes:        routes,
+		managedRoutesEnabled: routes != nil,
 	})
 	if err != nil {
 		return err

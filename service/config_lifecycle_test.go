@@ -49,7 +49,7 @@ func TestLifecycleEntryPointsDoNotSelfDeadlock(t *testing.T) {
 	})
 
 	// Both still take and release the lock, which is what is under test.
-	if err := s.SettingService.SetMaintenance(true); err != nil {
+	if err := s.SetMaintenance(true); err != nil {
 		t.Fatal(err)
 	}
 	mustFinish(t, "RestartCore", func() {

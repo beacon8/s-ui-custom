@@ -52,7 +52,8 @@ type Box struct {
 	dnsTransport        *dns.TransportManager
 	dnsRouter           *dns.Router
 	connection          *route.ConnectionManager
-	router              *route.Router
+	router              adapter.Router
+	managedRoutes       *managedRouteTable
 	referenceManager    *route.ReferenceManager
 	httpClientService   adapter.LifecycleService
 	internalService     []adapter.LifecycleService
@@ -72,6 +73,8 @@ type Options struct {
 	PlatformLogWriter          log.PlatformWriter
 	NetworkNamespaceHolderArgs []string
 	proxyAuthOwners            map[string][]ProxyAuthOwner
+	managedRoutes              map[string]string
+	managedRoutesEnabled       bool
 }
 
 func Context(
@@ -247,16 +250,24 @@ func NewBox(options Options) (*Box, error) {
 	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
 	httpClientService := adapter.LifecycleService(httpClientManager)
-	router := route.NewRouter(ctx, logFactory, routeOptions, dnsOptions)
-	service.MustRegister[adapter.Router](ctx, router)
-	err = router.Initialize(routeOptions.Rules, routeOptions.RuleSet)
+	baseRouter := route.NewRouter(ctx, logFactory, routeOptions, dnsOptions)
+	managedRoutes := newManagedRouteTable(nil)
+	if options.managedRoutesEnabled {
+		managedRoutes = newManagedRouteTable(options.managedRoutes)
+		if err = outboundManager.AddInternal(newManagedRouteOutbound(managedRouteOutboundTag, outboundManager)); err != nil {
+			return nil, E.Cause(err, "initialize managed route outbound")
+		}
+	}
+	runtimeRouter := newManagedRouteRouter(baseRouter, managedRoutes)
+	service.MustRegister[adapter.Router](ctx, runtimeRouter)
+	err = baseRouter.Initialize(routeOptions.Rules, routeOptions.RuleSet)
 	if err != nil {
 		return nil, E.Cause(err, "initialize router")
 	}
 	if needClashAPI || needAPIService || options.PlatformLogWriter != nil {
 		trafficManager := trafficcontrol.NewManager()
 		service.MustRegisterPtr(ctx, trafficManager)
-		router.AppendTracker(trafficManager)
+		baseRouter.AppendTracker(trafficManager)
 		internalServices = append(internalServices, trafficManager)
 		var clashDefaultMode string
 		if experimentalOptions.ClashAPI != nil {
@@ -312,7 +323,7 @@ func NewBox(options Options) (*Box, error) {
 		}
 		err = endpointManager.Create(
 			endpointCtx,
-			router,
+			runtimeRouter,
 			logFactory.NewLogger(F.ToString("endpoint/", endpointOptions.Type, "[", tag, "]")),
 			tag,
 			endpointOptions.Type,
@@ -331,7 +342,7 @@ func NewBox(options Options) (*Box, error) {
 		}
 		err = inboundManager.Create(
 			ctx,
-			proxyAuthConstructorRouter(router, inboundOptions.Type, options.proxyAuthOwners[tag]),
+			proxyAuthConstructorRouter(runtimeRouter, inboundOptions.Type, options.proxyAuthOwners[tag]),
 			logFactory.NewLogger(F.ToString("inbound/", inboundOptions.Type, "[", tag, "]")),
 			tag,
 			inboundOptions.Type,
@@ -375,7 +386,7 @@ func NewBox(options Options) (*Box, error) {
 		}
 		err = outboundManager.Create(
 			outboundCtx,
-			router,
+			runtimeRouter,
 			logFactory.NewLogger(F.ToString("outbound/", outboundOptions.Type, "[", tag, "]")),
 			tag,
 			outboundOptions.Type,
@@ -406,7 +417,7 @@ func NewBox(options Options) (*Box, error) {
 	outboundManager.Initialize(func() (adapter.Outbound, error) {
 		return direct.NewOutbound(
 			ctx,
-			router,
+			runtimeRouter,
 			logFactory.NewLogger("outbound/direct"),
 			"direct",
 			option.DirectOutboundOptions{},
@@ -451,7 +462,7 @@ func NewBox(options Options) (*Box, error) {
 			return nil, E.Cause(err, "create v2ray-server")
 		}
 		if v2rayServer.StatsService() != nil {
-			router.AppendTracker(v2rayServer.StatsService())
+			baseRouter.AppendTracker(v2rayServer.StatsService())
 			internalServices = append(internalServices, v2rayServer)
 			service.MustRegister[adapter.V2RayServer](ctx, v2rayServer)
 		}
@@ -478,7 +489,7 @@ func NewBox(options Options) (*Box, error) {
 		})
 		timeService.TimeService = ntpService
 	}
-	router.AppendTracker(sessionTracker)
+	baseRouter.AppendTracker(sessionTracker)
 
 	return &Box{
 		network:             networkManager,
@@ -490,7 +501,8 @@ func NewBox(options Options) (*Box, error) {
 		certificateProvider: certificateProviderManager,
 		dnsRouter:           dnsRouter,
 		connection:          connectionManager,
-		router:              router,
+		router:              runtimeRouter,
+		managedRoutes:       managedRoutes,
 		referenceManager:    referenceManager,
 		httpClientService:   httpClientService,
 		createdAt:           createdAt,

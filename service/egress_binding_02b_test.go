@@ -321,25 +321,17 @@ func TestBindingRenameReplaceDeleteAndManualPreservation(t *testing.T) {
 			t.Fatalf("effective managed rules = %d, want 2 (no duplicates): %s", authRules, *rawCfg2)
 		}
 
-		// Replace IP keeps the same outbound id/binding and the address shortcut shows it.
-		// The test-owned core was started by the config Save above; the same
-		// managed Replace must first be rejected while it is running, then the
-		// test owner stops that core with the normal lifecycle path and retries
-		// the exact same request.
+		// Replace IP keeps the same outbound id/binding and applies hot while the
+		// owned test core is running.
 		if !corePtr.IsRunning() {
-			t.Fatal("owned test core is not running before managed ReplaceServers rejection check")
+			t.Fatal("owned test core is not running before managed ReplaceServers")
 		}
+		boxBefore := corePtr.GetInstance()
 		replaceItem := ReplaceOutboundItem{Tag: itemA.OutboundTag, Server: "198.51.100.77", ServerPort: 2080}
-		if rejected, rejectErr := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{replaceItem}); rejectErr == nil || !strings.Contains(rejectErr.Error(), "core maintenance") {
-			t.Fatalf("running owned core managed ReplaceServers err=%v res=%+v, want core maintenance rejection", rejectErr, rejected)
-		}
-		if err := (&ConfigService{}).StopCore(); err != nil {
-			t.Fatalf("StopCore owned test core: %v", err)
-		}
-		if corePtr.IsRunning() {
-			t.Fatal("owned test core still running after StopCore")
-		}
 		result, err := (&OutboundService{}).ReplaceServers([]ReplaceOutboundItem{replaceItem})
+		if err == nil && corePtr.GetInstance() != boxBefore {
+			t.Fatal("hot ReplaceServers replaced the running box")
+		}
 		if err != nil {
 			t.Fatalf("replace server after StopCore: %v", err)
 		}

@@ -992,67 +992,34 @@ func TestClientRebindOutboundsRealApplyBoundaryDualBackend(t *testing.T) {
 			t.Fatalf("running dry run wrote rebind audit rows: before=%d after=%d", auditBefore, auditAfterDry)
 		}
 
-		// While the real core is running, confirmation must reject and roll back.
+		// While the real core is running, confirmation applies hot without replacing
+		// the Box or restarting the core.
 		confirmBody := rebindBatchBody(target, rebindParams(false, pairs))
 		msg, raw = doRebindReq(confirmBody, "rebind-apply-running")
-		if msg.Success || rebindErrorCode(t, msg) != "DEPENDENCY_UNAVAILABLE" {
-			t.Fatalf("running confirm = success:%v code:%s raw:%s", msg.Success, rebindErrorCode(t, msg), raw)
-		}
-		checkBinding(outA.Id)
-		var runningIdem int64
-		db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", "rebind-apply-running").Count(&runningIdem)
-		if runningIdem != 0 {
-			t.Fatal("running confirm left idempotency row")
-		}
-		var auditAfterRunning int64
-		db.Model(&model.Changes{}).Where("key = ? AND action = ?", "clients", "rebindOutbounds").Count(&auditAfterRunning)
-		if auditAfterRunning != auditBefore {
-			t.Fatalf("running confirm wrote rebind audit rows: before=%d after=%d", auditBefore, auditAfterRunning)
-		}
-		pendingAfter, verAfter, appliedAfter = rebindApplyState(t)
-		if pendingAfter != pendingBefore || verAfter != verBefore || appliedAfter != appliedBefore {
-			t.Fatal("running confirm changed apply state")
-		}
-
-		// Stop the core: confirmation commits a pending ReloadConfig task; start
-		// the core again and verify the real managed route switches to outB.
-		if err := cfgSvc.SetMaintenance(true); err != nil {
-			t.Fatalf("stop core for maintenance: %v", err)
-		}
-		if diagCore.IsRunning() {
-			t.Fatal("core still running after maintenance on")
-		}
-		msg, raw = doRebindReq(confirmBody, "rebind-apply-confirm")
 		if !msg.Success {
-			t.Fatalf("stopped confirm failed: %+v %s", msg, raw)
+			t.Fatalf("running confirm = success:%v code:%s raw:%s", msg.Success, rebindErrorCode(t, msg), raw)
 		}
 		var confirmed rebindBatchResult
 		iv5DecodeObj(t, msg, &confirmed)
 		if confirmed.Matched != 1 || confirmed.Changed != 1 || confirmed.DryRun {
-			t.Fatalf("stopped confirm result = %+v", confirmed)
+			t.Fatalf("running confirm result = %+v", confirmed)
 		}
-		confirmVersion := rebindParseVersion(t, confirmed.Apply, "pending")
+		confirmVersion := rebindParseVersion(t, confirmed.Apply, "applied")
+		if res := service.CoreApplyResultOf(confirmVersion); res.Version != confirmVersion || res.State != "applied" {
+			t.Fatalf("running confirm apply = %+v, want applied", res)
+		}
 		checkBinding(outB.Id)
-		if res := service.CoreApplyResultOf(confirmVersion); res.Version != confirmVersion || res.State != "pending" {
-			t.Fatalf("stopped confirm apply = %+v, want pending", res)
+		if !diagCore.IsRunning() || diagCore.GetInstance() == nil {
+			t.Fatal("running confirm stopped or lost the owned core")
 		}
 		var auditAfterConfirm int64
 		db.Model(&model.Changes{}).Where("key = ? AND action = ?", "clients", "rebindOutbounds").Count(&auditAfterConfirm)
 		if auditAfterConfirm != auditBefore+1 {
-			t.Fatalf("stopped confirm rebind audit rows = %d, want %d", auditAfterConfirm, auditBefore+1)
-		}
-		if err := cfgSvc.SetMaintenance(false); err != nil {
-			t.Fatalf("restart core: %v", err)
-		}
-		if !diagCore.IsRunning() {
-			t.Fatal("core did not restart after maintenance off")
-		}
-		if res := service.CoreApplyResultOf(confirmVersion); res.Version != confirmVersion || res.State != "applied" {
-			t.Fatalf("restarted confirm apply = %+v, want applied", res)
+			t.Fatalf("running confirm rebind audit rows = %d, want %d", auditAfterConfirm, auditBefore+1)
 		}
 		pendingFinal, _, appliedFinal := rebindApplyState(t)
 		if pendingFinal != 0 || appliedFinal < confirmVersion {
-			t.Fatalf("core apply after restart pending=%d applied=%d want 0/%d+", pendingFinal, appliedFinal, confirmVersion)
+			t.Fatalf("core apply after running confirm pending=%d applied=%d want 0/%d+", pendingFinal, appliedFinal, confirmVersion)
 		}
 		if got := diagCore.ClientIdentities()[clientName]; got != uint64(created.ID) {
 			t.Fatalf("core identity after rebind = %d, want %d", got, created.ID)
@@ -1090,7 +1057,7 @@ func TestClientRebindOutboundsRealApplyBoundaryDualBackend(t *testing.T) {
 		}
 		// Replaying the committed request after application reconciles to applied
 		// without moving versions or rewriting the binding.
-		msg, raw = doRebindReq(confirmBody, "rebind-apply-confirm")
+		msg, raw = doRebindReq(confirmBody, "rebind-apply-running")
 		if !msg.Success {
 			t.Fatalf("applied replay failed: %+v %s", msg, raw)
 		}

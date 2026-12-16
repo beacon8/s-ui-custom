@@ -882,28 +882,28 @@ func planClientRouteRemoval(tx *gorm.DB, names map[string]bool) (clientRouteRemo
 	return plan, nil
 }
 
-func deleteClientResources(tx *gorm.DB, names map[string]bool, clientIDs []uint) (bool, error) {
+func deleteClientResources(tx *gorm.DB, names map[string]bool, clientIDs []uint) (bool, []string, error) {
 	if len(clientIDs) == 0 {
-		return false, nil
+		return false, nil, nil
 	}
 	ids := normalizeUintList(clientIDs)
 	removed, err := loadClientBindingsTx(tx, ids)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	routePlan, err := planClientRouteRemoval(tx, names)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	legacyRowsByTag := make(map[string]model.Outbound)
 	if len(routePlan.candidateTags) > 0 {
 		legacyRowsByTag, err = loadOutboundsByTagsTx(tx, routePlan.candidateTags)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
 	}
 	if len(removed) == 0 && !routePlan.removed {
-		return false, nil
+		return false, nil, nil
 	}
 	outboundIDs := make([]uint, 0, len(removed)+len(legacyRowsByTag))
 	for _, binding := range removed {
@@ -918,17 +918,17 @@ func deleteClientResources(tx *gorm.DB, names map[string]bool, clientIDs []uint)
 	// the route lock is held.
 	lockedOutbounds, err := lockOutboundRowsByIDsTx(tx, outboundIDs)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if err := lockRouteConfigExclusiveTx(tx); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	current, err := loadClientBindingsTx(tx, ids)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if !sameClientBindingSet(removed, current) {
-		return false, common.NewError("client egress bindings changed during client deletion")
+		return false, nil, common.NewError("client egress bindings changed during client deletion")
 	}
 	// Match legacy candidates against the exact rows locked above. A row that
 	// existed under the planned tag must still have the same stable ID and tag;
@@ -938,13 +938,13 @@ func deleteClientResources(tx *gorm.DB, names map[string]bool, clientIDs []uint)
 	for tag, row := range legacyRowsByTag {
 		lockedRow, ok := lockedOutbounds[row.Id]
 		if !ok || lockedRow.Tag != tag {
-			return false, common.NewErrorf("outbound %q changed during client deletion", tag)
+			return false, nil, common.NewErrorf("outbound %q changed during client deletion", tag)
 		}
 		legacyIDs = append(legacyIDs, row.Id)
 	}
 	for _, chunk := range chunkUintIDs(ids) {
 		if err := tx.Where("client_id IN ?", chunk).Delete(&model.ClientEgressBinding{}).Error; err != nil {
-			return false, err
+			return false, nil, err
 		}
 	}
 	if routePlan.removed {
@@ -952,10 +952,10 @@ func deleteClientResources(tx *gorm.DB, names map[string]bool, clientIDs []uint)
 			Where("id = ? AND key = ? AND value = ?", routePlan.setting.Id, "config", routePlan.setting.Value).
 			Update("value", routePlan.encodedValue)
 		if res.Error != nil {
-			return false, res.Error
+			return false, nil, res.Error
 		}
 		if res.RowsAffected != 1 {
-			return false, common.NewError("stored route config changed during client deletion")
+			return false, nil, common.NewError("stored route config changed during client deletion")
 		}
 	}
 	cleanupIDs := make([]uint, 0, len(removed)+len(legacyIDs))
@@ -965,17 +965,18 @@ func deleteClientResources(tx *gorm.DB, names map[string]bool, clientIDs []uint)
 		}
 	}
 	cleanupIDs = append(cleanupIDs, legacyIDs...)
-	if err := cleanupDeletedOutboundIDs(tx, cleanupIDs); err != nil {
-		return false, err
+	removedOutboundTags, err := cleanupDeletedOutboundIDs(tx, cleanupIDs)
+	if err != nil {
+		return false, nil, err
 	}
 	// Revalidate the effective stored route under the exclusive lock after
 	// deleting bindings/routes/outbounds: route.final/首有效出站 and manual
 	// rule outbound/auth_user references must still match the remaining
 	// committed bindings. Queries are targeted per rule/tag/user.
 	if err := validateStoredRouteAgainstCurrentBindingsTargeted(tx); err != nil {
-		return false, err
+		return false, nil, err
 	}
-	return routePlan.removed || len(removed) > 0, nil
+	return routePlan.removed || len(removed) > 0, removedOutboundTags, nil
 }
 
 func deleteBindingForOutboundTx(tx *gorm.DB, outboundID uint) error {
@@ -1029,16 +1030,16 @@ func collectOutboundTags(value any, out map[string]bool) {
 // cleanupDeletedOutboundIDs removes the given stable outbound IDs unless a
 // remaining client binding, a stored route reference/final, or a built-in
 // direct/block type keeps them. IDs are deduplicated and deleted in chunks.
-func cleanupDeletedOutboundIDs(tx *gorm.DB, ids []uint) error {
+func cleanupDeletedOutboundIDs(tx *gorm.DB, ids []uint) ([]string, error) {
 	uniqueIDs := normalizeUintList(ids)
 	if len(uniqueIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 	outboundByID := make(map[uint]model.Outbound, len(uniqueIDs))
 	for _, chunk := range chunkUintIDs(uniqueIDs) {
 		var rows []model.Outbound
 		if err := tx.Where("id IN ?", chunk).Find(&rows).Error; err != nil {
-			return err
+			return nil, err
 		}
 		for _, row := range rows {
 			outboundByID[row.Id] = row
@@ -1058,7 +1059,7 @@ func cleanupDeletedOutboundIDs(tx *gorm.DB, ids []uint) error {
 			Select("outbound_id, COUNT(*) AS count").
 			Where("outbound_id IN ?", chunk).
 			Group("outbound_id").Scan(&rows).Error; err != nil {
-			return err
+			return nil, err
 		}
 		countRows = append(countRows, rows...)
 	}
@@ -1069,9 +1070,10 @@ func cleanupDeletedOutboundIDs(tx *gorm.DB, ids []uint) error {
 	}
 	referencedTags, err := storedConfigReferencedOutboundTags(tx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	toDelete := make([]uint, 0, len(uniqueIDs))
+	removedTags := make([]string, 0, len(uniqueIDs))
 	for _, id := range uniqueIDs {
 		outbound, ok := outboundByID[id]
 		if !ok || stillBound[id] || referencedTags[outbound.Tag] {
@@ -1081,13 +1083,14 @@ func cleanupDeletedOutboundIDs(tx *gorm.DB, ids []uint) error {
 			continue
 		}
 		toDelete = append(toDelete, id)
+		removedTags = append(removedTags, outbound.Tag)
 	}
 	for _, chunk := range chunkUintIDs(toDelete) {
 		if err := tx.Where("id IN ?", chunk).Delete(&model.Outbound{}).Error; err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return removedTags, nil
 }
 
 // loadBindingAddresses resolves the page's users through their stable bindings

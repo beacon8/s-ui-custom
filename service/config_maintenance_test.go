@@ -20,6 +20,7 @@ func maintenanceService(t *testing.T, enabled bool) *ConfigService {
 	if err := s.SettingService.SetMaintenance(enabled); err != nil {
 		t.Fatal(err)
 	}
+	setManualMaintenance(enabled)
 	stored, err := s.SettingService.GetMaintenance()
 	if err != nil {
 		t.Fatal(err)

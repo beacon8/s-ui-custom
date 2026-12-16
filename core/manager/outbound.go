@@ -24,6 +24,7 @@ type OutboundManager struct {
 	access                  sync.RWMutex
 	outbounds               []adapter.Outbound
 	outboundByTag           map[string]adapter.Outbound
+	internalByTag           map[string]adapter.Outbound
 	defaultOutbound         adapter.Outbound
 	defaultOutboundFallback func() (adapter.Outbound, error)
 }
@@ -36,6 +37,7 @@ func NewOutboundManager(logger log.ContextLogger, registry adapter.OutboundRegis
 		defaultTag:    defaultTag,
 		scopes:        newComponentScopes(logger),
 		outboundByTag: make(map[string]adapter.Outbound),
+		internalByTag: make(map[string]adapter.Outbound),
 	}
 }
 
@@ -160,6 +162,10 @@ func (m *OutboundManager) Outbounds() []adapter.Outbound {
 
 func (m *OutboundManager) Outbound(tag string) (adapter.Outbound, bool) {
 	m.access.RLock()
+	if outbound, found := m.internalByTag[tag]; found {
+		m.access.RUnlock()
+		return outbound, true
+	}
 	outbound, found := m.outboundByTag[tag]
 	m.access.RUnlock()
 	if found {
@@ -258,6 +264,78 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 		if started, _ := m.scopes.current(); started {
 			m.logger.Info("updated default outbound to ", outbound.Tag())
 		}
+	}
+	return nil
+}
+
+// AddInternal registers a panel-owned outbound (for example the managed route
+// dispatcher) that is addressable by tag but is not part of the configured
+// outbound list, lifecycle start/close or metrics snapshots.
+func (m *OutboundManager) AddInternal(outbound adapter.Outbound) error {
+	if outbound == nil || outbound.Tag() == "" {
+		return os.ErrInvalid
+	}
+	tag := outbound.Tag()
+	m.access.Lock()
+	defer m.access.Unlock()
+	if _, loaded := m.outboundByTag[tag]; loaded {
+		return E.New("duplicate outbound tag: ", tag)
+	}
+	if _, loaded := m.internalByTag[tag]; loaded {
+		return E.New("duplicate outbound tag: ", tag)
+	}
+	m.internalByTag[tag] = outbound
+	return nil
+}
+
+// Replace builds and starts a new outbound instance before atomically swapping
+// it in place of the existing tag. On any build/start failure the old instance
+// stays active and untouched, so a failed switch never leaves a gap.
+func (m *OutboundManager) Replace(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, outboundType string, options any) error {
+	if tag == "" {
+		return os.ErrInvalid
+	}
+	outbound, err := m.registry.CreateOutbound(ctx, router, logger, tag, outboundType, options)
+	if err != nil {
+		return err
+	}
+	lifecycle, isLifecycle := outbound.(adapter.Lifecycle)
+	if started, stage := m.scopes.current(); started && isLifecycle {
+		if err = m.scopes.startHot(outboundName(outbound), lifecycle, stage); err != nil {
+			return err
+		}
+	}
+	m.access.Lock()
+	old, loaded := m.outboundByTag[tag]
+	if !loaded {
+		m.access.Unlock()
+		if isLifecycle {
+			_ = m.scopes.close(lifecycle)
+		}
+		return os.ErrInvalid
+	}
+	replaced := false
+	for i, it := range m.outbounds {
+		if it == old {
+			m.outbounds[i] = outbound
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		m.access.Unlock()
+		if isLifecycle {
+			_ = m.scopes.close(lifecycle)
+		}
+		return os.ErrInvalid
+	}
+	m.outboundByTag[tag] = outbound
+	if m.defaultOutbound == old {
+		m.defaultOutbound = outbound
+	}
+	m.access.Unlock()
+	if oldLifecycle, ok := old.(adapter.Lifecycle); ok {
+		return m.scopes.close(oldLifecycle)
 	}
 	return nil
 }

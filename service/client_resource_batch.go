@@ -814,13 +814,9 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 		return nil, clientDBError("begin batch", tx.Error)
 	}
 	settled := false
-	var routeGuard *coreRouteWriteGuard
 	defer func() {
 		if !settled {
 			_ = tx.Rollback().Error
-		}
-		if routeGuard != nil {
-			routeGuard.release()
 		}
 	}()
 	// Idempotency replay/conflict must be resolved before parsing a possibly
@@ -843,17 +839,6 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 	hasCore := false
 	var predictedVersion uint64
 	routeChanged := false
-	acquireGuard := func() *ClientResourceError {
-		if !routeChanged {
-			return nil
-		}
-		guard, guardErr := clientAcquireRouteWriteGuard()
-		if guardErr != nil {
-			return guardErr
-		}
-		routeGuard = guard
-		return nil
-	}
 	if action == "create" {
 		if _, ok := fields["target"]; ok {
 			return nil, clientFieldErr("INVALID_TARGET", "target", "create must not include target")
@@ -999,14 +984,11 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			return nil, clientDBError("batch create usage", err)
 		}
 		routeChanged = len(bindingRows) > 0
-		if ce := acquireGuard(); ce != nil {
-			return nil, ce
-		}
 		coreReq = CoreApplyRequest{
 			InboundIDs:      append([]uint{}, allInboundIDs...),
 			IdentityChanged: true,
 			SyncLimits:      true,
-			ReloadConfig:    routeChanged,
+			ManagedRoutes:   routeChanged,
 		}
 		hasCore = true
 		result = ClientBatchResult{Matched: len(clients), Changed: len(clients)}
@@ -1197,9 +1179,6 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 				}
 				return &result, nil
 			}
-			if ce := acquireGuard(); ce != nil {
-				return nil, ce
-			}
 		case "resetUsage":
 			if len(params) != 0 {
 				return nil, clientFieldErr("INVALID_PARAMS", "params", "resetUsage params must be {}")
@@ -1215,19 +1194,17 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			if len(params) != 0 {
 				return nil, clientFieldErr("INVALID_PARAMS", "params", "delete params must be {}")
 			}
-			inboundIDs, changed, err := (&ClientService{}).DeleteClients(tx, targetIDs)
+			inboundIDs, changed, removedOutboundTags, err := (&ClientService{}).deleteClientsTrace(tx, targetIDs)
 			if err != nil {
 				return nil, clientDBError("batch delete", err)
 			}
-			routeChanged = changed
-			if ce := acquireGuard(); ce != nil {
-				return nil, ce
-			}
+			routeChanged = changed || len(removedOutboundTags) > 0
 			coreReq = CoreApplyRequest{
-				InboundIDs:      append([]uint{}, inboundIDs...),
-				IdentityChanged: true,
-				SyncLimits:      true,
-				ReloadConfig:    routeChanged,
+				InboundIDs:       append([]uint{}, inboundIDs...),
+				IdentityChanged:  true,
+				SyncLimits:       true,
+				ManagedRoutes:    routeChanged,
+				OutboundRemovals: normalizeStringList(removedOutboundTags),
 			}
 			hasCore = true
 			result = ClientBatchResult{Matched: matched, Changed: matched}
@@ -1260,10 +1237,6 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 		if unlockSettlement != nil {
 			unlockSettlement()
 		}
-		if routeGuard != nil {
-			routeGuard.release()
-			routeGuard = nil
-		}
 		replay, found, replayErr := clientLookupBatchReplay(db, actorID, key, hash)
 		if found {
 			if replayErr != nil {
@@ -1287,10 +1260,6 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 	settled = true
 	if unlockSettlement != nil {
 		unlockSettlement()
-	}
-	if routeGuard != nil {
-		routeGuard.release()
-		routeGuard = nil
 	}
 	if uncertain {
 		replay, found, replayErr := clientLookupBatchReplay(db, actorID, key, hash)

@@ -948,9 +948,17 @@ func clientDeleteIDs(act string, data json.RawMessage) ([]uint, error) {
 // return value reports whether the running core must be restarted because its
 // route/outbound set changed.
 func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, error) {
+	inboundIds, changed, _, err := s.deleteClientsTrace(tx, ids)
+	return inboundIds, changed, err
+}
+
+// deleteClientsTrace is DeleteClients plus the exact outbound tags removed
+// from the running core set in this transaction, so hot route apply can drop
+// only those tags.
+func (s *ClientService) deleteClientsTrace(tx *gorm.DB, ids []uint) ([]uint, bool, []string, error) {
 	var inboundIds []uint
 	if len(ids) == 0 {
-		return inboundIds, false, nil
+		return inboundIds, false, nil, nil
 	}
 	// Keep the IN list below SQLite's bound-variable limit; a select-all across
 	// many pages can legitimately exceed it.
@@ -963,12 +971,12 @@ func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, er
 		}
 		var batch []model.Client
 		if err := tx.Where("id in ?", ids[start:end]).Find(&batch).Error; err != nil {
-			return nil, false, err
+			return nil, false, nil, err
 		}
 		clients = append(clients, batch...)
 	}
 	if len(clients) == 0 {
-		return inboundIds, false, nil
+		return inboundIds, false, nil, nil
 	}
 	names := make(map[string]bool, len(clients))
 	clientIDs := make([]uint, 0, len(clients))
@@ -978,15 +986,15 @@ func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, er
 	}
 	inboundByClient, err := loadClientInboundIDs(tx, clientIDs)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	for _, ids := range inboundByClient {
 		inboundIds = common.UnionUintArray(inboundIds, ids)
 	}
 
-	changed, err := deleteClientResources(tx, names, clientIDs)
+	changed, removedOutboundTags, err := deleteClientResources(tx, names, clientIDs)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	for start := 0; start < len(ids); start += deleteChunk {
 		end := start + deleteChunk
@@ -994,19 +1002,19 @@ func (s *ClientService) DeleteClients(tx *gorm.DB, ids []uint) ([]uint, bool, er
 			end = len(ids)
 		}
 		if err = tx.Where("id in ?", ids[start:end]).Delete(model.Client{}).Error; err != nil {
-			return nil, false, err
+			return nil, false, nil, err
 		}
 	}
 	if err = deleteClientInbounds(tx, ids); err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	if err = database.DeleteClientUsage(tx, ids); err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	if err = DeleteClientSubscriptions(tx, ids); err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
-	return inboundIds, changed, nil
+	return inboundIds, changed, removedOutboundTags, nil
 }
 
 func authUserNames(raw json.RawMessage) []string {

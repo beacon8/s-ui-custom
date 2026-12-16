@@ -118,6 +118,10 @@ func appCronInitSeededRaw(t *testing.T) *APP {
 	if err := a.Init(); err != nil {
 		t.Fatalf("APP.Init: %v", err)
 	}
+	// Legacy maintenance=true fixtures no longer suppress StartCore. Panel
+	// lifecycle tests keep the real core down explicitly unless they replace
+	// this hook with their own injected start phase.
+	a.coreStartHook = func() error { return nil }
 	return a
 }
 

@@ -617,6 +617,7 @@ func TestAppTrafficCycleNoTrackerNotSettledStickyBothBackends(t *testing.T) {
 	appTrafficForEachBackend(t, func(t *testing.T) {
 		_, _ = appTrafficSeedSettings(t)
 		a := appTrafficInit(t)
+		a.coreStartHook = func() error { return nil }
 		acc, _ := appTrafficNewAccounting(t)
 		reporter := newAppTrafficReporter()
 		appTrafficInject(a, t, acc, reporter)

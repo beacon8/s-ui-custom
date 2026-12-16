@@ -100,6 +100,10 @@ type CoreApplyRequest struct {
 	SyncLimits        bool `json:"syncLimits,omitempty"`
 	SyncProxyPolicies bool `json:"syncProxyPolicies,omitempty"`
 	ReloadConfig      bool `json:"reloadConfig,omitempty"`
+	// ManagedRoutes means the exclusive binding snapshot (name -> outbound
+	// tag) changed and must be hot-switched on the running core without a
+	// full config reload.
+	ManagedRoutes bool `json:"managedRoutes,omitempty"`
 	// IdentityChanged means the name->client_id snapshot may have changed and
 	// must be replaced before any auth table generated from it is installed.
 	IdentityChanged bool `json:"identityChanged,omitempty"`
@@ -402,6 +406,7 @@ func normalizeCoreApplyRequest(req CoreApplyRequest) CoreApplyRequest {
 		SyncLimits:                req.SyncLimits,
 		SyncProxyPolicies:         req.SyncProxyPolicies,
 		ReloadConfig:              req.ReloadConfig,
+		ManagedRoutes:             req.ManagedRoutes,
 		IdentityChanged:           identityChanged,
 	}
 }
@@ -411,7 +416,7 @@ func (req CoreApplyRequest) needsApply() bool {
 		len(req.RestartInboundIDs) > 0 || len(req.OutboundUpsertIDs) > 0 || len(req.OutboundRemovals) > 0 ||
 		len(req.EndpointUpsertIDs) > 0 || len(req.EndpointRemovals) > 0 || len(req.ServiceUpsertIDs) > 0 ||
 		len(req.ServiceRemovals) > 0 || len(req.RestartServiceIDs) > 0 || len(req.RevokeClientIDs) > 0 || len(req.InboundDeleteTags) > 0 || req.SyncLimits ||
-		req.SyncProxyPolicies || req.ReloadConfig || req.IdentityChanged
+		req.SyncProxyPolicies || req.ReloadConfig || req.ManagedRoutes || req.IdentityChanged
 }
 
 func unionCoreApplyRequest(into *CoreApplyRequest, add CoreApplyRequest) {
@@ -444,6 +449,7 @@ func unionCoreApplyRequest(into *CoreApplyRequest, add CoreApplyRequest) {
 	into.SyncLimits = into.SyncLimits || add.SyncLimits
 	into.SyncProxyPolicies = into.SyncProxyPolicies || add.SyncProxyPolicies
 	into.ReloadConfig = into.ReloadConfig || add.ReloadConfig
+	into.ManagedRoutes = into.ManagedRoutes || add.ManagedRoutes
 	into.IdentityChanged = into.IdentityChanged || add.IdentityChanged
 }
 
@@ -636,7 +642,7 @@ func compactCoreApplyParts(tasks []coreApplyTask, fallbackVersion uint64) []core
 	restartServiceIDs := make(map[uint]uint64)
 	revokeClientIDs := make(map[uint64]uint64)
 	removalGuards := make(map[string]coreApplyRemovalGuard)
-	var syncLimits, syncProxyPolicies, reloadConfig, identityChanged uint64
+	var syncLimits, syncProxyPolicies, reloadConfig, managedRoutes, identityChanged uint64
 
 	for _, task := range tasks {
 		for _, raw := range taskApplyParts(task) {
@@ -730,6 +736,9 @@ func compactCoreApplyParts(tasks []coreApplyTask, fallbackVersion uint64) []core
 			}
 			if req.ReloadConfig && v > reloadConfig {
 				reloadConfig = v
+			}
+			if req.ManagedRoutes && v > managedRoutes {
+				managedRoutes = v
 			}
 			if req.IdentityChanged && v > identityChanged {
 				identityChanged = v
@@ -828,6 +837,9 @@ func compactCoreApplyParts(tasks []coreApplyTask, fallbackVersion uint64) []core
 	}
 	if reloadConfig > 0 {
 		part(reloadConfig).ReloadConfig = true
+	}
+	if managedRoutes > 0 {
+		part(managedRoutes).ManagedRoutes = true
 	}
 	if identityChanged > 0 {
 		part(identityChanged).IdentityChanged = true
@@ -1426,6 +1438,7 @@ type corePreparedApply struct {
 	Endpoints            []preparedResource
 	Services             []preparedResource
 	FullConfig           []byte
+	ManagedRoutes        map[string]string
 	Limits               map[string]int
 	Rates                map[string]core.UserRate
 	IPLimits             map[string]int
@@ -1488,9 +1501,19 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 			return prepared, err
 		}
 	}
+	if req.ManagedRoutes || req.ReloadConfig {
+		rows, err := loadBindingRules(tx)
+		if err != nil {
+			return prepared, err
+		}
+		prepared.ManagedRoutes = make(map[string]string, len(rows))
+		for _, row := range rows {
+			prepared.ManagedRoutes[row.ClientName] = row.OutboundTag
+		}
+	}
 	if req.ReloadConfig {
 		prepared.ProxyAuthOwners = make(map[string][]core.ProxyAuthOwner)
-		raw, err := (&ConfigService{}).getConfigFromDB(tx, "", prepared.ProxyAuthOwners)
+		raw, err := (&ConfigService{}).getCoreConfigFromDB(tx, "", prepared.ProxyAuthOwners)
 		if err != nil {
 			return prepared, err
 		}
@@ -2546,6 +2569,11 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 			revokedIDs[id] = struct{}{}
 		}
 	}
+	if req.ManagedRoutes {
+		if fault := coreApplyFault(version, "managed_routes", ""); fault != nil {
+			return fault
+		}
+	}
 	if req.IdentityChanged && corePtr != nil {
 		oldIdentities := corePtr.ClientIdentities()
 		newIDs := make(map[uint64]struct{}, len(prepared.Identities))
@@ -2581,30 +2609,62 @@ func applyPreparedLocked(prepared *corePreparedApply, version uint64) error {
 		return errors.Join(errs...)
 	}
 
+	upsertedTags := make(map[string]bool, len(prepared.Outbounds))
+	for _, item := range prepared.Outbounds {
+		upsertedTags[item.Tag] = true
+	}
+	runtimeUpsertErrs := 0
+	for _, item := range prepared.Outbounds {
+		if err := coreApplyFault(version, "outbound_upsert", item.Tag); err != nil {
+			errs = append(errs, err)
+			runtimeUpsertErrs++
+			continue
+		}
+		if err := corePtr.UpsertOutbound(item.Config); err != nil {
+			errs = append(errs, err)
+			runtimeUpsertErrs++
+		}
+	}
+	if req.ManagedRoutes {
+		// Keep disappearing names bound to their old outbound until inbound
+		// revocation/user updates finish, then switch to the final snapshot.
+		// New and rebound names switch immediately so new connections never
+		// fall through to a manual/default route.
+		current := corePtr.ManagedRoutes()
+		transitional := make(map[string]string, len(prepared.ManagedRoutes)+len(current))
+		for name, tag := range prepared.ManagedRoutes {
+			transitional[name] = tag
+		}
+		for name, tag := range current {
+			if _, exists := prepared.ManagedRoutes[name]; !exists {
+				transitional[name] = tag
+			}
+		}
+		corePtr.SetManagedRoutes(transitional)
+	}
+
 	phaseErrs, deferredInbounds := applyInboundRevocationPhasesLocked(prepared, version, revokedIDs, deleteTags)
 	errs = append(errs, phaseErrs...)
+	if req.ManagedRoutes && len(phaseErrs) == 0 {
+		corePtr.SetManagedRoutes(prepared.ManagedRoutes)
+	}
 
 	// --- outbounds / endpoints / services: independent operations; one
-	// failure is recorded and the rest still reconcile.
+	// failure is recorded and the rest still reconcile. Obsolete outbounds are
+	// removed only after inbound/route switches, and kept when a replacement or
+	// inbound phase failed so the old state remains usable.
 	for _, tag := range req.OutboundRemovals {
+		if upsertedTags[tag] {
+			continue
+		}
+		if runtimeUpsertErrs > 0 || (req.ManagedRoutes && len(phaseErrs) > 0) {
+			continue
+		}
 		if err := coreApplyFault(version, "outbound_remove", tag); err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		if err := corePtr.RemoveOutbound(tag); err != nil && !errors.Is(err, os.ErrInvalid) {
-			errs = append(errs, err)
-		}
-	}
-	for _, item := range prepared.Outbounds {
-		if err := coreApplyFault(version, "outbound_upsert", item.Tag); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if err := corePtr.RemoveOutbound(item.Tag); err != nil && !errors.Is(err, os.ErrInvalid) {
-			errs = append(errs, err)
-			continue
-		}
-		if err := corePtr.AddOutbound(item.Config); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -2811,7 +2871,7 @@ func restartCoreFromPrepared(prepared *corePreparedApply) error {
 	corePtr.SetUserIPLimits(prepared.IPLimits)
 	corePtr.SetIPOptions(prepared.IPv4Prefix, prepared.IPv6Prefix, prepared.DryRun)
 	corePtr.SetProxyProtocolPolicies(prepared.Policies)
-	if err := corePtr.StartWithProxyAuthOwners(prepared.FullConfig, prepared.ProxyAuthOwners); err != nil {
+	if err := corePtr.StartWithRuntimeState(prepared.FullConfig, prepared.ProxyAuthOwners, prepared.ManagedRoutes); err != nil {
 		return err
 	}
 	return nil
@@ -2966,6 +3026,7 @@ func recordCoreApplyFailureWithReconcile(version uint64, summary string, reconci
 type coreStartSnapshot struct {
 	Version         uint64
 	RawConfig       []byte
+	ManagedRoutes   map[string]string
 	Identities      map[string]uint64
 	ProxyAuthOwners map[string][]core.ProxyAuthOwner
 	Limits          map[string]int
@@ -2992,9 +3053,17 @@ func loadStartSnapshot(baseOverride string) (*coreStartSnapshot, error) {
 		return nil, err
 	}
 	owners := make(map[string][]core.ProxyAuthOwner)
-	raw, err := (&ConfigService{}).getConfigFromDB(tx, baseOverride, owners)
+	raw, err := (&ConfigService{}).getCoreConfigFromDB(tx, baseOverride, owners)
 	if err != nil {
 		return nil, err
+	}
+	bindingRows, err := loadBindingRules(tx)
+	if err != nil {
+		return nil, err
+	}
+	managedRoutes := make(map[string]string, len(bindingRows))
+	for _, row := range bindingRows {
+		managedRoutes[row.ClientName] = row.OutboundTag
 	}
 	identities, err := loadClientIdentitiesTx(tx)
 	if err != nil {
@@ -3020,6 +3089,7 @@ func loadStartSnapshot(baseOverride string) (*coreStartSnapshot, error) {
 	return &coreStartSnapshot{
 		Version:         state.Version,
 		RawConfig:       append([]byte(nil), (*raw)...),
+		ManagedRoutes:   managedRoutes,
 		Identities:      identities,
 		ProxyAuthOwners: owners,
 		Limits:          limits,

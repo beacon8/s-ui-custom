@@ -340,60 +340,27 @@ func TestClientBatchRouteGuardRunningAndStopped(t *testing.T) {
 		svc := &ClientResourceService{}
 		originalLU := atomic.LoadInt64(&LastUpdate)
 		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, originalLU) })
-		// Keep a baseline unbound client so rollback can prove unrelated auth stays.
 		base := clientApplyCreateVLESS(t, svc, "batch-guard-base", "f9000001-0001-4001-8001-000000000001", []uint{inbound.Id}, nil)
 		if v := clientApplyVersionString(t, base.Apply, "applied"); v == 0 {
 			t.Fatal("initial base version zero")
 		}
 		baseLong, _ := clientApplyOpenSmuxStream(t, port, "f9000001-0001-4001-8001-000000000001", echoPort, "batch-guard-base-init")
-		stateBefore := batchApplyState(t, db)
-		snapBefore := clientApplySnapshot(t, db)
-		auditBefore := clientApplyAuditCount(t, db, "create", "")
-		atomic.StoreInt64(&LastUpdate, 100)
+		boxBefore := corePtr.GetInstance()
 		createBound := batchApplyJSON(t, map[string]any{
 			"action": "create", "params": map[string]any{"items": []map[string]any{{
 				"name": "batch-guard-bound", "enable": true, "group": "batch-guard", "inbounds": []uint{inbound.Id}, "outboundId": outA,
 				"config": map[string]any{"vless": map[string]any{"name": "batch-guard-bound", "uuid": "f9000001-0001-4001-8001-000000000002", "flow": ""}},
 			}}},
 		})
-		if res, ce := svc.ClientBatch(createBound, "admin", "batch-guard-create"); res != nil || ce == nil || ce.Code != "DEPENDENCY_UNAVAILABLE" {
-			t.Fatalf("running bound batch create = res:%v ce:%+v, want DEPENDENCY_UNAVAILABLE", res == nil, ce)
-		}
-		clientApplySnapshotEqual(t, snapBefore, clientApplySnapshot(t, db), "running bound batch create rollback")
-		stateAfter := batchApplyState(t, db)
-		if stateAfter.Version != stateBefore.Version || len(stateAfter.Pending) != 0 || atomic.LoadInt64(&LastUpdate) != 100 || clientApplyAuditCount(t, db, "create", "") != auditBefore {
-			t.Fatal("running bound batch create changed state/LastUpdate/audit")
-		}
-		if n := clientApplyTableCount(t, db.Model(&model.ClientIdempotency{}).Where("idem_key = ?", "batch-guard-create"), "running bound batch create idempotency"); n != 0 {
-			t.Fatal("running bound batch create left idempotency")
-		}
-		baseLong.exchange(t, "batch-guard-base-after-reject")
-
-		// Stopped bound create persists ReloadConfig pending and startup loads
-		// the target managed route; base box is replaced by restart but auth works.
-		if err := (&ConfigService{}).StopCore(); err != nil {
-			t.Fatalf("stop before bound batch create: %v", err)
-		}
-		atomic.StoreInt64(&LastUpdate, 100)
 		boundRes, ce := svc.ClientBatch(createBound, "admin", "batch-guard-create")
 		if ce != nil || boundRes == nil {
-			t.Fatalf("stopped bound batch create nil=%v err=%+v", boundRes == nil, ce)
+			t.Fatalf("running bound batch create nil=%v err=%+v", boundRes == nil, ce)
 		}
-		boundVer := clientApplyVersionString(t, boundRes.Apply, "pending")
-		stateStop := batchApplyState(t, db)
-		if len(stateStop.Pending) != 1 || stateStop.Pending[0].Version != boundVer || !stateStop.Pending[0].Req.ReloadConfig || !stateStop.Pending[0].Req.IdentityChanged || !stateStop.Pending[0].Req.SyncLimits {
-			t.Fatalf("stopped bound batch create pending = %+v", stateStop.Pending)
+		clientApplyVersionString(t, boundRes.Apply, "applied")
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("running bound batch create replaced the box")
 		}
-		if corePtr.IsRunning() {
-			t.Fatal("stopped bound batch create started core")
-		}
-		if err := (&ConfigService{}).StartCore(); err != nil {
-			t.Fatalf("start after bound batch create: %v", err)
-		}
-		clientApplyExpectIdleApplied(t, db, boundVer)
-		if rule, ok := clientApplyEffectiveRuleOutbound(t, "batch-guard-bound"); !ok || rule != "batch-apply-out-a" {
-			t.Fatalf("bound batch create managed rule = %q ok=%v", rule, ok)
-		}
+		baseLong.exchange(t, "batch-guard-base-after-create")
 		if got := clientApplyProbeLine(t, port, "f9000001-0001-4001-8001-000000000002", echoPort, "bound-batch-probe"); got != "EXIT-A" {
 			t.Fatalf("bound batch create route reply = %q", got)
 		}
@@ -405,68 +372,58 @@ func TestClientBatchRouteGuardRunningAndStopped(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Running bound batch delete is rejected and rolled back; stopped delete
-		// persists ReloadConfig and cleans route/outbound on restart.
-		snapBeforeDel := clientApplySnapshot(t, db)
-		stateBeforeDel := batchApplyState(t, db)
-		atomic.StoreInt64(&LastUpdate, 100)
 		delBody := batchApplyJSON(t, map[string]any{"target": map[string]any{"ids": []uint{boundRow.Id}}, "action": "delete", "params": map[string]any{}})
-		if res, ce := svc.ClientBatch(delBody, "admin", "batch-guard-delete"); res != nil || ce == nil || ce.Code != "DEPENDENCY_UNAVAILABLE" {
-			t.Fatalf("running bound batch delete = res:%v ce:%+v, want DEPENDENCY_UNAVAILABLE", res == nil, ce)
-		}
-		clientApplySnapshotEqual(t, snapBeforeDel, clientApplySnapshot(t, db), "running bound batch delete rollback")
-		if got := batchApplyState(t, db); got.Version != stateBeforeDel.Version || len(got.Pending) != 0 || atomic.LoadInt64(&LastUpdate) != 100 {
-			t.Fatal("running bound batch delete changed state/LastUpdate")
-		}
-		if err := (&ConfigService{}).StopCore(); err != nil {
-			t.Fatalf("stop before bound batch delete: %v", err)
-		}
 		delRes, ce := svc.ClientBatch(delBody, "admin", "batch-guard-delete")
 		if ce != nil || delRes == nil {
-			t.Fatalf("stopped bound batch delete nil=%v err=%+v", delRes == nil, ce)
+			t.Fatalf("running bound batch delete nil=%v err=%+v", delRes == nil, ce)
 		}
-		delVer := clientApplyVersionString(t, delRes.Apply, "pending")
-		if got := batchApplyState(t, db); len(got.Pending) != 1 || !got.Pending[0].Req.ReloadConfig || got.Pending[0].Version != delVer {
-			t.Fatalf("stopped bound batch delete pending = %+v", got.Pending)
+		clientApplyVersionString(t, delRes.Apply, "applied")
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("running bound batch delete replaced the box")
 		}
-		if n := clientApplyTableCount(t, db.Model(&model.ClientEgressBinding{}).Where("client_id = ?", boundRow.Id), "bound batch delete binding"); n != 0 {
-			t.Fatalf("stopped bound batch delete left bindings = %d", n)
-		}
-		if err := (&ConfigService{}).StartCore(); err != nil {
-			t.Fatalf("start after bound batch delete: %v", err)
-		}
-		clientApplyExpectIdleApplied(t, db, delVer)
-		if _, ok := clientApplyEffectiveRuleOutbound(t, "batch-guard-bound"); ok {
-			t.Fatal("bound batch delete managed rule survived restart")
-		}
+		baseLong.exchange(t, "batch-guard-base-after-delete")
 		clientApplyRejectNewMuxCredential(t, port, "f9000001-0001-4001-8001-000000000002", echoPort, "deleted bound batch credential")
+		if n := clientApplyTableCount(t, db.Model(&model.ClientEgressBinding{}).Where("client_id = ?", boundRow.Id), "bound batch delete binding"); n != 0 {
+			t.Fatalf("bound batch delete left bindings = %d", n)
+		}
+	})
+
+	forEachBackend(t, func(t *testing.T) {
+		db, inbound, _ := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
+		mockAPort, _ := clientApplyStartMockSocks(t, "A", "ru", "rp")
+		outA := clientApplyCreateOutbound(t, "batch-stopped-out-a", mockAPort, "ru", "rp")
+		svc := &ClientResourceService{}
+		if err := (&ConfigService{}).SetMaintenance(true); err != nil {
+			t.Fatalf("maintenance on: %v", err)
+		}
+		createBound := batchApplyJSON(t, map[string]any{
+			"action": "create", "params": map[string]any{"items": []map[string]any{{
+				"name": "batch-stopped-bound", "enable": true, "inbounds": []uint{inbound.Id}, "outboundId": outA,
+				"config": map[string]any{"vless": map[string]any{"name": "batch-stopped-bound", "uuid": "f9000001-0001-4001-8001-000000000009", "flow": ""}},
+			}}},
+		})
+		boundRes, ce := svc.ClientBatch(createBound, "admin", "batch-stopped-create")
+		if ce != nil || boundRes == nil {
+			t.Fatalf("stopped bound batch create nil=%v err=%+v", boundRes == nil, ce)
+		}
+		boundVer := clientApplyVersionString(t, boundRes.Apply, "pending")
+		stateStop := batchApplyState(t, db)
+		if len(stateStop.Pending) != 1 || stateStop.Pending[0].Version != boundVer || !stateStop.Pending[0].Req.ManagedRoutes || !stateStop.Pending[0].Req.IdentityChanged || !stateStop.Pending[0].Req.SyncLimits {
+			t.Fatalf("stopped bound batch create pending = %+v", stateStop.Pending)
+		}
+		if corePtr.IsRunning() {
+			t.Fatal("stopped bound batch create started core")
+		}
+		if err := (&ConfigService{}).SetMaintenance(false); err != nil {
+			t.Fatalf("start after bound batch create: %v", err)
+		}
+		clientApplyExpectIdleApplied(t, db, boundVer)
+		if rule, ok := clientApplyEffectiveRuleOutbound(t, "batch-stopped-bound"); !ok || rule != "batch-stopped-out-a" {
+			t.Fatalf("bound batch create managed rule = %q ok=%v", rule, ok)
+		}
 	})
 }
 
-// TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead uses one bounded
-// two-connection pool for two concurrent same-key requests (Batch patch and
-// Action rotateCredential). The first request pauses at the shared commit seam
-// (after business/idempotency/core registration, before Commit), keeps the
-// client row lock and transaction connection, and the second request starts
-// while the first is uncommitted.
-//
-// PostgreSQL: the second request's in-transaction initial idempotency lookup
-// misses, it blocks on the first transaction's client row lock (observed from
-// a separate connection outside the small pool via pg_locks/pg_stat_activity/
-// pg_blocking_pids PID+XID+target SQL), then after the first commits it must
-// roll back before decoding the persisted versioned result.
-//
-// SQLite: because the test DSN uses _txlock=immediate, the second request
-// blocks in BEGIN after its fast precheck misses; once the first commits it
-// enters the transaction and its FIRST in-transaction idempotency lookup hits
-// the committed row (this is explicitly the BEGIN-wait + initial-hit path, not
-// the PostgreSQL target-row-lock recheck path). It must still roll back and
-// release its connection before decoding the versioned result.
-//
-// A test-only GORM query callback holds the replay lookup at the exact
-// expected occurrence until the post-commit blocker connection is acquired,
-// and records the pool in-use count at the moment the lookup is allowed to run,
-// so the blocker cannot be acquired after the replay query (no false green).
 func TestClientBatchReplayLockRecheckReleasesTxBeforeStateRead(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		db := clientPageSetup(t)

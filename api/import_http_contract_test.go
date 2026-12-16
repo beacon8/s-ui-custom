@@ -341,30 +341,44 @@ func importHTTPNewEnv(t *testing.T) *importHTTPEnv {
 	return &importHTTPEnv{srv: srv, db: db, svc: svc, diagCore: diagCore, inbound: inbound, adminToken: token, apiv2: apiv2}
 }
 
-func TestImportHTTPOnlineReject503NoResidueDualBackend(t *testing.T) {
+func TestImportHTTPOnlineHotApplyBothBackends(t *testing.T) {
 	clientResourceForEachBackend(t, func(t *testing.T) {
 		env := importHTTPNewEnv(t)
 		if !env.diagCore.IsRunning() {
 			t.Fatal("fixture core not running")
 		}
 		panel := importHTTPLogin(t, env.srv, "admin", "admin")
-		before := importHTTPSnapshotNow(t, env.db)
 		boxBefore := env.diagCore.GetInstance()
+		before := importHTTPSnapshotNow(t, env.db)
 		body := importHTTPImportBody(env.inbound.Id, "ONL", "192.0.2.10:1080:import-http-upstream-user:"+importHTTPSecretPassword)
-
 		status, msg, raw := importHTTPDo(t, panel, http.MethodPost, env.srv.URL+"/api/importClientNodes", "", "import-http-online-panel-key", body, true)
-		if status != http.StatusServiceUnavailable || msg.Success || importHTTPObjCode(t, msg) != "DEPENDENCY_UNAVAILABLE" {
-			t.Fatalf("panel online import status=%d code=%s, want 503 DEPENDENCY_UNAVAILABLE", status, importHTTPObjCode(t, msg))
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("panel online import status=%d code=%s raw=%s", status, importHTTPObjCode(t, msg), raw)
 		}
-		importHTTPAssertNoSecret(t, "panel online rejection", raw, importHTTPSecretPassword)
-		status, msg, raw = importHTTPDo(t, env.srv.Client(), http.MethodPost, env.srv.URL+"/apiv2/importClientNodes", env.adminToken, "import-http-online-token-key", body, false)
-		if status != http.StatusServiceUnavailable || msg.Success || importHTTPObjCode(t, msg) != "DEPENDENCY_UNAVAILABLE" {
-			t.Fatalf("token online import status=%d code=%s, want 503 DEPENDENCY_UNAVAILABLE", status, importHTTPObjCode(t, msg))
+		importHTTPAssertNoSecret(t, "panel online import", raw, importHTTPSecretPassword)
+		res := importHTTPDecodeResult(t, msg)
+		if res.Core.Status != "applied" || res.Count != 1 {
+			t.Fatalf("panel online import result = %+v", res)
 		}
-		importHTTPAssertNoSecret(t, "token online rejection", raw, importHTTPSecretPassword)
-		importHTTPAssertSnapshotEqual(t, "online running-core rejection", before, importHTTPSnapshotNow(t, env.db))
 		if !env.diagCore.IsRunning() || env.diagCore.GetInstance() != boxBefore {
-			t.Fatal("online rejection restarted or stopped the owned core")
+			t.Fatal("panel online import restarted or replaced the owned core")
+		}
+		afterPanel := importHTTPSnapshotNow(t, env.db)
+		if afterPanel.Clients != before.Clients+1 || afterPanel.Outbounds != before.Outbounds+1 || afterPanel.Bindings != before.Bindings+1 {
+			t.Fatalf("panel online import rows before=%+v after=%+v", before, afterPanel)
+		}
+		tokenBody := importHTTPImportBody(env.inbound.Id, "TKN", "192.0.2.11:1080:import-http-upstream-user:"+importHTTPSecretPassword)
+		status, msg, raw = importHTTPDo(t, env.srv.Client(), http.MethodPost, env.srv.URL+"/apiv2/importClientNodes", env.adminToken, "import-http-online-token-key", tokenBody, false)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("token online import status=%d code=%s raw=%s", status, importHTTPObjCode(t, msg), raw)
+		}
+		importHTTPAssertNoSecret(t, "token online import", raw, importHTTPSecretPassword)
+		res2 := importHTTPDecodeResult(t, msg)
+		if res2.Core.Status != "applied" || res2.Count != 1 {
+			t.Fatalf("token online import result = %+v", res2)
+		}
+		if !env.diagCore.IsRunning() || env.diagCore.GetInstance() != boxBefore {
+			t.Fatal("token online import restarted or replaced the owned core")
 		}
 	})
 }
