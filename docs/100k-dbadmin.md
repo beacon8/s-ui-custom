@@ -526,3 +526,54 @@ npm run build   # vue-tsc + vite build passed
 
 - 仍不提供跨进程/离线互斥、CLI 恢复/导入与运行中面板一致性、切换意外崩溃窗口持久阻断、认证刷新失败跨进程持久隔离；进程内 `blocked`/Token epoch 不落盘。`advance` 持久化失败只保证当前进程内存代际前进与进程隔离，重启后仍可能需要人工核实（见第十一节）。
 - 原始 ImportDB 的 WAL/fallback/生命周期风险、后台 cron/订阅/旧流量/核心停启与 SIGHUP 异步重载未在本轮扩展；多 router 测试仅验证同进程授权代际，不代表生产存在多监听器问题。
+
+## 十三、V6-B2a：同安装运行面板与 CLI restore 离线互斥
+
+### 1. 起点与边界
+
+- 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `e4d9cd76518141ba04cd5790e3dffcee03c75859`；未合入任何 SHA，未改 database/service 业务/订阅/web/其他模块，未改既有测试。
+- 本轮只做**入口互斥**：运行中的面板进程（`main.go:runApp`）与 CLI `restore` 确认后的离线执行共享同一安装私有内核锁。B2b 的持久恢复意图/崩溃核对、CLI 恢复后运行面板管理 Cookie 代际刷新、后台 cron/订阅/计费停写、原始 ImportDB WAL/fallback 生命周期均未在本轮实现或宣称解决；不得用进程内 API cache invalidation 或 SIGHUP 重启信号冒充离线锁。
+
+### 2. 锁文件与共用校验实现
+
+- `service/database_operation_lock_unix.go` 将既有 `.s-ui-locks` 0700 / 锁文件 0600 / 非符号链接 / 普通文件 / 当前用户属主 / 非阻塞 `flock` / 退出自动释放校验抽为单一 `acquireDatabaseLockFile(fileName, lockLabel, busyErr)`，既有维护锁 `.database-operation.lock` 文件名、模式和 `ErrDatabaseOperationInProgress` 语义保持不变；新增独立固定文件 `.runtime-offline.lock`，复用同一套路径/权限/属主/flock 校验，未复制实现、未引入依赖；锁文件不删除，数据目录既有权限模式不被 chmod。
+- 新增窄锁助手 `service/database_operation_lock_runtime.go`：
+  - 导出 `AcquireDatabaseRuntimeLock()`（`runApp` 使用）与 `AcquireDatabaseOfflineRestoreLock()`（CLI restore 确认后使用），共用同一 `.s-ui-locks/.runtime-offline.lock` 内核锁和进程内 `TryLock`；busy 返回 `ErrDatabaseRuntimeActive`（提示停止运行面板或等待离线恢复完成）。
+  - 与维护锁完全独立：面板运行期只持有 runtime/offline 文件锁，不持有维护锁，因此正常维护备份/API 管理操作仍可在运行期取得维护锁；测试已验证 runtime 锁持有期间同安装 CLI backup 成功。
+  - `database_operation_lock_other.go` 对不支持 flock 的平台返回 `ErrDatabaseLockUnsupported`，不为新锁伪造 no-op 成功；原维护锁跨平台旧行为未改动。
+
+### 3. 面板运行入口（`main.go:runApp`）
+
+- 在 `newRuntimeApp()/app.Init()/InitDB` 之前非阻塞获取运行锁；获取失败 `log.Fatal` 明确非零退出，绝不启动 app/InitDB/网络服务。锁在 `app.Start()`、信号循环期间持续持有；SIGHUP `RestartApp()` 的 Stop/Start 全程不释放；SIGTERM 仅在 `app.Stop()` 完成后从 `runApp` 返回时由 defer 释放，不存在释放后继续访问 DB 的路径。
+- `newRuntimeApp` 是包内生产默认 `app.NewApp()` 的测试接缝（nil 之外只由自建测试子进程覆盖），用于在不启动真实端口/核心/静态前端资产的前提下验证真实 `runApp` 的锁生命周期；真实默认入口的锁定拒绝也在独立子进程中验证（锁被占用时在 InitDB 前退出、不创建 DB 文件/会话目录）。未触碰真实服务/2095/公网。
+- 异常退出/被 kill 时由内核释放文件锁，无需也无法依赖 PID/端口/文件存在性；锁文件本身保留不删。
+
+### 4. CLI `restore` 接入（`cmd/restore.go`）
+
+- 保持原有无副作用预览（`backupFingerprint`/`InspectBackupFile`/`CheckRestoreCompatibility`/范围打印）和交互确认；取消 `n` 仍直接返回 0，不取得任何锁。`-yes` 也在确认后才进入执行段。
+- 新增 `runConfirmedRestoreWithLocks`：确认后先非阻塞 `AcquireDatabaseOfflineRestoreLock()`，失败打印 `restore failed: ...` 并返回非零（提示停止运行面板或等待离线恢复完成），不进入 `WithDatabaseOperation`/复验/`InitDB`/安全备份/结果输出，不产生数据库或 Cookie 副作用；取得离线锁后再取原 `WithDatabaseOperation` 维护锁，包住原锁内复验、`InitDB`、再次指纹核对、`afterRestorePreviewRevalidate` 测试接缝、真实 `RestoreBackupConfirmed` 与结果/安全备份输出；defer 释放离线锁后 `restoreDb` 才 `os.Exit`，维护锁 busy 同样先释放离线锁再非零退出。
+- 保留原确认清单绑定、A→B 替换拒绝、历史包归一化/安全备份、失败分类和退出码；在线 HTTP `restoreConfirm`/`importdb` 不抢运行锁（运行面板本身已持有 runtime 锁，仍只用维护锁与 API fence）。其他 CLI 子命令本轮未改。
+
+### 5. 测试与证据（umask 077、临时 SQLite、PG17 私有 Unix socket 禁 TCP）
+
+- 红提交 `03e12bdb01bea6aba6a18197257cb1631f0e7e5c`（仅新增红灯测试 `main_runtime_lock_test.go` 与 `cmd/restore_offline_lock_test.go`，真实失败记录）：
+  - `tmp/v6b2a-evidence/red-main-runtime-lock.log`：旧 `runApp` 未检查运行锁，进入 `app.Init`/InitDB（创建临时 DB/未报告锁忙）。
+  - `tmp/v6b2a-evidence/red-cli-offline-lock.log`：旧 CLI restore 在 raw runtime 锁被占用时仍成功恢复并创建安全备份；CLI 确认后未持 runtime 锁（仅 maintenance=true）。
+- 修复提交 `ded9a2f2500afa14291d60c4d6e3b4c74214c23c`（入口/锁实现与新增专属测试）：
+  - `service/database_runtime_lock_test.go`：跨进程同安装 runtime/offline 互斥、不同 `SUI_DB_FOLDER` 互不干扰、与维护锁独立、同进程重入 busy、父数据目录 0750 保持、锁目录 0700/锁文件 0600、符号链接父目录/锁目录 0755/锁文件符号链接/0644/路径为目录均拒绝且不 chmod、杀掉持有进程后内核自动释放。
+  - `main_runtime_lock_lifecycle_test.go`：用真实 `runApp` 入口 + 自建子进程验证 Init/Start 前取锁、SIGHUP `RestartApp` 间隙持锁、SIGTERM `Stop` 到退出持锁；面板持锁期间 CLI backup 成功（维护锁可用）而 CLI restore 被拒且 DB 未变；正常退出与异常 kill 后真实 CLI restore 成功恢复 marker；另验证 raw runtime 锁占用时真实默认 `runApp` 在 InitDB 前拒绝且不建 DB。
+  - `cmd/restore_offline_lock_barrier_test.go`：`beforeRestoreExecutionHook`（生产 nil 测试接缝）在确认后已取离线锁+维护锁、revalidate/InitDB 前显式 ready/释放屏障；期间目标 DB 文件不存在，父进程取 runtime 锁得到 `ErrDatabaseRuntimeActive`、维护锁被占用；释放后 CLI 真正恢复并释放锁；维护锁 busy 时不泄漏离线锁。
+  - 原 `cmd/restore_offline_lock_test.go`：raw runtime 锁占用时 CLI 非零、输出 stop panel/offline restore 提示、无 DB/安全备份；release 后真正恢复；FIFO 阻塞确认前 InitDB 无副作用，kill 后锁自动释放并可恢复。
+- 绿日志：
+  - `tmp/v6b2a-evidence/full-affected-packages-verbose.log`：`SUI_TEST_PG_DSN=... SUI_SCHEMA_FIXTURE_DIR=... go test ./service ./cmd ./api . -count=1 -v`（umask 077）→ rc=0，**357 PASS / 0 FAIL / 5 SKIP**；5 个跳过均为既有规模门控（`TestClientPageScaleSynthetic`、`TestClientBatchScaleSynthetic`、`TestClientExportScaleRealRows`、`TestOnlineAggregationScale`、`TestScaleSeedAndQueries`），无新增跳过。
+  - `tmp/v6b2a-evidence/race-lock-restore-dual.log`：`go test -race ./service ./cmd ./api . -run 'Test.*(Lock|Restore|Backup|V6B2a)' -count=1 -v`（双库+fixtures，umask 077）→ rc=0，**74 PASS / 0 FAIL / 0 SKIP**。
+  - `tmp/v6b2a-evidence/fixture-verify.log`：历史夹具副本三份 SHA256 全部 OK。
+  - `go build ./service/... ./cmd/... .`、`go vet ./service ./cmd .`、`git diff --check` 通过；`GOOS=linux GOARCH=amd64|386 CGO_ENABLED=0 go build .` 均产出静态 ELF（`tmp/v6b2a-evidence/build-linux.log`）。
+  - PG 临时集群 `/tmp/sui-dbadmin-pg-DuiV09` 仅私有 socket、`-h ''` 禁 TCP，运行后停止删除。
+
+### 6. 其他 CLI 并发风险与后续范围（本轮不扩改）
+
+- `backup` CLI：只取维护锁（与面板运行锁独立，运行期备份保持可用）；未取离线锁，仍可能在内部 `InitDB` 时触发 schema 升级/与面板后台写入交错，如需强一致离线备份另派范围。
+- `dbmigrate`：只取维护锁并操作独立目标；可在线预检/执行源快照，未与运行面板或 CLI restore 的 runtime 离线锁互斥，其源快照一致性/面板在线迁移风险归后续。
+- `migrate`、`admin`、`setting`、`uri`、`healthcheck`、`dbtype`：不取 runtime/offline 或维护锁，可能并发访问/修改数据库；不在 B2a 范围。
+- 在线 HTTP `restoreConfirm`/`importdb` 在面板进程内只使用维护锁 + API fence，不重复抢运行锁；CLI restore 与运行面板入口已互斥，但 CLI 恢复后的 Cookie 代际刷新、后台停写/核心启停、持久意图/崩溃核对、原始 ImportDB WAL 风险仍归 B2b。
