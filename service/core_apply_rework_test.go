@@ -1199,8 +1199,19 @@ func isIdentityLoadQuery(q string) bool {
 	return strings.Contains(l, "select id, name from") && strings.Contains(l, "clients") && strings.Contains(l, "enable")
 }
 
-func queryText(queries []string) string {
-	return strings.Join(queries, "\n")
+func assertSQLScopeEvidence(t *testing.T, backend, scenario string, count int, queries []string, err error, wantIdentity bool) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("SQL scope backend=%s scenario=%s stage=save errPresent=true count=%d captured=%d", backend, scenario, count, len(queries))
+	}
+	if count <= 0 || count != len(queries) {
+		t.Fatalf("SQL scope backend=%s scenario=%s countMismatch count=%d captured=%d positive=%t", backend, scenario, count, len(queries), count > 0)
+	}
+	identity := hasIdentityQuery(queries)
+	if identity != wantIdentity {
+		t.Fatalf("SQL scope backend=%s scenario=%s identityMismatch identityQuery=%t wantIdentity=%t count=%d", backend, scenario, identity, wantIdentity, count)
+	}
+	t.Logf("SQL scope backend=%s scenario=%s count=%d identityQuery=%t", backend, scenario, count, identity)
 }
 
 func TestCoreApplySQLScopeEvidenceAndChunking(t *testing.T) {
@@ -1211,13 +1222,11 @@ func TestCoreApplySQLScopeEvidenceAndChunking(t *testing.T) {
 	}
 	chunks := chunkUintIDs(ids)
 	if len(chunks) != 3 || len(chunks[0]) != coreApplyQueryChunk || len(chunks[1]) != coreApplyQueryChunk || len(chunks[2]) != 5 {
-		t.Fatalf("chunk sizes = %v", func() []int {
-			out := make([]int, len(chunks))
-			for i, c := range chunks {
-				out[i] = len(c)
-			}
-			return out
-		}())
+		sizes := make([]int, len(chunks))
+		for i, c := range chunks {
+			sizes[i] = len(c)
+		}
+		t.Fatalf("chunk layout mismatch chunks=%d sizes=%v", len(chunks), sizes)
 	}
 	if len(chunkUintIDs(nil)) != 0 {
 		t.Fatal("empty chunk list not nil")
@@ -1225,14 +1234,15 @@ func TestCoreApplySQLScopeEvidenceAndChunking(t *testing.T) {
 
 	forEachBackend(t, func(t *testing.T) {
 		db, inbound, _ := setupProductionApplyCore(t, nil)
+		backend := db.Dialector.Name()
 		const uuidAlice = "b831381d-6324-4d53-ad4f-8cda48b30811"
 		alice := saveVLESSClientMany(t, "sql-user", uuidAlice, []uint{inbound.Id})
 		if _, err := (&ConfigService{}).Save("outbounds", "new", json.RawMessage(`{"type":"socks","tag":"sql-out","server":"127.0.0.1","server_port":1}`), "", "admin", "panel.example"); err != nil {
-			t.Fatalf("create sql-out: %v", err)
+			t.Fatalf("SQL scope backend=%s scenario=create-sql-out stage=save errPresent=true", backend)
 		}
 		var outbound model.Outbound
 		if err := db.Where("tag = ?", "sql-out").First(&outbound).Error; err != nil {
-			t.Fatal(err)
+			t.Fatalf("SQL scope backend=%s scenario=load-sql-out errPresent=true", backend)
 		}
 		outboundPayload := func(port int) []byte {
 			payload := map[string]any{"id": outbound.Id, "type": outbound.Type, "tag": outbound.Tag}
@@ -1251,13 +1261,10 @@ func TestCoreApplySQLScopeEvidenceAndChunking(t *testing.T) {
 			_, saveErr := (&ConfigService{}).Save("outbounds", "edit", outboundPayload(2), "", "admin", "panel.example")
 			return saveErr
 		})
-		if err != nil {
-			t.Fatalf("outbound edit: %v", err)
+		assertSQLScopeEvidence(t, backend, "outbound-save", sqlOut, queriesOut, err, false)
+		if strings.Contains(strings.Join(queriesOut, "\n"), "clients") && hasIdentityQuery(queriesOut) {
+			t.Fatalf("SQL scope backend=%s scenario=outbound-save identityMismatch identityQuery=true count=%d", backend, sqlOut)
 		}
-		if strings.Contains(queryText(queriesOut), "clients") && hasIdentityQuery(queriesOut) {
-			t.Fatalf("outbound-only save loaded identities:\n%s", queryText(queriesOut))
-		}
-		t.Logf("SQL outbound-only: count=%d queries:\n%s", sqlOut, queryText(queriesOut))
 
 		// Case 2: a limits-only change must not load the global identity map
 		// either (it only loads limit/rate projections).
@@ -1268,13 +1275,7 @@ func TestCoreApplySQLScopeEvidenceAndChunking(t *testing.T) {
 				p["downMbps"] = 22
 			})
 		})
-		if err != nil {
-			t.Fatalf("limits-only edit: %v", err)
-		}
-		if hasIdentityQuery(queriesLimits) {
-			t.Fatalf("limits-only save loaded identities:\n%s", queryText(queriesLimits))
-		}
-		t.Logf("SQL limits-only: count=%d queries:\n%s", sqlLimits, queryText(queriesLimits))
+		assertSQLScopeEvidence(t, backend, "limits-save", sqlLimits, queriesLimits, err, false)
 
 		// Case 3: an auth/identity change loads the snapshot and renders the
 		// affected inbound users.
@@ -1284,13 +1285,7 @@ func TestCoreApplySQLScopeEvidenceAndChunking(t *testing.T) {
 				p["config"] = map[string]any{"vless": map[string]any{"name": "sql-user-renamed", "uuid": uuidAlice, "flow": ""}}
 			})
 		})
-		if err != nil {
-			t.Fatalf("auth edit: %v", err)
-		}
-		if !hasIdentityQuery(queriesAuth) {
-			t.Fatalf("auth change did not load identity snapshot:\n%s", queryText(queriesAuth))
-		}
-		t.Logf("SQL auth-change: count=%d queries:\n%s", sqlAuth, queryText(queriesAuth))
+		assertSQLScopeEvidence(t, backend, "auth-save", sqlAuth, queriesAuth, err, true)
 	})
 }
 
