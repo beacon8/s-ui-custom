@@ -376,7 +376,6 @@ func clientApplyStartMockSocks(t *testing.T, label, wantUser, wantPass string) (
 // skipped and checks real VLESS TCP/smux connections and unrelated long streams.
 func TestClientResourceApplyCrudRunningCore(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		v7ClearLeakedStartCooldown(t)
 		db, inbound1, port1 := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
 		inbound2, port2 := addProductionInboundWithOptions(t, "apply-in-2", map[string]any{"multiplex": map[string]any{"enabled": true}})
 		echoPort := iv306aStartEcho(t)
@@ -696,7 +695,6 @@ func clientApplyRawLine(t *testing.T, conn *iv306aEchoConn, msg string) string {
 // edits while running, and stopped delete route cleanup.
 func TestClientResourceApplyRouteGuardMaintenanceAndStopped(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		v7ClearLeakedStartCooldown(t)
 		db, inbound, vlessPort := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
 		echoPort := iv306aStartEcho(t)
 		mockAPort, hitsA := clientApplyStartMockSocks(t, "A", "ru", "rp")
@@ -1105,7 +1103,6 @@ func TestClientResourceApplyRouteGuardMaintenanceAndStopped(t *testing.T) {
 
 func TestClientResourceApplyPrevalidationAndCommitFailureRollback(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		v7ClearLeakedStartCooldown(t)
 		db, inbound, port := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
 		echoPort := iv306aStartEcho(t)
 		svc := &ClientResourceService{}
@@ -1235,7 +1232,6 @@ func TestClientResourceApplyPrevalidationAndCommitFailureRollback(t *testing.T) 
 
 func TestClientResourceApplyDeleteLegacyRouteCleanupGuard(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		v7ClearLeakedStartCooldown(t)
 		db, inbound, port := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
 		echoPort := iv306aStartEcho(t)
 		svc := &ClientResourceService{}
@@ -1336,7 +1332,6 @@ func TestClientResourceApplyDeleteLegacyRouteCleanupGuard(t *testing.T) {
 
 func TestClientResourceApplyDeleteBindingKeepsReferencedOutbound(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		v7ClearLeakedStartCooldown(t)
 		db, inbound, _ := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
 		svc := &ClientResourceService{}
 		originalLU := atomic.LoadInt64(&LastUpdate)
@@ -1455,7 +1450,6 @@ func TestClientResourceApplyDeleteBindingKeepsReferencedOutbound(t *testing.T) {
 
 func TestClientResourceApplyPostCommitFailureRetry(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		v7ClearLeakedStartCooldown(t)
 		db, inbound, port := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
 		echoPort := iv306aStartEcho(t)
 		svc := &ClientResourceService{}
@@ -1578,7 +1572,6 @@ func TestClientResourceApplyPostCommitFailureRetry(t *testing.T) {
 
 func TestClientResourceApplyCommitAckLostUncertainReconcile(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
-		v7ClearLeakedStartCooldown(t)
 		db, inbound, port := setupProductionApplyCore(t, map[string]any{"multiplex": map[string]any{"enabled": true}})
 		echoPort := iv306aStartEcho(t)
 		svc := &ClientResourceService{}
