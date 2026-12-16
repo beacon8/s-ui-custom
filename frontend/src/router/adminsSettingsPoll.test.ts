@@ -162,10 +162,10 @@ describe('router bounded polling for admins and settings routes', () => {
     transport.reset()
     await router.push('/outbounds')
     await flushPromises()
-    expect(transport.requests).toHaveLength(0)
+    expect(transport.requests.map(req => req.url)).toEqual(['api/clients/bootstrap'])
     await vi.advanceTimersByTimeAsync(20000)
     await flushPromises()
-    expect(transport.requests).toHaveLength(0)
+    expect(transport.requests.map(req => req.url)).toEqual(Array(3).fill('api/clients/bootstrap'))
 
     transport.reset()
     await router.push(legacyPollPath)
@@ -334,6 +334,7 @@ describe('router bounded polling for admins and settings routes', () => {
     let resolveBootstrap: ((value: TransportReply) => void) | undefined
     transport.setHandler((req) => {
       if (req.url === 'api/clients/bootstrap') {
+        if (resolveBootstrap) return ok({ revision: 'outbounds-current', maintenance: false })
         return new Promise<TransportReply>((resolve) => { resolveBootstrap = resolve })
       }
       return ok({})
@@ -368,7 +369,7 @@ describe('router bounded polling for admins and settings routes', () => {
     resolveBootstrap!(bootstrapReply(true))
     await flushPromises()
     expect(Data().maintenance).toBe(false)
-    expect(Data().clientRevision).toBe('')
+    expect(Data().clientRevision).toBe('outbounds-current')
     expect(transport.requests.some(r => r.url === 'api/load' || r.url === 'api/onlines')).toBe(false)
 
     let resolveLoad: ((value: TransportReply) => void) | undefined
