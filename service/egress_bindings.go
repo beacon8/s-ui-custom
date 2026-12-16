@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"strings"
 	"time"
@@ -527,14 +528,34 @@ func CreateImportBindings(tx *gorm.DB, clients []*model.Client, outbounds []*mod
 }
 
 func loadBindingRules(db *gorm.DB) ([]managedBindingRule, error) {
-	var rows []managedBindingRule
+	var scanned []struct {
+		ClientId    uint
+		OutboundId  uint
+		ClientName  sql.NullString `gorm:"column:client_name"`
+		OutboundTag sql.NullString `gorm:"column:outbound_tag"`
+	}
 	err := db.Table("client_egress_bindings").
 		Select("client_egress_bindings.client_id, client_egress_bindings.outbound_id, clients.name AS client_name, outbounds.tag AS outbound_tag").
-		Joins("JOIN clients ON clients.id = client_egress_bindings.client_id").
-		Joins("JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
+		Joins("LEFT JOIN clients ON clients.id = client_egress_bindings.client_id").
+		Joins("LEFT JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
 		Order("client_egress_bindings.client_id ASC").
-		Scan(&rows).Error
-	return rows, err
+		Scan(&scanned).Error
+	if err != nil {
+		return nil, newStorageReadError(err)
+	}
+	rows := make([]managedBindingRule, 0, len(scanned))
+	for _, row := range scanned {
+		if !row.ClientName.Valid || !row.OutboundTag.Valid || row.ClientName.String == "" || row.OutboundTag.String == "" {
+			return nil, common.NewError("managed route bindings reference incomplete client or outbound data")
+		}
+		rows = append(rows, managedBindingRule{
+			ClientId:    row.ClientId,
+			OutboundId:  row.OutboundId,
+			ClientName:  row.ClientName.String,
+			OutboundTag: row.OutboundTag.String,
+		})
+	}
+	return rows, nil
 }
 
 // exactManagedRulePair returns the single auth_user/outbound pair only when
@@ -612,7 +633,7 @@ func bindingPairSet(rows []managedBindingRule) [][2]string {
 func injectManagedRouteRules(db *gorm.DB, routeRaw json.RawMessage) (json.RawMessage, error) {
 	rows, err := loadBindingRules(db)
 	if err != nil {
-		return nil, newStorageReadError(err)
+		return nil, err
 	}
 	route := map[string]json.RawMessage{}
 	if len(bytes.TrimSpace(routeRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(routeRaw), []byte("null")) {
@@ -659,9 +680,6 @@ func injectManagedRouteRules(db *gorm.DB, routeRaw json.RawMessage) (json.RawMes
 		merged := make([]json.RawMessage, 0, len(filtered)+len(rows))
 		merged = append(merged, filtered[:insertAt]...)
 		for _, row := range rows {
-			if row.ClientName == "" || row.OutboundTag == "" {
-				continue
-			}
 			encoded, err := json.Marshal(map[string]any{
 				"auth_user": []string{row.ClientName},
 				"action":    "route",
