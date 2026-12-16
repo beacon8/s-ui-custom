@@ -75,7 +75,7 @@ const openInbounds = async () => {
   root = mount(RouterView, {
     global: {
       plugins: [router, antd, i18n],
-      stubs: { Teleport: true, InboundVue: true, Stats: true, Sessions: true, AppIcon: true, UpdateModal: true },
+      stubs: { Teleport: true, Stats: true, Sessions: true, AppIcon: true, UpdateModal: true },
     },
   })
   await flushPromises()

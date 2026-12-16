@@ -6,7 +6,9 @@ import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
 import Data from '@/store/modules/data'
 import ListToolbar from '@/components/ListToolbar.vue'
+import { push } from 'notivue'
 import InboundVue from '@/layouts/modals/Inbound.vue'
+import InboundClientSelection from '@/layouts/modals/InboundClientSelection.vue'
 import InboundMembers from '@/inbounds/InboundMembers.vue'
 import RandomUtil from '@/plugins/randomUtil'
 import { createInbound } from '@/types/inbounds'
@@ -14,7 +16,7 @@ import type { InboundListRow } from '@/inbounds/api'
 import { fail, installTransport, ok, type TestTransport, type TransportHandler, type TransportReply } from '@/clients/testTransport'
 import Inbounds from './Inbounds.vue'
 
-vi.mock('notivue', () => ({ push: { error: vi.fn(), success: vi.fn() } }))
+vi.mock('notivue', () => ({ push: { error: vi.fn(), success: vi.fn(), warning: vi.fn() } }))
 
 const pagePath = 'api/inbounds/page'
 const row = (id: number, extra: Partial<InboundListRow> = {}): InboundListRow => ({
@@ -54,7 +56,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-const mountPage = async (handler: TransportHandler) => {
+const mountPage = async (handler: TransportHandler, useRealEditor = false) => {
   transport = installTransport(handler)
   view = mount(Inbounds, {
     attachTo: document.body,
@@ -62,7 +64,7 @@ const mountPage = async (handler: TransportHandler) => {
       plugins: [antd, i18n],
       stubs: {
         Teleport: true, AppIcon: true, Stats: true, Sessions: true,
-        InboundVue: {
+        InboundVue: useRealEditor ? false : {
           name: 'InboundVue',
           props: ['id', 'visible', 'inTags', 'tlsConfigs'],
           emits: ['saved', 'close'],
@@ -314,6 +316,122 @@ describe('Inbounds writes with a paged table', () => {
     expect(attempts).toBe(2)
     expect(Data().inbounds).toEqual([])
     expect(Data().clients).toEqual([])
+    assertBoundedReads()
+  })
+})
+
+
+describe('Inbounds and the real inbound editor', () => {
+  it('keeps a cross-page draft after a missing client and refreshes the same page once on a pending save', async () => {
+    const posted: Record<string, string>[] = []
+    const wrapper = await mountPage(req => {
+      if (req.url === pagePath) return page([row(req.params.page === 2 ? 11 : 1)])
+      if (req.url === 'api/clients/page') {
+        if (req.params.q === 'replacement') return ok({ items: [{ id: 42, name: 'replacement', enable: true }] })
+        if (req.params.cursor === 'next-clients') return ok({ items: [{ id: 23, name: 'removed-client', enable: true }] })
+        return ok({ items: [{ id: 17, name: 'disabled-first', enable: false }], nextCursor: 'next-clients' })
+      }
+      if (req.url === 'api/save') {
+        posted.push(Object.fromEntries(new URLSearchParams(String(req.data))))
+        if (posted.length === 1) return fail('save: some selected clients no longer exist; reselect clients and try again')
+        return ok({ saved: true, apply: { state: 'pending', version: '92' } })
+      }
+      return fail('unexpected request')
+    }, true)
+    await tableChange(2)
+    await wrapper.findAll('button').find(button => button.text() === i18n.global.t('actions.add'))!.trigger('click')
+    await flushPromises()
+    const editor = wrapper.getComponent(InboundVue)
+    expect(editor.props()).toMatchObject({ id: 0, visible: true })
+    editor.vm.inbound.type = 'vless'
+    editor.vm.changeType()
+    editor.vm.inbound.tag = 'retained-draft'
+    const fields = () => editor.getComponent(InboundClientSelection).findAllComponents(Select)
+    await flushPromises()
+    fields()[0].vm.$emit('update:value', 'client')
+    await flushPromises()
+    expect(transport.find('GET', 'api/clients/page')).toHaveLength(0)
+    fields()[1].vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    fields()[1].vm.$emit('update:value', [17])
+    await flushPromises()
+    fields()[1].vm.$emit('popupScroll', { target: { scrollTop: 85, clientHeight: 40, scrollHeight: 110 } })
+    await flushPromises()
+    fields()[1].vm.$emit('update:value', [17, 23])
+    await flushPromises()
+    expect(transport.find('GET', 'api/clients/page').map(req => req.params.cursor)).toEqual([undefined, 'next-clients'])
+
+    await editor.vm.saveChanges()
+    await flushPromises()
+    expect(posted[0]).toMatchObject({
+      object: 'inbounds', action: 'new', response: 'inboundSaved', clientSelection: '{"mode":"client","ids":[17,23]}',
+    })
+    expect(posted[0]).not.toHaveProperty('initUsers')
+    expect(pageGets().map(req => req.params.page)).toEqual([1, 2])
+    expect(editor.props('visible')).toBe(true)
+    expect(editor.text()).toContain('some selected clients no longer exist; reselect clients and try again')
+    expect(editor.vm.inbound.tag).toBe('retained-draft')
+    expect(editor.vm.clientScope).toEqual({ mode: 'client', ids: [17, 23] })
+    expect(editor.emitted('saved')).toBeUndefined()
+    expect(editor.emitted('close')).toBeUndefined()
+
+    fields()[1].vm.$emit('search', 'replacement')
+    await vi.waitFor(() => expect(fields()[1].props('options')).toEqual(expect.arrayContaining([
+      { value: 42, label: 'replacement' }, { value: 17, label: 'disabled-first (Disabled)' },
+    ])))
+    fields()[1].vm.$emit('update:value', [17, 42])
+    await flushPromises()
+    await editor.vm.saveChanges()
+    await flushPromises()
+    expect(posted).toHaveLength(2)
+    expect(posted[1].data).toBe(posted[0].data)
+    expect(posted[1].clientSelection).toBe('{"mode":"client","ids":[17,42]}')
+    expect(push.warning).toHaveBeenCalledWith({ message: i18n.global.t('client.applyPendingSaved') })
+    expect(editor.emitted('saved')).toEqual([[{ saved: true, apply: { state: 'pending', version: '92' } }]])
+    expect(editor.emitted('close')).toHaveLength(1)
+    expect(editor.props('visible')).toBe(false)
+    expect(pageGets().map(req => req.params.page)).toEqual([1, 2, 2])
+    expect(Data().clients).toEqual([])
+    expect(Data().inbounds).toEqual([])
+    assertBoundedReads()
+  })
+
+  it('ignores detail replies from a previous ID and a closed editor when reopening from the table', async () => {
+    const oldId = deferred()
+    const oldDialog = deferred()
+    let firstIdReads = 0
+    const wrapper = await mountPage(req => {
+      if (req.url === pagePath) return page([row(1), row(2)])
+      if (req.url !== 'api/inbounds') return fail('unexpected request')
+      if (req.params.id === '2') return oldDialog.promise
+      firstIdReads++
+      if (firstIdReads === 1) return oldId.promise
+      return ok({ inbounds: [createInbound('direct', { id: 1, tag: 'current-detail', listen_port: 3003 })] })
+    }, true)
+    const openEditor = async (id: number) => {
+      await getRow(id).get(`button[aria-label="${i18n.global.t('actions.edit')}"]`).trigger('click')
+      await flushPromises()
+    }
+    const editor = wrapper.getComponent(InboundVue)
+    await openEditor(1)
+    await openEditor(2)
+    oldId.resolve(ok({ inbounds: [createInbound('direct', { id: 1, tag: 'stale-id' })] }))
+    await flushPromises()
+    expect(editor.props('id')).toBe(2)
+    expect(editor.vm.ready).toBe(false)
+    expect(editor.vm.inbound.tag).not.toBe('stale-id')
+
+    editor.vm.closeModal()
+    await flushPromises()
+    expect(editor.props('visible')).toBe(false)
+    await openEditor(1)
+    expect(editor.vm.inbound).toMatchObject({ id: 1, tag: 'current-detail', listen_port: 3003 })
+    oldDialog.resolve(ok({ inbounds: [createInbound('direct', { id: 2, tag: 'stale-closed' })] }))
+    await flushPromises()
+    expect(editor.vm.inbound).toMatchObject({ id: 1, tag: 'current-detail', listen_port: 3003 })
+    expect(editor.props('visible')).toBe(true)
+    expect(transport.find('GET', 'api/inbounds').map(req => req.params.id)).toEqual(['1', '2', '1'])
+    expect(pageGets()).toHaveLength(1)
     assertBoundedReads()
   })
 })
