@@ -925,23 +925,20 @@ type clientRuntimeTarget struct {
 // maximum sample gap. Any incomplete, expired, abnormal, overflow or batch
 // sample returns both fields nil (never zero or cumulative bytes).
 func clientRuntimeRates(summary core.ClientRuntimeSnapshot, entry core.ClientRuntime) (*float64, *float64) {
-	if !summary.ActivityKnown || !summary.PeriodComplete {
+	if !summary.ActivityKnown || !summary.PeriodAvailable {
 		return nil, nil
 	}
-	if summary.PeriodEndMs <= summary.PeriodStartMs {
+	maxGap := time.Duration(dynamicSampleMaxGapMs) * time.Millisecond
+	if summary.PeriodDuration <= 0 || summary.PeriodDuration > maxGap {
 		return nil, nil
 	}
-	durationMs := summary.PeriodEndMs - summary.PeriodStartMs
-	if durationMs <= 0 || durationMs > dynamicSampleMaxGapMs {
-		return nil, nil
-	}
-	if summary.SampledAt <= 0 || summary.SampledAt < summary.PeriodEndMs || summary.SampledAt-summary.PeriodEndMs > dynamicSampleMaxGapMs {
+	if summary.PeriodAge < 0 || summary.PeriodAge > maxGap {
 		return nil, nil
 	}
 	if !entry.PeriodKnown || entry.PeriodOverflow || entry.PeriodUp < 0 || entry.PeriodDown < 0 {
 		return nil, nil
 	}
-	seconds := float64(durationMs) / 1000.0
+	seconds := summary.PeriodDuration.Seconds()
 	up := float64(entry.PeriodUp) / seconds
 	down := float64(entry.PeriodDown) / seconds
 	return &up, &down

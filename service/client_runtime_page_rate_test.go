@@ -3,7 +3,6 @@ package service
 import (
 	"encoding/json"
 	"math"
-	"runtime"
 	"testing"
 	"time"
 
@@ -11,29 +10,17 @@ import (
 	"github.com/alireza0/s-ui/database/model"
 )
 
-func crpRateWaitNextMillis(t *testing.T) {
-	t.Helper()
-	start := time.Now().UnixMilli()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().UnixMilli() == start {
-		if time.Now().After(deadline) {
-			t.Fatal("clock did not advance within bounded wait")
-		}
-		runtime.Gosched()
-	}
-}
-
 func crpRateExpectNil(up, down *float64) bool {
 	return up == nil && down == nil
 }
 
 func TestClientRuntimeRateThresholdsAndConversions(t *testing.T) {
 	base := core.ClientRuntimeSnapshot{
-		ActivityKnown:  true,
-		PeriodComplete: true,
-		PeriodStartMs:  1_000,
-		PeriodEndMs:    4_500, // 3.5 seconds
-		SampledAt:      5_000,
+		ActivityKnown:   true,
+		PeriodAvailable: true,
+		PeriodDuration:  3500 * time.Millisecond,
+		PeriodAge:       10 * time.Millisecond,
+		SampledAt:       5_000,
 	}
 	known := core.ClientRuntime{PeriodKnown: true, PeriodUp: 7, PeriodDown: 14}
 	up, down := clientRuntimeRates(base, known)
@@ -51,17 +38,17 @@ func TestClientRuntimeRateThresholdsAndConversions(t *testing.T) {
 	// Unidirectional: zero direction is numeric zero when interval is reliable.
 	u, d := clientRuntimeRates(base, core.ClientRuntime{PeriodKnown: true, PeriodUp: 0, PeriodDown: 14})
 	if u == nil || d == nil || *u != 0 || *d != 4 {
-		t.Fatalf("unidirectional rates up=%v down=%v", u != nil, d != nil)
+		t.Fatalf("unidirectional rates upNil=%v downNil=%v", u == nil, d == nil)
 	}
 	// Proven zero-delta member: numeric 0/0.
 	u, d = clientRuntimeRates(base, core.ClientRuntime{PeriodKnown: true})
 	if u == nil || d == nil || *u != 0 || *d != 0 {
-		t.Fatalf("empty proven member rates up=%v down=%v", u != nil, d != nil)
+		t.Fatalf("empty proven member rates upNil=%v downNil=%v", u == nil, d == nil)
 	}
 
 	// No first complete interval / batch / unproven membership / overflow.
 	first := base
-	first.PeriodComplete = false
+	first.PeriodAvailable = false
 	if u, d := clientRuntimeRates(first, known); !crpRateExpectNil(u, d) {
 		t.Fatal("first period rates must be nil")
 	}
@@ -80,56 +67,54 @@ func TestClientRuntimeRateThresholdsAndConversions(t *testing.T) {
 		t.Fatal("negative delta rates must be nil")
 	}
 
-	// Boundary duration/read expiry: exactly 60s is valid, anything past is nil.
+	// Exact monotonic duration/age thresholds: 60s is valid; 60s+1ns is not.
 	exact60 := core.ClientRuntimeSnapshot{
-		ActivityKnown: true, PeriodComplete: true,
-		PeriodStartMs: 1_000, PeriodEndMs: 61_000, SampledAt: 121_000,
+		ActivityKnown: true, PeriodAvailable: true,
+		PeriodDuration: 60 * time.Second, PeriodAge: 60 * time.Second,
 	}
 	if u, d := clientRuntimeRates(exact60, core.ClientRuntime{PeriodKnown: true, PeriodUp: 60, PeriodDown: 120}); u == nil || d == nil || *u != 1 || *d != 2 {
-		t.Fatal("exact 60s boundary/expiry should be valid")
+		t.Fatal("exact 60s duration/age should be valid")
 	}
 	tooLong := exact60
-	tooLong.PeriodEndMs = 61_001
+	tooLong.PeriodDuration = 60*time.Second + time.Nanosecond
 	if u, d := clientRuntimeRates(tooLong, known); !crpRateExpectNil(u, d) {
-		t.Fatal("interval beyond 60s must be nil")
+		t.Fatal("duration beyond 60s must be nil")
 	}
 	expired := exact60
-	expired.SampledAt = 121_001
+	expired.PeriodAge = 60*time.Second + time.Nanosecond
 	if u, d := clientRuntimeRates(expired, known); !crpRateExpectNil(u, d) {
-		t.Fatal("read older than 60s must be nil")
+		t.Fatal("age older than 60s must be nil")
 	}
-	earlyRead := exact60
-	earlyRead.SampledAt = exact60.PeriodEndMs - 1
-	if u, d := clientRuntimeRates(earlyRead, known); !crpRateExpectNil(u, d) {
-		t.Fatal("read before end boundary must be nil")
+	negativeAge := exact60
+	negativeAge.PeriodAge = -time.Nanosecond
+	if u, d := clientRuntimeRates(negativeAge, known); !crpRateExpectNil(u, d) {
+		t.Fatal("negative age must be nil")
 	}
 	zeroInterval := exact60
-	zeroInterval.PeriodStartMs = zeroInterval.PeriodEndMs
+	zeroInterval.PeriodDuration = 0
 	if u, d := clientRuntimeRates(zeroInterval, known); !crpRateExpectNil(u, d) {
 		t.Fatal("zero duration must be nil")
 	}
 	reversed := exact60
-	reversed.PeriodStartMs = reversed.PeriodEndMs + 1
+	reversed.PeriodDuration = -time.Second
 	if u, d := clientRuntimeRates(reversed, known); !crpRateExpectNil(u, d) {
-		t.Fatal("reversed boundaries must be nil")
+		t.Fatal("negative duration must be nil")
 	}
-	zeroSample := exact60
-	zeroSample.SampledAt = 0
-	if u, d := clientRuntimeRates(zeroSample, known); !crpRateExpectNil(u, d) {
-		t.Fatal("zero sampledAt must be nil")
+
+	// Sub-millisecond positive duration/age are accepted (no ms truncation).
+	subMillisecond := core.ClientRuntimeSnapshot{
+		ActivityKnown: true, PeriodAvailable: true,
+		PeriodDuration: 500 * time.Microsecond, PeriodAge: 250 * time.Microsecond,
 	}
-	epochStart := exact60
-	epochStart.PeriodStartMs = 0
-	epochStart.PeriodEndMs = 60_000
-	epochStart.SampledAt = 120_000
-	if u, d := clientRuntimeRates(epochStart, core.ClientRuntime{PeriodKnown: true, PeriodUp: 60, PeriodDown: 120}); u == nil || d == nil || *u != 1 || *d != 2 {
-		t.Fatal("valid interval starting at unix epoch should be accepted")
+	u, d = clientRuntimeRates(subMillisecond, core.ClientRuntime{PeriodKnown: true, PeriodUp: 7, PeriodDown: 14})
+	if u == nil || d == nil || math.Abs(*u-14_000) > 1e-6 || math.Abs(*d-28_000) > 1e-6 {
+		t.Fatalf("sub-ms rate conversion up=%v down=%v, want 14000/28000", rateValue(u), rateValue(d))
 	}
 
 	// Exact MaxInt64 delta converted directly to float bytes/s (no int *1000).
 	maxBase := core.ClientRuntimeSnapshot{
-		ActivityKnown: true, PeriodComplete: true,
-		PeriodStartMs: 1_000, PeriodEndMs: 2_000, SampledAt: 2_000,
+		ActivityKnown: true, PeriodAvailable: true,
+		PeriodDuration: time.Second, PeriodAge: 0,
 	}
 	u, d = clientRuntimeRates(maxBase, core.ClientRuntime{PeriodKnown: true, PeriodUp: math.MaxInt64})
 	if u == nil || d == nil || *u != float64(math.MaxInt64) || *d != 0 || math.IsInf(*u, 0) || math.IsNaN(*u) {
@@ -168,7 +153,7 @@ func TestClientRuntimePageRateRealVLESSDualBackend(t *testing.T) {
 		const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
 		alice := &model.Client{Name: name, Enable: true, Config: json.RawMessage(`{"vless":{"name":"crp-rate-alice","uuid":"b831381d-6324-4d53-ad4f-8cda48b30811"}}`)}
 		if err := db.Create(alice).Error; err != nil {
-			t.Fatal(err)
+			t.Fatal("create client row failed")
 		}
 		server := core.NewCore()
 		previousCore := corePtr
@@ -179,7 +164,7 @@ func TestClientRuntimePageRateRealVLESSDualBackend(t *testing.T) {
 		})
 		identities, err := loadClientIdentitySnapshot(db)
 		if err != nil {
-			t.Fatalf("load identity snapshot: %v", err)
+			t.Fatal("load identity snapshot failed")
 		}
 		publishStartSnapshot(&coreStartSnapshot{Identities: crpUint64Identities(identities)})
 		serverPort := sessionIndexFreePort(t)
@@ -219,27 +204,25 @@ func TestClientRuntimePageRateRealVLESSDualBackend(t *testing.T) {
 
 		echoThroughProxy(t, conn, "abcdef")
 		crpWaitStableCumulative(t, tracker, uint64(alice.Id), 10, 10)
-		crpRateWaitNextMillis(t)
 		second := tracker.GetStats()
 		if up, down, rows := crpUserStats(*second, name); up != 6 || down != 6 || rows != 2 {
 			t.Fatalf("second period up=%d down=%d rows=%d, want 6/6", up, down, rows)
 		}
 		observed := tracker.ClientRuntimeSummarySnapshot([]uint64{uint64(alice.Id)}, name)
-		if !observed.PeriodComplete || observed.PeriodEndMs <= observed.PeriodStartMs || len(observed.Clients) != 1 {
-			t.Fatalf("second observed period complete=%v startPositive=%v endPositive=%v clients=%d", observed.PeriodComplete, observed.PeriodStartMs > 0, observed.PeriodEndMs > 0, len(observed.Clients))
+		if !observed.PeriodAvailable || observed.PeriodDuration <= 0 || observed.PeriodDuration > 60*time.Second || observed.PeriodAge < 0 || observed.PeriodAge > 60*time.Second || len(observed.Clients) != 1 {
+			t.Fatalf("second observed period available=%v durationPositive=%v ageValid=%v clients=%d", observed.PeriodAvailable, observed.PeriodDuration > 0, observed.PeriodAge >= 0 && observed.PeriodAge <= 60*time.Second, len(observed.Clients))
 		}
 		entry := observed.Clients[0]
 		if !entry.PeriodKnown || entry.PeriodOverflow || entry.PeriodUp != 6 || entry.PeriodDown != 6 {
 			t.Fatalf("second observed entry known=%v overflow=%v up=%d down=%d", entry.PeriodKnown, entry.PeriodOverflow, entry.PeriodUp, entry.PeriodDown)
 		}
-		durationMs := observed.PeriodEndMs - observed.PeriodStartMs
-		wantUp := float64(entry.PeriodUp) / (float64(durationMs) / 1000.0)
-		wantDown := float64(entry.PeriodDown) / (float64(durationMs) / 1000.0)
+		wantUp := float64(entry.PeriodUp) / observed.PeriodDuration.Seconds()
+		wantDown := float64(entry.PeriodDown) / observed.PeriodDuration.Seconds()
 		for i := 0; i < 3; i++ {
 			rt, row, resp := crpFindPageRuntime(t, svc, alice.Id)
 			crpAssertRatePair(t, "second-period poll", rt, row, resp, wantUp, wantDown)
 			again := tracker.ClientRuntimeSummarySnapshot([]uint64{uint64(alice.Id)}, name)
-			if again.PeriodStartMs != observed.PeriodStartMs || again.PeriodEndMs != observed.PeriodEndMs || again.Clients[0].PeriodUp != 6 || again.Clients[0].PeriodDown != 6 {
+			if again.PeriodAvailable != observed.PeriodAvailable || again.PeriodDuration != observed.PeriodDuration || again.Clients[0].PeriodUp != 6 || again.Clients[0].PeriodDown != 6 {
 				t.Fatal("repeated service polls changed tracked period")
 			}
 		}
@@ -247,18 +230,16 @@ func TestClientRuntimePageRateRealVLESSDualBackend(t *testing.T) {
 		// Next period increment must stay exact and rates update to the new boundary.
 		echoThroughProxy(t, conn, "xyz")
 		crpWaitStableCumulative(t, tracker, uint64(alice.Id), 13, 13)
-		crpRateWaitNextMillis(t)
 		third := tracker.GetStats()
 		if up, down, rows := crpUserStats(*third, name); up != 3 || down != 3 || rows != 2 {
 			t.Fatalf("third period up=%d down=%d rows=%d, want 3/3", up, down, rows)
 		}
 		observed3 := tracker.ClientRuntimeSummarySnapshot([]uint64{uint64(alice.Id)}, name)
-		if !observed3.PeriodComplete || observed3.PeriodEndMs <= observed3.PeriodStartMs || !observed3.Clients[0].PeriodKnown || observed3.Clients[0].PeriodOverflow || observed3.Clients[0].PeriodUp != 3 || observed3.Clients[0].PeriodDown != 3 {
+		if !observed3.PeriodAvailable || observed3.PeriodDuration <= 0 || observed3.PeriodDuration > 60*time.Second || observed3.PeriodAge < 0 || observed3.PeriodAge > 60*time.Second || !observed3.Clients[0].PeriodKnown || observed3.Clients[0].PeriodOverflow || observed3.Clients[0].PeriodUp != 3 || observed3.Clients[0].PeriodDown != 3 {
 			t.Fatal("third observed period metadata invalid")
 		}
-		duration3 := observed3.PeriodEndMs - observed3.PeriodStartMs
-		wantUp3 := float64(observed3.Clients[0].PeriodUp) / (float64(duration3) / 1000.0)
-		wantDown3 := float64(observed3.Clients[0].PeriodDown) / (float64(duration3) / 1000.0)
+		wantUp3 := float64(observed3.Clients[0].PeriodUp) / observed3.PeriodDuration.Seconds()
+		wantDown3 := float64(observed3.Clients[0].PeriodDown) / observed3.PeriodDuration.Seconds()
 		rt3, row3, resp3 := crpFindPageRuntime(t, svc, alice.Id)
 		crpAssertRatePair(t, "third-period", rt3, row3, resp3, wantUp3, wantDown3)
 		closeConn()
