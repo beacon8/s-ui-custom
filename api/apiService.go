@@ -677,6 +677,11 @@ func (a *ApiService) GetCertPing(c *gin.Context) {
 // its route per node in a single request. The panel and an API token call the
 // same service; only the actor used for audit and ownership differs.
 func (a *ApiService) ImportClientNodes(c *gin.Context, actor string) {
+	idemRaw, ok := singleIdempotencyKeyHeader(c)
+	if !ok {
+		writeImportError(c, &service.ImportError{Code: "BAD_REQUEST", Message: "Idempotency-Key header must have a single value"})
+		return
+	}
 	var req service.ImportRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20))
 	decoder.DisallowUnknownFields()
@@ -688,7 +693,7 @@ func (a *ApiService) ImportClientNodes(c *gin.Context, actor string) {
 		writeImportError(c, &service.ImportError{Code: "BAD_REQUEST", Message: "the body must contain exactly one JSON object"})
 		return
 	}
-	idempotencyKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	idempotencyKey := strings.TrimSpace(idemRaw)
 	if len(idempotencyKey) > 200 {
 		writeImportError(c, &service.ImportError{Code: "BAD_REQUEST", Message: "Idempotency-Key must be at most 200 characters"})
 		return
