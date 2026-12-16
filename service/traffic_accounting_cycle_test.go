@@ -1,10 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -142,6 +144,167 @@ func cycleExchangeErr(conn *iv306aEchoConn, msg string) (int, int, error) {
 type cycleRunOutcome struct {
 	res TrafficAccountingCycleResult
 	err error
+}
+
+const (
+	cycleInterleaveHelperEnv         = "SUI_CYCLE_INTERLEAVE_HELPER"
+	cycleInterleaveSubprocessTimeout = 45 * time.Second
+)
+
+func cycleJoinFirstError(first, next error) error {
+	if next == nil {
+		return first
+	}
+	if first == nil {
+		return next
+	}
+	return errors.Join(first, next)
+}
+
+// cycleExecutorSet is the narrow barrier release/join helper shared by the
+// reset-holds-boundary, cycle-holds-boundary and injected-failure scenarios.
+// Cleanup releases the blocking barrier and truly joins every started executor
+// without a timeout, so a hung executor blocks before outer defer/t.Cleanup
+// fixture release; the isolated child process is killed by the parent's hard
+// deadline. Expected injected errors are judged against the original expected
+// sentinel, while unexpected executor errors are joined with the first error.
+type cycleExecutorSet struct {
+	release                      func()
+	cycleDone                    <-chan cycleRunOutcome
+	resetDone                    <-chan error
+	cycleStarted, cycleCollected bool
+	resetStarted, resetCollected bool
+	expectedCycleErr             error
+}
+
+func (s *cycleExecutorSet) takeCycle() (cycleRunOutcome, error) {
+	if !s.cycleStarted || s.cycleCollected {
+		return cycleRunOutcome{}, errors.New("cycle executor not started or already collected")
+	}
+	out := <-s.cycleDone
+	s.cycleCollected = true
+	return out, nil
+}
+
+func (s *cycleExecutorSet) takeReset() (error, error) {
+	if !s.resetStarted || s.resetCollected {
+		return nil, errors.New("reset executor not started or already collected")
+	}
+	err := <-s.resetDone
+	s.resetCollected = true
+	return err, nil
+}
+
+func (s *cycleExecutorSet) cycleVerdict(out cycleRunOutcome) error {
+	if out.err == nil || (s.expectedCycleErr != nil && errors.Is(out.err, s.expectedCycleErr)) {
+		return nil
+	}
+	return fmt.Errorf("cycle executor: %w", out.err)
+}
+
+func (s *cycleExecutorSet) resetVerdict(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("reset executor: %w", err)
+}
+
+func (s *cycleExecutorSet) cleanup() error {
+	s.release()
+	var errs []error
+	if s.cycleStarted && !s.cycleCollected {
+		out := <-s.cycleDone
+		s.cycleCollected = true
+		if err := s.cycleVerdict(out); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.resetStarted && !s.resetCollected {
+		err := <-s.resetDone
+		s.resetCollected = true
+		if err := s.resetVerdict(err); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *cycleExecutorSet) allJoined() bool {
+	return (!s.cycleStarted || s.cycleCollected) && (!s.resetStarted || s.resetCollected)
+}
+
+func cycleRunHelperProcess(ctx context.Context, mode string) (string, error) {
+	var output bytes.Buffer
+	cmd := exec.CommandContext(ctx, os.Args[0],
+		"-test.run=^TestTrafficAccountingCycleInterleaveHelper$", "-test.v", "-test.count=1")
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	cmd.Env = append(os.Environ(), cycleInterleaveHelperEnv+"="+mode)
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("start cycle interleave helper %s: %w", mode, err)
+	}
+	waitErr := cmd.Wait()
+	return output.String(), waitErr
+}
+
+func cycleExpectedBackendMarkerCount() int {
+	if os.Getenv("SUI_TEST_PG_DSN") != "" {
+		return 2
+	}
+	return 1
+}
+
+func runCycleIsolatedSubprocessTest(t *testing.T, mode string, timeout time.Duration, marker string, wantCount int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	output, waitErr := cycleRunHelperProcess(ctx, mode)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("cycle helper %s exceeded hard timeout %s and was killed: %v\n%s", mode, timeout, waitErr, output)
+	}
+	if waitErr != nil {
+		t.Fatalf("cycle helper %s failed: %v\n%s", mode, waitErr, output)
+	}
+	if got := strings.Count(output, marker); got < wantCount {
+		t.Fatalf("cycle helper %s real business marker %q count=%d, want >= %d\n%s", mode, marker, got, wantCount, output)
+	}
+	t.Logf("CYCLE_SUBPROCESS mode=%s hard_timeout=%s parent_context_wait_ok=true business_marker_count=%d output:\n%s",
+		mode, timeout, strings.Count(output, marker), output)
+}
+
+// TestTrafficAccountingCycleInterleaveHelper is the child-process entry for the
+// two fault-sensitive interleave scenarios. It runs both SQLite and PostgreSQL
+// subtests in this isolated process and is skipped in normal package runs.
+func TestTrafficAccountingCycleInterleaveHelper(t *testing.T) {
+	mode := os.Getenv(cycleInterleaveHelperEnv)
+	if mode == "" {
+		t.Skip("subprocess helper")
+	}
+	switch mode {
+	case "reset_interleave":
+		runTrafficAccountingCycleResetInterleaveBothBackends(t)
+	case "failure_recovery":
+		runTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends(t)
+	case "timeout_probe":
+		<-make(chan struct{})
+	default:
+		t.Fatalf("unknown cycle interleave helper mode %q", mode)
+	}
+}
+
+func TestTrafficAccountingCycleInterleaveHelperTimeoutIsolation(t *testing.T) {
+	const timeout = 500 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	output, waitErr := cycleRunHelperProcess(ctx, "timeout_probe")
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("timeout probe child was not killed at %s: waitErr=%v ctxErr=%v\n%s", timeout, waitErr, ctx.Err(), output)
+	}
+	if waitErr == nil {
+		t.Fatalf("timeout probe child unexpectedly exited successfully\n%s", output)
+	}
+	t.Logf("CYCLE_SUBPROCESS_TIMEOUT mode=timeout_probe hard_timeout=%s context_deadline=true killed=true wait_error=%v output_bytes=%d",
+		timeout, waitErr, len(output))
 }
 
 func cycleRequireUsage(t *testing.T, db *gorm.DB, id uint, wantUp, wantDown int64, label string) model.ClientUsage {
@@ -731,10 +894,15 @@ func TestTrafficAccountingCycleContextCancelBothBackends(t *testing.T) {
 	})
 }
 
-// TestTrafficAccountingCycleResetInterleaveBothBackends proves the reset and
-// cycle entries share the same boundary in both directions with real VLESS
-// traffic and no double counting.
+// TestTrafficAccountingCycleResetInterleaveBothBackends runs the fault-sensitive
+// boundary interleave scenario in an isolated test-binary child with a hard
+// parent bound; the child executes both SQLite and PostgreSQL subtests.
 func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
+	runCycleIsolatedSubprocessTest(t, "reset_interleave", cycleInterleaveSubprocessTimeout,
+		"CYCLE_RESET_INTERLEAVE reset_holder_trylock_held=true", cycleExpectedBackendMarkerCount())
+}
+
+func runTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		restoreOnline := cyclePreserveOnlineProjection(t)
 		defer restoreOnline()
@@ -773,40 +941,15 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 			releaseReset := func() { releaseResetOnce.Do(func() { close(releaseResetCh) }) }
 			resetDone := make(chan error, 1)
 			cycleCh := make(chan cycleRunOutcome, 1)
-			resetStarted, cycleStarted := false, false
-			resetCollected, cycleCollected := false, false
+			exec := &cycleExecutorSet{release: releaseReset, cycleDone: cycleCh, resetDone: resetDone}
 			defer func() {
-				releaseReset()
-				var cleanupErrs []error
-				if resetStarted && !resetCollected {
-					val, err := cycleAwait(resetDone, 10*time.Second, "reset cleanup join")
-					if err != nil {
-						cleanupErrs = append(cleanupErrs, err)
-					} else {
-						resetCollected = true
-						_ = val
-					}
-				}
-				if cycleStarted && !cycleCollected {
-					val, err := cycleAwait(cycleCh, 10*time.Second, "cycle cleanup join")
-					if err != nil {
-						cleanupErrs = append(cleanupErrs, err)
-					} else {
-						cycleCollected = true
-						_ = val
-					}
-				}
-				if len(cleanupErrs) > 0 {
-					cleanupErr := errors.Join(cleanupErrs...)
-					if retErr == nil {
-						retErr = cleanupErr
-					} else {
-						retErr = errors.Join(retErr, cleanupErr)
-					}
+				cleanupErr := exec.cleanup()
+				if cleanupErr != nil {
+					retErr = cycleJoinFirstError(retErr, cleanupErr)
 				}
 			}()
 
-			resetStarted = true
+			exec.resetStarted = true
 			go func() {
 				resetDone <- acc.RunTrafficResetBoundary(tracker, db, opts, func() error {
 					close(resetEntered)
@@ -822,7 +965,7 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 			}
 
 			cycleLaunched := make(chan struct{})
-			cycleStarted = true
+			exec.cycleStarted = true
 			go func() {
 				close(cycleLaunched)
 				res, err := acc.RunTrafficCycle(tracker, db, opts)
@@ -836,7 +979,7 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 			}
 			select {
 			case out := <-cycleCh:
-				cycleCollected = true
+				exec.cycleCollected = true
 				return fmt.Errorf("cycle completed while reset boundary held: res=%+v err=%v", out.res, out.err)
 			default:
 			}
@@ -850,19 +993,17 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 				return err
 			}
 			releaseReset()
-			resetVal, err := cycleAwait(resetDone, 10*time.Second, "reset boundary after release")
+			resetVal, err := exec.takeReset()
 			if err != nil {
 				return err
 			}
-			resetCollected = true
 			if resetVal != nil {
 				return fmt.Errorf("reset boundary: %w", resetVal)
 			}
-			out, err := cycleAwait(cycleCh, 10*time.Second, "cycle after reset release")
+			out, err := exec.takeCycle()
 			if err != nil {
 				return err
 			}
-			cycleCollected = true
 			if out.err != nil || !out.res.Succeeded || !out.res.Sampled || !out.res.OnlineUpdated {
 				return fmt.Errorf("cycle after reset = %+v err=%v", out.res, out.err)
 			}
@@ -899,49 +1040,25 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 			cycleCh := make(chan cycleRunOutcome, 1)
 			resetDone := make(chan error, 1)
 			resetCallback := make(chan struct{})
-			cycleStarted, resetStarted := false, false
-			cycleCollected, resetCollected := false, false
+			exec := &cycleExecutorSet{release: releaseCycle, cycleDone: cycleCh, resetDone: resetDone}
 			prevHook := trafficAccountingAfterApplyHook
 			hookInstalled, hookRestored := false, false
 			var hookOnce sync.Once
 			restoreHook := func() {
-				if hookInstalled && !hookRestored && (!cycleStarted || cycleCollected) && (!resetStarted || resetCollected) {
-					trafficAccountingAfterApplyHook = prevHook
-					hookRestored = true
+				if !hookInstalled || hookRestored || !exec.allJoined() {
+					return
 				}
+				trafficAccountingAfterApplyHook = prevHook
+				hookRestored = true
 			}
 			defer func() {
-				releaseCycle()
-				var cleanupErrs []error
-				if cycleStarted && !cycleCollected {
-					val, err := cycleAwait(cycleCh, 10*time.Second, "cycle cleanup join")
-					if err != nil {
-						cleanupErrs = append(cleanupErrs, err)
-					} else {
-						cycleCollected = true
-						_ = val
-					}
-				}
-				if resetStarted && !resetCollected {
-					val, err := cycleAwait(resetDone, 10*time.Second, "reset cleanup join")
-					if err != nil {
-						cleanupErrs = append(cleanupErrs, err)
-					} else {
-						resetCollected = true
-						_ = val
-					}
-				}
+				cleanupErr := exec.cleanup()
 				restoreHook()
-				if hookInstalled && !hookRestored {
-					cleanupErrs = append(cleanupErrs, errors.New("cycle hook not restored while executor active"))
+				if !hookRestored {
+					cleanupErr = errors.Join(cleanupErr, errors.New("cycle hook not restored while executor active"))
 				}
-				if len(cleanupErrs) > 0 {
-					cleanupErr := errors.Join(cleanupErrs...)
-					if retErr == nil {
-						retErr = cleanupErr
-					} else {
-						retErr = errors.Join(retErr, cleanupErr)
-					}
+				if cleanupErr != nil {
+					retErr = cycleJoinFirstError(retErr, cleanupErr)
 				}
 			}()
 
@@ -951,7 +1068,7 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 				<-releaseCycleCh
 				return nil
 			}
-			cycleStarted = true
+			exec.cycleStarted = true
 			go func() {
 				res, err := acc.RunTrafficCycle(tracker, db, opts)
 				cycleCh <- cycleRunOutcome{res: res, err: err}
@@ -964,7 +1081,7 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 			}
 
 			resetLaunched := make(chan struct{})
-			resetStarted = true
+			exec.resetStarted = true
 			go func() {
 				close(resetLaunched)
 				resetDone <- acc.RunTrafficResetBoundary(tracker, db, opts, func() error {
@@ -980,7 +1097,7 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 			}
 			select {
 			case errVal := <-resetDone:
-				resetCollected = true
+				exec.resetCollected = true
 				return fmt.Errorf("reset boundary completed while cycle held boundary: %v", errVal)
 			case <-resetCallback:
 				return errors.New("reset callback ran while cycle held boundary")
@@ -988,20 +1105,18 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 			}
 
 			releaseCycle()
-			out, err := cycleAwait(cycleCh, 10*time.Second, "cycle after hook release")
+			out, err := exec.takeCycle()
 			if err != nil {
 				return err
 			}
-			cycleCollected = true
 			if out.err != nil || !out.res.Succeeded || !out.res.Sampled || !out.res.OnlineUpdated {
 				return fmt.Errorf("second cycle = %+v err=%v", out.res, out.err)
 			}
 			secondCycle = out
-			resetVal, err := cycleAwait(resetDone, 10*time.Second, "reset boundary after cycle release")
+			resetVal, err := exec.takeReset()
 			if err != nil {
 				return err
 			}
-			resetCollected = true
 			if resetVal != nil {
 				return fmt.Errorf("reset boundary waiting for cycle: %w", resetVal)
 			}
@@ -1035,11 +1150,15 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 }
 
 // TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends
-// injects a mid-flight cycle settlement failure while a reset contender is
-// already launched, joins both executors, restores the global hook only after
-// both finished, verifies reset recovers the persisted batch, and then runs a
-// real successful cycle in the same process/backend.
+// runs the injected mid-flight failure/recovery scenario in an isolated
+// test-binary child with a hard parent bound; the child executes both SQLite
+// and PostgreSQL subtests.
 func TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends(t *testing.T) {
+	runCycleIsolatedSubprocessTest(t, "failure_recovery", cycleInterleaveSubprocessTimeout,
+		"CYCLE_INTERLEAVE_FAILURE_RECOVERY first_error_preserved=true", cycleExpectedBackendMarkerCount())
+}
+
+func runTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		restoreOnline := cyclePreserveOnlineProjection(t)
 		defer restoreOnline()
@@ -1070,7 +1189,6 @@ func TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends(t
 		}
 
 		sentinel := errors.New("injected first-cycle settlement failure while reset waits")
-		prevHook := trafficAccountingAfterApplyHook
 		var failedCycle cycleRunOutcome
 		scenarioErr := func() (retErr error) {
 			cycleEntered := make(chan struct{})
@@ -1080,49 +1198,31 @@ func TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends(t
 			cycleCh := make(chan cycleRunOutcome, 1)
 			resetDone := make(chan error, 1)
 			resetCallback := make(chan struct{})
-			cycleStarted, resetStarted := false, false
-			cycleCollected, resetCollected := false, false
+			exec := &cycleExecutorSet{
+				release:          releaseCycle,
+				cycleDone:        cycleCh,
+				resetDone:        resetDone,
+				expectedCycleErr: sentinel,
+			}
+			prevHook := trafficAccountingAfterApplyHook
 			hookInstalled, hookRestored := false, false
 			var hookMu sync.Mutex
 			hookFired := false
 			restoreHook := func() {
-				if hookInstalled && !hookRestored && (!cycleStarted || cycleCollected) && (!resetStarted || resetCollected) {
-					trafficAccountingAfterApplyHook = prevHook
-					hookRestored = true
+				if !hookInstalled || hookRestored || !exec.allJoined() {
+					return
 				}
+				trafficAccountingAfterApplyHook = prevHook
+				hookRestored = true
 			}
 			defer func() {
-				releaseCycle()
-				var cleanupErrs []error
-				if cycleStarted && !cycleCollected {
-					val, err := cycleAwait(cycleCh, 10*time.Second, "cycle cleanup join")
-					if err != nil {
-						cleanupErrs = append(cleanupErrs, err)
-					} else {
-						cycleCollected = true
-						_ = val
-					}
-				}
-				if resetStarted && !resetCollected {
-					val, err := cycleAwait(resetDone, 10*time.Second, "reset cleanup join")
-					if err != nil {
-						cleanupErrs = append(cleanupErrs, err)
-					} else {
-						resetCollected = true
-						_ = val
-					}
-				}
+				cleanupErr := exec.cleanup()
 				restoreHook()
-				if hookInstalled && !hookRestored {
-					cleanupErrs = append(cleanupErrs, errors.New("cycle hook not restored while executor active"))
+				if !hookRestored {
+					cleanupErr = errors.Join(cleanupErr, errors.New("cycle hook not restored while executor active"))
 				}
-				if len(cleanupErrs) > 0 {
-					cleanupErr := errors.Join(cleanupErrs...)
-					if retErr == nil {
-						retErr = cleanupErr
-					} else {
-						retErr = errors.Join(retErr, cleanupErr)
-					}
+				if cleanupErr != nil {
+					retErr = cycleJoinFirstError(retErr, cleanupErr)
 				}
 			}()
 
@@ -1139,7 +1239,7 @@ func TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends(t
 				<-releaseCycleCh
 				return sentinel
 			}
-			cycleStarted = true
+			exec.cycleStarted = true
 			go func() {
 				res, err := acc.RunTrafficCycle(tracker, db, opts)
 				cycleCh <- cycleRunOutcome{res: res, err: err}
@@ -1152,7 +1252,7 @@ func TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends(t
 			}
 
 			resetLaunched := make(chan struct{})
-			resetStarted = true
+			exec.resetStarted = true
 			go func() {
 				close(resetLaunched)
 				resetDone <- acc.RunTrafficResetBoundary(tracker, db, opts, func() error {
@@ -1168,7 +1268,7 @@ func TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends(t
 			}
 			select {
 			case errVal := <-resetDone:
-				resetCollected = true
+				exec.resetCollected = true
 				return fmt.Errorf("reset boundary completed while failing cycle held boundary: %v", errVal)
 			case <-resetCallback:
 				return errors.New("reset callback ran while failing cycle held boundary")
@@ -1176,20 +1276,18 @@ func TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends(t
 			}
 
 			releaseCycle()
-			out, err := cycleAwait(cycleCh, 10*time.Second, "failing cycle after hook release")
+			out, err := exec.takeCycle()
 			if err != nil {
 				return err
 			}
-			cycleCollected = true
 			failedCycle = out
 			if !errors.Is(out.err, sentinel) || out.res.Succeeded || out.res.OnlineUpdated {
 				return fmt.Errorf("failing cycle outcome = res:%+v err:%v, want preserved sentinel and failed result", out.res, out.err)
 			}
-			resetVal, err := cycleAwait(resetDone, 10*time.Second, "reset recovery after failing cycle")
+			resetVal, err := exec.takeReset()
 			if err != nil {
 				return err
 			}
-			resetCollected = true
 			if resetVal != nil {
 				return fmt.Errorf("reset recovery boundary: %w", resetVal)
 			}
