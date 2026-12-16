@@ -73,7 +73,7 @@ func buildMigrationOldSource(t *testing.T) string {
 	// Make the preserved import batch a real replayable idempotency record.
 	if err := raw.Model(&model.ImportBatch{}).Where("id = ?", 1).Updates(map[string]any{
 		"request_hash": replayRequestHash(t),
-		"result":       `{"batchId":"imp-old-1","batchStatus":"committed","items":[{"clientId":1,"clientName":"alice","outboundTag":"out-alice"}]}`,
+		"result":       `{"batchId":"imp-old-1","batchStatus":"committed","group":"G","count":1,"items":[{"clientId":1,"clientName":"alice","outboundTag":"out-alice"}]}`,
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -225,15 +225,46 @@ func checkMigratedTarget(t *testing.T, db *gorm.DB, expectNewRecord bool, expect
 		}
 		// Import idempotency replay from the preserved batch.
 		beforeClients := countRows(t, db, "clients")
+		beforeBatches := countRows(t, db, "import_batches")
 		res, ierr := (&service.ImportService{}).Import(&replayRequest, "admin", "idem-1", "panel.example")
 		if ierr != nil || res == nil || !res.Replayed {
-			t.Fatalf("import replay after migration: res=%+v err=%+v", res, ierr)
+			t.Fatalf("import replay after migration failed: %s", safeMigrationReplaySummary(res, ierr))
+		}
+		if res.BatchID != "imp-old-1" || res.Group != "G" || res.Count != 1 || len(res.Items) != 1 {
+			t.Fatalf("import replay identity mismatch: %s", safeMigrationReplaySummary(res, nil))
+		}
+		item := res.Items[0]
+		if item.ClientID != 1 || item.ClientName != "alice" || item.OutboundTag != "out-alice" {
+			t.Fatalf("import replay item mismatch: %s", safeMigrationReplaySummary(res, nil))
 		}
 		if after := countRows(t, db, "clients"); after != beforeClients {
-			t.Fatalf("import replay created rows: %d -> %d", beforeClients, after)
+			t.Fatalf("import replay created client rows: %d -> %d", beforeClients, after)
+		}
+		if after := countRows(t, db, "import_batches"); after != beforeBatches {
+			t.Fatalf("import replay created batch rows: %d -> %d", beforeBatches, after)
 		}
 	}
 	return db
+}
+
+func safeMigrationReplaySummary(res *service.ImportResult, ierr *service.ImportError) string {
+	result := "res=nil"
+	if res != nil {
+		var clientID uint
+		var clientName, outboundTag string
+		if len(res.Items) > 0 {
+			clientID = res.Items[0].ClientID
+			clientName = res.Items[0].ClientName
+			outboundTag = res.Items[0].OutboundTag
+		}
+		result = fmt.Sprintf("res{batchId=%q group=%q count=%d items=%d clientId=%d clientName=%q outboundTag=%q replayed=%t}",
+			res.BatchID, res.Group, res.Count, len(res.Items), clientID, clientName, outboundTag, res.Replayed)
+	}
+	errText := "err=nil"
+	if ierr != nil {
+		errText = fmt.Sprintf("err{code=%s messageLen=%d batchIdPresent=%t}", ierr.Code, len(ierr.Message), ierr.BatchID != "")
+	}
+	return result + " " + errText
 }
 
 func countRows(t *testing.T, db *gorm.DB, table string) int64 {
@@ -648,6 +679,74 @@ func TestMigrationPGInterruptionLeavesExistingTargetUsable(t *testing.T) {
 	}
 	db = reopenPGTarget(t, pgDSN)
 	_ = checkMigratedTarget(t, db, true, 100, 1700000000)
+}
+
+type migrationReplayRowCounts struct {
+	Clients, Outbounds, Bindings, Batches, Changes, Groups, Members, Inbounds, Usage, Settings int64
+}
+
+func migrationReplayRowCountsSnapshot(t *testing.T, db *gorm.DB) migrationReplayRowCounts {
+	t.Helper()
+	return migrationReplayRowCounts{
+		Clients:   countRows(t, db, "clients"),
+		Outbounds: countRows(t, db, "outbounds"),
+		Bindings:  countRows(t, db, "client_egress_bindings"),
+		Batches:   countRows(t, db, "import_batches"),
+		Changes:   countRows(t, db, "changes"),
+		Groups:    countRows(t, db, "subscription_groups"),
+		Members:   countRows(t, db, "subscription_members"),
+		Inbounds:  countRows(t, db, "client_inbounds"),
+		Usage:     countRows(t, db, "client_usage"),
+		Settings:  countRows(t, db, "settings"),
+	}
+}
+
+func TestMigrationReplayRejectsMissingGroupAndCount(t *testing.T) {
+	t.Setenv("SUI_DB_ENV_FILE", filepath.Join(t.TempDir(), "missing.env"))
+	t.Setenv("SUI_DB_TYPE", "")
+	t.Setenv("SUI_DB_DSN", "")
+	oldPath := buildMigrationOldSource(t)
+	db := reopenSQLiteTarget(t, filepath.Dir(oldPath), oldPath)
+	t.Cleanup(closeGlobalIfOpen)
+
+	legacyItems := `[{"clientId":1,"clientName":"alice","outboundTag":"out-alice"}]`
+	cases := []struct {
+		name     string
+		result   string
+		wantText string
+	}{
+		{
+			name:     "original-missing-group-and-count",
+			result:   `{"batchId":"imp-old-1","batchStatus":"committed","items":` + legacyItems + `}`,
+			wantText: "group",
+		},
+		{
+			name:     "isolated-missing-group-other-evidence-valid",
+			result:   `{"batchId":"imp-old-1","batchStatus":"committed","count":1,"items":` + legacyItems + `}`,
+			wantText: "group",
+		},
+		{
+			name:     "isolated-missing-count-other-evidence-valid",
+			result:   `{"batchId":"imp-old-1","batchStatus":"committed","group":"G","items":` + legacyItems + `}`,
+			wantText: "count",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := db.Model(&model.ImportBatch{}).Where("batch_id = ?", "imp-old-1").Update("result", tc.result).Error; err != nil {
+				t.Fatal("seed negative replay result failed")
+			}
+			before := migrationReplayRowCountsSnapshot(t, db)
+			res, ierr := (&service.ImportService{}).Import(&replayRequest, "admin", "idem-1", "panel.example")
+			if res != nil || ierr == nil || ierr.Code != "BATCH_CORRUPT" || !strings.Contains(ierr.Message, tc.wantText) {
+				t.Fatalf("corrupt replay outcome: %s, want BATCH_CORRUPT/%s", safeMigrationReplaySummary(res, ierr), tc.wantText)
+			}
+			after := migrationReplayRowCountsSnapshot(t, db)
+			if before != after {
+				t.Fatalf("corrupt replay changed rows: before=%+v after=%+v", before, after)
+			}
+		})
+	}
 }
 
 func privateStateDir(t *testing.T) string {
