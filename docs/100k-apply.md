@@ -457,3 +457,68 @@ func RetryCoreApply() (CoreApplyResult, error)
 
 - **支持**：当前 Box 已完成的 snapshot/replacement 凭证防重放；旧 reload/restart 不因后续兼容 Save 重放；压缩/并发混合旧已完成段与新撤销段；真实 mark 提交成功但回报丢失按 DB 证据对账；启动/运行中可见 pending 登记失败不被报成功；弱引用与停核/重启清理；replacement 凭证按 pending 删除意图清理。
 - **未测/未改边界**：非 VLESS 协议、06B 停核/结算、09 定向连接/IP/限速、API 最终接线与前轮未支持路径保持不变；未测真实 UDP 回环、大规模并发/P99。未模拟 mark 提交成功后同时 DB 不可读的未确认路径（代码保守回落 failed 可见，已有提交前失败测试覆盖保守可见，但无独立故障注入测试）。replacement 表上界是“当前 pending 删除意图 tag 数”，单次 pending 删除极多 tag 时仍按实际需要保留，不做可能误踢的任意淘汰。持续 mark 写失败到上限后仍需手动 `RetryCoreApply` 或新版本恢复，不无限重试。
+
+---
+
+# 第八轮：压缩后隐藏的无界 pending 段历史收敛
+
+## 起点、提交与原始红灯
+
+- 起点：`fd41ab3fb0a1b49f7382ac3bfc6957dbc9237e70`（干净，未合并任何 SHA）。写区仅 `service/core_apply.go`、新增 `service/core_apply_round8_test.go`、`docs/100k-apply.md`；未改既有 round7 测试、core、数据库布局、API 或 06B。
+- 分项提交：
+  - `15099ac2eed4dfffd85097dc49c6c875e671f997` `test(core-apply): add red coverage for unbounded compacted part history`（新增纯函数/真实 DB/真实 reload+restart 红灯测试；`parts` 结构/协议未改）
+  - `48b1d68998a194c1707465b3d00478294501c1c8` `fix(core-apply): coalesce compacted pending intents to latest versions`（在现有 `coreApplyState`/`coreApplyTask.Parts` 内按原子意图最新必要版本归并；补旧多段/无 parts/delete token 兼容测试与绿灯断言校准）
+  - 本文件所在文档提交。
+- 原始红灯 `tmp/05-apply/round8_red.log`（SQLite + 私有 PG17 Unix socket 禁 TCP，双库真实进入业务）：
+  - `TestCoreApplyRound8CompactionRepeatedIntentBounded`：同一 `IdentityChanged` 连续提交在不同压缩轮次留下 `pending=1` 但内部 `parts/intents` 分别为 33/65/97/129/161/257/513，`pendingBytes` 从 1566 增长到 24061，`stateBytes` 从 2792 增长到 28845（257 起已超过上限 16384）；同一 ID 反复 321 次留下 321 段；不同 ID/tag 循环 161 次留下 161 段而非按不同意图收敛。
+  - `TestCoreApplyRound8CompactionRealDBBounded`：真实 SQLite 与 PG17 提交 33/65 次后，DB 外层 pending 均为 1，但内部 parts=33/65、pendingBytes=1567/3039、持久化 state 字节=2826/5450。
+  - `TestCoreApplyRound8CompactionKeepsFreshReloadAndRestart`：真实新 reload 先压缩两轮后内部 parts=65（未通过上界检查）。
+  - `TestCoreApplyRound8CompactionSnapshotBoundaries` 在红树只是边界过滤器通过，不能证明历史有界（绿灯保留该语义检查）。
+
+## 修复设计（按原子意图最新必要版本归并，现有结构内）
+
+- **原子意图模型（不新增持久化表/动作日志/依赖）**：`compactCoreApplyParts` 先把 `taskApplyParts` 展开（兼容无 `parts` 旧任务与上一版多段任务），对每段调用既有 `normalizePendingTaskRequest`（保留旧格式 removals-only 删除意图 token 推断），再按动作字段提取原子意图并只保留其**最新版本**：
+  - 列表字段按 field+值（inbound/outbound/endpoint/service ID、removal/restart tag、client ID）聚合最新版本；同一 ID/tag 重复更新覆盖版本而不是追加历史段。
+  - `InboundDeleteTags` 按 tag 保留最大 intent token 与最新段版本；旧 token 被新删除意图覆盖时按既有取最大语义保留最新有效 token。
+  - `SyncLimits`、`SyncProxyPolicies`、`ReloadConfig`、`IdentityChanged` 各保留最新版本；同一动作在覆盖点前后均有请求时保留较新版本。
+  - 重建 `Parts` 时按最新版本桶合并，字段列表由既有归一化排序去重；外层 `Req` 仍由 `unionPendingRequest` 从这些段合成，执行与快照 receipt 过滤语义保持既有约定。
+- **旧 oldTag removal 兼容保护**：旧 `addInboundUpsert(id, oldTag)` 会同时带 `InboundUpsertIDs` 与 `InboundRemovals`（无 delete tag）；拆分后若其 upsert 最新版本前移，单独保留 removal 段会被旧格式规则误判为显式删除。新实现为每个非删除 removal tag 记录其最新出现段的 upsert/restart 配对 guard，并在该版本段内保留配对 ID；该 guard 仅是同一最新意图的重复字段，不会增加未覆盖 union 的动作种类或新版本段。旧无 `parts` removals-only 删除任务仍按原版本推断 token；旧多段任务同样先归一化再归并。
+- **上界与不同实体/版本段关系**：压缩后的 `Parts` 数量不超过“各最新版本桶数”，而每个非空段至少含一个原子意图，因此 `parts <= 原子意图总数`。原子意图总数 = 12 个列表动作字段（inbound IDs/upsert/removal/restart、outbound、endpoint、service、client revoke）+ delete tag token 条目 + 4 个布尔标志所涉及的不同待办实体/tag 数量；同一意图重复提交 N 次仍为 1 个意图/1 个版本段，不同 ID/tag 则与必要待办实体数线性相关（这些实体本来就必须在 pending 中存在），与提交次数/压缩轮数无关。外层 `Pending` 仍由既有 `maxCoreApplyPending=32` 限制（压缩后 1 个合并任务 + 后续新任务），`Outcomes` 仍由既有 `maxCoreApplyResults=128` 限制；没有再引入任意截断或 LRU。
+- **快照覆盖/新动作安全**：快照覆盖点以下的所有旧意图因最新版本 ≤ 覆盖版本被过滤；若同一动作（reload/restart/delete/ID 更新）在覆盖点后再次提交，其最新版本 > 覆盖版本，仍会执行一次；旧 reload/restart 不会因新兼容变更重放，新 reload/restart、新删除意图 token 不会丢失；删除后重建/deferred fresh Add、实际轮换/撤权仍走原有 apply 路径，未回退为整核全局重启。未在内存暂存状态或新锁上做文章，不改 `lifecycleMu`/事务等待顺序。
+
+## 新增测试（双库 SQLite+PG17 私有 Unix socket 禁 TCP，真实回环 TCP/smux 沿用原 round7 断言）
+
+- `TestCoreApplyRound8CompactionRepeatedIntentBounded`：纯函数多轮压缩到 33/65/97/129/161/257/513 次同一 `IdentityChanged`，记录并断言 `pending=1`、`parts=1`、`intents=1`、`pendingBytes` 常量（103/105）与完整 state 字节受既有 outcomes 上限约束（257/513 均 4889，不再随提交增长）；另覆盖同一 inbound ID 反复 321 次收敛为 1 段/1 意图、不同 3 ID+2 tag 循环 161 次仅 3 段/3 意图且每个 tag 删除 token 为最新版本。
+- `TestCoreApplyRound8CompactionSnapshotBoundaries`：多轮压缩后按覆盖点过滤：旧 reload/旧 ID/旧 restart/旧 delete 被过滤，较新重复 identity 保留；同一 reload 在覆盖点前后均有请求时较新 reload 保留、全部覆盖后清空；旧 restart 与旧 delete 过滤而新 restart/新删除保留且 token 正确。
+- `TestCoreApplyRound8CompactionPreservesOldMultipartAndDeleteTokens`：构造上一版无 `parts` 与应用旧多段 `Parts` 混合（含旧格式 removals-only 删除、旧 reload、oldTag removal 配对 upsert、旧/新显式删除 tag），跨 110 次压缩后仅 7 段/7 意图，所有 delete token（1/35/65/80）与 oldTag 非删除分类保持，覆盖点过滤正确且不误删新删除意图。
+- `TestCoreApplyRound8CompactionRealDBBounded`：真实 SQLite 与 PG17 小样提交 33/65 次，停止/无 snapshot receipt 下记录外层 pending=1、parts=1、pendingBytes=103 恒定，持久化字节 1362/2514（增长仅来自既有有界 outcomes，pending 历史不增长）。
+- `TestCoreApplyRound8CompactionKeepsFreshReloadAndRestart`：真实 `ConfigService.Save` reload 与真实 `RestartInboundIDs` 各自在 64 个 identity 提交触发两轮压缩后，先注入一次 apply 失败再手动 Retry；验证失败时 pending 仍收敛（reload/restart<=2 段、pendingBytes<=512）、恢复后成功 reload/restart 恰执行一次、Box 身份变化/保持符合语义、旧/新连接行为与原 round7 一致。
+- 原有 round4/5/6/7 全部测试（包括真实 TCP/smux、同 tag 重建、mark 回报丢失、弱引用）未改断言并全部继续通过。
+
+## 验证命令、日志、增长数据与结果
+
+- 日志（`tmp/05-apply/`，原始日志未改）：
+  - `round8_red.log`（红树 SQLite+PG17 双库真实失败，含增长数据；旧多段兼容测试属于修复提交新增）
+  - `round8_green_growth.log`（双库 `TestCoreApplyRound8*` 绿与完整 metrics）
+  - `round8_sqlite_full.log`（`go test ./service ./core ./core/identity ./core/usersession -count=1` PASS）
+  - `round8_pg_full.log`（私有 PG17 Unix socket：`SUI_TEST_PG_DSN=<private> go test ./service -count=1` PASS）
+  - `round8_race_dual.log`（30 项定向 `-race`、52 子测试、26 个 postgres 子测试 PASS、0 DATA RACE）
+  - `round8_build.log`、`round8_vet.log`、`round8_gofmt.txt`、`round8_diff_check.txt`
+- 同一 `IdentityChanged` 纯函数多轮（红 → 绿）：
+  - 提交 33：red parts=33 pendingBytes=1566 stateBytes=2792 → green parts=1 pendingBytes=103 stateBytes=1329
+  - 提交 65：red parts=65 pendingBytes=3038 stateBytes=5416 → green parts=1 pendingBytes=103 stateBytes=2481
+  - 提交 97：red parts=97 pendingBytes=4510 stateBytes=8040 → green parts=1 pendingBytes=103 stateBytes=3633
+  - 提交 129：red parts=129 pendingBytes=6013 stateBytes=10691 → green parts=1 pendingBytes=105 stateBytes=4783
+  - 提交 161：red parts=161 pendingBytes=7517 stateBytes=12235 → green parts=1 pendingBytes=105 stateBytes=4823
+  - 提交 257：red parts=257 pendingBytes=12029 stateBytes=16813 → green parts=1 pendingBytes=105 stateBytes=4889
+  - 提交 513：red parts=513 pendingBytes=24061 stateBytes=28845 → green parts=1 pendingBytes=105 stateBytes=4889（outcomes 达既有 128 上限后整态字节平台）
+- 真实 DB 小样（SQLite 与 PG17 数值一致）：
+  - 提交 33：red pending=1 parts=33 pendingBytes=1567 persistedBytes=2826 → green pending=1 parts=1 pendingBytes=103 persistedBytes=1362
+  - 提交 65：red pending=1 parts=65 pendingBytes=3039 persistedBytes=5450 → green pending=1 parts=1 pendingBytes=103 persistedBytes=2514
+- 结果：SQLite 受影响整包 PASS；PG17 服务整包 PASS；双库定向 `-race` PASS 0 race；`go build ./...`、`go vet ./service ./core/...`、`gofmt -l`、`git diff --check` PASS。验证前已确认私有 PG socket `select 1` 成功，日志包含 sqlite/postgres 子测试实际进入。
+
+## 范围边界与未测
+
+- **支持**：现有状态结构内重复意图、不同 ID/tag、旧无 `parts`/旧多段任务、删除 token、覆盖点前后同动作、混合失败、真实新 reload/restart 的多轮压缩有界化；原 round7 真实 TCP/smux 行为不回退。
+- **上界性质**：不是常量上界；当一次或多次待办涉及大量不同实体 ID/tag 时，pending 段数/序列化大小仍随这些**必要待办实体/意图数**增长。相同意图重复提交不再增长 pending 段或 pending 字节；完整 state 字节还包含既有有界 `Outcomes`（最多 128 条）与最多 32 个后续未压缩任务。
+- **未测/未改**：非 VLESS 协议、06B 停核/结算、09 定向连接/IP/限速、API 最终接线、真实 UDP 回环、50k/100k 持续并发/P99 不变；未做跨进程 long-running 内存/磁盘 P95 压测，所有规模外真实协议验证仍为本机回环小样。没有持久化新表、依赖或另一套动作日志。
