@@ -1255,3 +1255,41 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
   → 全部 PASS，`ok github.com/alireza0/s-ui/service 14.954s`，无 DATA RACE（`tmp/06c2-lock/logs/final-lock-wait-r2.log`）。覆盖：两个新 LockWait 子进程测试（final reset/op 与 cycle/reset boundary reset/op）、`TestTrafficAccountingTrafficMutex`、受控父输出校验、旧 `TestTrafficAccountingFinalSettlementCancelWhileResetLockWaitBothBackends`/`CancelWhileOpMuWaitBothBackends`、`TestTrafficAccountingFinalSettlementDBCancelRetryBothBackends`。
 - 安全日志证据：`TRAFFIC_LOCK_OUTPUT_CHECKS good_both_pass=true ... duplicate_sqlite_rejected=true missing_marker_rejected=true unexpected_backend_rejected=true sentinel_not_echoed=true timeout_summary_safe=true`；`TRAFFIC_LOCK_SUBPROCESS ... marker_counts=[TRAFFIC_LOCK_FINAL_RESET{sqlite=1,postgres=1,unexpected=0},TRAFFIC_LOCK_FINAL_OP{sqlite=1,postgres=1,unexpected=0}] exit_success=true`；operations 四个 marker 均 `sqlite=1,postgres=1,unexpected=0`；旧两条 final CancelWhile 双库 PASS、DBCancelRetry 双库仍 `before_commit_uncertain=true pending_preserved=true usage=3/4 history=3/4 ... no_retire=true`。`go build ./...` rc=0（既有 ld warning）、`git diff --check` rc=0（`final-build-r2.log`、`final-diff-check-r2.log`）；PG 停止日志 `pg-stop-r2.log`。
 - 边界：本轮仅收口测试输出脱敏/后端口径核验、LockContext fallback 清理与过期注释；不重跑整包/容量/其他模块/07B；旧子进程 helper（final CancelWhile 既有测试）仍保留其原有日志行为，不阻断本轮所述新 `trafficLockRunIsolated` 脱敏；`LockContext` 依赖合法 context 在 Done 关闭时 Err 非 nil 的标准契约；flock 仍非阻塞 `LOCK_NB`，不宣称文件系统/不可取消 DB 工作硬 deadline；原红日志与旧断言保留。
+
+## 29. 06D 首单：同步合并 e815e21 与 DepleteClients / ResetClients 事务修复
+
+### 29.1 起点与 Part A 同步合并
+
+- 同步前起点：`9eb320410f82177193ef1b9ce7323151a7bac24f`（干净工作树，分支 `beacon8/sui100k-accounting`）。按授权执行 `git merge --no-ff --no-edit e815e21ccf7427dbd2bf3bce11eecfccb1ffefef`，生成合并提交 `90e9f511a4e0920b0f79827749ce7e6251422b08`（第一父 `9eb3204…`，第二父 `e815e21…`，树 `f29206290d78b08df080bb2c515997d0e4044a8a`）。
+- 合并前后核对：e815e21 树为 `f2920629…`（父 `5e14aeb1…` / `40fdb66a…`）；merge-base 为 `9eb3204…`，`9eb` 是 e815e21 祖先；双侧路径差异 `0/59`（59 个文件全在 e815 侧：27 新增/32 修改，HEAD 侧独有文件 0，无重叠）；合并提交树为 `f2920629…`，与 e815e21 树逐文件 `git diff --name-only` 为 0（单侧 blob 原样保留，无额外改动）。合并提交已独立保留，未 amend；未触碰其他 worktree/main/版本/发布。
+- 合并后、修改业务代码前的 seam 测试：`TestDepleteUsesUsageNotLegacyColumns`（SQLite/PG 双库子项）与 `TestPeriodicResetReenablesAndAnnounces` 运行通过（初次未配置 PG DSN 时 PG 子项按既有夹具跳过，配置私有 PG17 后双库实际通过）；本轮最终命令再次包含并验证两者。
+
+### 29.2 生产修复（仅 `service/client.go` 两个方法及直接必要 private helpers）
+
+- 事务边界：`DepleteClients` 保留单事务原子性，去除 defer 中被忽略的 `Commit`；经既有 `clientCommitResourceTxOutcome` 提交，只有确认成功后才发布 `LastUpdate` 与返回入站 ID。提交错误且实际 `Rollback()` 成功归 `DB_ERROR`（安全固定文案，无原始错误/SQL/DSN）；回滚失败或结果不明归 `COMMIT_UNCERTAIN`，不更新 `LastUpdate`、不返回入站、不把未知提交伪报成未写入。`ResetClients(db,dt)` 传入基础 DB 时自建单个事务并通过同一 helper 提交，也是提交成功后才发布 `LastUpdate`/返回入站；传入调用方已有事务时只在该事务内执行，不嵌套 `Begin/Commit`、不提前发布 `LastUpdate`（调用方负责最终提交后发布）。`DepleteClients` 改调私有事务内 helper，不再调用公开 `ResetClients` 造成嵌套提交。
+- 统一候选锁与顺序：先以同一组条件读取本轮 reset + deplete 候选稳定 ID 并去重升序排序；在第一次写前经既有 `lockClientResourceRows` 按升序分块持有 PostgreSQL `FOR UPDATE` 行锁（SQLite 依赖现有 `_txlock=immediate` 在 BEGIN 时取得写锁）。锁后以**新的 SELECT 语句**按锁定 ID 与当前状态重新筛选目标；重置阶段完成客户端字段与 `client_usage` 更新后再按新语句筛选耗尽目标，仍限定在同一已锁候选集合内。未锁的新进入候选不会在本轮被 broad UPDATE 命中（留下一轮）；不持有 usage 后再等待新客户行，避免 reset/deplete 与编辑路径的锁序反转。
+- 精确字段更新：删除旧 `Save(allClients)` 整行 upsert（会覆盖并发编辑并复活已删除行）及宽条件 `Update("enable", false)`。改为按确切 ID 分块 `UpdateColumns`：
+  - delay-start 非周期：仅 `expiry = dt + reset_days * 86400`、`delay_start = false`；
+  - delay-start 周期：仅 `next_reset = dt + reset_days * 86400`、`delay_start = false`；
+  - 到期周期：仅 `next_reset = dt + reset_days * 86400`，且仅对本轮实际关闭者 `enable = true`；`database.ResetClientUsage` 在客户端行已锁定后更新 baseline/cycle；
+  - 耗尽：仅对锁定后重新筛出的实际目标按确切 ID `enable = false`。
+- 原条件/阈值/业务策略不变（`enable`、`delay_start`、`auto_reset`、`reset_days > 0`、`next_reset < dt`、`volume > 0` 严格 `usage > volume`、`expiry > 0` 严格 `expiry < dt`、零天保护、禁用到期周期重置后重新启用语义）；不写回 legacy `up/down/total_up/total_down` 列，不按名字归属，不新增 schema/索引/依赖/全局锁/消费者。审计 `Changes` 与返回入站 ID 仅覆盖本轮实际改变的客户端；被重新启用的禁用客户端的关联入站仍计入返回。
+
+### 29.3 新增测试、原红与最终验证
+
+- 新增 `service/client_deplete_transaction_test.go`：故障同步/全局 GORM 回调测试以同 race 测试二进制子进程硬隔离（75s `exec.CommandContext` 硬超时），父进程只输出安全摘要和受控 `CLIENT_TXN_EVIDENCE` 标记，不打印 `CombinedOutput`/原始错误/SQL/DSN；子进程完成有序释放、bounded WaitGroup 回收后才移除全局回调，回收失败直接打印 `CLIENT_TXN_CHILD_CLEANUP_FAILED` 并 `os.Exit(9)`。不使用 sleep 等待；锁等待证据通过 PG `pg_blocking_pids`/`pg_stat_activity`/`pg_locks` 获取指定 waiter/holder PID、holder XID、唯一 blocker、`FOR_UPDATE` 锁子句、`transactionid` 等待事件和 `clients` 的 `RowShareLock`。
+- 真实原红（保留在 ignored `tmp/06d-logs/`）：
+  - `red-rollback.log`（SQLite + PostgreSQL）：旧 `ResetClients` 未启用事务/提交 helper，提交失败注入无效，仍返回入站、发布 `LastUpdate`、落 usage/审计；旧 `DepleteClients` defer 忽略 `Commit` 错误，提交失败仍禁用客户端并落审计；两种提交/回滚故障均未分类。
+  - `red-normal-boundary-r2.log`（SQLite + PostgreSQL）：调用方事务内调用旧 `ResetClients(tx,dt)` 在回滚前即发布 `LastUpdate`（`red-normal-boundary.log` 为首次夹具保留日志）。
+  - `red-concurrent.log`（实时 PostgreSQL 17 私有集群，真实独立事务 + 首写屏障）：周期到期客户端并发编辑被旧整行 upsert 覆盖（名称/备注/描述/续期 expiry/volume）；延迟启动客户端并发编辑/续期被覆盖；并发删除的行被旧 `Save` 复活；新进入耗尽条件的未锁候选被旧宽条件 UPDATE 误禁用且无审计；已扫描耗尽客户端并发续期后被静默跳过（审计/实际改变集合不一致）。
+  - `red-duplicate-cycle.log`（PostgreSQL）：两个并发旧 `ResetClients` 对同一到期客户端产生 `cycle=2 base=500` 与 2 条 reset 审计（重复周期）。
+- 最终定向验证命令（私有 PG17 17.10 UTF8/C，仅 Unix socket、`listen_addresses=''`、`fsync/synchronous_commit/full_page_writes=on`，`umask 077`；未跑整包/容量/其他模块/前端/VM）：
+  `go test -race -count=1 -v ./service -run '^(TestClientDepletion(TransactionRollbackAndPublishDualBackend|NormalAndBoundaryDualBackend|ConcurrentEditsAndDeletePostgres)|TestDepleteUsesUsageNotLegacyColumns|TestPeriodicReset(ReenablesAndAnnounces|SkipsZeroResetDays|LeavesFutureBoundariesAlone|RollsTrafficForward))$' -timeout 240s`
+  全部 PASS，`ok github.com/alireza0/s-ui/service 6.001s`，无 DATA RACE（`tmp/06d-logs/final-green.log`；最终 HEAD 复跑见 `final-green-head.log`）。新测试覆盖：提交失败回滚（`LastUpdate`/返回入站/usage/审计不变）与 `COMMIT_UNCERTAIN` 分类（SQLite/PG）；正常与边界（延迟启动两分支、周期重置轮转、禁用到期重启用及入站、零 `reset_days` 跳过、严格 volume/expiry 边界、legacy 列不写）；调用方事务回滚不提前发布；PG 并发编辑/续期/删除/重复周期/耗尽目标重筛，均在锁内复验并保留编辑字段、不复活删除行、不重复 cycle/审计、不误伤未锁新候选；等待证据实际出现 5 次（waiter/holder PID、holder XID、`blockers=1`、`lock_clause=FOR_UPDATE`、`wait_event=transactionid`、`clients_lock_mode=RowShareLock`）。旧 `TestPeriodicReset*` 与 `TestDepleteUsesUsageNotLegacyColumns` 断言未改并保持通过。
+- 构建/差异检查与私有 PG17 停止：见本轮 `tmp/06d-logs/final-build.log`、`final-diff-check.log`、`pg-stop.log`；私有集群测试后已停止，无现场/2095/真实凭据/公网/面板/VM/其他树/其他智能体/版本/推送发布。
+
+### 29.4 边界与未覆盖
+
+- 本修复只解决 `DepleteClients` / `ResetClients` 的事务提交错误、陈旧整行回写、删除复活、宽条件重算目标漂移与重复周期风险；不拆分提交、不承诺解决 10 万账号集中到期、实时配额或手动禁用重启语义，不改 `ResetAllClientsTraffic`、cron、API、schema/迁移/保留策略、其他消费者或旧测试断言。
+- 调用方已有事务调用公开 `ResetClients(tx,dt)` 时不自动提交、不发布 `LastUpdate`，由调用方对自身事务提交结果负责；只有基础 DB 调用与 `DepleteClients` 路径具备本轮确认提交后发布语义。文件系统/core/数据库锁等待没有新增硬 deadline，DB 提交未知仍保留 `COMMIT_UNCERTAIN` 由调用方核验后重试。
+- SQLite 事务内/提交错误、正常与边界已双库验证；PG 并发屏障验证使用私有集群小样本行锁协议，未做百万级锁竞争/跨进程故障注入/整包与 386 运行；未实测 `cronjob` 生产者调度、面板 UI 绑定或真实远端数据库。私有 PG17 已停止，日志位于 ignored `tmp/06d-logs`。
