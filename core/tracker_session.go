@@ -1887,13 +1887,11 @@ func (t *SessionTracker) GetStats() *[]model.Stats {
 	return t.getStatsAtLocked(time.Now())
 }
 
-// getStatsAtLocked runs with t.access already held and accepts a monotonic
-// time.Time (test helpers use time.Now().Add with exact offsets).
+// getStatsAtLocked runs with t.access already held; callers verify non-batch
+// mode under the same lock. It accepts a monotonic time.Time (test helpers use
+// time.Now().Add with exact offsets).
 func (t *SessionTracker) getStatsAtLocked(now time.Time) *[]model.Stats {
 	s := []model.Stats{}
-	if t.batchMode {
-		return &s
-	}
 	if t.statsBoundarySeq == 0 {
 		t.statsLastBoundary = now
 	} else {
@@ -2474,7 +2472,7 @@ func (t *SessionTracker) clientRuntimeSnapshot(clientIDs []uint64, targetNames [
 					entry.periodKnown = true
 					entry.periodUp, entry.periodDown = pt.up, pt.down
 					entry.periodOverflow = pt.overflow
-				} else if t.statsBoundarySeq > 0 {
+				} else {
 					buckets := t.identityByID[id]
 					if buckets.firstBoundarySeq != 0 && buckets.firstBoundarySeq <= t.statsBoundarySeq-1 {
 						entry.periodKnown = true
