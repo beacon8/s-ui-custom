@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/alireza0/s-ui/database/model"
@@ -109,6 +110,65 @@ func convertLegacyInboundAddrs(raw json.RawMessage) (json.RawMessage, error) {
 	return out, nil
 }
 
+// Read the old associations once, before creating any TLS rows. Zero marks
+// a tag claimed by distinct rows, while a missing key is a legitimate miss.
+func readLegacyTLSBindings(db *gorm.DB) (map[string]uint, error) {
+	rows, err := db.Raw(`SELECT id, tls."inbounds" FROM tls`).Rows()
+	if err != nil {
+		return nil, errors.New("querying legacy TLS associations failed")
+	}
+	defer rows.Close()
+	bindings := make(map[string]uint)
+	for rows.Next() {
+		var id uint
+		var stored any
+		if err := rows.Scan(&id, &stored); err != nil {
+			return nil, errors.New("reading legacy TLS associations failed")
+		}
+		raw, ok := legacyInboundJSON(stored)
+		var tags []json.RawMessage
+		if !ok || !utf8.Valid(raw) || json.Unmarshal(raw, &tags) != nil {
+			return nil, errors.New("invalid legacy TLS associations")
+		}
+		for _, rawTag := range tags {
+			tag, ok := decodeLegacyTLSTag(rawTag)
+			if !ok || id == 0 {
+				return nil, errors.New("invalid legacy TLS associations")
+			}
+			if owner, exists := bindings[tag]; exists && owner != id {
+				bindings[tag] = 0
+			} else {
+				bindings[tag] = id
+			}
+		}
+	}
+	if rows.Err() != nil {
+		return nil, errors.New("reading legacy TLS associations failed")
+	}
+	return bindings, nil
+}
+
+func decodeLegacyTLSTag(raw json.RawMessage) (string, bool) {
+	var tag *string
+	if json.Unmarshal(raw, &tag) != nil || tag == nil {
+		return "", false
+	}
+	// encoding/json replaces unpaired UTF-16 surrogates with U+FFFD. Only
+	// match that rune when it was present literally or explicitly escaped.
+	const replacement = "\uFFFD"
+	missing := strings.Count(*tag, replacement) - bytes.Count(raw, []byte(replacement))
+	for i := 0; missing > 0 && i+1 < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		i++
+		if i+5 <= len(raw) && bytes.EqualFold(raw[i:i+5], []byte("uFFFD")) {
+			missing--
+		}
+	}
+	return *tag, missing == 0
+}
+
 func moveJsonToDb(db *gorm.DB) error {
 	binFolderPath := os.Getenv("SUI_BIN_FOLDER")
 	if binFolderPath == "" {
@@ -158,6 +218,7 @@ func moveJsonToDb(db *gorm.DB) error {
 	if err := inboundDB.AutoMigrate(&model.Inbound{}); err != nil {
 		return errors.New("rebuilding inbounds table failed")
 	}
+	var tlsBindings map[string]uint
 	for index, inbound := range oldInbounds {
 		inbObj, _ := inbound.(map[string]interface{})
 		tag, _ := inbObj["tag"].(string)
@@ -174,14 +235,18 @@ func moveJsonToDb(db *gorm.DB) error {
 			return fmt.Errorf("legacy inbound %d: %w", index+1, err)
 		}
 		if tlsObj, ok := inbObj["tls"]; ok {
-			var tls_id uint
-			if err := inboundDB.Raw("SELECT id FROM tls WHERE inbounds like ?", `%"`+tag+`"%`).Find(&tls_id).Error; err != nil {
-				return fmt.Errorf("looking up TLS for legacy inbound %d failed", index+1)
+			if tlsBindings == nil {
+				tlsBindings, err = readLegacyTLSBindings(inboundDB)
+				if err != nil {
+					return err
+				}
 			}
-
-			// Bind or Create tls_id
-			if tls_id > 0 {
-				inbObj["tls_id"] = tls_id
+			tlsID, found := tlsBindings[tag]
+			if found {
+				if tlsID == 0 {
+					return fmt.Errorf("multiple legacy TLS rows match inbound %d", index+1)
+				}
+				inbObj["tls_id"] = tlsID
 			} else {
 				tls_server, err := json.MarshalIndent(tlsObj, "", "  ")
 				if err != nil {
