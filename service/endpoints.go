@@ -49,7 +49,7 @@ func (o *EndpointService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 	var endpoints []*model.Endpoint
 	err := db.Model(model.Endpoint{}).Find(&endpoints).Error
 	if err != nil {
-		return nil, err
+		return nil, newStorageReadError(err)
 	}
 	for _, endpoint := range endpoints {
 		endpointJson, err := endpoint.MarshalJSON()

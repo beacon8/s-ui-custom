@@ -612,7 +612,7 @@ func bindingPairSet(rows []managedBindingRule) [][2]string {
 func injectManagedRouteRules(db *gorm.DB, routeRaw json.RawMessage) (json.RawMessage, error) {
 	rows, err := loadBindingRules(db)
 	if err != nil {
-		return nil, err
+		return nil, newStorageReadError(err)
 	}
 	route := map[string]json.RawMessage{}
 	if len(bytes.TrimSpace(routeRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(routeRaw), []byte("null")) {
