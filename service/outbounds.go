@@ -234,7 +234,6 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 	}
 	var routeGuard *coreRouteWriteGuard
 	defer func() { routeGuard.release() }()
-	var updatedIDs []uint
 	handle, err := RunCoreApplyTxWithRequest(func(tx *gorm.DB) (CoreApplyRequest, error) {
 		seen := make(map[string]bool, len(items))
 		tags := make([]string, 0, len(items))
@@ -325,7 +324,6 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 		}).Error; err != nil {
 			return CoreApplyRequest{}, err
 		}
-		updatedIDs = changedIDs
 		req := CoreApplyRequest{OutboundUpsertIDs: changedIDs}
 		if routeChanged {
 			req.ReloadConfig = true
@@ -361,7 +359,6 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 			result.Warning = "configuration saved, but applying it failed: core apply result unavailable"
 		}
 	}
-	_ = updatedIDs
 	if list, err := o.GetAll(); err == nil {
 		result.Outbounds = *list
 	} else if result.Warning == "" {
