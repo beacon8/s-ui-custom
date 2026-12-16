@@ -352,7 +352,7 @@ func TestClientBatchCreateAndExport(t *testing.T) {
 		}
 
 		// Batch create: credentials generated, atomic, idempotent replay.
-		createBody := fmt.Sprintf(`{"action":"create","params":{"items":[{"name":"batch-new-a","enable":true,"group":"g-new","inbounds":[%d],"outboundId":%d,"config":{"mixed":{"username":"batch-new-a","password":"secret-new-a"}}},{"name":"batch-new-b","enable":true,"group":"g-new","inbounds":[%d,%d],"outboundId":%d}]}}`, in1.Id, out1.Id, in2.Id, in1.Id, out2.Id)
+		createBody := fmt.Sprintf(`{"action":"create","params":{"items":[{"name":"batch-new-a","enable":true,"group":"g-new","inbounds":[%d],"outboundId":%d,"config":{"mixed":{"username":"batch-new-a","password":"secret-new-a"}}},{"name":"batch-new-b","enable":true,"group":"g-new","inbounds":[%d,%d],"outboundId":%d,"config":{"mixed":{"username":"batch-new-b","password":"secret-new-b"}}}]}}`, in1.Id, out1.Id, in2.Id, in1.Id, out2.Id)
 		createRes, ce := svc.ClientBatch(json.RawMessage(createBody), "admin", "batch-create-1")
 		if ce != nil || createRes.Matched != 2 || createRes.Changed != 2 || createRes.Apply.State != "pending" {
 			t.Fatalf("batch create = %+v %+v", createRes, ce)
