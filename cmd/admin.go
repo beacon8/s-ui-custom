@@ -32,14 +32,28 @@ func confirm(prompt string) bool {
 // reachable from the internet, with nothing printed that looked like a
 // warning.
 func freshStatus() (int, error) {
-	fresh, err := database.IsFresh()
+	code := 1
+	err := runMaintenanceGuarded(func() error {
+		fresh, freshErr := database.IsFresh()
+		if freshErr != nil {
+			return freshErr
+		}
+		if fresh {
+			code = 0
+		} else {
+			code = 1
+		}
+		return nil
+	})
 	if err != nil {
 		return 2, err
 	}
-	if !fresh {
-		return 1, nil
-	}
-	return 0, nil
+	return code, nil
+}
+
+func adminGuardFailed(err error) {
+	fmt.Fprintln(os.Stderr, "admin:", err)
+	os.Exit(1)
 }
 
 // checkFresh answers whether the configured database still has no admin user:
@@ -66,7 +80,12 @@ func resetAdmin(assumeYes bool) {
 			return
 		}
 	}
+	if err := runMaintenanceGuardedVoid(resetAdminLocked); err != nil {
+		adminGuardFailed(err)
+	}
+}
 
+func resetAdminLocked() {
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {
 		fmt.Println(err)
@@ -84,6 +103,12 @@ func resetAdmin(assumeYes bool) {
 }
 
 func updateAdmin(username string, password string) {
+	if err := runMaintenanceGuardedVoid(func() { updateAdminLocked(username, password) }); err != nil {
+		adminGuardFailed(err)
+	}
+}
+
+func updateAdminLocked(username string, password string) {
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {
 		fmt.Println(err)
@@ -101,7 +126,22 @@ func updateAdmin(username string, password string) {
 	}
 }
 
+func updateAndShowAdmin(username string, password string) {
+	if err := runMaintenanceGuardedVoid(func() {
+		updateAdminLocked(username, password)
+		showAdminLocked()
+	}); err != nil {
+		adminGuardFailed(err)
+	}
+}
+
 func showAdmin() {
+	if err := runMaintenanceGuardedVoid(showAdminLocked); err != nil {
+		adminGuardFailed(err)
+	}
+}
+
+func showAdminLocked() {
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {
 		fmt.Println(err)

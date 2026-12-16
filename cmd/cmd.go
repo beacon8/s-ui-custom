@@ -108,8 +108,7 @@ func ParseCmd() {
 		case reset:
 			resetAdmin(assumeYes)
 		default:
-			updateAdmin(username, password)
-			showAdmin()
+			updateAndShowAdmin(username, password)
 		}
 
 	case "uri":
@@ -133,19 +132,7 @@ func ParseCmd() {
 		}
 
 	case "migrate":
-		dbType, typeErr := config.GetDBType()
-		var err error
-		switch {
-		case typeErr != nil:
-			err = typeErr
-		case dbType == config.DBPostgres:
-			// PostgreSQL has no legacy schema chain; InitDB applies the current
-			// schema and records the version, and is safe to run repeatedly.
-			err = database.InitDB(config.GetDBPath())
-		default:
-			err = migration.MigrateDb()
-		}
-		if err != nil {
+		if err := migrateCommand(); err != nil {
 			fmt.Println("Migration failed:", err)
 			os.Exit(1)
 		}
@@ -162,8 +149,7 @@ func ParseCmd() {
 		case reset:
 			resetSetting()
 		default:
-			updateSetting(port, path, subPort, subPath)
-			showSetting()
+			updateAndShowSetting(port, path, subPort, subPath)
 		}
 
 	case "backup":
@@ -195,8 +181,29 @@ func ParseCmd() {
 // holding the lock for its execution does not block others while waiting for
 // a human.
 func runDBMigrateLocked(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		return runDBMigrate(args, stdout, stderr)
+	}
+	action := args[0]
+	if action != "preflight" && action != "run" {
+		return runDBMigrate(args, stdout, stderr)
+	}
+	// Parse flags before taking the maintenance lock so help, invalid flags and
+	// missing-confirm usage errors never acquire a lock; valid invocations are
+	// parsed again by runDBMigrate inside the lock (no side effects there).
+	rest := append([]string(nil), args[1:]...)
+	fs, _, confirm := newDBMigrateFlagSet("dbmigrate "+action, &rest)
+	if fs == nil {
+		return 2
+	}
+	if action == "run" && (confirm == nil || *confirm == "") {
+		return runDBMigrate(args, stdout, stderr)
+	}
 	code := 2
 	err := service.WithDatabaseOperation(func() error {
+		if err := checkOperationIntent(); err != nil {
+			return err
+		}
 		code = runDBMigrate(args, stdout, stderr)
 		return nil
 	})
@@ -205,4 +212,19 @@ func runDBMigrateLocked(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return code
+}
+
+func migrateCommand() error {
+	return runMaintenanceGuarded(func() error {
+		dbType, typeErr := config.GetDBType()
+		if typeErr != nil {
+			return typeErr
+		}
+		if dbType == config.DBPostgres {
+			// PostgreSQL has no legacy schema chain; InitDB applies the current
+			// schema and records the version, and is safe to run repeatedly.
+			return database.InitDB(config.GetDBPath())
+		}
+		return migration.MigrateDb()
+	})
 }

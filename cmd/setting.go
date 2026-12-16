@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -15,7 +16,18 @@ import (
 	"github.com/shirou/gopsutil/v4/net"
 )
 
+func settingGuardFailed(err error) {
+	fmt.Fprintln(os.Stderr, "setting:", err)
+	os.Exit(1)
+}
+
 func resetSetting() {
+	if err := runMaintenanceGuardedVoid(resetSettingLocked); err != nil {
+		settingGuardFailed(err)
+	}
+}
+
+func resetSettingLocked() {
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {
 		fmt.Println(err)
@@ -32,6 +44,12 @@ func resetSetting() {
 }
 
 func updateSetting(port int, path string, subPort int, subPath string) {
+	if err := runMaintenanceGuardedVoid(func() { updateSettingLocked(port, path, subPort, subPath) }); err != nil {
+		settingGuardFailed(err)
+	}
+}
+
+func updateSettingLocked(port int, path string, subPort int, subPath string) {
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {
 		fmt.Println(err)
@@ -74,7 +92,22 @@ func updateSetting(port int, path string, subPort int, subPath string) {
 	}
 }
 
+func updateAndShowSetting(port int, path string, subPort int, subPath string) {
+	if err := runMaintenanceGuardedVoid(func() {
+		updateSettingLocked(port, path, subPort, subPath)
+		showSettingLocked()
+	}); err != nil {
+		settingGuardFailed(err)
+	}
+}
+
 func showSetting() {
+	if err := runMaintenanceGuardedVoid(showSettingLocked); err != nil {
+		settingGuardFailed(err)
+	}
+}
+
+func showSettingLocked() {
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {
 		fmt.Println(err)
@@ -160,11 +193,19 @@ func getPublicIP() string {
 	return ""
 }
 
-func getPanelURI() {
-	err := database.InitDB(config.GetDBPath())
-	if err != nil {
+type panelURIConfig struct {
+	port     int
+	basePath string
+	listen   string
+	domain   string
+	keyFile  string
+	certFile string
+}
+
+func loadPanelURIConfigLocked() (panelURIConfig, bool) {
+	if err := database.InitDB(config.GetDBPath()); err != nil {
 		fmt.Println(err)
-		return
+		return panelURIConfig{}, false
 	}
 	settingService := service.SettingService{}
 	Port, _ := settingService.GetPort()
@@ -173,8 +214,45 @@ func getPanelURI() {
 	Domain, _ := settingService.GetWebDomain()
 	KeyFile, _ := settingService.GetKeyFile()
 	CertFile, _ := settingService.GetCertFile()
+	return panelURIConfig{
+		port:     Port,
+		basePath: BasePath,
+		listen:   Listen,
+		domain:   Domain,
+		keyFile:  KeyFile,
+		certFile: CertFile,
+	}, true
+}
+
+// getPanelPublicIP is the production public-IP lookup. Tests replace it only
+// with a local deterministic stub; production never reads any environment or
+// request switch.
+var getPanelPublicIP = getPublicIP
+
+func getPanelURI() {
+	var cfg panelURIConfig
+	var aborted bool
+	err := runMaintenanceGuarded(func() error {
+		var ok bool
+		cfg, ok = loadPanelURIConfigLocked()
+		if !ok {
+			aborted = true
+		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "uri:", err)
+		os.Exit(1)
+	}
+	if aborted {
+		return
+	}
+	renderPanelURI(cfg)
+}
+
+func renderPanelURI(cfg panelURIConfig) {
 	TLS := false
-	if KeyFile != "" && CertFile != "" {
+	if cfg.keyFile != "" && cfg.certFile != "" {
 		TLS = true
 	}
 	Proto := ""
@@ -183,16 +261,16 @@ func getPanelURI() {
 	} else {
 		Proto = "http://"
 	}
-	PortText := fmt.Sprintf(":%d", Port)
-	if (Port == 443 && TLS) || (Port == 80 && !TLS) {
+	PortText := fmt.Sprintf(":%d", cfg.port)
+	if (cfg.port == 443 && TLS) || (cfg.port == 80 && !TLS) {
 		PortText = ""
 	}
-	if len(Domain) > 0 {
-		fmt.Println(Proto + Domain + PortText + BasePath)
+	if len(cfg.domain) > 0 {
+		fmt.Println(Proto + cfg.domain + PortText + cfg.basePath)
 		return
 	}
-	if len(Listen) > 0 {
-		fmt.Println(Proto + Listen + PortText + BasePath)
+	if len(cfg.listen) > 0 {
+		fmt.Println(Proto + cfg.listen + PortText + cfg.basePath)
 		return
 	}
 	fmt.Println("Local address:")
@@ -203,15 +281,15 @@ func getPanelURI() {
 			for _, address := range addrs {
 				IP := strings.Split(address.Addr, "/")[0]
 				if strings.Contains(address.Addr, ".") {
-					fmt.Println(Proto + IP + PortText + BasePath)
+					fmt.Println(Proto + IP + PortText + cfg.basePath)
 				} else if !strings.HasPrefix(address.Addr, "fe80::") {
-					fmt.Println(Proto + "[" + IP + "]" + PortText + BasePath)
+					fmt.Println(Proto + "[" + IP + "]" + PortText + cfg.basePath)
 				}
 			}
 		}
 	}
-	pubIP := getPublicIP()
+	pubIP := getPanelPublicIP()
 	if pubIP != "" {
-		fmt.Printf("\nGlobal address:\n%s%s%s\n", Proto, pubIP, PortText+BasePath)
+		fmt.Printf("\nGlobal address:\n%s%s%s\n", Proto, pubIP, PortText+cfg.basePath)
 	}
 }
