@@ -526,6 +526,9 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	if clientsSave {
 		clientTargetIDs = clientSaveTargetIDs(act, data)
 		if len(clientTargetIDs) > 0 {
+			if err = lockClientResourceRows(tx, clientTargetIDs); err != nil {
+				return nil, err
+			}
 			oldClientFP, err = loadClientFingerprints(tx, clientTargetIDs)
 			if err != nil {
 				return nil, err

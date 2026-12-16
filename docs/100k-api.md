@@ -196,6 +196,24 @@ SUI_CLIENT_BATCH_SCALE=1000 SUI_TEST_PG_DSN="postgres://yuzai@localhost:55441/po
 4. `service/client.go` 的旧 `bulkEditPartial` 已改为复用集合 UPDATE 辅助（无逐人 SELECT/整批 Save、无新事务）；`LastUpdate` 三行属 05 写区，未改。
 5. `LastUpdate` 跨线协议：与 05 约定保留 `int64`，生产读写统一使用 `sync/atomic.LoadInt64`/`StoreInt64`；本线 `touchClientResourceLastUpdate` 已去掉 `68d165f` 的私有 mutex 改为 `atomic.StoreInt64`，旧读写由 05 处理；跨线 race 需在 05 接线后联测才算通过（本轮只验证本线定向 race）。
 
+### 合并 V7 业务缝与旧路径名称/行锁接线（本轮）
+
+- 合并提交 `ac79056f751633a60a231a370de2b44a9b9a88c6`：仅以 `git merge --no-ff --no-edit` 合入 `3f09b2f2b6ecb3af77502e1eb10fa6b8a4588eb6`，父提交为 `0cf238a7b21effed524d325f40f47447946d843a` 与 `3f09b2f2b6ecb3af77502e1eb10fa6b8a4588eb6`，合并树为 `5d9c2eec74dc1e5a5bc8e5332aedadcdc1826e38`；合并前唯一 merge-base 为 `0cf238a...`，双向文件交集为空（API 侧 0、目标侧 191 文件）。
+- 红线提交 `597a2862242a63a36925679c5ba8d975650cf903` 增加真实入口交错测试（红日志 `tmp/api-evidence/subtask_legacy_coord_red.log`，PG 四组红灯：旧新建未持名称锁、旧改名未先锁行、旧 addbulk 未持名称锁、导入未持名称锁；SQLite 因 BEGIN 即写锁串行均通过）。
+- 修复接线：`ConfigService.Save("clients", ...)` 在任何旧行读取/指纹读取前按稳定 ID 升序锁目标行（SQLite 为 no-op，依赖 BEGIN 写串行）；旧 `ClientService.Save` 的 new/edit 先锁客户行（edit）再取 PG 单一事务名称锁 `LockClientName`，名称校验/写入均在锁内，edit 目标缺失返回 `client #<id> no longer exists` 不再由 GORM Save 复活；addbulk 与全量数组 editbulk 每事务仅取 1 次名称锁，批量名称查询按 400 分块且不再逐人 `Count`，字段对象 `editbulk`（仅限速/上限）不取名称锁；导入真实提交在 `prepare` 前取同一名称锁并在锁内重查幂等记录，写批复用共享 addbulk helper（`lockName=false`，不重复加锁），同键并发重试等待后重放同一批次，不产生重名错误/双写；dry-run、首次命中幂等重放及新 API 已有幂等重放均不取锁。
+- 绿证据：`tmp/api-evidence/subtask_legacy_coord_green2.log`（双库四组全 PASS）；定向 race（含旧/新名称锁、导入幂等、旧 bulk）`tmp/api-evidence/subtask_legacy_coord_race_green.log` PASS；`go test ./service -count=1 -timeout 600s` 全包 PASS（`tmp/api-evidence/subtask_legacy_coord_service_full.log`，66.2s）；`go build ./...`、`go vet ./...`、`git diff --check` PASS。测试使用可控事务/锁等待屏障与有界 `select`，无固定 sleep 正确性等待。
+- 未声称/后续：05 资源写入与版本应用接线、09 运行时稳定 ID 索引仍在后续轮次；旧路径依赖应用层名称锁+行锁，未新增唯一索引/未改数据库恢复入口，绕过各写入口的直接 SQL 不在协调范围。
+
+### 测试证据返修：真实 PG 锁等待与有界回收（本轮）
+
+- 起点 `0dbaf92c8846a23dfb5d8738add2fb0bc04ccaf7`；本轮只改 `service/client_resource_legacy_coordination_test.go` 与本文档，生产代码/旧测试/schema 未改，未报告生产红灯。
+- PG 证明改为本库本轮等待者/阻塞者：名称锁通过 `pg_locks` advisory `classid/objid` 精确匹配 `7283940011223344`，核对 `granted` holder 的 `pid`、等待者 `NOT granted`+`Lock/advisory`、`pg_blocking_pids(waiter)` 包含该 holder 且查询为 `pg_advisory_xact_lock`；客户行锁通过 holder `pg_backend_pid()`/`txid_current()`（或内部 holder 名称锁 pid 的 `transactionid` ExclusiveLock）与等待者 `transactionid` ShareLock、`pg_blocking_pids`、`FROM "clients"`+`FOR UPDATE` 查询绑定，目标行另用独立 `FOR UPDATE NOWAIT` 仅 SQLSTATE `55P03` 判为锁住，缺失行必须返回未锁且无错误；不再用 250ms 超时、全库任意 Lock 或错误即锁住作证。
+- SQLite 仅声称实际 `BEGIN IMMEDIATE` 写串行、并发终态与业务守恒：测试专用 ConnPool BeginTx 观察器（仅本轮安装并回收）配合 `sql.DB.Stats().InUse`，条件观测确认等待者已在第二连接进入 `BEGIN` 尝试且尚未完成，再释放持有者；不使用固定 sleep/等待时间作为锁证明，也不将 SQLite 结果表述为 PG 风格锁等待证据。
+- 测试库局部 SQL 上限：临时 PG 库执行 `ALTER DATABASE ... SET statement_timeout='5s'`、`lock_timeout='3s'`，关闭空闲池连接并 `SHOW` 核验生效；SQLite 沿用测试 DSN `busy_timeout=10000`；Go 侧操作等待上限 4s、清理上限 12s（覆盖驱动本地 SQL 上限），生产代码未加超时。
+- 清理与故障样本：场景统一先构造负载，工作 goroutine 不调用 `t.Fatal`；任一失败释放所有屏障、先回滚测试自开事务、收齐已启动操作后才恢复 SQLite 观察器/logger 并清除全局 hook/交给测试夹具关闭；首错与清理错误用 `errors.Join` 同时保留。`TestLegacyCoordinationFaultCleanupAndRecovery` 在双库验证持有锁且等待者已到屏障时提前返回可正常收尾、PG 名称锁 holder 清空、缺失行 NOWAIT 不误判、首错+清理哨兵均保留，随后同进程正常一对仍通过；因屏障释放与 PG 3s/SQLite 10s 本地 SQL 上限保证驱动调用有界返回，未启用子进程；若后续新增无法依赖驱动上限的场景需另做子进程硬隔离。
+- 导入/回滚守恒补核：真实 import 输家校验 outbounds、client_egress_bindings、client_usage、subscription_groups、subscription_members、import_batches 及 import/create 审计均为 0 或不增写；赢家各资源恰好 1 行；并发同键重试两次返回同一 BatchID/客户/订阅 ID，且全部资源与 import 审计仍为 1；先回滚旧改名仅留下 win 的新 API 客户（create 审计 1、失败 edit 审计 0、无额外绑定/订阅）。既有同名拒绝、批量单名称锁/字段级不加锁及 PG 行锁先于名称锁/ID 排序 SQL 断言全部保留。
+- 证据：双库定向绿 `tmp/api-evidence/subtask_lockproof_green.log`；`-race` 两轮（本组+导入幂等/并发/旧 bulk 相邻用例）`tmp/api-evidence/subtask_lockproof_race_r1.log`、`subtask_lockproof_race_r2.log` 均 PASS；`go vet ./service`、`git diff --check` PASS；上一轮红灯/合并证据 `subtask_legacy_coord_*.log` 原样保留。未重跑 service 整包/scale/前端/Linux 安装；未改 05/09/恢复入口或新增唯一索引。
+
 ## 复现入口
 
 - 启动隔离 PG17（仅私有 Unix socket，禁 TCP）后设置 `SUI_TEST_PG_DSN`；所有测试使用专属临时 SQLite/PG 库与 `SUI_DB_ENV_FILE` 不存在路径。
