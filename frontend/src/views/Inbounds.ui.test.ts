@@ -226,24 +226,21 @@ describe('Inbounds server page and member reads', () => {
   })
 })
 
-describe('Inbounds legacy writes with a paged table', () => {
-  it('keeps add/edit modal dependencies and refreshes the current page on a saved payload', async () => {
-    Data().inbounds = [createInbound('socks', { id: 99, tag: 'off-page-tag', tls_id: 0 })]
-    Data().endpoints = [{ id: 77, tag: 'endpoint-tag', type: 'wireguard', listen_port: 100 }]
-    Data().tlsConfigs = [{ id: 2, name: 'shared-cert', server: {}, client: {} }]
+describe('Inbounds writes with a paged table', () => {
+  it('passes the editor only its identity and refreshes the current page on a saved payload', async () => {
     const wrapper = await mountPage(req => req.url === pagePath ? page([row(req.params.page === 2 ? 11 : 1)]) : fail('unexpected request'))
     await tableChange(2)
     const editor = wrapper.getComponent(InboundVue)
     await wrapper.findAll('button').find(button => button.text() === i18n.global.t('actions.add'))!.trigger('click')
-    expect(editor.props()).toMatchObject({
-      id: 0, visible: true, inTags: ['off-page-tag', 'endpoint-tag'], tlsConfigs: [{ id: 2, name: 'shared-cert' }],
-    })
+    expect(editor.props()).toMatchObject({ id: 0, visible: true })
+    expect(editor.props('inTags')).toBeUndefined()
+    expect(editor.props('tlsConfigs')).toBeUndefined()
     editor.vm.$emit('close')
     await flushPromises()
     expect(pageGets()).toHaveLength(2)
     await getRow(11).get(`button[aria-label="${i18n.global.t('actions.edit')}"]`).trigger('click')
     expect(editor.props()).toMatchObject({ id: 11, visible: true })
-    editor.vm.$emit('saved', { status: 'saved' })
+    editor.vm.$emit('saved', { saved: true, apply: { state: 'pending' } })
     editor.vm.$emit('close')
     await flushPromises()
     expect(pageGets().map(req => req.params.page)).toEqual([1, 2, 2])
@@ -251,10 +248,7 @@ describe('Inbounds legacy writes with a paged table', () => {
   })
 
   it('keeps detail-based toggle/clone and falls back after deleting the last row', async () => {
-    const globalInbound = createInbound('socks', { id: 99, tag: 'socks-abc', tls_id: 0 })
-    Data().inbounds = [globalInbound]
-    Data().endpoints = [{ id: 77, tag: 'endpoint-tag', type: 'wireguard', listen_port: 100 }]
-    vi.spyOn(RandomUtil, 'randomSeq').mockReturnValue('abc')
+    vi.spyOn(RandomUtil, 'randomSeq').mockReturnValue('abc12345')
     let removed = false
     const writes: { action: string; data: unknown; response: string | null }[] = []
     const editing = createInbound('socks', { id: 11, tag: 'input-11', listen: '::', listen_port: 1234, tls_id: 0, enable: true })
@@ -267,7 +261,7 @@ describe('Inbounds legacy writes with a paged table', () => {
         const action = fields.get('action')!
         writes.push({ action, data: JSON.parse(fields.get('data')!), response: fields.get('response') })
         if (action === 'del') removed = true
-        return ok({ inbounds: [globalInbound], clients: [] })
+        return ok({ saved: true, apply: { state: action === 'edit' ? 'pending' : action === 'new' ? 'failed' : 'applied', version: '42' } })
       }
       return fail('unexpected request')
     })
@@ -275,18 +269,51 @@ describe('Inbounds legacy writes with a paged table', () => {
 
     getRow(11).getComponent(Switch).vm.$emit('change', false)
     await flushPromises()
-    expect(writes[0]).toMatchObject({ action: 'edit', response: null, data: { id: 11, enable: false, listen_port: 1234 } })
+    expect(writes[0]).toMatchObject({ action: 'edit', response: 'inboundSaved', data: { id: 11, enable: false, listen_port: 1234 } })
+    expect(view!.text()).toContain(i18n.global.t('client.applyPendingSaved'))
     await getRow(11).get(`button[aria-label="${i18n.global.t('actions.clone')}"]`).trigger('click')
     await flushPromises()
-    expect(writes[1]).toMatchObject({ action: 'new', response: null, data: { id: 0, tag: 'socks-abc-copy' } })
+    expect(writes[1]).toMatchObject({ action: 'new', response: 'inboundSaved', data: { id: 0, tag: 'socks-abc12345' } })
+    expect(view!.text()).toContain(i18n.global.t('client.applyFailed'))
     expect(transport.find('GET', 'api/inbounds').map(req => req.params.id)).toEqual(['11', '11'])
 
     getRow(11).getComponent(Popconfirm).vm.$emit('confirm')
     await flushPromises()
-    expect(writes[2]).toEqual({ action: 'del', data: 'input-11', response: null })
+    expect(writes[2]).toEqual({ action: 'del', data: 'input-11', response: 'inboundSaved' })
     expect(pageGets().slice(-2).map(req => req.params.page)).toEqual([2, 1])
     expect(getRow(1).text()).toContain('input-1')
-    expect(Data().inbounds.map(inbound => inbound.tag)).toEqual(['socks-abc'])
+    expect(Data().inbounds).toEqual([])
+    expect(Data().clients).toEqual([])
+    assertBoundedReads()
+  })
+
+  it('keeps the row and does not refresh or retry a rejected or unconfirmed write', async () => {
+    let attempts = 0
+    const wrapper = await mountPage(req => {
+      if (req.url === pagePath) return page([row(1)], 1)
+      if (req.url === 'api/inbounds' && req.params.id === '1') {
+        return ok({ inbounds: [createInbound('socks', { id: 1, tag: 'input-1', enable: true })] })
+      }
+      if (req.url !== 'api/save') return fail('unexpected request')
+      attempts++
+      if (attempts === 1) return fail('save rejected', null, 409)
+      return ok({ inbounds: [row(1, { enable: false })], clients: [{ id: 24 }] })
+    })
+    const toggle = getRow(1).getComponent(Switch)
+    toggle.vm.$emit('change', false)
+    await flushPromises()
+    expect(wrapper.text()).toContain('save rejected')
+    expect(toggle.props('checked')).toBe(true)
+    expect(pageGets()).toHaveLength(1)
+    expect(attempts).toBe(1)
+    toggle.vm.$emit('change', false)
+    await flushPromises()
+    expect(wrapper.text()).toContain(i18n.global.t('failed'))
+    expect(toggle.props('checked')).toBe(true)
+    expect(pageGets()).toHaveLength(1)
+    expect(attempts).toBe(2)
+    expect(Data().inbounds).toEqual([])
+    expect(Data().clients).toEqual([])
     assertBoundedReads()
   })
 })

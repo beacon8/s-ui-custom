@@ -54,7 +54,7 @@ describe('router polling for the clients route', () => {
 
   it('switching from an unmigrated page to /clients replaces the interval without duplicate polling', async () => {
     setActivePinia(createPinia())
-    await router.push('/inbounds')
+    await router.push('/services')
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(0)
@@ -71,7 +71,7 @@ describe('router polling for the clients route', () => {
     expect(transport.find('GET', 'api/load')).toHaveLength(0)
 
     transport.reset()
-    await router.push('/inbounds')
+    await router.push('/services')
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
@@ -122,7 +122,7 @@ describe('router polling for the outbounds route', () => {
       if (req.url === 'api/clients/bootstrap') return ok({ revision: 'r1', maintenance: false })
       return ok({})
     })
-    await router.push('/inbounds')
+    await router.push('/services')
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(Data().lastLoad).toBeGreaterThan(0)
@@ -147,7 +147,7 @@ describe('router polling for the outbounds route', () => {
     expect(transport.find('GET', 'api/load')).toHaveLength(0)
 
     transport.reset()
-    await router.push('/inbounds')
+    await router.push('/services')
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
@@ -205,7 +205,7 @@ describe('router polling for the outbounds route', () => {
       if (req.url === 'api/onlines') return ok({ outbound: ['out-1'] })
       return ok({})
     })
-    await router.push('/inbounds')
+    await router.push('/services')
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     await router.push('/outbounds')
     await flushPromises()

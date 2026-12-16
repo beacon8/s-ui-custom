@@ -121,7 +121,7 @@ describe('router bounded polling for admins and settings routes', () => {
   })
 
   it('switches with one timer and keeps legacy, home, clients and outbounds compatibility', async () => {
-    await router.push('/inbounds')
+    await router.push('/services')
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
@@ -163,7 +163,7 @@ describe('router bounded polling for admins and settings routes', () => {
     expect(transport.requests).toHaveLength(0)
 
     transport.reset()
-    await router.push('/inbounds')
+    await router.push('/services')
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
@@ -373,7 +373,7 @@ describe('router bounded polling for admins and settings routes', () => {
       }
       return ok({})
     })
-    await router.push('/inbounds')
+    await router.push('/services')
     await flushPromises()
     expect(resolveLoad).toBeTruthy()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)

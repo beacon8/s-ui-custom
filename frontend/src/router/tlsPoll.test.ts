@@ -83,7 +83,7 @@ describe('/tls bounded startup and polling', () => {
     wrapper?.unmount()
     wrapper = undefined
     Data().lastLoad = 123
-    await router.push('/inbounds')
+    await router.push('/services')
     await flushPromises()
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
     await vi.advanceTimersByTimeAsync(10000)

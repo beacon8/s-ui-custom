@@ -174,7 +174,7 @@ describe('/basics bounded reads', () => {
     wrapper!.unmount()
     wrapper = undefined
     Data().lastLoad = 123
-    await router.push('/inbounds')
+    await router.push('/services')
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()

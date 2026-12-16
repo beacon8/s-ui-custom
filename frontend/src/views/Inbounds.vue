@@ -3,8 +3,6 @@
     :id="modal.id"
     v-model="modal.visible"
     :visible="modal.visible"
-    :in-tags="inTags"
-    :tls-configs="tlsConfigs"
     @close="closeModal"
     @saved="loadPage()"
   />
@@ -61,6 +59,13 @@
       </a-button>
     </template>
   </ListToolbar>
+  <a-alert v-if="writeError" type="error" show-icon :message="writeError" />
+  <a-alert
+    v-else-if="writeApply"
+    :type="configSectionApplyAlertType(writeApply)"
+    show-icon
+    :message="configSectionApplyNotice(writeApply, translate)"
+  />
   <a-alert v-if="loadError" type="error" show-icon :message="loadError">
     <template #action>
       <a-button size="small" @click="loadPage">{{ $t('ui.dbAdmin.refresh') }}</a-button>
@@ -175,6 +180,7 @@
             :title="$t('confirm')"
             :ok-text="$t('yes')"
             :cancel-text="$t('no')"
+            :disabled="deleting.has(record.id)"
             ok-type="danger"
             @confirm="delInbound(record.id)"
           >
@@ -183,6 +189,7 @@
                 type="text"
                 shape="circle"
                 danger
+                :loading="deleting.has(record.id)"
                 :aria-label="$t('actions.del')"
               >
                 <template #icon>
@@ -232,13 +239,13 @@ import Stats from '@/layouts/modals/Stats.vue'
 import Sessions from '@/layouts/modals/Sessions.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { i18n } from '@/locales'
-import { createInbound } from '@/types/inbounds'
+import { createInbound, type Inbound } from '@/types/inbounds'
 import { proxyProtocolMode } from '@/utils/proxyProtocol'
-import { tls } from '@/types/tls'
+import { configSectionApplyAlertType, configSectionApplyNotice, type ConfigSectionApply } from '@/clients/configSections'
 import RandomUtil from '@/plugins/randomUtil'
 import ListToolbar from '@/components/ListToolbar.vue'
 import InboundMembers from '@/inbounds/InboundMembers.vue'
-import { readInboundPage, type InboundListRow } from '@/inbounds/api'
+import { readInboundDetail, readInboundPage, saveInbound, type InboundListRow, type InboundSaveAction } from '@/inbounds/api'
 
 const data = Data()
 
@@ -255,14 +262,10 @@ const columns = computed(() => [
   { title: i18n.global.t('actions.operations'), key: 'actions', width: 170 },
 ])
 
-const tlsConfigs = computed((): tls[] => data.tlsConfigs)
-
-// The editor validates detours and names against the legacy global inventory.
-// Page rows are display data and must not replace any of these options.
-const inTags = computed((): string[] => [
-  ...(data.inbounds?.map(i => i.tag) ?? []),
-  ...(data.endpoints?.filter(e => e.listen_port > 0).map(e => e.tag) ?? []),
-])
+const translate = (key: string) => i18n.global.t(key)
+const writeError = ref('')
+const writeApply = ref<ConfigSectionApply>()
+const deleting = reactive(new Set<number>())
 
 const items = ref<InboundListRow[]>([])
 const total = ref(0)
@@ -449,11 +452,41 @@ const proxyProtocolHint = (item: InboundListRow) => {
   return trusted.length > 0 ? trusted.join(', ') : i18n.global.t('in.proxyProtocolEmpty')
 }
 
+async function loadForWrite(id: number) {
+  writeError.value = ''
+  writeApply.value = undefined
+  const msg = await readInboundDetail(id)
+  if (!alive) return
+  const row = msg.success && Array.isArray(msg.obj?.inbounds) ? msg.obj.inbounds.find(inbound => inbound.id === id) : undefined
+  if (!row) writeError.value = msg.msg || translate('failed')
+  return row
+}
+
+async function persistInbound(action: InboundSaveAction, payload: Inbound | string) {
+  writeError.value = ''
+  writeApply.value = undefined
+  const msg = await saveInbound(action, payload)
+  if (!alive) return false
+  const apply = msg.obj?.apply
+  if (!msg.success || msg.obj?.saved !== true || !apply || !['applied', 'pending', 'failed', 'notRequired'].includes(apply.state)) {
+    writeError.value = msg.msg || translate('failed')
+    return false
+  }
+  writeApply.value = apply
+  return true
+}
+
 const delInbound = async (id: number) => {
   const tag = items.value.find(item => item.id === id)?.tag
-  if (!tag || !await data.save('inbounds', 'del', tag)) return
-  if (memberInbound.value?.id === id) memberInbound.value = null
-  await loadPage()
+  if (!tag || deleting.has(id)) return
+  deleting.add(id)
+  try {
+    if (!await persistInbound('del', tag)) return
+    if (memberInbound.value?.id === id) memberInbound.value = null
+    await loadPage()
+  } finally {
+    deleting.delete(id)
+  }
 }
 
 const toggling = ref<Record<number, boolean>>({})
@@ -463,9 +496,8 @@ const toggleEnable = async (item: InboundListRow, enable: boolean) => {
   if (item.enable === enable || toggling.value[id]) return
   toggling.value[id] = true
   try {
-    const full = (await data.loadInbounds([id])).find(inbound => inbound.id === id)
-    if (!alive || !full) return
-    if (await data.save('inbounds', 'edit', { ...full, enable })) await loadPage()
+    const full = await loadForWrite(id)
+    if (full && await persistInbound('edit', { ...full, enable })) await loadPage()
   } finally {
     delete toggling.value[id]
   }
@@ -477,18 +509,15 @@ const clone = async (id: number) => {
   if (cloneLoading.value) return
   cloneLoading.value = true
   try {
-    const inbound = (await data.loadInbounds([id])).find(inbound => inbound.id === id)
-    if (!alive || !inbound) return
-    const tags = new Set(data.inbounds?.map(item => item.tag))
-    let tag = `${inbound.type}-${RandomUtil.randomSeq(3)}`
-    while (tags.has(tag)) tag += '-copy'
+    const inbound = await loadForWrite(id)
+    if (!inbound) return
     const copy = createInbound(inbound.type, {
       ...inbound,
       id: 0,
-      tag,
+      tag: `${inbound.type}-${RandomUtil.randomSeq(8)}`,
       listen_port: RandomUtil.randomIntRange(10000, 60000),
     })
-    if (await data.save('inbounds', 'new', copy)) await loadPage()
+    if (await persistInbound('new', copy)) await loadPage()
   } finally {
     cloneLoading.value = false
   }

@@ -124,7 +124,7 @@ describe('router home bounded polling and login redirect', () => {
     expect(transport.requests).toHaveLength(0)
 
     transport.reset()
-    await router.push('/inbounds')
+    await router.push('/services')
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
@@ -143,7 +143,7 @@ describe('router home bounded polling and login redirect', () => {
     expect(transport.find('GET', 'api/onlineSummary')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')).toHaveLength(2)
     transport.reset()
-    await router.push('/inbounds')
+    await router.push('/services')
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()

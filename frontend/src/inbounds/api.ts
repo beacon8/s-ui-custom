@@ -1,5 +1,6 @@
 import HttpUtils from '@/plugins/httputil'
-import type { ProxyProtocol } from '@/types/inbounds'
+import type { ConfigSectionApply } from '@/clients/configSections'
+import type { Inbound, ProxyProtocol } from '@/types/inbounds'
 
 export interface InboundListRow {
   id: number
@@ -48,4 +49,19 @@ export function readInboundPage(query: InboundPageQuery, signal: AbortSignal) {
 
 export function readInboundMembers(inboundId: number, page: number, limit: number, signal: AbortSignal) {
   return HttpUtils.get<InboundMembersResponse>(`api/inbounds/${inboundId}/clients`, { page, limit }, { signal })
+}
+
+export function readInboundDetail(id: number) {
+  return HttpUtils.get<{ inbounds: Inbound[] }>('api/inbounds', { id: String(id) })
+}
+
+export type InboundSaveAction = 'new' | 'edit' | 'del'
+
+export function saveInbound(action: InboundSaveAction, data: Inbound | string) {
+  return HttpUtils.post<{ saved: true; apply: ConfigSectionApply }>('api/save', {
+    object: 'inbounds',
+    action,
+    data: JSON.stringify(data),
+    response: 'inboundSaved',
+  }, undefined, true)
 }
