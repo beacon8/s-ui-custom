@@ -17,6 +17,7 @@
     v-model="sessions.visible"
     :visible="sessions.visible"
     resource="endpoint"
+    tag-pagination
     :tag="sessions.tag"
     @close="closeSessions"
   />

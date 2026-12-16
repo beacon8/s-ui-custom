@@ -28,6 +28,7 @@
     v-model="sessions.visible"
     :visible="sessions.visible"
     resource="outbound"
+    tag-pagination
     :tag="sessions.tag"
     @close="closeSessions"
   />

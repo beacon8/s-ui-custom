@@ -46,6 +46,11 @@
     </template>
 
     <div style="max-height: 65vh; overflow-y: auto;">
+      <a-flex v-if="isTagPageMode && tagSort" align="center" wrap="wrap" gap="small" style="margin-bottom: 8px;">
+        <span v-if="tagSampledAt !== null">{{ $t('sessions.snapshotAt', { time: formattedTagSample }) }}</span>
+        <a-button size="small" :disabled="loading" @click="loadData">{{ $t('sessions.resample') }}</a-button>
+        <a-button size="small" @click="changeTagSort(undefined)">{{ $t('sessions.liveOrder') }}</a-button>
+      </a-flex>
       <a-alert
         v-if="closeNotice !== ''"
         :message="closeNoticeMessage"
@@ -55,10 +60,14 @@
       />
       <a-alert
         v-if="stableUnavailable"
-        :message="$t('client.runtimeUnavailable')"
+        :message="tagFailureMessage"
         type="error"
         show-icon
-      />
+      >
+        <template v-if="isTagPageMode && !tagSort" #action>
+          <a-button size="small" @click="loadData">{{ $t('actions.update') }}</a-button>
+        </template>
+      </a-alert>
       <a-alert
         v-else-if="showEmpty"
         :message="$t('sessions.empty')"
@@ -74,6 +83,7 @@
         size="small"
         row-key="id"
         :scroll="{ x: 'max-content' }"
+        @change="onTableChange"
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'user'">
@@ -115,7 +125,13 @@
           </template>
           <template v-else-if="column.key === 'outbound'">
             <a-tooltip
-              v-if="record.rule"
+              v-if="isTagPageMode && resource !== 'outbound' && record.ruleMatched === true"
+              :title="$t('sessions.ruleMatched')"
+            >
+              <span class="session-truncate session-tag">{{ record.outbound }}</span>
+            </a-tooltip>
+            <a-tooltip
+              v-else-if="!isTagPageMode && record.rule"
               :title="$t('objects.rule') + ': ' + record.rule"
             >
               <span class="session-truncate session-tag">{{ record.outbound }}</span>
@@ -176,7 +192,7 @@
         v-if="stablePaginationVisible"
         class="session-pagination"
       >
-        <span>{{ $t('client.totalItems', { total: stableTotal }) }}</span>
+        <span>{{ $t('client.totalItems', { total: stableTotal }) }}<template v-if="isTagPageMode"> · {{ tagOrderLabel }}</template></span>
         <a-space>
           <a-button
             size="small"
@@ -196,7 +212,7 @@
       </div>
     </div>
 
-    <template v-if="resource == 'user'">
+    <template v-if="resource == 'user' && !isTagPageMode">
       <a-divider style="margin: 12px 0;" />
       <a-flex
         justify="start"
@@ -238,7 +254,7 @@
 
 <script lang="ts" setup>
 import HttpUtils from '@/plugins/httputil'
-import clientApi, { isCanonicalSessionId, isClientSessionRef } from '@/clients/api'
+import clientApi, { clientError, isCanonicalSessionId, isClientSessionRef } from '@/clients/api'
 import { HumanReadable } from '@/plugins/utils'
 import { i18n } from '@/locales'
 import { push } from 'notivue'
@@ -252,7 +268,10 @@ interface Session extends ClientSessionInfo {
   createdAt: number
   up: number
   down: number
+  ruleMatched?: boolean
 }
+
+type TagSort = 'usageAsc' | 'usageDesc'
 
 const SESSION_PAGE_LIMIT = 50
 const OPTIONAL_STRING_FIELDS = [
@@ -266,10 +285,19 @@ const props = defineProps<{
   // Present only for the client list's stable-ID session mode. Old entries
   // (inbound/outbound/endpoint or callers without clientId) stay legacy.
   clientId?: number | null
+  tagPagination?: boolean
 }>()
 defineEmits(['close'])
 
 const isStableMode = computed(() => props.clientId !== undefined)
+const isTagPageMode = computed(() => props.tagPagination === true && !isStableMode.value)
+const isPagedMode = computed(() => isStableMode.value || isTagPageMode.value)
+const tagSort = ref<TagSort>()
+const tagSampledAt = ref<number | null>(null)
+const tagSortFailure = ref<'' | 'SORT_LIMIT' | 'SORT_BUSY'>('')
+const tagOrderLabel = computed(() => i18n.global.t(tagSort.value === 'usageAsc'
+  ? 'sessions.usageAscending' : tagSort.value === 'usageDesc' ? 'sessions.usageDescending' : 'sessions.registrationOrder'))
+const formattedTagSample = computed(() => tagSampledAt.value === null ? '' : new Date(tagSampledAt.value).toLocaleString(document.documentElement.lang || undefined))
 const stableClientId = computed((): number | null => {
   const id = props.clientId
   return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : null
@@ -284,35 +312,63 @@ let closeRequestSerial = 0
 const autoRefresh = ref(localStorage.getItem('sessionsAutoRefresh') === 'true')
 let intervalId: ReturnType<typeof setInterval> | 0 = 0
 
-// Stable-ID mode state. Only the current page is kept; cursor strings form a
-// small history stack for previous/next, never a full all-pages cache.
+// The cursor stack and page state are shared by both bounded read modes.
 type StableState = 'idle' | 'loading' | 'ready' | 'unavailable'
 const stableState = ref<StableState>('idle')
 const stableTotal = ref(0)
 const stableNextCursor = ref('')
 const stablePageCursors = ref<Array<string | undefined>>([undefined])
 const stablePageNumber = computed(() => stablePageCursors.value.length)
-const stableUnavailable = computed(() => isStableMode.value && stableState.value === 'unavailable')
-const stablePaginationVisible = computed(() => isStableMode.value && stableState.value === 'ready')
+const stableUnavailable = computed(() => isPagedMode.value && stableState.value === 'unavailable')
+const stablePaginationVisible = computed(() => isPagedMode.value && stableState.value === 'ready')
+const tagCursorInvalid = ref(false)
+const tagFailureMessage = computed(() => i18n.global.t(tagSortFailure.value === 'SORT_LIMIT' ? 'sessions.sortLimit'
+  : tagSortFailure.value === 'SORT_BUSY' ? 'sessions.sortBusy'
+    : tagCursorInvalid.value ? 'client.runtimeSnapshotStale' : 'client.runtimeUnavailable'))
 const showEmpty = computed(() => {
-  if (isStableMode.value) return stableState.value === 'ready' && sessions.value.length === 0
+  if (isPagedMode.value) return stableState.value === 'ready' && sessions.value.length === 0
   return !loading.value && sessions.value.length === 0
 })
 const tablePagination = computed(() => {
-  if (isStableMode.value) return false as const
+  if (isPagedMode.value) return false as const
   return sessions.value.length > 10 ? { pageSize: 10, showSizeChanger: false } : false as const
 })
 
-interface StableIntent {
-  clientId: number
+type TagTarget = { resource: 'inbound' | 'outbound' | 'endpoint'; tag: string }
+type PageTarget = { clientId: number } | TagTarget
+interface PageIntent {
+  target: PageTarget
   cursor?: string
+  sort?: TagSort
+  sampledAt?: number
   pageCursors: Array<string | undefined>
+}
+
+type TagSessionsPage = Omit<ClientSessionsPage, 'clientId' | 'items'> & { items: Session[] }
+// The first sorted page has no continuation cursor of its own. Keep it so
+// Previous from page two can return without starting another sample.
+let tagFirstSortedPage: TagSessionsPage | undefined
+
+const pageTarget = computed<PageTarget | null>(() => {
+  if (isStableMode.value) return stableClientId.value === null ? null : { clientId: stableClientId.value }
+  const { resource, tag } = props
+  if (!isTagPageMode.value || tag === '' || (resource !== 'inbound' && resource !== 'outbound' && resource !== 'endpoint')) return null
+  return { resource, tag }
+})
+
+const ownsPage = (target: PageTarget) => {
+  const current = pageTarget.value
+  if (!current) return false
+  if ('clientId' in target) return 'clientId' in current && target.clientId === current.clientId
+  return 'resource' in current && target.resource === current.resource && target.tag === current.tag
 }
 
 let stableUnmounted = false
 let stableGeneration = 0
 let stableInFlight = false
-let stablePending: StableIntent | null = null
+let stablePending: PageIntent | null = null
+let activePageIntent: PageIntent | null = null
+let tagPaused = false
 let stableRequestToken = 0
 
 const stableDocumentHidden = (): boolean =>
@@ -320,6 +376,45 @@ const stableDocumentHidden = (): boolean =>
 
 const isPositiveSafeInteger = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+
+const hasSessionDisplayFields = (item: Record<string, unknown>): item is Record<string, unknown> & { id: string } =>
+  typeof item.id === 'string' && /^[0-9]+$/.test(item.id)
+  && typeof item.destination === 'string'
+  && typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
+  && typeof item.up === 'number' && Number.isFinite(item.up) && item.up >= 0
+  && typeof item.down === 'number' && Number.isFinite(item.down) && item.down >= 0
+  && OPTIONAL_STRING_FIELDS.every(field => item[field] === undefined || typeof item[field] === 'string')
+
+const TAG_SESSION_FIELDS = new Set<string>([
+  ...OPTIONAL_STRING_FIELDS.filter(field => field !== 'rule'), 'id', 'destination', 'createdAt', 'up', 'down', 'tagSide', 'ruleMatched',
+])
+
+const isValidTagSessionsPage = (page: unknown, target: TagTarget, intent: PageIntent): page is TagSessionsPage => {
+  if (!page || typeof page !== 'object' || Array.isArray(page) || Object.keys(page).length !== 4) return false
+  const { items, total, nextCursor, sampledAt } = page as Record<string, unknown>
+  if (!Array.isArray(items) || items.length > SESSION_PAGE_LIMIT) return false
+  if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < items.length) return false
+  if (typeof nextCursor !== 'string' || (items.length === 0 && nextCursor !== '')) return false
+  if (typeof sampledAt !== 'number' || !Number.isSafeInteger(sampledAt) || sampledAt < 0 || sampledAt > 8_640_000_000_000_000) return false
+  if (intent.sort && intent.cursor !== undefined && sampledAt !== intent.sampledAt) return false
+  const seen = new Set<string>()
+  let previous: bigint | undefined
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item) || !hasSessionDisplayFields(item)) return false
+    if (!isCanonicalSessionId(item.id) || Object.keys(item).some(key => !TAG_SESSION_FIELDS.has(key))) return false
+    if (typeof item.ruleMatched !== 'boolean' || seen.has(item.id)) return false
+    const side = item.tagSide
+    if (side !== 'inbound' && side !== 'outbound' && side !== 'both') return false
+    if (target.resource !== 'endpoint' && side !== 'both' && side !== target.resource) return false
+    seen.add(item.id)
+    if (!intent.sort) {
+      const id = BigInt(item.id)
+      if (previous !== undefined && id >= previous) return false
+      previous = id
+    }
+  }
+  return true
+}
 
 // Strict response validation: exact requested clientId on the envelope and on
 // every item, decimal string session IDs preserved as strings (no Number()
@@ -338,16 +433,9 @@ const isValidStableSessionsPage = (page: unknown, expectedClientId: number): pag
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
     const item = raw as Record<string, unknown>
     if (!isPositiveSafeInteger(item.clientId) || item.clientId !== expectedClientId) return false
-    if (typeof item.id !== 'string' || !/^[0-9]+$/.test(item.id)) return false
+    if (!hasSessionDisplayFields(item)) return false
     if (seenIds.has(item.id)) return false
     seenIds.add(item.id)
-    if (typeof item.destination !== 'string') return false
-    if (typeof item.createdAt !== 'number' || !Number.isFinite(item.createdAt)) return false
-    if (typeof item.up !== 'number' || !Number.isFinite(item.up) || item.up < 0) return false
-    if (typeof item.down !== 'number' || !Number.isFinite(item.down) || item.down < 0) return false
-    for (const field of OPTIONAL_STRING_FIELDS) {
-      if (Object.hasOwn(item, field) && item[field] !== undefined && typeof item[field] !== 'string') return false
-    }
   }
   return true
 }
@@ -364,9 +452,12 @@ const headers = computed(() => {
       dataIndex: 'up',
       key: 'up',
       width: 90,
-      ...(isStableMode.value
-        ? {}
-        : { sorter: (a: Session, b: Session) => (a.up + a.down) - (b.up + b.down) }),
+      ...(isTagPageMode.value ? {
+        sorter: true,
+        sortOrder: tagSort.value === 'usageAsc' ? 'ascend' : tagSort.value === 'usageDesc' ? 'descend' : null,
+        sortDirections: ['ascend', 'descend', 'ascend'],
+        showSorterTooltip: false,
+      } : isPagedMode.value ? {} : { sorter: (a: Session, b: Session) => (a.up + a.down) - (b.up + b.down) }),
     },
   ]
   const inbound = { title: i18n.global.t('objects.inbound'), dataIndex: 'inbound', key: 'inbound' }
@@ -444,7 +535,7 @@ let legacyPaused = false
 
 const legacyDocumentHidden = () =>
   typeof document !== 'undefined' && (document.hidden || stableDocumentHidden())
-const canLoadLegacy = () => props.visible && !isStableMode.value && !stableUnmounted && !legacyDocumentHidden()
+const canLoadLegacy = () => props.visible && !isPagedMode.value && !stableUnmounted && !legacyDocumentHidden()
 const ownsLegacyContext = (generation: number, resource: string, tag: string) =>
   canLoadLegacy() && generation === legacyGeneration && resource === props.resource && tag === props.tag
 
@@ -473,7 +564,11 @@ const requestLegacyLoad = () => {
   }
 }
 
-const failStable = () => {
+const failStable = (invalidCursor = false, sortFailure: typeof tagSortFailure.value = '') => {
+  tagCursorInvalid.value = invalidCursor
+  tagSortFailure.value = sortFailure
+  tagFirstSortedPage = undefined
+  tagSampledAt.value = null
   resetCloseState()
   sessions.value = []
   stableTotal.value = 0
@@ -485,63 +580,84 @@ const failStable = () => {
   stopAutoRefresh()
 }
 
-const applyStablePage = (intent: StableIntent, page: ClientSessionsPage) => {
-  sessions.value = page.items.map(item => ({
-    ...item,
-    sessionRef: isClientSessionRef(item.sessionRef) ? item.sessionRef : undefined,
-  })) as Session[]
+const applyStablePage = (intent: PageIntent, page: TagSessionsPage) => {
+  sessions.value = page.items
+  tagCursorInvalid.value = false
+  tagSortFailure.value = ''
+  if (intent.sort && intent.cursor === undefined) tagFirstSortedPage = page
+  tagSampledAt.value = intent.sort ? page.sampledAt : null
   closeNotice.value = ''
   stableTotal.value = page.total
   stableNextCursor.value = page.nextCursor
   stablePageCursors.value = intent.pageCursors
   stableState.value = 'ready'
   loading.value = false
-  if (autoRefresh.value && props.visible && !stableUnmounted && !stableDocumentHidden()) startAutoRefresh()
+  if (isTagPageMode.value && (tagSort.value || stablePageNumber.value > 1)) stopAutoRefresh()
+  else if (autoRefresh.value && props.visible && !stableUnmounted && !pagedDocumentHidden()) startAutoRefresh()
 }
 
-const isCurrentStableRequest = (token: number, generation: number, clientId: number): boolean =>
+const pagedDocumentHidden = () => isTagPageMode.value ? legacyDocumentHidden() : stableDocumentHidden()
+
+const isCurrentStableRequest = (token: number, generation: number, intent: PageIntent): boolean =>
   !stableUnmounted
   && props.visible
-  && isStableMode.value
-  && !stableDocumentHidden()
+  && !pagedDocumentHidden()
   && token === stableRequestToken
   && generation === stableGeneration
-  && stableClientId.value === clientId
+  && ownsPage(intent.target)
+  && ('clientId' in intent.target || intent.sort === tagSort.value)
 
 const pumpStable = async (): Promise<void> => {
   if (stableInFlight || !stablePending) return
-  if (stableUnmounted || !props.visible || !isStableMode.value) return
+  if (stableUnmounted || !props.visible || !isPagedMode.value || (isTagPageMode.value && pagedDocumentHidden())) return
   const intent = stablePending
   stablePending = null
-  const clientId = stableClientId.value
-  if (clientId === null || intent.clientId !== clientId) {
+  const { target } = intent
+  if (!ownsPage(target)) {
     finishStaleLoading()
     return
   }
   stableInFlight = true
+  activePageIntent = intent
   const generation = stableGeneration
   const token = ++stableRequestToken
   loading.value = true
   stableState.value = 'loading'
+  const params = { limit: SESSION_PAGE_LIMIT, ...(intent.cursor !== undefined ? { cursor: intent.cursor } : {}) }
   try {
-    const msg = await clientApi.clientSessions(intent.clientId, {
-      limit: SESSION_PAGE_LIMIT,
-      ...(intent.cursor !== undefined ? { cursor: intent.cursor } : {}),
-    })
-    if (!isCurrentStableRequest(token, generation, intent.clientId)) return
-    if (!msg.success || !isValidStableSessionsPage(msg.obj, intent.clientId)) {
-      failStable()
-      return
+    if ('clientId' in target) {
+      const msg = await clientApi.clientSessions(target.clientId, params)
+      if (!isCurrentStableRequest(token, generation, intent)) return
+      if (!msg.success || !isValidStableSessionsPage(msg.obj, target.clientId)) {
+        failStable()
+        return
+      }
+      applyStablePage(intent, {
+        ...msg.obj,
+        items: msg.obj.items.map(item => ({ ...item, sessionRef: isClientSessionRef(item.sessionRef) ? item.sessionRef : undefined })),
+      })
+    } else {
+      const msg = await HttpUtils.get<unknown>('api/sessions/page', {
+        view: 'tag', ...target, ...params, ...(intent.sort ? { sort: intent.sort } : {}),
+      })
+      if (!isCurrentStableRequest(token, generation, intent)) return
+      if (!msg.success || !isValidTagSessionsPage(msg.obj, target, intent)) {
+        const code = clientError(msg).code
+        const sortFailure = intent.sort && (code === 'SORT_LIMIT' || code === 'SORT_BUSY') ? code : ''
+        failStable(code === 'INVALID_CURSOR', sortFailure)
+        return
+      }
+      applyStablePage(intent, msg.obj)
     }
-    applyStablePage(intent, msg.obj)
   } catch {
-    if (!isCurrentStableRequest(token, generation, intent.clientId)) return
+    if (!isCurrentStableRequest(token, generation, intent)) return
     failStable()
   } finally {
     stableInFlight = false
-    if (stablePending && props.visible && isStableMode.value && !stableUnmounted && !stableDocumentHidden()) {
+    activePageIntent = null
+    if (stablePending && props.visible && isPagedMode.value && !stableUnmounted && !pagedDocumentHidden()) {
       void pumpStable()
-    } else if (token === stableRequestToken) {
+    } else if (token === stableRequestToken && isPagedMode.value && !isTagPageMode.value) {
       loading.value = false
       if (isStableMode.value && stableState.value === 'loading') {
         if (stableUnmounted || !props.visible) stableState.value = 'idle'
@@ -555,7 +671,7 @@ const pumpStable = async (): Promise<void> => {
 }
 function finishStaleLoading(): void {
   loading.value = false
-  if (isStableMode.value && stableState.value === 'loading') {
+  if (isPagedMode.value && stableState.value === 'loading') {
     stableState.value = stableUnmounted || !props.visible ? 'idle' : 'unavailable'
   }
 }
@@ -564,15 +680,9 @@ const requestStableFirstPage = (clearNow: boolean): void => {
   if (!props.visible || stableUnmounted) return
   stableGeneration++
   stablePending = null
-  const clientId = stableClientId.value
-  if (clientId === null) {
-    sessions.value = []
-    stableTotal.value = 0
-    stableNextCursor.value = ''
-    stablePageCursors.value = [undefined]
-    stableState.value = 'unavailable'
-    loading.value = false
-    stopAutoRefresh()
+  const target = pageTarget.value
+  if (target === null) {
+    failStable()
     return
   }
   if (clearNow) {
@@ -581,23 +691,47 @@ const requestStableFirstPage = (clearNow: boolean): void => {
     stableNextCursor.value = ''
     stablePageCursors.value = [undefined]
   }
+  tagCursorInvalid.value = false
+  tagSortFailure.value = ''
+  tagFirstSortedPage = undefined
+  tagSampledAt.value = null
   loading.value = true
   stableState.value = 'loading'
-  stablePending = { clientId, cursor: undefined, pageCursors: [undefined] }
+  stablePending = { target, pageCursors: [undefined], ...tagSortIntent(target) }
   void pumpStable()
 }
 
+const tagSortIntent = (target: PageTarget, cursor?: string): Pick<PageIntent, 'sort' | 'sampledAt'> => {
+  if ('clientId' in target || !tagSort.value) return {}
+  return { sort: tagSort.value, ...(cursor !== undefined && tagSampledAt.value !== null ? { sampledAt: tagSampledAt.value } : {}) }
+}
+
+const changeTagSort = (sort: TagSort | undefined) => {
+  if (!isTagPageMode.value || tagSort.value === sort) return
+  tagSort.value = sort
+  stopAutoRefresh()
+  requestStableFirstPage(true)
+}
+
+type TableSort = { columnKey?: string | number; order?: 'ascend' | 'descend' | null }
+const onTableChange = (_pagination: unknown, _filters: unknown, sorter: TableSort | TableSort[]) => {
+  if (!isTagPageMode.value || Array.isArray(sorter) || sorter.columnKey !== 'up') return
+  if (sorter.order === 'ascend') changeTagSort('usageAsc')
+  if (sorter.order === 'descend') changeTagSort('usageDesc')
+}
+
 const loadNextStable = (): void => {
-  if (!isStableMode.value || stableUnmounted || stableInFlight || loading.value || closingSessionId.value !== null) return
+  if (!isPagedMode.value || stableUnmounted || stableInFlight || loading.value || closingSessionId.value !== null) return
   if (stableState.value !== 'ready' || stableNextCursor.value === '') return
-  const clientId = stableClientId.value
-  if (clientId === null) return
+  const target = pageTarget.value
+  if (!target) return
   const cursor = stableNextCursor.value
   stableGeneration++
   stablePending = {
-    clientId,
+    target,
     cursor,
     pageCursors: [...stablePageCursors.value, cursor],
+    ...tagSortIntent(target, cursor),
   }
   loading.value = true
   stableState.value = 'loading'
@@ -605,26 +739,35 @@ const loadNextStable = (): void => {
 }
 
 const loadPreviousStable = (): void => {
-  if (!isStableMode.value || stableUnmounted || stableInFlight || loading.value || closingSessionId.value !== null) return
+  if (!isPagedMode.value || stableUnmounted || stableInFlight || loading.value || closingSessionId.value !== null) return
   if (stableState.value !== 'ready' || stablePageCursors.value.length <= 1) return
-  const clientId = stableClientId.value
-  if (clientId === null) return
+  const target = pageTarget.value
+  if (!target) return
   const targetCursors = stablePageCursors.value.slice(0, -1)
   const cursor = targetCursors[targetCursors.length - 1]
   stableGeneration++
-  stablePending = {
-    clientId,
-    ...(cursor !== undefined ? { cursor } : {}),
-    pageCursors: targetCursors,
+  const intent = { target, cursor, pageCursors: targetCursors, ...tagSortIntent(target, cursor) }
+  if (intent.sort && cursor === undefined && tagFirstSortedPage) {
+    applyStablePage(intent, tagFirstSortedPage)
+    return
   }
+  stablePending = intent
   loading.value = true
   stableState.value = 'loading'
   void pumpStable()
 }
 
 const loadData = async () => {
-  if (isStableMode.value) {
-    if (closingSessionId.value !== null) return
+  if (isPagedMode.value) {
+    if (closingSessionId.value !== null || (isTagPageMode.value && (loading.value || pagedDocumentHidden()))) return
+    const target = pageTarget.value
+    if (isTagPageMode.value && !tagSort.value && target && stableState.value === 'ready' && stablePageNumber.value > 1) {
+      const pageCursors = stablePageCursors.value
+      stableGeneration++
+      stablePending = { target, pageCursors, cursor: pageCursors.at(-1) }
+      void pumpStable()
+      return
+    }
     requestStableFirstPage(false)
     return
   }
@@ -710,11 +853,11 @@ const duration = (createdAt: number) => {
 
 const autoRefreshTick = () => {
   if (!props.visible || stableUnmounted) return
-  if (!isStableMode.value) {
+  if (!isPagedMode.value) {
     void legacyLoadData()
     return
   }
-  if (stableDocumentHidden() || stableState.value !== 'ready') return
+  if (pagedDocumentHidden() || stableState.value !== 'ready' || (isTagPageMode.value && tagSort.value)) return
   // Deep pages are never auto-refreshed by cursor (no drift/jump back to page 1).
   if (stablePageCursors.value.length !== 1) return
   if (stableInFlight || loading.value || closingSessionId.value !== null || closeNotice.value !== '') return
@@ -732,6 +875,10 @@ const stopAutoRefresh = () => {
 }
 
 const openStable = () => {
+  tagSort.value = undefined
+  tagPaused = isTagPageMode.value && pagedDocumentHidden()
+  tagCursorInvalid.value = false
+  closing.value = false
   resetCloseState()
   stableGeneration++
   stablePending = null
@@ -743,10 +890,14 @@ const openStable = () => {
   stableState.value = 'idle'
   loading.value = false
   requestStableFirstPage(true)
-  if (autoRefresh.value) startAutoRefresh()
+  if (autoRefresh.value && !tagPaused) startAutoRefresh()
 }
 
 const closeStable = () => {
+  tagCursorInvalid.value = false
+  tagSortFailure.value = ''
+  tagFirstSortedPage = undefined
+  tagSampledAt.value = null
   resetCloseState()
   stableGeneration++
   stablePending = null
@@ -795,6 +946,26 @@ const onLegacyVisibilityChange = () => {
 
 const onDocumentVisibilityChange = () => {
   if (stableUnmounted) return
+  if (isTagPageMode.value) {
+    if (!props.visible) return
+    const hidden = pagedDocumentHidden()
+    if (tagPaused === hidden) return
+    tagPaused = hidden
+    if (hidden) {
+      stopAutoRefresh()
+      ++stableGeneration
+      if (stableState.value === 'loading' && !stablePending && activePageIntent && ownsPage(activePageIntent.target)) {
+        stablePending = activePageIntent
+      }
+      loading.value = false
+    } else if (stablePending) {
+      loading.value = true
+      void pumpStable()
+    } else if (autoRefresh.value && !tagSort.value && stableState.value === 'ready' && stablePageNumber.value === 1) {
+      startAutoRefresh()
+    }
+    return
+  }
   if (!isStableMode.value) {
     onLegacyVisibilityChange()
     return
@@ -811,25 +982,36 @@ const onDocumentVisibilityChange = () => {
   }
 }
 
-watch([() => props.visible, () => props.clientId, () => props.resource, () => props.tag], ([visible, clientId, resource, tag], [prevVisible, prevClientId, prevResource, prevTag]) => {
-  if (isStableMode.value) {
-    if (visible && (!prevVisible || clientId !== prevClientId)) openStable()
-    else if (!visible && prevVisible) closeStable()
-    return
-  }
-  if (visible && (!prevVisible || prevClientId !== undefined || resource !== prevResource || tag !== prevTag)) openLegacy()
-  else if (!visible && prevVisible) closeLegacy()
-})
+watch([() => props.visible, () => props.clientId, () => props.resource, () => props.tag, () => props.tagPagination],
+  ([visible, clientId, resource, tag], [prevVisible, prevClientId, prevResource, prevTag, prevTagPagination]) => {
+    if (isStableMode.value) {
+      if (visible && (!prevVisible || clientId !== prevClientId)) openStable()
+      else if (!visible && prevVisible) closeStable()
+      return
+    }
+    const changed = resource !== prevResource || tag !== prevTag || prevClientId !== undefined
+    if (isTagPageMode.value) {
+      if (visible && (!prevVisible || changed || !prevTagPagination)) openStable()
+      else if (!visible && prevVisible) closeStable()
+      return
+    }
+    if (visible && (!prevVisible || changed || prevTagPagination)) openLegacy()
+    else if (!visible && prevVisible) closeLegacy()
+  },
+)
 
 watch(autoRefresh, (v) => {
   localStorage.setItem('sessionsAutoRefresh', v ? 'true' : 'false')
-  if (v && props.visible && (isStableMode.value || !legacyDocumentHidden())) startAutoRefresh()
+  const canPollTag = !isTagPageMode.value || (!tagSort.value && stableState.value === 'ready' && stablePageNumber.value === 1)
+  if (v && props.visible && canPollTag && (isStableMode.value || !legacyDocumentHidden())) startAutoRefresh()
   else stopAutoRefresh()
 })
 
 onMounted(() => {
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onDocumentVisibilityChange)
-  if (props.visible && !isStableMode.value) openLegacy()
+  if (!props.visible || isStableMode.value) return
+  if (isTagPageMode.value) openStable()
+  else openLegacy()
 })
 
 onBeforeUnmount(() => {
