@@ -489,7 +489,6 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	var err error
 	var objs []string = []string{obj}
 	var restartForClients bool
-	var routeRefreshAdded bool
 
 	plan := newCoreApplyPlan()
 	db := database.GetDB()
@@ -555,7 +554,6 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 					// Let the caller refresh the outbound list and route config
 					// in the same response instead of showing stale data.
 					objs = append(objs, "outbounds", "config")
-					routeRefreshAdded = true
 				}
 			}
 		} else {
@@ -673,16 +671,12 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 				return nil, bindErr
 			}
 			routeChanged = renamedBound
-			if renamedBound && !routeRefreshAdded {
+			if renamedBound {
 				// Managed auth_user rules are derived from the client name;
 				// callers should refresh the same outbound/route views as a
 				// managed delete that changes routing.
 				objs = append(objs, "outbounds", "config")
-				routeRefreshAdded = true
 			}
-		}
-		if restartForClients {
-			plan.req.ReloadConfig = true
 		}
 		if routeChanged {
 			plan.req.ReloadConfig = true
