@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math"
 	"testing"
 
 	"github.com/alireza0/s-ui/core/identity"
@@ -116,5 +117,100 @@ func TestClientRuntimeUnmanagedSameNameAmbiguityAndCycle(t *testing.T) {
 	afterAckSnap := tracker.ClientRuntimeSummarySnapshot([]uint64{42, 99}, "alice", "bob")
 	if afterAckSnap.Clients[0].Ambiguous || afterAckSnap.Clients[1].Ambiguous {
 		t.Fatalf("acknowledged batch ambiguity id42=%v id99=%v, want false/false", afterAckSnap.Clients[0].Ambiguous, afterAckSnap.Clients[1].Ambiguous)
+	}
+}
+
+func TestClientRuntimeUnmanagedOverflowAndAckPerSource(t *testing.T) {
+	install := func(tracker *SessionTracker, name string, unmanagedUp, unmanagedDown, legacyUp, legacyDown int64) (Counter, Counter) {
+		tracker.access.Lock()
+		defer tracker.access.Unlock()
+		unmanaged := tracker.loadOrCreateCounter(tracker.unmanaged, name)
+		legacy := tracker.loadOrCreateCounter(tracker.users, name)
+		unmanaged.read.Store(unmanagedUp)
+		unmanaged.write.Store(unmanagedDown)
+		legacy.read.Store(legacyUp)
+		legacy.write.Store(legacyDown)
+		return unmanaged, legacy
+	}
+
+	// Legacy first period compares each source direction against zero; the sum
+	// of two individually valid MaxInt64 buckets must not overflow false.
+	legacyTracker := NewSessionTracker()
+	install(legacyTracker, "alice", math.MaxInt64, 0, math.MaxInt64, 0)
+	pre := legacyTracker.ClientRuntimeSummarySnapshot([]uint64{42}, "alice")
+	if !pre.Clients[0].Ambiguous {
+		t.Fatal("legacy pre-cycle overflow lost ambiguity")
+	}
+	// Only one direction in one source pending is still ambiguous.
+	install(legacyTracker, "alice", math.MaxInt64, 0, math.MaxInt64, 1)
+	pre = legacyTracker.ClientRuntimeSummarySnapshot([]uint64{42}, "alice")
+	if !pre.Clients[0].Ambiguous {
+		t.Fatal("legacy pre-cycle down-only pending lost ambiguity")
+	}
+
+	// Batch mode compares each source independently against its own ACK
+	// watermark. Start with a real empty batch/ack to enter batch mode cleanly.
+	tracker := NewSessionTracker()
+	first := tracker.ReadTrafficBatch()
+	if !tracker.AckTrafficBatch(first.ID) {
+		t.Fatal("ack empty batch failed")
+	}
+	install(tracker, "alice", math.MaxInt64, 0, math.MaxInt64, 0)
+	overflow := tracker.ClientRuntimeSummarySnapshot([]uint64{42}, "alice")
+	if !overflow.Clients[0].Ambiguous {
+		t.Fatal("batch overflow lost ambiguity for pending MaxInt64 buckets")
+	}
+	// A real batch/ACK equalizes both sources at MaxInt64; no overflow-driven
+	// false pending when each source is fully acknowledged.
+	overflowBatch := tracker.ReadTrafficBatch()
+	if !tracker.AckTrafficBatch(overflowBatch.ID) {
+		t.Fatal("ack overflow batch failed")
+	}
+	ackedOverflow := tracker.ClientRuntimeSummarySnapshot([]uint64{42}, "alice")
+	if ackedOverflow.Clients[0].Ambiguous {
+		t.Fatal("acknowledged MaxInt64 sources falsely remained ambiguous")
+	}
+
+	// ACK then new traffic per source/direction is bounded and exact.
+	unmanagedBob, legacyBob := install(tracker, "bob", 5, 2, 3, 1)
+	beforeAck := tracker.ClientRuntimeSummarySnapshot([]uint64{43}, "bob")
+	if !beforeAck.Clients[0].Ambiguous {
+		t.Fatal("unacknowledged bob sources not ambiguous")
+	}
+	bobBatch := tracker.ReadTrafficBatch()
+	if !tracker.AckTrafficBatch(bobBatch.ID) {
+		t.Fatal("ack bob batch failed")
+	}
+	afterAck := tracker.ClientRuntimeSummarySnapshot([]uint64{43}, "bob")
+	if afterAck.Clients[0].Ambiguous {
+		t.Fatal("acknowledged bob sources remained ambiguous")
+	}
+	unmanagedBob.read.Add(1)
+	// Old implementation summed both sources before comparison; new traffic
+	// after ACK must still be detected per source.
+	afterNew := tracker.ClientRuntimeSummarySnapshot([]uint64{43}, "bob")
+	if !afterNew.Clients[0].Ambiguous {
+		t.Fatal("new unmanaged traffic after ACK not ambiguous")
+	}
+	newBatch := tracker.ReadTrafficBatch()
+	if !tracker.AckTrafficBatch(newBatch.ID) {
+		t.Fatal("ack new unmanaged batch failed")
+	}
+	afterNewAck := tracker.ClientRuntimeSummarySnapshot([]uint64{43}, "bob")
+	if afterNewAck.Clients[0].Ambiguous {
+		t.Fatal("new unmanaged traffic stayed ambiguous after ACK")
+	}
+	legacyBob.write.Add(1)
+	afterLegacyNew := tracker.ClientRuntimeSummarySnapshot([]uint64{43}, "bob")
+	if !afterLegacyNew.Clients[0].Ambiguous {
+		t.Fatal("new legacy down traffic after ACK not ambiguous")
+	}
+	legacyBatch := tracker.ReadTrafficBatch()
+	if !tracker.AckTrafficBatch(legacyBatch.ID) {
+		t.Fatal("ack legacy batch failed")
+	}
+	afterLegacyAck := tracker.ClientRuntimeSummarySnapshot([]uint64{43}, "bob")
+	if afterLegacyAck.Clients[0].Ambiguous {
+		t.Fatal("new legacy traffic stayed ambiguous after ACK")
 	}
 }
