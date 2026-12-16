@@ -504,11 +504,15 @@ SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./se
 ### 15.1 起点、提交与生产文件边界
 
 - 起点：`7bee0150df7eea2bf02ab7cb877d4d804f3a9a08`（干净），未合任何 SHA。
-- 提交：
+- 完整父链与提交（`7bee0150df7eea2bf02ab7cb877d4d804f3a9a08` 之后）：
   1. `f782ecbe0431a6e61a000ebbc5dc862b75e270c4` — `fix(accounting): restore atomic history upsert to prevent concurrent silent loss`（仅 `service/traffic_accounting.go`）
   2. `c79b207628edf45a21f9330ed85dd0e25851b96c` — `test(accounting): reproduce PG history overlap and verify rollback replay ACK`
-  3. `ecd90eb5cb362e5b2631712e713a476f8d793cec` — `test(accounting): drive PG overlap regression through production Settle and clean up failures`（仅本线测试夹具；未改生产）
-  4. 本文件所在文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+  3. `bad5a5e14f9f75e781ab5a3c6c1979c2967d13ce` — `docs(accounting): record removal of unsafe PG history path and atomic upsert evidence`
+  4. `ecd90eb5cb362e5b2631712e713a476f8d793cec` — `test(accounting): drive PG overlap regression through production Settle and clean up failures`（仅测试夹具；未改生产）
+  5. `037f927150d64d6e2991a578bfe975b78ecd634e` — `docs(accounting): record PG overlap fixture cleanup and archive proof`
+  6. `d74f55b1fff0fd936d4e88ba273c54e46a9bc6a8` — `docs(accounting): fix early-error evidence wording`
+  7. `b4c5c77e6903e9725198cc5ae126805ca3ca7067` — `test(accounting): bound PG overlap SQL contexts and order rollback hook cleanup`（仅测试夹具；未改生产）
+  8. 本文件所在文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
 - 生产恢复结果：`git diff 7ea490f3cc4292a47c9346a238e29b6f1ffbaf23 -- service/traffic_accounting.go` 为 0 行，即 06B 历史写入完全回到既有原子 `upsertStats`（`INSERT ... ON CONFLICT DO UPDATE traffic=stats.traffic+EXCLUDED.traffic`）路径；第五轮的 `upsertTrafficHistory`/JSONB `UPDATE` + `NOT EXISTS` 补插及 `trafficPGStats*` JSON 分块估算代码全部删除，未保留不安全快路径，因此不存在按估算切分/JSON 转义漏算路径；spool 32MiB 上限未扩大。未改 `service/stats.go`、模型、schema、旧消费者、cron、API、接线、依赖或共享实例设置；无新增表、无全表锁、无重试循环。
 
 ### 15.2 并发缺陷红灯/绿灯与真实交错证据
@@ -535,10 +539,27 @@ SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./se
 - 仅修改 `service/traffic_accounting_round6_pg_concurrency_test.go` 与本节文档；`bad5a5e` 之后生产代码零改动（`service/traffic_accounting.go` 仍与 `7ea490f` 一致），未跑容量矩阵/整包/发行构建，仅跑本组定向与 `-race`、`git diff --check`。
 - 夹具可靠性与早退收尾：
   - 合并提交/回滚两个场景的重复逻辑到 `runPGSettleOverlap`；事务 A 只用单个缓冲结果 channel `aDone`（`pgSettleOutcome`），不再有 `upsertDone/finishDone/decision` 多通道在 Begin/upsert 失败时漏发导致等待 `finishDone` 死锁或 T.Fatal 留下等待 `decision` 的 goroutine。
-  - 所有失败路径均先 `txL.Rollback()` 释放 `FOR UPDATE` 行锁，再在 5s 有界超时内从 `aDone` 回收 A 协程，并返回原始操作错误（B 错误/等待错误/L 回滚错误分别保留，不用 `t.Fatal` 留下事务或等待协程）；`BeforeCommit/AfterApply` hook 通过 defer 恢复。
+  - 所有失败路径均先 `txL.Rollback()` 释放 `FOR UPDATE` 行锁，再在 5s 有界超时内从 `aDone` 回收 A 协程，并返回原始操作错误（B 错误/等待错误/L 回滚错误分别保留，不用 `t.Fatal` 留下事务或等待协程）；`BeforeCommit/AfterApply` hook 的恢复顺序已由 §15.5 统一收口为 A/B 确认结束后才复位。
   - A 目标等待判定不再查库内任意 lock：A/B 使用独立 gorm 连接并设置 DSN `application_name`（`cap_settle_a`/`cap_settle_b`），用 `pg_stat_activity.application_name=? AND wait_event_type='Lock' AND ? = ANY(pg_blocking_pids(pid))` 精确确认 A 的会话等待在 L（`SELECT pg_backend_pid()`）持有的行锁上，日志输出 `lock_wait_observed=true`；等待循环同时非阻塞检查 `aDone`，A 在进入锁等待前出错时立即走早退清理路径。
   - 故障小样 `TestTrafficAccountingPGHistoryOverlapEarlyErrorCleanup`：在 `trafficAccountingAfterApplyHook` 注入 A 早期错误（位于历史写入/锁等待之前，且未启动 B）；结果 `PG_OVERLAP_EARLY_ERROR original_error_preserved=true elapsed_ms=79.29 early_cleanup_ms=2.63 lock_released=true pending_retained=true b_started=false`（race 日志为 2.46ms），`errors.Is(err, sentinel)` 保留原错误，L 锁由随后 `SELECT ... FOR UPDATE NOWAIT` 验证已释放，A pending/spool 仍保留、未误 ACK，无 sleep、无 goroutine 残留。
 - 并发提交场景改为真正经过生产 `TrafficAccounting.Settle` 选择历史写入：使用真实 `core.NewSessionTracker` + 纯内存 `capacityMemConn`/`RoutedConnection` 注入 `inbound=pg-in-a/pg-in-b` 与 `outbound=a(5)/b(7)`、`b(20)` 流量，经 `Sample`（`BucketSeconds=1<<40` 仅作为合法桶选项使 A/B 同桶 0，真实采样时间不变）落 spool；A/B 两个 `TrafficAccounting` 实例使用独立 PG 连接与各自 pending/checkpoint 同时调用 `Settle`。测试不再直接调用 `upsertStats`，因此被测实现若切回旧 `UPDATE + NOT EXISTS` 快路径，该用例会实际走旧路径并失败。
   - 当前 HEAD（原子 `upsertStats`）绿日志 `tmp/06b-logs/round7-current-green.log`：commit 场景 `PG_SETTLE_OVERLAP mode=commit traffic_a=105 traffic_b=27 lock_wait_observed=true a_ack=true b_ack=true pending_a=false pending_b=false spool_a=0 spool_b=0 duplicate_ack_rejected_a=true duplicate_ack_rejected_b=true`；rollback 场景 A 在 `BeforeCommitHook` 注入 rollback 后 `traffic_a=100 traffic_b=20`、pending_after_rollback=true/spool_after_rollback=1、replay 后 `105/27`、pending/spool 清空、A/B 重复 ACK 均拒绝；`TestTrafficAccountingPGHistoryRollbackReplayACK` 保持事务前失败路径 `stats_rows=6 history_total=900 usage=100/200 ack_once=true`。
   - 私有归档旧实现证明（不切分支、不改历史、不动生产）：用 `git archive 7bee0150df7eea2bf02ab7cb877d4d804f3a9a08 | tar -x -C <mktemp私有目录>`，仅复制同一份 `service/traffic_accounting_round6_pg_concurrency_test.go` 到归档的 `service/`，在相同 PG17 私有 socket 环境执行该并发用例；日志 `tmp/06b-logs/round7-archive-7bee015-red.log` 显示**编译成功**并实际进入目标交错后失败：`PG_SETTLE_OVERLAP mode=commit traffic_a=105 traffic_b=20 lock_wait_observed=true ...`、`concurrent additive traffic = a:105 b:20, want a:105 b:27 (silent loss of new-key increment)`（rc=1，非编译错误）。证明同一测试会拒绝旧路径而不是依赖手动指定函数。
 - 定向 `-race`：`round7-current-race.log` 中上述并发/回滚/早退收尾/事务前失败四类用例全部 PASS（并发 `a=105/b=27`、回滚 `100/20→105/27`、早退 2.46ms 清理、ACK 一次）；`git diff --check` 无输出。本轮未重跑容量矩阵、整包或 Linux 发行构建，未改任何旧测试断言/统计路径/生产接线。
+
+
+### 15.5 PG 夹具 SQL 有界取消、统一清理与 B 超时小样（提交 b4c5c77）
+
+- 范围：仅 `service/traffic_accounting_round6_pg_concurrency_test.go` 与本 §15 文档；生产代码仍与 `7ea490f` 逐字一致，未改旧业务断言/其他文件/版本/推送/发布/接线；按本轮指令未重跑旧树 `7bee015`、容量矩阵、整包或发行构建，仅定向与 `-race`、`git diff --check`（077、私有 PG17 无 TCP Unix socket）。上轮归档红证 `round7-archive-7bee015-red.log` 仍留作旧路径真实交错证据，本轮未再重跑归档树。
+- SQL 有界与统一清理（`runPGSettleOverlap`）：
+  - A、B 的 `Settle` 分别通过 `dbA.WithContext(ctxA)` / `dbB.WithContext(ctxB)` 注入有界上下文（SQL 默认 8s；B 小样 600ms），使阻塞 SQL/事务在本地 deadline 或取消时终止；`defer cancelA()`/`defer cancelB()` 在函数返回时先于清理执行，A 的结果等待超时不再只是 5s `select` 而会真正取消 SQL 并回收协程；等待观测 `pg_stat_activity` 查询也带 5s 上下文，L 建锁 `SET LOCAL lock_timeout='2s'`，seed/读取/回放均带上下文。B 在独立协程中执行并经有界结果 channel 回收（用于等待观测，不丢弃）；无裸 goroutine 泄漏。
+  - 单一 defer 清理统一处理 L 释放、A/B 有界回收（各 5s）、成功后恢复 hook；清理错误用 `errors.Join` 与原错误合并（原错误保持 `errors.Is` 可识别且清理失败可见），删除原先各分支重复清理与丢弃 `collectErr` 的逻辑；若 A/B 未能确认结束则不复位全局 hook 并报告清理失败。去掉未使用的 `seedHistoryRow`/`readOutboundTraffic` 包装，选项集中为 `pgOverlapOptions{rollbackA,earlyErr,lockB,bTimeout}`。
+  - Hook 顺序：回滚注入在启动 A 前固定，通过 A 上下文私有 marker（`pgOverlapHookContextKey`）与 `atomic.Bool` 单次触发只作用于 A 首次事务，B 的并发事务不受影响；A/B 全部确认结束后才恢复全局 `BeforeCommit/AfterApply` hook，不再于 A 活跃期间（原 line 385）改写全局 hook。早退 `afterApply` 注入同样在启动 A 前设置，由统一 cleanup 在 A 回收后恢复。
+- 新增 B 等锁超时小样 `TestTrafficAccountingPGHistoryBTimeoutCleanupThenNormal`（`lockB=true, bTimeout=600ms`）：
+  - L 同时 `FOR UPDATE` 锁住已有 `a=100` 与 `b=0` 两行；A 在行 a 上等 L，B 用独立生产 `Settle` 写 b 并在行 b 上等 L，`pg_stat_activity`/`pg_blocking_pids` 分别确认 A、B 都等待在 L 的锁上（`waited_a=true waited_b=true`）。B 到达本地 600ms 上界后返回原错误 `traffic accounting database unavailable: timeout: context deadline exceeded`（`ErrTrafficDatabaseUnavailable` 与 `context deadline exceeded` 均可识别），B 事务回滚、pending/spool 保留；随后释放 L、A 提交并被收回（`a=105,b=7`、ACK 一次、pending/spool 清空）。实测 `PG_OVERLAP_B_TIMEOUT err="traffic accounting database unavailable: timeout: context deadline exceeded" waited_a=true waited_b=true a_err=<nil> b_err=... hooks_restored=true pending_a=false pending_b=true spool_a=0 spool_b=1 traffic=105/7`，`hooks_restored=true` 且断言两全局 hook 均回到空；`FOR UPDATE NOWAIT` 复核 a/b 行锁均已释放。
+  - 同用例紧接着运行正常并发提交场景（`PG_OVERLAP_B_TIMEOUT_THEN_NORMAL original_error_preserved=true a_collected=true lock_released=true hooks_restored=true normal_traffic=105/27 normal_ack=true`），正常场景仍保持 `a=105,b=27`、双方 ACK 一次、重复 ACK 拒绝、pending/spool 清空，证明超时清理后测试/DB/hook 状态可继续使用；全程无 `time.Sleep`，不依赖 `go test` 全局超时。
+- 保留原场景与证据（日志 `tmp/06b-logs/round8-targeted-green.log`，命令 `go test ./service -run 'TestTrafficAccountingPGHistory(ConcurrentInsertAtomicBothDirections|OverlapEarlyErrorCleanup|BTimeoutCleanupThenNormal|RollbackReplayACK)' -count=1 -v`）：
+  - commit/rollback 实际交错：`traffic_a=105 traffic_b=27` 与回滚 `100/20→重放 105/27`、pending/spool/重复 ACK 断言全保持；A rollback 仅由 A 首次事务上下文 marker 注入，B 正常 ACK。
+  - 早退收尾：`PG_OVERLAP_EARLY_ERROR original_error_preserved=true elapsed_ms=83.12 early_cleanup_ms=2.46 lock_released=true hooks_restored=true pending_retained=true b_started=false`。
+  - 事务前失败路径：`PG_HISTORY_SETTLE rollback_then_replay stats_rows=6 history_total=900 usage=100/200 ack_once=true`。
+- 竞态验证 `tmp/06b-logs/round8-race.log`（`go test -race ./service -run 'TestTrafficAccountingPGHistory(ConcurrentInsertAtomicBothDirections|OverlapEarlyErrorCleanup|BTimeoutCleanupThenNormal|RollbackReplayACK)' -count=2 -v`）：4 项 ×2 轮全部 PASS（commit `105/27`、rollback `100/20→105/27`、早退 2.44/2.31ms 清理 hook/锁、B 超时 `105/7` 后正常 `105/27`、ACK 一次）；`git diff --check` 无输出。边界：本轮未重跑旧树归档、容量、整包、发行构建或生产接线；B 超时为本机隔离上下文 deadline 600ms 小样，不代表生产耗时或持续并发分布；未人为注入 driver 不响应取消的极端故障。
