@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -44,6 +45,9 @@ type panelSessionEntry struct {
 var (
 	panelSessionEntriesMu sync.Mutex
 	panelSessionEntries   = map[string]*panelSessionEntry{}
+	// beforePanelSessionStateOpenForTestHook is a test-only pause point between
+	// the Lstat validation and the O_NOFOLLOW|O_NONBLOCK open. Production nil.
+	beforePanelSessionStateOpenForTestHook func()
 )
 
 func panelSessionDirPath() string {
@@ -146,7 +150,13 @@ func readPanelSessionStateFile(path string) (panelSessionState, []byte, []byte, 
 		info.Size() <= 0 || info.Size() > panelSessionMaxFileBytes {
 		return panelSessionState{}, nil, nil, errors.New("panel session state file is unsafe")
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if beforePanelSessionStateOpenForTestHook != nil {
+		beforePanelSessionStateOpenForTestHook()
+	}
+	// O_NONBLOCK makes a path swapped to a FIFO between Lstat and open return
+	// immediately; f.Stat below then rejects it as a non-regular file instead
+	// of blocking a request/switch on a writer that may never appear.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return panelSessionState{}, nil, nil, errors.New("panel session state file is unavailable")
 	}
@@ -323,22 +333,30 @@ func advancePanelSessionGenerationAfterSwitch() error {
 	if err := entry.loadLocked(); err != nil {
 		return err
 	}
-	next := entry.state.Generation + 1
+	cachedGeneration := entry.state.Generation
+	next := cachedGeneration + 1
 	if next == 0 {
 		return errors.New("panel session generation overflow")
 	}
 	// Invalidate old cookies in memory first, even if any validation or
 	// persistence step below fails; callers quarantine on error.
 	entry.state.Generation = next
-	// Revalidate directory and current file before replacing it.
+	// Revalidate directory and the full on-disk state before replacing it.
+	// Any key bytes, generation, or file-type/permission mismatch must fail
+	// closed without overwriting or rolling back the original file.
 	dir, err := ensurePanelSessionDirectory()
 	if err != nil {
 		return err
 	}
-	if _, authKey, encKey, readErr := readPanelSessionStateFile(entry.path); readErr != nil ||
-		len(authKey) != panelSessionKeyBytes || len(encKey) != panelSessionKeyBytes ||
-		base64.RawStdEncoding.EncodeToString(authKey) != base64.RawStdEncoding.EncodeToString(entry.authKey) {
+	diskState, authKey, encKey, readErr := readPanelSessionStateFile(entry.path)
+	if readErr != nil || len(authKey) != panelSessionKeyBytes || len(encKey) != panelSessionKeyBytes {
 		return errors.New("panel session state changed unexpectedly")
+	}
+	if !bytes.Equal(authKey, entry.authKey) || !bytes.Equal(encKey, entry.encKey) {
+		return errors.New("panel session state keys changed unexpectedly")
+	}
+	if diskState.Generation != cachedGeneration {
+		return errors.New("panel session state generation changed unexpectedly")
 	}
 	raw, err := panelSessionDiskBytes(next, entry.authKey, entry.encKey)
 	if err != nil {
