@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,6 +74,11 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
+		exactOptions, err := outboundRequestExactOptionsJSON(data)
+		if err != nil {
+			return err
+		}
+		outbound.Options = exactOptions
 		outbound.Type = strings.TrimSpace(outbound.Type)
 		outbound.Tag = strings.TrimSpace(outbound.Tag)
 		if outbound.Type == "" || outbound.Tag == "" {
@@ -83,9 +89,15 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		}
 		var existing model.Outbound
 		oldTag := ""
+		bound := false
+		effectiveChanged := true
 		if act == "edit" {
-			if err = tx.Where("id = ?", outbound.Id).First(&existing).Error; err != nil {
-				return common.NewErrorf("outbound #%d not found", outbound.Id)
+			existing, err = lockOutboundByIDTx(tx, outbound.Id)
+			if err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return common.NewErrorf("outbound #%d not found", outbound.Id)
+				}
+				return err
 			}
 			oldTag = existing.Tag
 		}
@@ -104,10 +116,24 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			return common.NewErrorf("outbound tag %q is already in use", outbound.Tag)
 		}
 		if act == "edit" {
-			if err = validateManagedOutboundChange(tx, existing, outbound, outbound.Tag != existing.Tag); err != nil {
+			boundNow, bindErr := isBoundOutbound(tx, existing.Id)
+			if bindErr != nil {
+				return bindErr
+			}
+			if boundNow {
+				if err = lockRouteConfigSharedTx(tx); err != nil {
+					return err
+				}
+			}
+			bound, err = validateManagedOutboundChangeStatusWithBound(tx, existing, outbound, outbound.Tag != existing.Tag, boundNow)
+			if err != nil {
 				return err
 			}
 			if err = validateNoBoundImplicitDefaultAfterChange(tx, 0, &outbound); err != nil {
+				return err
+			}
+			effectiveChanged, err = outboundEffectiveChanged(existing, outbound)
+			if err != nil {
 				return err
 			}
 		} else {
@@ -116,7 +142,7 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
-		if plan == nil && corePtr != nil && corePtr.IsRunning() {
+		if plan == nil && corePtr != nil && corePtr.IsRunning() && effectiveChanged {
 			configData, err := outbound.MarshalJSON()
 			if err != nil {
 				return err
@@ -137,8 +163,11 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
-		if plan != nil {
+		if plan != nil && effectiveChanged {
 			plan.addOutboundUpsert(outbound.Id, oldTag)
+			if act == "edit" && bound {
+				plan.markRouteWrite()
+			}
 		}
 	case "del":
 		var tag string
@@ -146,45 +175,55 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
-		var existing model.Outbound
-		loadErr := tx.Where("tag = ?", tag).First(&existing).Error
-		if loadErr != nil && !errors.Is(loadErr, gorm.ErrRecordNotFound) {
-			return loadErr
+		existing, found, err := lockOutboundByTagTx(tx, tag)
+		if err != nil {
+			return err
 		}
-		if loadErr == nil {
-			// A managed exclusive outbound must not be deleted out from under its
-			// authenticated client: removing it would silently fall that client
-			// through to the default/final outbound. Refuse before touching the
-			// running core or the database; the operator must rebind or delete
-			// the client first.
-			var bound int64
-			if err = tx.Model(&model.ClientEgressBinding{}).
-				Where("outbound_id = ?", existing.Id).Count(&bound).Error; err != nil {
-				return err
-			}
-			if bound > 0 {
-				return common.NewErrorf("outbound %q is exclusively bound to %d client(s); rebind or delete the client before deleting the outbound", tag, bound)
-			}
-			if err = validateNoBoundImplicitDefaultAfterChange(tx, existing.Id, nil); err != nil {
-				return err
-			}
+		if !found {
+			// Do not issue a blind DELETE by tag after a missing lookup: a
+			// concurrent transaction may have created a new row with this tag
+			// while we waited. A delete that found no locked row is a no-op and
+			// must not remove or schedule removal of another transaction's row.
+			return nil
+		}
+		// The outbound row is already locked; acquire the route-config exclusive
+		// lock only now, before checking bindings or the next implicit default.
+		if err = lockRouteConfigExclusiveTx(tx); err != nil {
+			return err
+		}
+		// A managed exclusive outbound must not be deleted out from under its
+		// authenticated client: removing it would silently fall that client
+		// through to the default/final outbound. Refuse before touching the
+		// running core or the database; the operator must rebind or delete
+		// the client first.
+		var bound int64
+		if err = tx.Model(&model.ClientEgressBinding{}).
+			Where("outbound_id = ?", existing.Id).Count(&bound).Error; err != nil {
+			return err
+		}
+		if bound > 0 {
+			return common.NewErrorf("outbound %q is exclusively bound to %d client(s); rebind or delete the client before deleting the outbound", existing.Tag, bound)
+		}
+		if err = validateNoBoundImplicitDefaultAfterChange(tx, existing.Id, nil); err != nil {
+			return err
 		}
 		if plan != nil {
-			plan.addOutboundDelete(tag)
+			plan.addOutboundDelete(existing.Tag)
 		} else if corePtr != nil && corePtr.IsRunning() {
-			err = corePtr.RemoveOutbound(tag)
+			err = corePtr.RemoveOutbound(existing.Tag)
 			if err != nil && err != os.ErrInvalid {
 				return err
 			}
 		}
-		if loadErr == nil {
-			if err = deleteBindingForOutboundTx(tx, existing.Id); err != nil {
-				return err
-			}
-		}
-		err = tx.Where("tag = ?", tag).Delete(model.Outbound{}).Error
-		if err != nil {
+		if err = deleteBindingForOutboundTx(tx, existing.Id); err != nil {
 			return err
+		}
+		res := tx.Where("id = ? AND tag = ?", existing.Id, existing.Tag).Delete(model.Outbound{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return common.NewErrorf("outbound %q changed during delete", tag)
 		}
 	default:
 		return common.NewErrorf("unknown action: %s", act)
@@ -217,45 +256,82 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 	if len(items) == 0 {
 		return nil, common.NewError("no outbound targets")
 	}
-	var updatedIDs []uint
+	var routeGuard *coreRouteWriteGuard
+	defer func() { routeGuard.release() }()
 	handle, err := RunCoreApplyTxWithRequest(func(tx *gorm.DB) (CoreApplyRequest, error) {
+		type replacePlan struct {
+			tag     string
+			locked  model.Outbound
+			encoded json.RawMessage
+			changed bool
+		}
 		seen := make(map[string]bool, len(items))
+		firstStructuralErr := error(nil)
 		tags := make([]string, 0, len(items))
-		ids := make([]uint, 0, len(items))
-		for _, item := range items {
-			tag := strings.TrimSpace(item.Tag)
+		trimmedTags := make([]string, 0, len(items))
+		for _, raw := range items {
+			tag := strings.TrimSpace(raw.Tag)
+			var itemErr error
 			if tag == "" {
-				return CoreApplyRequest{}, common.NewError("outbound target tag is empty")
+				itemErr = common.NewError("outbound target tag is empty")
+			} else if seen[tag] {
+				itemErr = common.NewErrorf("outbound %q appears more than once", tag)
+			} else {
+				seen[tag] = true
+				if raw.ServerPort == 0 {
+					itemErr = common.NewErrorf("outbound %q: port must be 1-65535", tag)
+				} else if strings.TrimSpace(raw.Server) == "" {
+					itemErr = common.NewErrorf("outbound %q: server is empty", tag)
+				}
 			}
-			if seen[tag] {
-				return CoreApplyRequest{}, common.NewErrorf("outbound %q appears more than once", tag)
+			if itemErr != nil {
+				firstStructuralErr = itemErr
+				break
 			}
-			seen[tag] = true
 			tags = append(tags, tag)
-			if item.ServerPort == 0 {
-				return CoreApplyRequest{}, common.NewErrorf("outbound %q: port must be 1-65535", tag)
+			trimmedTags = append(trimmedTags, tag)
+		}
+		// Phase 1: resolve requested tags to stable IDs without relying on
+		// per-item queries. Phase 2: lock every candidate row in globally
+		// ascending stable-ID order before any write or validation decision.
+		initialByTag := make(map[string]model.Outbound)
+		if len(tags) > 0 {
+			rows, loadErr := loadOutboundsByTagsTx(tx, tags)
+			if loadErr != nil {
+				return CoreApplyRequest{}, loadErr
 			}
-			server := strings.TrimSpace(item.Server)
-			if server == "" {
-				return CoreApplyRequest{}, common.NewErrorf("outbound %q: server is empty", tag)
+			initialByTag = rows
+		}
+		candidateIDs := make([]uint, 0, len(initialByTag))
+		for _, row := range initialByTag {
+			candidateIDs = append(candidateIDs, row.Id)
+		}
+		lockedByID, err := lockOutboundRowsByIDsTx(tx, candidateIDs)
+		if err != nil {
+			return CoreApplyRequest{}, err
+		}
+		plans := make([]replacePlan, 0, len(trimmedTags))
+		changedIDs := make([]uint, 0, len(trimmedTags))
+		for i := 0; i < len(trimmedTags); i++ {
+			item := items[i]
+			tag := trimmedTags[i]
+			kickoff, ok := initialByTag[tag]
+			if !ok {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q: %v", tag, gorm.ErrRecordNotFound)
 			}
-
-			var outbound model.Outbound
-			if err := tx.Where("tag = ?", tag).First(&outbound).Error; err != nil {
-				return CoreApplyRequest{}, common.NewErrorf("outbound %q: %v", tag, err)
+			outbound, ok := lockedByID[kickoff.Id]
+			if !ok || outbound.Tag != tag {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q: %v", tag, gorm.ErrRecordNotFound)
 			}
 			kind := strings.ToLower(outbound.Type)
 			if kind != "socks" && kind != "http" {
 				return CoreApplyRequest{}, common.NewErrorf("outbound %q: type %q is not supported", tag, outbound.Type)
 			}
-
-			options := make(map[string]json.RawMessage)
-			if len(outbound.Options) > 0 {
-				if err := json.Unmarshal(outbound.Options, &options); err != nil {
-					return CoreApplyRequest{}, common.NewErrorf("outbound %q: invalid options", tag)
-				}
+			options, err := outboundStoredOptionsMap(outbound.Options)
+			if err != nil {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q: invalid options", tag)
 			}
-			options["server"] = mustJSON(server)
+			options["server"] = mustJSON(strings.TrimSpace(item.Server))
 			options["server_port"] = mustJSON(item.ServerPort)
 			// Empty credentials mean "no auth" in the existing SOCKS/HTTP forms.
 			setOrDeleteOption(options, "username", item.Username)
@@ -264,11 +340,51 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 			if err != nil {
 				return CoreApplyRequest{}, err
 			}
-			if err = tx.Model(model.Outbound{}).Where("id = ?", outbound.Id).
-				Update("options", encoded).Error; err != nil {
+			changed, err := outboundOptionsChanged(outbound.Options, encoded, outbound.Type)
+			if err != nil {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q: invalid options", tag)
+			}
+			plans = append(plans, replacePlan{tag: tag, locked: outbound, encoded: encoded, changed: changed})
+			if changed {
+				changedIDs = append(changedIDs, outbound.Id)
+			}
+		}
+		if firstStructuralErr != nil {
+			return CoreApplyRequest{}, firstStructuralErr
+		}
+		routeChanged := false
+		if len(changedIDs) > 0 {
+			boundSet, err := boundOutboundIDs(tx, changedIDs)
+			if err != nil {
 				return CoreApplyRequest{}, err
 			}
-			ids = append(ids, outbound.Id)
+			for _, id := range changedIDs {
+				if boundSet[id] {
+					routeChanged = true
+					break
+				}
+			}
+			if routeChanged {
+				guard, guardErr := tryAcquireCoreRouteWriteGuard()
+				if guardErr != nil {
+					return CoreApplyRequest{}, guardErr
+				}
+				routeGuard = guard
+			}
+		}
+		// All validation, fresh-row checks, diffs and binding checks completed
+		// under the outbound row locks before any UPDATE/audit write.
+		for _, plan := range plans {
+			if !plan.changed {
+				continue
+			}
+			res := tx.Model(model.Outbound{}).Where("id = ? AND tag = ?", plan.locked.Id, plan.locked.Tag).Update("options", plan.encoded)
+			if res.Error != nil {
+				return CoreApplyRequest{}, res.Error
+			}
+			if res.RowsAffected != 1 {
+				return CoreApplyRequest{}, common.NewErrorf("outbound %q changed during replace", plan.tag)
+			}
 		}
 		// Sanitized audit summary in the same transaction (never store raw
 		// options/credentials).
@@ -282,12 +398,17 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 		}).Error; err != nil {
 			return CoreApplyRequest{}, err
 		}
-		updatedIDs = ids
-		return CoreApplyRequest{OutboundUpsertIDs: ids}, nil
+		req := CoreApplyRequest{OutboundUpsertIDs: changedIDs}
+		if routeChanged {
+			req.ReloadConfig = true
+		}
+		return req, nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	// Release the lifecycle guard after commit/rollback, before PublishCoreApply.
+	routeGuard.release()
 
 	result := &ReplaceOutboundsResult{Saved: len(items)}
 	if corePtr == nil {
@@ -312,13 +433,30 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 			result.Warning = "configuration saved, but applying it failed: core apply result unavailable"
 		}
 	}
-	_ = updatedIDs
 	if list, err := o.GetAll(); err == nil {
 		result.Outbounds = *list
 	} else if result.Warning == "" {
 		result.Warning = fmt.Sprintf("configuration saved, but reloading the outbound list failed: %s", coreApplyErrorSummary(err))
 	}
 	return result, nil
+}
+
+func outboundStoredOptionsMap(raw []byte) (map[string]json.RawMessage, error) {
+	if len(raw) == 0 {
+		return map[string]json.RawMessage{}, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, fmt.Errorf("outbound options must be a JSON object")
+	}
+	var options map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &options); err != nil {
+		return nil, err
+	}
+	if options == nil {
+		return nil, fmt.Errorf("outbound options must be a JSON object")
+	}
+	return options, nil
 }
 
 func mustJSON(value interface{}) json.RawMessage {

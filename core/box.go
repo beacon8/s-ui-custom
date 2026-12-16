@@ -235,8 +235,13 @@ func NewBox(options Options) (*Box, error) {
 		return nil, E.Cause(err, "initialize network manager")
 	}
 	service.MustRegister[adapter.NetworkManager](ctx, networkManager)
+	sessionTracker := NewSessionTracker()
+	if registry := identity.RegistryFromContext(ctx); registry != nil {
+		sessionTracker.SetIdentityRegistry(registry)
+	}
 	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"))
-	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
+	drainConnectionManager := newTrafficDrainConnectionManager(connectionManager, sessionTracker)
+	service.MustRegister[adapter.ConnectionManager](ctx, drainConnectionManager)
 	// Must register after ConnectionManager: the Apple HTTP engine's proxy bridge reads it from the context when Manager.Start resolves the default client.
 	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
@@ -471,10 +476,6 @@ func NewBox(options Options) (*Box, error) {
 			WriteToSystem: ntpOptions.WriteToSystem,
 		})
 		timeService.TimeService = ntpService
-	}
-	sessionTracker := NewSessionTracker()
-	if registry := identity.RegistryFromContext(ctx); registry != nil {
-		sessionTracker.SetIdentityRegistry(registry)
 	}
 	router.AppendTracker(sessionTracker)
 
