@@ -885,11 +885,9 @@ export default {
       client: "Khách hàng",
       rule: "Quy tắc được tạo",
       binding: "Liên kết",
+      bindingNotice: "Chỉ hiển thị liên kết cấu hình; không phản ánh trạng thái lõi đang chạy.",
       bound: "Đã liên kết",
       unbound: "Chưa liên kết",
-      effective: "Có hiệu lực",
-      effectiveOn: "Có hiệu lực",
-      effectiveOff: "Chưa hiệu lực",
     },
   },
   ruleset: {

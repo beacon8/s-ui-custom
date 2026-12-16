@@ -1181,11 +1181,9 @@ export default {
       client: "客户",
       rule: "生成规则",
       binding: "绑定",
+      bindingNotice: "仅展示配置绑定关系，不代表内核运行状态。",
       bound: "已绑定",
       unbound: "未绑定",
-      effective: "实际生效",
-      effectiveOn: "已生效",
-      effectiveOff: "未生效",
     },
   },
   ruleset: {

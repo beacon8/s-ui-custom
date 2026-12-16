@@ -349,6 +349,12 @@
             </a-button>
           </div>
         </div>
+        <div
+          class="managed-rules-notice"
+          data-testid="managed-rules-notice"
+        >
+          {{ $t('rule.managed.bindingNotice') }}
+        </div>
         <a-alert
           v-if="managedError"
           type="error"
@@ -379,17 +385,9 @@
             <template v-else-if="column.key === 'outbound'">
               {{ record.outboundTag }}
             </template>
-            <template v-else-if="column.key === 'rule'">
-              <span class="condition-summary">{{ managedRuleSummary(record) }}</span>
-            </template>
             <template v-else-if="column.key === 'binding'">
               <a-tag color="blue">
                 {{ record.binding ? $t('rule.managed.bound') : $t('rule.managed.unbound') }}
-              </a-tag>
-            </template>
-            <template v-else-if="column.key === 'effective'">
-              <a-tag :color="record.effective ? 'green' : 'red'">
-                {{ record.effective ? $t('rule.managed.effectiveOn') : $t('rule.managed.effectiveOff') }}
               </a-tag>
             </template>
           </template>
@@ -805,13 +803,8 @@ const managedHeaders = computed(() => [
   { title: i18n.global.t('rule.managed.mode'), key: 'managed', width: 100 },
   { title: i18n.global.t('rule.managed.client'), key: 'client' },
   { title: i18n.global.t('objects.outbound'), key: 'outbound' },
-  { title: i18n.global.t('rule.managed.rule'), key: 'rule' },
   { title: i18n.global.t('rule.managed.binding'), key: 'binding', width: 100 },
-  { title: i18n.global.t('rule.managed.effective'), key: 'effective', width: 120 },
 ])
-
-const managedRuleSummary = (record: ManagedRouteRuleRow): string =>
-  `${record.rule.auth_user.join(', ')} → ${record.rule.action} ${record.rule.outbound}`
 
 const loadManagedRules = async () => {
   if (!alive || basicsHidden() || !sectionReady.value) return
@@ -1234,6 +1227,12 @@ function savePresetRulesets(items: ruleset[], rule: RuleEntry | null) {
 }
 .managed-rules-title-text {
   font-weight: 600;
+}
+.managed-rules-notice {
+  margin-bottom: 8px;
+  color: rgba(0, 0, 0, 0.55);
+  font-size: 12px;
+  line-height: 18px;
 }
 .managed-rules-actions {
   display: flex;

@@ -1181,11 +1181,9 @@ export default {
       client: "Client",
       rule: "Generated rule",
       binding: "Binding",
+      bindingNotice: "Configured bindings only; this does not indicate the running core status.",
       bound: "Bound",
       unbound: "Unbound",
-      effective: "Effective",
-      effectiveOn: "Effective",
-      effectiveOff: "Not effective",
     },
   },
   ruleset: {

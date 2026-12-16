@@ -1179,11 +1179,9 @@ export default {
       client: "用戶端",
       rule: "產生規則",
       binding: "綁定",
+      bindingNotice: "僅顯示設定綁定關係，不代表核心執行狀態。",
       bound: "已綁定",
       unbound: "未綁定",
-      effective: "實際生效",
-      effectiveOn: "已生效",
-      effectiveOff: "未生效",
     },
   },
   ruleset: {

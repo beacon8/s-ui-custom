@@ -1,16 +1,21 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/service"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func managedRouteRulesDecodePage(t *testing.T, msg Msg) managedRouteRuleResult {
@@ -74,20 +79,17 @@ func TestManagedRouteRulesReadOnlyListSearchPaginationAndRefresh(t *testing.T) {
 		t.Fatalf("GET managed rules status=%d body=%s", status, raw)
 	}
 	page := managedRouteRulesDecodePage(t, msg)
-	if page.Total != 2 || page.Page != 1 || page.PageSize != managedRouteRuleDefaultPageSize || !page.EffectiveAvailable || len(page.Items) != 2 {
+	if page.Total != 2 || page.Page != 1 || page.PageSize != managedRouteRuleDefaultPageSize || len(page.Items) != 2 {
 		t.Fatalf("managed page shape = %+v", page)
 	}
 	first, second := page.Items[0], page.Items[1]
-	if first.ClientName != "alice" || first.OutboundTag != "socks-a" || first.ClientId != alice.Id || first.OutboundId != outA.Id {
+	if first.ClientName != "alice" || first.OutboundTag != "socks-a" || first.ClientId != alice.Id || first.OutboundId != outA.Id || !first.Binding {
 		t.Fatalf("first managed row = %+v", first)
 	}
-	if !first.Binding || !first.Effective || first.RuleIndex != 3 || len(first.Rule.AuthUser) != 1 || first.Rule.AuthUser[0] != "alice" || first.Rule.Action != "route" || first.Rule.Outbound != "socks-a" {
-		t.Fatalf("first managed row state = %+v", first)
-	}
-	if second.ClientName != "bob" || second.OutboundTag != "socks-b" || !second.Binding || !second.Effective || second.RuleIndex != 4 {
+	if second.ClientName != "bob" || second.OutboundTag != "socks-b" || !second.Binding {
 		t.Fatalf("second managed row = %+v", second)
 	}
-	for _, forbidden := range []string{"top-secret-log", "dns-secret.example", "manual.example", "203.0.113"} {
+	for _, forbidden := range []string{"top-secret-log", "dns-secret.example", "manual.example", "203.0.113", `"effective"`, `"effectiveAvailable"`, `"ruleIndex"`} {
 		if strings.Contains(string(raw), forbidden) {
 			t.Fatalf("managed rules response leaked %q: %s", forbidden, raw)
 		}
@@ -139,7 +141,7 @@ func TestManagedRouteRulesReadOnlyListSearchPaginationAndRefresh(t *testing.T) {
 		t.Fatalf("rebind GET body=%s", raw)
 	}
 	rebound := managedRouteRulesDecodePage(t, msg).Items[0]
-	if rebound.OutboundTag != "socks-c" || rebound.OutboundId != outC.Id || rebound.Rule.Outbound != "socks-c" || !rebound.Effective {
+	if rebound.OutboundTag != "socks-c" || rebound.OutboundId != outC.Id || !rebound.Binding {
 		t.Fatalf("rebound row = %+v", rebound)
 	}
 	// Deleting the binding removes the generated auto rule on the next read.
@@ -151,21 +153,102 @@ func TestManagedRouteRulesReadOnlyListSearchPaginationAndRefresh(t *testing.T) {
 		t.Fatalf("after delete body=%s", raw)
 	}
 
-	// Binding and effective are separate: an unreadable stored route still
-	// lists bindings but reports them as not currently effective, without
-	// exposing unrelated config or granting writes.
+	// Maintenance (core stopped) is not a binding change and must not be
+	// reported as effective/inactive by this read-only binding projection.
+	if err := (&service.SettingService{}).SetMaintenance(true); err != nil {
+		t.Fatalf("set maintenance: %v", err)
+	}
+	status, _, msg, raw = iv6Req(t, panel, http.MethodGet, srv.URL+"/api/config/managed-route-rules", "", "", "", true)
+	if status != http.StatusOK || !msg.Success {
+		t.Fatalf("maintenance GET body=%s", raw)
+	}
+	maintenancePage := managedRouteRulesDecodePage(t, msg)
+	if maintenancePage.Total != 1 || len(maintenancePage.Items) != 1 || maintenancePage.Items[0].ClientName != "alice" || !maintenancePage.Items[0].Binding {
+		t.Fatalf("maintenance state = %+v", maintenancePage)
+	}
+	if strings.Contains(string(raw), `"effective"`) || strings.Contains(string(raw), `"effectiveAvailable"`) || strings.Contains(string(raw), `"ruleIndex"`) {
+		t.Fatalf("maintenance response exposed unproven effective state: %s", raw)
+	}
+	// An unreadable stored route does not affect the binding projection and
+	// must never leak unrelated config or grant writes.
 	if err := db.Model(&model.Setting{}).Where("id = ?", cfg.Id).Update("value", `{"route":`).Error; err != nil {
 		t.Fatalf("break config: %v", err)
 	}
 	status, _, msg, raw = iv6Req(t, panel, http.MethodGet, srv.URL+"/api/config/managed-route-rules", "", "", "", true)
-	if status != http.StatusOK || !msg.Success {
+	if status != http.StatusOK || !msg.Success || managedRouteRulesDecodePage(t, msg).Total != 1 {
 		t.Fatalf("broken config GET body=%s", raw)
-	}
-	broken := managedRouteRulesDecodePage(t, msg)
-	if broken.EffectiveAvailable || broken.Total != 1 || !broken.Items[0].Binding || broken.Items[0].Effective || broken.Items[0].RuleIndex != 0 {
-		t.Fatalf("broken config state = %+v", broken)
 	}
 	if strings.Contains(string(raw), "top-secret-log") || strings.Contains(string(raw), "dns-secret.example") || strings.Contains(string(raw), "203.0.113") {
 		t.Fatalf("broken config response leaked config: %s", raw)
+	}
+}
+
+type managedRouteSQLCapture struct {
+	mu   sync.Mutex
+	sqls []string
+}
+
+func (l *managedRouteSQLCapture) LogMode(logger.LogLevel) logger.Interface      { return l }
+func (l *managedRouteSQLCapture) Info(context.Context, string, ...interface{})  {}
+func (l *managedRouteSQLCapture) Warn(context.Context, string, ...interface{})  {}
+func (l *managedRouteSQLCapture) Error(context.Context, string, ...interface{}) {}
+func (l *managedRouteSQLCapture) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	sql, _ := fc()
+	l.mu.Lock()
+	l.sqls = append(l.sqls, sql)
+	l.mu.Unlock()
+}
+
+func TestManagedRouteRulesPaginationDoesNotScanAllBindings(t *testing.T) {
+	t.Setenv("SUI_DB_TYPE", "")
+	t.Setenv("SUI_DB_DSN", "")
+	t.Setenv("SUI_DB_ENV_FILE", t.TempDir()+"/absent.env")
+	t.Setenv("SUI_DB_FOLDER", t.TempDir())
+	_, _, _ = clientResourceServer(t)
+	db := database.GetDB()
+
+	clientIDs := make([]uint, 0, 25)
+	outboundIDs := make([]uint, 0, 25)
+	for i := 0; i < 25; i++ {
+		client := model.Client{Name: "managed-" + strconv.Itoa(i), Enable: true}
+		if err := db.Create(&client).Error; err != nil {
+			t.Fatalf("create client: %v", err)
+		}
+		out := model.Outbound{Type: "socks", Tag: "managed-out-" + strconv.Itoa(i), Options: json.RawMessage(`{"server":"203.0.113.1","server_port":1080}`)}
+		if err := db.Create(&out).Error; err != nil {
+			t.Fatalf("create outbound: %v", err)
+		}
+		if err := db.Create(&model.ClientEgressBinding{ClientId: client.Id, OutboundId: out.Id}).Error; err != nil {
+			t.Fatalf("create binding: %v", err)
+		}
+		clientIDs = append(clientIDs, client.Id)
+		outboundIDs = append(outboundIDs, out.Id)
+	}
+
+	capture := &managedRouteSQLCapture{}
+	instrumented := db.Session(&gorm.Session{Logger: capture})
+	result, err := queryManagedRouteRules(instrumented, managedRouteRuleQuery{Page: 2, PageSize: 5})
+	if err != nil {
+		t.Fatalf("query managed page: %v", err)
+	}
+	if result.Total != 25 || len(result.Items) != 5 || result.Items[0].ClientName != "managed-5" {
+		t.Fatalf("paged result = %+v", result)
+	}
+	capture.mu.Lock()
+	queries := append([]string(nil), capture.sqls...)
+	capture.mu.Unlock()
+	listQueries := 0
+	for _, sql := range queries {
+		lower := strings.ToLower(sql)
+		if !strings.Contains(lower, "client_egress_bindings") || strings.Contains(lower, "count(") {
+			continue
+		}
+		listQueries++
+		if !strings.Contains(lower, "limit") {
+			t.Fatalf("binding list query must be paginated, got: %s", sql)
+		}
+	}
+	if listQueries == 0 {
+		t.Fatalf("expected one paginated binding list query, captured: %v", queries)
 	}
 }

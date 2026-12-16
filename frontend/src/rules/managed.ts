@@ -1,20 +1,13 @@
 import HttpUtils, { type Msg } from '@/plugins/httputil'
 
-export interface ManagedRouteRuleSpec {
-  auth_user: string[]
-  action: string
-  outbound: string
-}
-
+// Read-only projection of client_egress_bindings. These rows describe
+// configured bindings only; they do not claim the running core state.
 export interface ManagedRouteRuleRow {
   clientId: number
   clientName: string
   outboundId: number
   outboundTag: string
   binding: boolean
-  effective: boolean
-  ruleIndex: number
-  rule: ManagedRouteRuleSpec
 }
 
 export interface ManagedRouteRulePage {
@@ -22,7 +15,6 @@ export interface ManagedRouteRulePage {
   total: number
   page: number
   pageSize: number
-  effectiveAvailable: boolean
 }
 
 export interface ManagedRouteRuleQuery {

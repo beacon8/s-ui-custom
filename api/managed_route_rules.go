@@ -1,14 +1,11 @@
 package api
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/alireza0/s-ui/database"
-	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/service"
 	"github.com/alireza0/s-ui/util/common"
 
@@ -28,33 +25,21 @@ type managedRouteRuleQuery struct {
 }
 
 type managedRouteRuleResult struct {
-	Items              []managedRouteRuleRow `json:"items"`
-	Total              int                   `json:"total"`
-	Page               int                   `json:"page"`
-	PageSize           int                   `json:"pageSize"`
-	EffectiveAvailable bool                  `json:"effectiveAvailable"`
+	Items    []managedRouteRuleRow `json:"items"`
+	Total    int                   `json:"total"`
+	Page     int                   `json:"page"`
+	PageSize int                   `json:"pageSize"`
 }
 
+// managedRouteRuleRow is a configured binding projection only. It deliberately
+// carries no runtime/effective status: the core may be stopped or pending apply
+// while the binding row is still committed.
 type managedRouteRuleRow struct {
-	ClientId    uint                 `json:"clientId"`
-	ClientName  string               `json:"clientName"`
-	OutboundId  uint                 `json:"outboundId"`
-	OutboundTag string               `json:"outboundTag"`
-	Binding     bool                 `json:"binding"`
-	Effective   bool                 `json:"effective"`
-	RuleIndex   int                  `json:"ruleIndex"`
-	Rule        managedRouteRuleSpec `json:"rule"`
-}
-
-type managedRouteRuleSpec struct {
-	AuthUser []string `json:"auth_user"`
-	Action   string   `json:"action"`
-	Outbound string   `json:"outbound"`
-}
-
-type managedRouteRulePair struct {
-	ClientName  string
-	OutboundTag string
+	ClientId    uint   `json:"clientId"`
+	ClientName  string `json:"clientName"`
+	OutboundId  uint   `json:"outboundId"`
+	OutboundTag string `json:"outboundTag"`
+	Binding     bool   `json:"binding"`
 }
 
 func parseManagedRouteRuleQuery(c *gin.Context) (managedRouteRuleQuery, *service.ClientResourceError) {
@@ -132,119 +117,22 @@ func queryManagedRouteRules(db *gorm.DB, req managedRouteRuleQuery) (*managedRou
 		return nil, err
 	}
 
-	effectivePairs, effectiveAvailable, err := effectiveManagedRoutePairs(db)
-	if err != nil {
-		return nil, err
-	}
 	items := make([]managedRouteRuleRow, 0, len(rows))
 	for _, row := range rows {
-		pair := managedRouteRulePair{ClientName: row.ClientName, OutboundTag: row.OutboundTag}
-		index := 0
-		if effectiveAvailable {
-			index = effectivePairs[pair]
-		}
 		items = append(items, managedRouteRuleRow{
 			ClientId:    row.ClientId,
 			ClientName:  row.ClientName,
 			OutboundId:  row.OutboundId,
 			OutboundTag: row.OutboundTag,
 			Binding:     true,
-			Effective:   effectiveAvailable && index > 0,
-			RuleIndex:   index,
-			Rule: managedRouteRuleSpec{
-				AuthUser: []string{row.ClientName},
-				Action:   "route",
-				Outbound: row.OutboundTag,
-			},
 		})
 	}
 	return &managedRouteRuleResult{
-		Items:              items,
-		Total:              int(total),
-		Page:               req.Page,
-		PageSize:           req.PageSize,
-		EffectiveAvailable: effectiveAvailable,
+		Items:    items,
+		Total:    int(total),
+		Page:     req.Page,
+		PageSize: req.PageSize,
 	}, nil
-}
-
-// effectiveManagedRoutePairs mirrors service.injectManagedRouteRules without
-// building the whole effective config: generated rules are inserted after the
-// leading sniff/hijack-dns actions and keyed by (client name, outbound tag).
-func effectiveManagedRoutePairs(db *gorm.DB) (map[managedRouteRulePair]int, bool, error) {
-	index := make(map[managedRouteRulePair]int)
-	var setting model.Setting
-	res := db.Where("key = ?", "config").Limit(1).Find(&setting)
-	if res.Error != nil {
-		return index, false, res.Error
-	}
-	var rules []json.RawMessage
-	if res.RowsAffected > 0 && strings.TrimSpace(setting.Value) != "" {
-		var root map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(setting.Value), &root); err != nil {
-			return index, false, nil
-		}
-		if rawRoute, ok := root["route"]; ok && len(bytes.TrimSpace(rawRoute)) > 0 && !bytes.Equal(bytes.TrimSpace(rawRoute), []byte("null")) {
-			var route map[string]json.RawMessage
-			if err := json.Unmarshal(rawRoute, &route); err != nil {
-				return index, false, nil
-			}
-			if rawRules, ok := route["rules"]; ok && len(bytes.TrimSpace(rawRules)) > 0 && !bytes.Equal(bytes.TrimSpace(rawRules), []byte("null")) {
-				if err := json.Unmarshal(rawRules, &rules); err != nil {
-					return index, false, nil
-				}
-			}
-		}
-	}
-
-	var bindings []struct {
-		ClientName  string `gorm:"column:client_name"`
-		OutboundTag string `gorm:"column:outbound_tag"`
-	}
-	if err := db.Table("client_egress_bindings").
-		Select("clients.name AS client_name, outbounds.tag AS outbound_tag").
-		Joins("JOIN clients ON clients.id = client_egress_bindings.client_id").
-		Joins("JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
-		Order("client_egress_bindings.client_id ASC").
-		Scan(&bindings).Error; err != nil {
-		return index, false, err
-	}
-	pairs := make(map[managedRouteRulePair]bool, len(bindings))
-	for _, binding := range bindings {
-		pairs[managedRouteRulePair{ClientName: binding.ClientName, OutboundTag: binding.OutboundTag}] = true
-	}
-	filtered := make([]json.RawMessage, 0, len(rules))
-	for _, rule := range rules {
-		if user, tag, ok := database.ExactManagedRulePair(rule); ok && pairs[managedRouteRulePair{ClientName: user, OutboundTag: tag}] {
-			continue
-		}
-		filtered = append(filtered, rule)
-	}
-	insertAt := 0
-	for insertAt < len(filtered) {
-		var probe struct {
-			Action string `json:"action"`
-		}
-		if err := json.Unmarshal(filtered[insertAt], &probe); err != nil {
-			break
-		}
-		if probe.Action == "sniff" || probe.Action == "hijack-dns" {
-			insertAt++
-			continue
-		}
-		break
-	}
-	// Rule positions are 1-based for display; the generated block starts
-	// immediately after the leading sniff/hijack-dns rules. The first generated
-	// rule wins when two clients share a name and route to different outbounds.
-	mergedIndex := insertAt
-	for _, binding := range bindings {
-		mergedIndex++
-		pair := managedRouteRulePair{ClientName: binding.ClientName, OutboundTag: binding.OutboundTag}
-		if _, exists := index[pair]; !exists {
-			index[pair] = mergedIndex
-		}
-	}
-	return index, true, nil
 }
 
 func (h *configSectionAPI) listManagedRouteRules(c *gin.Context) {

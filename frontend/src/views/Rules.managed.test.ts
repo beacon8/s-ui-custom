@@ -24,19 +24,16 @@ const routeSection = () => ok({
   },
 })
 
-const managedRow = (clientId: number, clientName: string, outboundId: number, outboundTag: string, effective = true) => ({
+const managedRow = (clientId: number, clientName: string, outboundId: number, outboundTag: string) => ({
   clientId,
   clientName,
   outboundId,
   outboundTag,
   binding: true,
-  effective,
-  ruleIndex: effective ? clientId + 2 : 0,
-  rule: { auth_user: [clientName], action: 'route', outbound: outboundTag },
 })
 
 const managedPage = (items: ReturnType<typeof managedRow>[], total = items.length, page = 1, pageSize = 10) =>
-  ok({ items, total, page, pageSize, effectiveAvailable: true })
+  ok({ items, total, page, pageSize })
 
 let transport: TestTransport
 let wrapper: VueWrapper | undefined
@@ -88,7 +85,7 @@ afterEach(async () => {
 })
 
 describe('Rules managed route rules', () => {
-  it('shows managed rules read-only with binding and effective badges next to manual rules', async () => {
+  it('shows managed rules read-only with binding notice next to manual rules', async () => {
     await openRules()
     const section = wrapper!.get('[data-testid="managed-rules"]')
     const text = section.text()
@@ -99,8 +96,9 @@ describe('Rules managed route rules', () => {
     expect(text).toContain('bob')
     expect(text).toContain('socks-b')
     expect(text).toContain(i18n.global.t('rule.managed.bound'))
-    expect(text).toContain(i18n.global.t('rule.managed.effectiveOn'))
-    expect(text).not.toContain(i18n.global.t('rule.managed.effectiveOff'))
+    expect(text).toContain(i18n.global.t('rule.managed.bindingNotice'))
+    expect(text).not.toMatch(/effective/i)
+    expect(section.text()).not.toContain(i18n.global.t('rule.managed.rule'))
     // Managed rows are not draggable and expose no edit/delete/move controls.
     expect(section.findAll('tr[draggable="true"]')).toHaveLength(0)
     expect(section.findAll('button[aria-label]')).toHaveLength(0)

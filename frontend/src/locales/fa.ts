@@ -885,11 +885,9 @@ export default {
       client: "کلاینت",
       rule: "قاعده تولیدشده",
       binding: "اتصال",
+      bindingNotice: "فقط اتصال‌های پیکربندی‌شده نمایش داده می‌شوند؛ وضعیت اجرای هسته را نشان نمی‌دهد.",
       bound: "متصل",
       unbound: "متصل نشده",
-      effective: "اعمال‌شده",
-      effectiveOn: "اعمال شد",
-      effectiveOff: "اعمال نشد",
     },
   },
   ruleset: {
