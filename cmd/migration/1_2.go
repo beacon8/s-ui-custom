@@ -1,14 +1,18 @@
 package migration
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"unicode/utf8"
 
 	"github.com/alireza0/s-ui/database/model"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 type InboundData struct {
@@ -16,6 +20,93 @@ type InboundData struct {
 	Tag     string
 	Addrs   json.RawMessage
 	OutJson json.RawMessage
+}
+
+func legacyInboundJSON(value any) (json.RawMessage, bool) {
+	switch value := value.(type) {
+	case []byte:
+		return json.RawMessage(value), true
+	case string:
+		return json.RawMessage(value), true
+	case nil:
+		return json.RawMessage("null"), true
+	default:
+		return nil, false
+	}
+}
+
+func readLegacyInboundFields(db *gorm.DB, tag string) (addrs, out json.RawMessage, err error) {
+	rows, err := db.Raw("SELECT id, addrs, out_json FROM inbound_data WHERE tag = ?", tag).Rows()
+	if err != nil {
+		return nil, nil, errors.New("querying legacy inbound data failed")
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if rows.Err() != nil {
+			return nil, nil, errors.New("reading legacy inbound data failed")
+		}
+		return json.RawMessage("[]"), json.RawMessage("{}"), nil
+	}
+	var id uint
+	var rawAddrs, rawOut any
+	if err := rows.Scan(&id, &rawAddrs, &rawOut); err != nil {
+		return nil, nil, errors.New("scanning legacy inbound data failed")
+	}
+	if rows.Next() {
+		return nil, nil, errors.New("multiple legacy inbound rows match")
+	}
+	if rows.Err() != nil {
+		return nil, nil, errors.New("reading legacy inbound data failed")
+	}
+	addrs, addrsOK := legacyInboundJSON(rawAddrs)
+	out, outOK := legacyInboundJSON(rawOut)
+	if !addrsOK || !outOK {
+		return nil, nil, errors.New("scanning legacy inbound data found an unsupported column type")
+	}
+	compactOut := bytes.TrimSpace(out)
+	if !utf8.Valid(out) || !json.Valid(out) || (compactOut[0] != '{' && string(compactOut) != "null") {
+		return nil, nil, errors.New("invalid legacy inbound output JSON")
+	}
+	return addrs, out, nil
+}
+
+func convertLegacyInboundAddrs(raw json.RawMessage) (json.RawMessage, error) {
+	var addresses []map[string]json.RawMessage
+	if !utf8.Valid(raw) || json.Unmarshal(raw, &addresses) != nil {
+		return nil, errors.New("invalid legacy inbound addresses JSON")
+	}
+	changed := false
+	for _, addr := range addresses {
+		if addr == nil {
+			return nil, errors.New("invalid legacy inbound addresses entry")
+		}
+		if value := string(addr["tls"]); value != "true" && value != "false" {
+			continue
+		}
+		tls := map[string]json.RawMessage{"enabled": addr["tls"]}
+		if insecure := addr["insecure"]; string(insecure) == "true" || string(insecure) == "false" {
+			tls["insecure"] = insecure
+			delete(addr, "insecure")
+		}
+		if name := addr["server_name"]; len(name) > 0 && name[0] == '"' {
+			tls["server_name"] = name
+			delete(addr, "server_name")
+		}
+		tlsJSON, err := json.Marshal(tls)
+		if err != nil {
+			return nil, errors.New("encoding legacy inbound address TLS failed")
+		}
+		addr["tls"] = tlsJSON
+		changed = true
+	}
+	if !changed {
+		return raw, nil
+	}
+	out, err := json.Marshal(addresses)
+	if err != nil {
+		return nil, errors.New("encoding legacy inbound addresses failed")
+	}
+	return out, nil
 }
 
 func moveJsonToDb(db *gorm.DB) error {
@@ -37,86 +128,86 @@ func moveJsonToDb(db *gorm.DB) error {
 		return err
 	}
 	var oldConfig map[string]interface{}
-	err = json.Unmarshal(data, &oldConfig)
-	if err != nil {
-		return err
+	if err := json.Unmarshal(data, &oldConfig); err != nil {
+		return errors.New("decoding legacy configuration failed")
 	}
 
-	oldInbounds := oldConfig["inbounds"].([]interface{})
-	db.Migrator().DropTable(&model.Inbound{})
-	db.AutoMigrate(&model.Inbound{})
-	for _, inbound := range oldInbounds {
+	oldInbounds, ok := oldConfig["inbounds"].([]interface{})
+	if !ok {
+		return errors.New("legacy inbound configuration must be an array")
+	}
+	// Keep interpolated configuration values out of GORM's SQL error logs.
+	inboundDB := db.Session(&gorm.Session{Logger: logger.Discard})
+	if err := inboundDB.Migrator().DropTable(&model.Inbound{}); err != nil {
+		return errors.New("dropping legacy inbounds table failed")
+	}
+	if err := inboundDB.AutoMigrate(&model.Inbound{}); err != nil {
+		return errors.New("rebuilding inbounds table failed")
+	}
+	for index, inbound := range oldInbounds {
 		inbObj, _ := inbound.(map[string]interface{})
 		tag, _ := inbObj["tag"].(string)
+		inboundType, _ := inbObj["type"].(string)
+		if tag == "" || inboundType == "" {
+			return fmt.Errorf("legacy inbound %d is missing its tag or type", index+1)
+		}
+		addrs, out, err := readLegacyInboundFields(inboundDB, tag)
+		if err != nil {
+			return fmt.Errorf("legacy inbound %d: %w", index+1, err)
+		}
+		addrs, err = convertLegacyInboundAddrs(addrs)
+		if err != nil {
+			return fmt.Errorf("legacy inbound %d: %w", index+1, err)
+		}
 		if tlsObj, ok := inbObj["tls"]; ok {
 			var tls_id uint
-			err = db.Raw("SELECT id FROM tls WHERE inbounds like ?", `%"`+tag+`"%`).Find(&tls_id).Error
-			if err != nil {
-				return err
+			if err := inboundDB.Raw("SELECT id FROM tls WHERE inbounds like ?", `%"`+tag+`"%`).Find(&tls_id).Error; err != nil {
+				return fmt.Errorf("looking up TLS for legacy inbound %d failed", index+1)
 			}
 
 			// Bind or Create tls_id
 			if tls_id > 0 {
 				inbObj["tls_id"] = tls_id
 			} else {
-				tls_server, _ := json.MarshalIndent(tlsObj, "", "  ")
+				tls_server, err := json.MarshalIndent(tlsObj, "", "  ")
+				if err != nil {
+					return fmt.Errorf("encoding TLS for legacy inbound %d failed", index+1)
+				}
 				if len(tls_server) > 5 {
 					newTls := &model.Tls{
 						Name:   tag,
 						Server: tls_server,
 						Client: json.RawMessage("{}"),
 					}
-					err = db.Create(newTls).Error
-					if err != nil {
-						return err
+					if err := inboundDB.Create(newTls).Error; err != nil {
+						return fmt.Errorf("writing TLS for legacy inbound %d failed", index+1)
 					}
 					inbObj["tls_id"] = newTls.Id
 				}
 			}
 		}
 
-		var inbData InboundData
-		db.Raw("select id,addrs,out_json from inbound_data where tag = ?", tag).Find(&inbData)
-		if inbData.Id > 0 {
-			inbObj["out_json"] = inbData.OutJson
-			var addrs []map[string]interface{}
-			json.Unmarshal(inbData.Addrs, &addrs)
-			for index, addr := range addrs {
-				if tlsEnable, ok := addr["tls"].(bool); ok {
-					newTls := map[string]interface{}{
-						"enabled": tlsEnable,
-					}
-					if insecure, ok := addr["insecure"].(bool); ok {
-						newTls["insecure"] = insecure
-						delete(addrs[index], "insecure")
-					}
-					if sni, ok := addr["server_name"].(string); ok {
-						newTls["server_name"] = sni
-						delete(addrs[index], "server_name")
-					}
-					addrs[index]["tls"] = newTls
-				}
-			}
-			inbObj["addrs"] = addrs
-		} else {
-			inbObj["out_json"] = json.RawMessage("{}")
-			inbObj["addrs"] = json.RawMessage("[]")
-		}
+		// Attach the validated bytes after decoding the other inbound fields so
+		// the model's generic JSON decoder cannot round extension numbers.
+		delete(inbObj, "addrs")
+		delete(inbObj, "out_json")
 		// Delete deprecated fields
 		delete(inbObj, "sniff")
 		delete(inbObj, "sniff_override_destination")
 		delete(inbObj, "sniff_timeout")
 		delete(inbObj, "domain_strategy")
-		inbJson, _ := json.Marshal(inbObj)
+		inbJson, err := json.Marshal(inbObj)
+		if err != nil {
+			return fmt.Errorf("encoding legacy inbound %d failed", index+1)
+		}
 
 		var newInbound model.Inbound
-		err = newInbound.UnmarshalJSON(inbJson)
-		if err != nil {
-			return err
+		if err := newInbound.UnmarshalJSON(inbJson); err != nil {
+			return fmt.Errorf("decoding reconstructed inbound %d failed", index+1)
 		}
-		err = db.Create(&newInbound).Error
-		if err != nil {
-			return err
+		newInbound.Addrs, newInbound.OutJson = addrs, out
+		if err := inboundDB.Create(&newInbound).Error; err != nil {
+			return fmt.Errorf("writing reconstructed inbound %d failed", index+1)
 		}
 	}
 	delete(oldConfig, "inbounds")
