@@ -683,3 +683,94 @@ SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./se
   - 同组双库 `-race -count=2`：`tmp/06b-logs/06c1-last-family-race-count2.log`（`ok service 55.787s`）；两轮均跑通两个子进程硬隔离场景（每轮 SQLite/PG 业务标记 count=2、无 data race）、超时 probe 均 killed，既有新项/原 reset/PGHistory/V306A/V706B 全 PASS。
   - 构建/静态：`tmp/06b-logs/06c1-last-build-vet-diff.log`（`go build ./...`、`go vet ./...`、`git diff --check` 均 rc=0）；首次隔离验证日志 `tmp/06b-logs/06c1-last-isolation-try.log` 保留。
 - 边界：本轮只验证测试夹具隔离与既有业务回归，不宣称新增业务覆盖；`timeout_probe` 证明父进程对子进程的硬上限杀死/回收，未人为让真实业务子进程 join 挂死（同一 CommandContext 机制适用）；子进程正常路径依赖既有 `t.TempDir`/DB/core cleanup 正常退出无资源残留；未跑容量/整包/发行构建或生产接线，未改其他模块/现场/凭据/其他树/main/版本/发布。
+
+
+## 17. 06C2 交付：per-tracker TCP 排空原语与 UDP 可行性实证（不切消费者）
+
+### 17.1 起点、精确合并与提交边界
+
+- 起点：`3cda8ea17d5ad1b88c11ae9d1398b2cbfaa0a64b`（干净工作树，分支 `beacon8/sui100k-accounting`）。保留此前私有诊断 `tmp/06c2-stop`、`tmp/06c2-drain` 原样不动。
+- 合并前核对：`git merge-base --all HEAD 65e7e807423cde37c1cf1c6eb9fe2e08d7630117` 仅返回起点 HEAD（目标为该 HEAD 的后代）；`git log --no-merges --format= --name-only HEAD..65e7...` 与 `...65e7... ..HEAD` 去空去重交集为空（本侧列表为空）。仅执行授权合并：
+  `git merge --no-ff --no-edit 65e7e807423cde37c1cf1c6eb9fe2e08d7630117`
+  - 合并提交：`2846940ceec155ec610f1d271597ec8da7fcbb82`，双亲
+    `3cda8ea17d5ad1b88c11ae9d1398b2cbfaa0a64b` + `65e7e807423cde37c1cf1c6eb9fe2e08d7630117`。
+  - 合并树：`ad18588554b9ebfafddb0b55eae5233234045321`，与目标树逐字一致；`git diff --stat 65e7... HEAD` 为空（目标全部 blob 保留），复用该 V7.6 树已验证据，未在本单重复 V7.6 整包验收。
+  - 未合其他 SHA、未改 `main`、未切分支或重写历史、未触碰现场/2095/真实凭据/其他树/上游缓存/依赖。
+- 正式提交（仅写区：`core/box.go`、`core/tracker_session.go`、新增 `core/traffic_drain.go`、新增 `core/traffic_drain_test.go`、本文件）：
+  1. `c72ad2dc70f39d4b5986eb8864d2b73b6bccc061` — `feat(core): add per-tracker traffic drain admission primitive`（`core/box.go`、`core/tracker_session.go`、`core/traffic_drain.go`）。
+  2. `1fe225e550a0c18da05fe67e9a4a111df9da0f30` — `test(core): cover TCP drain boundary, lease retention and packet fail-closed gate`（`core/traffic_drain_test.go`）。
+  3. 本 §17 文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+- 未改 `Core.Stop` 对外语义、`core/main.go`、`cronjob/`、`service/`、`api/`、`config`、旧 `SaveStats`/`GetStats`/`ReadTrafficBatch`/计费消费者、schema/备份/spool、版本、发布或前端；生产默认不主动调用 seal。
+
+### 17.2 正式小原语：tracker 自持 gate，默认完全惰性
+
+- `SessionTracker` 内嵌 `trafficDrain trafficDrainState`（零值未封存），`Session` 内嵌两字节候选状态 `trafficDrain trafficDrainCandidate`；不使用 sidecar 全局 map，不新增每字节热锁/诊断 hook，不复制既有 counter/limit/cache/握手逻辑。候选在 `newSessionWithContext` 持有既有 `t.access` 锁时注册（覆盖 `RoutedConnection` / `RoutedPacketConnection` 在返回前）；普通 Start/Stop、快路径和限速/cache/共享计数均不走额外路径。
+- 导出的可测试原语（尚未接入任何生产生命周期/计费消费者）：
+  ```go
+  func (t *SessionTracker) SealTrafficDrain()
+  func (t *SessionTracker) TrafficDrainStatus() TrafficDrainStatus
+  func (t *SessionTracker) WaitTrafficDrain(ctx context.Context) (TrafficDrainStatus, error)
+  ```
+  错误哨兵：`ErrTrafficDrainNotSealed`、`ErrTrafficDrainUnprovable`、`ErrTrafficDrainPacketUnsupported`（可 `errors.Is`/`errors.Join` 组合）。
+  `TrafficDrainStatus{Sealed, Unhanded, InFlightTCP, Rejected, CompletedTCP, UnprovableClosed, PacketUnsupported}`：
+  - `Unhanded`：已在 tracker 阶段登记、尚未被公共 ConnectionManager wrapper 接管/拒绝/关闭（未交接）；
+  - `InFlightTCP`：已被 wrapper 接管、等待原 manager TCP `onClose`（接管/在途）；
+  - `Rejected`：封存后在产生可写计数器或 manager I/O 前拒绝（含封存后 Routed* 拒绝与 manager 入口拒绝）；
+  - `CompletedTCP`：wrapper 收到原 TCP `onClose` 并释放租约；
+  - `UnprovableClosed`：未交给 manager 的 TCP 候选被 Close/注销（绕过 manager、不透明包装或撤销等）——粘性保守失败标量；
+  - `PacketUnsupported`：packet 候选被交给原 manager 或未经过 manager 就关闭——粘性保守失败标量。
+- 封存与准入原子性：
+  - `SealTrafficDrain()` 在同一 `t.access` 锁下置位并唤醒等待；重复调用幂等。`newSessionWithContext` 在同一把锁下先检查 seal，封存后的新路由在创建 session/counter 之前就返回拒绝（只增加 `Rejected`，不交出可写计数器）；`attachSessionCloser` 也检查 seal，封存竞态中未发布 closer 的 tracker 连接会关闭并按拒绝处理。`RoutedConnection` / `RoutedPacketConnection` 在封存且 `newSessionWithContext` 返回 nil 时关闭底层并返回仅被公开 ConnectionManager wrapper 识别的拒绝 marker（`trafficDrainRejectedConn` / `trafficDrainRejectedPacketConn`），由 wrapper 在调用原 manager 之前拒绝并仅调用一次原 `onClose`。
+  - 非拒绝 marker 的候选在 tracker 锁内完成状态转换：TCP 未交接且未封存 → `ManagedTCP`（`unhanded--, inFlightTCP++`）；封存后到达 manager → `Rejected`（`unhanded--, rejected++`）并关闭、不调用原 manager。原 manager `NewConnection` 中的拨号/握手错误在 `onClose` 同步回调时由 wrapper 释放；原 manager TCP copy 正常路径只在**第二方向** `done.Swap(true)` 的 `onClose` 释放，此时两方向 copy/计数回调已完成；wrapper 用 `sync.Once` 保证完成与传递原 `onClose` 恰好一次，重复回调不重复扣减。
+  - 释放只来自原 manager TCP `onClose`；`sessionConn.Close`/session 注销/撤权/Close 调用本身不释放 `ManagedTCP` 租约（`revocation_keeps_managed_lease` 验证）。未交接即被关闭的 TCP 候选不再保留每连接条目，而是汇总为 `UnprovableClosed` 标量；`WaitTrafficDrain` 在无 seal 时返回 `ErrTrafficDrainNotSealed`，有未交接/在途时以 context 取消/超时返回可重试错误（不释放租约、不取批），出现 `UnprovableClosed`/`PacketUnsupported` 时立即保守失败（有界错误而非每连接永久堆积）。sticky 失败不会因重试变为成功。
+- 未识别/绕过路径：wrapper 仅识别直接 `*sessionConn`/`*sessionPacketConn` 或通过公开 `Upstream() any` 链（深度上限 64；无 unsafe/反射/linkname）找到的本 tracker 连接。不透明包装/绕过 manager（如普通 handler 直通）不会交给原 manager 或保持 `Unhanded`（等待超时）；一关闭就转为 `UnprovableClosed` 粘性失败，绝不静默当排空；未受保护的普通原始连接由 wrapper 原样委托，不进入 gate。当前 V7.6 实际配置校验拒绝已废弃的 DNS outbound（`type:"dns"` 在 v1.14 报 deprecated/removed），未在正式测试中伪造该 outbound；用“tracker 候选未经过 manager 直接关闭”覆盖非 manager 接管路径，并在只读审查中保留未来 `adapter.ConnectionHandler`/`PacketConnectionHandler` 分支的保守失败边界。
+- Packet 边界（本单不实现 packet 排空）：
+  - `handlePacketDrainEntry` 在**单个 `t.access` 临界区**内同时判断 seal 和转换状态，避免第二轮诊断中 `isSealed` 与 `markPacketUnsupported` 分成两个临界区的竞态。
+  - 封存后到达的 packet 在计数器/原 manager 之前拒绝（`Rejected++`，关闭且不调用原 `NewPacketConnection`，原 `onClose` 一次）；封存前到达的 packet 标记 `PacketUnsupported++` 并原样委托原 manager（不包裹其 `onClose`、不宣称 TCP 完成）；未交接即关闭的 packet 也计入 `PacketUnsupported`。只要存在任一 packet 候选被委托/关闭，`WaitTrafficDrain` 就返回 `ErrTrafficDrainPacketUnsupported`，不会把“仅 TCP 等待完成”报告为整体成功；packet 在封存后于任何 I/O 前被拒绝、无计数路径时只报告 `Rejected`，不产生 packet 计数资格。
+  - 生产默认不 seal：正常 UDP/历史 packet 仅增加 tracker 内标量，`Core.Stop`/重启不依赖 gate，不因历史 UDP 失效；新核心/新 tracker 状态完全独立（旧 tracker 的 packet 失败不影响新 tracker TCP 成功）。
+- 根本未进计数器的分支：`newSessionWithContext` 在退役认证代际、用户连接数限制、IP 限制等路径在创建 session/counter 前返回 nil，不登记候选，不会污染 gate；路由在进入 tracker 前的 `InboundDetour`、TUN/DNS hijack、`RuleActionHijackDNS`/reject 等分支同样无候选。`go test` 新项 `never_counted_retired_auth`、`never_counted_user_limit` 断言这些情况 gate 保持零未交接/未证明且 seal 后成功。
+- 只读审查真实入口/早失败（未改业务与计费语义；无需 ask 阻断）：
+  - `route.routeConnection` / `routePacketConnection`：detour、TUN+DNS、DNS hijack/reject 在 tracker 循环前返回；tracker 循环后若 outbound 实现 `adapter.ConnectionHandler`/`PacketConnectionHandler`，直调 handler 绕过 `r.connection`（本树上游已移除可配置 DNS outbound；未来/自定义 handler 若不经过 manager 会被 `Unhandled→UnprovableClosed` 或超时捕获，绝不静默成功）；否则进入公开 `r.connection.NewConnection` / `NewPacketConnection`，即本原语的 wrapper。
+  - `route.ConnectionManager.NewConnection` 的缺省/拨号失败、`ReportConnHandshakeSuccess` 失败、TLS spoof 设置失败、`kickWriteHandshake` 失败均会在启动 copy 前同步调用 `onClose`；本原语在调用原 manager 前先登记 `InFlightTCP`，wrapper 的 once 回调在这些路径释放租约。实际 e2e 覆盖真实 closed-port 拨号早错（`early_dial_failure`）；握手成功回调/TLS spoof/kick 错误分支按代码只读核对，未逐一故障注入；若未来 manager 早返回而不调用 `onClose`，lease 保留并由 `WaitTrafficDrain` 超时返回错误，不会假成功。
+  - `route.ConnectionManager.NewPacketConnection` / `packetConnectionCopy` 的首方向 `onClose` 与末计数可分离（§17.4 私有实证），不能在当前公共接口下作为 packet 完成证明；正式原语按上一条保守失败。
+- 开销证据（结构性，无额外热路径锁）：候选为 `Session` 内嵌值字段（无每连接 map 节点/额外分配），登记/状态转换复用既有 `t.access` 锁和整数计数；`WaitTrafficDrain` 的等待 channel 仅在有等待者时惰性分配；每受保护 TCP 连接只多一次 wrapper 查找、一次状态转换和一次 `sync.Once` 回调包装，逐字节 copy/counter/rate/cache/握手路径未增加锁或分支。未为该原语单独运行吞吐基准（受本单“仅一次受影响定向 race”约束），不宣称生产吞吐数值。
+
+### 17.3 正式验证证据
+
+- 唯一正式定向 race 命令（`tmp/06c2-delivery/final-core-race.log`）：
+  `go test -race -v -count=1 ./core`
+  结果：顶层 **148 PASS**、**4 SKIP**（均为该包既有门控/构建标签跳过）、**0 FAIL**；`ok github.com/alireza0/s-ui/core 3.608s`，无 DATA RACE。新增 5 组顶层测试全部 PASS（全部本机随机回环/内存连接，不涉及 DB）：
+  - `TestTrafficDrainTCPBarrierAndControl`（plain/smux 的 barrier/control 四子项）
+  - `TestTrafficDrainRealVLESSTCPAndSmux`（tcp/smux 真实 VLESS 客户端/服务端，各含第二实例隔离）
+  - `TestTrafficDrainEarlyFailureLateRejectionAndBypass`（dial 早错、封存后迟到拒绝、用户限额/退役 auth 未进计数器、非 manager 绕过关闭）
+  - `TestTrafficDrainWrapperCoverage`（透明包装完成、不透明包装超时→关闭后 unprovable、未保护原始连接委托、重复回调 once）
+  - `TestTrafficDrainConcurrentSealAndPacket`（并发 seal/迟到路由、seal 与路由并发、路由后 manager 前 seal、撤权保留租约、packet 先/后到、packet 关闭绕过与旧 tracker 隔离）
+- 构建/静态（`tmp/06c2-delivery/final-build.log`、`final-diff-check.log`）：`go build ./...` rc=0；`git diff --check` rc=0。未跑整包、容量、DB/PG、前端或发行构建。
+- 关键断言（不是仅日志）：
+  - plain/smux barrier（测试内 `N.ExtendedConn` 包装位于 `CounterConn` 之下，经真实 Box Router/tracker/`ConnectionManager` wrapper/direct outbound，无生产 hook）：客户端已收到 `"a"` 时用户计数 `1/0`；seal 后原 `Core.Stop()` 返回（本机短样本 `stop_us=150/144`）且无 pending，关闭客户端使 sessions=0 后仍 `InFlightTCP=1, CompletedTCP=0, UnprovableClosed=0`；取消/40ms 超时后 `InFlightTCP=1`、用户仍 `1/0`、重试不丢状态；释放 barrier 后 `WaitTrafficDrain` 成功，`CompletedTCP=1`，用户/进/出各 `1/1`，原 `onClose` 恰好一次，仅取一次正式批且 ACK 成功、重复 ACK 拒绝、再取空尾批；无屏障 control plain/smux 同样单次 1/1+ACK+空尾批；Stop 原语义与私有等待分开断言。
+  - 真实 VLESS TCP/smux（真实 `Core` + VLESS client/server + echo，无测试 hook）：payload "a"/"b" 后 `InFlightTCP=1`，seal→真实 `Core.Stop`→`WaitTrafficDrain` 完成 `CompletedTCP=1`，各单批 `42/alice 1/1`、inbound/outbound 各 1/1、ACK/no duplicate/empty tail；启动第二个新 Core/tracker 验证旧 tracker 状态不受新实例影响且新实例独立成功。
+  - dial 早错：`CompletedTCP=1, InFlightTCP=0`、原 `onClose` 一次、空批；封存后迟到路由：`Rejected=1`、echo 接受 0、原 `onClose` 一次、空批；用户限额/退役 auth：无候选、gate 零污染；非 manager 绕过关闭/不透明包装：关闭后 `UnprovableClosed=1` 且 `WaitTrafficDrain` 返回 `ErrTrafficDrainUnprovable`（不透明包装先超时保留 `Unhanded=1` 再 fail closed）。
+  - 重复回调：base 同步调用两次 wrapped onClose，原回调仅 1 次、`CompletedTCP=1`；并发 seal：4 在途保持、迟到路由 `Rejected=1`，8 个 seal 并发无竞态，重复完成不重复扣减；路由与 seal 真并发 16 协程最终全为拒绝或粘性不可证明且无未交接泄漏；路由后 manager 前 seal：`Rejected=1`、base 调用 0、原 `onClose` 一次；撤权 `CloseByUser` 后 sessions=0 但 `InFlightTCP=1` 仍等原完成回调。
+  - packet：seal 前委托 `PacketUnsupported=1` 且 `WaitTrafficDrain` 返回 `ErrTrafficDrainPacketUnsupported`；seal 后新 packet `Rejected=1`、底层关闭、原 manager 调用 0、原 `onClose` 一次、无计数路径；packet 关闭绕过 `PacketUnsupported=1`；旧 tracker packet 失败不影响新 tracker TCP `CompletedTCP=1`。
+
+### 17.4 UDP（packet）私有实证：公共接口无法证明末计数完成
+
+在独立忽略目录 `tmp/06c2-packet/` 从精确 `2846940ceec155ec610f1d271597ec8da7fcbb82` 归档（`diagnostic.diff` 仅新增私有测试文件 `core/06c2_packet_diag_test.go`；原 `tmp/06c2-stop`、`tmp/06c2-drain` 未动）。使用真实原 `route.NewConnectionManager`、真实 tracker `RoutedPacketConnection`/`Int64CounterPacketConn`、真实本机回环 UDP echo、真实上游 `packetConnectionCopy`/`bufio.CopyPacket`/`packetCopySession.Transfer`；测试内 `N.PacketConn` 包装位于 `CounterPacketConn` 之下做写前/写后屏障与注入失败，未复制/改写上游、无 unsafe/linkname/私有反射。全部 `-race` PASS，日志：
+
+- `logs/udp-after-race.log`（写后屏障）：`C2P_AFTER_DELIVERED client_received=true user=1/0 barrier_held=true`；关闭入站使上传方向结束后，**第一方向 `onClose` 已触发**：`C2P_AFTER_ONCLOSE_BEFORE_RELEASE ... user=1/0 ... onclose_count=1 barrier_released=false`；释放屏障后：`C2P_AFTER_RELEASE user=1/1 onclose_before_last_count=true onclose_count=1`。证明实际已交付字节的首方向 `onClose` 可在下载末计数之前发生，释放后 `Transfer` 才补上 `1/1`（若按 TCP 方式在 onClose 释放租约将漏计/提前完成）。
+- `logs/udp-before-race.log`（写前屏障）：`client_received=false delivered=false user=1/0`；第一方向 `onClose` 仍在屏障持有期间发生；关闭后释放导致底层写失败，`C2P_BEFORE_FAILURE_COUNTS user=1/0 write_failed=true no_count_on_failure=true delivered=false`，失败不计。
+- `logs/udp-fail-race.log`：注入写失败对照 `user=1/0 write_failed=true no_count_on_failure=true delivered=false onclose_count=1`。
+- `logs/udp-normal-race.log`：无屏障 + 8 Mbps up/down 限速路径 `user=1/1 delivered=true rate_enabled=true onclose_count=1`。
+- `logs/udp-cache-batch-rate-race.log`：缓存成功 `user=3/0`、缓存失败 `user=0/0`；`TransferBatch` 批路径成功 `writer_batches=1 bytes=3 user=3/0`、批写失败 `bytes=0 user=0/0`（批路径仅对无 ratePacketConn 包装的匿名会话可达，命名用户被生产 `ratePacketConn` 包在计数内层，避免猜测）；限速正常路径 `rate_enabled=true user=1/1 target_write_success=true`。
+- 结论与最小上游契约：当前 `route.packetConnectionCopy` 在 `!done.Swap(true)`（第一方向）就调用 `onClose` 后 `common.Close`；`packetCopySession.Transfer/TransferBatch` 在目标写成功之后才更新计数，无公共回调保证两方向均完成。Close 次数/注销/睡眠/两次追零都不能替代。最小所需上游契约：要么修改 `route.ConnectionManager.NewPacketConnection` 使 `onClose` 仅在**两方向 packet copy 均 join/返回**后调用一次（类似 TCP 第二方向），要么公开显式双向 packet copy 完成协调（覆盖 batch/cache/NAT/timeout/unwrap 与 `PacketConnectionHandler` 外发分支）。本单未改上游、未实现 packet 完成排空；正式原语因此对 packet 一律保守失败，TCP 原语独立交付。
+- 私有 UDP 复现产物：`tmp/06c2-packet/{diagnosis.md,diagnostic.diff,commands.log,logs/*}`（diff 已在精确归档上 `patch -p1 --dry-run`/apply 校验一致）。
+
+### 17.5 未测、边界与后续
+
+- 本单未改/未接 `Core.Stop` 调用链、`cronjob`/`StatsJob` 单消费者、service/config/api、DB/spool/ACK/启动重放；封存/等待只是可测试原语，生产未主动 seal，无生产接线声明。
+- 未跑整包/容量/DB/PG/前端/Linux 发行构建；正式只跑一次受影响 `go test -race -v -count=1 ./core`、`go build ./...` 与 `git diff --check`。diff/提交仅限本单写区；旧私有诊断三目录（`tmp/06c2-stop`、`tmp/06c2-drain`、`tmp/06c2-packet`）均保留在 gitignored `tmp/`。
+- TCP barrier 正式测试用测试内 `N.ExtendedConn` 包装（位于 CounterConn 下）经真实 Box Router/tracker/原 ConnectionManager/直接出口路径验证延迟计数与 Stop；不是实际 VLESS 协议帧路径的 barrier；真实 VLESS 普通/smux 测试另行以真实 Core/client/echo 验证 seal/Stop/批/隔离，无 barrier。
+- 本树可配置出口中没有正在使用的 `ConnectionHandler`/`PacketConnectionHandler`（DNS outbound v1.14 已从配置移除并报错）；未来自定义 handler/包装若绕过 manager，仅能通过“未交接→关闭则 UnprovableClosed / 不关闭则超时”绝不静默成功，无法证明其计数完成。未识别包装若隐藏 sessionConn 且不经过公开 `Upstream()`，同样走保守路径。
+- 未逐一故障注入真实握手成功回调/TLS spoof/kickWriteHandshake 早失败分支（只读核对并实跑拨号早错）；若 base 未来早返回而不调用 onClose，租约保留并超时失败，不假释放。
+- UDP 私有实证仅本机回环 UDP echo 单流 + 测试包装屏障；未覆盖 QUIC/Hysteria/TUIC/AnyTLS/UDP 大规模并发/真实丢包/多租户限速；批路径覆盖匿名无 rate 包装的 `TransferBatch`，不等同于命名用户经 ratePacketConn 可达；需上游双向完成契约后方可考虑正式 packet 排空。
+- 后续生产接线需另行授权：旧 tracker seal→原 `Core.Stop`→有界可重试 drain（超时保留旧 tracker/pending，不启动新消费者）→旧 tracker 最后单次 durable 结算/ACK→再启用新实例；`CronJob.Stop` 等待运行 job context、单消费者切换、恢复/导入/维护阻断与在线清尾需统一门禁；本单完成且未启用。
