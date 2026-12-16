@@ -146,20 +146,107 @@ describe('Basics.vue owned section draft and atomic patch save', () => {
     expect(transport.requests.some(r => r.url === 'api/save')).toBe(false)
   })
 
-  it('does not clear existing config when section load fails', async () => {
+  it('does not clear existing config on load failure and allows retry on the same page', async () => {
     const existing = { log: { level: 'error' } } as unknown as Config
     Data().setNewData({ config: existing })
+    let gets = 0
     transport.setHandler((req) => {
-      if (req.method === 'GET' && req.url === 'api/config/sections/basics') return fail('section unavailable')
+      if (req.method === 'GET' && req.url === 'api/config/sections/basics') {
+        gets++
+        if (gets === 1) return fail('section unavailable')
+        return ok({ section: 'basics', value: { log: { level: 'warn' } }, version: 'basics-retry-v1' })
+      }
       return ok({})
     })
     const w = mountBasics()
     await settle()
     const vm = w.vm as unknown as Record<string, any>
     expect(Data().config).toEqual(existing)
+    expect(vm.sectionReady).toBe(false)
     expect(vm.errorMessage).toContain('section unavailable')
-    expect(saveButton(w).attributes('disabled')).toBeDefined()
+    expect(w.find('.ant-collapse').exists()).toBe(false)
+    expect(w.findAll('button').some(item => item.text().trim() === 'Save')).toBe(false)
+    vm.appConfig.log.level = 'debug'
+    await vm.saveConfig()
+    expect(transport.find('POST', 'api/config/sections/basics')).toHaveLength(0)
     expect(transport.requests.some(r => r.url === 'api/save')).toBe(false)
     expect(vi.mocked(push.error)).toHaveBeenCalled()
+
+    const refresh = w.findAll('button').find(item => item.text().trim() === i18n.global.t('ui.dbAdmin.refresh'))
+    expect(refresh).toBeTruthy()
+    await refresh!.trigger('click')
+    await settle()
+    expect(vm.sectionReady).toBe(true)
+    expect(vm.basicsVersion).toBe('basics-retry-v1')
+    expect(vm.appConfig.log.level).toBe('warn')
+    expect(saveButton(w).attributes('disabled')).toBeDefined()
+    expect(Data().config).toEqual(existing)
+  })
+
+  it('blocks editing and submission until the initial GET returns, then loads valid data', async () => {
+    let resolveLoad: ((reply: TransportReply) => void) | null = null
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/config/sections/basics') {
+        return new Promise<TransportReply>(resolve => { resolveLoad = resolve })
+      }
+      return ok({})
+    })
+    const w = mountBasics()
+    await settle()
+    const vm = w.vm as unknown as Record<string, any>
+    expect(w.find('.ant-collapse').exists()).toBe(false)
+    expect(vm.sectionReady).toBe(false)
+    expect(w.findAll('button').some(item => item.text().trim() === 'Save')).toBe(false)
+    await vm.saveConfig()
+    vm.enableNtp = true
+    expect(vm.appConfig.ntp.enabled).toBeUndefined()
+    expect(transport.find('POST', 'api/config/sections/basics')).toHaveLength(0)
+    expect(resolveLoad).toBeTruthy()
+    resolveLoad!(ok({ section: 'basics', value: { log: { level: 'info' } }, version: 'basics-v1' }))
+    await settle()
+    expect(vm.sectionReady).toBe(true)
+    expect(vm.basicsVersion).toBe('basics-v1')
+    expect(vm.appConfig.log.level).toBe('info')
+    const logPanel = w.findAll('.ant-collapse-header').find(item => item.text().includes(i18n.global.t('basic.log.title')))
+    expect(logPanel).toBeTruthy()
+    await logPanel!.trigger('click')
+    const output = w.get('input:not([type="search"])')
+    expect(saveButton(w).attributes('disabled')).toBeDefined()
+    await output.setValue('after-load.log')
+    expect(vm.appConfig.log.output).toBe('after-load.log')
+    expect(saveButton(w).attributes('disabled')).toBeUndefined()
+  })
+
+  it('rejects malformed basics responses (missing version or bad shape) without enabling edits, then retries', async () => {
+    const responses: TransportReply[] = [
+      ok({ section: 'basics', value: { log: { level: 'debug' } }, version: '   ' }),
+      ok({ section: 'basics', value: { log: ['not-object'] }, version: 'bad-v1' }),
+      ok({ section: 'basics', value: null, version: 'bad-v2' }),
+      ok({ section: 'basics', value: { log: { level: 'warn' } }, version: 'good-v1' }),
+    ]
+    let request = 0
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/config/sections/basics') {
+        return responses[Math.min(request++, responses.length - 1)]
+      }
+      return ok({})
+    })
+    const w = mountBasics()
+    await settle()
+    const vm = w.vm as unknown as Record<string, any>
+    for (let i = 0; i < 3; i++) {
+      expect(vm.sectionReady).toBe(false)
+      expect(vm.errorMessage).not.toBe('')
+      expect(w.find('.ant-collapse').exists()).toBe(false)
+      expect(transport.find('POST', 'api/config/sections/basics')).toHaveLength(0)
+      const refresh = w.findAll('button').find(item => item.text().trim() === i18n.global.t('ui.dbAdmin.refresh'))
+      expect(refresh).toBeTruthy()
+      await refresh!.trigger('click')
+      await settle()
+    }
+    expect(vm.sectionReady).toBe(true)
+    expect(vm.basicsVersion).toBe('good-v1')
+    expect(vm.appConfig.log.level).toBe('warn')
+    expect(transport.find('POST', 'api/config/sections/basics')).toHaveLength(0)
   })
 })

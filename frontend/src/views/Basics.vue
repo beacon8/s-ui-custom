@@ -6,6 +6,14 @@
     :message="errorMessage"
     style="margin-bottom: 12px;"
   />
+  <a-button
+    v-if="!sectionReady"
+    type="primary"
+    :loading="loading"
+    @click="loadBasicsSection"
+  >
+    {{ $t('ui.dbAdmin.refresh') }}
+  </a-button>
   <a-alert
     v-if="saveNotice"
     :type="applyAlertType"
@@ -14,6 +22,7 @@
     style="margin-bottom: 12px;"
   />
   <a-row
+    v-if="sectionReady"
     :gutter="[12, 12]"
     justify="center"
     style="margin-bottom: 12px;"
@@ -30,6 +39,7 @@
     </a-col>
   </a-row>
   <HttpClientVue
+    v-if="sectionReady"
     v-model="httpClientModal.visible"
     :visible="httpClientModal.visible"
     :index="httpClientModal.index"
@@ -38,7 +48,7 @@
     @close="httpClientModal.visible = false"
     @save="saveHttpClient"
   />
-  <a-collapse>
+  <a-collapse v-if="sectionReady">
     <a-collapse-panel
       key="log"
       :header="$t('basic.log.title')"
@@ -726,6 +736,7 @@ import {
   cloneBasicsDraft,
   emptyBasicsDraft,
   hasBasicsChanges,
+  isPlainObject,
   normalizeBasicsSection,
   type BasicsDraft,
   type BasicsPresent,
@@ -743,15 +754,31 @@ const basicsDraft = ref<BasicsDraft>(emptyBasicsDraft())
 const savedBasics = ref<BasicsDraft>(emptyBasicsDraft())
 const basicsPresent = ref<BasicsPresent>({ log: false, ntp: false, experimental: false, http_clients: false })
 const basicsVersion = ref('')
+const sectionReady = computed(() => basicsVersion.value !== '')
+let loadSeq = 0
 
 const appConfig = computed((): Config => <Config><unknown>basicsDraft.value)
 
+const validBasicsPayload = (value: unknown): boolean => {
+  if (!isPlainObject(value)) return false
+  if (Object.prototype.hasOwnProperty.call(value, 'log') && !isPlainObject(value.log)) return false
+  if (Object.prototype.hasOwnProperty.call(value, 'ntp') && !isPlainObject(value.ntp)) return false
+  if (Object.prototype.hasOwnProperty.call(value, 'experimental') && !isPlainObject(value.experimental)) return false
+  if (Object.prototype.hasOwnProperty.call(value, 'http_clients') && !Array.isArray(value.http_clients)) return false
+  if (Array.isArray(value.http_clients) && value.http_clients.some((item: unknown) => !isPlainObject(item))) return false
+  return true
+}
+
 const loadBasicsSection = async () => {
+  if (loading.value) return
+  const seq = ++loadSeq
   loading.value = true
   errorMessage.value = ''
   try {
     const msg = await getConfigSection<unknown>('basics')
-    if (!msg.success || !msg.obj) {
+    if (seq !== loadSeq) return
+    const version = typeof msg.obj?.version === 'string' ? msg.obj.version.trim() : ''
+    if (!msg.success || !msg.obj || !version || !validBasicsPayload(msg.obj.value)) {
       errorMessage.value = msg.msg || i18n.global.t('failed')
       push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
       return
@@ -760,9 +787,11 @@ const loadBasicsSection = async () => {
     basicsDraft.value = cloneBasicsDraft(loaded.draft)
     savedBasics.value = cloneBasicsDraft(loaded.draft)
     basicsPresent.value = loaded.present
-    basicsVersion.value = msg.obj.version
+    basicsVersion.value = version
+    saveNotice.value = ''
+    applyResult.value = undefined
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -773,7 +802,7 @@ onBeforeMount(() => {
 const stateChange = computed(() => hasBasicsChanges(savedBasics.value, basicsDraft.value, basicsPresent.value))
 
 const saveConfig = async () => {
-  if (loading.value || !stateChange.value) return
+  if (loading.value || !sectionReady.value || !stateChange.value) return
   loading.value = true
   errorMessage.value = ''
   saveNotice.value = ''
@@ -782,7 +811,8 @@ const saveConfig = async () => {
   try {
     const patch = buildBasicsPatch(savedBasics.value, submitted, basicsPresent.value)
     const msg = await saveConfigSection('basics', patch, basicsVersion.value)
-    if (!msg.success || !msg.obj) {
+    const savedVersion = typeof msg.obj?.version === 'string' ? msg.obj.version.trim() : ''
+    if (!msg.success || !msg.obj || !savedVersion || !validBasicsPayload(msg.obj.value)) {
       errorMessage.value = msg.msg || i18n.global.t('failed')
       push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
       return
@@ -790,7 +820,7 @@ const saveConfig = async () => {
     const saved = normalizeBasicsSection(msg.obj.value)
     savedBasics.value = cloneBasicsDraft(saved.draft)
     basicsPresent.value = saved.present
-    basicsVersion.value = msg.obj.version
+    basicsVersion.value = savedVersion
     // Preserve any edits made while the save was in flight.
     if (basicsJsonEqual(basicsDraft.value, submitted)) {
       basicsDraft.value = cloneBasicsDraft(saved.draft)
@@ -840,22 +870,28 @@ const httpClientHeaders = computed(() => [
 const httpClientModal = ref({ visible: false, index: -1, data: "" })
 
 const showHttpClientModal = (index: number) => {
+  if (!sectionReady.value) return
   httpClientModal.value.index = index
   httpClientModal.value.data = index == -1 ? '' : JSON.stringify(httpClients.value[index])
   httpClientModal.value.visible = true
 }
 
 const saveHttpClient = (data: HttpClient) => {
+  if (!sectionReady.value) return
   if (httpClientModal.value.index == -1) httpClients.value.push(data)
   else httpClients.value[httpClientModal.value.index] = data
   httpClientModal.value.visible = false
 }
 
-const delHttpClient = (index: number) => { httpClients.value.splice(index, 1) }
+const delHttpClient = (index: number) => {
+  if (!sectionReady.value) return
+  httpClients.value.splice(index, 1)
+}
 
 const enableNtp = computed({
   get() { return appConfig.value.ntp?.enabled?? false },
-  set(v:boolean) { 
+  set(v:boolean) {
+    if (!sectionReady.value) return
     if (v){
       appConfig.value.ntp = <Ntp>{ enabled: true, server: 'time.apple.com', server_port: 123, interval: '30m'}
     } else { appConfig.value.ntp = <Ntp>{}  }
@@ -865,6 +901,7 @@ const enableNtp = computed({
 const ntpInterval = computed({
   get(): number | null { return appConfig.value.ntp?.interval? parseInt(appConfig.value.ntp?.interval.replace('m','')) : null },
   set(v:number) {
+    if (!sectionReady.value) return
     if (!appConfig.value.ntp) return
     if (v > 0) appConfig.value.ntp.interval = v + 'm'
     else delete appConfig.value.ntp.interval
@@ -873,7 +910,8 @@ const ntpInterval = computed({
 
 const enableCacheFile = computed({
   get() { return appConfig.value.experimental.cache_file?.enabled?? false },
-  set(v:boolean) { 
+  set(v:boolean) {
+    if (!sectionReady.value) return
     if (v){
       appConfig.value.experimental.cache_file = { enabled: true }
     } else { delete appConfig.value.experimental.cache_file  }
@@ -882,23 +920,33 @@ const enableCacheFile = computed({
 
 const enableClashApi = computed({
   get() { return appConfig.value.experimental.clash_api != undefined },
-  set(v:boolean) { appConfig.value.experimental.clash_api = v ? { external_controller: '127.0.0.1:9090' } : undefined }
+  set(v:boolean) {
+    if (!sectionReady.value) return
+    appConfig.value.experimental.clash_api = v ? { external_controller: '127.0.0.1:9090' } : undefined
+  }
 })
 
 const enableV2rayApi = computed({
   get() { return appConfig.value.experimental.v2ray_api != undefined },
-  set(v:boolean) { appConfig.value.experimental.v2ray_api = v ? { listen: '127.0.0.1:8080', stats: { enabled: false, inbounds: [], outbounds: [], users: [] }} : undefined }
+  set(v:boolean) {
+    if (!sectionReady.value) return
+    appConfig.value.experimental.v2ray_api = v ? { listen: '127.0.0.1:8080', stats: { enabled: false, inbounds: [], outbounds: [], users: [] }} : undefined
+  }
 })
 
 const enableDebug = computed({
   get() { return appConfig.value.experimental.debug != undefined },
-  set(v:boolean) { appConfig.value.experimental.debug = v ? {} : undefined }
+  set(v:boolean) {
+    if (!sectionReady.value) return
+    appConfig.value.experimental.debug = v ? {} : undefined
+  }
 })
 
 // sing-box rejects an empty memory_limit, so a cleared field drops the key.
 const debugMemoryLimit = computed({
   get() { return appConfig.value.experimental.debug?.memory_limit ?? '' },
   set(v:string|null) {
+    if (!sectionReady.value) return
     if (!appConfig.value.experimental.debug) return
     if (v) appConfig.value.experimental.debug.memory_limit = v
     else delete appConfig.value.experimental.debug.memory_limit
@@ -908,6 +956,7 @@ const debugMemoryLimit = computed({
 const debugGcPercent = computed({
   get() { return appConfig.value.experimental.debug?.gc_percent },
   set(v:number|string|null) {
+    if (!sectionReady.value) return
     if (!appConfig.value.experimental.debug) return
     if (typeof v == 'number') appConfig.value.experimental.debug.gc_percent = v
     else delete appConfig.value.experimental.debug.gc_percent
@@ -918,6 +967,7 @@ const origin = computed({
   get() { return appConfig.value.experimental.clash_api?.access_control_allow_origin &&
     appConfig.value.experimental.clash_api.access_control_allow_origin.length>0 ? appConfig.value.experimental.clash_api.access_control_allow_origin.join(',') : '' },
   set(v:string) {
+    if (!sectionReady.value) return
     // Guarded on clash_api, not on the field itself. The old test required the
     // list to already exist, so the input silently discarded everything typed
     // into it until one was set some other way.

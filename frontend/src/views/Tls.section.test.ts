@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { reactive } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
@@ -178,20 +179,145 @@ describe('Tls.vue certificate_providers section draft', () => {
     expect(saveButton(w).attributes('disabled')).toBeUndefined()
   })
 
-  it('does not clear existing config when providers load fails', async () => {
+  it('does not clear existing config when providers load fails and retries on the same page', async () => {
     const existing = { certificate_providers: initialProviders } as unknown as Config
     Data().setNewData({ config: existing })
+    let gets = 0
     transport.setHandler((req) => {
-      if (req.method === 'GET' && req.url === 'api/config/sections/certificate_providers') return fail('providers unavailable')
+      if (req.method === 'GET' && req.url === 'api/config/sections/certificate_providers') {
+        gets++
+        if (gets === 1) return fail('providers unavailable')
+        return ok({ section: 'certificate_providers', value: [initialProviders[0]], version: 'prov-retry-v1' })
+      }
       return ok({})
     })
     const w = mountTls()
     await settle()
     const vm = w.vm as unknown as Record<string, any>
     expect((Data().config as any).certificate_providers).toEqual(initialProviders)
+    expect(vm.providerReady).toBe(false)
     expect(vm.providerError).toContain('providers unavailable')
-    expect(saveButton(w).attributes('disabled')).toBeDefined()
+    expect(w.findAll('button').some(item => item.text().trim() === 'Save')).toBe(false)
+    vm.showProviderModal(-1)
+    expect(vm.providerModal.visible).toBe(false)
+    await vm.saveProviderModal(initialProviders[0])
+    expect(await vm.saveProviders()).toBe(false)
+    expect(transport.find('POST', 'api/config/sections/certificate_providers')).toHaveLength(0)
     expect(transport.requests.some(r => r.url === 'api/save')).toBe(false)
     expect(vi.mocked(push.error)).toHaveBeenCalled()
+    const refresh = w.findAll('button').find(item => item.text().trim() === i18n.global.t('ui.dbAdmin.refresh'))
+    expect(refresh).toBeTruthy()
+    await refresh!.trigger('click')
+    await settle()
+    expect(vm.providerReady).toBe(true)
+    expect(vm.providersVersion).toBe('prov-retry-v1')
+    expect(vm.providers).toHaveLength(1)
+    expect(saveButton(w).attributes('disabled')).toBeDefined()
+    expect((Data().config as any).certificate_providers).toEqual(initialProviders)
+  })
+
+  it('blocks provider editing while the first GET is pending but keeps TLS entity CRUD usable', async () => {
+    let resolveLoad: ((reply: TransportReply) => void) | null = null
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/config/sections/certificate_providers') {
+        return new Promise<TransportReply>(resolve => { resolveLoad = resolve })
+      }
+      if (req.method === 'POST' && req.url === 'api/save') return ok({ tls: [], config: {} })
+      return ok({})
+    })
+    const w = mountTls()
+    await settle()
+    const vm = w.vm as unknown as Record<string, any>
+    expect(vm.providerReady).toBe(false)
+    expect(w.findAll('button').some(item => item.text().trim() === 'Save')).toBe(false)
+    expect(await vm.saveProviders()).toBe(false)
+    vm.showProviderModal(-1)
+    expect(vm.providerModal.visible).toBe(false)
+    await vm.cloneProvider(0)
+    await vm.delProvider(0)
+    expect(transport.find('POST', 'api/config/sections/certificate_providers')).toHaveLength(0)
+    // TLS entity CRUD stays independently usable while providers are not ready.
+    await vm.saveModal({ id: 1, name: 'tls-during-provider-load', server: {}, client: {} })
+    expect(transport.find('POST', 'api/save')).toHaveLength(1)
+    expect(resolveLoad).toBeTruthy()
+    resolveLoad!(ok({ section: 'certificate_providers', value: [initialProviders[0]], version: 'prov-v1' }))
+    await settle()
+    expect(vm.providerReady).toBe(true)
+    expect(vm.providers).toHaveLength(1)
+    expect(saveButton(w).attributes('disabled')).toBeDefined()
+  })
+
+  it('rejects malformed provider array responses instead of normalizing them to an empty writable draft', async () => {
+    const responses: TransportReply[] = [
+      ok({ section: 'certificate_providers', value: null, version: 'bad-v1' }),
+      ok({ section: 'certificate_providers', value: { tag: 'not-array' }, version: 'bad-v2' }),
+      ok({ section: 'certificate_providers', value: [1], version: 'bad-v3' }),
+      ok({ section: 'certificate_providers', value: [], version: '   ' }),
+      ok({ section: 'certificate_providers', value: [], version: 'good-v1' }),
+    ]
+    let request = 0
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/config/sections/certificate_providers') {
+        return responses[Math.min(request++, responses.length - 1)]
+      }
+      return ok({})
+    })
+    const w = mountTls()
+    await settle()
+    const vm = w.vm as unknown as Record<string, any>
+    for (let i = 0; i < 4; i++) {
+      expect(vm.providerReady).toBe(false)
+      expect(vm.providerError).not.toBe('')
+      expect(w.findAll('button').some(item => item.text().trim() === 'Save')).toBe(false)
+      expect(await vm.saveProviders()).toBe(false)
+      expect(transport.find('POST', 'api/config/sections/certificate_providers')).toHaveLength(0)
+      const refresh = w.findAll('button').find(item => item.text().trim() === i18n.global.t('ui.dbAdmin.refresh'))
+      expect(refresh).toBeTruthy()
+      await refresh!.trigger('click')
+      await settle()
+    }
+    expect(vm.providerReady).toBe(true)
+    expect(vm.providersVersion).toBe('good-v1')
+    expect(vm.providers).toEqual([])
+    expect(transport.find('POST', 'api/config/sections/certificate_providers')).toHaveLength(0)
+  })
+
+  it.each(['reopened', 'edited'])('keeps a %s provider modal open after its pending save returns', async (action) => {
+    let resolveSave: ((reply: TransportReply) => void) | null = null
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/config/sections/certificate_providers') {
+        return ok({ section: 'certificate_providers', value: [initialProviders[0]], version: 'prov-v1' })
+      }
+      if (req.method === 'POST' && req.url === 'api/config/sections/certificate_providers') {
+        return new Promise<TransportReply>(resolve => { resolveSave = resolve })
+      }
+      return ok({})
+    })
+    const w = mountTls()
+    await settle()
+    const vm = w.vm as unknown as Record<string, any>
+    vm.showProviderModal(0)
+    expect(vm.providerModal.visible).toBe(true)
+    const submitted = reactive({ ...initialProviders[0], tag: 'p-old-save' })
+    const oldSave = vm.saveProviderModal(submitted)
+    await settle()
+    expect(resolveSave).toBeTruthy()
+    if (action === 'reopened') {
+      vm.closeProviderModal()
+      await settle()
+      vm.showProviderModal(-1)
+    } else {
+      submitted.tag = 'p-new-input'
+    }
+    const index = action === 'reopened' ? -1 : 0
+    expect(vm.providerModal.visible).toBe(true)
+    expect(vm.providerModal.index).toBe(index)
+    resolveSave!(ok({ section: 'certificate_providers', value: [{ ...initialProviders[0], tag: 'p-old-save' }], version: 'prov-v2', apply: { state: 'applied', version: '2' } }))
+    await oldSave
+    await settle()
+    expect(vm.providerModal.visible).toBe(true)
+    expect(vm.providerModal.index).toBe(index)
+    expect(vm.providers[0].tag).toBe(action === 'edited' ? 'p-new-input' : 'p-old-save')
+    expect(vm.providersVersion).toBe('prov-v2')
   })
 })
