@@ -48,7 +48,7 @@ func (s *ServicesService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 	var services []*model.Service
 	err := db.Model(model.Service{}).Preload("Tls").Find(&services).Error
 	if err != nil {
-		return nil, err
+		return nil, newStorageReadError(err)
 	}
 	for _, srv := range services {
 		srvJson, err := srv.MarshalJSON()

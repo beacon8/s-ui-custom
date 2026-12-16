@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 
@@ -918,13 +919,98 @@ type clientRuntimeTarget struct {
 	Name string
 }
 
-// sampleClientRuntime returns nil until stable-ID runtime/session indexing
-// (05/09) is connected. The current core trackers are keyed by client name, so
-// resolving a new stable id by name could attach a deleted client's old
-// connections or traffic to a same-name replacement. Unknown is reported as
-// runtime:null (explicit JSON null), never offline/zero.
-func sampleClientRuntime(_ []clientRuntimeTarget, fallbackMs int64) (map[uint]*ClientRuntime, int64) {
-	return nil, fallbackMs
+// sampleClientRuntime returns a bounded stable-ID runtime view for the current
+// page. One immutable authorization snapshot plus the same live Core/Box
+// tracker is verified before and after one ClientRuntimeSummarySnapshot read
+// for at most 100 IDs. Traffic/connections/IPs key on stable ClientID, never
+// by name or legacy onlineResources. Unknown (stopped/unpublished/changed
+// core, box, tracker or snapshot, same-name old identity, or unprovable
+// offline in batch mode) is runtime:null, never offline/zero.
+func sampleClientRuntime(targets []clientRuntimeTarget, fallbackMs int64) (map[uint]*ClientRuntime, int64) {
+	if len(targets) == 0 {
+		return nil, fallbackMs
+	}
+	if len(targets) > clientRuntimeMaxIDs {
+		targets = targets[:clientRuntimeMaxIDs]
+	}
+	c := corePtr
+	if c == nil || !c.IsRunning() {
+		return nil, fallbackMs
+	}
+	box := c.GetInstance()
+	if box == nil {
+		return nil, fallbackMs
+	}
+	tracker := box.SessionTracker()
+	if tracker == nil {
+		return nil, fallbackMs
+	}
+	ctx := c.GetCtx()
+	registry := identity.RegistryFromContext(ctx)
+	if registry == nil || !tracker.IdentityRegistryMatches(registry) {
+		return nil, fallbackMs
+	}
+	snap := registry.Acquire()
+	ids := make([]uint64, 0, len(targets))
+	names := make([]string, 0, len(targets))
+	seen := make(map[uint64]struct{}, len(targets))
+	for _, target := range targets {
+		if target.ID == 0 || target.Name == "" {
+			continue
+		}
+		id, ok := snap.Lookup(target.Name)
+		if !ok || id != uint64(target.ID) {
+			continue
+		}
+		if _, loaded := seen[id]; loaded {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+		names = append(names, target.Name)
+	}
+	if len(ids) == 0 {
+		return nil, fallbackMs
+	}
+	summary := tracker.ClientRuntimeSummarySnapshot(ids, names...)
+	// Prove the exact same Core/Box/tracker/authorization snapshot and that the
+	// core was still running/current when the tracker read finished.
+	if corePtr != c || !c.IsRunning() || c.GetInstance() != box || c.GetCtx() != ctx || box.SessionTracker() != tracker {
+		return nil, fallbackMs
+	}
+	if identity.RegistryFromContext(ctx) != registry || registry.Revision() != snap.Revision() || !tracker.IdentityRegistryMatches(registry) {
+		return nil, fallbackMs
+	}
+	if !summary.Running || summary.Instance == "" || summary.SampledAt <= 0 {
+		return nil, fallbackMs
+	}
+	result := make(map[uint]*ClientRuntime, len(summary.Clients))
+	for _, entry := range summary.Clients {
+		if entry.ClientID == 0 {
+			continue
+		}
+		if entry.Ambiguous {
+			// Unmanaged same-name activity means the stable-id view is
+			// incomplete; the display name only vetoes, never affirms.
+			continue
+		}
+		if !summary.ActivityKnown && entry.Connections == 0 {
+			// Batch mode has no second online publication: only a live
+			// connection can prove online; otherwise report null, not offline.
+			continue
+		}
+		result[uint(entry.ClientID)] = &ClientRuntime{
+			Online:      entry.Online,
+			Connections: entry.Connections,
+			IPs:         entry.IPCount,
+			UpBps:       nil,
+			DownBps:     nil,
+		}
+	}
+	if len(result) == 0 {
+		return nil, summary.SampledAt
+	}
+	return result, summary.SampledAt
 }
 
 // ClientRuntimePage samples runtime and usage for at most 100 stable ids in

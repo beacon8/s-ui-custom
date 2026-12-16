@@ -1,6 +1,7 @@
 package service
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -457,7 +458,7 @@ func (s *InboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 	var inbounds []*model.Inbound
 	err := db.Model(model.Inbound{}).Preload("Tls").Where("enable = ?", true).Find(&inbounds).Error
 	if err != nil {
-		return nil, err
+		return nil, newStorageReadError(err)
 	}
 	for _, inbound := range inbounds {
 		inboundJson, err := inbound.MarshalJSON()
@@ -493,22 +494,22 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 		inboundType = util.ShadowsocksClientConfigKey(method)
 	}
 
-	var users []string
+	var rawUsers []sql.NullString
 
 	var err error
 	if db.Dialector.Name() == "postgres" {
 		err = db.Raw(
 			fmt.Sprintf(`SELECT convert_from(clients.config, 'UTF8')::jsonb ->> ?::text
 			FROM clients WHERE enable = true AND %s`, condition),
-			append([]any{inboundType}, args...)...).Scan(&users).Error
+			append([]any{inboundType}, args...)...).Scan(&rawUsers).Error
 	} else {
 		err = db.Raw(
 			fmt.Sprintf(`SELECT json_extract(CAST(clients.config AS TEXT), "$.%s")
 			FROM clients WHERE enable = true AND %s`,
-				inboundType, condition), args...).Scan(&users).Error
+				inboundType, condition), args...).Scan(&rawUsers).Error
 	}
 	if err != nil {
-		return nil, err
+		return nil, newStorageReadError(err)
 	}
 	stripVision := false
 	if inboundType == "vless" {
@@ -521,7 +522,11 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 	method, _ := inbound["method"].(string)
 
 	var usersJson []json.RawMessage
-	for _, user := range users {
+	for _, raw := range rawUsers {
+		if !raw.Valid {
+			return nil, common.NewError("inbound user configuration is NULL")
+		}
+		user := raw.String
 		if method != "" && util.IsShadowsocks2022(method) {
 			var fields map[string]interface{}
 			if json.Unmarshal([]byte(user), &fields) == nil {

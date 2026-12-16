@@ -689,7 +689,12 @@ func TestCoreApplyImportUnifiedRecoveryAndRetry(t *testing.T) {
 		db, inbound, _ := setupProductionApplyCore(t, nil)
 		prevSeam := applyImportCore
 		applyImportCore = nil
-		t.Cleanup(func() { applyImportCore = prevSeam })
+		t.Cleanup(func() {
+			applyImportCore = prevSeam
+			coreApplyMarkAppliedHook = nil
+			coreApplyCommitHook = nil
+			coreApplySkipPublishHook = nil
+		})
 
 		var countsMu sync.Mutex
 		reloadCount := 0
@@ -713,9 +718,26 @@ func TestCoreApplyImportUnifiedRecoveryAndRetry(t *testing.T) {
 			}
 			return n
 		}
+		stateAfter := func() coreApplyState {
+			t.Helper()
+			st, err := loadCoreApplyStateTx(db, false)
+			if err != nil {
+				t.Fatalf("load core apply state: %v", err)
+			}
+			return st
+		}
+		cfg := &ConfigService{}
 
-		// Commit succeeds but publish is skipped (simulated crash after commit).
+		// Cold start after a stopped, commit-succeeded import: no online
+		// reload_config is executed; the real Box starts from the committed
+		// snapshot and the same version becomes applied.
 		coreApplySkipPublishHook = func(handle CoreApplyHandle) bool { return true }
+		if err := cfg.StopCore(); err != nil {
+			t.Fatalf("StopCore before skip-publish import: %v", err)
+		}
+		if corePtr != nil && corePtr.IsRunning() {
+			t.Fatal("core still running before skip-publish import")
+		}
 		req := iv2ImportRequest(inbound.Id, "IMPX", "127.0.0.1:42000:imp-user:imp-pass")
 		res, ierr := (&ImportService{}).Import(req, "admin", "imp-unified-skip", "panel.example")
 		if ierr != nil {
@@ -729,7 +751,7 @@ func TestCoreApplyImportUnifiedRecoveryAndRetry(t *testing.T) {
 			t.Fatalf("committed import state = %+v", got)
 		}
 		if countReload() != 0 {
-			t.Fatalf("skipped publish executed reload: %d", countReload())
+			t.Fatalf("cold-start import reload count = %d, want 0", countReload())
 		}
 		var batchRow model.ImportBatch
 		if err := db.Where("batch_id = ?", res.BatchID).First(&batchRow).Error; err != nil {
@@ -739,71 +761,82 @@ func TestCoreApplyImportUnifiedRecoveryAndRetry(t *testing.T) {
 			t.Fatalf("stored batch status = %q, want committed before publish", batchRow.Status)
 		}
 		if _, ok := corePtr.ClientIdentities()[res.Items[0].ClientName]; ok {
-			t.Fatal("import identities published despite skipped publish")
+			t.Fatal("import identities published while core stopped")
 		}
 		if countClients() != 1 {
 			t.Fatalf("import clients = %d, want 1", countClients())
 		}
 
-		// Watchdog StartCore while running drains the pending task.
 		coreApplySkipPublishHook = nil
-		if err := (&ConfigService{}).StartCore(); err != nil {
-			t.Fatalf("StartCore drain import: %v", err)
+		if err := cfg.StartCore(); err != nil {
+			t.Fatalf("StartCore cold-start import: %v", err)
 		}
-		if countReload() != 1 {
-			t.Fatalf("watchdog import reload count = %d, want 1", countReload())
+		if !corePtr.IsRunning() || corePtr.GetInstance() == nil {
+			t.Fatal("cold-start import did not start a real Box")
 		}
-		if got := CoreApplyResultOf(version); got.State != "applied" {
-			t.Fatalf("import state after watchdog = %+v", got)
+		if countReload() != 0 {
+			t.Fatalf("cold-start reload count = %d, want 0", countReload())
+		}
+		if got := CoreApplyResultOf(version); got.State != "applied" || got.AppliedVersion < version {
+			t.Fatalf("import state after cold start = %+v", got)
+		}
+		if st := stateAfter(); st.Applied < version || len(st.Pending) != 0 {
+			t.Fatalf("cold-start watermark/pending = applied %d pending %d", st.Applied, len(st.Pending))
 		}
 		var imported model.Client
 		if err := db.Where("name = ?", res.Items[0].ClientName).First(&imported).Error; err != nil {
 			t.Fatal(err)
 		}
 		if corePtr.ClientIdentities()[res.Items[0].ClientName] != uint64(imported.Id) {
-			t.Fatalf("imported identity missing after watchdog: %+v", corePtr.ClientIdentities())
+			t.Fatalf("imported identity missing after cold start: %+v", corePtr.ClientIdentities())
 		}
-		// Reapply after the unified task applied must only close bookkeeping and
-		// must never execute the apply again.
+		boxBefore := corePtr.GetInstance()
+
+		// Reapply and its replay only close bookkeeping on the same Box/version.
 		replayed, ierr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
 		if ierr != nil {
-			t.Fatalf("Reapply after watchdog apply: %+v", ierr)
+			t.Fatalf("Reapply after cold start apply: %+v", ierr)
 		}
-		if replayed.Core.Status != "applied" || countReload() != 1 || countClients() != 1 {
-			t.Fatalf("Reapply re-executed import: core=%+v reload=%d clients=%d", replayed.Core, countReload(), countClients())
+		if replayed.Core.Status != "applied" || replayed.Core.ApplyVersion != version || countReload() != 0 || countClients() != 1 || corePtr.GetInstance() != boxBefore {
+			t.Fatalf("Reapply after cold start = %+v reload=%d clients=%d boxChanged=%v", replayed, countReload(), countClients(), corePtr.GetInstance() != boxBefore)
 		}
 		if updatedBatch, loadErr := loadImportBatch(db, res.BatchID); loadErr != nil || updatedBatch.Status != "applied" {
 			t.Fatalf("batch status after Reapply = %+v err=%v", updatedBatch, loadErr)
 		}
+		beforeReplay := stateAfter()
 		replayed2, ierr := (&ImportService{}).Reapply(res.BatchID, "admin", "panel.example")
-		if ierr != nil || replayed2.Core.Status != "applied" || countReload() != 1 || countClients() != 1 {
-			t.Fatalf("second Reapply = %+v err=%+v reload=%d clients=%d", replayed2, ierr, countReload(), countClients())
+		if ierr != nil || replayed2.Core.Status != "applied" || replayed2.Core.ApplyVersion != version || countReload() != 0 || countClients() != 1 || corePtr.GetInstance() != boxBefore {
+			t.Fatalf("second Reapply = %+v err=%+v reload=%d clients=%d boxChanged=%v", replayed2, ierr, countReload(), countClients(), corePtr.GetInstance() != boxBefore)
+		}
+		if afterReplay := stateAfter(); afterReplay.Version != beforeReplay.Version || afterReplay.Applied != beforeReplay.Applied || len(afterReplay.Pending) != len(beforeReplay.Pending) {
+			t.Fatalf("Reapply replay changed core apply state: before=%+v after=%+v", beforeReplay, afterReplay)
 		}
 
-		// Apply failure on a second import: committed data stays, result is
-		// failed (not applied), no secret leaks into state, manual Reapply retries.
+		// Apply failure contract via the existing test seam: CORE_APPLY_FAILED,
+		// sanitized error, committed batch/business, positive version, no duplicate.
 		const errSentinel = "ERR-SENTINEL-IMPORT-PASS-1"
-		coreApplyApplyHook = func(version uint64, kind, target string) error {
-			if kind == "reload_config" {
-				countsMu.Lock()
-				reloadCount++
-				countsMu.Unlock()
-				return errors.New(errSentinel + " password=" + errSentinel + " vless://user@" + errSentinel)
-			}
-			return nil
+		applyImportCore = func() error {
+			return errors.New(errSentinel + " password=" + errSentinel + " vless://user@" + errSentinel)
+		}
+		if err := cfg.StopCore(); err != nil {
+			t.Fatalf("StopCore before seam-failed import: %v", err)
+		}
+		if corePtr != nil && corePtr.IsRunning() {
+			t.Fatal("core still running before seam-failed import")
 		}
 		req2 := iv2ImportRequest(inbound.Id, "IMPF", "127.0.0.1:42001:imp-user2:imp-pass2")
 		_, ierr = (&ImportService{}).Import(req2, "admin", "imp-unified-fail", "panel.example")
 		if ierr == nil || ierr.Code != "CORE_APPLY_FAILED" || ierr.BatchID == "" || ierr.Core == nil {
 			t.Fatalf("failed import error = %+v", ierr)
 		}
-		if ierr.Core.Status != "failed" || strings.Contains(ierr.Core.Error, errSentinel) || ierr.Core.Error == "" {
+		if ierr.Core.Status != "failed" || ierr.Core.ApplyVersion == 0 || strings.Contains(ierr.Core.Error, errSentinel) || ierr.Core.Error == "" {
 			t.Fatalf("failed import core status = %+v", ierr.Core)
 		}
 		if countClients() != 2 {
 			t.Fatalf("failed apply rolled back or duplicated import clients: %d", countClients())
 		}
 		failedBatchID := ierr.BatchID
+		failedVersion := ierr.Core.ApplyVersion
 		failedBatch, err := loadImportBatch(db, failedBatchID)
 		if err != nil || failedBatch.Status != "apply_failed" || strings.Contains(failedBatch.Error, errSentinel) {
 			t.Fatalf("failed batch row = %+v err=%v", failedBatch, err)
@@ -811,38 +844,124 @@ func TestCoreApplyImportUnifiedRecoveryAndRetry(t *testing.T) {
 		if raw := readCoreApplyStateRaw(t, db); strings.Contains(raw, errSentinel) {
 			t.Fatalf("core apply state leaked error sentinel: %s", raw)
 		}
-		coreApplyApplyHook = func(version uint64, kind, target string) error {
-			if kind == "reload_config" {
-				countsMu.Lock()
-				reloadCount++
-				countsMu.Unlock()
-			}
-			return nil
-		}
-		retried, ierr := (&ImportService{}).Reapply(failedBatchID, "admin", "panel.example")
-		if ierr != nil || retried.Core.Status != "applied" {
-			t.Fatalf("manual Reapply retry = %+v err=%+v", retried, ierr)
-		}
-		if countClients() != 2 {
-			t.Fatalf("Reapply duplicated import clients: %d", countClients())
-		}
-		beforeFinal := countReload()
-		finalReplay, ierr := (&ImportService{}).Reapply(failedBatchID, "admin", "panel.example")
-		if ierr != nil || finalReplay.Core.Status != "applied" || countReload() != beforeFinal || countClients() != 2 {
-			t.Fatalf("Reapply replay after success = %+v err=%+v reload %d->%d clients=%d", finalReplay, ierr, beforeFinal, countReload(), countClients())
+		if countReload() != 0 {
+			t.Fatalf("seam-failed stopped import reload count = %d, want 0", countReload())
 		}
 
-		// Commit failure writes no clients/batch/state/audit and publishes nothing.
-		versionBefore, _ := loadCoreApplyStateTx(db, false)
+		// Restore the real path: committed version is still pending in the
+		// stopped core; real StartCore cold-starts the real Box and Reapply
+		// reconciles the batch only from persisted applied state.
+		applyImportCore = nil
+		if st := stateAfter(); st.Version < failedVersion || len(st.Pending) == 0 {
+			t.Fatalf("failed seam import left no pending version: %+v", st)
+		}
+		if err := cfg.StartCore(); err != nil {
+			t.Fatalf("real StartCore after seam failure: %v", err)
+		}
+		if !corePtr.IsRunning() || corePtr.GetInstance() == nil {
+			t.Fatal("real StartCore after seam failure did not start Box")
+		}
+		if countReload() != 0 {
+			t.Fatalf("real StartCore after seam failure reload count = %d, want 0", countReload())
+		}
+		if got := CoreApplyResultOf(failedVersion); got.State != "applied" {
+			t.Fatalf("failed seam version after real StartCore = %+v", got)
+		}
+		boxAfterSeamStart := corePtr.GetInstance()
+		retried, ierr := (&ImportService{}).Reapply(failedBatchID, "admin", "panel.example")
+		if ierr != nil || retried.Core.Status != "applied" || retried.Core.ApplyVersion != failedVersion || countReload() != 0 || countClients() != 2 || corePtr.GetInstance() != boxAfterSeamStart {
+			t.Fatalf("real Reapply reconciliation = %+v err=%+v reload=%d clients=%d boxChanged=%v", retried, ierr, countReload(), countClients(), corePtr.GetInstance() != boxAfterSeamStart)
+		}
+		if updated, err := loadImportBatch(db, failedBatchID); err != nil || updated.Status != "applied" {
+			t.Fatalf("reconciled failed batch = %+v err=%v", updated, err)
+		}
+
+		// Real cold-start persistent mark-applied failure: Box starts, mark
+		// hook fails, StartCore reports error and batch/state remain pending;
+		// after removing the fault the same Box's registration recovers.
+		if err := cfg.StopCore(); err != nil {
+			t.Fatalf("StopCore before mark-fault import: %v", err)
+		}
+		if corePtr != nil && corePtr.IsRunning() {
+			t.Fatal("core still running before mark-fault import")
+		}
+		req3 := iv2ImportRequest(inbound.Id, "IMPM", "127.0.0.1:42002:imp-user3:imp-pass3")
+		markFaultRes, ierr := (&ImportService{}).Import(req3, "admin", "imp-unified-mark", "panel.example")
+		if ierr != nil || markFaultRes.Core.Status != "pending" || markFaultRes.Core.ApplyVersion == 0 {
+			t.Fatalf("mark-fault stopped import = %+v / %+v", markFaultRes, ierr)
+		}
+		markVersion := markFaultRes.Core.ApplyVersion
+		if countClients() != 3 {
+			t.Fatalf("mark-fault import clients = %d, want 3", countClients())
+		}
+		markHookHits := 0
+		coreApplyMarkAppliedHook = func(tx *gorm.DB) error {
+			markHookHits++
+			return errors.New("mark-applied-sentinel")
+		}
+		startErr := cfg.StartCore()
+		if startErr == nil {
+			t.Fatal("StartCore with mark-applied failure reported success")
+		}
+		if markHookHits == 0 {
+			t.Fatal("coreApplyMarkAppliedHook was not hit during cold-start registration")
+		}
+		if !corePtr.IsRunning() || corePtr.GetInstance() == nil {
+			t.Fatal("cold start with mark-applied failure did not leave real Box running")
+		}
+		if got := CoreApplyResultOf(markVersion); got.State != "failed" || got.AppliedVersion >= markVersion || got.Error == "" {
+			t.Fatalf("mark-fault version state = %+v, want truthful failed/unapplied state", got)
+		}
+		if st := stateAfter(); len(st.Pending) == 0 {
+			t.Fatalf("mark-fault state unexpectedly cleared pending: %+v", st)
+		}
+		if markBatch, err := loadImportBatch(db, markFaultRes.BatchID); err != nil || markBatch.Status != "committed" {
+			t.Fatalf("mark-fault batch status = %+v err=%v", markBatch, err)
+		}
+		boxFault := corePtr.GetInstance()
+		coreApplyMarkAppliedHook = nil
+		if err := cfg.StartCore(); err != nil {
+			t.Fatalf("StartCore recovery after mark fault: %v", err)
+		}
+		if corePtr.GetInstance() != boxFault {
+			t.Fatal("mark-fault recovery replaced the running Box")
+		}
+		if got := CoreApplyResultOf(markVersion); got.State != "applied" {
+			t.Fatalf("mark-fault recovered version = %+v", got)
+		}
+		if st := stateAfter(); len(st.Pending) != 0 || st.Applied < markVersion {
+			t.Fatalf("mark-fault recovered state = %+v", st)
+		}
+		markReplay, ierr := (&ImportService{}).Reapply(markFaultRes.BatchID, "admin", "panel.example")
+		if ierr != nil || markReplay.Core.Status != "applied" || markReplay.Core.ApplyVersion != markVersion || countReload() != 0 || countClients() != 3 || corePtr.GetInstance() != boxFault {
+			t.Fatalf("mark-fault Reapply = %+v err=%+v reload=%d clients=%d", markReplay, ierr, countReload(), countClients())
+		}
+
+		// Commit failure writes no clients/batch/state/audit and proves the
+		// commit hook was hit.
+		versionBefore := stateAfter()
 		clientsBefore := countClients()
 		var batchCountBefore int64
 		db.Model(&model.ImportBatch{}).Count(&batchCountBefore)
-		coreApplyCommitHook = func(tx *gorm.DB) error { return errors.New("injected import commit failure") }
-		req3 := iv2ImportRequest(inbound.Id, "IMPC", "127.0.0.1:42002:imp-user3:imp-pass3")
-		_, ierr = (&ImportService{}).Import(req3, "admin", "imp-unified-commit", "panel.example")
+		if err := cfg.StopCore(); err != nil {
+			t.Fatalf("StopCore before commit-failure import: %v", err)
+		}
+		if corePtr != nil && corePtr.IsRunning() {
+			t.Fatal("core still running before commit-failure import")
+		}
+		commitHookHits := 0
+		coreApplyCommitHook = func(tx *gorm.DB) error {
+			commitHookHits++
+			return errors.New("injected import commit failure")
+		}
+		req4 := iv2ImportRequest(inbound.Id, "IMPC", "127.0.0.1:42003:imp-user4:imp-pass4")
+		_, ierr = (&ImportService{}).Import(req4, "admin", "imp-unified-commit", "panel.example")
 		coreApplyCommitHook = nil
 		if ierr == nil {
 			t.Fatal("import commit failure returned success")
+		}
+		if commitHookHits == 0 {
+			t.Fatal("import commit failure did not hit coreApplyCommitHook")
 		}
 		if countClients() != clientsBefore {
 			t.Fatalf("commit failure left clients: %d -> %d", clientsBefore, countClients())
@@ -852,9 +971,12 @@ func TestCoreApplyImportUnifiedRecoveryAndRetry(t *testing.T) {
 		if batchCountAfter != batchCountBefore {
 			t.Fatalf("commit failure left batch rows: %d -> %d", batchCountBefore, batchCountAfter)
 		}
-		versionAfter, _ := loadCoreApplyStateTx(db, false)
+		versionAfter := stateAfter()
 		if versionAfter.Version != versionBefore.Version || versionAfter.Applied != versionBefore.Applied || len(versionAfter.Pending) != len(versionBefore.Pending) {
 			t.Fatalf("commit failure advanced state: %+v -> %+v", versionBefore, versionAfter)
+		}
+		if countReload() != 0 {
+			t.Fatalf("commit-failure reload count = %d, want 0", countReload())
 		}
 	})
 }

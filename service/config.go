@@ -579,6 +579,12 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	case "endpoints":
 		err = s.EndpointService.Save(tx, act, data)
 	case "config":
+		// Hold the route-config exclusive lock before stripping/validating so
+		// concurrent binding/name writers cannot commit between validation and
+		// the config write.
+		if err = lockRouteConfigExclusiveTx(tx); err != nil {
+			return nil, err
+		}
 		stripped, stripErr := stripManagedRouteRules(tx, data)
 		if stripErr != nil {
 			return nil, stripErr
@@ -680,6 +686,16 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		}
 		if routeChanged {
 			plan.req.ReloadConfig = true
+			guard, guardErr := tryAcquireCoreRouteWriteGuard()
+			if guardErr != nil {
+				return nil, guardErr
+			}
+			routeGuard = guard
+		}
+	}
+	if plan.routeWrite {
+		plan.req.ReloadConfig = true
+		if routeGuard == nil {
 			guard, guardErr := tryAcquireCoreRouteWriteGuard()
 			if guardErr != nil {
 				return nil, guardErr

@@ -169,7 +169,7 @@ func ruleOutbound(object map[string]json.RawMessage) string {
 	if raw, ok := object["outbound"]; ok {
 		_ = json.Unmarshal(raw, &outbound)
 	}
-	return strings.TrimSpace(outbound)
+	return outbound
 }
 
 func ruleIsSimpleUserRoute(raw json.RawMessage, user, tag string) bool {
