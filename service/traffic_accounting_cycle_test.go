@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -74,17 +75,73 @@ func cycleWaitSession(t *testing.T, c *core.Core, user string, clientID uint64) 
 
 func cycleWaitTrackerUserBytes(t *testing.T, tracker *core.SessionTracker, user string, up, down int64) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	if err := cycleWaitTrackerUserBytesErr(tracker, user, up, down, 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func cycleWaitTrackerUserBytesErr(tracker *core.SessionTracker, user string, up, down int64, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
 	for {
 		got := tracker.UserSpeedSnapshot([]string{user}).Users[user]
 		if got.Up == up && got.Down == down {
-			return
+			return nil
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("tracker bytes for %s = %d/%d, want confirmed %d/%d", user, got.Up, got.Down, up, down)
+			return fmt.Errorf("tracker bytes for %s = %d/%d, want confirmed %d/%d", user, got.Up, got.Down, up, down)
 		}
 		runtime.Gosched()
 	}
+}
+
+func cycleAwait[T any](ch <-chan T, timeout time.Duration, what string) (T, error) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case value := <-ch:
+		return value, nil
+	case <-timer.C:
+		var zero T
+		return zero, fmt.Errorf("%s timed out after %s", what, timeout)
+	}
+}
+
+func cycleAwaitSignal(ch <-chan struct{}, timeout time.Duration, what string) error {
+	_, err := cycleAwait(ch, timeout, what)
+	return err
+}
+
+func cycleTryLockMustFail(label string) error {
+	if trafficAccountingResetMu.TryLock() {
+		trafficAccountingResetMu.Unlock()
+		return fmt.Errorf("%s: trafficAccountingResetMu.TryLock unexpectedly succeeded while holder active", label)
+	}
+	return nil
+}
+
+func cycleExchangeErr(conn *iv306aEchoConn, msg string) (int, int, error) {
+	if conn == nil || conn.conn == nil || conn.r == nil {
+		return 0, 0, errors.New("nil echo connection")
+	}
+	_ = conn.conn.SetDeadline(time.Now().Add(5 * time.Second))
+	defer func() { _ = conn.conn.SetDeadline(time.Time{}) }()
+	request := msg + "\n"
+	if _, err := conn.conn.Write([]byte(request)); err != nil {
+		return 0, 0, fmt.Errorf("echo write %q: %w", msg, err)
+	}
+	reply, err := conn.r.ReadString('\n')
+	if err != nil {
+		return 0, 0, fmt.Errorf("echo read %q: %w", msg, err)
+	}
+	if want := msg + "!\n"; reply != want {
+		return 0, 0, fmt.Errorf("echo reply = %q, want %q", reply, want)
+	}
+	return len(request), len(reply), nil
+}
+
+type cycleRunOutcome struct {
+	res TrafficAccountingCycleResult
+	err error
 }
 
 func cycleRequireUsage(t *testing.T, db *gorm.DB, id uint, wantUp, wantDown int64, label string) model.ClientUsage {
@@ -701,68 +758,119 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 			})
 		}
 
-		// Direction 1: reset boundary holds the lock while cycle waits.
-		conn.exchange(t, "a1") // A = 3/4
-		cycleWaitTrackerUserBytes(t, tracker, name, 3, 4)
-		resetEntered := make(chan struct{})
-		releaseResetCh := make(chan struct{})
-		var releaseResetOnce sync.Once
-		releaseReset := func() { releaseResetOnce.Do(func() { close(releaseResetCh) }) }
-		resetDone := make(chan error, 1)
-		go func() {
-			resetDone <- acc.RunTrafficResetBoundary(tracker, db, opts, func() error {
-				close(resetEntered)
-				<-releaseResetCh
-				return resetTx()
-			})
-		}()
-		select {
-		case <-resetEntered:
-		case <-time.After(5 * time.Second):
-			releaseReset()
-			t.Fatal("reset boundary did not enter callback")
+		// Direction 1: reset boundary holds the lock inside its callback.
+		if up, down, err := cycleExchangeErr(conn, "a1"); err != nil || up != 3 || down != 4 {
+			t.Fatalf("exchange a1 = %d/%d err=%v, want 3/4", up, down, err)
 		}
-		cycleHeld := make(chan struct {
-			res TrafficAccountingCycleResult
-			err error
-		}, 1)
-		go func() {
-			r, e := acc.RunTrafficCycle(tracker, db, opts)
-			cycleHeld <- struct {
-				res TrafficAccountingCycleResult
-				err error
-			}{r, e}
-		}()
-		select {
-		case out := <-cycleHeld:
-			releaseReset()
-			t.Fatalf("cycle completed while reset boundary held: %+v err=%v", out.res, out.err)
-		case <-time.After(250 * time.Millisecond):
+		if err := cycleWaitTrackerUserBytesErr(tracker, name, 3, 4, 3*time.Second); err != nil {
+			t.Fatal(err)
 		}
-		// B arrives after the reset tail cut while reset callback is blocked:
-		// it must belong to the next cycle, which runs after reset completes.
-		conn.exchange(t, "b1") // cumulative A+B = 6/8
-		cycleWaitTrackerUserBytes(t, tracker, name, 6, 8)
-		releaseReset()
-		select {
-		case err := <-resetDone:
-			if err != nil {
-				t.Fatalf("reset boundary: %v", err)
+		var firstCycle cycleRunOutcome
+		scenarioErr := func() (retErr error) {
+			resetEntered := make(chan struct{})
+			releaseResetCh := make(chan struct{})
+			var releaseResetOnce sync.Once
+			releaseReset := func() { releaseResetOnce.Do(func() { close(releaseResetCh) }) }
+			resetDone := make(chan error, 1)
+			cycleCh := make(chan cycleRunOutcome, 1)
+			resetStarted, cycleStarted := false, false
+			resetCollected, cycleCollected := false, false
+			defer func() {
+				releaseReset()
+				var cleanupErrs []error
+				if resetStarted && !resetCollected {
+					val, err := cycleAwait(resetDone, 10*time.Second, "reset cleanup join")
+					if err != nil {
+						cleanupErrs = append(cleanupErrs, err)
+					} else {
+						resetCollected = true
+						_ = val
+					}
+				}
+				if cycleStarted && !cycleCollected {
+					val, err := cycleAwait(cycleCh, 10*time.Second, "cycle cleanup join")
+					if err != nil {
+						cleanupErrs = append(cleanupErrs, err)
+					} else {
+						cycleCollected = true
+						_ = val
+					}
+				}
+				if len(cleanupErrs) > 0 {
+					cleanupErr := errors.Join(cleanupErrs...)
+					if retErr == nil {
+						retErr = cleanupErr
+					} else {
+						retErr = errors.Join(retErr, cleanupErr)
+					}
+				}
+			}()
+
+			resetStarted = true
+			go func() {
+				resetDone <- acc.RunTrafficResetBoundary(tracker, db, opts, func() error {
+					close(resetEntered)
+					<-releaseResetCh
+					return resetTx()
+				})
+			}()
+			if err := cycleAwaitSignal(resetEntered, 10*time.Second, "reset callback entry"); err != nil {
+				return err
 			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("reset boundary did not finish after release")
-		}
-		var firstCycle struct {
-			res TrafficAccountingCycleResult
-			err error
-		}
-		select {
-		case firstCycle = <-cycleHeld:
-		case <-time.After(5 * time.Second):
-			t.Fatal("cycle did not finish after reset boundary release")
-		}
-		if firstCycle.err != nil || !firstCycle.res.Succeeded || !firstCycle.res.Sampled || !firstCycle.res.OnlineUpdated {
-			t.Fatalf("cycle after reset = %+v err=%v", firstCycle.res, firstCycle.err)
+			if err := cycleTryLockMustFail("reset callback holds boundary"); err != nil {
+				return err
+			}
+
+			cycleLaunched := make(chan struct{})
+			cycleStarted = true
+			go func() {
+				close(cycleLaunched)
+				res, err := acc.RunTrafficCycle(tracker, db, opts)
+				cycleCh <- cycleRunOutcome{res: res, err: err}
+			}()
+			if err := cycleAwaitSignal(cycleLaunched, 10*time.Second, "cycle competitor launch"); err != nil {
+				return err
+			}
+			if err := cycleTryLockMustFail("cycle competitor launched while reset held boundary"); err != nil {
+				return err
+			}
+			select {
+			case out := <-cycleCh:
+				cycleCollected = true
+				return fmt.Errorf("cycle completed while reset boundary held: res=%+v err=%v", out.res, out.err)
+			default:
+			}
+
+			// B arrives after the reset tail cut while reset callback is blocked:
+			// it must belong to the next cycle, which runs after reset completes.
+			if up, down, err := cycleExchangeErr(conn, "b1"); err != nil || up != 3 || down != 4 {
+				return fmt.Errorf("exchange b1 = %d/%d err=%w", up, down, err)
+			}
+			if err := cycleWaitTrackerUserBytesErr(tracker, name, 6, 8, 3*time.Second); err != nil {
+				return err
+			}
+			releaseReset()
+			resetVal, err := cycleAwait(resetDone, 10*time.Second, "reset boundary after release")
+			if err != nil {
+				return err
+			}
+			resetCollected = true
+			if resetVal != nil {
+				return fmt.Errorf("reset boundary: %w", resetVal)
+			}
+			out, err := cycleAwait(cycleCh, 10*time.Second, "cycle after reset release")
+			if err != nil {
+				return err
+			}
+			cycleCollected = true
+			if out.err != nil || !out.res.Succeeded || !out.res.Sampled || !out.res.OnlineUpdated {
+				return fmt.Errorf("cycle after reset = %+v err=%v", out.res, out.err)
+			}
+			firstCycle = out
+			return nil
+		}()
+		if scenarioErr != nil {
+			t.Fatalf("reset-holds-boundary interleave: %v", scenarioErr)
 		}
 		cycleRequireSettled(t, firstCycle.res.Settlements, firstCycle.res.Sample.BatchID, firstCycle.res.Sample.Digest, false, "cycle after reset")
 		usage := cycleRequireUsage(t, db, row.Id, 6, 8, "reset then cycle")
@@ -775,84 +883,138 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 		cycleRequireOnlineTags(t, "reset then cycle", []string{inbound.Tag}, []string{"direct"}, []string{name})
 		resetBatchID := firstCycle.res.Sample.BatchID
 
-		// Direction 2: cycle holds the boundary (blocked inside its settlement
-		// hook) while reset waits; release lets cycle commit C and reset then
-		// settles its empty tail and resets the baseline without recounting.
-		conn.exchange(t, "c1") // cumulative +C = 9/12
-		cycleWaitTrackerUserBytes(t, tracker, name, 9, 12)
-		cycleEntered := make(chan struct{})
-		releaseCycleCh := make(chan struct{})
-		var releaseCycleOnce sync.Once
-		releaseCycle := func() { releaseCycleOnce.Do(func() { close(releaseCycleCh) }) }
-		var hookOnce sync.Once
-		prevHook := trafficAccountingAfterApplyHook
-		t.Cleanup(func() {
+		// Direction 2: cycle holds the boundary inside its settlement hook.
+		if up, down, err := cycleExchangeErr(conn, "c1"); err != nil || up != 3 || down != 4 {
+			t.Fatalf("exchange c1 = %d/%d err=%v, want 3/4", up, down, err)
+		}
+		if err := cycleWaitTrackerUserBytesErr(tracker, name, 9, 12, 3*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		var secondCycle cycleRunOutcome
+		scenarioErr2 := func() (retErr error) {
+			cycleEntered := make(chan struct{})
+			releaseCycleCh := make(chan struct{})
+			var releaseCycleOnce sync.Once
+			releaseCycle := func() { releaseCycleOnce.Do(func() { close(releaseCycleCh) }) }
+			cycleCh := make(chan cycleRunOutcome, 1)
+			resetDone := make(chan error, 1)
+			resetCallback := make(chan struct{})
+			cycleStarted, resetStarted := false, false
+			cycleCollected, resetCollected := false, false
+			prevHook := trafficAccountingAfterApplyHook
+			hookInstalled, hookRestored := false, false
+			var hookOnce sync.Once
+			restoreHook := func() {
+				if hookInstalled && !hookRestored && (!cycleStarted || cycleCollected) && (!resetStarted || resetCollected) {
+					trafficAccountingAfterApplyHook = prevHook
+					hookRestored = true
+				}
+			}
+			defer func() {
+				releaseCycle()
+				var cleanupErrs []error
+				if cycleStarted && !cycleCollected {
+					val, err := cycleAwait(cycleCh, 10*time.Second, "cycle cleanup join")
+					if err != nil {
+						cleanupErrs = append(cleanupErrs, err)
+					} else {
+						cycleCollected = true
+						_ = val
+					}
+				}
+				if resetStarted && !resetCollected {
+					val, err := cycleAwait(resetDone, 10*time.Second, "reset cleanup join")
+					if err != nil {
+						cleanupErrs = append(cleanupErrs, err)
+					} else {
+						resetCollected = true
+						_ = val
+					}
+				}
+				restoreHook()
+				if hookInstalled && !hookRestored {
+					cleanupErrs = append(cleanupErrs, errors.New("cycle hook not restored while executor active"))
+				}
+				if len(cleanupErrs) > 0 {
+					cleanupErr := errors.Join(cleanupErrs...)
+					if retErr == nil {
+						retErr = cleanupErr
+					} else {
+						retErr = errors.Join(retErr, cleanupErr)
+					}
+				}
+			}()
+
+			hookInstalled = true
+			trafficAccountingAfterApplyHook = func(*trafficSpoolEntry) error {
+				hookOnce.Do(func() { close(cycleEntered) })
+				<-releaseCycleCh
+				return nil
+			}
+			cycleStarted = true
+			go func() {
+				res, err := acc.RunTrafficCycle(tracker, db, opts)
+				cycleCh <- cycleRunOutcome{res: res, err: err}
+			}()
+			if err := cycleAwaitSignal(cycleEntered, 10*time.Second, "cycle settlement hook entry"); err != nil {
+				return err
+			}
+			if err := cycleTryLockMustFail("cycle settlement hook holds boundary"); err != nil {
+				return err
+			}
+
+			resetLaunched := make(chan struct{})
+			resetStarted = true
+			go func() {
+				close(resetLaunched)
+				resetDone <- acc.RunTrafficResetBoundary(tracker, db, opts, func() error {
+					close(resetCallback)
+					return resetTx()
+				})
+			}()
+			if err := cycleAwaitSignal(resetLaunched, 10*time.Second, "reset competitor launch"); err != nil {
+				return err
+			}
+			if err := cycleTryLockMustFail("reset competitor launched while cycle held boundary"); err != nil {
+				return err
+			}
+			select {
+			case errVal := <-resetDone:
+				resetCollected = true
+				return fmt.Errorf("reset boundary completed while cycle held boundary: %v", errVal)
+			case <-resetCallback:
+				return errors.New("reset callback ran while cycle held boundary")
+			default:
+			}
+
 			releaseCycle()
-			trafficAccountingAfterApplyHook = prevHook
-		})
-		trafficAccountingAfterApplyHook = func(*trafficSpoolEntry) error {
-			hookOnce.Do(func() { close(cycleEntered) })
-			<-releaseCycleCh
+			out, err := cycleAwait(cycleCh, 10*time.Second, "cycle after hook release")
+			if err != nil {
+				return err
+			}
+			cycleCollected = true
+			if out.err != nil || !out.res.Succeeded || !out.res.Sampled || !out.res.OnlineUpdated {
+				return fmt.Errorf("second cycle = %+v err=%v", out.res, out.err)
+			}
+			secondCycle = out
+			resetVal, err := cycleAwait(resetDone, 10*time.Second, "reset boundary after cycle release")
+			if err != nil {
+				return err
+			}
+			resetCollected = true
+			if resetVal != nil {
+				return fmt.Errorf("reset boundary waiting for cycle: %w", resetVal)
+			}
+			restoreHook()
+			if !hookRestored {
+				return errors.New("cycle hook was not restored after joining executors")
+			}
 			return nil
-		}
-		cycleDone := make(chan struct {
-			res TrafficAccountingCycleResult
-			err error
-		}, 1)
-		go func() {
-			r, e := acc.RunTrafficCycle(tracker, db, opts)
-			cycleDone <- struct {
-				res TrafficAccountingCycleResult
-				err error
-			}{r, e}
 		}()
-		select {
-		case <-cycleEntered:
-		case <-time.After(5 * time.Second):
-			releaseCycle()
-			t.Fatal("cycle did not reach settlement hook")
-		}
-		resetCallback2 := make(chan struct{})
-		resetDone2 := make(chan error, 1)
-		go func() {
-			resetDone2 <- acc.RunTrafficResetBoundary(tracker, db, opts, func() error {
-				close(resetCallback2)
-				return resetTx()
-			})
-		}()
-		select {
-		case err := <-resetDone2:
-			releaseCycle()
-			t.Fatalf("reset boundary completed while cycle held boundary: %v", err)
-		case <-resetCallback2:
-			releaseCycle()
-			t.Fatal("reset callback ran while cycle held boundary")
-		case <-time.After(250 * time.Millisecond):
-		}
-		releaseCycle()
-		var secondCycle struct {
-			res TrafficAccountingCycleResult
-			err error
-		}
-		select {
-		case secondCycle = <-cycleDone:
-		case <-time.After(5 * time.Second):
-			t.Fatal("cycle did not finish after hook release")
-		}
-		if secondCycle.err != nil || !secondCycle.res.Succeeded || !secondCycle.res.Sampled || !secondCycle.res.OnlineUpdated {
-			t.Fatalf("second cycle = %+v err=%v", secondCycle.res, secondCycle.err)
+		if scenarioErr2 != nil {
+			t.Fatalf("cycle-holds-boundary interleave: %v", scenarioErr2)
 		}
 		cycleRequireSettled(t, secondCycle.res.Settlements, secondCycle.res.Sample.BatchID, secondCycle.res.Sample.Digest, false, "cycle holding boundary")
-		select {
-		case err := <-resetDone2:
-			if err != nil {
-				t.Fatalf("reset boundary waiting for cycle: %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("reset boundary did not finish after cycle release")
-		}
-		// Both goroutines have now returned; safe to restore the global hook.
-		trafficAccountingAfterApplyHook = prevHook
 		usage = cycleRequireUsage(t, db, row.Id, 9, 12, "cycle then reset")
 		if usage.BaseUp != 9 || usage.BaseDown != 12 || usage.Cycle != 2 || usage.TotalUp-usage.BaseUp != 0 || usage.TotalDown-usage.BaseDown != 0 {
 			t.Fatalf("usage after cycle then reset = %+v, want total=base=9/12 cycle 2 current 0", usage)
@@ -867,8 +1029,220 @@ func TestTrafficAccountingCycleResetInterleaveBothBackends(t *testing.T) {
 		if tracker.AckTrafficBatch(resetBatchID) || tracker.AckTrafficBatch(secondCycle.res.Sample.BatchID) {
 			t.Fatal("interleave duplicate ACK succeeded")
 		}
-		t.Logf("CYCLE_RESET_INTERLEAVE direction1_reset_waited=true direction2_cycle_holds=true usage=9/12 base=9/12 cycle=2 reset_batch=%d cycle_batch=%d empty_reset_tail_batch=%d",
+		t.Logf("CYCLE_RESET_INTERLEAVE reset_holder_trylock_held=true cycle_holder_trylock_held=true competitor_launch_signaled=true usage=9/12 base=9/12 cycle=2 reset_batch=%d cycle_batch=%d empty_reset_tail_batch=%d",
 			resetBatchID, secondCycle.res.Sample.BatchID, cp.LastBatchID)
+	})
+}
+
+// TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends
+// injects a mid-flight cycle settlement failure while a reset contender is
+// already launched, joins both executors, restores the global hook only after
+// both finished, verifies reset recovers the persisted batch, and then runs a
+// real successful cycle in the same process/backend.
+func TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		restoreOnline := cyclePreserveOnlineProjection(t)
+		defer restoreOnline()
+		publishOnlineResources(&onlines{})
+
+		const uuid = "c6c6c6c6-06c1-406c-806c-06060606c10c"
+		const name = "cycle-interleave-recovery"
+		db, inbound, _, tracker, conn, _, _ := cycleProductionFixture(t, name, uuid)
+		var row model.Client
+		if err := db.Where("name = ?", name).First(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+		acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}
+		resetTx := func() error {
+			return db.Transaction(func(tx *gorm.DB) error {
+				return database.ResetClientUsage(tx, []uint{row.Id})
+			})
+		}
+		if up, down, err := cycleExchangeErr(conn, "a1"); err != nil || up != 3 || down != 4 {
+			t.Fatalf("exchange a1 = %d/%d err=%v, want 3/4", up, down, err)
+		}
+		if err := cycleWaitTrackerUserBytesErr(tracker, name, 3, 4, 3*time.Second); err != nil {
+			t.Fatal(err)
+		}
+
+		sentinel := errors.New("injected first-cycle settlement failure while reset waits")
+		prevHook := trafficAccountingAfterApplyHook
+		var failedCycle cycleRunOutcome
+		scenarioErr := func() (retErr error) {
+			cycleEntered := make(chan struct{})
+			releaseCycleCh := make(chan struct{})
+			var releaseCycleOnce sync.Once
+			releaseCycle := func() { releaseCycleOnce.Do(func() { close(releaseCycleCh) }) }
+			cycleCh := make(chan cycleRunOutcome, 1)
+			resetDone := make(chan error, 1)
+			resetCallback := make(chan struct{})
+			cycleStarted, resetStarted := false, false
+			cycleCollected, resetCollected := false, false
+			hookInstalled, hookRestored := false, false
+			var hookMu sync.Mutex
+			hookFired := false
+			restoreHook := func() {
+				if hookInstalled && !hookRestored && (!cycleStarted || cycleCollected) && (!resetStarted || resetCollected) {
+					trafficAccountingAfterApplyHook = prevHook
+					hookRestored = true
+				}
+			}
+			defer func() {
+				releaseCycle()
+				var cleanupErrs []error
+				if cycleStarted && !cycleCollected {
+					val, err := cycleAwait(cycleCh, 10*time.Second, "cycle cleanup join")
+					if err != nil {
+						cleanupErrs = append(cleanupErrs, err)
+					} else {
+						cycleCollected = true
+						_ = val
+					}
+				}
+				if resetStarted && !resetCollected {
+					val, err := cycleAwait(resetDone, 10*time.Second, "reset cleanup join")
+					if err != nil {
+						cleanupErrs = append(cleanupErrs, err)
+					} else {
+						resetCollected = true
+						_ = val
+					}
+				}
+				restoreHook()
+				if hookInstalled && !hookRestored {
+					cleanupErrs = append(cleanupErrs, errors.New("cycle hook not restored while executor active"))
+				}
+				if len(cleanupErrs) > 0 {
+					cleanupErr := errors.Join(cleanupErrs...)
+					if retErr == nil {
+						retErr = cleanupErr
+					} else {
+						retErr = errors.Join(retErr, cleanupErr)
+					}
+				}
+			}()
+
+			hookInstalled = true
+			trafficAccountingAfterApplyHook = func(*trafficSpoolEntry) error {
+				hookMu.Lock()
+				first := !hookFired
+				hookFired = true
+				hookMu.Unlock()
+				if !first {
+					return nil
+				}
+				close(cycleEntered)
+				<-releaseCycleCh
+				return sentinel
+			}
+			cycleStarted = true
+			go func() {
+				res, err := acc.RunTrafficCycle(tracker, db, opts)
+				cycleCh <- cycleRunOutcome{res: res, err: err}
+			}()
+			if err := cycleAwaitSignal(cycleEntered, 10*time.Second, "failing cycle settlement hook entry"); err != nil {
+				return err
+			}
+			if err := cycleTryLockMustFail("failing cycle settlement hook holds boundary"); err != nil {
+				return err
+			}
+
+			resetLaunched := make(chan struct{})
+			resetStarted = true
+			go func() {
+				close(resetLaunched)
+				resetDone <- acc.RunTrafficResetBoundary(tracker, db, opts, func() error {
+					close(resetCallback)
+					return resetTx()
+				})
+			}()
+			if err := cycleAwaitSignal(resetLaunched, 10*time.Second, "reset competitor launch"); err != nil {
+				return err
+			}
+			if err := cycleTryLockMustFail("reset competitor launched while failing cycle held boundary"); err != nil {
+				return err
+			}
+			select {
+			case errVal := <-resetDone:
+				resetCollected = true
+				return fmt.Errorf("reset boundary completed while failing cycle held boundary: %v", errVal)
+			case <-resetCallback:
+				return errors.New("reset callback ran while failing cycle held boundary")
+			default:
+			}
+
+			releaseCycle()
+			out, err := cycleAwait(cycleCh, 10*time.Second, "failing cycle after hook release")
+			if err != nil {
+				return err
+			}
+			cycleCollected = true
+			failedCycle = out
+			if !errors.Is(out.err, sentinel) || out.res.Succeeded || out.res.OnlineUpdated {
+				return fmt.Errorf("failing cycle outcome = res:%+v err:%v, want preserved sentinel and failed result", out.res, out.err)
+			}
+			resetVal, err := cycleAwait(resetDone, 10*time.Second, "reset recovery after failing cycle")
+			if err != nil {
+				return err
+			}
+			resetCollected = true
+			if resetVal != nil {
+				return fmt.Errorf("reset recovery boundary: %w", resetVal)
+			}
+			restoreHook()
+			if !hookRestored {
+				return errors.New("cycle hook was not restored after joining both executors")
+			}
+			return nil
+		}()
+		if scenarioErr != nil {
+			t.Fatalf("interleave failure cleanup: %v", scenarioErr)
+		}
+
+		usage := cycleRequireUsage(t, db, row.Id, 3, 4, "failure cleanup reset recovery")
+		if usage.BaseUp != 3 || usage.BaseDown != 4 || usage.Cycle != 1 || usage.TotalUp-usage.BaseUp != 0 || usage.TotalDown-usage.BaseDown != 0 {
+			t.Fatalf("usage after failure recovery = %+v, want total=base=3/4 cycle 1 current 0", usage)
+		}
+		cycleRequireHistory(t, db, name, 3, 4, "failure cleanup reset recovery")
+		cp, err := database.LoadTrafficCheckpoint(db, failedCycle.res.Sample.Instance, false)
+		if err != nil || !cp.Exists || cp.Status != model.TrafficCheckpointActive || cp.LastBatchID <= failedCycle.res.Sample.BatchID || cp.LastDigest == "" {
+			t.Fatalf("checkpoint after failure cleanup = %+v err=%v, want reset empty tail beyond failed batch %d", cp, err, failedCycle.res.Sample.BatchID)
+		}
+		cycleRequireNoPending(t, acc, tracker, "failure cleanup reset recovery")
+		cycleRequireOnlineTags(t, "failure cleanup before next success", nil, nil, nil)
+
+		// Same process, same backend, next real successful group after the
+		// controlled failure cleanup.
+		if up, down, err := cycleExchangeErr(conn, "b1"); err != nil || up != 3 || down != 4 {
+			t.Fatalf("exchange b1 = %d/%d err=%v, want 3/4", up, down, err)
+		}
+		if err := cycleWaitTrackerUserBytesErr(tracker, name, 6, 8, 3*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		next, err := acc.RunTrafficCycle(tracker, db, opts)
+		if err != nil {
+			t.Fatalf("next successful cycle after failure cleanup: %v", err)
+		}
+		if !next.Succeeded || !next.Sampled || !next.OnlineUpdated || len(next.Settlements) != 1 {
+			t.Fatalf("next successful cycle result = %+v", next)
+		}
+		cycleRequireSettled(t, next.Settlements, next.Sample.BatchID, next.Sample.Digest, false, "next successful cycle")
+		usage = cycleRequireUsage(t, db, row.Id, 6, 8, "next successful cycle")
+		if usage.BaseUp != 3 || usage.BaseDown != 4 || usage.Cycle != 1 || usage.TotalUp-usage.BaseUp != 3 || usage.TotalDown-usage.BaseDown != 4 {
+			t.Fatalf("usage after next successful cycle = %+v, want total 6/8 base 3/4 cycle1 current 3/4", usage)
+		}
+		cycleRequireHistory(t, db, name, 6, 8, "next successful cycle")
+		cycleRequireCheckpoint(t, db, next.Sample.Instance, next.Sample.BatchID, next.Sample.Digest, "next successful cycle")
+		cycleRequireNoPending(t, acc, tracker, "next successful cycle")
+		cycleRequireOnlineTags(t, "next successful cycle", []string{inbound.Tag}, []string{"direct"}, []string{name})
+		if tracker.AckTrafficBatch(failedCycle.res.Sample.BatchID) || tracker.AckTrafficBatch(next.Sample.BatchID) {
+			t.Fatal("failure cleanup duplicate ACK succeeded")
+		}
+		t.Logf("CYCLE_INTERLEAVE_FAILURE_RECOVERY first_error_preserved=true joined_both=true hook_restored=true reset_recovered=true next_cycle_success=true usage=6/8 base=3/4 cycle=1")
 	})
 }
 
@@ -1097,6 +1471,126 @@ func TestTrafficAccountingCycleOldInstanceDoesNotForgeOnlineBothBackends(t *test
 		}
 		t.Logf("CYCLE_OLD_INSTANCE_PROJECTION sentinel_preserved_on_failed_replay=true active_user=%s old_user_absent=true usage_old=3/4 usage_new=3/4",
 			nameNew)
+	})
+}
+
+// TestTrafficAccountingCycleOldInstanceSuccessIsolationBothBackends settles a
+// real persisted old-instance batch and a real new-instance tail batch in the
+// same successful cycle. Both accounts are billed correctly, the old tracker is
+// never ACKed, and only the new tracker instance's active display labels appear
+// in the online projection.
+func TestTrafficAccountingCycleOldInstanceSuccessIsolationBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		restoreOnline := cyclePreserveOnlineProjection(t)
+		defer restoreOnline()
+		publishOnlineResources(&onlines{})
+
+		const (
+			uuidOld = "c6c6c6c6-06c1-406c-806c-06060606c10d"
+			uuidNew = "c6c6c6c6-06c1-406c-806c-06060606c10e"
+			nameOld = "cycle-old-success"
+			nameNew = "cycle-new-success"
+		)
+		db, inbound, box1, tracker1, connOld, inboundPort, echoPort := cycleProductionFixture(t, nameOld, uuidOld)
+		var rowOld model.Client
+		if err := db.Where("name = ?", nameOld).First(&rowOld).Error; err != nil {
+			t.Fatal(err)
+		}
+		acc, err := NewTrafficAccounting(trafficSpoolTestDir(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := TrafficAccountingSampleOptions{EnableTraffic: true, BucketSeconds: 60}
+		if up, down, err := cycleExchangeErr(connOld, "a1"); err != nil || up != 3 || down != 4 {
+			t.Fatalf("old-instance exchange = %d/%d err=%v, want 3/4", up, down, err)
+		}
+		if err := cycleWaitTrackerUserBytesErr(tracker1, nameOld, 3, 4, 3*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		oldSample, err := acc.Sample(tracker1, db, opts)
+		if err != nil || !oldSample.Persisted || oldSample.ReusedExisting {
+			t.Fatalf("old-instance persisted sample = %+v err=%v", oldSample, err)
+		}
+		if spoolEntryCount(t, acc) != 1 {
+			t.Fatalf("old-instance pending spool entries = %d, want 1", spoolEntryCount(t, acc))
+		}
+		cycleRequireUsage(t, db, rowOld.Id, 0, 0, "old-instance sampled only")
+		if pendingOld, ok := tracker1.PendingTrafficBatch(); !ok || pendingOld.ID != oldSample.BatchID {
+			t.Fatalf("old tracker pending before restart = %+v ok=%v", pendingOld, ok)
+		}
+
+		cfgBytes, _ := iv306aEffectiveConfig(t)
+		if err := corePtr.Stop(); err != nil {
+			t.Fatalf("stop old production core: %v", err)
+		}
+		if err := corePtr.Start(cfgBytes); err != nil {
+			t.Fatalf("start new production core: %v", err)
+		}
+		box2 := corePtr.GetInstance()
+		if box2 == nil || box2 == box1 || box2.SessionTracker() == nil {
+			t.Fatal("core restart did not produce a fresh Box/SessionTracker")
+		}
+		tracker2 := box2.SessionTracker()
+		if tracker2 == tracker1 {
+			t.Fatal("core restart reused the old SessionTracker")
+		}
+		rowNew := saveVLESSClientNew(t, nameNew, uuidNew, []uint{inbound.Id})
+		if corePtr.GetInstance() != box2 {
+			t.Fatal("production Save replaced the restarted Box")
+		}
+		if got := corePtr.ClientIdentities()[nameNew]; got != uint64(rowNew.Id) {
+			t.Fatalf("new identity %s = %d, want %d", nameNew, got, rowNew.Id)
+		}
+		socksNew := iv306aStartClientCore(t, inboundPort, uuidNew)
+		connNew := iv306aOpenSocks(t, socksNew, echoPort)
+		if up, down, err := cycleExchangeErr(connNew, "b1"); err != nil || up != 3 || down != 4 {
+			t.Fatalf("new-instance exchange = %d/%d err=%v, want 3/4", up, down, err)
+		}
+		cycleWaitSession(t, corePtr, nameNew, uint64(rowNew.Id))
+		if err := cycleWaitTrackerUserBytesErr(tracker2, nameNew, 3, 4, 3*time.Second); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := acc.RunTrafficCycle(tracker2, db, opts)
+		if err != nil {
+			t.Fatalf("same-cycle old-instance + new-instance settlement: %v", err)
+		}
+		if !res.Succeeded || !res.Sampled || !res.OnlineUpdated || len(res.Settlements) != 2 {
+			t.Fatalf("same-cycle old/new result = %+v", res)
+		}
+		if res.Sample.Instance == oldSample.Instance || res.Sample.BatchID == oldSample.BatchID {
+			t.Fatalf("new tail did not use a fresh tracker instance/batch: old=%+v new=%+v", oldSample, res.Sample)
+		}
+		oldSettlement := cycleFindSettled(t, res.Settlements, oldSample.BatchID, oldSample.Digest, false, "old-instance batch in success cycle")
+		if oldSettlement.ACKed {
+			t.Fatalf("old-instance batch was ACKed on the wrong tracker: %+v", oldSettlement)
+		}
+		newSettlement := cycleRequireSettled(t, res.Settlements, res.Sample.BatchID, res.Sample.Digest, false, "new-instance tail in success cycle")
+		if !newSettlement.ACKed {
+			t.Fatalf("new-instance tail not ACKed: %+v", newSettlement)
+		}
+		cycleRequireUsage(t, db, rowOld.Id, 3, 4, "old-instance success cycle old client")
+		cycleRequireUsage(t, db, rowNew.Id, 3, 4, "old-instance success cycle new client")
+		cycleRequireHistory(t, db, nameOld, 3, 4, "old-instance success cycle old history")
+		cycleRequireHistory(t, db, nameNew, 3, 4, "old-instance success cycle new history")
+		cycleRequireCheckpoint(t, db, res.Sample.Instance, res.Sample.BatchID, res.Sample.Digest, "old-instance success cycle")
+		cycleRequireNoPending(t, acc, tracker2, "old-instance success cycle")
+		if pendingOld, ok := tracker1.PendingTrafficBatch(); !ok || pendingOld.ID != oldSample.BatchID {
+			t.Fatalf("old tracker was wrongly ACKed in success cycle: %+v ok=%v", pendingOld, ok)
+		}
+		cycleRequireOnlineTags(t, "old-instance success cycle only new labels", []string{inbound.Tag}, []string{"direct"}, []string{nameNew})
+		gotOnlines, err := (&StatsService{}).GetOnlines()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(gotOnlines.User, nameNew) || slices.Contains(gotOnlines.User, nameOld) || slices.Contains(cycleOnlineSnapshot().User, nameOld) {
+			t.Fatalf("old-instance success cycle online leaked old labels: GetOnlines=%+v snapshot=%+v", gotOnlines, cycleOnlineSnapshot())
+		}
+		if tracker2.AckTrafficBatch(oldSample.BatchID) || tracker2.AckTrafficBatch(res.Sample.BatchID) {
+			t.Fatal("old-instance success cycle duplicate ACK succeeded")
+		}
+		t.Logf("CYCLE_OLD_INSTANCE_SUCCESS old_batch=%d old_not_acked=true new_batch=%d new_acked=true old_usage=3/4 new_usage=3/4 online_old_absent=true",
+			oldSample.BatchID, res.Sample.BatchID)
 	})
 }
 
