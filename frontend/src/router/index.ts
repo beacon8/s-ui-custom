@@ -44,6 +44,7 @@ const routes = [
         path: '/endpoints',
         name: 'pages.endpoints',
         component: () => import('@/views/Endpoints.vue'),
+        meta: { boundedBootstrap: true },
       },
       {
         path: '/rules',

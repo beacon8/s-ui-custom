@@ -2,6 +2,9 @@
   <a-modal
     :open="visible"
     :width="800"
+    :closable="!loading"
+    :mask-closable="!loading"
+    :keyboard="!loading"
     @cancel="closeModal"
   >
     <template #title>
@@ -33,7 +36,7 @@
           >
             <a-select
               v-model:value="endpoint.type"
-              :disabled="endpoint.id > 0"
+              :disabled="endpoint.id > 0 || loading"
               :options="Object.keys(epTypes).map((key, index) => ({ title: key, value: Object.values(epTypes)[index] }))"
               :field-names="{ label: 'title', value: 'value' }"
               style="width: 100%"
@@ -50,7 +53,7 @@
             :label="$t('objects.tag')"
             style="margin-bottom: 0;"
           >
-            <a-input v-model:value="endpoint.tag" />
+            <a-input v-model:value="endpoint.tag" :disabled="loading" />
           </a-form-item>
         </a-col>
       </a-row>
@@ -93,13 +96,16 @@
         :data="endpoint"
       />
       <Dial
-        v-if="!NoDial.includes(endpoint.type)"
+        v-if="visible && !NoDial.includes(endpoint.type)"
         :dial="endpoint"
+        mode="basics"
       />
+      <a-alert v-if="saveError" type="error" :message="$t('endpointPage.saveUnconfirmed')" show-icon />
     </a-form>
     <template #footer>
       <a-button
         type="default"
+        :disabled="loading"
         @click="closeModal"
       >
         {{ $t('actions.close') }}
@@ -116,8 +122,7 @@
 </template>
 
 <script lang="ts">
-import { PropType } from 'vue'
-import { EpTypes, createEndpoint } from '@/types/endpoints'
+import { EpTypes, createEndpoint, type Endpoint } from '@/types/endpoints'
 import DocLink from '@/components/DocLink.vue'
 import RandomUtil from '@/plugins/randomUtil'
 import Dial from '@/components/Dial.vue'
@@ -131,7 +136,7 @@ import OpenConnectTls from '@/components/tls/OpenConnectTls.vue'
 import HttpUtils from '@/plugins/httputil'
 import { push } from 'notivue'
 import { i18n } from '@/locales'
-import Data from '@/store/modules/data'
+import { saveEndpoint } from '@/endpoints/api'
 export default {
   components: { DocLink, Dial, Wireguard, Warp, TailscaleVue, OpenConnect, OpenConnectTls, OpenVpn, OpenVpnTls },
   props: {
@@ -139,15 +144,15 @@ export default {
     // A JSON string of the endpoint being edited, empty when adding a new one.
     data: { type: String, default: '' },
     id: { type: Number, required: true },
-    tags: { type: Array as PropType<string[]>, default: () => [] },
   },
-  emits: ['close'],
+  emits: ['close', 'saved'],
   data() {
     return {
       endpoint: createEndpoint("wireguard",{ "tag": "" }),
       title: "add",
       tab: "t1",
       loading: false,
+      saveError: false,
       epTypes: EpTypes,
       // openvpn-server listens rather than dials, so it takes no dialer options.
       NoDial: [EpTypes.OpenVPNServer],
@@ -161,20 +166,21 @@ export default {
   watch: {
     visible(v) {
       if (v) {
-        this.updateData(this.$props.id)
+        this.updateData(this.id)
+      } else {
+        this.endpoint = createEndpoint('wireguard', { tag: '' })
       }
     },
   },
   methods: {
     async updateData(id: number) {
+      this.saveError = false
       if (id > 0) {
         const newData = JSON.parse(this.$props.data)
         this.endpoint = createEndpoint(newData.type, newData)
         this.title = "edit"
-      }
-      else {
-        this.endpoint.type = "wireguard"
-        this.endpoint.listen_port = RandomUtil.randomIntRange(10000, 60000)
+      } else {
+        this.endpoint = createEndpoint('wireguard', { tag: '', listen_port: RandomUtil.randomIntRange(10000, 60000) })
         this.changeType()
         this.title = "add"
       }
@@ -182,11 +188,11 @@ export default {
     },
     async changeType() {
       // Tag change only in add endpoint
-      const tag = this.endpoint.type + "-" + RandomUtil.randomSeq(3)
-      
-      // Use previous data
+      const type = this.endpoint.type
+      const tag = type + '-' + RandomUtil.randomSeq(3)
+
       let prevConfig = {}
-      switch (this.endpoint.type) {
+      switch (type) {
         case EpTypes.Wireguard: {
           const wgKeys = (await this.genWgKey())
           const randomIPoctet = RandomUtil.randomIntRange(1, 255)
@@ -223,11 +229,10 @@ export default {
           }
           break
       }
-      this.endpoint = createEndpoint(this.endpoint.type, prevConfig)
+      if (this.visible && this.endpoint.type === type) this.endpoint = createEndpoint(type, prevConfig)
     },
     closeModal() {
-      this.updateData(0) // reset
-      this.$emit('close')
+      if (!this.loading) this.$emit('close')
     },
     // Drops empty strings, empty lists and objects left empty by the above,
     // one nesting level down (control_wrap).
@@ -243,26 +248,25 @@ export default {
       }
     },
     async saveChanges() {
-      if (!this.$props.visible) return
-      
-      // check duplicate tag
-      const isDuplicatedTag = Data().checkTag("endpoint",this.endpoint.id, this.endpoint.tag)
-      if (isDuplicatedTag) return
-
-      // A field the operator emptied has to leave as a missing key, not as "":
-      // sing-box reads an empty path as one it cannot open. An option switched
-      // on and then left alone drops out the same way, and a TLS form that ends
-      // up with nothing in it at all goes with it.
-      if (this.endpoint.tls) {
-        this.pruneEmpty(this.endpoint.tls)
-        if (Object.keys(this.endpoint.tls).length == 0) delete this.endpoint.tls
+      if (!this.visible || this.loading) return
+      this.saveError = false
+      // Prune the payload; keep the operator's draft intact on failure.
+      const payload: Endpoint = JSON.parse(JSON.stringify(this.endpoint))
+      if (payload.tls) {
+        this.pruneEmpty(payload.tls)
+        if (Object.keys(payload.tls).length === 0) delete payload.tls
       }
-
-      // save data
       this.loading = true
-      const success = await Data().save("endpoints", this.$props.id == 0 ? "new" : "edit", this.endpoint)
-      if (success) this.closeModal()
-      this.loading = false
+      try {
+        if (await saveEndpoint(this.id === 0 ? 'new' : 'edit', payload)) {
+          this.$emit('close')
+          this.$emit('saved')
+        } else {
+          this.saveError = true
+        }
+      } finally {
+        this.loading = false
+      }
     },
     async genWgKey(){
       this.loading = true

@@ -113,6 +113,11 @@ export default {
       totalUsage: "总用量",
     },
   },
+  endpointPage: {
+    search: "按标签或类型搜索端点",
+    loadFailed: "无法加载端点，请重试。",
+    saveUnconfirmed: "服务器未确认此更改，请检查当前状态后再试。",
+  },
   objects: {
     inbound: "入站",
     client: "客户端",

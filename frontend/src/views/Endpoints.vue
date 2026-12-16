@@ -1,11 +1,10 @@
 <template>
-  <EndpointVue 
+  <EndpointVue
     :id="modal.id"
-    v-model="modal.visible"
     :visible="modal.visible"
     :data="modal.data"
-    :tags="endpointTags"
     @close="closeModal"
+    @saved="refreshPage"
   />
   <Stats
     v-model="stats.visible"
@@ -22,9 +21,9 @@
     @close="closeSessions"
   />
   <QrCode
-    v-model="qrcode.visible"
-    :visible="qrcode.visible"
-    :data="qrcode.data"
+    v-if="qrcode"
+    :visible="qrVisible"
+    :data="qrcode"
     @close="closeQrCode"
   />
   <a-row
@@ -45,7 +44,7 @@
       <a-button
         type="default"
         :loading="testingAll"
-        :disabled="testingAll || endpoints.length === 0"
+        :disabled="testingAll || activeChecks > 0 || totalAll === 0"
         @click="checkAllEndpoints"
       >
         <a-space :size="4">
@@ -55,11 +54,23 @@
       </a-button>
     </a-col>
     <UrlTestTarget />
+    <a-col :xs="24" :sm="8">
+      <a-input-search
+        allow-clear
+        :placeholder="$t('endpointPage.search')"
+        :aria-label="$t('endpointPage.search')"
+        @search="setSearch"
+      />
+    </a-col>
   </a-row>
+  <a-alert v-if="pageError" type="error" :message="pageError" show-icon />
+  <a-alert v-if="actionError" type="error" :message="actionError" show-icon />
+  <a-spin v-if="loadingPage && endpoints.length === 0" />
+  <a-empty v-if="!loadingPage && !pageError && endpoints.length === 0" />
   <a-row :gutter="[12, 12]">
     <a-col
-      v-for="(item, index) in <any[]>endpoints"
-      :key="item.tag"
+      v-for="item in endpoints"
+      :key="item.id"
       :xs="24"
       :sm="8"
       :md="6"
@@ -77,26 +88,26 @@
             {{ $t('in.addr') }}
           </a-col>
           <a-col :span="12">
-            {{ item.address?.length > 0 ? item.address[0] : '-' }}
+            {{ item.firstAddress || '-' }}
           </a-col>
           <a-col :span="12">
             {{ $t('in.port') }}
           </a-col>
           <a-col :span="12">
-            {{ item.listen_port > 0 ? item.listen_port : '-' }}
+            {{ item.listen_port || '-' }}
           </a-col>
           <a-col :span="12">
             {{ $t('types.wg.peers') }}
           </a-col>
           <a-col :span="12">
-            {{ item.peers?.length ?? '-' }}
+            {{ item.peerCount ?? '-' }}
           </a-col>
           <a-col :span="12">
             {{ $t('online') }}
           </a-col>
           <a-col :span="12">
             <a-tooltip
-              v-if="onlines.includes(item.tag)"
+              v-if="item.online"
               :title="$t('sessions.title')"
             >
               <a-tag
@@ -117,7 +128,7 @@
           <a-col :span="12">
             <a-space :size="4">
               <a-spin
-                v-if="checkResults[item.tag]?.loading"
+                v-if="checkResults.get(item.tag)?.loading"
                 size="small"
               />
               <a-tooltip
@@ -129,29 +140,30 @@
                   shape="circle"
                   size="small"
                   :aria-label="$t('actions.test')"
-                  @click="checkEndpoint(item.tag)"
+                  :disabled="testingAll || activeChecks >= testConcurrency"
+                  @click="!testingAll && checkEndpoint(item.tag, testLink)"
                 >
                   <template #icon>
                     <AppIcon name="speedometer" />
                   </template>
                 </a-button>
               </a-tooltip>
-              <template v-if="checkResults[item.tag]?.loading == false && checkResults[item.tag]">
+              <template v-if="checkResults.get(item.tag)?.loading === false">
                 <a-tag
-                  v-if="checkResults[item.tag].success"
+                  v-if="checkResults.get(item.tag)?.success"
                   color="green"
                 >
-                  {{ checkResults[item.tag].data?.Delay + $t('date.ms') }}
+                  {{ checkResults.get(item.tag)?.delay }}{{ $t('date.ms') }}
                 </a-tag>
                 <a-tooltip
                   v-else
-                  :title="checkResults[item.tag].errorMessage || $t('failed')"
+                  :title="checkResults.get(item.tag)?.errorMessage || $t('failed')"
                 >
                   <AppIcon
                     name="close-circle"
                     color="error"
                     role="img"
-                    :aria-label="checkResults[item.tag].errorMessage || $t('failed')"
+                    :aria-label="checkResults.get(item.tag)?.errorMessage || $t('failed')"
                   />
                 </a-tooltip>
               </template>
@@ -165,6 +177,7 @@
               type="text"
               shape="circle"
               :aria-label="$t('actions.edit')"
+              :loading="detailId === item.id && detailAction === 'edit'"
               @click="showModal(item.id)"
             >
               <template #icon>
@@ -173,12 +186,13 @@
             </a-button>
           </a-tooltip>
           <a-popconfirm
-            v-model:open="delOverlay[index]"
+            :open="deleteId === item.id"
+            @update:open="(open: boolean) => setDeleteOpen(item.id, open)"
             :title="$t('confirm')"
             :ok-text="$t('yes')"
             :cancel-text="$t('no')"
             ok-type="danger"
-            @confirm="delEndpoint(item.tag)"
+            @confirm="delEndpoint(item)"
           >
             <a-tooltip :title="$t('actions.del')">
               <a-button
@@ -186,6 +200,8 @@
                 shape="circle"
                 danger
                 :aria-label="$t('actions.del')"
+                :loading="deletingId === item.id"
+                :disabled="deletingId !== null"
               >
                 <template #icon>
                   <AppIcon name="file-remove" />
@@ -194,13 +210,14 @@
             </a-tooltip>
           </a-popconfirm>
           <a-tooltip
-            v-if="item.type == 'wireguard' && item.peers?.length > 0"
+            v-if="item.type === 'wireguard' && (item.peerCount ?? 0) > 0"
             :title="$t('a11y.qrCode')"
           >
             <a-button
               type="text"
               shape="circle"
               :aria-label="$t('a11y.qrCode')"
+              :loading="detailId === item.id && detailAction === 'qr'"
               @click="showQrCode(item.id)"
             >
               <template #icon>
@@ -227,137 +244,250 @@
       </a-card>
     </a-col>
   </a-row>
+  <a-flex justify="space-between" align="center" wrap="wrap" style="margin-top: 12px;">
+    <span>{{ total }} / {{ totalAll }}</span>
+    <a-pagination
+      :current="page"
+      :page-size="limit"
+      :total="total"
+      :page-size-options="['10', '20', '50']"
+      show-size-changer
+      @change="changePage"
+    />
+  </a-flex>
 </template>
 
 <script lang="ts" setup>
+import { nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive } from 'vue'
+import { useI18n } from 'vue-i18n'
 import Data from '@/store/modules/data'
 import HttpUtils from '@/plugins/httputil'
 import EndpointVue from '@/layouts/modals/Endpoint.vue'
 import Stats from '@/layouts/modals/Stats.vue'
 import Sessions from '@/layouts/modals/Sessions.vue'
 import QrCode from '@/layouts/modals/WgQrCode.vue'
-import { Endpoint } from '@/types/endpoints'
-import { computed, ref } from 'vue'
 import UrlTestTarget from '@/components/UrlTestTarget.vue'
 import { useUrlTestTarget } from '@/composables/useUrlTestTarget'
+import { getEndpointPage, getEndpointDetail, saveEndpoint, type EndpointRow } from '@/endpoints/api'
+import type { Endpoint } from '@/types/endpoints'
 
-// What api/checkOutbound answers with.
-interface CheckReply {
-  OK: boolean
-  Delay?: number
-  Error?: string
-}
-
-interface CheckResult {
-  loading?: boolean
-  success: boolean
-  data?: CheckReply | null
-  errorMessage?: string
-}
-
-const checkResults = ref<Record<string, CheckResult>>({})
+const { t } = useI18n()
 const { link: testLink } = useUrlTestTarget()
+const lifetime = new AbortController()
+const endpoints = ref<EndpointRow[]>([])
+const page = ref(1)
+const limit = ref(10)
+const total = ref(0)
+const totalAll = ref(0)
+const loadingPage = ref(false)
+const pageError = ref('')
+const actionError = ref('')
+let query = ''
+let pageRequest: AbortController | undefined
+let poll: ReturnType<typeof setInterval>
 
-// Endpoints (e.g. generated WARP nodes) register as outbounds in the core, so
-// the same api/checkOutbound latency test used on the Outbounds page works here.
-const checkEndpoint = async (tag: string) => {
-  checkResults.value = { ...checkResults.value, [tag]: { loading: true, success: false } }
-  const msg = await HttpUtils.get<CheckReply>('api/checkOutbound', { tag, link: testLink.value })
-  const success = msg.success && msg.obj?.OK
-  const errorMessage = success ? undefined : (msg.obj?.Error ?? msg.msg ?? '')
-  checkResults.value = {
-    ...checkResults.value,
-    [tag]: { loading: false, success, data: msg.obj ?? null, errorMessage }
+async function refreshPage() {
+  if (lifetime.signal.aborted) return
+  pageRequest?.abort()
+  const request = pageRequest = new AbortController()
+  const params = { page: page.value, limit: limit.value, q: query }
+  loadingPage.value = true
+  pageError.value = ''
+  try {
+    let reply = await getEndpointPage(params, request.signal)
+    if (request.signal.aborted) return
+    if (reply.success && Array.isArray(reply.obj?.items)) {
+      const last = Math.max(1, Math.ceil(reply.obj.total / params.limit))
+      if (params.page > last) {
+        page.value = last
+        reply = await getEndpointPage({ ...params, page: last }, request.signal)
+        if (request.signal.aborted) return
+      }
+    }
+    if (!reply.success || !Array.isArray(reply.obj?.items)) {
+      pageError.value = reply.msg || t('endpointPage.loadFailed')
+      return
+    }
+    endpoints.value = reply.obj.items
+    total.value = reply.obj.total
+    totalAll.value = reply.obj.totalAll
+  } finally {
+    if (!request.signal.aborted) loadingPage.value = false
   }
 }
 
+function changePage(next: number, size: number) {
+  if (size !== 10 && size !== 20 && size !== 50) return
+  page.value = size === limit.value ? next : 1
+  limit.value = size
+  endpoints.value = []
+  detailRequest?.abort()
+  detailId.value = null
+  deleteId.value = null
+  void refreshPage()
+}
+
+function setSearch(value: string) {
+  query = value.trim()
+  changePage(1, limit.value)
+}
+
+const modal = reactive({ visible: false, id: 0, data: '' })
+const qrcode = ref<Endpoint | null>(null)
+const qrVisible = ref(false)
+function closeQrCode() {
+  qrVisible.value = false
+  qrcode.value = null
+}
+const detailId = ref<number | null>(null)
+const detailAction = ref<'edit' | 'qr'>('edit')
+let detailRequest: AbortController | undefined
+
+async function showDetail(id: number, action: 'edit' | 'qr') {
+  if (modal.visible || qrcode.value) return
+  detailRequest?.abort()
+  const request = detailRequest = new AbortController()
+  detailId.value = id
+  detailAction.value = action
+  actionError.value = ''
+  try {
+    const reply = await getEndpointDetail(id, request.signal)
+    if (request.signal.aborted) return
+    if (!reply.success || reply.obj?.id !== id) {
+      actionError.value = reply.msg || t('endpointPage.loadFailed')
+    } else if (action === 'edit') {
+      Object.assign(modal, { id, data: JSON.stringify(reply.obj), visible: true })
+    } else if (reply.obj.type === 'wireguard' && Array.isArray(reply.obj.peers) && reply.obj.peers.length) {
+      qrcode.value = reply.obj
+      await nextTick()
+      if (request.signal.aborted) closeQrCode()
+      else qrVisible.value = true
+    } else {
+      actionError.value = t('endpointPage.loadFailed')
+    }
+  } finally {
+    if (!request.signal.aborted) detailId.value = null
+  }
+}
+
+function showModal(id: number) {
+  if (id > 0) return showDetail(id, 'edit')
+  if (modal.visible || qrcode.value) return
+  detailRequest?.abort()
+  detailId.value = null
+  actionError.value = ''
+  Object.assign(modal, { id: 0, data: '', visible: true })
+}
+
+const closeModal = () => Object.assign(modal, { visible: false, id: 0, data: '' })
+const showQrCode = (id: number) => showDetail(id, 'qr')
+const deleteId = ref<number | null>(null)
+const deletingId = ref<number | null>(null)
+function setDeleteOpen(id: number, open: boolean) {
+  if (open) deleteId.value = id
+  else if (deleteId.value === id) deleteId.value = null
+}
+
+async function delEndpoint(item: EndpointRow) {
+  if (deletingId.value !== null) return
+  deletingId.value = item.id
+  actionError.value = ''
+  try {
+    const saved = await saveEndpoint('del', item.tag)
+    if (lifetime.signal.aborted) return
+    if (saved) {
+      if (deleteId.value === item.id) deleteId.value = null
+      checkResults.delete(item.tag)
+      await refreshPage()
+    } else {
+      actionError.value = t('endpointPage.saveUnconfirmed')
+    }
+  } finally {
+    deletingId.value = null
+  }
+}
+
+const stats = reactive({ visible: false, resource: 'endpoint', tag: '' })
+const sessions = reactive({ visible: false, tag: '' })
+const showStats = (tag: string) => Object.assign(stats, { tag, visible: true })
+const showSessions = (tag: string) => Object.assign(sessions, { tag, visible: true })
+const closeStats = () => { stats.visible = false }
+const closeSessions = () => { sessions.visible = false }
+
+interface CheckReply { OK: boolean; Delay?: number; Error?: string }
+interface CheckResult { loading: boolean; success: boolean; delay?: number; errorMessage?: string }
+const checkResults = shallowReactive(new Map<string, CheckResult>())
+const testConcurrency = 4
+const activeChecks = ref(0)
 const testingAll = ref(false)
 
-const checkAllEndpoints = async () => {
-  const list = endpoints.value
-  if (list.length === 0) return
-  testingAll.value = true
+async function checkEndpoint(tag: string, link: string | undefined) {
+  if (lifetime.signal.aborted || activeChecks.value >= testConcurrency || checkResults.get(tag)?.loading) return
+  activeChecks.value++
+  const pending = { loading: true, success: false }
+  checkResults.set(tag, pending)
   try {
-    await Promise.all(list.map((e) => checkEndpoint(e.tag)))
+    const reply = await HttpUtils.get<CheckReply>('api/checkOutbound', { tag, link }, { signal: lifetime.signal })
+    if (lifetime.signal.aborted || checkResults.get(tag) !== pending) return
+    checkResults.set(tag, {
+      loading: false,
+      success: reply.success && reply.obj?.OK === true,
+      delay: reply.obj?.Delay,
+      errorMessage: reply.obj?.Error || reply.msg,
+    })
+  } finally {
+    activeChecks.value--
+  }
+}
+
+async function checkAllEndpoints() {
+  if (testingAll.value || activeChecks.value > 0 || totalAll.value === 0) return
+  testingAll.value = true
+  actionError.value = ''
+  const link = testLink.value
+  const seenTags = new Set<string>()
+  const seenCursors = new Set<string>()
+  let cursor = ''
+  try {
+    do {
+      const reply = await getEndpointPage({ limit: 50, ...(cursor ? { cursor } : {}) }, lifetime.signal)
+      if (lifetime.signal.aborted) return
+      if (!reply.success || !Array.isArray(reply.obj?.items)) {
+        actionError.value = reply.msg || t('endpointPage.loadFailed')
+        return
+      }
+      const tags: string[] = []
+      for (const { tag } of reply.obj.items) {
+        if (!seenTags.has(tag)) {
+          seenTags.add(tag)
+          tags.push(tag)
+        }
+      }
+      for (let start = 0; start < tags.length && !lifetime.signal.aborted; start += testConcurrency) {
+        await Promise.all(tags.slice(start, start + testConcurrency).map(tag => checkEndpoint(tag, link)))
+      }
+      cursor = reply.obj.nextCursor
+      if (cursor && seenCursors.has(cursor)) {
+        actionError.value = t('endpointPage.loadFailed')
+        return
+      }
+      if (cursor) seenCursors.add(cursor)
+    } while (cursor && !lifetime.signal.aborted)
   } finally {
     testingAll.value = false
   }
 }
 
-const endpoints = computed((): Endpoint[] => {
-  return <Endpoint[]> Data().endpoints
+onMounted(() => {
+  void refreshPage()
+  poll = setInterval(() => {
+    if (!document.hidden && !loadingPage.value) void refreshPage()
+  }, 10000)
 })
-
-const endpointTags = computed((): string[] => {
-  return endpoints.value?.map((o:Endpoint) => o.tag)
+onBeforeUnmount(() => {
+  lifetime.abort()
+  pageRequest?.abort()
+  detailRequest?.abort()
+  clearInterval(poll)
 })
-
-
-const onlines = computed(() => {
-  return [...Data().onlines.inbound?? [], ...Data().onlines.outbound??[] ]
-})
-
-const modal = ref({
-  visible: false,
-  id: 0,
-  data: "",
-})
-
-let delOverlay = ref(new Array<boolean>)
-
-const showModal = (id: number) => {
-  modal.value.id = id
-  modal.value.data = id == 0 ? '' : JSON.stringify(endpoints.value.findLast(o => o.id == id))
-  modal.value.visible = true
-}
-
-const closeModal = () => {
-  modal.value.visible = false
-}
-
-const stats = ref({
-  visible: false,
-  resource: "endpoint",
-  tag: "",
-})
-
-const delEndpoint = async (tag: string) => {
-  const index = endpoints.value.findIndex(i => i.tag == tag)
-  const success = await Data().save("endpoints", "del", tag)
-  if (success) delOverlay.value[index] = false
-}
-
-const showStats = (tag: string) => {
-  stats.value.tag = tag
-  stats.value.visible = true
-}
-const closeStats = () => {
-  stats.value.visible = false
-}
-
-const sessions = ref({
-  visible: false,
-  tag: "",
-})
-
-const showSessions = (tag: string) => {
-  sessions.value.tag = tag
-  sessions.value.visible = true
-}
-const closeSessions = () => {
-  sessions.value.visible = false
-}
-
-const qrcode = ref({
-  visible: false,
-  data: <Endpoint>{},
-})
-
-const showQrCode = (id: number) => {
-  qrcode.value.data = <Endpoint>endpoints.value.findLast(o => o.id == id)
-  qrcode.value.visible = true
-}
-const closeQrCode = () => {
-  qrcode.value.visible = false
-}
 </script>
