@@ -113,6 +113,11 @@ export default {
       totalUsage: "Total Usage",
     },
   },
+  endpointPage: {
+    search: "Search endpoints by tag or type",
+    loadFailed: "Could not load endpoints. Try again.",
+    saveUnconfirmed: "The server did not confirm this change. Check the current state before trying again.",
+  },
   objects: {
     inbound: "Inbound",
     client: "Client",
