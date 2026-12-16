@@ -4,11 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"reflect"
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -31,6 +35,7 @@ type routeGuardEnv struct {
 	clientA     model.Client
 	clientB     model.Client
 	bob         model.Client
+	bobEchoPort int
 	cfg         *ConfigService
 }
 
@@ -78,10 +83,15 @@ func routeGuardSetup(t *testing.T) *routeGuardEnv {
 		t.Fatal(err)
 	}
 	bob := saveVLESSClientMany(t, "rg-bob", "b1b1b1b1-b1b1-41b1-81b1-b1b1b1b1b111", []uint{inbound.Id})
+	bobEchoPort := iv306aStartEcho(t)
+	t.Cleanup(func() {
+		coreApplyCommitHook = nil
+		coreApplyApplyHook = nil
+	})
 	return &routeGuardEnv{
 		db: db, inbound: inbound, inboundPort: inboundPort, echoPort: echoPort,
 		exitAPort: exitAPort, exitBPort: exitBPort, hitsA: hitsA, hitsB: hitsB,
-		clientA: clientA, clientB: clientB, bob: bob, cfg: &ConfigService{},
+		clientA: clientA, clientB: clientB, bob: bob, bobEchoPort: bobEchoPort, cfg: &ConfigService{},
 	}
 }
 
@@ -101,11 +111,129 @@ func routeGuardProbe(t *testing.T, inboundPort int, uuid string, targetPort int,
 	return strings.TrimRight(line, "\r\n")
 }
 
+func routeGuardIsTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func routeGuardIsNonTimeoutDisconnect(err error) bool {
+	if err == nil || routeGuardIsTimeout(err) {
+		return false
+	}
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, net.ErrClosed) ||
+		strings.Contains(strings.ToLower(err.Error()), "connection reset") ||
+		strings.Contains(strings.ToLower(err.Error()), "broken pipe")
+}
+
+// routeGuardCheckRejected probes a local VLESS client's SOCKS listener step by
+// step. Local dial/greeting/protocol failures, deadlines and other I/O errors
+// are errors (never treated as a rejected credential). Only an explicit SOCKS
+// CONNECT refusal or a non-timeout disconnect after the target CONNECT attempt
+// counts as rejection; any byte returned after a successful target connection
+// means the old credential is still accepted.
+func routeGuardCheckRejected(socksPort, targetPort int, timeout time.Duration) (bool, string, error) {
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), timeout)
+	if err != nil {
+		return false, "local SOCKS dial failed", err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		return false, "local SOCKS greeting write failed", err
+	}
+	reply := make([]byte, 2)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		return false, "local SOCKS greeting reply failed", err
+	}
+	if reply[0] != 0x05 || reply[1] != 0x00 {
+		return false, "local SOCKS greeting protocol error", fmt.Errorf("greeting reply=%v", reply)
+	}
+	req := []byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, byte(targetPort >> 8), byte(targetPort)}
+	if _, err := conn.Write(req); err != nil {
+		return false, "target CONNECT write failed", err
+	}
+	head := make([]byte, 4)
+	n, err := io.ReadFull(conn, head)
+	if err != nil {
+		if n == 0 && routeGuardIsNonTimeoutDisconnect(err) {
+			return true, "non-timeout disconnect after target CONNECT: " + err.Error(), nil
+		}
+		return false, "target CONNECT reply failed", err
+	}
+	if head[0] != 0x05 {
+		return false, "target CONNECT protocol error", fmt.Errorf("socks version=%d", head[0])
+	}
+	if head[1] != 0x00 {
+		return true, fmt.Sprintf("explicit CONNECT refusal status=%d", head[1]), nil
+	}
+	tail := make([]byte, 6)
+	if _, err := io.ReadFull(conn, tail); err != nil {
+		return false, "target CONNECT reply tail failed", err
+	}
+	if _, err := conn.Write([]byte("route-guard-probe\n")); err != nil {
+		if routeGuardIsNonTimeoutDisconnect(err) {
+			return true, "non-timeout disconnect after target connect write: " + err.Error(), nil
+		}
+		return false, "post-connect stream write failed", err
+	}
+	buf := make([]byte, 1)
+	n, err = conn.Read(buf)
+	if n > 0 {
+		return false, fmt.Sprintf("old credential returned %d byte(s) on a valid stream", n), nil
+	}
+	if err == nil {
+		return false, "old credential read returned zero bytes without close", nil
+	}
+	if routeGuardIsNonTimeoutDisconnect(err) {
+		return true, "non-timeout stream close after target connect: " + err.Error(), nil
+	}
+	return false, "post-connect stream read failed", err
+}
+
 func routeGuardRejected(t *testing.T, inboundPort int, uuid string, targetPort int) bool {
 	t.Helper()
 	socksPort := startApplySmuxClient(t, inboundPort, uuid)
-	ok, _ := tryOpenSocks(t, socksPort, targetPort)
-	return !ok
+	rejected, detail, err := routeGuardCheckRejected(socksPort, targetPort, 4*time.Second)
+	if err != nil {
+		t.Fatalf("old credential rejection probe failed before reaching an explicit target result: %s: %v", detail, err)
+	}
+	if !rejected {
+		t.Fatalf("old credential was not rejected: %s", detail)
+	}
+	t.Logf("old credential rejection evidence after valid local SOCKS handshake and target CONNECT: %s", detail)
+	return true
+}
+
+type routeGuardControl struct {
+	UUID   string
+	Marker string
+	Label  string
+}
+
+func routeGuardAssertRejectedWithControls(t *testing.T, env *routeGuardEnv, rejectedUUID string, controls ...routeGuardControl) {
+	t.Helper()
+	routeGuardRejected(t, env.inboundPort, rejectedUUID, env.echoPort)
+	for _, c := range controls {
+		got := routeGuardProbe(t, env.inboundPort, c.UUID, env.echoPort, c.Label)
+		if got != c.Marker {
+			t.Fatalf("same-round control %s exited %q, want %q", c.Label, got, c.Marker)
+		}
+		t.Logf("same-round control %s exited %q on same inbound port/target", c.Label, got)
+	}
+}
+
+func routeGuardOpenBobLongStream(t *testing.T, env *routeGuardEnv) *iv306aEchoConn {
+	t.Helper()
+	socksPort := startApplySmuxClient(t, env.inboundPort, env.bob.UUID)
+	conn := iv306aOpenSocks(t, socksPort, env.bobEchoPort)
+	t.Cleanup(func() { _ = conn.conn.Close() })
+	conn.exchange(t, "bob-long-initial")
+	t.Logf("established existing Bob long stream on original Box before rejected writes")
+	return conn
 }
 
 func routeGuardRenameConfig(t *testing.T, raw json.RawMessage, newName string) map[string]any {
@@ -304,6 +432,8 @@ func TestCoreApplyRouteGuardOnlineManagedChangesRejected(t *testing.T) {
 		prevLU := atomic.SwapInt64(&LastUpdate, 123)
 		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
 		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+		boxBefore := corePtr.GetInstance()
+		bobLong := routeGuardOpenBobLongStream(t, env)
 
 		// Online managed rename through old Save must be rejected atomically.
 		before := routeGuardSnapshotNow(t)
@@ -314,6 +444,11 @@ func TestCoreApplyRouteGuardOnlineManagedChangesRejected(t *testing.T) {
 			routeGuardAssertError(t, err)
 		}
 		routeGuardRequireUnchanged(t, "online managed rename rejection", before, routeGuardSnapshotNow(t))
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("rejected online managed rename replaced the running Box")
+		}
+		bobLong.exchange(t, "bob-long-after-rename-reject")
+		t.Logf("existing Bob long stream survived rejected managed rename; Box pointer unchanged")
 		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
 
 		// Array editbulk mixing a bound rename with an unbound rename must roll back whole batch.
@@ -331,6 +466,11 @@ func TestCoreApplyRouteGuardOnlineManagedChangesRejected(t *testing.T) {
 			routeGuardAssertError(t, err)
 		}
 		routeGuardRequireUnchanged(t, "mixed editbulk managed rename rejection", before, routeGuardSnapshotNow(t))
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("rejected mixed editbulk rename replaced the running Box")
+		}
+		bobLong.exchange(t, "bob-long-after-bulk-reject")
+		t.Logf("existing Bob long stream survived rejected mixed editbulk; Box pointer unchanged")
 		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
 
 		// Unbound online rename remains a narrow path (no route reload/guard).
@@ -383,12 +523,11 @@ func TestCoreApplyRouteGuardOnlineManagedChangesRejected(t *testing.T) {
 		if !reflect.DeepEqual(before.Bindings, after.Bindings) || !reflect.DeepEqual(before.SubscriptionMember, after.SubscriptionMember) || !reflect.DeepEqual(before.Usage, after.Usage) {
 			t.Fatal("bound credential rotation changed binding/subscription/usage")
 		}
-		if !routeGuardRejected(t, env.inboundPort, boundRow.UUID, env.echoPort) {
-			t.Fatal("old bound credential still accepted after rotation")
-		}
-		if got := routeGuardProbe(t, env.inboundPort, newUUID, env.echoPort, "rotated"); got != "EXIT-RG-A" {
-			t.Fatalf("rotated bound exit = %q, want EXIT-RG-A", got)
-		}
+		routeGuardAssertRejectedWithControls(t, env, boundRow.UUID,
+			routeGuardControl{UUID: newUUID, Marker: "EXIT-RG-A", Label: "rotated-a"},
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "rotated-b"},
+			routeGuardControl{UUID: env.bob.UUID, Marker: "DIRECT-ECHO", Label: "rotated-bob"},
+		)
 		// Enable toggle with same name/credential also stays narrow.
 		if err := env.db.First(&boundRow, env.clientA.Id).Error; err != nil {
 			t.Fatal(err)
@@ -396,9 +535,10 @@ func TestCoreApplyRouteGuardOnlineManagedChangesRejected(t *testing.T) {
 		if _, err := env.cfg.Save("clients", "edit", routeGuardEnablePayload(t, boundRow, false), "", "admin", "panel.example"); err != nil {
 			t.Fatalf("bound disable should stay narrow: %v", err)
 		}
-		if !routeGuardRejected(t, env.inboundPort, newUUID, env.echoPort) {
-			t.Fatal("disabled bound client still accepted")
-		}
+		routeGuardAssertRejectedWithControls(t, env, newUUID,
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "disabled-b"},
+			routeGuardControl{UUID: env.bob.UUID, Marker: "DIRECT-ECHO", Label: "disabled-bob"},
+		)
 		if err := env.db.First(&boundRow, env.clientA.Id).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -427,18 +567,16 @@ func TestCoreApplyRouteGuardOnlineManagedChangesRejected(t *testing.T) {
 		if after.LastUpdate == 123 || after.AuditCount != before.AuditCount+1 || after.ClientCount != before.ClientCount-1 || !reflect.DeepEqual(before.Bindings, after.Bindings) || after.ApplyPending != 0 || after.ApplyApplied != after.ApplyVersion {
 			t.Fatal("unbound delete apply/audit/business progression unexpected")
 		}
-		if !routeGuardRejected(t, env.inboundPort, bobNow.UUID, env.echoPort) {
-			t.Fatal("deleted unbound Bob still accepted")
-		}
 		if reloads != 0 {
 			t.Fatalf("unbound delete triggered reload_config count=%d", reloads)
 		}
-		if got := routeGuardProbe(t, env.inboundPort, newUUID, env.echoPort, "still-a"); got != "EXIT-RG-A" {
-			t.Fatalf("managed A after unbound delete = %q", got)
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("unbound online delete replaced the running Box")
 		}
-		if got := routeGuardProbe(t, env.inboundPort, env.clientB.UUID, env.echoPort, "still-b"); got != "EXIT-RG-B" {
-			t.Fatalf("managed B after unbound delete = %q", got)
-		}
+		routeGuardAssertRejectedWithControls(t, env, bobNow.UUID,
+			routeGuardControl{UUID: newUUID, Marker: "EXIT-RG-A", Label: "after-bob-delete-a"},
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "after-bob-delete-b"},
+		)
 	})
 }
 
@@ -448,6 +586,8 @@ func TestCoreApplyRouteGuardOnlineManagedDeletesRejected(t *testing.T) {
 		prevLU := atomic.SwapInt64(&LastUpdate, 123)
 		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
 		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
+		boxBefore := corePtr.GetInstance()
+		bobLong := routeGuardOpenBobLongStream(t, env)
 
 		before := routeGuardSnapshotNow(t)
 		if _, err := env.cfg.Save("clients", "del", json.RawMessage(fmt.Sprint(env.clientA.Id)), "", "admin", "panel.example"); err == nil {
@@ -456,6 +596,11 @@ func TestCoreApplyRouteGuardOnlineManagedDeletesRejected(t *testing.T) {
 			routeGuardAssertError(t, err)
 		}
 		routeGuardRequireUnchanged(t, "online managed single delete rejection", before, routeGuardSnapshotNow(t))
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("rejected online managed delete replaced the running Box")
+		}
+		bobLong.exchange(t, "bob-long-after-delete-reject")
+		t.Logf("existing Bob long stream survived rejected managed delete; Box pointer unchanged")
 		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
 
 		// Mixed delbulk (managed + unbound) must reject the whole transaction.
@@ -467,6 +612,11 @@ func TestCoreApplyRouteGuardOnlineManagedDeletesRejected(t *testing.T) {
 			routeGuardAssertError(t, err)
 		}
 		routeGuardRequireUnchanged(t, "online mixed delbulk rejection", before, routeGuardSnapshotNow(t))
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("rejected online mixed delbulk replaced the running Box")
+		}
+		bobLong.exchange(t, "bob-long-after-bulk-delete-reject")
+		t.Logf("existing Bob long stream survived rejected mixed delbulk; Box pointer unchanged")
 		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
 	})
 }
@@ -476,6 +626,8 @@ func TestCoreApplyRouteGuardLifecycleBusyAndRollbackRelease(t *testing.T) {
 		env := routeGuardSetup(t)
 		before := routeGuardSnapshotNow(t)
 		payload := routeGuardRenamePayload(t, env.clientA, "RG-001-during-lock")
+		boxBefore := corePtr.GetInstance()
+		bobLong := routeGuardOpenBobLongStream(t, env)
 
 		lifecycleMu.Lock()
 		_, err := env.cfg.Save("clients", "edit", payload, "", "admin", "panel.example")
@@ -485,6 +637,11 @@ func TestCoreApplyRouteGuardLifecycleBusyAndRollbackRelease(t *testing.T) {
 		}
 		routeGuardAssertError(t, err)
 		routeGuardRequireUnchanged(t, "lifecycle-busy rename rejection", before, routeGuardSnapshotNow(t))
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("lifecycle-busy rename rejection replaced Box")
+		}
+		bobLong.exchange(t, "bob-long-after-busy-rename-reject")
+		t.Logf("existing Bob long stream survived lifecycle-busy rename rejection; Box pointer unchanged")
 
 		lifecycleMu.Lock()
 		_, err = env.cfg.Save("clients", "del", json.RawMessage(fmt.Sprint(env.clientA.Id)), "", "admin", "panel.example")
@@ -494,18 +651,42 @@ func TestCoreApplyRouteGuardLifecycleBusyAndRollbackRelease(t *testing.T) {
 		}
 		routeGuardAssertError(t, err)
 		routeGuardRequireUnchanged(t, "lifecycle-busy delete rejection", before, routeGuardSnapshotNow(t))
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("lifecycle-busy delete rejection replaced Box")
+		}
+		bobLong.exchange(t, "bob-long-after-busy-delete-reject")
+		t.Logf("existing Bob long stream survived lifecycle-busy delete rejection; Box pointer unchanged")
 		routeGuardAssertExits(t, env, env.clientA.UUID, env.clientB.UUID, env.bob.UUID, "EXIT-RG-A", "EXIT-RG-B", "DIRECT-ECHO")
 
 		if err := env.cfg.SetMaintenance(true); err != nil {
 			t.Fatalf("maintenance on: %v", err)
 		}
 		before = routeGuardSnapshotNow(t)
-		coreApplyCommitHook = func(tx *gorm.DB) error { return fmt.Errorf("injected route-guard commit failure") }
+		var commitHookHit, commitHookSawUnlocked bool
+		injectedCommitErr := fmt.Errorf("injected route-guard commit failure")
+		coreApplyCommitHook = func(tx *gorm.DB) error {
+			commitHookHit = true
+			if lifecycleMu.TryLock() {
+				commitHookSawUnlocked = true
+				lifecycleMu.Unlock()
+			}
+			return injectedCommitErr
+		}
 		_, err = env.cfg.Save("clients", "edit", payload, "", "admin", "panel.example")
 		coreApplyCommitHook = nil
 		if err == nil {
 			t.Fatal("stopped-core managed rename committed despite commit hook failure")
 		}
+		if !errors.Is(err, injectedCommitErr) {
+			t.Fatalf("commit hook failure did not reach caller unchanged: %v", err)
+		}
+		if !commitHookHit {
+			t.Fatal("commit hook was never reached")
+		}
+		if commitHookSawUnlocked {
+			t.Fatal("route guard was not holding lifecycleMu inside the pre-commit hook")
+		}
+		t.Logf("pre-commit hook hit=%v observed lifecycleMu already held; original injected error reached caller", commitHookHit)
 		routeGuardRequireUnchanged(t, "commit failure rollback", before, routeGuardSnapshotNow(t))
 		if !lifecycleMu.TryLock() {
 			t.Fatal("route guard lifecycle lock not released after commit failure rollback")
@@ -513,7 +694,15 @@ func TestCoreApplyRouteGuardLifecycleBusyAndRollbackRelease(t *testing.T) {
 		lifecycleMu.Unlock()
 
 		before = routeGuardSnapshotNow(t)
-		coreApplyCommitHook = func(tx *gorm.DB) error { panic("route guard panic test") }
+		var panicHookHit, panicHookSawUnlocked bool
+		coreApplyCommitHook = func(tx *gorm.DB) error {
+			panicHookHit = true
+			if lifecycleMu.TryLock() {
+				panicHookSawUnlocked = true
+				lifecycleMu.Unlock()
+			}
+			panic("route guard panic test")
+		}
 		func() {
 			defer func() {
 				if recovered := recover(); recovered == nil {
@@ -523,6 +712,10 @@ func TestCoreApplyRouteGuardLifecycleBusyAndRollbackRelease(t *testing.T) {
 			_, _ = env.cfg.Save("clients", "edit", payload, "", "admin", "panel.example")
 		}()
 		coreApplyCommitHook = nil
+		if !panicHookHit || panicHookSawUnlocked {
+			t.Fatalf("panic hook guard evidence invalid: hit=%v sawUnlocked=%v", panicHookHit, panicHookSawUnlocked)
+		}
+		t.Logf("panic pre-commit hook hit=%v observed lifecycleMu already held; recovered and rollback released guard", panicHookHit)
 		routeGuardRequireUnchanged(t, "panic rollback", before, routeGuardSnapshotNow(t))
 		if !lifecycleMu.TryLock() {
 			t.Fatal("route guard lifecycle lock not released after panic rollback")
@@ -673,15 +866,10 @@ func TestCoreApplyRouteGuardStoppedMaintenanceRenameDeleteRecreate(t *testing.T)
 		if err := env.cfg.SetMaintenance(false); err != nil {
 			t.Fatalf("maintenance off after delete: %v", err)
 		}
-		if !routeGuardRejected(t, env.inboundPort, env.clientA.UUID, env.echoPort) {
-			t.Fatal("deleted managed old credential still accepted after restart")
-		}
-		if got := routeGuardProbe(t, env.inboundPort, env.clientB.UUID, env.echoPort, "b-after-del"); got != "EXIT-RG-B" {
-			t.Fatalf("managed B after delete = %q", got)
-		}
-		if got := routeGuardProbe(t, env.inboundPort, env.bob.UUID, env.echoPort, "bob-after-del"); got != "DIRECT-ECHO" {
-			t.Fatalf("Bob after delete = %q", got)
-		}
+		routeGuardAssertRejectedWithControls(t, env, env.clientA.UUID,
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "after-del-b"},
+			routeGuardControl{UUID: env.bob.UUID, Marker: "DIRECT-ECHO", Label: "after-del-bob"},
+		)
 
 		// Recreate same name online: new UUID is unbound, must not inherit old A exit.
 		newUUID := "e3e3e3e3-e3e3-43e3-83e3-e3e3e3e3e311"
@@ -703,12 +891,11 @@ func TestCoreApplyRouteGuardStoppedMaintenanceRenameDeleteRecreate(t *testing.T)
 		if after.LastUpdate == 123 || after.AuditCount != before.AuditCount+1 || after.ApplyVersion != before.ApplyVersion+1 || after.ClientCount != before.ClientCount+1 || !reflect.DeepEqual(before.Bindings, after.Bindings) || after.ApplyPending != 0 || after.ApplyApplied != after.ApplyVersion {
 			t.Fatal("same-name recreate online progression unexpected")
 		}
-		if got := routeGuardProbe(t, env.inboundPort, newUUID, env.echoPort, "recreated"); got != "DIRECT-ECHO" {
-			t.Fatalf("recreated same-name client exit = %q, want DIRECT-ECHO (no inherited binding)", got)
-		}
-		if !routeGuardRejected(t, env.inboundPort, env.clientA.UUID, env.echoPort) {
-			t.Fatal("old deleted UUID accepted after same-name recreate")
-		}
+		routeGuardAssertRejectedWithControls(t, env, env.clientA.UUID,
+			routeGuardControl{UUID: newUUID, Marker: "DIRECT-ECHO", Label: "recreated-same-name"},
+			routeGuardControl{UUID: env.clientB.UUID, Marker: "EXIT-RG-B", Label: "recreate-b"},
+			routeGuardControl{UUID: env.bob.UUID, Marker: "DIRECT-ECHO", Label: "recreate-bob"},
+		)
 	})
 }
 
@@ -782,4 +969,82 @@ func TestCoreRouteWriteGuardStableStoppedConditions(t *testing.T) {
 		routeGuardAssertError(t, err)
 	}
 	lifecycleMu.Unlock()
+}
+
+func TestCoreApplyRouteGuardRejectionProbeNegativeControls(t *testing.T) {
+	// Closed local SOCKS port: dial failure must not be counted as rejection.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := closedLn.Addr().(*net.TCPAddr).Port
+	_ = closedLn.Close()
+	rejected, detail, probeErr := routeGuardCheckRejected(closedPort, 12345, 300*time.Millisecond)
+	if rejected || probeErr == nil {
+		t.Fatalf("local dial failure must be an error, not rejection: rejected=%v detail=%q err=%v", rejected, detail, probeErr)
+	}
+	t.Logf("negative control local dial failure correctly rejected as probe error: %s", detail)
+
+	// Malformed local SOCKS greeting reply: protocol error must not pass.
+	protoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = protoLn.Close() })
+	protoDone := make(chan struct{})
+	go func() {
+		defer close(protoDone)
+		conn, err := protoLn.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte{0x04, 0x00})
+		_ = conn.Close()
+	}()
+	rejected, detail, probeErr = routeGuardCheckRejected(protoLn.Addr().(*net.TCPAddr).Port, 12345, 500*time.Millisecond)
+	if rejected || probeErr == nil {
+		t.Fatalf("malformed local SOCKS protocol reply must be an error: rejected=%v detail=%q err=%v", rejected, detail, probeErr)
+	}
+	select {
+	case <-protoDone:
+	case <-time.After(time.Second):
+		t.Fatal("protocol-error negative control server did not finish")
+	}
+	t.Logf("negative control local protocol error correctly rejected as probe error: %s", detail)
+
+	// Local SOCKS listener accepts but never replies: deadline must fail the
+	// probe, never look like a rejected old credential. Short bounded deadline.
+	timeoutLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = timeoutLn.Close() })
+	accepted := make(chan net.Conn, 1)
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		conn, err := timeoutLn.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+	rejected, detail, probeErr = routeGuardCheckRejected(timeoutLn.Addr().(*net.TCPAddr).Port, 12345, 80*time.Millisecond)
+	if rejected {
+		t.Fatalf("local SOCKS timeout must not count as rejection: %s", detail)
+	}
+	if probeErr == nil || !routeGuardIsTimeout(probeErr) {
+		t.Fatalf("local SOCKS timeout must return a timeout error, got detail=%q err=%v", detail, probeErr)
+	}
+	select {
+	case conn := <-accepted:
+		_ = conn.Close()
+	case <-time.After(time.Second):
+		t.Fatal("timeout negative control did not accept local connection")
+	}
+	select {
+	case <-acceptDone:
+	case <-time.After(time.Second):
+		t.Fatal("timeout negative control server goroutine did not finish")
+	}
+	t.Logf("negative control local SOCKS timeout correctly rejected as probe error: detail=%s timeoutErr=%v", detail, probeErr)
 }
