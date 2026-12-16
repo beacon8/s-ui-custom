@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/alireza0/s-ui/database"
@@ -28,6 +29,7 @@ const (
 type ClientSessionItem struct {
 	ID          string `json:"id"`
 	ClientID    uint64 `json:"clientId"`
+	SessionRef  string `json:"sessionRef"`
 	Inbound     string `json:"inbound,omitempty"`
 	User        string `json:"user,omitempty"`
 	Outbound    string `json:"outbound,omitempty"`
@@ -158,9 +160,18 @@ func (s *ClientResourceService) ClientSessionPage(clientID uint, cursor string, 
 		if info.ClientID != uint64(clientID) {
 			return unavailable()
 		}
+		sessionID, err := strconv.ParseUint(info.ID, 10, 64)
+		if err != nil || sessionID == 0 || strconv.FormatUint(sessionID, 10) != info.ID {
+			return unavailable()
+		}
+		sessionRef := encodeClientSessionRef(page.Instance, uint64(clientID), sessionID)
+		if len(sessionRef) < 1 || len(sessionRef) > clientSessionRefMaxLen {
+			return unavailable()
+		}
 		items = append(items, ClientSessionItem{
 			ID:          info.ID,
 			ClientID:    uint64(clientID),
+			SessionRef:  sessionRef,
 			Inbound:     safeClientSessionString(info.Inbound, 256),
 			User:        safeClientSessionString(info.User, 256),
 			Outbound:    safeClientSessionString(info.Outbound, 256),
