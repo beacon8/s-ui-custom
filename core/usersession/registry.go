@@ -82,6 +82,7 @@ type pending struct {
 	source string
 	closer io.Closer
 	block  block
+	exact  bool
 }
 
 type entry struct {
@@ -91,6 +92,10 @@ type entry struct {
 	lastSeen time.Time
 	closer   io.Closer
 	token    uint64
+	// exact marks an opaque connection-bound QUIC carrier entry keyed by a
+	// non-reusable carrier key instead of a client source address. Its closer
+	// failure must not mute any address: late streams check carrier state.
+	exact bool
 }
 
 // block mutes one client address. A removal keeps it muted until the backstop;
@@ -350,6 +355,54 @@ func (r *Registry) Unregister(source string, token uint64) {
 	r.removeSourceLocked(source, e)
 }
 
+// TrackCarrier registers one exact connection-bound carrier under a
+// non-reusable key rather than a source address, so multiple carriers from the
+// same source never overwrite each other and an old carrier's unregister cannot
+// remove a new one. valid, when non-nil, is checked under the registry lock so
+// a carrier invalidated by revocation cannot be re-registered by a late stream.
+// The returned token matches UnregisterCarrier.
+func (r *Registry) TrackCarrier(principal identity.Principal, key string, closer io.Closer, valid func() bool) uint64 {
+	if key == "" || closer == nil {
+		return 0
+	}
+	r.access.Lock()
+	defer r.access.Unlock()
+	if valid != nil && !valid() {
+		return 0
+	}
+	if !principal.AuthValidForInbound(principal.AuthInbound()) {
+		return 0
+	}
+	if _, exists := r.sources[key]; exists {
+		return 0
+	}
+	e := r.load(key)
+	e.exact = true
+	if principal.Name != "" || principal.ClientID != 0 || principal.AuthGeneration() != nil {
+		r.setEntryIdentityLocked(e, key, principal)
+	}
+	r.nextToken++
+	e.token = r.nextToken
+	e.closer = closer
+	delete(r.blocked, key)
+	return e.token
+}
+
+// UnregisterCarrier removes an exact carrier entry by its non-reusable key and
+// token. It never touches address blocks or legacy source entries.
+func (r *Registry) UnregisterCarrier(key string, token uint64) {
+	if key == "" || token == 0 {
+		return
+	}
+	r.access.Lock()
+	defer r.access.Unlock()
+	e := r.sources[key]
+	if e == nil || !e.exact || e.token != token {
+		return
+	}
+	r.removeSourceLocked(key, e)
+}
+
 func (r *Registry) Untrack(source string) {
 	if source == "" {
 		return
@@ -409,7 +462,8 @@ func (r *Registry) CloseUsers(keep map[string]struct{}) int {
 		}
 		cut++
 		if e.closer != nil {
-			closers = append(closers, pending{source, e.closer, block{at: now, token: e.token}})
+			invalidateCloserBeforeUnlock(e.closer)
+			closers = append(closers, pending{source, e.closer, block{at: now, token: e.token}, e.exact})
 			r.removeSourceLocked(source, e)
 			delete(r.blocked, source)
 			continue
@@ -429,9 +483,24 @@ func (r *Registry) CloseUsers(keep map[string]struct{}) int {
 	return cut
 }
 
+type invalidatingCloser interface {
+	Invalidate()
+}
+
+func invalidateCloserBeforeUnlock(closer io.Closer) {
+	if invalidator, ok := closer.(invalidatingCloser); ok {
+		// Called under the registry lock so a late registration sees the
+		// revoked state before the entry is removed and close runs outside.
+		invalidator.Invalidate()
+	}
+}
+
 func (r *Registry) runClosers(closers []pending) {
 	for _, p := range closers {
 		if err := p.closer.Close(); errors.Is(err, ErrNotClosed) {
+			if p.exact {
+				continue
+			}
 			r.access.Lock()
 			// A reused source that registered a newer generation must not be
 			// blocked by this old callback.
@@ -482,9 +551,10 @@ func (r *Registry) KickUserSessions(user string) int {
 		}
 		kicked++
 		if e.closer != nil {
+			invalidateCloserBeforeUnlock(e.closer)
 			r.removeSourceLocked(source, e)
 			delete(r.blocked, source)
-			closers = append(closers, pending{source, e.closer, block{at: now, kick: true, token: e.token}})
+			closers = append(closers, pending{source, e.closer, block{at: now, kick: true, token: e.token}, e.exact})
 			continue
 		}
 		r.blocked[source] = &block{at: now, kick: true, token: e.token}
@@ -544,7 +614,8 @@ func (r *Registry) closeClients(clientIDs []uint64, kick bool) int {
 			}
 			cut++
 			if e.closer != nil {
-				closers = append(closers, pending{source, e.closer, block{at: now, kick: kick, token: e.token}})
+				invalidateCloserBeforeUnlock(e.closer)
+				closers = append(closers, pending{source, e.closer, block{at: now, kick: kick, token: e.token}, e.exact})
 				r.removeSourceLocked(source, e)
 				delete(r.blocked, source)
 				continue
@@ -593,7 +664,8 @@ func (r *Registry) CloseAuthGenerations(generations []*identity.AuthGeneration) 
 			}
 			cut++
 			if e.closer != nil {
-				closers = append(closers, pending{source, e.closer, block{at: now, token: e.token}})
+				invalidateCloserBeforeUnlock(e.closer)
+				closers = append(closers, pending{source, e.closer, block{at: now, token: e.token}, e.exact})
 				r.removeSourceLocked(source, e)
 				delete(r.blocked, source)
 				continue
