@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
 import Clients from './Clients.vue'
+import UserIps from '@/layouts/modals/UserIps.vue'
 import { installTransport, ok, type TestTransport } from '@/clients/testTransport'
 import type { ClientPageRow, ClientPageResponse } from '@/types/clients'
 
@@ -264,7 +265,7 @@ describe('Clients.vue runtime unavailable, null-vs-zero and speed units', () => 
 })
 
 
-describe('Clients.vue stable session identity and disabled name-based IP action', () => {
+describe('Clients.vue stable session and IP identity', () => {
   const SessionsStub = {
     name: 'SessionsStub',
     props: {
@@ -275,9 +276,8 @@ describe('Clients.vue stable session identity and disabled name-based IP action'
     },
     template: '<div class="sessions-stub" />',
   }
-  const UserIpsStub = { name: 'UserIpsStub', template: '<div class="user-ips-stub" />' }
 
-  it('passes the row client ID (not the shared name) from both session entry clicks and never opens IPs by name', async () => {
+  it('passes the row client ID from same-name rows to sessions and requests IPs only by that stable ID', async () => {
     const runtime = (connections: number, ips: number) => ({ online: true, connections, ips, upBps: 1000, downBps: 2000 })
     const rows = [
       baseRow(101, { name: 'same-name', runtime: runtime(2, 1) }),
@@ -293,6 +293,18 @@ describe('Clients.vue stable session identity and disabled name-based IP action'
           })),
         })
       }
+      if (req.url === 'api/clients/101/ips') {
+        return ok({
+          clientId: 101, count: 1, limit: 4, sampledAt: 1700000000123, nextCursor: '',
+          ips: [{ ip: '198.51.100.101/32', sessions: 1, since: 1700000000 }],
+        })
+      }
+      if (req.url === 'api/clients/102/ips') {
+        return ok({
+          clientId: 102, count: 1, limit: 4, sampledAt: 1700000000123, nextCursor: '',
+          ips: [{ ip: '2001:db8:102::/64', sessions: 2, since: 1700000000 }],
+        })
+      }
       if (req.url === 'api/clients/options') return ok({ items: [], nextCursor: '' })
       return ok({})
     })
@@ -300,9 +312,10 @@ describe('Clients.vue stable session identity and disabled name-based IP action'
       global: {
         plugins: [antd, i18n],
         stubs: {
+          teleport: true,
           ClientModal: true, ClientAddBulk: true, ClientImportNodes: true, SubscriptionsModal: true,
           ClientEditBulk: true, ClientNodesExport: true, QrCode: true, Stats: true,
-          Sessions: SessionsStub, UserIps: UserIpsStub,
+          Sessions: SessionsStub,
         },
       },
     })
@@ -334,17 +347,35 @@ describe('Clients.vue stable session identity and disabled name-based IP action'
     expect(sessionsStub.props('clientId')).toBe(102)
     expect(sessionsStub.props('tag')).toBe('same-name')
 
-    // IP cell preserves accurate count but the legacy name-based modal is disabled.
+    // IPs from the first same-name row open the modal with that stable ID only.
     const ipTag101 = row101.findAll('.ant-tag').find(tag => tag.text() === '1 / ∞')
     expect(ipTag101).toBeTruthy()
-    expect(ipTag101!.attributes('title')).toBe(i18n.global.t('client.runtimeUnavailable'))
-    expect(ipTag101!.attributes('aria-disabled')).toBe('true')
+    expect(ipTag101!.attributes('title')).toBeUndefined()
+    expect(ipTag101!.attributes('aria-disabled')).toBeUndefined()
     await ipTag101!.trigger('click')
     await settle()
-    expect(transport.find('GET', 'api/userIps')).toHaveLength(0)
-    expect(wrapper.findComponent({ name: 'UserIpsStub' }).exists()).toBe(false)
-    expect(wrapper.text()).toContain('1 / ∞')
+    await vi.waitFor(() => expect(transport.find('GET', 'api/clients/101/ips')).toHaveLength(1))
+    expect(transport.find('GET', 'api/clients/101/ips')[0].params).toEqual({ limit: 50 })
+    expect(wrapper.findComponent(UserIps).props('visible')).toBe(true)
+    expect(wrapper.findComponent(UserIps).props('clientId')).toBe(101)
+    expect(wrapper.findComponent(UserIps).props('user')).toBe('same-name')
+    expect(wrapper.text()).toContain('198.51.100.101/32')
     expect(transport.requests.some(r => r.url === 'api/userIps')).toBe(false)
-    expect(transport.requests.some(r => r.url === 'api/closeSessions')).toBe(false)
+
+    wrapper.findComponent(UserIps).vm.$emit('close')
+    await settle()
+    expect(wrapper.findComponent(UserIps).props('visible')).toBe(false)
+
+    // The other same-name row must use its own numeric ID, never the shared name.
+    const ipTag102 = wrapper.find('tr[data-row-key="102"]').findAll('.ant-tag').find(tag => tag.text() === '2 / ∞')
+    expect(ipTag102).toBeTruthy()
+    await ipTag102!.trigger('click')
+    await settle()
+    await vi.waitFor(() => expect(transport.find('GET', 'api/clients/102/ips')).toHaveLength(1))
+    expect(transport.find('GET', 'api/clients/102/ips')[0].params).toEqual({ limit: 50 })
+    expect(wrapper.findComponent(UserIps).props('clientId')).toBe(102)
+    expect(wrapper.text()).toContain('2001:db8:102::/64')
+    expect(transport.find('GET', 'api/userIps')).toHaveLength(0)
+    expect(transport.requests.some(r => r.url === 'api/userIps' || r.url === 'api/closeSessions')).toBe(false)
   })
 })

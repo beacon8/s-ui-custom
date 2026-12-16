@@ -123,6 +123,39 @@ export interface ClientRuntimeResponse {
   items: ClientRuntimeItem[]
 }
 
+export interface ClientIPItem {
+  // Real source prefix as returned by the tracker (never truncated).
+  ip: string
+  sessions: number
+  // Unix seconds.
+  since: number
+}
+
+export interface ClientIPPage {
+  clientId: number
+  // Distinct source prefixes for this client (not just this page).
+  count: number
+  // Client IP limit, 0 = unlimited; not the page size.
+  limit: number
+  ips: ClientIPItem[]
+  nextCursor: string
+  // Unix milliseconds.
+  sampledAt: number
+}
+
+export interface ClientIPsQuery {
+  limit?: number
+  cursor?: string
+}
+
+export type ClientIPsErrorCode = 'UNAUTHORIZED' | 'UNAVAILABLE'
+
+export interface ClientIPsOutcome {
+  ok: boolean
+  page?: ClientIPPage
+  code?: ClientIPsErrorCode
+}
+
 export interface ClientSessionInfo {
   // Decimal string; never parse into a JS number (IDs may exceed 2^53).
   id: string

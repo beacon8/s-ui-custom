@@ -64,6 +64,12 @@
     :client-id="sessions.clientId"
     @close="closeSessions"
   />
+  <UserIps
+    :visible="ips.visible"
+    :user="ips.tag"
+    :client-id="ips.clientId"
+    @close="closeIps"
+  />
   <a-modal
     v-model:open="resetTrafficModal"
     :title="$t('actions.resetTraffic')"
@@ -794,13 +800,12 @@
             >{{ $t('client.runtimeUnavailable') }}</span>
             <a-tooltip
               v-else
-              :title="`${ipHint(record)} · ${$t('client.runtimeUnavailable')}`"
+              :title="ipHint(record)"
             >
               <a-tag
                 :color="ipColor(record)"
-                aria-disabled="true"
-                :title="$t('client.runtimeUnavailable')"
-                style="font-variant-numeric: tabular-nums;"
+                style="cursor: pointer; font-variant-numeric: tabular-nums;"
+                @click="showIps(record)"
               >
                 {{ activeIPs(record) }} / {{ ipLimitText(record) }}
               </a-tag>
@@ -983,6 +988,7 @@ import QrCode from '@/layouts/modals/QrCode.vue'
 import ClientNodesExport from '@/layouts/modals/ClientNodesExport.vue'
 import Stats from '@/layouts/modals/Stats.vue'
 import Sessions from '@/layouts/modals/Sessions.vue'
+import UserIps from '@/layouts/modals/UserIps.vue'
 import type { ClientApply, ClientFilter, ClientSortKey, ClientSortOrder, ClientPageRow } from '@/types/clients'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { HumanReadable } from '@/plugins/utils'
@@ -1566,6 +1572,13 @@ const showSessions = (row: ClientRow) => {
   sessions.value = { visible: true, tag: row.name, clientId: row.id }
 }
 const closeSessions = () => { sessions.value.visible = false }
+
+const ips = ref<{ visible: boolean; tag: string; clientId: number | null }>({ visible: false, tag: '', clientId: null })
+const showIps = (row: ClientRow) => {
+  // Stable ID identifies the client; the name is only the modal title text.
+  ips.value = { visible: true, tag: row.name, clientId: row.id }
+}
+const closeIps = () => { ips.value.visible = false }
 
 const doFilter = async () => {
   const mode = filterSettings.value.groupMode
