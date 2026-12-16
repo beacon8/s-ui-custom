@@ -373,6 +373,8 @@ export default {
     ipSince: "首次出現",
     ipListTitle: "IP 位址",
     ipListHint: "同一 IPv6 /64 合併為 1 個 IP；上限 {limit}，∞ 表示不限制",
+    refreshRuntime: "重新整理執行狀態",
+    runtimeSnapshotLimit: "執行狀態查詢快照容量不足，請重新整理後從第一頁重新查詢。",
     ipEmpty: "此客戶暫無活躍 IP 資料",
     ipUnauthorized: "無權查看此客戶的 IP 明細",
     ipUnavailable: "IP 明細暫時無法使用",

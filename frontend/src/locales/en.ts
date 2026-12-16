@@ -375,6 +375,8 @@ export default {
     ipSince: "First seen",
     ipListTitle: "IP Addresses",
     ipListHint: "IPv6 addresses in the same /64 count as one IP; limit {limit}, ∞ means unlimited",
+    refreshRuntime: "Refresh runtime",
+    runtimeSnapshotLimit: "Runtime snapshot capacity is full. Refresh to start again from the first page.",
     ipEmpty: "No active IP data for this client",
     ipUnauthorized: "Not authorized to view IP details for this client",
     ipUnavailable: "IP details are currently unavailable",

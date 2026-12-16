@@ -222,7 +222,7 @@ export function isDependencyUnavailable(msg: Msg<unknown>): boolean {
 export function isSelectionUnavailable(msg: Msg<unknown>): boolean {
   const detail = clientError(msg)
   const code = detail.code.toUpperCase()
-  if (code === 'RUNTIME_SNAPSHOT_STALE') return false
+  if (code === 'RUNTIME_SNAPSHOT_STALE' || code === 'RUNTIME_SNAPSHOT_LIMIT') return false
   return code.includes('SELECTION') || code.includes('SNAPSHOT') || code === 'EXPIRED'
 }
 

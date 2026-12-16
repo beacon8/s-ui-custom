@@ -375,6 +375,8 @@ export default {
     ipSince: "首次出现",
     ipListTitle: "IP 地址",
     ipListHint: "同一 IPv6 /64 合并为 1 个 IP；上限 {limit}，∞ 表示不限制",
+    refreshRuntime: "刷新运行态",
+    runtimeSnapshotLimit: "运行态快照容量不足，请刷新后重新从第一页查询。",
     ipEmpty: "该客户暂无活跃 IP 数据",
     ipUnauthorized: "无权查看该客户的 IP 明细",
     ipUnavailable: "IP 明细暂不可用",

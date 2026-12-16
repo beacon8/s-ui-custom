@@ -367,6 +367,23 @@
         </template>
       </a-input>
     </a-col>
+    <a-col v-if="runtimeQuery">
+      <a-tooltip :title="$t('client.refreshRuntime')">
+        <a-button
+          :disabled="loading || runtimeRefreshing"
+          :aria-label="$t('client.refreshRuntime')"
+          @click="refreshRuntimeQuery"
+        >
+          <template #icon>
+            <AppIcon
+              name="refresh"
+              :spin="runtimeRefreshing || loading"
+            />
+          </template>
+          {{ $t('client.refreshRuntime') }}
+        </a-button>
+      </a-tooltip>
+    </a-col>
     <a-col>
       <a-popover
         v-model:open="filterMenu"
@@ -538,6 +555,7 @@
       :current="currentPage"
       :page-size="pageSize"
       :total="total"
+      :disabled="runtimeSnapshotBlocked || loading"
       simple
       class="client-cards-pagination"
       @change="(p: number) => goToPage(p)"
@@ -1338,6 +1356,7 @@ const paginationConfig = computed(() => {
     current: currentPage.value,
     pageSize: limit.value,
     total: count,
+    disabled: runtimeSnapshotBlocked.value || loading.value,
     showSizeChanger: true,
     pageSizeOptions: ['10', '25', '50', '100'],
     showQuickJumper: true,
@@ -1584,6 +1603,17 @@ const showIps = (row: ClientRow) => {
   ips.value = { visible: true, tag: row.name, clientId: row.id }
 }
 const closeIps = () => { ips.value.visible = false }
+
+const runtimeRefreshing = ref(false)
+const refreshRuntimeQuery = async () => {
+  if (runtimeRefreshing.value || loading.value) return
+  runtimeRefreshing.value = true
+  try {
+    await refreshPage()
+  } finally {
+    runtimeRefreshing.value = false
+  }
+}
 
 const doFilter = async () => {
   const mode = filterSettings.value.groupMode

@@ -194,3 +194,185 @@ describe('Clients.vue runtime snapshot UI', () => {
     expect(afterRefresh[1].data).toEqual({ filter: { state: 'online' }, runtimeSnapshot: 'snap-ui-2' })
   })
 })
+
+describe('Clients.vue runtime snapshot active refresh recovery', () => {
+  const runtimeItems = (ids: number[]) => ok({
+    sampledAt: 1700000999000,
+    items: ids.map(id => ({
+      id,
+      runtime: { online: true, connections: 2, ips: 1, upBps: 100, downBps: 200 },
+      up: 1, down: 2, totalUp: 3, totalDown: 4, onlineAt: 5,
+    })),
+  })
+
+  it('shows a visible refresh action and disables desktop pagination on stale, recovering page 1 while keeping the frozen selection', async () => {
+    let fresh = false
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') {
+        if (req.params.state === 'online') {
+          if (req.params.page === 2) {
+            return fail('secret stale', { code: 'RUNTIME_SNAPSHOT_STALE', message: 'secret stale' }, 200)
+          }
+          if (fresh || req.params.runtimeSnapshot === 'snap-ui-2') {
+            return ok(pageResponse([row(30)], { total: 60, sampledAt: 1700000333000, runtimeSnapshot: 'snap-ui-2' }))
+          }
+          return ok(pageResponse([row(20), row(10)], { total: 60, sampledAt: 1700000222000, runtimeSnapshot: 'snap-ui-1' }))
+        }
+        return ok(pageResponse([row(1), row(2)], { total: 2, sampledAt: 1700000000000 }))
+      }
+      if (req.url === 'api/clients/runtime') return runtimeItems([1, 2, 20, 10, 30])
+      if (req.url === 'api/clients/options') return ok({ items: [], nextCursor: '' })
+      if (req.url === 'api/clients/selection') {
+        return ok({ selectionId: 'sel-ui', count: 60, expiresAt: Math.floor(Date.now() / 1000) + 300 })
+      }
+      return ok({})
+    })
+    wrapper = await mountClients()
+    const vm = wrapper.vm as unknown as {
+      applyFilter: (f: Record<string, unknown>) => Promise<unknown>
+      goToPage: (p: number) => Promise<unknown>
+    }
+    await vm.applyFilter({ state: 'online' })
+    await settle()
+    const selectAll = wrapper.findAll('button').find(button => button.text().includes('Select all filtered'))
+    expect(selectAll).toBeTruthy()
+    await selectAll!.trigger('click')
+    await settle()
+    expect(wrapper.text()).toContain('Selected all filtered (60)')
+    expect(transport.find('POST', 'api/clients/selection')[0].data).toEqual({ filter: { state: 'online' }, runtimeSnapshot: 'snap-ui-1' })
+
+    await vm.goToPage(2)
+    await settle()
+    expect(wrapper.text()).toContain(i18n.global.t('client.runtimeSnapshotStale'))
+    expect(wrapper.text()).not.toContain('secret stale')
+    expect(wrapper.text()).toContain('Selected all filtered (60)')
+
+    const refreshButton = wrapper.find(`button[aria-label="${i18n.global.t('client.refreshRuntime')}"]`)
+    expect(refreshButton.exists()).toBe(true)
+    expect(refreshButton.attributes('disabled')).toBeUndefined()
+    const pagination = wrapper.find('.ant-pagination')
+    expect(pagination.exists()).toBe(true)
+    expect(pagination.classes().includes('ant-pagination-disabled')).toBe(true)
+
+    fresh = true
+    await refreshButton.trigger('click')
+    await settle()
+    await vi.waitFor(() => expect(wrapper!.text()).toContain('user-30'))
+    const last = transport.find('GET', 'api/clients/page').at(-1)!
+    expect(last.params.state).toBe('online')
+    expect(last.params.page ?? 1).toBe(1)
+    expect('runtimeSnapshot' in last.params).toBe(false)
+    expect(wrapper.text()).not.toContain(i18n.global.t('client.runtimeSnapshotStale'))
+    expect(wrapper.text()).toContain('Selected all filtered (60)')
+  })
+
+  it('offers mobile refresh recovery with disabled mobile pagination when the runtime snapshot credential is missing', async () => {
+    const originalWidth = window.innerWidth
+    window.innerWidth = 375
+    let fresh = false
+    try {
+      transport.setHandler((req) => {
+        if (req.url === 'api/clients/page') {
+          if (req.params.state === 'online') {
+            if (fresh) return ok(pageResponse([row(30)], { total: 60, sampledAt: 1700000333000, runtimeSnapshot: 'snap-m2' }))
+            return ok(pageResponse([row(20)], { total: 60, sampledAt: 1700000222000 }))
+          }
+          return ok(pageResponse([row(1)], { total: 1, sampledAt: 1700000000000 }))
+        }
+        if (req.url === 'api/clients/runtime') return runtimeItems([1, 20, 30])
+        if (req.url === 'api/clients/options') return ok({ items: [], nextCursor: '' })
+        return ok({})
+      })
+      wrapper = await mountClients()
+      const vm = wrapper.vm as unknown as { applyFilter: (f: Record<string, unknown>) => Promise<unknown> }
+      await vm.applyFilter({ state: 'online' })
+      await settle()
+      expect(wrapper.find('.client-cards').exists()).toBe(true)
+      expect(wrapper.text()).toContain('user-20')
+      expect(wrapper.text()).toContain(i18n.global.t('client.runtimeSnapshotStale'))
+
+      const refreshButton = wrapper.find(`button[aria-label="${i18n.global.t('client.refreshRuntime')}"]`)
+      expect(refreshButton.exists()).toBe(true)
+      expect(refreshButton.attributes('disabled')).toBeUndefined()
+      const pagination = wrapper.find('.client-cards-pagination')
+      expect(pagination.exists()).toBe(true)
+      expect(pagination.classes().includes('ant-pagination-disabled')).toBe(true)
+
+      fresh = true
+      await refreshButton.trigger('click')
+      await settle()
+      await vi.waitFor(() => expect(wrapper!.text()).toContain('user-30'))
+      expect(wrapper.text()).not.toContain(i18n.global.t('client.runtimeSnapshotStale'))
+      const last = transport.find('GET', 'api/clients/page').at(-1)!
+      expect(last.params.state).toBe('online')
+      expect('runtimeSnapshot' in last.params).toBe(false)
+      expect(last.params.page ?? 1).toBe(1)
+    } finally {
+      window.innerWidth = originalWidth
+    }
+  })
+
+  it('keeps deep page rows, snapshot time, page number and frozen selection visible when refresh fails, then recovers on retry', async () => {
+    let failRefresh = false
+    let fresh = false
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/page') {
+        if (req.params.state === 'online') {
+          if (req.params.page === 2) {
+            return ok(pageResponse([row(21)], { total: 60, sampledAt: 1700000222000, runtimeSnapshot: 'snap-ui-1' }))
+          }
+          if (failRefresh) return fail('gateway failed', { code: 'UPSTREAM' }, 503)
+          if (fresh) return ok(pageResponse([row(30)], { total: 60, sampledAt: 1700000333000, runtimeSnapshot: 'snap-ui-2' }))
+          return ok(pageResponse([row(20), row(10)], { total: 60, sampledAt: 1700000222000, runtimeSnapshot: 'snap-ui-1' }))
+        }
+        return ok(pageResponse([row(1), row(2)], { total: 2, sampledAt: 1700000000000 }))
+      }
+      if (req.url === 'api/clients/runtime') return runtimeItems([1, 2, 20, 10, 21, 30])
+      if (req.url === 'api/clients/options') return ok({ items: [], nextCursor: '' })
+      if (req.url === 'api/clients/selection') {
+        return ok({ selectionId: 'sel-ui', count: 60, expiresAt: Math.floor(Date.now() / 1000) + 300 })
+      }
+      return ok({})
+    })
+    wrapper = await mountClients()
+    const vm = wrapper.vm as unknown as {
+      applyFilter: (f: Record<string, unknown>) => Promise<unknown>
+      goToPage: (p: number) => Promise<unknown>
+    }
+    await vm.applyFilter({ state: 'online' })
+    await settle()
+    const selectAll = wrapper.findAll('button').find(button => button.text().includes('Select all filtered'))
+    await selectAll!.trigger('click')
+    await settle()
+    await vm.goToPage(2)
+    await settle()
+    expect(wrapper.text()).toContain('user-21')
+    expect(wrapper.text()).toContain('Selected all filtered (60)')
+    expect(wrapper.find('.ant-pagination-item-active').text()).toBe('2')
+
+    failRefresh = true
+    fresh = true
+    const refreshButton = wrapper.find(`button[aria-label="${i18n.global.t('client.refreshRuntime')}"]`)
+    expect(refreshButton.exists()).toBe(true)
+    await refreshButton.trigger('click')
+    await settle()
+    expect(wrapper.text()).toContain('user-21')
+    expect(wrapper.text()).not.toContain('user-30')
+    expect(wrapper.text()).toContain(formatDateTime(1700000222))
+    expect(wrapper.find('.ant-pagination-item-active').text()).toBe('2')
+    expect(wrapper.text()).toContain('Selected all filtered (60)')
+    expect(wrapper.text()).toContain('gateway failed')
+    expect(refreshButton.attributes('disabled')).toBeUndefined()
+
+    failRefresh = false
+    const retryButton = wrapper.find(`button[aria-label="${i18n.global.t('client.refreshRuntime')}"]`)
+    expect(retryButton.exists()).toBe(true)
+    await retryButton.trigger('click')
+    await settle()
+    await vi.waitFor(() => expect(wrapper!.text()).toContain('user-30'))
+    expect(wrapper.text()).toContain(formatDateTime(1700000333))
+    expect(wrapper.find('.ant-pagination-item-active').text()).toBe('1')
+    expect(wrapper.text()).toContain('Selected all filtered (60)')
+    expect(wrapper.text()).not.toContain('gateway failed')
+  })
+})

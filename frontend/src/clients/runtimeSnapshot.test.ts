@@ -456,3 +456,191 @@ describe('runtime snapshot query paging', () => {
     page.stop()
   })
 })
+
+describe('runtime snapshot active refresh recovery', () => {
+  it('restores deep page rows, dual times, token and frozen selection when refresh fails, then recovers to a new first page', async () => {
+    let failRefresh = false
+    let fresh = false
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/selection') return ok(snapshot('sel-refresh', 60))
+      if (req.url !== 'api/clients/page') return ok({})
+      if (req.params.page === 2) {
+        return ok(pageResponse([
+          row(21, { runtime: { online: true, connections: 4, ips: 1, upBps: 1, downBps: 2 } }),
+          row(22, { runtime: { online: true, connections: 5, ips: 1, upBps: 1, downBps: 2 } }),
+        ], { total: 60, sampledAt: 2222, runtimeSnapshot: 'snap-1' }))
+      }
+      if (failRefresh) return fail('gateway Bearer secret-token', { code: 'UPSTREAM', message: 'gateway Bearer secret-token' }, 503)
+      if (fresh) return ok(pageResponse([row(31)], { total: 60, sampledAt: 3333, runtimeSnapshot: 'snap-2' }))
+      return ok(pageResponse([row(1)], { total: 60, sampledAt: 1111, runtimeSnapshot: 'snap-1' }))
+    })
+    const page = useClientPage()
+    await page.setSort('online', 'asc')
+    await page.freezeFilterSnapshot()
+    page.setExcludeIds([2, 5])
+    await page.goToPage(2)
+    expect(page.page.value).toBe(2)
+    expect(page.items.value.map(r => r.id)).toEqual([21, 22])
+    expect(page.sampledAt.value).toBe(2222)
+    expect(page.runtimeSampledAt.value).toBe(2222)
+    expect(page.runtimeSnapshot.value).toBe('snap-1')
+
+    failRefresh = true
+    const failed = await page.refreshPage()
+    expect(failed.ok).toBe(false)
+    expect(page.page.value).toBe(2)
+    expect(page.items.value.map(r => r.id)).toEqual([21, 22])
+    expect(page.items.value[0].runtime?.connections).toBe(4)
+    expect(page.total.value).toBe(60)
+    expect(page.sampledAt.value).toBe(2222)
+    expect(page.runtimeSampledAt.value).toBe(2222)
+    expect(page.runtimeSnapshot.value).toBe('snap-1')
+    expect(page.runtimeSnapshotStale.value).toBe(false)
+    expect(page.snapshot.value?.selectionId).toBe('sel-refresh')
+    expect(page.excludeIds.value).toEqual([2, 5])
+    expect(page.targetInfo()).toMatchObject({ count: 58, target: { selectionId: 'sel-refresh', excludeIds: [2, 5] } })
+    expect(page.errorCode.value).toBe('UPSTREAM')
+    expect(transport.find('GET', 'api/clients/page').at(-1)?.params).toMatchObject({ sort: 'online', order: 'asc' })
+    expect(transport.find('GET', 'api/clients/page').at(-1)?.params.page ?? 1).toBe(1)
+    expect('runtimeSnapshot' in transport.find('GET', 'api/clients/page').at(-1)!.params).toBe(false)
+    expect(transport.find('POST', 'api/clients/selection')).toHaveLength(1)
+    expect(transport.find('POST', 'api/clients/batch')).toHaveLength(0)
+
+    failRefresh = false
+    fresh = true
+    const recovered = await page.refreshPage()
+    expect(recovered.ok).toBe(true)
+    expect(page.page.value).toBe(1)
+    expect(page.items.value.map(r => r.id)).toEqual([31])
+    expect(page.sampledAt.value).toBe(3333)
+    expect(page.runtimeSampledAt.value).toBe(3333)
+    expect(page.runtimeSnapshot.value).toBe('snap-2')
+    expect(page.runtimeSnapshotStale.value).toBe(false)
+    expect(page.snapshot.value?.selectionId).toBe('sel-refresh')
+    expect(page.excludeIds.value).toEqual([2, 5])
+    expect(page.errorCode.value).toBe('')
+    expect(page.error.value).toBe('')
+    page.stop()
+  })
+
+  it('ignores old in-flight runtime polling during and after refresh success or restored failure', async () => {
+    const pollResolvers: Array<(reply: TransportReply) => void> = []
+    let failRefresh = false
+    transport.setHandler((req) => {
+      if (req.url === 'api/clients/runtime') {
+        return new Promise<TransportReply>(resolve => { pollResolvers.push(resolve) })
+      }
+      if (req.url !== 'api/clients/page') return ok({})
+      if (req.params.page === 2) {
+        return ok(pageResponse([row(21, { runtime: { online: true, connections: 4, ips: 1, upBps: 1, downBps: 2 } })], {
+          total: 60,
+          sampledAt: 2222,
+          runtimeSnapshot: 'snap-1',
+        }))
+      }
+      if (failRefresh) return fail('refresh down', { code: 'UPSTREAM' }, 503)
+      if (req.params.runtimeSnapshot === 'snap-1') {
+        return ok(pageResponse([row(1)], { total: 60, sampledAt: 1111, runtimeSnapshot: 'snap-1' }))
+      }
+      if (transport.find('GET', 'api/clients/page').length > 2) {
+        return ok(pageResponse([row(31, { runtime: { online: true, connections: 1, ips: 1, upBps: 1, downBps: 2 } })], {
+          total: 60,
+          sampledAt: 3333,
+          runtimeSnapshot: 'snap-2',
+        }))
+      }
+      return ok(pageResponse([row(1)], { total: 60, sampledAt: 1111, runtimeSnapshot: 'snap-1' }))
+    })
+    const page = useClientPage()
+    await page.setSort('online', 'asc')
+    await page.goToPage(2)
+    expect(page.items.value.map(r => r.id)).toEqual([21])
+    expect(page.runtimeSampledAt.value).toBe(2222)
+
+    const oldPoll = page.refreshRuntime()
+    await vi.waitFor(() => expect(pollResolvers).toHaveLength(1))
+    failRefresh = true
+    const failedRefresh = page.refreshPage()
+    await vi.waitFor(() => expect(transport.find('GET', 'api/clients/page').length).toBe(3))
+    pollResolvers[0](ok({
+      sampledAt: 9999,
+      items: [
+        { id: 21, runtime: { online: true, connections: 99, ips: 9, upBps: 9, downBps: 9 }, up: 99, down: 99, totalUp: 99, totalDown: 99, onlineAt: 99 },
+        { id: 1, runtime: { online: true, connections: 99, ips: 9, upBps: 9, downBps: 9 }, up: 99, down: 99, totalUp: 99, totalDown: 99, onlineAt: 99 },
+      ],
+    }))
+    await oldPoll
+    const failed = await failedRefresh
+    expect(failed.ok).toBe(false)
+    expect(page.page.value).toBe(2)
+    expect(page.items.value.map(r => r.id)).toEqual([21])
+    expect(page.items.value[0].runtime?.connections).toBe(4)
+    expect(page.sampledAt.value).toBe(2222)
+    expect(page.runtimeSampledAt.value).toBe(2222)
+    expect(page.runtimeSnapshot.value).toBe('snap-1')
+
+    // Old poll from before the failed refresh stays stale even after state restore.
+    expect(page.items.value[0].runtime?.connections).toBe(4)
+    expect(page.runtimeSampledAt.value).toBe(2222)
+
+    failRefresh = false
+    const poll2 = page.refreshRuntime()
+    await vi.waitFor(() => expect(pollResolvers).toHaveLength(2))
+    const refreshed = await page.refreshPage()
+    expect(refreshed.ok).toBe(true)
+    expect(page.page.value).toBe(1)
+    expect(page.items.value.map(r => r.id)).toEqual([31])
+    expect(page.sampledAt.value).toBe(3333)
+    expect(page.runtimeSampledAt.value).toBe(3333)
+    expect(page.runtimeSnapshot.value).toBe('snap-2')
+    pollResolvers[1](ok({
+      sampledAt: 7777,
+      items: [{ id: 31, runtime: { online: true, connections: 77, ips: 7, upBps: 7, downBps: 7 }, up: 77, down: 77, totalUp: 77, totalDown: 77, onlineAt: 77 }],
+    }))
+    await poll2
+    expect(page.items.value[0].runtime?.connections).toBe(1)
+    expect(page.runtimeSampledAt.value).toBe(3333)
+    expect(page.runtimeSnapshot.value).toBe('snap-2')
+    page.stop()
+  })
+
+  it('maps RUNTIME_SNAPSHOT_LIMIT to a fixed refresh prompt and restores state on failed refresh', async () => {
+    let limitFailure = false
+    let fresh = false
+    transport.setHandler((req) => {
+      if (req.url !== 'api/clients/page') return ok({})
+      if (req.params.page === 2) {
+        return ok(pageResponse([row(2)], { total: 60, sampledAt: 2222, runtimeSnapshot: 'snap-1' }))
+      }
+      if (limitFailure) return fail('capacity secret detail', { code: 'RUNTIME_SNAPSHOT_LIMIT', message: 'capacity secret detail' }, 503)
+      if (fresh) return ok(pageResponse([row(3)], { total: 60, sampledAt: 3333, runtimeSnapshot: 'snap-2' }))
+      return ok(pageResponse([row(1)], { total: 60, sampledAt: 1111, runtimeSnapshot: 'snap-1' }))
+    })
+    const page = useClientPage()
+    await page.setSort('online', 'asc')
+    await page.goToPage(2)
+    limitFailure = true
+    const failed = await page.refreshPage()
+    expect(failed.ok).toBe(false)
+    expect(failed.detail?.code).toBe('RUNTIME_SNAPSHOT_LIMIT')
+    expect(failed.detail?.message).toBe(i18n.global.t('client.runtimeSnapshotLimit'))
+    expect(failed.detail?.raw).toBeNull()
+    expect(JSON.stringify(failed)).not.toContain('capacity secret detail')
+    expect(page.page.value).toBe(2)
+    expect(page.items.value.map(r => r.id)).toEqual([2])
+    expect(page.runtimeSnapshot.value).toBe('snap-1')
+    expect(page.runtimeSnapshotStale.value).toBe(false)
+    expect(page.errorCode.value).toBe('RUNTIME_SNAPSHOT_LIMIT')
+    expect(page.error.value).toBe(i18n.global.t('client.runtimeSnapshotLimit'))
+
+    limitFailure = false
+    fresh = true
+    const recovered = await page.refreshPage()
+    expect(recovered.ok).toBe(true)
+    expect(page.page.value).toBe(1)
+    expect(page.items.value.map(r => r.id)).toEqual([3])
+    expect(page.runtimeSnapshot.value).toBe('snap-2')
+    expect(page.errorCode.value).toBe('')
+    page.stop()
+  })
+})
