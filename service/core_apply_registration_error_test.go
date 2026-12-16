@@ -671,3 +671,357 @@ func TestCoreApplyRegistrationLastSQLBeforeCommitBothBackends(t *testing.T) {
 		})
 	})
 }
+
+func registrationInstallRowFault(t *testing.T, db *gorm.DB, err error) (remove func(), hits *atomic.Int32) {
+	t.Helper()
+	hits = &atomic.Int32{}
+	name := fmt.Sprintf("test:registration_row_fault_%d", time.Now().UnixNano())
+	if regErr := db.Callback().Row().Before("gorm:row").Register(name, func(tx *gorm.DB) {
+		hits.Add(1)
+		_ = tx.AddError(err)
+	}); regErr != nil {
+		t.Fatalf("register row fault: %v", regErr)
+	}
+	removed := false
+	remove = func() {
+		if removed {
+			return
+		}
+		removed = true
+		_ = db.Callback().Row().Remove(name)
+	}
+	t.Cleanup(remove)
+	return remove, hits
+}
+
+func registrationInstallTableRowFault(t *testing.T, db *gorm.DB, table string, err error) (remove func(), hits *atomic.Int32) {
+	t.Helper()
+	hits = &atomic.Int32{}
+	name := fmt.Sprintf("test:registration_table_row_fault_%d", time.Now().UnixNano())
+	if regErr := db.Callback().Row().Before("gorm:row").Register(name, func(tx *gorm.DB) {
+		if tx.Statement == nil {
+			return
+		}
+		gotTable := tx.Statement.Table
+		if gotTable == "" && tx.Statement.Schema != nil {
+			gotTable = tx.Statement.Schema.Table
+		}
+		if gotTable != table {
+			return
+		}
+		hits.Add(1)
+		_ = tx.AddError(err)
+	}); regErr != nil {
+		t.Fatalf("register table row fault: %v", regErr)
+	}
+	removed := false
+	remove = func() {
+		if removed {
+			return
+		}
+		removed = true
+		_ = db.Callback().Row().Remove(name)
+	}
+	t.Cleanup(remove)
+	return remove, hits
+}
+
+type registrationFaultSQLRecorder struct {
+	mu          sync.Mutex
+	statements  int
+	writes      int
+	firstErr    bool
+	afterErr    int
+	lastPhase   string
+	writePhases []string
+}
+
+func (r *registrationFaultSQLRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
+func (r *registrationFaultSQLRecorder) Info(_ context.Context, _ string, _ ...interface{}) {
+}
+func (r *registrationFaultSQLRecorder) Warn(_ context.Context, _ string, _ ...interface{}) {
+}
+func (r *registrationFaultSQLRecorder) Error(_ context.Context, _ string, _ ...interface{}) {
+}
+func (r *registrationFaultSQLRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), err error) {
+	sql, _ := fc()
+	phase := registrationSQLPhase(sql)
+	r.mu.Lock()
+	if r.firstErr {
+		r.afterErr++
+	} else if err != nil {
+		r.firstErr = true
+	}
+	r.statements++
+	r.lastPhase = phase
+	if strings.HasPrefix(phase, "insert.") || strings.HasPrefix(phase, "update.") || strings.HasPrefix(phase, "delete.") {
+		r.writes++
+		if len(r.writePhases) < 4 {
+			r.writePhases = append(r.writePhases, phase)
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *registrationFaultSQLRecorder) summary() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return fmt.Sprintf("statements=%d writes=%d afterErr=%d lastPhase=%s", r.statements, r.writes, r.afterErr, r.lastPhase)
+}
+
+func TestCoreApplyRegistrationConfigReadFaultsBothBackends(t *testing.T) {
+	t.Run("full-config-resource-reads", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			registrationSetLastUpdate(t)
+			db := clientPageSetup(t)
+			in1, _, _, _ := seedBatchFixtures(t, db)
+			tls := &model.Tls{Name: "reg-tls", Server: json.RawMessage(`{}`), Client: json.RawMessage(`{}`)}
+			if err := db.Create(tls).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Model(&model.Inbound{}).Where("id = ?", in1.Id).Update("tls_id", tls.Id).Error; err != nil {
+				t.Fatal(err)
+			}
+			snapshotBefore := importSafetySnapshotNow(t, db)
+			targets := []struct {
+				table string
+				row   bool
+			}{
+				{"settings", false}, {"inbounds", false}, {"tls", false}, {"outbounds", true},
+				{"services", false}, {"endpoints", false}, {"client_egress_bindings", true},
+			}
+			for _, target := range targets {
+				table := target.table
+				var remove func()
+				var hits *atomic.Int32
+				if target.row {
+					remove, hits = registrationInstallTableRowFault(t, db, table, errors.New(registrationMasqueradeSentinel))
+				} else {
+					remove, hits = registrationInstallQueryFault(t, db, table, errors.New(registrationMasqueradeSentinel))
+				}
+				if hits.Load() != 0 {
+					remove()
+					t.Fatalf("query fault for table=%s fired before registration", table)
+				}
+				tx := db.Begin()
+				if tx.Error != nil {
+					remove()
+					t.Fatal(tx.Error)
+				}
+				rec := &registrationFaultSQLRecorder{}
+				prevLogger := db.Logger
+				db.Logger = rec
+				_, ce := clientRegisterCoreApplyTx(tx, CoreApplyRequest{ReloadConfig: true})
+				remove()
+				db.Logger = prevLogger
+				rbErr := tx.Rollback().Error
+				if rbErr != nil {
+					t.Fatalf("rollback after table=%s fault: %v", table, rbErr)
+				}
+				if ce == nil || ce.Code != "DB_ERROR" || strings.TrimSpace(ce.Message) != "database operation failed; no changes were committed" || strings.Contains(ce.Message, "INJECTED_DB_SENTINEL") {
+					t.Fatalf("full-config storage fault table=%s classified wrong: %s", table, registrationErrSummary(ce))
+				}
+				if hits.Load() == 0 {
+					t.Fatalf("full-config storage fault table=%s did not hit target", table)
+				}
+				if rec.writes != 0 || rec.afterErr != 0 {
+					t.Fatalf("full-config storage fault table=%s issued unexpected SQL: %s", table, rec.summary())
+				}
+				importSafetyAssertUnchanged(t, "full-config storage fault "+table, snapshotBefore, importSafetySnapshotNow(t, db))
+			}
+			registrationAssertGuardFree(t, "full-config storage read faults")
+		})
+	})
+
+	t.Run("local-render-fetch-users-read", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			registrationSetLastUpdate(t)
+			db := clientPageSetup(t)
+			inbound := &model.Inbound{Type: "mixed", Tag: "reg-local-in", Enable: true, Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"server":"panel.example"}`), Options: json.RawMessage(`{"listen_port":1081}`)}
+			if err := db.Create(inbound).Error; err != nil {
+				t.Fatal(err)
+			}
+			client := &model.Client{Name: "reg-local-client", Enable: true, Config: json.RawMessage(`{"mixed":{"username":"reg-local-client","password":"pw"}}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+			if err := db.Create(client).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Create(&model.ClientInbound{ClientId: client.Id, InboundId: inbound.Id, Position: 0}).Error; err != nil {
+				t.Fatal(err)
+			}
+			snapshotBefore := importSafetySnapshotNow(t, db)
+			remove, hits := registrationInstallRowFault(t, db, errors.New(registrationMasqueradeSentinel))
+			tx := db.Begin()
+			if tx.Error != nil {
+				remove()
+				t.Fatal(tx.Error)
+			}
+			rec := &registrationFaultSQLRecorder{}
+			prevLogger := db.Logger
+			db.Logger = rec
+			_, ce := clientRegisterCoreApplyTx(tx, CoreApplyRequest{InboundIDs: []uint{inbound.Id}, IdentityChanged: true})
+			remove()
+			db.Logger = prevLogger
+			if rbErr := tx.Rollback().Error; rbErr != nil {
+				t.Fatal(rbErr)
+			}
+			if ce == nil || ce.Code != "DB_ERROR" || strings.TrimSpace(ce.Message) != "database operation failed; no changes were committed" || strings.Contains(ce.Message, "INJECTED_DB_SENTINEL") {
+				t.Fatalf("local render storage fault classified wrong: %s", registrationErrSummary(ce))
+			}
+			if hits.Load() == 0 {
+				t.Fatal("local render fetchUsers fault did not hit")
+			}
+			if rec.writes != 0 || rec.afterErr != 0 {
+				t.Fatalf("local render storage fault issued unexpected SQL: %s", rec.summary())
+			}
+			importSafetyAssertUnchanged(t, "local render fetchUsers storage fault", snapshotBefore, importSafetySnapshotNow(t, db))
+			registrationAssertGuardFree(t, "local render fetchUsers storage fault")
+		})
+	})
+
+	t.Run("bad-base-config-json-control", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			registrationSetLastUpdate(t)
+			db := clientPageSetup(t)
+			if err := db.Model(&model.Setting{}).Where("key = ?", "config").Update("value", `{not-json`).Error; err != nil {
+				t.Fatal(err)
+			}
+			snapshotBefore := importSafetySnapshotNow(t, db)
+			tx := db.Begin()
+			if tx.Error != nil {
+				t.Fatal(tx.Error)
+			}
+			_, ce := clientRegisterCoreApplyTx(tx, CoreApplyRequest{ReloadConfig: true})
+			if rbErr := tx.Rollback().Error; rbErr != nil {
+				t.Fatal(rbErr)
+			}
+			if ce == nil || ce.Code != "CONFIG_INVALID" || strings.TrimSpace(ce.Message) != "the resulting configuration is invalid; no changes were committed" {
+				t.Fatalf("bad base config JSON control: %s", registrationErrSummary(ce))
+			}
+			importSafetyAssertUnchanged(t, "bad base config JSON control", snapshotBefore, importSafetySnapshotNow(t, db))
+			registrationAssertGuardFree(t, "bad base config JSON control")
+		})
+	})
+
+	t.Run("config-service-save-direct-boundary", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T) {
+			registrationSetLastUpdate(t)
+			db := clientPageSetup(t)
+			seedBatchFixtures(t, db)
+			var setting model.Setting
+			if err := db.Where("key = ?", "config").Limit(1).Find(&setting).Error; err != nil || setting.Id == 0 {
+				t.Fatal("load fixture config failed")
+			}
+			payload := json.RawMessage(setting.Value)
+			snapshotBefore := importSafetySnapshotNow(t, db)
+			remove, hits := registrationInstallQueryFault(t, db, "services", errors.New(registrationMasqueradeSentinel))
+			rec := &registrationFaultSQLRecorder{}
+			prevLogger := db.Logger
+			db.Logger = rec
+			_, saveErr := (&ConfigService{}).Save("config", "edit", payload, "", "admin", "panel.example")
+			remove()
+			db.Logger = prevLogger
+			if saveErr == nil || strings.TrimSpace(saveErr.Error()) != "core apply database read failed" || strings.Contains(saveErr.Error(), "INJECTED_DB_SENTINEL") || strings.Contains(strings.ToLower(saveErr.Error()), "select") || strings.Contains(strings.ToLower(saveErr.Error()), "configuration rejected") {
+				t.Fatalf("ConfigService.Save storage fault boundary: errorSafe=%t sentinel=%t",
+					saveErr != nil && !strings.Contains(saveErr.Error(), "INJECTED_DB_SENTINEL"),
+					saveErr != nil && strings.Contains(saveErr.Error(), "INJECTED_DB_SENTINEL"))
+			}
+			if hits.Load() == 0 {
+				t.Fatal("ConfigService.Save storage fault did not hit target")
+			}
+			if rec.afterErr != 0 {
+				t.Fatalf("ConfigService.Save storage fault issued SQL after fault: %s", rec.summary())
+			}
+			importSafetyAssertUnchanged(t, "ConfigService.Save storage fault", snapshotBefore, importSafetySnapshotNow(t, db))
+			registrationAssertGuardFree(t, "ConfigService.Save storage fault")
+		})
+	})
+}
+
+func TestCoreApplyRegistrationFetchUsersContentAndStorageContrastBothBackends(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		registrationSetLastUpdate(t)
+		db := clientPageSetup(t)
+		inbound := &model.Inbound{Type: "mixed", Tag: "reg-fetch-in", Enable: true, Addrs: json.RawMessage(`[]`), OutJson: json.RawMessage(`{"server":"panel.example"}`), Options: json.RawMessage(`{"listen_port":1081}`)}
+		if err := db.Create(inbound).Error; err != nil {
+			t.Fatal(err)
+		}
+		makeClient := func(name, cfg string) *model.Client {
+			c := &model.Client{Name: name, Enable: true, Config: []byte(cfg), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)}
+			if err := db.Create(c).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Create(&model.ClientInbound{ClientId: c.Id, InboundId: inbound.Id, Position: 0}).Error; err != nil {
+				t.Fatal(err)
+			}
+			return c
+		}
+		removeClient := func(c *model.Client) {
+			if c == nil {
+				return
+			}
+			if err := db.Where("client_id = ?", c.Id).Delete(&model.ClientInbound{}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Delete(c).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		runCase := func(name, cfg string, install func() (func(), *atomic.Int32)) {
+			c := makeClient(name, cfg)
+			defer removeClient(c)
+			snapshotBefore := importSafetySnapshotNow(t, db)
+			remove := func() {}
+			var hits *atomic.Int32
+			if install != nil {
+				remove, hits = install()
+			}
+			tx := db.Begin()
+			if tx.Error != nil {
+				remove()
+				t.Fatal(tx.Error)
+			}
+			rec := &registrationFaultSQLRecorder{}
+			prevLogger := db.Logger
+			db.Logger = rec
+			handle, ce := clientRegisterCoreApplyTx(tx, CoreApplyRequest{InboundIDs: []uint{inbound.Id}, IdentityChanged: true})
+			remove()
+			db.Logger = prevLogger
+			rbErr := tx.Rollback().Error
+			if rbErr != nil {
+				t.Fatal(rbErr)
+			}
+			switch name {
+			case "valid":
+				if ce != nil || handle.Version != 1 || handle.Noop {
+					t.Fatalf("valid fetchUsers config registration failed: handleVersion=%d noop=%t %s", handle.Version, handle.Noop, registrationErrSummary(ce))
+				}
+				if hits != nil && hits.Load() != 0 {
+					t.Fatalf("valid fetchUsers case hit fault")
+				}
+			case "missing-mixed", "explicit-null":
+				if ce == nil || ce.Code != "CONFIG_INVALID" || strings.TrimSpace(ce.Message) != "the resulting configuration is invalid; no changes were committed" {
+					t.Fatalf("%s fetchUsers content rejection changed: %s", name, registrationErrSummary(ce))
+				}
+			case "corrupt-json", "read-fault":
+				if ce == nil || ce.Code != "DB_ERROR" || strings.TrimSpace(ce.Message) != "database operation failed; no changes were committed" || strings.Contains(ce.Message, "INJECTED_DB_SENTINEL") {
+					t.Fatalf("%s fetchUsers DB classification wrong: %s", name, registrationErrSummary(ce))
+				}
+				if hits != nil && hits.Load() == 0 {
+					t.Fatalf("%s fetchUsers fault did not hit", name)
+				}
+				if rec.writes != 0 || rec.afterErr != 0 {
+					t.Fatalf("%s fetchUsers issued unexpected SQL: %s", name, rec.summary())
+				}
+			}
+			importSafetyAssertUnchanged(t, "fetchUsers contrast "+name, snapshotBefore, importSafetySnapshotNow(t, db))
+			registrationAssertGuardFree(t, "fetchUsers contrast "+name)
+		}
+		runCase("valid", `{"mixed":{"username":"reg-valid","password":"pw"}}`, nil)
+		runCase("missing-mixed", `{}`, nil)
+		runCase("explicit-null", `{"mixed":null}`, nil)
+		runCase("corrupt-json", `{not-json`, nil)
+		runCase("read-fault", `{"mixed":{"username":"reg-fault","password":"pw"}}`, func() (func(), *atomic.Int32) {
+			return registrationInstallRowFault(t, db, errors.New(registrationMasqueradeSentinel))
+		})
+	})
+}
