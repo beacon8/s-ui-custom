@@ -10,6 +10,7 @@ import (
 
 	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/core/identity"
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
@@ -28,8 +29,18 @@ func TestLegacyStatsGlobalResetBoundary(t *testing.T) {
 	}
 }
 
+func bindLegacyResetTestScheduler(t *testing.T, db *gorm.DB, history bool, bucketSeconds int64) {
+	t.Helper()
+	generation, ok, reason := DatabaseSwitchFence.CaptureGeneration()
+	if !ok {
+		t.Fatalf("capture scheduler generation: %s", reason)
+	}
+	t.Cleanup(BindResetStatsScheduler(db, generation, true, history, bucketSeconds))
+}
+
 func legacyResetTestTracker(t *testing.T) *core.SessionTracker {
 	t.Helper()
+	bindLegacyResetTestScheduler(t, database.GetDB(), false, 60)
 	legacyCore := core.NewCore()
 	if err := legacyCore.Start([]byte(`{"log":{"disabled":true}}`)); err != nil {
 		t.Fatal(err)
@@ -160,7 +171,7 @@ func testLegacyStatsGlobalReset(t *testing.T, scheduled bool) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	var workers sync.WaitGroup
 	defer func() { unblock(); workers.Wait() }()
-	afterStatsDrainHook = func() { close(drained); <-release }
+	afterStatsDrainHook = sync.OnceFunc(func() { close(drained); <-release })
 	statsCommit = func(tx *gorm.DB) error {
 		if !statsMu.TryLock() {
 			return errors.New("statsMu held during legacy stats commit")
