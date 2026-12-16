@@ -563,3 +563,123 @@ SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./se
   - 早退收尾：`PG_OVERLAP_EARLY_ERROR original_error_preserved=true elapsed_ms=83.12 early_cleanup_ms=2.46 lock_released=true hooks_restored=true pending_retained=true b_started=false`。
   - 事务前失败路径：`PG_HISTORY_SETTLE rollback_then_replay stats_rows=6 history_total=900 usage=100/200 ack_once=true`。
 - 竞态验证 `tmp/06b-logs/round8-race.log`（`go test -race ./service -run 'TestTrafficAccountingPGHistory(ConcurrentInsertAtomicBothDirections|OverlapEarlyErrorCleanup|BTimeoutCleanupThenNormal|RollbackReplayACK)' -count=2 -v`）：4 项 ×2 轮全部 PASS（commit `105/27`、rollback `100/20→105/27`、早退 2.44/2.31ms 清理 hook/锁、B 超时 `105/7` 后正常 `105/27`、ACK 一次）；`git diff --check` 无输出。边界：本轮未重跑旧树归档、容量、整包、发行构建或生产接线；B 超时为本机隔离上下文 deadline 600ms 小样，不代表生产耗时或持续并发分布；未人为注入 driver 不响应取消的极端故障。
+
+
+## 16. 06C1：持久计费周期与启动核对入口（合入 V7.1 集成后）
+
+### 16.1 起点、授权合并与提交边界
+
+- 起点：`b9014224bc785587726e75d9fb78cda822fdd7aa`（干净工作树 `beacon8/sui100k-accounting`）。
+- 授权合并：仅合入精确 `fb1fbfdbbbea9fc134c53bcaef2e356c19c76866`。合并前核对 `git merge-base --all` 唯一等于起点；双方非合并提交文件集本侧 0、目标 164，去重后无交集（本侧为 0）；`git merge --no-ff --no-edit fb1fbfdbbbea9fc134c53bcaef2e356c19c76866` 成功，无冲突。
+  - 合并提交：`fb945bd2c774f048fd72973957a135413c67ad79`，双亲 `b9014224bc785587726e75d9fb78cda822fdd7aa` + `fb1fbfdbbbea9fc134c53bcaef2e356c19c76866`。
+  - 合并树：`1934ac2e7a19137bd81164f704c01c64f5761d11`（等于目标树）；未合其他 SHA、未修改 `main`、未切分支或重写历史。
+- 本轮自身改动仅：
+  1. `57724bd4570d765ddd96691b09ce6c0a442954a3` — `feat(accounting): add single durable billing cycle entry`：`service/traffic_accounting.go`、新增 `service/traffic_accounting_cycle.go`、极窄 `service/stats.go` 旧在线投影发布助手 `publishOnlineResources`（不改旧 `SaveStats` 消费路径）。
+  2. `4025a30a1a1f490c720e60c725617229a872a32f` — `test(accounting): cover durable cycle, reconcile and online projection`：新增 `service/traffic_accounting_cycle_test.go`，未修改任何既有测试。
+  3. `0abe46d53974e23426002224a58788dc376f9995` — `test(accounting): prove reset interleave mutex ownership and cleanup`：复核返修测试提交（仅测试文件）。
+  4. `7e2bc13a735a2ad74a7b7c745b0e83d712488b5b` — `perf(accounting): scope cycle online labels to the active tracker instance`：复核返修优化提交（仅 `service/traffic_accounting.go`、`service/traffic_accounting_cycle.go`）。
+  5. `eb80f1635add924d29785876d3a0d27f7881b49c` — `docs(accounting): record 06C1 review hardening and projection scoping`。
+  6. `628c205c122f11a6de3a4991ea9ca1044fd2c897` — `test(accounting): hard-isolate fault-sensitive interleave cases in bounded child processes`（仅 `service/traffic_accounting_cycle_test.go`；本阶段未改生产）。
+  7. 本文件所在文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+- 未改 `cronjob/`、`core/`、`api/`、`config`、生产 `SaveStats`/`GetStats`、旧重置调用方、schema/备份布局、spool 32 MiB/64 MiB 上限、ledger 1 MiB 策略或外部 `Sample`/`Settle`/`RunTrafficResetBoundary` 签名；本轮没有启用生产 cron、没有切消费者。
+
+### 16.2 单次计费周期入口与共用私有流程
+
+- 新增导出入口（可由后续 `StatsJob` 直接调用，`tracker == nil` 用于启动/停核无 tracker 核对）：
+  ```go
+  type TrafficAccountingCycleResult struct {
+      Succeeded, Sampled, OnlineUpdated bool
+      Sample      TrafficAccountingSampleResult
+      Settlements []TrafficAccountingSettlementResult
+  }
+  func (a *TrafficAccounting) RunTrafficCycle(tracker *core.SessionTracker, db *gorm.DB, opts TrafficAccountingSampleOptions) (TrafficAccountingCycleResult, error)
+  ```
+  - `Succeeded` 仅在整个周期无错误完成时为 true；失败时返回非 nil `error`（保留 `ErrTrafficSpoolLocked/Full/Unsafe`、`ErrTrafficDatabaseUnavailable`、`ErrTrafficCommitUncertain`、`ErrTrafficTargetMismatch`、`ErrTrafficRestoredSnapshot`、`ErrTrafficNeedsReconciliation`、`*TrafficQuarantineError` 等原哨兵/类型），`Settlements` 可能包含失败前已提交项，调用方不得当作完整周期。错误不退回 `GetStats`、不按显示名投递、不把无法证明的 pending/checkpoint 当成功。
+  - `runTrafficBoundaryLocked` 为 `RunTrafficCycle` 与 `RunTrafficResetBoundary` 共用私有管线（不把 cron 包成伪 reset，不重复完整校验）：持有 `trafficAccountingResetMu` 后在内部按 `lockOp`（`a.opMu` → spool flock）执行 ① 结算 ledger 中已落盘所有 pending（含已验证 ACK 丢失；校验目标/锚点/阻断）；② tracker 非空时先处理入口仅内存 pending（落盘→结算→ACK 并确认清空）；③ 对当前未采样尾量只做**一次**新采样落盘→结算→ACK（切点后新量留给下一周期，不循环追零）；④ 只做一次 ledger `verifyTrafficBoundaryDB`（目标 + 锚点）。`RunTrafficResetBoundary` 复用该私有管线后在仍持边界时执行 reset 回调，`opMu` 在回调前已释放，保持原互斥与回调失败不推进基线语义。
+  - `tracker == nil`：无新采样、无 reset 回调、不更新在线投影；仍读取 ledger 校验持久阻断、重放旧已落盘条目（不 ACK 任何 tracker）、最终校验 ledger 目标与锚点；空库无 target/anchor 时是空核对成功，目标不符/旧快照/阻断返回明确错误。新增 `TestTrafficAccountingCycleReconcileNoTrackerReopenBothBackends` 双库验证关闭核心+关闭重开 DB 后原 tracker 未 ACK、旧 spool 条目重放成功、第二次无条目仍核对 ledger、在线投影哨兵不被改动；`OldTargetRejected` 验证阻断后 nil tracker 也返回 `ErrTrafficNeedsReconciliation`。
+  - 数据库 context 透传：周期及共用管线使用传入的 `db` 不变，不重新取 `database.GetDB()` 或换 `Background` 上下文；GORM `db.Begin()` 继承 `db.Statement.Context`，所有 SQL/事务随调用方 `db.WithContext(ctx)` 取消。`wrapTrafficDBError` 与提交不确定错误改为多 `%w` 保留底层错误链（错误文本不变），仍可 `errors.Is(ErrTrafficDatabaseUnavailable)`/`errors.Is(ErrTrafficCommitUncertain)` 同时识别 `context.Canceled`/`DeadlineExceeded`。`TestTrafficAccountingCycleContextCancelBothBackends` 在事务提交前取消 context，得到 `traffic accounting commit result is uncertain; pending entry retained: context canceled`（`errors.Is` 同时匹配 `ErrTrafficCommitUncertain` 与 `context.Canceled`），回滚无 usage/stats/checkpoint 推进、pending/spool 保留；正常 context 重试先结清 pending A 再结清空 tail，用量 3/4 只计一次。
+
+### 16.3 旧 GetOnlines 流量活跃标签兼容与稳定 ID 计费隔离
+
+- 删除 `settleOneLocked` 中按每个条目直接覆盖 `onlineResources` 的旧逻辑（原 `finishAlreadyCommitted`/提交路径），改为只有 `RunTrafficCycle` 在**当前活跃 tracker + 整周期成功 + ledger 验证通过**后调用 narrowly scoped `publishOnlineResources` 一次；无 tracker 启动/停核核对、旧实例重放、失败周期（含目标/恢复/隔离/提交不确定/context 取消）均不更新在线投影。
+- 在线投影来源为**当前活跃 tracker 实例在本成功周期内已结算的条目**（含当前实例落盘 pending、仅内存 pending 结算后、已验证 ACK 丢失当前实例 pending、以及当前尾量）；复核返修后仅 `RunTrafficCycle` 为传入 tracker 构造单个 `trafficOnlineAccumulator` 并发布其直接持有的 `onlines`（无 `byInstance` map、无额外切片拷贝），`RunTrafficResetBoundary` 与 nil tracker 传入 nil observer 不构造投影；周期先用已核验不扫表的 `tracker.UserRuntimeSnapshot(nil).Instance` 取本次 tracker 实例 ID，observer 只对 `instance == currentInstance` 的已结算批次收集显示标签，旧实例条目不收集、不伪造当前在线。不重扫 tracker 会话、不按名字查/映射 client id、不生成 runtime；显式 tracker 的活跃归属仍由后续生命周期调用者保证（不能假定传入任意退休 tracker 代表当前 Box），本轮未接 cron/core。
+- 历史开关只决定是否写 `stats`，不影响在线标签：`EnableTraffic=false` 的周期仍从当前实例已结算批次发布标签（`TestTrafficAccountingCycleProductionVlessBothBackends` cycle4 核验 usage 9/12、history 仍 6/8、标签仍活跃）。空活跃窗口（当前实例无流量批次）按旧语义发布空标签清掉流量标签；`GetOnlines` 仍合并实时空闲会话 user，`Test...Production...` cycle3/6 核验 `onlineResources` 清空而 `GetOnlines().User` 仍包含在线空闲会话用户。改名场景同一 tracker 实例的旧 pending 旧显示标签与新 tail 新显示标签都保留在流量活跃标签中，但计费始终用同一稳定 ClientID 且历史分别记旧/新名（不据此生成新 runtime）。
+- 旧 `SaveStats`/`GetStats` 与生产 `cronjob` 未改；`StatsJob` 后续切换时仍必须保证同一 tracker 只走一个消费者（不得新旧并跑）。
+
+### 16.4 双库真实 VLESS/故障/恢复验证（SQLite + 私有 PG17 socket 禁 TCP，077）
+
+所有新增集成测试使用真实 05 `ConfigService.Save` 发布身份（`setupProductionApplyCore`）、正式 `database.InitDB` 21 表、同 Box `box.SessionTracker()`、真实本机 VLESS 非对称 TCP 回环（3/4 字节），不手造 batch、不关闭持久性；私有临时 SQLite/PG17、无 sleep（等待用 `runtime.Gosched`/有界 channel/timeout）、有界收尾。命令/日志：
+
+- 复核返修后定向（新项 + V306A/V706B/PGHistory/关键 reset）：`tmp/06b-logs/06c1-review-family-targeted.log`（`go test ./service -run '<family>' -count=1 -v`，`ok service 23.391s`）；优化前同组 3 项验证留存 `tmp/06b-logs/06c1-review-preopt-tests.log`。
+- 复核返修后双库同组竞态 `-count=2`：`tmp/06b-logs/06c1-review-family-race-count2.log`（`go test -race ... -count=2 -v`，`ok service 50.152s`，交错/失败收尾两轮 SQLite+PG 均 PASS 无 data race）。
+- 构建/静态：`tmp/06b-logs/06c1-review-build-vet-diff.log`（`go build ./...` rc=0、`go vet ./...` rc=0、`git diff --check` rc=0）。
+- 前一轮（a087986）日志 `06c1-family-targeted.log`、`06c1-family-race.log`、`06c1-full-service-database.log`、`06c1-build-vet-diff.log` 仍保留作历史证据；本次复核按指令不重跑整包或容量矩阵，未跑门控大档/发行构建。
+
+覆盖场景与关键观测（同组双库均 PASS）：
+
+- `TestTrafficAccountingCycleProductionVlessBothBackends`：真实两轮正常周期（batch 1→2，usage 3/4→6/8，history 旧名 6/8，checkpoint/摘要/ACK 连续，spool/pending 清空，重复 ACK 拒绝）；空窗口周期只推进空 checkpoint、usage/history 不重计、在线流量标签清空且 `GetOnlines` 仍合并实时空闲 user；`EnableTraffic=false` 周期 usage 到 9/12、history 不动、标签更新；改名后旧 pending 旧名批次与新 tail 新名批次在同一周期经 `Settle` 各结算一次（usage 15/20、历史旧名 9/12/新名 3/4、同稳定 ID、同 Box 未换、checkpoint 最终为新 tail、在线标签旧+新显示标签、无新 runtime）；成功后再次空周期不重计并再次清空标签。
+- `TestTrafficAccountingCyclePendingAAndNewBRecoveryBothBackends`：真实流量 A 的第一次周期在 `trafficAccountingAfterApplyHook` 注入失败并回滚（usage/history 0、spool1、pending A 3/4、checkpoint 未推进、在线投影不变）；新增真实流量 B 后成功周期先结清 A 再结清新 tail B（每人各一次，usage/history 6/8、两批 ACK、最终 checkpoint B、spool/pending 清空、在线来自当前实例批次）。
+- `TestTrafficAccountingCyclePostCommitACKLossBothBackends`：`trafficAccountingAfterCommitHook` 在真实提交成功后报错（失败周期不更新在线投影、usage/history/checkpoint 已提交、spool/pending 保留）；重试先证明 checkpoint 并 ACK 旧批次（`AlreadyCommitted=true`、不重计 usage/history），再结清空 tail（新 checkpoint、在线从已结算旧批次恢复显示标签）；额外第三次空周期只推进空 checkpoint、不重计、在线清空。
+- `TestTrafficAccountingCycleContextCancelBothBackends`：见 §16.2；取消的 cycle 无提交/无 ACK/无在线更新，重试结清 pending A 与空 tail 后 usage/history 3/4 一次。
+- `TestTrafficAccountingCycleResetInterleaveBothBackends`（复核返修）：双向交错均不再用 250ms 观察窗推断已等待。reset 回调持边界时，测试直接对真实 `trafficAccountingResetMu.TryLock()` 断言取不到（意外取到立即释放并失败），cycle 对向调用在调用点前发 launch 信号，再用 TryLock 证明持有者仍持边界；回调期间到达的真实流量 B 留到 reset 后 cycle，最终 total6/8/base3/4/cycle1/current3/4。反向 cycle 在 settlement hook 持边界时同样 TryLock 取不到且有 reset 对向 launch 信号；释放后 cycle 提交 C、reset 再执行空 tail 与回调，最终 total=base=9/12、cycle2/current0、spool/pending 清空、cycle 批次与 reset 空 tail 批次连续；无重复 ACK、无死锁。日志只记录 `reset_holder_trylock_held=true cycle_holder_trylock_held=true competitor_launch_signaled=true`，不声称证明 goroutine 已进入内核等待；所有路径 defer 先释放双方屏障、10s 有界回收已启动执行者、合并不吞首错，最后才恢复全局 hook（测试失败也先回收再恢复；无 sleep）。
+- `TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends`（复核返修新项）：在 reset 对向调用已 launch、cycle 持边界于 settlement hook 时，释放 hook 并注入首错 sentinel 让 cycle 提交前失败（`Err` 保持 sentinel、结果失败且不改在线）；reset 等待后接管边界、先结清失败周期留下的已落盘 A 再执行空 tail 与 reset 回调。所有执行者回收后才恢复全局 hook；断言 usage total=base=3/4 cycle1 current0、history 3/4、checkpoint 推进、spool/pending 清空、在线仍为空；随后同进程同一后端真流量 B 的下一成功 cycle 通过（total6/8 base3/4 cycle1 current3/4、history6/8、checkpoint/摘要、在线标签、ACK 拒绝），日志 `CYCLE_INTERLEAVE_FAILURE_RECOVERY first_error_preserved=true joined_both=true hook_restored=true reset_recovered=true next_cycle_success=true usage=6/8 base=3/4 cycle=1`。
+- `TestTrafficAccountingCycleOldInstanceSuccessIsolationBothBackends`（复核返修新项）：旧生产核心/tracker1 真实流量采样并落盘旧实例非空批次后停启生产核心得到新 Box/tracker2，生产 Save 新客户端并产生真实新实例非空尾量；同一成功周期实际结算旧实例落盘批次与新实例尾量，结果 2 条 settlements：旧批次 `AlreadyCommitted=false/RemovedEntry=true/ACKed=false`（旧 tracker 不误 ACK、旧 tracker pending 保留），新尾量 ACKed=true。旧新两客户端 usage 各 3/4、历史旧名 3/4/新名 3/4、最终 checkpoint 为新实例尾量、spool 清空、在线投影仅新标签（旧标签不在内部投影/当前 GetOnlines 中），直接排除成功轮误投旧在线。
+- `TestTrafficAccountingCycleReconcileNoTrackerReopenBothBackends`：真实采样落盘后停核心、关闭并 `InitDB` 重开数据库，新 `TrafficAccounting` 以 nil tracker 周期重放旧条目（`Sampled=false`、`OnlineUpdated=false`、ACK 未发给旧 tracker、旧 tracker pending 保留、在线哨兵不变、ledger 目标/锚点匹配、quarantine=0）；再次 nil tracker 核对无条目成功且不改任何状态。
+- `TestTrafficAccountingCycleOldInstanceDoesNotForgeOnlineBothBackends`：旧 Box/tracker1 真实采样条目 + 停止/重启生产核心得到新 Box/tracker2；新 tracker 空 tail 写入失败周期先结清旧实例条目但失败后在线哨兵保持原值（旧实例不能伪造在线）；随后生产 Save 新客户端 + 真实流量 B，新 tracker 周期先处理其仅内存 pending 再结清新 tail，最终在线只含新实例当前活跃标签、旧实例/旧 tracker pending 未被 ACK、两客户端 usage/history 各 3/4。
+- `TestTrafficAccountingCycleOldTargetRejectedBothBackends`：真实 spool 条目绑定原 DB 后切到另一正式 21 表目标，活跃 tracker 周期返回 `ErrTrafficTargetMismatch`+`TrafficQuarantineError(reason=target_mismatch)`、持久 Blocked、quarantine=1、pending=0、源/新目标 usage/stats/checkpoint 均未被改动、在线哨兵不变；随后 nil tracker 周期被 `ErrTrafficNeedsReconciliation` 拒绝且不动目标。
+- `TestTrafficAccountingCycleSafetyBasicsBothBackends`：nil DB / spool flock 被另一实例持有时均明确拒绝（`ErrTrafficDatabaseUnavailable`/`ErrTrafficSpoolLocked`）、不采样不改在线；空正式库首次空批与第二次空批各推进 checkpoint/ACK，usage/stats 行仍 0，在线哨兵被空窗口清空。
+- `TestTrafficAccountingCycleMemoryPendingAndNewBRecoveryBothBackends`：首次 spool 写失败留下真实仅内存 pending A（spool0），新流量 B 后成功周期先落盘结算 A 再结算 B，usage/history 6/8、两批 ACK、最终 checkpoint B、在线来自当前实例 tail。
+- `TestTrafficAccountingCycleOldBackupRestoreRejectedBothBackends`：正式 21 表下真实 `database.BuildBackup`/`InspectBackup` 生成 `s-ui-21` .suibak，提交更新周期 B 后采样真实待处理 C，再实际 `RestoreBackupConfirmed` 回到 A 水位（ledger anchor 仍 B）；cycle 返回 `restored_snapshot` quarantine/阻断（源/恢复 DB 保持 A 的 usage 3/4、history 3/4、checkpoint A、pending C 保留、spool0、quarantine1、在线哨兵不变）；随后 nil tracker cycle 被 `ErrTrafficNeedsReconciliation` 拒绝。
+- 既有回归同组通过：`TestIntegrationV306ALegacySaveStatsIndependentTracker`（旧 SaveStats 独立 tracker 未被新路径污染）、`TestIntegrationV706BProductionTrackerSampleRenameSettle`、`TestTrafficAccountingPGHistory*` 四项（105/20→105/27、回滚 100/20、重放 105/27、早退/B 超时 hook/锁释放）及关键 reset（SamplingInterleaving、FailureRetryAndPending、MemoryPendingTail、ACKLostPendingTail、NoEntriesDBAndAnchorChecks）双库/竞态通过；整包 service/database 通过。
+
+### 16.5 未测/边界
+
+- 本轮未改/未启用生产 `cronjob`、`app`/进程入口、`core`、`API`、`config`、`SaveStats`、旧重置调用方；生产尚未切换到 `RunTrafficCycle`，`Old SaveStats/GetStats` 仍原路径。
+- 未跑 50k/100k 容量矩阵、门控规模、Linux 发行交叉构建或真实外网；真实 VLESS 仅本机回环 TCP 非对称 echo，不等同生产多协议/UDP/并发公网会话/持续 P99。
+- 数据库 context 取消的测试在事务提交前取消（`context.Canceled` 贯穿到 `ErrTrafficCommitUncertain`）；未测数据库驱动不响应取消的极端故障、锁/文件 IO 被取消（`trafficAccountingResetMu`、`opMu`、spool flock、本地 fsync 不接收 context，无法由调用方 DB context 打断等待）。
+- 仅测试单消费者接缝与周期入口；旧实例重放/旧目标/旧备份恢复证明按目标/锚点/阻断拒绝与隔离，不宣称跨主机高可用或在线恢复自动结清。
+
+### 16.6 只读审计：后续生产切换的锁序与停核/恢复缺口（未改这些文件）
+
+以下只是只读核对结论，本轮没有修改 `cronjob/`、`core/`、`api/`、`config`、`service/client.go`/`service/config.go` 等调用方。
+
+- **当前记账锁序（新代码 + 既有入口）**：
+  - 统一顺序：`trafficAccountingResetMu`（进程内全局采样/重置/周期边界）→ `TrafficAccounting.opMu`（每实例）→ spool `flock`（跨进程文件锁）。`Sample`、`RunTrafficCycle`、`RunTrafficResetBoundary` 均先取边界；`RunTrafficResetBoundary` 在调用 reset 回调前已由共用管线释放 `opMu`（仅继续持边界），回调内不得再同步调用 `Sample`/`RunTrafficCycle`/`RunTrafficResetBoundary`（会自锁边界）；回调持有自己的 DB 事务。
+  - 既有 `Settle` 保留外部契约：当磁盘条目全部 `CyclesKnown=true` 时只走 `opMu→flock` 不取边界；若需要边界（有未知周期条目）会先释放 `opMu` 再取 `trafficAccountingResetMu`；后续接线不要在外层持 `opMu` 时调用需边界的入口，避免锁序反转。`ReconciliationStatus`/`ClearTrafficReconciliation` 只走 `lockOp`。
+  - 后续生产切换建议统一外层串行门（如 `service.lifecycleMu` / 维护锁 / 恢复开关）→ 记账边界 → `opMu` → flock → DB 事务；先确保没有旧 `SaveStats` 与新周期在同一 tracker 并发，再扩展停核/恢复编排。DB 取消只取消 SQL/事务，`resetMu`/`opMu`/flock/本地文件 IO 的等待不接收 DB context，停核外层的超时/取消需要独立有界锁或进程分离设计。
+- **`Core.Stop` → `Box.Close` 返回是否保证无迟到计数**：不能保证仅凭返回即无迟到计数。
+  - `core/main.go:294-310`：`Core.Stop` 在 `c.mu` 下把 `c.instance=nil`、`isRunning=false`，随后退役 VLESS 认证代际（`retireInboundAuthForBox`）并返回 `instance.Close()`；实例字段早已 detach，并发 `GetInstance()` 看不到旧 Box。
+  - `core/box.go:670-672`：`Box.Close()` 只是 `s.scope.Close()`；sing-box `adapter.Scope.Close`（模块 `adapter/lifecycle.go:128-142`）取消 scope context 后逆序同步调用已注册 cleanup，没有对所有连接处理/copy goroutine 的全局 join。`core/tracker_session.go:1714-1760` 的 `RoutedConnection`/`RoutedPacketConnection` 在每连接上包 `bufio.NewInt64CounterConn`/`Int64CounterPacketConn`，counter 在底层 Read/Write 返回后原子累加；`sessionConn.Close`/`sessionPacketConn.Close`（`core/tracker_session.go:2505/2535`）只 cancel+leave+关底层，不等待并发 Read/Write 在 Close 返回前完成其后续 counter Add。因此 `Box.Close` 返回后仍可能有旧连接 copy/迟到关闭路径在旧 Box 的 tracker 上落最后几次计数；旧 Box 的 tracker `instanceID` 是新 Box 不会复用的（`core/box.go:475` 每 Box 新建 `NewSessionTracker`，`core/tracker_session.go:396-413` 实例键含时间/序号），若此时已对旧 tracker 完成最后采样/退役，这些迟到字节不会进入新 Box tracker，也不能靠之后的无 tracker 重放找回。
+  - 生产停核尾量还需要 core/tracker 写区的明确变更：停止新准入/捕获旧 tracker 后，等待/封存旧连接 copy 与计数器，确认旧 tracker 无迟到更新，再以旧 tracker 做最后 `RunTrafficCycle`（或明确接受丢弃边界的业务裁决）并退役旧实例；仅等待 `Core.Stop()` 返回不够。另 `Core.Stop` 自身只取 `Core.mu`，调用方的 `lifecycleMu`/`coreCommitMu` 互斥与 cron/API 并发需统一门控（`ConfigService.SetMaintenance`/`StopCore` 持 `lifecycleMu`，但 `Core.Stop` 不知道记账周期）。
+- **`CronJob.Stop` 是否等待**：不等待。`cronjob/cronJob.go:69-73` 的 `CronJob.Stop` 调用 `c.cron.Stop()` 后丢弃返回值；robfig/cron v3 `Cron.Stop()`（`cron.go:323-336`）停止新调度并返回一个在运行中 job 全部结束后才 cancel 的 `context.Context`（内部另起 goroutine `jobWaiter.Wait`）。当前 `Stop` 立即返回，已在跑的 `StatsJob`/`ResetTrafficJob`/`ScheduledBackupJob` 等可继续执行并访问 DB/核心/spool；`SkipIfStillRunning` 只防同 job 重入，不取消运行。后续停核/恢复必须等待返回的 context（有界超时并处理超期任务）或把 cron/StatsJob 纳入统一停机屏障；旧 `StatsJob` 还调用 `SaveStats` 且不会自动切到周期入口。
+- **旧 reset 入口事务归属**：
+  - `ConfigService.Save`（`service/config.go:488` 起，`coreCommitMu` 在 500，`tx=db.Begin()` 507，提交 687）：`ClientService.Save` 编辑客户端请求重置时在**同一 tx 内**调用 `database.ResetClientUsage(tx, ...)`（`service/client.go:446`），属于 `ConfigService.Save` 的事务，且与 `coreCommitMu`/提交后 apply 计划耦合；未被 `RunTrafficResetBoundary` 包裹。
+  - `ClientService.DepleteClients`（`service/client.go:1003`）自己 `db.Begin()`，在同一事务内调用 `ResetClients(tx, dt)`（1029）；`ResetClients(tx, dt)`（1077）使用调用方事务并对周期重置调用 `database.ResetClientUsage(tx, ...)`（1160）；由 `cronjob/depleteJob.go` 的 `DepleteJob.Run` 调用，返回 inbounds 后 job 在事务外 `UpdateInboundsUsers`。重置 `ResetClients` 不自行 commit。
+  - `ClientService.ResetAllClientsTraffic`（`service/client.go:1188`）内部自己 `db.Transaction` 包住 `EnsureAllClientUsage`/启用字段更新/`database.ResetAllClientUsage`/changes 并在此方法内提交（1217 区域）；调用方是 `cronjob/resetTrafficJob.go:66`（之后事务外 `UpdateInboundsUsers`，再单独推进 global reset setting 87 附近）和 `api/apiService.go:496`（事务外 `UpdateInboundsUsers`）。两处目前都未接采样/结算边界；未来接线应使其在 `RunTrafficResetBoundary` 的 callback 内完成重置 DB 事务，并明确 `UpdateInboundsUsers`/计划时间更新与结算边界的顺序，避免重置回调已释放 `opMu` 后与周期交错。
+- **离线/在线恢复的阻断点与缺口**：
+  - 离线 CLI restore：`cmd/restore.go:98-118` 在 `service.WithDatabaseOperation`（`service/database_admin.go:193-233`，进程内 TryLock + 安装目录 flock）内 `InitDB`→`RestoreBackupConfirmed`；它在持有 maintenance 锁时防并发离线备份/恢复/迁移，但**不自停面板进程/core/cron**，依赖文档要求的人工“stop panel and all writes”；普通 `ConfigService.Save`、旧 `SaveStats`、重置任务当前并不取该 maintenance 锁，故同机面板若未真正停机仍可能与替换发生写入。启动后无 tracker 周期/正常周期会通过 ledger 目标/锚点/checkpoint 校验发现回退/错目标并拒绝或隔离阻断（§16.4 `restore`/`old target` 小样证明结果安全），但这是替换后的反应式拒绝，不是替换前的计价结清。
+  - 在线 API restore/import：`api/restore.go:249-335`（`RestoreConfirm`）和 `api/apiService.go:519` 起的 `ImportDb` 取 `WithDatabaseOperation` 维护锁及 `databaseSwitchFenceMiddleware`；fence 仅阻断/排空 API HTTP 请求（`api/restore_fence.go:116-154`），不停止运行中的核心、不等待 `CronJob`/旧 `StatsJob`/其它后台任务，也不先做一次记账周期或持久阻断；`RestoreConfirm` 是恢复成功后再 `triggerRestart()`。因此在替换窗口内 core/tracker/cron 仍可能抽样/记账，若信任旧 ledger/checkpoint 的拒绝保护可以避免误应用到错误快照，但缺少恢复前“停新会话+收尾旧 tracker+等待任务+阻断记账”的统一屏障；`ImportDb` 同样只 fence API。
+  - 维护模式/重启：`ConfigService.SetMaintenance`（`service/config.go:443-459`）在 `lifecycleMu` 下只写 setting 并 `stopCoreLocked`/`startCoreLocked`，不执行最后周期/退役/启动前无 tracker 重放核对；`StartCore` 的启动快照流程不检查未确认 spool/ledger block；`StatsJob` 若换成 `RunTrafficCycle` 需自行决定 core 未运行期间是否以 nil tracker 做核对、如何把阻断态回传维护/恢复路径。旧 `SaveStats` 当前在 core 未运行时直接返回 nil，不处理 spool/block。
+  - 恢复阻断结论：06B 服务层已有可复用的明确拒绝/阻断（目标不符、旧快照、隔离、`ErrTrafficNeedsReconciliation`、持久 Blocked 需人工 `ClearTrafficReconciliation`），但生产切换还需要把 (a) 停 core 尾量验证、(b) 等待 cron/StatsJob 当前 tick 完成、(c) 恢复/导入/切换前先持久阻断并结清/核对、(d) 离线/在线恢复与 `ConfigService.Save`/旧重置入口的串行门做成统一的 05/集成层接线；这些均未在本轮修改。
+
+
+### 16.7 06C1 复核返修（测试 0abe46d、优化 7e2bc13）
+
+- 起点 `a08798637ae4adc1f3dd25f5fae481514a2ee5b8` 干净续作，未合其他 SHA；只改允许文件：测试提交 `0abe46d53974e23426002224a58788dc376f9995` 仅 `service/traffic_accounting_cycle_test.go`，优化提交 `7e2bc13a735a2ad74a7b7c745b0e83d712488b5b` 仅 `service/traffic_accounting.go`/`service/traffic_accounting_cycle.go`，文档为本文件提交；测试与优化分开提交。
+- 测试收尾：`TestTrafficAccountingCycleResetInterleaveBothBackends` 移除 250ms 猜测与 `waited=true` 日志，改为真实 `trafficAccountingResetMu.TryLock` 直接证明持有者持锁（意外取到立即释放并失败）、对向调用 launch 信号、非阻塞检查未绕过；所有错误路径（如 `cycleExchangeErr`/tracker 非致命确认失败）先释放双方屏障、回收已启动执行者、把清理错误与原错 `errors.Join`，最后才恢复全局 hook/在线/夹具；`TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends` 证明可控中途失败后同进程下一组真实成功。无 sleep、未改生产锁或加生产测试钩子；初版 10s 超时回收在本机均成功；最终收尾改为两个故障敏感场景有界子进程硬隔离，见 §16.8。
+- 优化：共享管线 `runTrafficBoundaryLocked` 增加可选 `observe` 仅周期传入，reset 与 nil tracker 传 nil 不构造投影；`RunTrafficCycle` 用 `tracker.UserRuntimeSnapshot(nil).Instance` 取本次显式 tracker 实例 ID（已核对空用户参数只取 `instanceID`、`copyUserIPsLocked(nil)` 空循环、无表扫描；未使用 `UserSpeedSnapshot(nil)`），observer 仅对 `instance==currentInstance` 的已结算批次调用 `trafficOnlineAccumulator.add`；删除 `trafficOnlineCollector`/`byInstance` map 与 `snapshot` 冗余拷贝，accumulator 直接持有 `onlines` 并在成功后由 `publishOnlineResources` 发布指针；删除错贴在 `trafficBoundaryOutcome` 上的重复 reset 注释，保留正常累计/重放/历史关闭/空窗口语义。显式 tracker 是否活跃仍由后续生命周期调用者保证，本轮未接 cron/core。
+- 验证日志：`tmp/06b-logs/06c1-review-preopt-tests.log`（优化前 3 项双库定向 PASS）、`06c1-review-cycle-targeted.log`（优化后完整新周期族双库定向 PASS，含 `CYCLE_OLD_INSTANCE_SUCCESS old_not_acked=true new_acked=true old_usage=3/4 new_usage=3/4 online_old_absent=true`）、`06c1-review-family-targeted.log`（新项+原 V306A/V706B/PGHistory/关键 reset 双库定向 `ok service 23.391s`）、`06c1-review-family-race-count2.log`（同组 `-race -count=2` 两轮 `ok service 50.152s`，交错与失败收尾两轮双库均 PASS 无 data race）、`06c1-review-build-vet-diff.log`（`go build ./...`、`go vet ./...`、`git diff --check` 均 rc=0）。按本轮指令未重跑整包或容量矩阵/门控大档/发行构建；私有 PG17 UTF8 Unix socket 禁 TCP、隔离 SQLite、077、无 sleep，未碰现场/2095/真实凭据/其他树/智能体/main/版本/推送发布；未测边界同 §16.5（驱动不响应取消极端故障、跨主机恢复、生产接线/停核尾量仍待集成）。
+
+
+### 16.8 交错故障夹具最后收尾：有界子进程硬隔离（提交 628c205）
+
+- 范围：起点干净 `eb80f1635add924d29785876d3a0d27f7881b49c`；本阶段仅改 `service/traffic_accounting_cycle_test.go`（`628c205c122f11a6de3a4991ea9ca1044fd2c897`）与本文件；生产 `service/traffic_accounting.go`/`service/traffic_accounting_cycle.go`、业务锁、注入 hook、原业务断言、原 06C1 投影逻辑均未改。未扩展矩阵、未跑容量/整包/发行构建，未接生产 cron/core。
+- 最小隔离机制：仅把 `TestTrafficAccountingCycleResetInterleaveBothBackends` 与 `TestTrafficAccountingCycleInterleaveFailureCleanupThenSuccessBothBackends` 两个故障敏感场景放入独立子进程（同一测试二进制 `os.Args[0]`，因此在 `go test -race` 下子进程同样是 race 检测二进制）。
+  - 父进程测试只做薄调度：`exec.CommandContext` + `Start`/`Wait`，子进程硬上限 45s；捕获子进程完整输出，要求真实业务标记在双库下均出现（PG 未配置时按 sqlite 1 份，配置时为 sqlite+postgres 2 份），并在父日志完整输出子进程业务结果。辅助入口 `TestTrafficAccountingCycleInterleaveHelper` 正常运行时 Skip、不计业务；没有按 SQLite/PostgreSQL 子项再嵌套子进程，一个子进程内通过既有 `forEachBackend` 跑双库。
+  - 子进程清理：三个场景（reset 回调持锁、cycle hook 持锁、失败注入恢复）重复的释放/收齐逻辑复用极窄测试助手 `cycleExecutorSet`。`cleanup()` 先释放阻塞屏障，再对每个已启动 executor 用无内部超时的阻塞 channel receive 真正 join；不把执行者错误用 `_ = val` 丢掉，未收齐时用 executor verdict 汇总（故意注入的首错按原 `expectedCycleErr=sentinel` 判定为预期，其它错误用 `cycleJoinFirstError` 与原首错 `errors.Join`）。全局 hook 仅在所有执行者已 join 后恢复；调用函数的 `defer restoreOnline`、测试 `t.Cleanup` 夹具清理只会在内层 cleanup 返回后执行。如果 join 真的不返回，子进程会停在 cleanup 中，不会恢复 hook/在线/DB/核心或跑下一项，父进程 45s 硬上限杀死子进程。所有事件等待仍有 10s 上限，超时走上述释放+阻塞 join；子进程内不使用 `os.Exit`，不伪造成功。
+  - 超时硬隔离路径验证：新增 `TestTrafficAccountingCycleInterleaveHelperTimeoutIsolation`，以 500ms 上限启动 `timeout_probe` 子进程（helper 内仅永久阻塞，不建任何 DB/端口/夹具），父进程 `CommandContext` 到点杀死并 `Wait` 返回；日志实测 `CYCLE_SUBPROCESS_TIMEOUT mode=timeout_probe hard_timeout=500ms context_deadline=true killed=true wait_error=signal: killed output_bytes=53`，证明超时由独立子进程隔离而非在同进程继续/伪造成功。
+- 验证日志（双库、077、私有 PG17 UTF8 Unix socket 禁 TCP、临时 SQLite、随机本机回环，无 sleep；未跑整包矩阵/容量）：
+  - 定向回归：`tmp/06b-logs/06c1-last-family-targeted.log`（`go test ./service -run '<06C1/reset/PGHistory/V306A/V706B family>' -count=1 -v`，`ok service 24.670s`）；父日志含 `CYCLE_SUBPROCESS mode=reset_interleave hard_timeout=45s parent_context_wait_ok=true business_marker_count=2`、`CYCLE_SUBPROCESS mode=failure_recovery ... business_marker_count=2`，子进程输出完整 `CYCLE_RESET_INTERLEAVE ... reset_holder_trylock_held=true cycle_holder_trylock_held=true competitor_launch_signaled=true`（SQLite/PG 各一）与 `CYCLE_INTERLEAVE_FAILURE_RECOVERY ... first_error_preserved=true joined_both=true hook_restored=true reset_recovered=true next_cycle_success=true`（SQLite/PG 各一），以及 `CYCLE_OLD_INSTANCE_SUCCESS` 等既有新项业务日志。
+  - 同组双库 `-race -count=2`：`tmp/06b-logs/06c1-last-family-race-count2.log`（`ok service 55.787s`）；两轮均跑通两个子进程硬隔离场景（每轮 SQLite/PG 业务标记 count=2、无 data race）、超时 probe 均 killed，既有新项/原 reset/PGHistory/V306A/V706B 全 PASS。
+  - 构建/静态：`tmp/06b-logs/06c1-last-build-vet-diff.log`（`go build ./...`、`go vet ./...`、`git diff --check` 均 rc=0）；首次隔离验证日志 `tmp/06b-logs/06c1-last-isolation-try.log` 保留。
+- 边界：本轮只验证测试夹具隔离与既有业务回归，不宣称新增业务覆盖；`timeout_probe` 证明父进程对子进程的硬上限杀死/回收，未人为让真实业务子进程 join 挂死（同一 CommandContext 机制适用）；子进程正常路径依赖既有 `t.TempDir`/DB/core cleanup 正常退出无资源残留；未跑容量/整包/发行构建或生产接线，未改其他模块/现场/凭据/其他树/main/版本/发布。
