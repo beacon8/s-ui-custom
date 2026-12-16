@@ -695,10 +695,23 @@ func (n *Node) reserveQuota(clientID ClientID, generation uint64, want int64) in
 	return want
 }
 
-// reserveQuotaBounded reserves up to want bytes but no more than cap for one
-// underlying read. It reports quotaLimited when the reservation reached the
-// remaining finite budget, so a full-size read knows the quota ceiling capped
-// the underlying buffer.
+func (n *Node) quotaUnlimited(clientID ClientID, generation uint64) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	st := n.clients[clientID]
+	if st == nil || st.grant.Generation != generation {
+		return false
+	}
+	return st.grant.RemainingQuota < 0
+}
+
+// reserveQuotaBounded reserves up to want bytes (capped per operation) before
+// an underlying read/write. For finite balances it never reserves the last
+// remaining bytes in one blocking operation when more than one byte is
+// available: a blocked read leaves at least half for the same connection's
+// write, and vice versa. It reports quotaLimited only when the final available
+// byte was reserved (the caller then knows a concurrent overrun is possible
+// if more bytes arrive).
 func (n *Node) reserveQuotaBounded(clientID ClientID, generation uint64, want, capBytes int64) (int64, bool) {
 	if want <= 0 {
 		return 0, false
@@ -720,13 +733,22 @@ func (n *Node) reserveQuotaBounded(clientID ClientID, generation uint64, want, c
 	if limit > capBytes {
 		limit = capBytes
 	}
-	limited := false
 	if limit >= remaining {
-		limit = remaining
-		limited = true
+		if remaining > 1 {
+			// Fair-share the finite balance so a blocked operation cannot
+			// monopolize the entire budget for the other direction.
+			limit = remaining / 2
+			if limit < 1 {
+				limit = 1
+			}
+			st.grant.RemainingQuota = remaining - limit
+			return limit, false
+		}
+		st.grant.RemainingQuota = 0
+		return 1, true
 	}
 	st.grant.RemainingQuota = remaining - limit
-	return limit, limited
+	return limit, false
 }
 
 func (n *Node) refundQuota(clientID ClientID, generation uint64, amount int64) {
@@ -1101,7 +1123,7 @@ func (c *countingConn) finishOp(read bool, n int) {
 	}
 }
 
-const maxWireQuotaChunk = 64
+const maxWireQuotaChunk = 4096
 
 func (c *countingConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
@@ -1137,6 +1159,11 @@ func (c *countingConn) Write(p []byte) (int, error) {
 	if !c.beginOp() {
 		return 0, net.ErrClosed
 	}
+	if c.meter == nil || c.meter.node == nil || c.meter.node.quotaUnlimited(c.meter.clientID, c.meter.generation) {
+		n, err := c.Conn.Write(p)
+		c.finishOp(false, n)
+		return n, err
+	}
 	total := 0
 	for total < len(p) {
 		remain := p[total:]
@@ -1144,16 +1171,13 @@ func (c *countingConn) Write(p []byte) (int, error) {
 		if want > maxWireQuotaChunk {
 			want = maxWireQuotaChunk
 		}
-		allowed := want
-		if c.meter != nil && c.meter.node != nil {
-			allowed = c.meter.node.reserveQuota(c.meter.clientID, c.meter.generation, want)
-			if allowed == 0 {
-				c.finishOp(false, total)
-				return total, errWireQuotaExceeded
-			}
+		allowed, _ := c.meter.node.reserveQuotaBounded(c.meter.clientID, c.meter.generation, want, maxWireQuotaChunk)
+		if allowed == 0 {
+			c.finishOp(false, total)
+			return total, errWireQuotaExceeded
 		}
 		n, err := c.Conn.Write(remain[:allowed])
-		if c.meter != nil && c.meter.node != nil && allowed > int64(n) {
+		if c.meter.node != nil && allowed > int64(n) {
 			c.meter.node.refundQuota(c.meter.clientID, c.meter.generation, allowed-int64(n))
 		}
 		total += n
