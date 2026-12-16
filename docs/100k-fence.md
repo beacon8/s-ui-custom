@@ -29,3 +29,11 @@
 
 - 未覆盖：CLI 跨进程停服、真实核心停核与旧账结清、跨进程维护锁、app 重启的 SIGHUP 实测、前端/浏览器、真实外部网络、容量压测；未跑全仓整包、Linux 安装或前端构建。本线只证明进程内 cron 准入与代际拒绝，不声称已完成核心停核或真实旧账结清。
 - 回退：撤销本分支本地提交即可；无数据库 schema/数据迁移改动。
+
+## 06 受保护恢复路径（显式入口）
+
+- 新增 `service/restore_traffic.go:RestoreTrafficProtectedBackupConfirmed`，在调用方已持有上层切库独占、停调度并停核结清后显式使用；未接入默认 API/importdb/生产者，不改变已有 `RestoreBackupConfirmed` 行为。
+- 持有既有记账锁顺序 `trafficAccountingResetMu -> opMu -> spool flock`（与 Sample/Settle/reset 一致，不引入反向锁）期间，只读校验账本：拒绝缺失账本、未绑定目标、已隔离/待对账、待处理或不明 spool 文件；要求账本目标身份与实际数据库 `UsageBatchTargetIdentity` 一致，并逐受管实例核对水位/摘要/退役状态，缺失、倒退、摘要冲突、身份不符及无 pending 证据的超前水位均拒绝，不清账、不重放、不改变账本文件。
+- 通过 `database.RestoreBackupConfirmedWithVerify` 复用 `restoreBackupInTransactionOnDB` 的 `PreSwitchVerify / AfterSafetyVerify / Verify` 回调：写入安全备份后再次核对当前库，恢复事务内替换表后、提交前核对恢复后的 checkpoint 集合与切换前快照及账本一致；任何校验失败回滚原库（含 PG 事务性序列重置），保留可检视的安全备份。默认 `RestoreBackup`/`RestoreBackupConfirmed` 调用回调为空，行为不变。
+- 定向验证：`go test -race ./service -run 'TestTrafficProtectedRestore' -count=1 -v`（SQLite + PG17 私有 socket）通过，日志 `/tmp/sui-fence-protected-restore-race.log`。覆盖旧备份拒绝且原库/账本不变与序列回滚后可用、新鲜一致备份通过、残余 pending 拒绝且账本与 pending 文件不变、隔离/对账阻断、目标身份不符与未绑定账本、退役状态/摘要冲突、缺失账本不静默创建；默认恢复回归 `go test -race ./database -run 'TestRestoreBackupConfirmed|TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback'` 与既有 traffic restore 测试在 SQLite + PG 通过（日志 `/tmp/sui-fence-default-restore-race.log`、`/tmp/sui-fence-existing-traffic-restore-race.log`）。
+- 边界：原始 importdb、API 恢复接线、调用方真实停核/结清与跨进程停服不在本提交；PG 测试验证事务回滚后的序列与旧库可用，不代表跨进程崩溃恢复；未跑全仓整包、前端、Linux 安装或容量压测。回退撤销该本地提交即可，无 schema/账本格式/默认行为改动。
