@@ -158,6 +158,8 @@ func (a *APIv2Handler) getHandler(c *gin.Context) {
 		a.ApiService.GetStatus(c)
 	case "onlines":
 		a.ApiService.GetOnlines(c)
+	case "onlineSummary":
+		a.ApiService.GetOnlineSummary(c)
 	case "sessions":
 		a.ApiService.GetSessions(c)
 	case "userIps":
