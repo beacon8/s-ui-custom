@@ -80,6 +80,9 @@ func lockLegacyStatsReset() func() {
 // checkLegacyStatsReset requires the caller to hold the legacy settlement
 // read lock until its transaction has completed.
 func checkLegacyStatsReset() *ClientResourceError {
+	if statsCommitBarrier() != nil {
+		return clientErr("COMMIT_UNCERTAIN", "traffic settlement outcome is unknown; reset is blocked")
+	}
 	statsMu.Lock()
 	hasPending := len(pendingStats) != 0 || len(pendingUsage) != 0
 	statsMu.Unlock()
@@ -92,6 +95,9 @@ func checkLegacyStatsReset() *ClientResourceError {
 func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error {
 	legacyStatsSettlementMu.Lock()
 	defer legacyStatsSettlementMu.Unlock()
+	if statsCommitBarrier() != nil {
+		return errStatsCommitUnknown
+	}
 	if corePtr == nil || !corePtr.IsRunning() {
 		return nil
 	}
@@ -112,7 +118,11 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	if afterStatsDrainHook != nil {
 		afterStatsDrainHook()
 	}
-	return s.saveStatsDrained(db, identity, *drained, enableTraffic, bucketSeconds)
+	err = s.saveStatsDrained(db, identity, *drained, enableTraffic, bucketSeconds)
+	if errors.Is(err, errStatsCommitUnknown) {
+		return errStatsCommitUnknown
+	}
+	return err
 }
 
 // saveStatsDrained persists one drained batch plus any previously failed

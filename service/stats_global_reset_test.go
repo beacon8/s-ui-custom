@@ -28,9 +28,8 @@ func TestLegacyStatsGlobalResetBoundary(t *testing.T) {
 	}
 }
 
-func testLegacyStatsGlobalReset(t *testing.T, scheduled bool) {
-	db := manualResetSimpleDB(t)
-	client := createClient(t, db, &model.Client{Name: "legacy-reset-boundary", Enable: true, Volume: 100})
+func legacyResetTestTracker(t *testing.T) *core.SessionTracker {
+	t.Helper()
 	legacyCore := core.NewCore()
 	if err := legacyCore.Start([]byte(`{"log":{"disabled":true}}`)); err != nil {
 		t.Fatal(err)
@@ -38,8 +37,8 @@ func testLegacyStatsGlobalReset(t *testing.T, scheduled bool) {
 	oldCore, oldCommit, oldDrain := corePtr, statsCommit, afterStatsDrainHook
 	oldUpdate := atomic.LoadInt64(&LastUpdate)
 	statsMu.Lock()
-	oldStats, oldUsage, oldOnline := pendingStats, pendingUsage, onlineResources
-	pendingStats, pendingUsage = nil, nil
+	oldStats, oldUsage, oldOnline, oldUncertain := pendingStats, pendingUsage, onlineResources, uncertainStatsCommit
+	pendingStats, pendingUsage, uncertainStatsCommit = nil, nil, nil
 	statsMu.Unlock()
 	corePtr = legacyCore
 	t.Cleanup(func() {
@@ -47,27 +46,36 @@ func testLegacyStatsGlobalReset(t *testing.T, scheduled bool) {
 		corePtr, statsCommit, afterStatsDrainHook = oldCore, oldCommit, oldDrain
 		atomic.StoreInt64(&LastUpdate, oldUpdate)
 		statsMu.Lock()
-		pendingStats, pendingUsage, onlineResources = oldStats, oldUsage, oldOnline
+		pendingStats, pendingUsage, onlineResources, uncertainStatsCommit = oldStats, oldUsage, oldOnline, oldUncertain
 		statsMu.Unlock()
 	})
-	tracker := legacyCore.GetInstance().SessionTracker()
-	inject := func(up, down int) {
-		t.Helper()
-		ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(client.Id), Name: client.Name})
-		conn := tracker.RoutedConnection(ctx, &capacityMemConn{readRemaining: up}, adapter.InboundContext{
-			Inbound: "reset-in", User: client.Name, RouteOutbound: "direct",
-			Source: M.ParseSocksaddr("127.0.0.1:12001"), Destination: M.ParseSocksaddr("127.0.0.1:12002"),
-		}, nil, nil)
-		if n, err := conn.Read(make([]byte, up)); n != up || err != nil {
-			t.Fatalf("upload bytes=%d err=%v", n, err)
-		}
-		if n, err := conn.Write(make([]byte, down)); n != down || err != nil {
-			t.Fatalf("download bytes=%d err=%v", n, err)
-		}
-		if err := conn.Close(); err != nil {
-			t.Fatal(err)
-		}
+	return legacyCore.GetInstance().SessionTracker()
+}
+
+func injectLegacyResetTraffic(t *testing.T, tracker *core.SessionTracker, client *model.Client, up, down int) {
+	t.Helper()
+	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(client.Id), Name: client.Name})
+	conn := tracker.RoutedConnection(ctx, &capacityMemConn{readRemaining: up}, adapter.InboundContext{
+		Inbound: "reset-in", User: client.Name, RouteOutbound: "direct",
+		Source: M.ParseSocksaddr("127.0.0.1:12001"), Destination: M.ParseSocksaddr("127.0.0.1:12002"),
+	}, nil, nil)
+	if n, err := conn.Read(make([]byte, up)); n != up || err != nil {
+		t.Fatalf("upload bytes=%d err=%v", n, err)
 	}
+	if n, err := conn.Write(make([]byte, down)); n != down || err != nil {
+		t.Fatalf("download bytes=%d err=%v", n, err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testLegacyStatsGlobalReset(t *testing.T, scheduled bool) {
+	db := manualResetSimpleDB(t)
+	client := createClient(t, db, &model.Client{Name: "legacy-reset-boundary", Enable: true, Volume: 100})
+	tracker := legacyResetTestTracker(t)
+	oldCommit, oldDrain := statsCommit, afterStatsDrainHook
+	inject := func(up, down int) { injectLegacyResetTraffic(t, tracker, client, up, down) }
 	stats := &StatsService{}
 	clients := &ClientService{}
 	settings := &SettingService{}
