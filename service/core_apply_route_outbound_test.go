@@ -1024,3 +1024,83 @@ func TestCoreApplyRouteOutboundFailureRollbackAndRelease(t *testing.T) {
 		lifecycleMu.Unlock()
 	})
 }
+
+func TestCoreApplyRouteOutboundExactNumericNoOpPreservesPersistedOptions(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		env := routeOutboundSetup(t)
+		prevLU := atomic.SwapInt64(&LastUpdate, 123)
+		t.Cleanup(func() { atomic.StoreInt64(&LastUpdate, prevLU) })
+		hooks := routeOutboundCaptureApplyHooks()
+		boxBefore := corePtr.GetInstance()
+		aLong := routeOutboundStreamMarker(t, env, env.clientA.UUID)
+
+		rowA := routeOutboundRow(t, env.db, "out-RG-001")
+		var opts map[string]json.RawMessage
+		if err := json.Unmarshal(rowA.Options, &opts); err != nil {
+			t.Fatal(err)
+		}
+		opts["large_integer"] = json.RawMessage(`9007199254740993`)
+		opts["precision_meta"] = json.RawMessage(`{"retain":"yes","zero":0}`)
+		exactRaw, err := json.MarshalIndent(opts, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := env.db.Model(&model.Outbound{}).Where("id = ?", rowA.Id).Update("options", exactRaw).Error; err != nil {
+			t.Fatal(err)
+		}
+		stored := routeOutboundRow(t, env.db, "out-RG-001")
+		var storedOpts map[string]json.RawMessage
+		if err := json.Unmarshal(stored.Options, &storedOpts); err != nil {
+			t.Fatal(err)
+		}
+		if string(storedOpts["large_integer"]) != "9007199254740993" {
+			t.Fatalf("fixture did not preserve exact integer before save: %s", storedOpts["large_integer"])
+		}
+
+		// Same managed target, same exact integer, but compact/reordered JSON.
+		req := map[string]json.RawMessage{
+			"id":   json.RawMessage(fmt.Sprint(rowA.Id)),
+			"type": json.RawMessage(`"socks"`),
+			"tag":  json.RawMessage(`"out-RG-001"`),
+		}
+		for k, v := range opts {
+			req[k] = v
+		}
+		req["precision_meta"] = json.RawMessage(`{"zero":0,"retain":"yes"}`)
+		payload, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hooks.reset()
+		before := routeGuardSnapshotNow(t)
+		if _, err := env.cfg.Save("outbounds", "edit", payload, "", "admin", "panel.example"); err != nil {
+			t.Fatalf("same effective managed outbound with large integer should be no-op success online: %v", err)
+		}
+		upserts, reloads, versions := hooks.snapshot()
+		if len(upserts) != 0 || reloads != 0 || versions != 0 {
+			t.Fatalf("exact numeric no-op edit applied core changes: upserts=%v reloads=%d versions=%d", upserts, reloads, versions)
+		}
+		if corePtr.GetInstance() != boxBefore {
+			t.Fatal("exact numeric no-op edit replaced Box")
+		}
+		persisted := routeOutboundRow(t, env.db, "out-RG-001")
+		var persistedOpts map[string]json.RawMessage
+		if err := json.Unmarshal(persisted.Options, &persistedOpts); err != nil {
+			t.Fatal(err)
+		}
+		if string(persistedOpts["large_integer"]) != "9007199254740993" {
+			t.Fatalf("persisted options lost exact integer precision: got %s", persistedOpts["large_integer"])
+		}
+		meta := string(persistedOpts["precision_meta"])
+		if !strings.Contains(meta, `"retain":"yes"`) || !strings.Contains(meta, `"zero":0`) {
+			t.Fatalf("persisted non-dialing metadata lost or altered: %s", meta)
+		}
+		after := routeGuardSnapshotNow(t)
+		if after.AuditCount != before.AuditCount+1 || after.LastUpdate == 123 || !reflectEqualBindings(before.Bindings, after.Bindings) {
+			t.Fatal("exact numeric no-op edit broke audit/LastUpdate/binding contract")
+		}
+		if line, err := routeOutboundStreamExchange(t, aLong, "after-exact-noop"); err != nil || line != "EXIT-RG-A:after-exact-noop" {
+			t.Fatalf("A long stream after exact numeric no-op = %q err=%v", line, err)
+		}
+	})
+}
