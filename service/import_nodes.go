@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -238,20 +239,31 @@ type parsedNode struct {
 }
 
 type preparedBatch struct {
-	meta        importMeta
-	nodes       []parsedNode
-	clients     []*model.Client
-	outbounds   []*model.Outbound
-	items       []ImportItem
-	issues      []ImportIssue
-	baseConfig  json.RawMessage
-	inboundIDs  []uint
-	inboundTags []string
+	meta               importMeta
+	nodes              []parsedNode
+	clients            []*model.Client
+	outbounds          []*model.Outbound
+	items              []ImportItem
+	issues             []ImportIssue
+	baseConfig         json.RawMessage
+	baseConfigRowID    uint
+	baseConfigOriginal string
+	baseConfigRowFound bool
+	inboundIDs         []uint
+	inboundTags        []string
 }
 
 // applyImportCore is a seam for tests. Production leaves it nil and restarts
 // the real core; tests can inject a one-shot failure and then let reapply pass.
 var applyImportCore func() error
+
+// importCommit is the transaction commit seam for tests. Production commits
+// the GORM transaction directly; tests can return an error after a real commit
+// to exercise acknowledgement-loss reconciliation.
+var importCommit = func(tx *gorm.DB) error { return tx.Commit().Error }
+
+// importReplayRollback is the read-only replay rollback seam for tests.
+var importReplayRollback = func(tx *gorm.DB) error { return tx.Rollback().Error }
 
 var errImportCoreSkipped = errors.New("core is not running")
 
@@ -298,6 +310,12 @@ func decodeImportReplay(existing *model.ImportBatch, hash string) (*ImportResult
 	if err := json.Unmarshal([]byte(existing.Result), &stored); err != nil {
 		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result of this idempotency key cannot be read", BatchID: existing.BatchId}
 	}
+	if ierr := validateImportStoredResultIdentity(existing, &stored); ierr != nil {
+		return nil, ierr
+	}
+	if _, err := parseImportBatchOutboundEvidence(existing, len(stored.Items)); err != nil {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: err.Error(), BatchID: existing.BatchId}
+	}
 	stored.Replayed = true
 	if existing.Status == "apply_failed" {
 		core := stored.Core
@@ -328,7 +346,7 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		if len(prepared.issues) == 0 {
 			config, err := prospectiveConfig(database.GetDB(), prepared.baseConfig, prepared.outbounds)
 			if err != nil {
-				prepared.issues = append(prepared.issues, issue("CONFIG_INVALID", "config", err.Error(), -1, 0, ""))
+				prepared.issues = append(prepared.issues, issue("CONFIG_INVALID", "config", importProspectiveConfigError(err), -1, 0, ""))
 			} else if err := validationCore().ValidateConfig(config); err != nil {
 				prepared.issues = append(prepared.issues, issue("CONFIG_INVALID", "config", "the resulting configuration is invalid", -1, 0, ""))
 			}
@@ -338,66 +356,69 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 	}
 
 	db := database.GetDB()
+	if db == nil {
+		return nil, &ImportError{Code: "INTERNAL", Message: "database is not initialized"}
+	}
 	// Load the encryption key before taking the write lock. Reading the
 	// settings row inside the migration transaction can wait on itself.
 	subscriptionAEAD, aeadErr := subscriptionCipher()
 	if aeadErr != nil {
-		return nil, &ImportError{Code: "INTERNAL", Message: "unable to initialise subscription encryption: " + aeadErr.Error()}
+		return nil, &ImportError{Code: "INTERNAL", Message: "unable to initialise subscription encryption"}
 	}
 	tx := db.Begin()
 	if tx.Error != nil {
-		return nil, &ImportError{Code: "DB_BUSY", Message: tx.Error.Error()}
+		return nil, &ImportError{Code: "DB_BUSY", Message: "unable to start the import transaction"}
 	}
-	committed := false
+	finalized := false
+	var routeGuard *coreRouteWriteGuard
 	defer func() {
-		if !committed {
-			tx.Rollback()
+		if !finalized {
+			_ = tx.Rollback().Error
+		}
+		if routeGuard != nil {
+			routeGuard.release()
+			routeGuard = nil
 		}
 	}()
 
-	if idemKey != "" {
+	loadReplay := func() (*ImportResult, *ImportError, bool) {
+		if idemKey == "" {
+			return nil, nil, false
+		}
 		var existing model.ImportBatch
-		err := tx.Where("actor = ? AND idem_key = ?", actor, idemKey).First(&existing).Error
-		if err == nil {
-			stored, replayErr := decodeImportReplay(&existing, hash)
-			if replayErr != nil {
-				return nil, replayErr
-			}
-			tx.Rollback()
-			committed = true
-			s.EnrichImportResult(db, stored, hostname, true)
-			return stored, nil
+		if err := tx.Where("actor = ? AND idem_key = ?", actor, idemKey).Limit(1).Find(&existing).Error; err != nil {
+			return nil, &ImportError{Code: "DB_ERROR", Message: "unable to check the import idempotency key"}, true
 		}
-		if !database.IsNotFound(err) {
-			return nil, &ImportError{Code: "DB_ERROR", Message: err.Error()}
+		if existing.Id == 0 {
+			return nil, nil, false
 		}
+		stored, replayErr := decodeImportReplay(&existing, hash)
+		if replayErr != nil {
+			return nil, replayErr, true
+		}
+		rollbackErr := importReplayRollback(tx)
+		finalized = true
+		if rollbackErr != nil {
+			return nil, &ImportError{Code: "DB_ERROR", Message: "unable to finish the import replay transaction"}, true
+		}
+		s.EnrichImportResult(db, stored, hostname, true)
+		return stored, nil, true
+	}
+	if stored, replayErr, done := loadReplay(); done {
+		return stored, replayErr
 	}
 
 	if importBeforeNameLockHook != nil {
 		importBeforeNameLockHook()
 	}
 	if err := LockClientName(tx, ""); err != nil {
-		return nil, &ImportError{Code: "DB_ERROR", Message: err.Error()}
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to coordinate import names"}
 	}
 	// Re-check after taking the name lock: a concurrent same-key retry may have
 	// committed while this transaction waited, and must replay instead of
 	// failing as a duplicate name.
-	if idemKey != "" {
-		var existing model.ImportBatch
-		err := tx.Where("actor = ? AND idem_key = ?", actor, idemKey).First(&existing).Error
-		if err == nil {
-			stored, replayErr := decodeImportReplay(&existing, hash)
-			if replayErr != nil {
-				return nil, replayErr
-			}
-			tx.Rollback()
-			committed = true
-			s.EnrichImportResult(db, stored, hostname, true)
-			return stored, nil
-		}
-		if !database.IsNotFound(err) {
-			return nil, &ImportError{Code: "DB_ERROR", Message: err.Error()}
-		}
+	if stored, replayErr, done := loadReplay(); done {
+		return stored, replayErr
 	}
 	prepared := s.prepare(tx, req)
 	if len(prepared.issues) > 0 {
@@ -434,7 +455,7 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 	// the stored result, so a replay or panel restart finds the same links.
 	group, members, err := CreateImportSubscriptions(tx, subscriptionAEAD, batchID, res.Group, savedClients)
 	if err != nil {
-		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to create subscription identities: " + err.Error()}
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to create subscription identities"}
 	}
 	res.GroupSubscription.SubscriptionID = group.SubID
 	for i := range res.Items {
@@ -444,29 +465,43 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		}
 	}
 
-	// Stored before commit, together with the data, so a retry after a lost
-	// response can find the exact batch that was created.
-	storedKey := idemKey
-	if storedKey == "" {
-		storedKey = "_" + batchID
+	// A real import creates managed bindings and route-shaping data. It must
+	// run only with a stable stopped core; TryLock never waits for lifecycle or
+	// coreCommitMu, and the guard is held through commit/rollback and released
+	// before LastUpdate/Publish/Enrich.
+	guard, guardErr := tryAcquireCoreRouteWriteGuard()
+	if guardErr != nil {
+		if guard != nil {
+			guard.release()
+		}
+		return nil, &ImportError{Code: "DEPENDENCY_UNAVAILABLE", Message: guardErr.Error()}
 	}
-	// The core-visible effect is registered in the same transaction as the
-	// clients, outbounds, base config, audit row and batch row. The version is
-	// stored in the batch result so a crash after commit can resume it without
-	// re-creating the batch.
-	coreReq := CoreApplyRequest{ReloadConfig: true, IdentityChanged: true, SyncLimits: true}
-	coreHandle, err := RegisterCoreApplyTx(tx, coreReq)
-	if err != nil {
-		return nil, &ImportError{Code: "CONFIG_INVALID", Message: "the resulting configuration could not be registered for core apply"}
+	routeGuard = guard
+
+	// Lock the core apply version in this transaction, reject overflow, and
+	// write the batch/audit rows with the predicted positive version before the
+	// final RegisterCoreApplyTx call.
+	state, stateErr := loadCoreApplyStateTx(tx, true)
+	if stateErr != nil {
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to lock the core apply version"}
 	}
-	res.Core = ImportCoreStatus{Status: "pending", ApplyVersion: coreHandle.Version}
+	if state.Version == ^uint64(0) {
+		return nil, &ImportError{Code: "DB_ERROR", Message: "core apply version overflow; the import was not committed"}
+	}
+	expectedVersion := state.Version
+	predictedVersion := expectedVersion + 1
+	res.Core = ImportCoreStatus{Status: "pending", ApplyVersion: predictedVersion}
 	resultJSON, err := json.Marshal(res)
 	if err != nil {
-		return nil, &ImportError{Code: "INTERNAL", Message: err.Error()}
+		return nil, &ImportError{Code: "INTERNAL", Message: "unable to encode the import result"}
 	}
 	requestJSON, err := redactedImportRequest(req, prepared)
 	if err != nil {
-		return nil, &ImportError{Code: "INTERNAL", Message: err.Error()}
+		return nil, &ImportError{Code: "INTERNAL", Message: "unable to encode the import request"}
+	}
+	storedKey := idemKey
+	if storedKey == "" {
+		storedKey = "_" + batchID
 	}
 	batch := &model.ImportBatch{
 		BatchId:     batchID,
@@ -499,7 +534,20 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		Action:   "import",
 		Obj:      summaryJSON,
 	}).Error; err != nil {
-		return nil, &ImportError{Code: "DB_ERROR", Message: err.Error()}
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to save the import audit record"}
+	}
+
+	coreHandle, err := RegisterCoreApplyTx(tx, CoreApplyRequest{
+		ReloadConfig:    true,
+		IdentityChanged: true,
+		SyncLimits:      true,
+		ExpectedVersion: &expectedVersion,
+	})
+	if err != nil {
+		return nil, importRegisterFailure(err)
+	}
+	if coreHandle.Version != predictedVersion || coreHandle.Noop {
+		return nil, &ImportError{Code: "DB_ERROR", Message: "core apply registration did not match the predicted version; the import was not committed"}
 	}
 
 	if coreApplyCommitHook != nil {
@@ -507,18 +555,197 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 			return nil, &ImportError{Code: "DB_ERROR", Message: coreApplyErrorSummary(hookErr)}
 		}
 	}
-	if err := tx.Commit().Error; err != nil {
-		return nil, &ImportError{Code: "DB_ERROR", Message: "database commit failed"}
+	commitErr := importCommit(tx)
+	if commitErr != nil {
+		rollbackErr := tx.Rollback().Error
+		finalized = true
+		if rollbackErr == nil {
+			routeGuard.release()
+			routeGuard = nil
+			return nil, &ImportError{Code: "DB_ERROR", Message: "database commit failed"}
+		}
+		// Rollback could not prove the transaction absent. Only strict
+		// persisted evidence (batch id + actor + key + request hash + version)
+		// can confirm the commit; otherwise report COMMIT_UNCERTAIN without
+		// publishing, recreating, or overwriting anything.
+		proofBatch, proofRes, proofOK := proveImportCommit(db, batchID, actor, storedKey, hash, predictedVersion)
+		if routeGuard != nil {
+			routeGuard.release()
+			routeGuard = nil
+		}
+		if !proofOK {
+			return nil, &ImportError{Code: "COMMIT_UNCERTAIN", Message: "the commit result could not be confirmed; inspect the stored data before retrying and do not repeat this import blindly"}
+		}
+		if proofBatch != nil && proofBatch.Status == "applied" && proofRes != nil {
+			atomic.StoreInt64(&LastUpdate, nowUnix())
+			proofRes.Replayed = false
+			s.EnrichImportResult(db, proofRes, hostname, true)
+			return proofRes, nil
+		}
+		if proofBatch != nil && proofBatch.Status == "apply_failed" && proofRes != nil {
+			atomic.StoreInt64(&LastUpdate, nowUnix())
+			proofRes.Replayed = false
+			core := proofRes.Core
+			return nil, &ImportError{
+				Code:    "CORE_APPLY_FAILED",
+				Message: "the batch is committed but the core rejected it; use reapplyImportBatch, do not create it again",
+				BatchID: proofBatch.BatchId,
+				Core:    &core,
+				Retry:   "POST apiv2/reapplyImportBatch {\"batchId\":\"" + proofBatch.BatchId + "\"}",
+			}
+		}
+	} else {
+		finalized = true
+		routeGuard.release()
+		routeGuard = nil
 	}
-	committed = true
 	atomic.StoreInt64(&LastUpdate, nowUnix())
 
 	// The data is durable from here on. A core failure is reported as a
 	// recoverable batch, never rolled back and never recreated.
-	applyErr := s.applyAndRecord(batch, res, coreHandle.Version)
+	applyErr := s.applyAndRecord(batch, res, predictedVersion)
 	if applyErr != nil {
 		return nil, applyErr
 	}
+	s.EnrichImportResult(db, res, hostname, true)
+	return res, nil
+}
+
+func importRegisterFailure(err error) *ImportError {
+	text := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(text, "version conflict"):
+		return &ImportError{Code: "DB_ERROR", Message: "core apply version conflict; the import was not committed"}
+	case strings.Contains(text, "configuration rejected") || strings.Contains(text, "invalid inbound") || strings.Contains(text, "invalid outbound") || strings.Contains(text, "invalid endpoint") || strings.Contains(text, "invalid service"):
+		return &ImportError{Code: "CONFIG_INVALID", Message: "the resulting configuration could not be registered for core apply"}
+	default:
+		return &ImportError{Code: "DB_ERROR", Message: "the import could not be registered for core apply"}
+	}
+}
+
+// proveImportCommit requires exact persisted evidence tying the random batch id
+// to the same actor, idempotency key, request hash and predicted version, plus
+// a core apply state row that has reached at least that version.
+func proveImportCommit(db *gorm.DB, batchID, actor, storedKey, hash string, version uint64) (*model.ImportBatch, *ImportResult, bool) {
+	if db == nil || batchID == "" || version == 0 {
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var batch model.ImportBatch
+	if err := db.WithContext(ctx).
+		Where("batch_id = ? AND actor = ? AND idem_key = ? AND request_hash = ?", batchID, actor, storedKey, hash).
+		Limit(1).Find(&batch).Error; err != nil || batch.Id == 0 {
+		return nil, nil, false
+	}
+	var stored ImportResult
+	if err := json.Unmarshal([]byte(batch.Result), &stored); err != nil {
+		return nil, nil, false
+	}
+	if stored.BatchID != batchID || stored.Core.ApplyVersion != version {
+		return nil, nil, false
+	}
+	state, err := loadCoreApplyStateTx(db.WithContext(ctx), false)
+	if err != nil || state.Version < version {
+		return nil, nil, false
+	}
+	return &batch, &stored, true
+}
+
+// validateImportStoredResultIdentity checks that the stored result belongs to
+// this batch row and that its count matches the actual item list.
+func validateImportStoredResultIdentity(batch *model.ImportBatch, res *ImportResult) *ImportError {
+	if batch == nil || res == nil || batch.BatchId == "" || res.BatchID != batch.BatchId {
+		return &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result does not match this batch", BatchID: batchIDOf(batch)}
+	}
+	if res.Group != batch.Group {
+		return &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result group does not match this batch", BatchID: batch.BatchId}
+	}
+	if batch.Count <= 0 || res.Count <= 0 || len(res.Items) == 0 || res.Count != batch.Count || res.Count != len(res.Items) {
+		return &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result count does not match the batch items", BatchID: batch.BatchId}
+	}
+	return nil
+}
+
+func batchIDOf(batch *model.ImportBatch) string {
+	if batch == nil {
+		return ""
+	}
+	return batch.BatchId
+}
+
+// loadImportBatchForReapply loads one batch row and validates its stored result
+// identity/evidence. Forbidden and corrupt rows are distinguished by error code.
+func loadImportBatchForReapply(db *gorm.DB, batchID, actor string) (*model.ImportBatch, *ImportResult, importBatchOutboundEvidence, *ImportError) {
+	var evidence importBatchOutboundEvidence
+	if db == nil {
+		return nil, nil, evidence, &ImportError{Code: "INTERNAL", Message: "database is not initialized", BatchID: batchID}
+	}
+	var batch model.ImportBatch
+	if err := db.Where("batch_id = ?", batchID).Limit(1).Find(&batch).Error; err != nil {
+		return nil, nil, evidence, &ImportError{Code: "DB_ERROR", Message: "unable to load the import batch", BatchID: batchID}
+	}
+	if batch.Id == 0 {
+		return nil, nil, evidence, &ImportError{Code: "BATCH_NOT_FOUND", Message: "no such import batch", BatchID: batchID}
+	}
+	if batch.Actor != actor {
+		return nil, nil, evidence, &ImportError{Code: "BATCH_FORBIDDEN", Message: "this batch belongs to another administrator", BatchID: batchID}
+	}
+	var res ImportResult
+	if err := json.Unmarshal([]byte(batch.Result), &res); err != nil {
+		return nil, nil, evidence, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result of this batch cannot be read", BatchID: batchID}
+	}
+	if ierr := validateImportStoredResultIdentity(&batch, &res); ierr != nil {
+		return nil, nil, evidence, ierr
+	}
+	evidence, err := parseImportBatchOutboundEvidence(&batch, len(res.Items))
+	if err != nil {
+		return nil, nil, evidence, &ImportError{Code: "BATCH_CORRUPT", Message: err.Error(), BatchID: batchID}
+	}
+	return &batch, &res, evidence, nil
+}
+
+func (s *ImportService) recordReapplyAndEnrich(db *gorm.DB, batch *model.ImportBatch, res *ImportResult, hostname string, core ImportCoreStatus) (*ImportResult, *ImportError) {
+	if ierr := s.recordImportCoreStatus(batch, res, core); ierr != nil {
+		return nil, ierr
+	}
+	res.Replayed = true
+	s.EnrichImportResult(db, res, hostname, true)
+	return res, nil
+}
+
+func (s *ImportService) reapplyAppliedBatchReadOnly(db *gorm.DB, batch *model.ImportBatch, res *ImportResult, evidence importBatchOutboundEvidence, hostname string) (*ImportResult, *ImportError) {
+	if err := s.verifyBatchData(res, evidence); err != nil {
+		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: err.Error(), BatchID: batch.BatchId}
+	}
+	version := res.Core.ApplyVersion
+	if version == 0 {
+		// Historical applied batches predate recorded core apply versions.
+		// Return them read-only only when their stored status is internally
+		// consistent; never invent a version or an effective timestamp.
+		if res.Core.Status != "applied" || (res.BatchStatus != "" && res.BatchStatus != "applied") {
+			return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "this legacy applied batch has inconsistent historical status", BatchID: batch.BatchId}
+		}
+		res.Core = ImportCoreStatus{Status: "applied", At: batch.AppliedAt, ApplyVersion: 0}
+		res.Replayed = true
+		s.EnrichImportResult(db, res, hostname, true)
+		return res, nil
+	}
+	state, err := loadCoreApplyStateTx(db, false)
+	if err != nil {
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to verify the stored import version", BatchID: batch.BatchId}
+	}
+	if state.Version < version {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored apply version of this batch is not present in the core apply state", BatchID: batch.BatchId}
+	}
+	if !coreApplyVersionConfirmedApplied(state, version) {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the applied batch status is not confirmed by the persisted core apply state", BatchID: batch.BatchId}
+	}
+	if res.Core.Status != "applied" || (res.BatchStatus != "" && res.BatchStatus != "applied") {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the applied batch status is inconsistent with its stored result", BatchID: batch.BatchId}
+	}
+	res.Core = ImportCoreStatus{Status: "applied", At: batch.AppliedAt, ApplyVersion: version}
+	res.Replayed = true
 	s.EnrichImportResult(db, res, hostname, true)
 	return res, nil
 }
@@ -530,68 +757,210 @@ func (s *ImportService) Reapply(batchID, actor, hostname string) (*ImportResult,
 		return nil, &ImportError{Code: "UNAUTHORIZED", Message: "a token or panel session is required"}
 	}
 	db := database.GetDB()
-	var batch model.ImportBatch
-	if err := db.Where("batch_id = ?", batchID).First(&batch).Error; err != nil {
-		if database.IsNotFound(err) {
-			return nil, &ImportError{Code: "BATCH_NOT_FOUND", Message: "no such import batch", BatchID: batchID}
-		}
-		return nil, &ImportError{Code: "DB_ERROR", Message: err.Error()}
+	if db == nil {
+		return nil, &ImportError{Code: "INTERNAL", Message: "database is not initialized", BatchID: batchID}
 	}
-	if batch.Actor != actor {
-		return nil, &ImportError{Code: "BATCH_FORBIDDEN", Message: "this batch belongs to another administrator", BatchID: batchID}
-	}
-	var res ImportResult
-	if err := json.Unmarshal([]byte(batch.Result), &res); err != nil {
-		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result of this batch cannot be read", BatchID: batchID}
-	}
-	if err := s.verifyBatchData(&res); err != nil {
-		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: err.Error(), BatchID: batchID}
+	batch, res, evidence, ierr := loadImportBatchForReapply(db, batchID, actor)
+	if ierr != nil {
+		return nil, ierr
 	}
 	if batch.Status == "applied" {
-		core := ImportCoreStatus{Status: "applied", At: batch.AppliedAt, ApplyVersion: res.Core.ApplyVersion}
-		if core.At == 0 {
-			core.At = nowUnix()
-		}
-		res.Core = core
-		res.Replayed = true
-		s.EnrichImportResult(db, &res, hostname, true)
-		return &res, nil
+		return s.reapplyAppliedBatchReadOnly(db, batch, res, evidence, hostname)
 	}
 	version := res.Core.ApplyVersion
-	if version > 0 && applyImportCore == nil {
-		result := CoreApplyResultOf(version)
-		switch result.State {
-		case "applied", "noop":
-			// The unified apply already succeeded; only the batch bookkeeping
-			// was interrupted. Do not execute the apply again.
-			core := ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version}
-			if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-				return nil, ierr
-			}
-		case "failed":
-			retried, retryErr := RetryCoreApply()
-			if retryErr != nil && retried.State != "failed" {
-				retried = CoreApplyResultOf(version)
-			}
-			if retried.Version != version {
-				retried = CoreApplyResultOf(version)
-			}
-			core := importCoreStatusFromResult(version, retried)
-			if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-				return nil, ierr
-			}
-		default:
-			core := applyUnifiedImportCore(version)
-			if ierr := s.recordImportCoreStatus(&batch, &res, core); ierr != nil {
-				return nil, ierr
-			}
+	if version == 0 {
+		if err := s.verifyBatchData(res, evidence); err != nil {
+			return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: err.Error(), BatchID: batchID}
 		}
-	} else if err := s.applyAndRecord(&batch, &res, version); err != nil {
-		return nil, err
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "this legacy batch has no recorded core apply version; verify the historical state manually and do not retry it blindly", BatchID: batchID}
 	}
-	res.Replayed = true
-	s.EnrichImportResult(db, &res, hostname, true)
-	return &res, nil
+	if err := s.verifyBatchData(res, evidence); err != nil {
+		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: err.Error(), BatchID: batchID}
+	}
+	if !evidence.hasOutboundIDs {
+		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: "this historical batch has no recorded outbound identity evidence; verify it manually before reapplying", BatchID: batchID}
+	}
+	if applyImportCore != nil {
+		if err := s.applyAndRecord(batch, res, version); err != nil {
+			return nil, err
+		}
+		res.Replayed = true
+		s.EnrichImportResult(db, res, hostname, true)
+		return res, nil
+	}
+	state, err := loadCoreApplyStateTx(db, false)
+	if err != nil {
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to verify the stored import version", BatchID: batchID}
+	}
+	if state.Version < version {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored apply version of this batch is not present in the core apply state", BatchID: batchID}
+	}
+	result := coreApplyResultFromState(state, version)
+	switch result.State {
+	case "applied", "noop":
+		if !coreApplyVersionConfirmedApplied(state, version) {
+			return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the core apply state did not confirm this version as applied", BatchID: batchID}
+		}
+		// Already satisfied by the persisted core apply state. Close the batch
+		// bookkeeping read-only even while the core is running; never publish.
+		core := ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version}
+		return s.recordReapplyAndEnrich(db, batch, res, hostname, core)
+	case "failed", "pending":
+		return s.reapplyThroughStoppedColdStart(batchID, actor, hostname)
+	case "superseded":
+		core := importCoreStatusFromResult(version, result)
+		if core.Status == "applied" && !coreApplyVersionConfirmedApplied(state, version) {
+			core = ImportCoreStatus{Status: "pending", Reason: "core apply is pending", ApplyVersion: version, At: nowUnix()}
+		}
+		return s.recordReapplyAndEnrich(db, batch, res, hostname, core)
+	default:
+		// The version is recorded in state but cannot be tied to a specific
+		// pending/failed task (for example an evicted superseded outcome). Do
+		// not infer failed from any higher version; keep it pending.
+		core := ImportCoreStatus{Status: "pending", Reason: "core apply is pending", ApplyVersion: version, At: nowUnix()}
+		return s.recordReapplyAndEnrich(db, batch, res, hostname, core)
+	}
+}
+
+// reapplyThroughStoppedColdStart recovers a pending/failed import by taking the
+// stable stopped-core route guard, revalidating ownership/version without an
+// outer transaction, and explicitly cold-starting the latest committed snapshot
+// through startCoreLocked. The guard is released before status recording or
+// response enriching; errors never enrich a response.
+func (s *ImportService) reapplyThroughStoppedColdStart(batchID, actor, hostname string) (*ImportResult, *ImportError) {
+	db := database.GetDB()
+	if db == nil {
+		return nil, &ImportError{Code: "INTERNAL", Message: "database is not initialized", BatchID: batchID}
+	}
+	guard, guardErr := tryAcquireCoreRouteWriteGuard()
+	if guardErr != nil {
+		if guard != nil {
+			guard.release()
+		}
+		return nil, &ImportError{Code: "DEPENDENCY_UNAVAILABLE", Message: guardErr.Error(), BatchID: batchID}
+	}
+	released := false
+	releaseGuard := func() {
+		if !released && guard != nil {
+			guard.release()
+			guard = nil
+		}
+		released = true
+	}
+	defer releaseGuard()
+
+	// Under the stable stopped guard and with no outer transaction, re-read
+	// the current batch and revalidate ownership and persisted version.
+	batch, res, evidence, ierr := loadImportBatchForReapply(db, batchID, actor)
+	if ierr != nil {
+		return nil, ierr
+	}
+	if batch.Status == "applied" {
+		releaseGuard()
+		return s.reapplyAppliedBatchReadOnly(db, batch, res, evidence, hostname)
+	}
+	if err := s.verifyBatchData(res, evidence); err != nil {
+		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: err.Error(), BatchID: batchID}
+	}
+	if !evidence.hasOutboundIDs {
+		return nil, &ImportError{Code: "BATCH_DATA_MISSING", Message: "this historical batch has no recorded outbound identity evidence; verify it manually before reapplying", BatchID: batchID}
+	}
+	version := res.Core.ApplyVersion
+	if version == 0 {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "this legacy batch has no recorded core apply version; verify the historical state manually and do not retry it blindly", BatchID: batchID}
+	}
+	state, err := loadCoreApplyStateTx(db, false)
+	if err != nil {
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to verify the stored import version", BatchID: batchID}
+	}
+	if state.Version < version {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored apply version of this batch is not present in the core apply state", BatchID: batchID}
+	}
+	complete := func(core ImportCoreStatus) (*ImportResult, *ImportError) {
+		releaseGuard()
+		return s.recordReapplyAndEnrich(db, batch, res, hostname, core)
+	}
+	if coreApplyVersionConfirmedApplied(state, version) {
+		return complete(ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version})
+	}
+	result := coreApplyResultFromState(state, version)
+	if result.State == "superseded" {
+		core := importCoreStatusFromResult(version, result)
+		if core.Status == "applied" && !coreApplyVersionConfirmedApplied(state, version) {
+			core = ImportCoreStatus{Status: "pending", Reason: "core apply is pending", ApplyVersion: version, At: nowUnix()}
+		}
+		return complete(core)
+	}
+	if result.State != "failed" && result.State != "pending" {
+		core := importCoreStatusFromResult(version, result)
+		if core.Status == "applied" {
+			core = ImportCoreStatus{Status: "pending", Reason: "core apply is pending", ApplyVersion: version, At: nowUnix()}
+		}
+		return complete(core)
+	}
+
+	if corePtr == nil {
+		return complete(ImportCoreStatus{Status: "skipped", Reason: "core is not initialized", ApplyVersion: version, At: nowUnix()})
+	}
+	maintenance, maintenanceErr := (&SettingService{}).GetMaintenance()
+	if maintenanceErr != nil {
+		releaseGuard()
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to read the core maintenance setting; the batch was not started", BatchID: batchID}
+	}
+	if maintenance {
+		return complete(ImportCoreStatus{Status: "skipped", Reason: "core is stopped for maintenance", ApplyVersion: version, At: nowUnix()})
+	}
+	if coreApplyPublishSkipped(CoreApplyHandle{Version: version}) {
+		return complete(ImportCoreStatus{Status: "pending", Reason: "core apply publish skipped", ApplyVersion: version, At: nowUnix()})
+	}
+	if coolingDown() {
+		return complete(ImportCoreStatus{Status: "skipped", Reason: "core start is cooling down", ApplyVersion: version, At: nowUnix()})
+	}
+
+	cfg := &ConfigService{}
+	startErr := cfg.startCoreLocked(false)
+	releaseGuard()
+	stateAfter, stateErr := loadCoreApplyStateTx(db, false)
+	if stateErr != nil {
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to verify the core apply state after start", BatchID: batchID}
+	}
+	resultAfter := coreApplyResultFromState(stateAfter, version)
+	confirmed := stateAfter.Version >= version && coreApplyVersionConfirmedApplied(stateAfter, version)
+	if startErr != nil {
+		if confirmed {
+			core := ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version}
+			if recErr := s.recordImportCoreStatus(batch, res, core); recErr != nil {
+				return nil, recErr
+			}
+			return nil, &ImportError{Code: "CORE_APPLY_FAILED", Message: "core start reported an error after applying this batch; verify the core state", BatchID: batchID, Core: &core}
+		}
+		core := importCoreStatusFromResult(version, resultAfter)
+		if core.Status == "applied" {
+			core = ImportCoreStatus{Status: "pending", Reason: "core start failed", ApplyVersion: version, At: nowUnix()}
+		}
+		if core.Status == "failed" {
+			if recErr := s.recordImportCoreStatus(batch, res, core); recErr != nil {
+				return nil, recErr
+			}
+			return nil, &ImportError{Code: "CORE_APPLY_FAILED", Message: "the core could not be started for this batch; the batch remains failed", BatchID: batchID, Core: &core}
+		}
+		core = ImportCoreStatus{Status: "pending", Reason: "core start failed", ApplyVersion: version, At: nowUnix()}
+		if recErr := s.recordImportCoreStatus(batch, res, core); recErr != nil {
+			return nil, recErr
+		}
+		return nil, &ImportError{Code: "CORE_APPLY_FAILED", Message: "the core could not be started for this batch; the batch remains pending", BatchID: batchID, Core: &core}
+	}
+	if !confirmed {
+		core := importCoreStatusFromResult(version, resultAfter)
+		if core.Status == "applied" {
+			core = ImportCoreStatus{Status: "pending", Reason: "core apply is not confirmed", ApplyVersion: version, At: nowUnix()}
+		}
+		if recErr := s.recordImportCoreStatus(batch, res, core); recErr != nil {
+			return nil, recErr
+		}
+		return nil, &ImportError{Code: "CORE_APPLY_FAILED", Message: "the core started but this batch version is not confirmed as applied", BatchID: batchID, Core: &core}
+	}
+	return complete(ImportCoreStatus{Status: "applied", At: nowUnix(), ApplyVersion: version})
 }
 
 // GetBatch lets a caller locate a committed batch before deciding to reapply.
@@ -605,7 +974,7 @@ func (s *ImportService) GetBatch(batchID, actor, hostname string) (*ImportBatchV
 		if database.IsNotFound(err) {
 			return nil, &ImportError{Code: "BATCH_NOT_FOUND", Message: "no such import batch", BatchID: batchID}
 		}
-		return nil, &ImportError{Code: "DB_ERROR", Message: err.Error()}
+		return nil, &ImportError{Code: "DB_ERROR", Message: "unable to load the import batch", BatchID: batchID}
 	}
 	if batch.Actor != actor {
 		return nil, &ImportError{Code: "BATCH_FORBIDDEN", Message: "this batch belongs to another administrator", BatchID: batchID}
@@ -619,15 +988,22 @@ func (s *ImportService) GetBatch(batchID, actor, hostname string) (*ImportBatchV
 		Error:     batch.Error,
 		CreatedAt: batch.CreatedAt,
 		AppliedAt: batch.AppliedAt,
-		Request:   json.RawMessage(batch.Request),
+		Request:   publicImportRequest(batch.Request),
 	}
 	var res ImportResult
-	if err := json.Unmarshal([]byte(batch.Result), &res); err == nil {
-		view.Core = res.Core
-		// Historical batch views carry subscription ids, never tokens/links.
-		s.EnrichImportResult(db, &res, hostname, false)
-		view.Result = &res
+	if err := json.Unmarshal([]byte(batch.Result), &res); err != nil {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: "the stored result of this batch cannot be read", BatchID: batchID}
 	}
+	if ierr := validateImportStoredResultIdentity(&batch, &res); ierr != nil {
+		return nil, ierr
+	}
+	if _, err := parseImportBatchOutboundEvidence(&batch, len(res.Items)); err != nil {
+		return nil, &ImportError{Code: "BATCH_CORRUPT", Message: err.Error(), BatchID: batchID}
+	}
+	view.Core = res.Core
+	// Historical batch views carry subscription ids, never tokens/links.
+	s.EnrichImportResult(db, &res, hostname, false)
+	view.Result = &res
 	return view, nil
 }
 
@@ -646,6 +1022,16 @@ func redactedImportRequest(req *ImportRequest, prepared *preparedBatch) (json.Ra
 	for _, node := range prepared.nodes {
 		nodes = append(nodes, nodeView{Index: node.index, Line: node.line, Protocol: node.protocol, Address: node.address})
 	}
+	outboundIDs := make([]uint, 0, len(prepared.outbounds))
+	if len(prepared.outbounds) != len(prepared.items) {
+		return nil, common.NewError("unable to encode the import request")
+	}
+	for _, outbound := range prepared.outbounds {
+		if outbound == nil || outbound.Id == 0 {
+			return nil, common.NewError("unable to encode the import request")
+		}
+		outboundIDs = append(outboundIDs, outbound.Id)
+	}
 	summary := map[string]any{
 		"prefix":          req.Prefix,
 		"startId":         prepared.meta.startID,
@@ -656,8 +1042,62 @@ func redactedImportRequest(req *ImportRequest, prepared *preparedBatch) (json.Ra
 		"count":           len(prepared.items),
 		"group":           prepared.meta.group,
 		"nodes":           nodes,
+		"outboundIds":     outboundIDs,
 	}
 	return json.MarshalIndent(summary, "", "  ")
+}
+
+// publicImportRequest removes internal stable outbound-id evidence from the
+// externally visible batch request summary without changing its shape.
+func publicImportRequest(request string) json.RawMessage {
+	if strings.TrimSpace(request) == "" {
+		return json.RawMessage(request)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(request), &obj); err != nil {
+		return json.RawMessage(request)
+	}
+	if _, ok := obj["outboundIds"]; !ok {
+		return json.RawMessage(request)
+	}
+	delete(obj, "outboundIds")
+	encoded, err := json.MarshalIndent(obj, "", "  ")
+	if err != nil {
+		return json.RawMessage(request)
+	}
+	return encoded
+}
+
+type importBatchOutboundEvidence struct {
+	hasOutboundIDs bool
+	outboundIDs    []uint
+}
+
+func parseImportBatchOutboundEvidence(batch *model.ImportBatch, itemCount int) (importBatchOutboundEvidence, error) {
+	var evidence importBatchOutboundEvidence
+	if batch == nil || strings.TrimSpace(batch.Request) == "" {
+		return evidence, nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(batch.Request), &obj); err != nil {
+		return evidence, common.NewError("the stored request of this batch cannot be read")
+	}
+	raw, ok := obj["outboundIds"]
+	if !ok {
+		return evidence, nil
+	}
+	var ids []uint
+	if err := json.Unmarshal(raw, &ids); err != nil || len(ids) == 0 || len(ids) != itemCount {
+		return evidence, common.NewError("the stored outbound identity evidence of this batch is invalid")
+	}
+	for _, id := range ids {
+		if id == 0 {
+			return evidence, common.NewError("the stored outbound identity evidence of this batch is invalid")
+		}
+	}
+	evidence.hasOutboundIDs = true
+	evidence.outboundIDs = ids
+	return evidence, nil
 }
 
 func importRequestHash(req *ImportRequest) (string, error) {
@@ -839,11 +1279,11 @@ func (s *ImportService) prepare(db *gorm.DB, req *ImportRequest) *preparedBatch 
 		}
 		existingNames, err := existingValues(db, "clients", "name", names)
 		if err != nil {
-			issues = append(issues, issue("DB_ERROR", "nodes", err.Error(), -1, 0, ""))
+			issues = append(issues, issue("DB_ERROR", "nodes", "unable to check existing client names", -1, 0, ""))
 		}
 		existingTags, err := existingValues(db, "outbounds", "tag", tags)
 		if err != nil {
-			issues = append(issues, issue("DB_ERROR", "nodes", err.Error(), -1, 0, ""))
+			issues = append(issues, issue("DB_ERROR", "nodes", "unable to check existing outbound tags", -1, 0, ""))
 		}
 		for i := range parsed {
 			if existingNames[names[i]] {
@@ -914,7 +1354,15 @@ func (s *ImportService) prepare(db *gorm.DB, req *ImportRequest) *preparedBatch 
 	if len(prepared.issues) == 0 {
 		// Managed auth_user routes are generated from client_egress_bindings
 		// at config-build time; the stored base config stays manual-only.
-		prepared.baseConfig = json.RawMessage(readImportBaseConfig(db))
+		base, rowID, original, found, err := readImportBaseConfigSnapshot(db)
+		if err != nil {
+			prepared.issues = append(prepared.issues, issue("INTERNAL", "config", "unable to read the stored base config", -1, 0, ""))
+		} else {
+			prepared.baseConfig = json.RawMessage(base)
+			prepared.baseConfigRowID = rowID
+			prepared.baseConfigOriginal = original
+			prepared.baseConfigRowFound = found
+		}
 	}
 	return prepared
 }
@@ -942,7 +1390,7 @@ func validateImportInbounds(db *gorm.DB, ids []uint) ([]uint, []string, []Import
 
 	var rows []model.Inbound
 	if err := db.Model(model.Inbound{}).Where("id IN ?", unique).Find(&rows).Error; err != nil {
-		issues = append(issues, issue("DB_ERROR", "inboundIds", err.Error(), -1, 0, ""))
+		issues = append(issues, issue("DB_ERROR", "inboundIds", "unable to load selected inbounds", -1, 0, ""))
 		return nil, nil, issues
 	}
 	byID := make(map[uint]*model.Inbound, len(rows))
@@ -1538,6 +1986,22 @@ func readImportBaseConfig(db *gorm.DB) string {
 	return defaultConfig
 }
 
+func readImportBaseConfigSnapshot(db *gorm.DB) (string, uint, string, bool, error) {
+	var row model.Setting
+	if db != nil {
+		if err := db.Where("key = ?", "config").Limit(1).Find(&row).Error; err != nil {
+			return "", 0, "", false, err
+		}
+	}
+	if row.Id != 0 {
+		if strings.TrimSpace(row.Value) != "" {
+			return row.Value, row.Id, row.Value, true, nil
+		}
+		return defaultConfig, row.Id, row.Value, true, nil
+	}
+	return defaultConfig, 0, "", false, nil
+}
+
 // addImportRouteRules inserts one auth_user route per client after any leading
 // sniff/hijack-dns rules. Existing rules keep their order and purpose; the new
 // rules simply get the first chance to match a client they own.
@@ -1600,17 +2064,55 @@ func addImportRouteRules(db *gorm.DB, tags, names []string) (json.RawMessage, er
 	return json.Marshal(singbox)
 }
 
-func saveImportBaseConfig(tx *gorm.DB, config json.RawMessage) error {
-	encoded, err := json.MarshalIndent(config, "", "  ")
+func saveImportBaseConfig(tx *gorm.DB, prepared *preparedBatch) error {
+	var current model.Setting
+	if err := tx.Where("key = ?", "config").Limit(1).Find(&current).Error; err != nil {
+		return common.NewError("unable to read the stored base config")
+	}
+	encoded := func() (string, error) {
+		raw, err := json.MarshalIndent(prepared.baseConfig, "", "  ")
+		if err != nil {
+			return "", err
+		}
+		return string(raw), nil
+	}
+	if prepared.baseConfigRowFound {
+		if current.Id != prepared.baseConfigRowID || current.Value != prepared.baseConfigOriginal {
+			return common.NewError("stored base config changed during import")
+		}
+		// An unchanged row needs no write at all; preserving the original row
+		// also avoids reformatting/overwriting a concurrent config update.
+		if prepared.baseConfigOriginal == string(prepared.baseConfig) {
+			return nil
+		}
+		value, err := encoded()
+		if err != nil {
+			return common.NewError("unable to encode the stored base config")
+		}
+		res := tx.Model(model.Setting{}).
+			Where("id = ? AND key = ? AND value = ?", prepared.baseConfigRowID, "config", prepared.baseConfigOriginal).
+			Update("value", value)
+		if res.Error != nil {
+			return common.NewError("unable to save the stored base config")
+		}
+		if res.RowsAffected != 1 {
+			return common.NewError("stored base config changed during import")
+		}
+		return nil
+	}
+	if current.Id != 0 {
+		return common.NewError("stored base config changed during import")
+	}
+	value, err := encoded()
 	if err != nil {
-		return err
+		return common.NewError("unable to encode the stored base config")
 	}
-	res := tx.Model(model.Setting{}).Where("key = ?", "config").Update("value", string(encoded))
-	if res.Error != nil {
-		return res.Error
+	if err := tx.Create(&model.Setting{Key: "config", Value: value}).Error; err != nil {
+		return common.NewError("unable to save the stored base config")
 	}
-	if res.RowsAffected == 0 {
-		return tx.Create(&model.Setting{Key: "config", Value: string(encoded)}).Error
+	var count int64
+	if err := tx.Model(&model.Setting{}).Where("key = ?", "config").Count(&count).Error; err != nil || count != 1 {
+		return common.NewError("stored base config changed during import")
 	}
 	return nil
 }
@@ -1618,6 +2120,13 @@ func saveImportBaseConfig(tx *gorm.DB, config json.RawMessage) error {
 // prospectiveConfig assembles exactly what the running core would read: the
 // stored base config, the current rows, plus (for a dry run) outbounds that are
 // not in the table yet. The result is decoded by sing-box itself.
+func importProspectiveConfigError(err error) string {
+	if err != nil && strings.Contains(err.Error(), "route.final is unset") {
+		return err.Error()
+	}
+	return "the resulting configuration is invalid"
+}
+
 func prospectiveConfig(db *gorm.DB, baseConfig json.RawMessage, extraOutbounds []*model.Outbound) ([]byte, error) {
 	var singbox SingBoxConfig
 	base := []byte(baseConfig)
@@ -1670,6 +2179,75 @@ func prospectiveConfig(db *gorm.DB, baseConfig json.RawMessage, extraOutbounds [
 	return json.MarshalIndent(singbox, "", "  ")
 }
 
+// saveImportedOutbounds inserts all imported outbounds in bounded batches
+// inside the caller transaction, then validates the returned row count and
+// stable row ids by exact-tag readback. Readback is authoritative so ordering
+// or consecutive-id assumptions are never used to bind clients or evidence.
+func saveImportedOutbounds(tx *gorm.DB, outbounds []*model.Outbound) error {
+	if len(outbounds) == 0 {
+		return nil
+	}
+	tags := make([]string, len(outbounds))
+	tagIndex := make(map[string]int, len(outbounds))
+	for i, outbound := range outbounds {
+		if outbound == nil || outbound.Tag == "" || outbound.Id != 0 {
+			return common.NewError("unable to save imported outbounds")
+		}
+		if _, duplicate := tagIndex[outbound.Tag]; duplicate {
+			return common.NewError("unable to save imported outbounds")
+		}
+		tags[i] = outbound.Tag
+		tagIndex[outbound.Tag] = i
+	}
+	result := tx.CreateInBatches(outbounds, copyDataBatch)
+	if result.Error != nil || result.RowsAffected != int64(len(outbounds)) {
+		return common.NewError("unable to save imported outbounds")
+	}
+	idsByTag := make(map[string]uint, len(outbounds))
+	for start := 0; start < len(tags); start += copyDataBatch {
+		end := start + copyDataBatch
+		if end > len(tags) {
+			end = len(tags)
+		}
+		chunkTags := tags[start:end]
+		var rows []struct {
+			Id  uint
+			Tag string
+		}
+		if err := tx.Model(&model.Outbound{}).Select("id, tag").Where("tag IN ?", chunkTags).Find(&rows).Error; err != nil {
+			return common.NewError("unable to verify imported outbounds")
+		}
+		if len(rows) != len(chunkTags) {
+			return common.NewError("unable to verify imported outbounds")
+		}
+		for _, row := range rows {
+			if row.Id == 0 || row.Tag == "" {
+				return common.NewError("unable to verify imported outbounds")
+			}
+			if _, expected := tagIndex[row.Tag]; !expected {
+				return common.NewError("unable to verify imported outbounds")
+			}
+			if _, duplicate := idsByTag[row.Tag]; duplicate {
+				return common.NewError("unable to verify imported outbounds")
+			}
+			idsByTag[row.Tag] = row.Id
+		}
+	}
+	if len(idsByTag) != len(outbounds) {
+		return common.NewError("unable to verify imported outbounds")
+	}
+	seenIDs := make(map[uint]bool, len(outbounds))
+	for _, outbound := range outbounds {
+		id, ok := idsByTag[outbound.Tag]
+		if !ok || id == 0 || seenIDs[id] {
+			return common.NewError("unable to verify imported outbounds")
+		}
+		seenIDs[id] = true
+		outbound.Id = id
+	}
+	return nil
+}
+
 func (s *ImportService) writeBatch(tx *gorm.DB, prepared *preparedBatch, hostname string) ([]*model.Client, error) {
 	names := make([]string, len(prepared.clients))
 	for i, client := range prepared.clients {
@@ -1682,26 +2260,31 @@ func (s *ImportService) writeBatch(tx *gorm.DB, prepared *preparedBatch, hostnam
 	// Reuse the single-client batch path: it validates names, preserves
 	// non-local links, generates the local links and stamps createdAt.
 	if _, err := (&ClientService{}).saveClientAddBulk(tx, clientsJSON, hostname, false); err != nil {
-		return nil, err
+		return nil, common.NewError("unable to save imported clients")
 	}
 	saved, err := clientsByNames(tx, names)
 	if err != nil {
-		return nil, err
+		return nil, common.NewError("unable to load imported clients")
 	}
-	for _, outbound := range prepared.outbounds {
-		if err := tx.Create(outbound).Error; err != nil {
-			return nil, common.NewError("unable to save outbound ", outbound.Tag, ": ", err)
-		}
+	if err := saveImportedOutbounds(tx, prepared.outbounds); err != nil {
+		return nil, err
 	}
 	if err := CreateImportBindings(tx, saved, prepared.outbounds); err != nil {
-		return nil, err
+		var firstDefaultConflict *routeFirstDefaultConflict
+		if errors.As(err, &firstDefaultConflict) {
+			return nil, common.NewError("route.final is unset and the first outbound would be exclusively bound; set route.final before saving")
+		}
+		if strings.Contains(err.Error(), "already exclusively bound") {
+			return nil, common.NewError("unable to create imported bindings: an outbound is already exclusively bound")
+		}
+		return nil, common.NewError("unable to create imported bindings")
 	}
-	if err := saveImportBaseConfig(tx, prepared.baseConfig); err != nil {
+	if err := saveImportBaseConfig(tx, prepared); err != nil {
 		return nil, err
 	}
 	config, err := prospectiveConfig(tx, nil, nil)
 	if err != nil {
-		return nil, err
+		return nil, common.NewError(importProspectiveConfigError(err))
 	}
 	if err := validationCore().ValidateConfig(config); err != nil {
 		return nil, common.NewError("the resulting configuration is invalid")
@@ -1734,6 +2317,13 @@ func importCoreStatusFromResult(version uint64, result CoreApplyResult) ImportCo
 	case "pending":
 		status.Status = "pending"
 		status.Reason = "core apply is pending"
+	case "superseded":
+		if result.AppliedVersion >= version {
+			status.Status = "applied"
+		} else {
+			status.Status = "pending"
+			status.Reason = "core apply is pending"
+		}
 	default:
 		status.Status = "failed"
 		status.Error = "core apply result unavailable"
@@ -1762,47 +2352,218 @@ func applyUnifiedImportCore(version uint64) ImportCoreStatus {
 	return importCoreStatusFromResult(version, PublishCoreApply(handle))
 }
 
+func importBatchStatusUnsaved(batch *model.ImportBatch) *ImportError {
+	batchID := ""
+	if batch != nil {
+		batchID = batch.BatchId
+	}
+	return &ImportError{
+		Code:    "BATCH_STATUS_UNSAVED",
+		Message: "the batch was committed but its core status could not be stored; retry reapplyImportBatch",
+		BatchID: batchID,
+		Retry:   "POST apiv2/reapplyImportBatch {\"batchId\":\"" + batchID + "\"}",
+	}
+}
+
+func importBatchCoreFailedError(core ImportCoreStatus, batchID string) *ImportError {
+	return &ImportError{
+		Code:    "CORE_APPLY_FAILED",
+		Message: "the batch is committed but the core rejected it; use reapplyImportBatch, do not create it again",
+		BatchID: batchID,
+		Core:    &core,
+		Retry:   "POST apiv2/reapplyImportBatch {\"batchId\":\"" + batchID + "\"}",
+	}
+}
+
+func storedImportResultWithoutLinks(res *ImportResult) ImportResult {
+	persisted := *res
+	persisted.GroupSubscription = res.GroupSubscription
+	persisted.GroupSubscription.Link = ""
+	persisted.Items = append([]ImportItem(nil), res.Items...)
+	for i := range persisted.Items {
+		persisted.Items[i].SubscriptionLink = ""
+	}
+	return persisted
+}
+
+func sameImportBatchIdentity(a, b *model.ImportBatch) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Id != 0 && a.Id == b.Id &&
+		a.BatchId != "" && a.BatchId == b.BatchId &&
+		a.Actor == b.Actor &&
+		a.IdemKey == b.IdemKey &&
+		a.RequestHash == b.RequestHash &&
+		a.Request == b.Request &&
+		a.Count == b.Count &&
+		a.Group == b.Group &&
+		a.CreatedAt == b.CreatedAt
+}
+
+func sameImportResultBaseline(a, b *ImportResult) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.BatchID != b.BatchID || a.Prefix != b.Prefix || a.Group != b.Group || a.Count != b.Count ||
+		a.StartID != b.StartID || a.EndID != b.EndID || a.IDWidth != b.IDWidth ||
+		a.DryRun != b.DryRun || a.Valid != b.Valid {
+		return false
+	}
+	if len(a.InboundIDs) != len(b.InboundIDs) || len(a.InboundTags) != len(b.InboundTags) || len(a.Items) != len(b.Items) {
+		return false
+	}
+	for i := range a.InboundIDs {
+		if a.InboundIDs[i] != b.InboundIDs[i] {
+			return false
+		}
+	}
+	for i := range a.InboundTags {
+		if a.InboundTags[i] != b.InboundTags[i] {
+			return false
+		}
+	}
+	if a.GroupSubscription.SubscriptionID != b.GroupSubscription.SubscriptionID ||
+		a.GroupSubscription.Name != b.GroupSubscription.Name ||
+		a.GroupSubscription.Revoked != b.GroupSubscription.Revoked {
+		return false
+	}
+	for i := range a.Items {
+		ai, bi := a.Items[i], b.Items[i]
+		if ai.Index != bi.Index || ai.Line != bi.Line || ai.ClientID != bi.ClientID ||
+			ai.ClientName != bi.ClientName || ai.OutboundTag != bi.OutboundTag ||
+			ai.Protocol != bi.Protocol || ai.Address != bi.Address ||
+			ai.SubscriptionID != bi.SubscriptionID || ai.SubscriptionRevoked != bi.SubscriptionRevoked {
+			return false
+		}
+	}
+	return true
+}
+
+// confirmImportStatusRace performs a read-only re-read after a conditional
+// status update affected zero rows. It accepts a raced applied row only when the
+// row/batch/request identity, stored result, target version and persisted core
+// apply confirmation all agree; otherwise it reports BATCH_STATUS_UNSAVED
+// without writing or looping. Non-downgrade for confirmed late writes is kept.
+func (s *ImportService) confirmImportStatusRace(batch *model.ImportBatch, res *ImportResult, targetStatus, targetEncoded, targetError string, coreStatus ImportCoreStatus) *ImportError {
+	db := database.GetDB()
+	if db == nil || batch == nil || res == nil {
+		return importBatchStatusUnsaved(batch)
+	}
+	var current model.ImportBatch
+	if err := db.Where("batch_id = ? AND actor = ?", batch.BatchId, batch.Actor).Limit(1).Find(&current).Error; err != nil || current.Id == 0 {
+		return importBatchStatusUnsaved(batch)
+	}
+	if !sameImportBatchIdentity(batch, &current) {
+		return importBatchStatusUnsaved(batch)
+	}
+	if current.Status == "applied" {
+		var currentRes ImportResult
+		if err := json.Unmarshal([]byte(current.Result), &currentRes); err != nil {
+			return importBatchStatusUnsaved(batch)
+		}
+		version := currentRes.Core.ApplyVersion
+		if version == 0 || coreStatus.ApplyVersion == 0 || version != coreStatus.ApplyVersion {
+			return importBatchStatusUnsaved(batch)
+		}
+		if currentRes.Core.Status != "applied" || currentRes.BatchStatus != "applied" || currentRes.Core.Error != "" || currentRes.Core.Reason != "" {
+			return importBatchStatusUnsaved(batch)
+		}
+		if ierr := validateImportStoredResultIdentity(&current, &currentRes); ierr != nil {
+			return importBatchStatusUnsaved(batch)
+		}
+		if _, err := parseImportBatchOutboundEvidence(&current, len(currentRes.Items)); err != nil {
+			return importBatchStatusUnsaved(batch)
+		}
+		if !sameImportResultBaseline(res, &currentRes) {
+			return importBatchStatusUnsaved(batch)
+		}
+		state, err := loadCoreApplyStateTx(db, false)
+		if err != nil || state.Version < version || !coreApplyVersionConfirmedApplied(state, version) {
+			return importBatchStatusUnsaved(batch)
+		}
+		res.Core = currentRes.Core
+		res.BatchStatus = "applied"
+		batch.Status = current.Status
+		batch.Error = current.Error
+		batch.AppliedAt = current.AppliedAt
+		batch.Result = current.Result
+		return nil
+	}
+	if current.Status == targetStatus && current.Error == targetError && current.Result == targetEncoded {
+		res.Core = coreStatus
+		res.BatchStatus = targetStatus
+		batch.Status = current.Status
+		batch.Error = current.Error
+		batch.AppliedAt = current.AppliedAt
+		batch.Result = current.Result
+		if targetStatus == "apply_failed" {
+			return importBatchCoreFailedError(coreStatus, batch.BatchId)
+		}
+		return nil
+	}
+	return importBatchStatusUnsaved(batch)
+}
+
 func (s *ImportService) recordImportCoreStatus(batch *model.ImportBatch, res *ImportResult, coreStatus ImportCoreStatus) *ImportError {
+	if batch == nil || res == nil {
+		return &ImportError{Code: "INTERNAL", Message: "unable to encode batch result"}
+	}
 	res.Core = coreStatus
 	status := "committed"
 	errorText := ""
-	appliedAt := int64(0)
 	switch coreStatus.Status {
 	case "applied":
 		status = "applied"
-		appliedAt = coreStatus.At
 	case "failed":
 		status = "apply_failed"
 		errorText = coreStatus.Error
 	}
 	res.BatchStatus = status
-	encoded, err := json.Marshal(res)
+	persisted := storedImportResultWithoutLinks(res)
+	encodedBytes, err := json.Marshal(persisted)
 	if err != nil {
 		return &ImportError{Code: "INTERNAL", Message: "unable to encode batch result", BatchID: batch.BatchId}
 	}
-	if err := database.GetDB().Model(&model.ImportBatch{}).Where("batch_id = ?", batch.BatchId).Updates(map[string]any{
-		"status":     status,
-		"error":      errorText,
-		"result":     string(encoded),
-		"applied_at": appliedAt,
-	}).Error; err != nil {
-		// The data is committed; only the bookkeeping failed. Say so rather
-		// than tell the caller the creation failed.
-		return &ImportError{Code: "BATCH_STATUS_UNSAVED", Message: "the batch was committed but its core status could not be stored; retry reapplyImportBatch", BatchID: batch.BatchId, Retry: "POST apiv2/reapplyImportBatch {\"batchId\":\"" + batch.BatchId + "\"}"}
+	encoded := string(encodedBytes)
+	db := database.GetDB()
+	if db == nil {
+		return importBatchStatusUnsaved(batch)
+	}
+	// A stale snapshot that already claims applied must never rewrite history;
+	// confirm the persisted row read-only or report unsaved.
+	if batch.Status == "applied" {
+		return s.confirmImportStatusRace(batch, res, status, encoded, errorText, coreStatus)
+	}
+	updates := map[string]any{
+		"status": status,
+		"error":  errorText,
+		"result": encoded,
+	}
+	appliedAt := batch.AppliedAt
+	if status == "applied" {
+		if appliedAt == 0 {
+			appliedAt = coreStatus.At
+		}
+		updates["applied_at"] = appliedAt
+	}
+	result := db.Model(&model.ImportBatch{}).
+		Where("batch_id = ? AND actor = ? AND status = ? AND result = ?", batch.BatchId, batch.Actor, batch.Status, batch.Result).
+		Updates(updates)
+	if result.Error != nil {
+		return importBatchStatusUnsaved(batch)
+	}
+	if result.RowsAffected != 1 {
+		return s.confirmImportStatusRace(batch, res, status, encoded, errorText, coreStatus)
 	}
 	batch.Status = status
 	batch.Error = errorText
-	batch.AppliedAt = appliedAt
-	batch.Result = string(encoded)
+	if status == "applied" {
+		batch.AppliedAt = appliedAt
+	}
+	batch.Result = encoded
 	if status == "apply_failed" {
-		core := coreStatus
-		return &ImportError{
-			Code:    "CORE_APPLY_FAILED",
-			Message: "the batch is committed but the core rejected it; use reapplyImportBatch, do not create it again",
-			BatchID: batch.BatchId,
-			Core:    &core,
-			Retry:   "POST apiv2/reapplyImportBatch {\"batchId\":\"" + batch.BatchId + "\"}",
-		}
+		return importBatchCoreFailedError(coreStatus, batch.BatchId)
 	}
 	return nil
 }
@@ -1829,56 +2590,75 @@ func applyImportCoreStatus() ImportCoreStatus {
 	return ImportCoreStatus{Status: "applied", At: nowUnix()}
 }
 
-// verifyBatchData checks that reapply would apply the batch that is actually
-// on disk, not recreate it. Missing rows are an error; an empty batch is not.
-func (s *ImportService) verifyBatchData(res *ImportResult) error {
+// verifyBatchData checks the current stable client/binding/outbound ownership
+// for the stored batch in one chunked JOIN per block of client ids. Historical
+// batches without stored outbound-id evidence are still checked for tag
+// ownership, but callers must require evidence before any side-effecting apply.
+func (s *ImportService) verifyBatchData(res *ImportResult, evidence importBatchOutboundEvidence) error {
 	if len(res.Items) == 0 {
 		return nil
 	}
 	db := database.GetDB()
-	names := itemNames(res.Items)
-	saved, err := clientsByNames(db, names)
-	if err != nil {
-		return common.NewError("the clients of this batch are missing: ", err)
+	if db == nil {
+		return common.NewError("database is not initialized")
 	}
-	if len(saved) != len(names) {
-		return common.NewErrorf("the batch expected %d clients, found %d", len(names), len(saved))
-	}
-	tags := itemTags(res.Items)
-	found, err := existingValues(db, "outbounds", "tag", tags)
-	if err != nil {
-		return err
-	}
-	for _, tag := range tags {
-		if !found[tag] {
-			return common.NewError("the outbound of this batch is missing: ", tag)
-		}
-	}
+	byID := make(map[uint]ImportItem, len(res.Items))
+	seenTags := make(map[string]bool, len(res.Items))
 	ids := make([]uint, 0, len(res.Items))
 	for _, item := range res.Items {
 		if item.ClientID == 0 {
 			return common.NewError("the client id of this batch is missing: ", item.ClientName)
 		}
+		if _, duplicate := byID[item.ClientID]; duplicate {
+			return common.NewErrorf("the client id of this batch is repeated: %d", item.ClientID)
+		}
+		if item.OutboundTag == "" {
+			return common.NewError("the outbound tag of this batch is missing: ", item.ClientName)
+		}
+		if seenTags[item.OutboundTag] {
+			return common.NewError("the outbound tag of this batch is repeated: ", item.OutboundTag)
+		}
+		if evidence.hasOutboundIDs && len(evidence.outboundIDs) != len(res.Items) {
+			return common.NewError("the stored outbound identity evidence does not match the batch items")
+		}
+		byID[item.ClientID] = item
+		seenTags[item.OutboundTag] = true
 		ids = append(ids, item.ClientID)
 	}
-	var rows []struct {
+	type currentOwnership struct {
 		ClientId    uint
-		OutboundTag string
+		ClientName  string
+		OutboundId  *uint
+		OutboundTag *string
 	}
-	if err := db.Table("client_egress_bindings").
-		Select("client_egress_bindings.client_id, outbounds.tag AS outbound_tag").
-		Joins("JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
-		Where("client_egress_bindings.client_id IN ?", ids).
-		Scan(&rows).Error; err != nil {
-		return err
+	currentByID := make(map[uint]currentOwnership, len(ids))
+	for _, chunk := range chunkUintIDs(normalizeUintList(ids)) {
+		var rows []currentOwnership
+		if err := db.Table("clients").
+			Select("clients.id AS client_id, clients.name AS client_name, outbounds.id AS outbound_id, outbounds.tag AS outbound_tag").
+			Joins("LEFT JOIN client_egress_bindings ON client_egress_bindings.client_id = clients.id").
+			Joins("LEFT JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
+			Where("clients.id IN ?", chunk).
+			Scan(&rows).Error; err != nil {
+			return common.NewError("unable to verify the clients of this batch")
+		}
+		for _, row := range rows {
+			currentByID[row.ClientId] = row
+		}
 	}
-	matched := map[uint]string{}
-	for _, row := range rows {
-		matched[row.ClientId] = row.OutboundTag
-	}
-	for _, item := range res.Items {
-		if matched[item.ClientID] != item.OutboundTag {
+	for idx, item := range res.Items {
+		current, ok := currentByID[item.ClientID]
+		if !ok || current.ClientName != item.ClientName {
+			return common.NewError("the clients of this batch are missing or changed: ", item.ClientName)
+		}
+		if current.OutboundId == nil || *current.OutboundId == 0 || current.OutboundTag == nil || *current.OutboundTag == "" {
+			return common.NewError("the outbound of this batch is missing: ", item.OutboundTag)
+		}
+		if *current.OutboundTag != item.OutboundTag {
 			return common.NewError("the exclusive binding for this batch is missing or changed: ", item.ClientName)
+		}
+		if evidence.hasOutboundIDs && *current.OutboundId != evidence.outboundIDs[idx] {
+			return common.NewError("the outbound identity for this batch is missing or changed: ", item.ClientName)
 		}
 	}
 	return nil

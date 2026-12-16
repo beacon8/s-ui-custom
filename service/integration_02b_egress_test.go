@@ -121,6 +121,11 @@ func iv2Import(t *testing.T, inboundID uint, prefix, idemKey string, lines ...st
 	var res *ImportResult
 	var ierr *ImportError
 	iv2WithNilCore(func() {
+		// iv2Setup holds lifecycleMu for the whole test to keep detached
+		// restarts out of the SQL budget; release it only around the import
+		// guard check and restore the exact same lock state afterwards.
+		lifecycleMu.Unlock()
+		defer lifecycleMu.Lock()
 		res, ierr = (&ImportService{}).Import(req, "admin", idemKey, "panel.example")
 	})
 	if ierr != nil {
