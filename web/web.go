@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"embed"
+	"errors"
+	"fmt"
 	"html/template"
 	"io"
 	"io/fs"
@@ -11,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/api"
@@ -53,6 +56,7 @@ var trustedProxies = []string{
 }
 
 type Server struct {
+	mu             sync.Mutex
 	httpServer     *http.Server
 	listener       net.Listener
 	ctx            context.Context
@@ -196,14 +200,12 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	return engine, nil
 }
 
-func (s *Server) Start() (err error) {
-	//This is an anonymous function, no function name
-	defer func() {
-		if err != nil {
-			s.Stop()
-		}
-	}()
-
+func (s *Server) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.httpServer != nil {
+		return errors.New("web server already started or previous stop incomplete")
+	}
 	engine, err := s.initRouter()
 	if err != nil {
 		return err
@@ -259,9 +261,9 @@ func (s *Server) Start() (err error) {
 	default:
 		logger.Info("web server run http on", listener.Addr())
 	}
-	s.listener = listener
 
-	s.httpServer = &http.Server{
+	ctx, cancel := context.WithCancel(context.Background())
+	httpServer := &http.Server{
 		Handler: engine,
 		// Without a header deadline a connection that never finishes its
 		// request headers holds a goroutine and a file descriptor for good.
@@ -272,38 +274,63 @@ func (s *Server) Start() (err error) {
 		WriteTimeout:      5 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
-
+	s.listener = listener
+	s.httpServer = httpServer
+	s.ctx = ctx
+	s.cancel = cancel
 	go func() {
-		s.httpServer.Serve(listener)
+		_ = httpServer.Serve(listener)
 	}()
+	return nil
+}
 
+// StopContext drains active requests within ctx. On timeout/error it keeps the
+// same server reference and uncanceled server context so a later StopContext
+// retries the same active connections; it never pretends a listener close is a
+// completed drain. Only a successful Shutdown clears/cancels this generation.
+func (s *Server) StopContext(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("web server stop: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("web server stop: %w", err)
+	}
+	s.mu.Lock()
+	httpServer := s.httpServer
+	s.mu.Unlock()
+	if httpServer == nil {
+		return nil
+	}
+	if err := httpServer.Shutdown(ctx); err != nil {
+		return fmt.Errorf("web server stop: %w", err)
+	}
+	s.mu.Lock()
+	if s.httpServer == httpServer {
+		cancel := s.cancel
+		s.httpServer = nil
+		s.listener = nil
+		s.cancel = nil
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return nil
+	}
+	s.mu.Unlock()
 	return nil
 }
 
 func (s *Server) Stop() error {
-	var err error
-	if s.httpServer != nil {
-		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
-		err = s.httpServer.Shutdown(shutdownCtx)
-		cancelShutdown()
-		if err != nil {
-			s.cancel()
-			if s.listener != nil {
-				_ = s.listener.Close()
-			}
-			return err
-		}
-	} else if s.listener != nil {
-		err = s.listener.Close()
-		if err != nil {
-			s.cancel()
-			return err
-		}
-	}
-	s.cancel()
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return s.StopContext(ctx)
 }
 
 func (s *Server) GetCtx() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		return context.Background()
+	}
 	return s.ctx
 }

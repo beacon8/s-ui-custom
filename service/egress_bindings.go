@@ -16,8 +16,6 @@ import (
 const OutboundAddressReasonBinding = "binding"
 
 type managedBindingRule struct {
-	ClientId    uint
-	OutboundId  uint
 	ClientName  string
 	OutboundTag string
 }
@@ -169,11 +167,22 @@ func routeFinalConflictError(tag, owner string) error {
 	return common.NewErrorf("route.final %q is exclusively bound to client %q; change the binding or route.final before saving", tag, owner)
 }
 
+type routeFirstDefaultConflict struct {
+	err error
+}
+
+func (e *routeFirstDefaultConflict) Error() string {
+	if e == nil || e.err == nil {
+		return "route.final is unset and the first outbound is exclusively bound"
+	}
+	return e.err.Error()
+}
+
 func routeFirstDefaultConflictError(tag, owner string) error {
 	if owner == "" {
-		return common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound; set route.final before saving", tag)
+		return &routeFirstDefaultConflict{err: common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound; set route.final before saving", tag)}
 	}
-	return common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound to client %q; set route.final before saving", tag, owner)
+	return &routeFirstDefaultConflict{err: common.NewErrorf("route.final is unset and the first outbound %q is exclusively bound to client %q; set route.final before saving", tag, owner)}
 }
 
 func routeRuleOutboundConflictError(ruleIndex int, outbound, owner string) error {
@@ -518,12 +527,20 @@ func CreateImportBindings(tx *gorm.DB, clients []*model.Client, outbounds []*mod
 func loadBindingRules(db *gorm.DB) ([]managedBindingRule, error) {
 	var rows []managedBindingRule
 	err := db.Table("client_egress_bindings").
-		Select("client_egress_bindings.client_id, client_egress_bindings.outbound_id, clients.name AS client_name, outbounds.tag AS outbound_tag").
-		Joins("JOIN clients ON clients.id = client_egress_bindings.client_id").
-		Joins("JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
+		Select("COALESCE(clients.name, '') AS client_name, COALESCE(outbounds.tag, '') AS outbound_tag").
+		Joins("LEFT JOIN clients ON clients.id = client_egress_bindings.client_id").
+		Joins("LEFT JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
 		Order("client_egress_bindings.client_id ASC").
 		Scan(&rows).Error
-	return rows, err
+	if err != nil {
+		return nil, newStorageReadError(err)
+	}
+	for _, row := range rows {
+		if row.ClientName == "" || row.OutboundTag == "" {
+			return nil, common.NewError("managed route bindings reference incomplete client or outbound data")
+		}
+	}
+	return rows, nil
 }
 
 // exactManagedRulePair returns the single auth_user/outbound pair only when
@@ -648,9 +665,6 @@ func injectManagedRouteRules(db *gorm.DB, routeRaw json.RawMessage) (json.RawMes
 		merged := make([]json.RawMessage, 0, len(filtered)+len(rows))
 		merged = append(merged, filtered[:insertAt]...)
 		for _, row := range rows {
-			if row.ClientName == "" || row.OutboundTag == "" {
-				continue
-			}
 			encoded, err := json.Marshal(map[string]any{
 				"auth_user": []string{row.ClientName},
 				"action":    "route",

@@ -1,6 +1,9 @@
 package cronjob
 
 import (
+	"context"
+	"errors"
+	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/logger"
@@ -10,19 +13,48 @@ import (
 )
 
 type CronJob struct {
-	cron *cron.Cron
+	mu      sync.Mutex
+	cron    *cron.Cron
+	stopCtx context.Context
 }
 
 func NewCronJob() *CronJob {
 	return &CronJob{}
 }
 
+func cronContextDone(ctx context.Context) bool {
+	if ctx == nil {
+		return true
+	}
+	select {
+	case <-ctx.Done():
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds int64) error {
+	if c == nil {
+		return errors.New("cronjob is nil")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopCtx != nil {
+		if !cronContextDone(c.stopCtx) {
+			return errors.New("cronjob previous stop still running")
+		}
+		c.stopCtx = nil
+		c.cron = nil
+	}
+	if c.cron != nil {
+		return errors.New("cronjob already started")
+	}
 	// Recover: robfig/cron does not recover panics by default, and gin only
 	// covers the HTTP side. SkipIfStillRunning: the stats job fires every 10s,
 	// can block that long on the write lock, and overlapping runs each drain
 	// the core's traffic counters.
-	c.cron = cron.New(
+	nextCron := cron.New(
 		cron.WithLocation(loc),
 		cron.WithParser(service.CronParser),
 		cron.WithChain(
@@ -33,7 +65,7 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 
 	// Registered before Start, not from a goroutine racing it.
 	addJob := func(spec string, job cron.Job, name string) {
-		if _, err := c.cron.AddJob(spec, job); err != nil {
+		if _, err := nextCron.AddJob(spec, job); err != nil {
 			logger.Warning("unable to schedule ", name, " <", spec, ">: ", err)
 		}
 	}
@@ -62,12 +94,80 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	// by a full minute after startup.
 	addJob("@every 30s", NewScheduledBackupJob(), "scheduled backup job")
 
-	c.cron.Start()
+	c.cron = nextCron
+	nextCron.Start()
 	return nil
 }
 
+// Stop keeps the historical asynchronous behavior: it stops the scheduler
+// and returns without waiting for already-entered jobs. The stop completion
+// context and old scheduler reference are retained for StopAndWait/retry.
 func (c *CronJob) Stop() {
-	if c.cron != nil {
-		c.cron.Stop()
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.stopLocked()
+	c.mu.Unlock()
+}
+
+func (c *CronJob) stopLocked() {
+	if c.cron == nil {
+		if c.stopCtx != nil && cronContextDone(c.stopCtx) {
+			c.stopCtx = nil
+		}
+		return
+	}
+	if c.stopCtx != nil {
+		return
+	}
+	c.stopCtx = c.cron.Stop()
+}
+
+// StopAndWait stops the scheduler if not already stopped and waits on the
+// native robfig cron completion context for every already-entered job to
+// return. It is a narrow bounded/cancellable entry for future lifecycle
+// callers; the existing Stop()/APP API is unchanged. On ctx cancellation or
+// timeout the old cron reference and its completion context are retained, so
+// a later StopAndWait can wait again and Start refuses to create a second
+// scheduler until completion is observed. Completion clears the old reference
+// so the same CronJob can be started again.
+func (c *CronJob) StopAndWait(ctx context.Context) error {
+	if c == nil {
+		return errors.New("cronjob is nil")
+	}
+	if ctx == nil {
+		return errors.New("cronjob stop wait context is nil")
+	}
+	c.mu.Lock()
+	c.stopLocked()
+	stopCtx := c.stopCtx
+	c.mu.Unlock()
+	if stopCtx == nil {
+		return nil
+	}
+	for {
+		select {
+		case <-stopCtx.Done():
+			c.finishStopWait(stopCtx)
+			return nil
+		default:
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-stopCtx.Done():
+		case <-ctx.Done():
+		}
+	}
+}
+
+func (c *CronJob) finishStopWait(stopCtx context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopCtx == stopCtx && cronContextDone(stopCtx) {
+		c.stopCtx = nil
+		c.cron = nil
 	}
 }

@@ -874,3 +874,349 @@ func RetryCoreApply() (CoreApplyResult, error)
   - 绿灯：`round15_target_race_dual.log`（SQLite+私有 PG17 UTF8 socket 禁 TCP `-race -count=1 -v -shuffle=557`：28 个顶层 PASS、12 个子测试 PASS、0 DATA RACE；含隔离失败清理证据 5.19s）；`round15_target_race_dual_pre_body_rename.log` 保留中间原始运行。
   - `round15_build.log`、`round15_vet.log`、`round15_gofmt.txt`、`round15_diff_check.txt` 通过。
 - **边界**：只验证本轮受影响删除/标签/清理路径；未改 API/Import/其他生产模块，未跑整包/容量/固定端口/外网；SQLite 仅语义回归，PG 行锁/隔离证据来自私有 PG17（用后停止）；子进程失败路径使用测试内故障夹具模拟外部锁不释放，未改生产 hook。
+
+---
+
+# 第四十七批：Import 路由安全、原子版本与 Reapply 对账
+
+## 起点与提交
+
+- 起点：`7ef1a30e90ce9ebd28d3e35acc766ca36dbe2924`（干净，不合其他 SHA；联合集成另行冻结 `7ef1a30`）。
+- 本轮提交：
+  - `6196bb6ce2de960dd89b82c8ca88175c4c484204` `fix(core-apply): harden import route guard and atomic versioning`（`service/import_nodes.go`、新增 `service/core_apply_import_safety_test.go`）
+  - `7d21eeb69134ce3b7563db240aee2b8ee9ed36d0` `test(core-apply): adapt import fixtures to stopped-core guard`（特批独立旧夹具提交：`core_apply_route_guard_test.go`、`core_apply_route_outbound_test.go`、`core_apply_test.go`、`core_apply_rework_test.go`、`integration_02b_egress_test.go`）
+  - 本文件所在文档提交。
+- 生产写区仅 `service/import_nodes.go`；未改 API、05 core_apply/守卫/全局锁、DB/schema、前端或其他模块。
+
+## Import 路由守卫、基配置保护与原子版本
+
+- **停核路由守卫**：真实创建受管绑定/路由的 `Import` 在写业务与订阅后、锁 05 版本前调用现有 `tryAcquireCoreRouteWriteGuard()`（仅 `TryLock`，不主动停核）。在线运行或 lifecycle 忙返回 `DEPENDENCY_UNAVAILABLE` 与明确“需先停核维护”提示并整笔回滚；停核稳定取得 guard 后持有覆盖版本锁、批记录/脱敏审计、最终 Register 与真实 commit/rollback，随后在 `LastUpdate`/`applyAndRecord`/`EnrichImportResult` 前释放；defer 在 rollback 后兜底释放。dry-run、同键已提交重放、校验失败无写查询均在 guard 前返回，不误拦；不改变 actor/权限、同键 actor+摘要、subscription、手工规则、默认和错误码契约。
+- **基配置条件写入**：`prepare` 记录原 config 行 ID/原值/存在性；`saveImportBaseConfig` 若有原行且原值等于当前快照，且本次基配置与已存值完全一致，则不执行任何写入（保留原格式，不制造覆盖窗口）；必须写时使用 `id + key='config' + 原值` 条件 UPDATE 或缺失行条件创建并复核单行，变化返回 `stored base config changed during import` 整笔回滚。`writeBatch` 对客户端/出站/绑定/配置错误统一脱敏，不输出原始 DB 错误或凭据；独占出站仍按新行唯一插入，不更新同名既有出站。
+- **事务内版本预测与最终登记**：业务写入后在事务内 `loadCoreApplyStateTx(tx,true)` 锁 current，检查 `Version == MaxUint64` 溢出拒绝，预测正版本 `current+1`，把预测 `ApplyVersion` 写入批结果；先写 `import_batches` 与脱敏 `changes` 审计，再用 `CoreApplyRequest{ReloadConfig:true, IdentityChanged:true, SyncLimits:true, ExpectedVersion:&current}` 作为提交前最后 DB 操作调用 `RegisterCoreApplyTx`，提交前仅在内存核对 `handle.Version == predicted` 且非 Noop，否则整笔回滚。
+- **Commit 丢回报分类**：新增 `importCommit` 测试接缝。Commit 报错后先调用 `tx.Rollback()`；仅当 Rollback 明确成功时返回已回滚 `DB_ERROR`。Rollback 非 nil 时，只有按随机 `batch_id + actor + stored idem_key + request_hash + predicted ApplyVersion` 查到唯一批次行且 05 持久 `state.Version >= predicted` 的严格证据才确认提交并继续 post-commit 流程（若并发记录已 applied/apply_failed 按持久状态只读/错误返回）；无证据返回 `COMMIT_UNCERTAIN`，不假 Publish、不重创、不更新 LastUpdate、不覆盖。成功拿到证据/正常 commit 后才更新 `LastUpdate` 再 apply/Enrich；优先使用规范错误摘要，禁止暴露 sentinel 或凭据。
+- **Reapply 对账**：
+  - 不再写任何业务；升级 `verifyBatchData` 按稳定 `ClientID` 校验当前客户名称、出站 tag、绑定归属，重复 ID/tag 与 DB 错误脱敏，防止仅按名字/旧快照误认归属。
+  - 校验存储结果 `BatchID`、归属和持久版本存在性；`CoreApplyResultOf` 区分 applied/noop/pending/failed/superseded：superseded 仅在 `AppliedVersion >= version` 时视为 applied，否则保持 pending，不因任意更高版本成功/失败谎报本版本；未知旧结果保持 pending/error 边界，不伪报 applied。
+  - 已 applied 只读重放（批次行 applied 或 05 已证明 applied）不发 guard、不 Publish、不 reload、不换 Box；pending/failed 实际需要重建受管路由时先用现有 `tryAcquireCoreRouteWriteGuard`（TryLock）核稳定停核，在线/忙返回 `DEPENDENCY_UNAVAILABLE` 且不触发 `PublishCoreApply`/`RetryCoreApply`；成功 precondition 后调用现有受控 apply/retry，绝不借运行核无条件 reload。
+  - 旧 `ApplyVersion==0`：非 applied 批次维持 `BATCH_CORRUPT` 兼容错误，明确历史缺版本、需人工核对且不要盲重试，不自动 reload、补版本、改批状态或冒认当前版本；旧已 applied 批次仅在归属核验且结果状态/批次状态 历史上自洽时只读返回（保留 `ApplyVersion=0` 与历史 `AppliedAt`，不伪造新版本或当前时间），不一致返回 `BATCH_CORRUPT`；同键只读重放、按权限读取保留且无副作用。
+
+## 测试与夹具证据
+
+- 新增 `service/core_apply_import_safety_test.go` 双库覆盖：
+  - `TestImportGuardOnlineBusyDryAndStoppedRealCoreBothBackends`：真实运行核在线拒绝无残留、在线 dry-run 不误拦、持 `lifecycleMu` busy 拒绝无残留、停核导入 pending 正版本、真实 `StartCore`、真实 mock exit 与 Bob 直连回环、同键在线重放不重复/不换 Box/不改 LastUpdate、`Reapply` 在线只读补账及二次重放无副作用。
+  - `TestImportConcurrentBaseConfigChangePG`：PG `importAfterNameCheckHook` 并发改 config 后条件写检测整笔回滚、并发 config 保留、错误脱敏。
+  - `TestImportConfigConditionalUpdateWaitsAndRejectsPG`：真实 PG 独立事务持 config 行锁（记录 holder/waiter PID、`pg_blocking_pids`、settings.id 与 UPDATE SQL），Import 阻塞等待，释放后因条件值变化回滚且不覆盖。
+  - `TestImportCommitFailureClassificationBothBackends`：rollback 证明回滚、真实 Commit 后丢回报严格证据确认、未知无证据 `COMMIT_UNCERTAIN`、`coreApplyCommitHook` 失败回滚与 guard 释放。
+  - `TestImportReapplyOwnershipVersionAndOnlinePendingBothBackends`：改名+顶替同名归属拒绝、持久版本损坏拒绝、在线 pending Reapply 维护拒绝且不启动 hook/不改状态、superseded 对更高失败保持 pending / 更高 applied 才 applied、superseded 不 Publish/Retry。
+  - `TestImportLegacyVersionZeroReapplyBothBackends`：正反例覆盖旧 applied version0 只读保留历史时间、不一致拒绝、旧非 applied version0 BATCH_CORRUPT、无发布/无状态/无批写/无 LastUpdate 副作用、同键重放与权限拒绝读取保留。
+- 旧夹具提交按协调者裁决：`routeGuardSetup`、`routeOutboundSetup`、`caseCoreApplyImportWiresIdentities` 使用共享 `importStoppedCoreStartReapply`（StopCore→确认脱离→真实 Import pending 正版本→显式 StartCore→核运行/同版本 applied/无 pending→Reapply 仅补账）；V2 `iv2Import` 仅在 fixture 实际持 `lifecycleMu` 时围绕 Import 临时释放并 defer 原样收回，保持 nil core/skipped/SQL 预算与原竞争场景。未改实际锁/出口断言，未给生产 Import 加自动拉起。
+- `TestCoreApplyImportUnifiedRecoveryAndRetry` 按裁决更新：冷启动及两次重放 reload_config 计数严格为 0，并断言真实新 Box 运行、身份/同版本水位覆盖、无残留 pending、Reapply 不换 Box 不重复业务；第二段用 `applyImportCore` 一次性失败接缝保留 `CORE_APPLY_FAILED`/脱敏/批状态/客户数/正版本/不重复错误契约，恢复 nil 后走真实停核 pending→真实 StartCore→Reapply 对账；`coreApplyMarkAppliedHook` 在真实冷启动登记阶段注错核命中、StartCore 报错不假报成功、业务/批保留、移除故障后原 Box 登记恢复并同版本重放无重复；commit 失败段证明命中 `coreApplyCommitHook` 且完整回滚。在线 reload 故障语义由未改动的非导入测试 `TestCoreApplyMergedReloadConfigFailureStillRevokes` 对照通过。
+- 日志（`tmp/05-apply/`，不提交）：`round16_old_conflicts_red.log`（保留修复前旧夹具逐项红：30 FAIL/1 PASS）；`round16_rework_fixture_red.log`（停核后 reload 计数 0 want 1 原红）；`round16_new_race_dual.log`（新增实现测试初次双库 race）；`round16_fixture_check.log`（夹具检查中间日志）；`round16_target_race_dual_pre_implicit_default_fix.log`（修正 implicit-default 错误摘要前原日志）；`round16_reload_control.log`（非导入 reload 故障对照）；`round16_target_race_dual.log`（最终一次 SQLite+私有 PG17 UTF8 socket 禁 TCP `-race -count=1 -v`：80 顶层 PASS、89 子测试 PASS、1 helper SKIP、0 FAIL、0 DATA RACE，含原冲突集合/原绿/真实子进程隔离/新增测试）；`round16_build.log`、`round16_vet.log`、`round16_gofmt.txt`、`round16_diff_check.txt` 均通过。
+- **边界**：无真实外联；私有 PG17 UTF8 Unix socket 禁 TCP、077 临时目录，临时 SQLite 与随机回环，未跑整包/容量/02A 固定端口/外网；SQLite 仅语义回归，PG 锁/PID/阻塞证据来自私有 PG17（已停止）。未修改 API/05 核心/全局锁/导入外模块；跨写者 Import 与 API 联合交错仍留 integration 验证；旧在线 reload 故障语义由现有非导入对照覆盖，不再通过在线真实导入触发。
+
+---
+
+# 第四十七批补强：Import Reapply 持久确认、显式冷启恢复与状态竞争
+
+## 起点与提交
+
+- 起点：`ab2d02047c23dec4ab1b149c15f1c21857b4048a`（干净，不合其他 SHA）。
+- 实现提交：`c6dbb027edd5406922b12dd4a861ddd28b7cd4c2` `fix(core-apply): harden import reapply recovery and status reconciliation`（仅 `service/import_nodes.go`、`service/core_apply_import_safety_test.go`）。
+- 本文件所在文档提交。
+
+## 实现变更
+
+- **Reapply 持久 applied 确认与历史证据**：
+  - `CoreApplyResultOf` 的 applied/noop 或批次 `status=applied` 不再仅凭 `state.Version >= version` 或批次自身状态宣告成功；统一复用 `coreApplyVersionConfirmedApplied(state,version)`，pending/failed 版本即使批次结果自称 applied 也返回 `BATCH_CORRUPT`，无发布/启动/状态副作用。旧 `ApplyVersion==0` 裁决保持：非 applied 返回 `BATCH_CORRUPT` 人工核查；旧 applied 仅在归属与历史结果状态自洽时只读返回，保留 `ApplyVersion=0` 与历史 `AppliedAt`，不伪造版本或当前时间。
+  - 新增 `validateImportStoredResultIdentity` 校验结果 `BatchID == batch.BatchId`、`Count == batch.Count == len(Items)`；空 BatchID、数量不符或非空批次被清空 `Items` 都拒绝，不再跳过校验。
+  - 新 Import 在内部 `batch.Request` 保存按顺序对应的 `outboundIds` 稳定 ID（`outboundIds` 通过 `publicImportRequest` 在 `GetBatch` 中剔除，不改公开 JSON、schema 与幂等 hash，不引入凭据）；`verifyBatchData` 用分块 LEFT JOIN 一次取当前 client/name + binding + outbound_id/tag，删除单独 tag 存在性扫描。证据存在时必须匹配 outbound 稳定 ID（同客户换到同 tag 不同 ID 返回 `BATCH_DATA_MISSING`）；历史缺证据允许 tag 归属下的只读结果，但任何非 applied 处理明确返回需人工核查的 `BATCH_DATA_MISSING`。
+- **Reapply 显式停核冷启恢复**：
+  - pending/failed 不再“拿 guard 即释放后调用 `RetryCoreApply`/`PublishCoreApply`”；新增 `reapplyThroughStoppedColdStart`：获取稳定停核 `coreRouteWriteGuard` 后无外层事务重读并复核批次身份/归属/稳定出站 ID/持久版本；确认本批仍需处理后，在 guard 内直接调用 `ConfigService.startCoreLocked(false)` 从最新快照真实冷启动（不调用二次取锁的 `StartCore`、不重放旧配置、不绕冷却、不 reload 运行核），返回后释放 guard 再记录。
+  - 维护/未初始化/冷却分别反馈 `skipped` 及真实原因（不启动、不改状态/重试预算）；`coreApplyPublishSkipped` 测试接缝仍返回 pending 不启动。启动或持久登记失败返回脱敏 `CORE_APPLY_FAILED`，按实际持久状态记录 failed/pending，不假成功；不调用 `RetryCoreApply`，不重置无关任务 Attempts/LastError；只有真实启动快照覆盖的前缀由原 05 `markCoreApplyApplied` 协议确认。已确认 applied 版本仍只读对账，superseded 不触发无关发布，重复 Reapply 不二次启动。
+- **状态写入条件更新与擦除边界**：
+  - `recordImportCoreStatus` 使用 `batch_id + actor + 原 status + 原 result` 条件更新并检查 `RowsAffected == 1`；0 行时只读重取，若持久行已 applied 则以其只读结果为准，不改写历史 `applied_at`/结果，精确匹配目标状态才确认，否则返回 `BATCH_STATUS_UNSAVED`，不循环重试。非 applied 写入不再重写 `applied_at`；写入前通过 `storedImportResultWithoutLinks` 清除 `GroupSubscription.Link` 与 `Items[].SubscriptionLink`，禁止把已 enrich 的明文链接写回批次。
+  - `loadReplay` 使用显式 `importReplayRollback` 接缝检查回滚结果；回滚失败立即返回脱敏 `DB_ERROR`，不再继续查询全局池或返回成功。
+  - `prepare`/`validateImportInbounds` 的 DB_ERROR 改为固定安全文案（不输出原始 SQL/凭据/sentinel），保留 `route.final is unset` 业务错误摘要。
+- **测试**：新增双库正反例覆盖 applied 批次但版本 pending/failed、BatchID/Count/空 Items、同 tag 换不同稳定出站 ID、历史缺稳定 ID 的有副作用拒绝与只读兼容、公开 GetBatch 隐藏内部 ID、显式停核 Reapply 冷启 pending/failed、维护/未初始化/冷却/标记登记失败与无关失败预算保留、在线拒绝原 Box 与 Bob 长流保持、迟到 pending/failed 不降级 applied、`applied_at` 保持、enriched 链接不落盘、竞争非 applied 写返回未保存、回放回滚失败无全局查询、prepare/validate 注入 sentinel 的 dry-run/真实安全错误、旧 version0 与旧重放/冷启回归。
+
+## 验证日志与边界
+
+- 日志（`tmp/05-apply/`，不提交）：`round17_red_base.log`（修前新测试双库红灯）；`round17_new_initial.log`、`round17_new_green.log`（中间验证）；`round17_target_race_dual.log`（最终一次双库定向 `-race -count=1 -v`：32 顶层 PASS、43 子测试 PASS、0 FAIL、0 DATA RACE，覆盖 `TestImport*`、`TestCoreApplyImport*` 及非导入 reload 对照 `TestCoreApplyMergedReloadConfigFailureStillRevokes`）；`round17_build.log`、`round17_vet.log`、`round17_gofmt.txt`、`round17_diff_check.txt` 通过；此前 `round16_old_conflicts_red.log`、`round16_rework_fixture_red.log` 与子进程隔离日志保留未改。
+- **边界**：仅改 `service/import_nodes.go`、`service/core_apply_import*_test.go`、`docs/100k-apply.md`；未改 API/05 主体、全局锁、schema、旧断言、依赖、前端或其他树；未跑全包/容量/02A 固定端口/外网，SQLite 为语义回归，PG 真实冷启与锁证据使用私有 PG17 UTF8 Unix socket 禁 TCP（已停止）；跨模块联合交错仍由后续 integration 验证。
+
+---
+
+# 第五轮补强：Import 确认竞争、真实冷却故障与 Reapply 收口
+
+## 起点与提交
+
+- 起点：`2ac3806eb98c9201999b5bbf5bbb6cef0500c436`（干净，不合其他 SHA）。
+- 本轮逐项提交：
+  - `ba46961c26abf894ddc37771729a124f78e38008` `fix(core-apply): verify raced and replayed import result identity`
+  - `da05630efbb2d83d1615a2bd2ce79e9b065015de` `fix(core-apply): surface maintenance read errors and isolate cooldown test`
+  - `ee518d43d95fe542d7584c137283c5488594e122` `refactor(core-apply): centralize import reapply recovery and result reads`
+  - 本文件所在文档提交。
+- 写区严格为 `service/import_nodes.go`、`service/core_apply_import_safety_test.go`、`service/core_apply.go` 纯函数提取与 `docs/100k-apply.md`；未改 API、配置/订阅/守卫/全局锁、旧断言、schema、其他模块或发布状态。
+
+## 确认竞争与存储身份校验
+
+- **`confirmImportStatusRace` 严格只读确认**：条件状态更新 0 行后重取的行必须与旧快照具有相同批身份：行 `Id`、`BatchId`、`Actor`、`IdemKey`、`RequestHash`、原始 `Request`、`Count`、`Group`、`CreatedAt`；同时校验当前结果非空 `BatchID`/Group/正 `Count`/Items 数、对应 `outboundIds` 证据合法、成功结果 `Core.Status/BatchStatus == applied` 且无错误/原因、当前版本非 0 并等于本次目标 `coreStatus.ApplyVersion`。只有持久 `coreApplyVersionConfirmedApplied(state,version)` 也确证时，才可只读接受已 applied 行，且不改写批行；否则返回 `BATCH_STATUS_UNSAVED`，无写、无循环。迟到 pending/failed 对已确证 applied 行的不可降级语义保持。
+- **测试快照真正独立**：原 `TestImportRecordStatusRacesAndEnrichmentSafetyBothBackends` 在 applied 状态转换前独立加载三份旧批次/结果快照（applied 写入、迟到 pending、迟到 failed），不再复用可变或重新加载的同一对象；新增五类未确证 applied 行竞争（混批结果、错版本、空 items、核心状态未确证、请求身份被改）均拒绝且行保持原 applied 结果/哈希/状态。
+- **空结果/证据边界**：`validateImportStoredResultIdentity` 现在拒绝 `Count <= 0`、空 `Items`、Group 不一致；`parseImportBatchOutboundEvidence` 拒绝存在但 `[]`/`null`/空或含 0 的 `outboundIds`，历史缺失该字段仍合法。`decodeImportReplay` 与 `GetBatch` 均校验存储结果身份与出站证据：换批/错 Count 返回 `BATCH_CORRUPT`，同时合法旧版无 `outboundIds` 的 applied version 0 重放/GetBatch 只读兼容保持。
+
+## 维护读取故障与真实冷却子进程
+
+- **返回错误的维护读取**：Reapply 冷启前改用可返回错误的 `(&SettingService{}).GetMaintenance()`；读取失败释放 guard、返回固定脱敏 `DB_ERROR`（`unable to read the core maintenance setting; the batch was not started`），不启动/不发布/不改批或状态、不回显原始值或解析错误。维护为真时仍保持 skipped 反馈且不启动。
+- **移除旧测试直接写全局冷却变量**：删除迟滞测试对 `lastStartFailTime` 的直接赋值/恢复，改由 `TestImportReapplyColdStartCooldownSubprocessBothBackends` 启动同一测试二进制的有界子进程（SQLite 与私有 PG17 各一真实后端），在子进程内占用 `Core.Start` 的真实本地回环入站端口触发启动失败：
+  - 首次 `Reapply` 返回脱敏 `CORE_APPLY_FAILED`，核心未运行、guard 已释放，持久 pending 的 Attempts/LastError 与无关失败任务的预算完全不变，批次不被误标 applied。
+  - 立即释放占用端口后的下一次 `Reapply` 仍在真实冷却窗口内返回 skipped cooldown，不启动核心且不改写未关联重试预算。
+  - 父进程有界回收子进程并断言 `IMPORT_COOLDOWN_BACKEND_MARKER=sqlite|postgres` 与子项 PASS 标记；维护、nil-core、在线长流原控制仍保留。
+
+## Reapply 去重与状态读取区分
+
+- **共享加载/验证/收敛**：新增 `loadImportBatchForReapply` 统一加载批、归属、结果身份与证据校验；新增 `recordReapplyAndEnrich` 统一记录后标记 Replayed/补链；新增 `reapplyAppliedBatchReadOnly` 统一已 applied 批次只读对账（含旧 version 0 兼容）。`Reapply` 与 `reapplyThroughStoppedColdStart` 复用这些函数，消除多条 `releaseGuard→record→Replayed→Enrich→return` 重复链与重复批次/状态读取。
+- **guard 范围与错误语义**：停核 guard 只覆盖锁内加载/归属/版本/证据复验与真实 `startCoreLocked(false)`，在记录状态、Enrich、错误返回前释放；不再递归调用 `Reapply`（锁内发现已 applied 时释放 guard 后走只读对账）；所有错误返回不做无用补链。启动后状态读取失败明确返回 `DB_ERROR`（`unable to verify the core apply state after start`），与核心成功但未能确证该版本的 `CORE_APPLY_FAILED` 区分；锁内重新核验归属版本保持。
+- **纯结果读取**：`service/core_apply.go` 仅把原 `CoreApplyResultOf` 已读取状态的纯计算提取为 `coreApplyResultFromState(state,version)`，既有 `CoreApplyResultOf` 全套行为不变；Reapply 用同一已读状态/纯函数推导启动前后结果，避免对同一版本再次读取状态。
+
+## 验证日志与边界
+
+- 红灯：`tmp/05-apply/round18_red_base.log`（基线 `2ac3806` 上确认竞争/重放换批/空结果/维护读取/真实冷却测试失败，证明修复前红灯）。
+- 逐项验证：`round18_item1_tests.log`（确认竞争、换批与空结果、旧版兼容及状态竞争双库通过）；`round18_item2_tests.log`（维护读错误与 SQLite/PG17 真实端口冲突冷却子进程通过）。
+- 最终定向双库 race：`round18_target_race_dual.log`（SQLite + 私有 PG17 UTF8 Unix socket 禁 TCP，`-race -count=1 -v`：37 顶层 PASS、54 子测试 PASS、1 helper 顶层 SKIP、0 FAIL、0 DATA RACE；覆盖 `TestImport*`、`TestCoreApplyImport*` 与 `TestCoreApplyMergedReloadConfigFailureStillRevokes`，含真实冷启、版本竞争、applied 状态竞争、重放、Commit 未知、维护/nil/long-stream 控制）。
+- 检查：`round18_build.log`、`round18_vet.log`、`round18_gofmt.txt`、`round18_diff_check.txt` 通过；私有临时 PG17 已停止。
+- **边界**：仅定向测试，未跑全包/容量/02A 固定端口/外网；SQLite 仅语义回归，PG17 提供真实锁/冷启与端口冲突证据；跨写者 API/Import 联合交错、06B 挂接、其他协议/手工 auth_user 及最终规模验证仍未覆盖，不能据此宣称可发布。
+
+---
+
+# 第八轮分支合并：Import 隐式默认原因、诊断脱敏与出站分块批插
+
+## 合并核对与提交
+
+- 起点：`007d92c6d975161aa16c0e6eac2f64ba96d22e41`（干净）。
+- 唯一授权合并：`git merge --no-ff --no-edit b22e64b010b87eee0e9653bb5bd30499a298663e`，生成 `c18dffdd8679de1dbe3dabf2c9dc8e8d05b0b2ed`；双亲严格为 `007d92c6...` 与 `b22e64b0...`，合并树严格为 `38c6f3aad6e03eea7c6d2b644b2aa405cfadfe30`。
+- 合并前核对：双方干净、唯一最佳祖先 `7ef1a30e90ce9ebd28d3e35acc766ca36dbe2924`；非合并提交去空去重后 `007d92c..b22e64b` 42 个文件、`b22e64b..007d92c` 9 个文件且无交集；两区间无 merge 提交；按 Go AST 检查两边同包（含 `_test.go`）顶层名称无新增冲突；合并后单侧改动 blob 与对应父提交完全一致。
+- 本轮分项提交：
+  - `f2c8c36d3ce6f9da4d531a5d17bc8f1d6dcf527a` `fix(core-apply): preserve implicit-default import rejection reason`
+  - `b2eed1006cf408458b9655637d2e9785e88a529f` `test(core-apply): sanitize import failure diagnostics and helper output`
+  - `4a8dca1f7248fcb3472ee4e53ef7866d6d6d3856` `perf(core-apply): batch inserted import outbounds with exact id verification`
+  - 本文件所在文档提交。
+- 写区：`service/import_nodes.go`、`service/core_apply_import_safety_test.go`、新增 `service/core_apply_import_batch_test.go`、`docs/100k-apply.md`；额外仅授权 `service/egress_bindings.go` 的 `routeFirstDefaultConflict` 可判定错误包装与共享构造点，保留原错误文本和路由行为；未改 API/05 主体/全局锁/schema/旧断言/其他模块。
+
+## 隐式默认绑定原因保留
+
+- 根因：`CreateImportBindings` 早于 `prospectiveConfig` 触发 route 约束冲突，原 `routeFirstDefaultConflictError` 返回普通错误；`writeBatch` 用字符串兜底吞成 `unable to create imported bindings`，正式 Import 丢失 `route.final` 原因，dry-run 仍正确。
+- 修复：`routeFirstDefaultConflictError` 返回最小可识别 `*routeFirstDefaultConflict`（`Error()` 原样转发原消息文本，不改变其他路由校验/调用行为）；`writeBatch` 仅用 `errors.As` 识别该领域错误并返回固定安全原因 `route.final is unset and the first outbound would be exclusively bound; set route.final before saving`，保留 `DB_ERROR` 错误码与既有其余绑定错误（含已独占绑定）原路径，不返回底层任意 err/SQL、不新增字符串猜测。
+- 新增 `TestImportImplicitDefaultConflictKeepsDomainReasonBothBackends`：双库 dry-run 与正式均拒绝且原因含 `route.final`、不含绑定包装/SQL；快照前后覆盖客户、出站、绑定、批次、订阅组/成员、`changes` 审计、`client_inbounds`、用途、配置、05 状态与 LastUpdate 全部无残留，guard 释放。既有 `TestImportRejectedWhenImplicitDefaultWouldBeBound`、`TestImportBindingConflictRollsBackWholeTransaction` 保持不改并通过。
+- 首红：`round19_red_item1.log`（合并基线双库失败 `expected implicit-default rejection, got unable to create imported bindings`）；绿证：`round19_item1_green.log`。
+
+## 失败诊断与子进程输出脱敏
+
+- 复核 round18 新增与本次新增测试的失败输出：新增安全摘要 `importSafetySafeResultSummary`/`importSafetySafeErrorSummary`/`importSafetySafeBatchSummary`/`importSafetySafeViewSummary`/`importSafetySafeStateSummary`/`importSafetySnapshotDiff`，仅保留布尔、状态、计数、长度、attempts/是否有错误与安全 marker，不再打印 `res/batch/view/firstRes/secondRes/pending/state` 的 `%+v`、链接、订阅 ID/短码、请求/结果文本或原始 SQL。
+- 冷却子进程：helper 失败信息与汇总均改安全摘要，输出安全阶段标记 `IMPORT_COOLDOWN_SAFE_FIRST_CONFLICT`、`IMPORT_COOLDOWN_SAFE_COOLDOWN`、`IMPORT_COOLDOWN_BACKEND_MARKER` 与 Go 测试 PASS；父进程不再把 `CombinedOutput` 原样打印或并入失败，只断言/记录首次端口冲突、两个真实后端业务标记、冷却阶段标记和子项 PASS 的布尔结果。首次真实端口冲突、guard 释放、持久预算/无关重试预算不变、释放端口后立即冷却不启动等断言保持。
+- 绿证：`round19_item2_green.log`（SQLite+私有 PG17 真实子进程均输出 marker/firstConflict/cooldown/pass）；未改旧断言。
+
+## 实际 Import 阶段 SQL 计数与出站分块批插
+
+- 新增 `TestImportSQLPhaseCountsScaleBothBackends`：以真实 `ImportService.Import`（非手工 helper 调用）跑 1/100/1000 节点双库；GORM Trace 仅按语句头归类阶段并计数语句数与影响行数，测试前重置 logger、夹具准备查询不计入，失败仅输出阶段/计数安全摘要。逐项核对 DB 实际稳定 ID、精确 tag 映射、响应条目、客户端/绑定 JOIN、批次行、订阅组/成员、审计增量与单事务成功。
+  - 修前首红：`round19_red_item3_sql.log`（SQLite+PG17 下 100/1000 节点 `insert.outbounds` 为 100/1000 条，均失败；1 节点通过）。
+  - 修后阶段计数（双库完整日志保留在 `round19_target_race_dual.log`）：
+    - 出站写入：SQLite 1/1/2 条、PG 1/1/2 条（row affected 分别 1/100/1000），不再随节点线性增长。
+    - `select.outbounds`：SQLite 6/6/11、PG 6/6/11（含校验/绑定/精确 tag 回读）；总 SQL 语句：SQLite 56/353/3073、PG 61/358/3080。
+    - 未改动的逐人路径仍按原规模增长并在日志中报告：`insert.subscription_members` 1/100/1000、`select.subscription_members` 2/200/2000（主导 1000 节点总数）；本轮不修改这些路径。
+- 实现：`saveImportedOutbounds` 仅替换 `writeBatch` 中逐条 `tx.Create(outbound)`。使用既有 `copyDataBatch`（500）经 `tx.CreateInBatches(outbounds, copyDataBatch)` 分块批插；检查返回 `RowsAffected == len(outbounds)`；随后按稳定精确 tag 分块（500）有界 SELECT 回读 `id, tag`，校验每块行数、非零且唯一稳定 ID、精确 tag 映射与无重复，再将回读 ID 回填到 `prepared.outbounds` 顺序，供后续绑定与 v17 `outboundIds` 证据使用，不猜连续 ID/不依赖 GORM 返回顺序。保持同一事务、原有锁序、版本/批/审计与最后 05 登记、幂等、旧成功响应、外部 JSON 与事务边界；不返回底层 err/SQL。
+- 新增 `TestImportOutboundBatchInsertCrossChunkFailureBothBackends`：501 节点触发第二块前由测试内 GORM create 回调注入失败，真实 Import 返回固定 `DB_ERROR`（不含注入/SQL），`outbounds` 仅尝试 2 次 create 后整笔回滚，快照确认无客户/出站/绑定/批次/订阅/审计/配置/状态残留且 guard 释放。
+- 最终定向双库 `-race -count=1 -v`：`round19_target_race_dual.log`（40 顶层 PASS、60 子测试 PASS、1 helper SKIP、0 FAIL、0 DATA RACE；覆盖全部 `TestImport*`、`TestCoreApplyImport*`、非导入 reload 对照 `TestCoreApplyMergedReloadConfigFailureStillRevokes` 及新增测试）。
+
+## 边界与未证明项
+
+- 仅改授权文件；未修改 API、前端/真实面板、核心锁/全局协议、05 主体、schema 或旧测试断言；未启动真实面板，因此“面板 maintenance=true 与两个不同随机回环端口”前置条件在本轮 service 级测试中未触发，inbound 使用既有随机回环端口且 core 为 nil/禁用状态，未访问外部网络/2095/真实凭据。
+- 只跑受影响定向导入测试及新增 1/100/1000 节点测试，未跑整包、5万/10万规模、容量/固定端口/正式 Release；SQLite 仅语义回归，PG17 证据来自私有 UTF8 Unix socket 禁 TCP 临时实例（已停止）。
+- 跨写者 API 与 Import 联合交错、旧手工 auth_user/其他协议路径、06B 挂接及真实面板/最终规模验证仍未覆盖；出站回读引入有界精确 tag SELECT，其他逐人路径（如订阅成员查询）仍在日志中呈线性增长且按要求仅报告未改；不能据此宣称可发布。
+
+---
+
+# 第九轮收口：登记错误领域分类与配置读取混同边界
+
+## 起点、范围与提交
+
+- 起点：`7bf08e0895fb620552caec20bd1949b1ae113fdd`（干净，不合并其他提交；整合层 `165c497` 不在此树）。
+- 本轮分项提交：
+  - `0deec7da9742aa9e2696e91a78349986651706d8` `test(core-apply): cover registration error masquerade and last-SQL constraints`
+  - `7394986aae77496ca9e5dd7d7344279f3b7ef5a8` `fix(core-apply): classify registration errors by domain type`
+  - 本文件所在文档提交。
+- 写区严格为 `service/core_apply.go`（仅 `RegisterCoreApplyTx` 版本冲突与 `preValidateCoreApplyTx` 既有 `configuration rejected`/`invalid ...` 错误构造及最小类型）、`service/client_resource_apply.go`（仅 `clientRegisterCoreApplyTx`）、`service/import_nodes.go`（仅 `importRegisterFailure`）、新增 `service/core_apply_registration_error_test.go`、`docs/100k-apply.md`；未改业务逻辑、路由、事务/锁序、重试、版本登记时机、API/响应格式、运行时诊断或旧测试。
+
+## 登记错误改为产生点领域类型
+
+- **最小领域错误**：`service/core_apply.go` 新增 `coreApplyVersionConflictError` 与 `coreApplyConfigRejectedError`，分别用原 `common.NewErrorf`/`common.NewError`/`common.NewErrorf` 构造并转发 `Error()`（含原有换行/标签文本）与 `Unwrap()`；未改动其他错误系统。
+  - `RegisterCoreApplyTx` 的 `ExpectedVersion` 不符仅返回 `coreApplyVersionConflictError`，文本仍为 `core apply version conflict: expected %d, current %d`。
+  - `preValidateCoreApplyTx` 仅在原有拒绝构造点包装：ReloadConfig 整配置拒绝 `configuration rejected: invalid core config`、`invalid inbound/outbound/endpoint/service %q: configuration rejected`（含 `renderInboundConfig` 错误与各 `Validate*` 失败），文本逐字保持。`load*ByIDsTx` 查询错误、`row.MarshalJSON()` 错误等仍原样返回未包装，不全面包装底层 DB 错误。
+- **调用方精确分类**：
+  - `clientRegisterCoreApplyTx` 删除英文子串判断，改用 `errors.As(err, *coreApplyConfigRejectedError)` 仅将真正配置拒绝映射为既有 `CONFIG_INVALID`（`the resulting configuration is invalid; no changes were committed`），其他统一走 `clientDBError` 固定脱敏 `DB_ERROR`（`database operation failed; no changes were committed`）。
+  - `importRegisterFailure` 删除英文子串判断，`errors.As` 区分版本冲突（固定 `DB_ERROR` `core apply version conflict; the import was not committed`）与配置拒绝（固定 `CONFIG_INVALID` `the resulting configuration could not be registered for core apply`），其他统一固定 `DB_ERROR` `the import could not be registered for core apply`；不输出底层任意 err/SQL。
+  - `ConfigService.Save`/`RunCoreApplyTx` 等外部调用者仍收到原错误文本；错误类型可穿过 `fmt.Errorf("...: %w", err)` 包装保留分类。
+
+## 配置构造与 renderInboundConfig 既有混同证据（未跨写区修改）
+
+- **已查清事实**：`preValidateCoreApplyTx` 的 ReloadConfig 分支调用 `ConfigService.getConfigFromDB`（`service/config.go`），其内部 `readBaseConfigFromDB`、各资源 `GetAllConfig`、`injectManagedRouteRules` 的存储读取错误都会被本函数转换成 `configuration rejected: invalid core config`；本轮仅按原有语义赋予类型，所以这类配置构造阶段的 DB 读取错误仍会归为 `coreApplyConfigRejectedError`（客户端/Import 得 `CONFIG_INVALID`）。探针日志 `tmp/05-apply/round20_conflation_probe.log`：双库对 `settings` 查询注入错误后走 `getConfigFromDB` 路径，`faultHits=1` 且客户端返回 `CONFIG_INVALID`。
+- **已查清事实**：`preValidateCoreApplyTx` 的 per-inbound 分支调用 `InboundService.renderInboundConfig` → `addUsers` → `fetchUsers`（`service/inbounds.go` 的原始 SQL 存储读取）；其返回错误与 `ValidateInboundConfig` 失败一样被转换成 `invalid inbound %q: configuration rejected`，同样归为配置拒绝类型。
+- **处理边界**：区分这两类存储读取错误需要改 `service/config.go`/`service/inbounds.go`（或改变旧错误契约/跨写区错误分类），不在本轮授权写区；未做跨写区修改、未宣称全部 DB 错误已区分。只有登记路径上未被上述旧构造混同的错误（如 `loadCoreApplyStateTx`/`saveCoreApplyStateTx`、`load*ByIDsTx`、`MarshalJSON` 等）保持未类型化并由调用方脱敏为 `DB_ERROR`；本轮测试注入的是这类设置状态登记写入错误。
+
+## 定向测试与验证证据
+
+- 新增 `service/core_apply_registration_error_test.go`（仅测试文件，无生产 hook）：
+  - 客户端双库冷/热：冷空状态与既有 running-core/客户/version 状态下，在真实 `ClientResourceService.CreateClient` 登记读取 `settings` 路径注入含 `configuration rejected`/`invalid inbound`/`invalid outbound`/`version conflict` 全部英文伪装的 DB 错误；返回值均为固定脱敏 `DB_ERROR`，不误报 `CONFIG_INVALID`/版本冲突、不含 sentinel/SQL；客户/关系/用途/绑定/审计/state/version/pending/LastUpdate 快照全不变、Box 不变、guard 释放。
+  - Import 双库冷/热：冷库 `saveCoreApplyStateTx` 插入与热库已有 state 行的更新真实路径分别注入同款伪装 DB 错误；均为固定默认 `DB_ERROR`，不误报配置无效/版本冲突，批次/客户/出站/绑定/订阅/审计/配置/state/LastUpdate 全无残留、guard 释放；另含原 `route.final` 隐式默认 Import 拒绝控制，行为与无残留保持。
+  - 正例与包装分类：实际坏 outbound/坏 inbound 配置产生逐字原错误文本并映射 `CONFIG_INVALID`；实际 `ExpectedVersion` 不等产生逐字原版本冲突文本并映射客户端脱敏 `DB_ERROR` 与 Import 版本冲突契约；用 `fmt.Errorf("%w", err)` 包装坏配置/版本冲突/伪装 DB 错误后 `errors.As` 分类仍正确（伪装 DB 仍默认 `DB_ERROR`）；检查错误文本与无状态写入。
+  - 既有路径控制：`ClientBatch` 批量缺 mixed 保持原 `CONFIG_INVALID`/文案且无业务、state、审计、幂等残留；Import 原有隐式默认失败保持；新增/既有单客测试覆盖。
+  - 注册最后 SQL：通过测试内 GORM Trace（仅记录阶段）与提交 seam 在真实 `ClientResourceService.CreateClient`、`ClientBatch` 与 Import 冷/热路径的 commit 前瞬间捕获最后 SQL 阶段，均为 `insert.settings`/`update.settings`（coreApplyState 写入），确认登记仍为提交前最后数据库操作且版本/幂等正确。
+- 红灯（修复前）：`tmp/05-apply/round20_red_registration.log`（SQLite+PG17 双库冷/热客户端伪装误报 `CONFIG_INVALID`、冷/热 Import 伪装误报版本冲突、包装伪装错误误分类；控制项通过）。
+- 绿灯（修复后）：`tmp/05-apply/round20_green_registration.log` 本轮新增全部双库通过；最终定向双库 `-race -count=1 -v`：`tmp/05-apply/round20_target_race_dual.log`（13 顶层 PASS、28 子测试 PASS、0 FAIL、0 DATA RACE；覆盖本轮新增及 `TestCoreApplyExpectedVersionRejectsAndRollsBack`、`TestCoreApplyRunTxWithDynamicRequestAndSharedValidation`、`TestCoreApplyPlanVisibleInRealSaveAndNotPollutingNextTx`、`TestCoreApplyImportUnifiedRecoveryAndRetry`、`TestClientResourceApplyPrevalidationAndCommitFailureRollback`、`TestClientBatchCreateMissingMixedRejected`、`TestImportRejectedWhenImplicitDefaultWouldBeBound`、`TestImportBindingsDryRunReplayAndApplyFailure`）。
+- 环境与检查：私有临时 SQLite（WAL/默认持久性、077 目录）与 PG17 UTF8 Unix socket 禁 TCP（目录 077，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`），未触碰现场/2095/真实凭据/公网/完整面板；`round20_build.log`、`round20_vet.log`、`round20_gofmt.txt`、`round20_diff_check.txt` 通过；临时 PG17 已停止。
+- **未证明边界**：仅受影响定向导入/客户/登记测试，未跑整包、容量、5万/10万或真实面板；SQLite 仅语义回归，PG 证据来自私有 PG17；配置构造与 `renderInboundConfig` 的存储错误混同仍如上未区分（需跨写区授权），运行时重试/错误摘要、跨写者锁/路由协议、旧手动 auth_user/其他协议与最终规模验证未覆盖；不能据此宣称可发布。
+
+---
+
+# 第十轮收口：配置存储读取错误与内容拒绝分离
+
+## 起点、裁决与提交
+
+- 起点：`5a16d707ef392f8b80c0f72d8eb396ef64150814`（干净，不合并其他提交）。
+- 协调者对 `fetchUsers` SQL 边界的裁决：收窄采纳方案 A——不改现有 SQL 投影与条件、不加额外查询或预处理；用 `sql.NullString` 接收 NULL，优先保留 GORM 单次 Scan；仅查询成功且明确 NULL（缺 mixed、协议显式 null）按配置拒绝；查询/遍历/扫描/关闭错误固定脱敏 DB_ERROR 且不返回部分用户；非 NULL 后续内容还原、协议构造、Validate 失败仍按原配置拒绝；SQL JSON 函数先于应用层报错的损坏存储 JSON 归查询失败 DB_ERROR（仅查询失败，不断言底层存储故障或可重试，不按英文/驱动类型/宽范围 SQLSTATE 猜，不为此拉全量 config）。
+- 分项提交：
+  - `4d2c4b1` `test(core-apply): cover config storage read and content contrast`
+  - `7d150f8` `fix(core-apply): separate config storage reads from content rejection`
+  - 本文件所在文档提交。
+- 写区严格为 `service/core_apply.go`（登记预验/错误类型及状态读错误链）、`service/inbounds.go`（GetAllConfig/fetchUsers）、`service/{outbounds,services,endpoints}.go` GetAllConfig、`service/egress_bindings.go` injectManagedRouteRules 的 loadBindingRules 读取错误、必要时测试文件与本文档；`service/config.go`/`service/client_resource_apply.go` 现有传播与 errors.As 分类已足够，未改动；`service/import_nodes.go` 及其预处理/绑定分支未改。未改 SQL、事务、锁序、重试、运行时诊断、auth/路由或业务行为，也未改旧断言。
+
+## 产生点错误链与分类
+
+- **最小领域类型与错误链**：`core_apply.go` 的 `coreApplyVersionConflictError`/`coreApplyConfigRejectedError` 改为内嵌 `error` + `Unwrap`（明显压短上一轮包装并保持 Error()/原文本契约）；新增 `storageReadError{error}`（Error() 透传原错误文本、Unwrap 保留原因，其他调用者语义不变）与 `coreApplyStorageReadFailure{error}`（Error() 固定 `core apply database read failed`，Unwrap 保留底层链）。
+- **确知存储读取产生点统一标记**：
+  - `readBaseConfigFromDB` 读取 `settings.config` 的查询错误包裹 `storageReadError`。
+  - `InboundService.GetAllConfig`、`OutboundService.GetAllConfig`、`ServicesService.GetAllConfig`（含 `Preload("Tls")` 的主查询错误）、`EndpointService.GetAllConfig` 的查询错误包裹 `storageReadError`；其后的 `MarshalJSON`、`addUsers` 等非存储内容/构造错误保持原样。
+  - `injectManagedRouteRules` 仅在 `loadBindingRules` 读取失败处包裹 `storageReadError`；route/rules JSON 解析与后续构造错误保持原样。
+  - `fetchUsers`：SQL 文本/条件/投影不改，`Scan` 目标改为 `[]sql.NullString`（两库均验证可正确接收 NULL）。`Scan` 返回的查询/遍历/扫描/关闭错误统一包裹 `storageReadError`（GORM 单次 Scan 已处理 rows.Err/rows.Close，错误时不返回部分用户）；成功结果中任一 `!Valid`（缺 mixed、协议显式 null）返回非存储内容错误（配置拒绝）；非 NULL 的 Shadowsocks 还原/JSON/协议构造错误仍原样返回（配置拒绝）。
+  - `loadCoreApplyStateTx`/`saveCoreApplyStateTx` 的 GORM 读写错误同样包裹 `storageReadError`；`RegisterCoreApplyTx` 对 preValidate/状态读写的 `storageReadError` 统一返回固定安全错误。
+- **preValidate 分流**：`ReloadConfig` 的 `getConfigFromDB` 错误与局部 `renderInboundConfig` 错误仅在 `errors.As(storageReadError)` 时返回固定安全 `coreApplyStorageReadFailure`，其余（坏 base/route JSON、配置构造、协议 Validate、显式 NULL 等）仍走原 `coreApplyConfigRejectedError` 固定拒绝文案；`loadInbounds/Outbounds/Endpoints/ServicesByIDsTx` 查询错误也映射固定安全失败。损坏 base JSON 仍 `CONFIG_INVALID`；缺 mixed/显式 null 仍 `CONFIG_INVALID`；损坏存储 client JSON 的 SQL JSON 函数查询错误归 `DB_ERROR`（裁决范围内的查询失败，不能据此判定底层存储坏或可重试）。
+- **外层脱敏边界**：`clientRegisterCoreApplyTx` 仍仅把 `coreApplyConfigRejectedError` 映射 `CONFIG_INVALID`，其余返回固定 `clientDBError`；`ConfigService.Save` 直接返回的登记错误现在对 preValidate/状态存储错误为固定 `core apply database read failed`，不携带原始 DB 文本/SQL/DSN，且 `clientDBError` 日志也只见安全固定文本；`Unwrap` 仍可检查底层原因。Import 原有失败契约未改（既有默认固定 DB_ERROR 路径自然覆盖）。
+
+## 双库正式对照与验证证据
+
+- 保留探针：`tmp/05-apply/round21_mixed_probe.log`（原缺 mixed/坏存储 JSON/合法配置探针）、`tmp/05-apply/round20_conflation_probe.log`。
+- 正式新增测试（`service/core_apply_registration_error_test.go`，双库）：
+  - `TestCoreApplyRegistrationConfigReadFaultsBothBackends`：`full-config-resource-reads` 对 `settings`、`inbounds`、`tls`（Inbound Preload）、`outbounds`、`services`、`endpoints`、`client_egress_bindings` 的真实读取故障逐项双库命中，均返回固定 DB_ERROR、无写入、无故障后额外 SQL、无快照/state 残留；`local-render-fetch-users-read` 命中局部 `renderInboundConfig`→`fetchUsers` Raw 读取故障同样分类；`bad-base-config-json-control` 真坏 JSON 仍 CONFIG_INVALID；`config-service-save-direct-boundary` 验证旧 `ConfigService.Save` 直接返回固定安全错误、无原始注入、无 SQL 后续、无配置/审计/state 残留。
+  - `TestCoreApplyRegistrationFetchUsersContentAndStorageContrastBothBackends`：正式双库对照 valid（成功 handle 版本 1、回滚无残留）、missing mixed（CONFIG_INVALID）、explicit null（CONFIG_INVALID）、corrupt stored JSON（查询错误 DB_ERROR、无原始细节）、真实 Raw 读取故障（DB_ERROR、无部分用户/残留）；每次登记事务回滚核对快照不变、guard 释放。
+- 既有回归：真坏 inbound/配置 JSON、显式 ExpectedVersion 冲突、包装分类、单客/批量缺 mixed/Import 原有隐式默认失败、登记最后 SQL 约束全部保留并通过；凭据与 BLOB 回归 `TestAddUsersReadsJSONBLookalikeInbounds`、`TestEnabledClientNamesReadsJSONBLookalikeInbounds`、`TestRuntimeUsersDeriveShadowsocksKeysPerMethod`、`TestRuntimeUsersUseIndividualCredentials`、`TestRuntimeUsersKeepLegacyCredentialWithoutUUID`、`TestRuntimeUsersKeepCustomShadowsocks2022Key` 均通过。
+- 日志（`tmp/05-apply/`，不提交）：红灯 `round21_red_conflation.log`（修复前全配置资源读/局部 render/ConfigService.Save/损坏 JSON/真实读错误报 CONFIG_INVALID 或返回配置拒绝）；中间绿 `round21_green_conflation.log`、`round21_registration_all_green.log`；最终定向双库 `-race -count=1 -v`：`round21_target_race_dual.log`（21 顶层 PASS、34 子测试 PASS、0 FAIL、0 DATA RACE，覆盖全部 `TestCoreApplyRegistration*` 及上述旧回归/凭据 BLOB 测试）；`round21_build.log`、`round21_vet.log`、`round21_gofmt.txt`、`round21_diff_check.txt` 通过。
+- 环境：SQLite 077 临时目录 WAL/默认持久性；PG17 UTF8 私有 077 Unix socket 禁 TCP，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`；已停止临时 PG17。无现场/2095/真实凭据/公网/完整面板/其他树/新增智能体/版本/main/推送发布。
+- **未覆盖边界**：`Import` 的 `prospectiveConfig` 等独立入口未修改（沿用原行为/文案，现有 Import 回归通过）；非注册直接调用 `GetConfig` 等仍保留原错误文本语义（`storageReadError` 透传）；损坏存储 JSON 在 SQL JSON 函数层的查询错误只表示查询失败，不能断言底层存储故障或可重试；仅受影响定向测试，未跑整包、容量、真实面板、5万/10万或外网；SQLite 仅语义回归，PG 证据来自私有 PG17；跨写者 API/Import 联合、其他协议/手工 auth_user 与最终规模验证仍未覆盖，不能据此宣称可发布。
+
+---
+
+# 第十一轮收口：PG 状态锁/写错误安全边界、Recorder 实证与 fetchUsers 精简
+
+## 起点、提交与写区
+
+- 起点：`84180804c095b3caccc624c5ed75707a2f64d1d5`（干净，不合并其他提交）。
+- 分项提交：
+  - `f69046c25a8d8daa2c2310cb09ecec6f2f5fa07e` `test(core-apply): cover PG state lock, state writes and real tx SQL evidence`
+  - `c2a8e901dc9ef828f3dd507ef93351581c4814db` `fix(core-apply): sanitize state lock/write failures and trim fetchUsers copy`
+  - 本文件所在文档提交。
+- 生产写区仅 `service/core_apply.go`（登记/状态锁读写错误边界与类型）与 `service/inbounds.go:fetchUsers`；`service/client_resource_apply.go` 现有 `errors.As` 分类无需修改；未改 SQL、调用次数、锁序、事务、重试、运行时诊断、API、Import、其他模块或原业务断言。
+
+## 状态锁/读/写错误边界与统一安全处理
+
+- **遗漏根因与修复**：`lockCoreApplyStateTx` 的 PG `SELECT pg_advisory_xact_lock(1414089025, 5)` Exec 错误原先原样返回，经 `loadCoreApplyStateTx(lock=true)` → `RegisterCoreApplyTx` → `ConfigService.Save` 暴露到 API/日志；现 `lockCoreApplyStateTx` 在 Exec 出错时包裹 `storageOperationError`（Error() 透传原文供其他调用者，Unwrap 保留链），`RegisterCoreApplyTx` 通过单一 `coreApplyStorageFailureOf` 统一把 `storageReadError` 映射固定 `coreApplyStorageReadFailure`（`core apply database read failed`）、把 `storageOperationError` 映射固定中性 `coreApplyStorageOperationFailure`（`core apply database operation failed`）；两类均保留 `Unwrap` 使 `errors.Is` 可跟踪原始错误。
+- **状态写语义区分**：`saveCoreApplyStateTx` 的初始状态读取查询仍为原有读错误链（保留现有读错测试固定文案）；Create/Update 写失败改用 `storageOperationError` → 中性“database operation failed”，不再误称 database read failed。`loadCoreApplyStateTx` 普通查询读取保持读错误链；锁失败走操作错误；锁后状态行内容错误（duplicate/invalid JSON）保持原内容错误不误报 DB。
+- **登记处边界**：`RegisterCoreApplyTx` 对 preValidate、状态锁、状态读写统一安全处理；`ConfigService.Save` 直接返回固定安全错误（不携带原始 DB 文本/SQL/DSN/sentinel），`clientDBError` 日志仅见固定安全文案，客户端/Import 既有 `DB_ERROR`/`CONFIG_INVALID` 响应码与文案契约不变；非登记调用者（如直接 load/save 状态）仍收到原 Error 文本（仅类型包装可 Unwrap），版本/配置拒绝原有契约未改。登记预验其他直接 DB 读取（load*ByIDsTx、配置/资源/绑定/fetchUsers）继续沿用上一轮读取错误链。
+- **PG 锁原红与绿证**：`TestCoreApplyRegistrationPGStateLockFault` 在真实旧 `ConfigService.Save` config edit 登记阶段用 GORM `Raw().Before("gorm:raw")` 只按精确 key5 SQL 命中注入伪装 sentinel（不保存/打印 SQL 或错误原文；其他 Raw 经计数确认未拦截，含路由锁），红线见 `round22_red_lock.log`（旧实现返回原始 sentinel 文本）；修复后返回固定 `core apply database operation failed`，`errors.Is(saveErr, sentinel)` 为真，快照/配置/审计/state/LastUpdate 回滚无残留且 guard 释放。
+- **状态写错误文案测试**：`TestCoreApplyRegistrationStateWriteOperationMessageBothBackends` 双库覆盖 cold state Create（经 `ConfigService.Save`）与既有 state Update（直接 `RegisterCoreApplyTx`）注入伪装 sentinel，均验证固定中性安全文案、非 read 文案、`errors.Is` 保留、无残留/无后续写 SQL。
+
+## Recorder/SQL 证据修正与 fetchUsers 去重
+
+- **fetchUsers**：保留既有 SQL 投影与条件不变、使用 `[]sql.NullString` 单次 GORM Scan 接收 NULL；删除中间 `[]string` 整表切片，直接在原构造 `usersJson` 的循环中检查 `!raw.Valid`（返回内容拒绝错误）后取 `raw.String`；非 NULL 的 Shadowsocks 还原/协议构造错误仍原样走配置拒绝；空结果保持原 `var usersJson []json.RawMessage` nil 语义与协议行为。
+- **Recorder 修正**：原测试在 `tx := db.Begin()` 后才替换 `db.Logger`，GORM Session 已复制 Config，导致 recorder 未真正看到 tx SQL、`writes==0/afterErr==0` 为空证；现所有相关测试在 Begin 前将 logger 装到将执行事务的 db/Session（Save 直接路径同样先装 logger），并新增分类阶段 `lock.advisory`（明确认知 PG advisory lock）与 `unknown` 计数。
+- **故障注入与正证据**：查询/表扫描故障改在 `After("gorm:query"/"gorm:row")` 注入并关闭扫描行，使实际 SQL 构建/执行且 GORM Trace 记录命中错误；每条资源读取/局部 render/保存边界/对比故障均断言 `statements>0`、`errorTraces>0`（适用处）、`unknown==0`、`hits>0`、`writesAfterErr==0`，不再依赖零值或忽略未知分类；TLS 嵌套 preload 允许至多一个外层错误 Trace 且要求 `afterNormal==0`，明确不把该外层 Trace 当成额外 SQL 执行；回调/记录器只保存阶段分类与计数，不保存或打印原 SQL/错误/凭据。
+- **双库对照**：正式测试继续覆盖合法配置、缺 mixed、显式 null、损坏存储 JSON（SQL JSON 函数查询错误 DB_ERROR）、真实 Raw 读错、全配置各资源读取、局部 render、ConfigService.Save 边界、真坏配置/版本冲突/登记最后 SQL 与 Import 回归；凭据/BLOB 回归（`TestAddUsersReadsJSONBLookalikeInbounds`、`TestEnabledClientNamesReadsJSONBLookalikeInbounds`、Shadowsocks/统一凭据相关 4 项）全部通过。
+
+## 验证日志与环境边界
+
+- 红灯：`tmp/05-apply/round22_red_lock.log`（PG key5 锁旧实现返回sentinel原文；状态 Create/Update 旧实现仍返回 read failed 文案；其余已修读错与对照测试通过）；`tmp/05-apply/round21_mixed_probe.log` 保留。
+- 中间绿：`tmp/05-apply/round22_green_lock.log`（4 顶层/9 子测试 PASS）。
+- 最终定向双库 `-race -count=1 -v`：`tmp/05-apply/round22_target_race_dual.log`（58 顶层 PASS、87 子测试 PASS、1 helper 顶层 SKIP、0 FAIL、0 DATA RACE；覆盖全部 `TestCoreApplyRegistration*`（含 PG 锁/状态写/recorder 正证据/读错/NULL/坏 JSON/最后 SQL）、全部 `TestImport*`、既有单客/批量/版本/计划控制及凭据 BLOB 测试）。
+- 检查：`round22_build.log`、`round22_vet.log`、`round22_gofmt.txt`、`round22_diff_check.txt` 通过；SQLite 077 临时 WAL/默认持久性，PG17 UTF8 私有 077 Unix socket 禁用 TCP，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`，用后停止。无现场/2095/真实凭据/公网/完整面板/其他树/新增智能体/版本/main/推送发布。
+- **边界**：只做定向测试，不跑整包/容量/5万/10万/真实面板/外网；SQLite 仅语义回归，PG 锁/记录证据来自私有 PG17；PG advisory lock 故障按登记读/写错误统一固定安全文案，底层错误仅经 Unwrap 保留；其他模块/直接非登记调用者仍保持原文语义；跨写者 API/Import 联合、手工 auth_user/其他协议与最终规模仍不在本轮验证范围，不能据此宣称可发布。
+
+---
+
+# 第十二轮收口：受管路由绑定关系完整性防御与缺失行证据
+
+## 起点、写区与提交
+
+- 起点：`458ee0b431958ede3fe829173b8cc71439275dc1`（干净，不合并；原 SHA 冻结供 integration）。
+- 分项提交：
+  - `bf443a31e7e424afae79a243be46982396c062ec` `test(core-apply): cover incomplete managed route relations and literal tags`
+  - `f14f7c3c60a36a104bf6911f9631bc78967bae98` `fix(core-apply): fail closed on incomplete managed route bindings`
+  - 本文件所在文档提交。
+- 生产写区严格为 `service/egress_bindings.go` 的 `loadBindingRules`/`injectManagedRouteRules` 相关最小逻辑（`stripManagedRouteRules` 通过共同读取链自然获得分类）；新增 `service/core_apply_route_incomplete_test.go` 与本文档；未改其他生产文件、helper、SQL 文本/次数、锁序、事务、重试、路由优先级、API、Import 或原断言。
+
+## 实际表关系、现有防线与缺失行成因核查
+
+- **DELETE/INSERT 防线（更正：不等于阻断所有 UPDATE 造孤儿，见下一节）**：核对 `database/data_migration.go:143-146,164-167` 及两库实际 schema：
+  - SQLite 建表本身无 FK 约束且 `PRAGMA foreign_keys=0`，但迁移创建了 `trg_client_egress_bindings_client_insert`/`trg_client_egress_bindings_outbound_insert` 阻止插入缺 client/outbound 的绑定，并创建 `trg_clients_delete_client_egress_bindings`/`trg_outbounds_delete_client_egress_bindings` 在删除客户/出站时级联删除绑定。
+  - PG 创建 `fk_client_egress_bindings_client`/`fk_client_egress_bindings_outbound` 两个 `ON DELETE CASCADE` 外键，无触发器。
+- **实证**：隔离测试库中对停核真实受管 VLESS + Bob 环境先验证正常冷启：受管 A/B 走自有 mock marker 出口，Bob 走合法默认 echo；随后直接 DB 删除某个权威绑定所指向的 outbound 行（未执行正常 API、未删除绑定行）：SQLite/PG 均自动级联删除该绑定（`bindingCount=0`），直接再插入同 client_id/outbound_id 的孤儿绑定均被触发器/FK 拒绝（`orphanInsertRejected=true`）；精确数据库/绑定/identity/出站快照前后一致，恢复原出站行与绑定后快照完全还原且冷启 A/B/Bob 回路线路正常。因此该 DELETE/INSERT 路径无法保留孤儿绑定；但这只证明删除父行级联与插入拒绝，不能推出 UPDATE 重新指向无法制造孤儿——下一节实测 SQLite UPDATE 可制造孤儿。本轮未禁用触发器/外键/强删绑定，不把该路由损坏状态伪称正常 API 可造，也不以任意拨号失败宣称保护；初始错误夹具尝试日志保留在 `round23_red_route_incomplete_initial_fixture.log`。
+
+## 实证缺陷与最小修复
+
+- **实际可造缺陷**：数据库并不阻止 client.name / outbound.tag 被直接改为空串（正常 API 有业务校验，但损坏/历史数据可在不破坏关系约束下存在空字段）。原 `loadBindingRules` 用 `INNER JOIN` 取行，`injectManagedRouteRules` 在生成循环中对 `row.ClientName == "" || row.OutboundTag == ""` 静默 `continue`：该绑定仍被权威表保留却丢失生成规则，客户可能落回默认出口；`stripManagedRouteRules` 也把空字段绑定当作正常规则集合参与校验，ConfigService.Save 的 config edit 分支可在不拒绝的情况下成功。
+- **修复**：
+  - `loadBindingRules` 保持单次按 `client_id ASC` 的有序读取与相同投影，改为 `LEFT JOIN clients/outbounds`，用 `sql.NullString` 接收可能缺失的 name/tag，保留每一条权威绑定；逐行校验两侧 join 结果存在且 name/tag 非空（`String == ""`，不 `TrimSpace`，带空白字面标签合法），任何缺失/空字段整批返回固定安全内容错误 `managed route bindings reference incomplete client or outbound data`（不包含 tag/名称/JSON/SQL/凭据）。真实查询错误包裹 `newStorageReadError(err)` 继续 05 存储错误链；关系/内容错误不冒充存储读错误。
+  - `injectManagedRouteRules` 去掉对 `INNER JOIN`/空字段的静默跳过与二次 `newStorageReadError` 包装，直接传播 `loadBindingRules` 的分类结果；空字段/关系异常整次生成安全失败，不猜出口、不修库、不改默认、不禁用客户，也不丢手工规则。`stripManagedRouteRules` 经同一错误链在写入前整笔失败；既有手工规则/顺序/空白字面标签保留语义不变。
+- **双库验证**：`empty-client-name`、`empty-outbound-tag` 在 SQLite/PG 使 inject/strip 均安全拒绝且 `storageRead=false`、错误无 tag/哨兵/SQL/JSON、绑定数不变；`valid-whitespace-literal-and-adjacent-manual-rules` 验证 `" exit-pad "` 字面 outbound 原样生成、前后相邻手工规则与顺序保留、strip 后移除受管规则且保留手工/顶层配置；`query-failure-stays-storage-read-error` 验证 `client_egress_bindings` 读取故障在 inject 与 strip 中均为 `storageReadError` 且 `errors.Is` 可追溯；`config-save-incomplete-binding-keeps-manual-rules` 验证真实 config edit 在空 tag 绑定存在时整笔拒绝、已存手工规则与绑定不变；`missing-relations-blocked-by-production-constraints` 双库验证缺 outbound/client 删除级联与孤儿插入拒绝。
+
+## 验证日志与环境边界
+
+- 红灯：`tmp/05-apply/round23_red_route_incomplete.log`（修复前 empty-client-name/empty-outbound-tag 的 inject 与 strip 均成功返回、strip 查询故障未标 storage、ConfigService.Save config edit 成功；DB 防线子项与空白字面控制通过）；初始夹具尝试日志 `round23_red_route_incomplete_initial_fixture.log` 保留。
+- 中间绿：`tmp/05-apply/round23_green_route_incomplete.log`（2 顶层/8 子测试 PASS）。
+- 最终定向双库 `-race -count=1 -v`：`tmp/05-apply/round23_target_race_dual.log`（17 顶层 PASS、38 子测试 PASS、0 FAIL、0 DATA RACE；覆盖新增双库关系/空字段/字面/查询故障/config save 测试、`TestCoreApplyRegistrationConfigReadFaultsBothBackends`、`TestBinding*`、`TestConfigSave*`、`TestClientRouteDomainExactManagedRuleStripDualBackend`、`TestClientRouteDomainExactTagCompiledDataPlanePG`、`TestClientRouteDomainRouteValidationGuardsDualBackend`、真实冷启接缝 `TestCoreApplyRouteGuardStoppedMaintenanceRenameDeleteRecreate`、`TestImportBindings*`/`TestImportBindingConflictRollsBackWholeTransaction`/`TestImportRejectedWhenImplicitDefaultWouldBeBound`、`TestCoreApplyImport*`）。
+- 检查：`round23_build.log`、`round23_vet.log`、`round23_gofmt.txt`、`round23_diff_check.txt` 通过；SQLite 077 临时 WAL/默认持久性，PG17 UTF8 私有 077 Unix socket 禁用 TCP，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`，用后停止。未触碰现场/2095/公网/凭据/面板/VM/其他树/新增智能体/版本/main/推送发布。
+- **边界**：仅定向测试，不跑整包/容量/5万/10万；SQLite 仅语义回归，PG/触发器证据来自私有 PG17；上轮仅验证 DELETE/INSERT 防线，UPDATE 重新指向可造孤儿的问题由下一节纠正；正常 API 不可制造该损坏状态，空字段损坏/历史数据路径已安全失败；不宣称其他数据库损坏/跨写者/最终规模可发布。
+
+
+---
+
+# 第十三轮收口：UPDATE 造孤儿实证、正式真启回归与 loadBindingRules 单投影
+
+## 起点、提交与写区
+
+- 起点：`fdf4472cf06737b5738143868ac3277914aeced9`（干净，不合并）。
+- 分项提交：
+  - `55919e02a063ecebdca796a35f0e24214bfbb4f3` `test(core-apply): add real null/empty and missing-side route binding regressions`
+  - `41ddc73136b7bc0eb85e84a37b82eff0d05bee5d` `refactor(core-apply): project managed binding rules in one slice`
+  - 本文件所在文档提交。
+- 生产仅改 `service/egress_bindings.go` `loadBindingRules` 单投影最小优化（`injectManagedRouteRules`/`stripManagedRouteRules` 沿同一错误链）；测试仅改 `service/core_apply_route_incomplete_test.go`；未改 database/其他生产文件/helper/原断言；归档夹具仅在 ignored `tmp/`，不提交。
+
+## UPDATE 重新指向造孤儿的旧/新候选实测（安全红绿）
+
+- 在 ignored `tmp/05-apply/round24-archive/` 用 `git archive` 精确旧 `458ee0b431958ede3fe829173b8cc71439275dc1` 与候选 `fdf4472cf06737b5738143868ac3277914aeced9`，两侧复制同一私有最小测试差异 `private_test.go`（保留 `private-test.patch`、`bases.txt`，不提交），真实 SQLite `routeGuardSetup` 停核，将已有客户 A 权威绑定的 `outbound_id` 直接 SQL `UPDATE` 到确证不存在的正 ID（不改客户、原出口及路由，不删绑定行）：
+  - **旧 458ee0b 红证（`round24_archive_old.log`）**：`UPDATE` `RowsAffected=1`、绑定仍为受损行、客户/原出站/绑定数/identity 均未改；真实 `GetConfig` 与 `StartCore` 均成功、核心运行并创建新 Box；真实数据面探针客户 A 返回合法默认 echo `DIRECT-ECHO`（应为自有 `EXIT-RG-A`），客户 B 仍 `EXIT-RG-B`、Bob 仍 `DIRECT-ECHO`；版本状态 `4/4/0` 未推进；原地恢复绑定后 A=`EXIT-RG-A`、B=`EXIT-RG-B`、Bob=`DIRECT-ECHO` 恢复。补测 `UPDATE binding.client_id` 到确证不存在正 ID 同样被旧候选接受并让客户 A 实测 `DIRECT-ECHO`。
+  - **候选 fdf4472 绿证（`round24_archive_new.log`）**：相同 SQLite `UPDATE` 造成同样受损绑定后，真实 `GetConfig`、`StartCore` 均以固定安全内容错误拒绝（`storageRead=false`、`fixedContent=true`、无 sentinel/SQL/JSON/URI），不运行、无新 Box、无水位/状态推进、`GetConfig/StartCore` 后受损绑定与数据库/identity 原样保留；原地恢复原 `outbound_id` 后 exact 快照还原且真实冷启 A/B/Bob 标记全部正确；缺客户 `UPDATE client_id` 同样拒绝并安全返回。
+  - **PG17**：两侧实测 `UPDATE client_egress_bindings SET outbound_id/client_id` 到不存在正 ID 均被现有 `ON DELETE CASCADE` 外键拒绝（`outboundUpdateRejected=true`、`clientUpdateRejected=true`、绑定未变）。
+  - 结论纠正：第 12 轮“不能产生孤儿”仅适用于 DELETE 级联/INSERT 触发器，不适用于 SQLite UPDATE 重新指向（FK 关闭且触发器不覆盖 UPDATE）；该损坏是直接 SQL 故障注入，不能宣称正常 API 可制造；候选左连接+空/NULL 校验已安全失败，不依赖未来数据库 UPDATE 约束修复。
+
+## 正式永久回归、安全日志与 loadBindingRules 单投影
+
+- **真实 NULL/空字段 GetConfig/StartCore 回归**：`TestCoreApplyRouteIncompleteNullAndEmptyFieldsRealStartBothBackends` 双库复用真实受管 VLESS A/B + Bob 停核夹具，分别将客户 A 名或绑定出站 tag 直接改为 `NULL`/空串，真实 `GetConfig` 与 `StartCore` 均固定安全内容错误拒绝（`storageRead=false`、无原始名称/UUID/tag/SQL/JSON 泄露），核心不运行/无新 Box/无虚假 applied/版本状态与配置/绑定/身份/审计快照均不变；原地恢复原值后 exact 快照还原并真实冷启复核 A/B/Bob 出口标记。
+- **历史表左右缺失夹具**：`TestManagedRouteBindingHistoricalFixtureMissingSides` 在独立私有 SQLite 历史最小表（无触发器/FK，不删除/禁用生产约束）验证 `missing-right-outbound`（binding 指向不存在 outbound）与 `missing-left-client`（binding 指向不存在 client）使 `loadBindingRules`/`injectManagedRouteRules`/`stripManagedRouteRules` 全部固定安全内容失败且非 `storageReadError`、无 tag/name/SQL/JSON 泄露；合法按 client_id 排序与空白字面 tag 保留通过。
+- **PG FK UPDATE 正式对照**：`missing-relations-delete-insert-blocked` 中 PG 额外断言 `binding.outbound_id`/`client_id` UPDATE 到不存在正 ID 被 FK 拒绝且绑定不变；日志明确 `pgFkChecked` 与 `pgFkUpdateRejected`，SQLite 不伪报 PG 检查。
+- **注释与安全错误输出纠正**：将第 12 轮过宽注释/日志改为仅声明 DELETE/INSERT 防线并指出 SQLite UPDATE 漏洞已归档复验；新文件所有 `t.Fatal(err)` 原错误回显改为 `routeIncompleteFatal(stage, err)` 安全阶段/分类摘要（仅错误长度/storageRead/字段布尔，不打印原 SQL/错误/凭据/JSON）；已有测试其余失败输出已审计为布尔/计数/安全 marker。
+- **loadBindingRules 单投影**：核查全部调用（injectManagedRouteRules、stripManagedRouteRules、validateBindingsAgainstManualRules、ensureNoBoundImplicitDefault、bindingPairSet）只使用 name/tag，未使用绑定 ID；移除 `managedBindingRule` 的 `ClientId`/`OutboundId` 及 `scanned` 第二份全量切片，改为单次有序 `LEFT JOIN` 直接 `COALESCE(clients.name,'') AS client_name, COALESCE(outbounds.tag,'') AS outbound_tag` Scan 到 `[]managedBindingRule`（按 `client_id ASC`），空/NULL 都变成空串后归属内容拒绝（不 TrimSpace、空白字面合法、不让 NULL 成为存储错误）；真实查询错误仍包 `newStorageReadError(err)` 保留 05 存储错误链；不扩大修改其他 helper。
+
+## 验证日志、环境与边界
+
+- 归档红/绿：`tmp/05-apply/round24_archive_old.log`（旧 SQLite orphan UPDATE 实走默认出口 `DIRECT-ECHO` 红、PG/FK 子项通过）、`tmp/05-apply/round24_archive_new.log`（候选拒绝/恢复与 PG FK 全绿）；可复验 `tmp/05-apply/round24-archive/{private_test.go,private-test.patch,bases.txt,old,new}` 仅 ignored 不提交。
+- 正式测试：`tmp/05-apply/round24_formal_preopt.log`（优化前新增正式回归通过）、`tmp/05-apply/round24_green_route_bindings.log`（优化后 4 顶层/13 子测试 PASS）；最终定向双库 `-race -count=1 -v`：`tmp/05-apply/round24_target_race_dual.log`（53 顶层 PASS、91 子测试 PASS、1 helper 顶层 SKIP、0 FAIL、0 DATA RACE；覆盖新增 NULL/空字段真启、历史表左右缺失、DELETE/INSERT 防线、PG FK UPDATE、字面/手工规则/查询故障/config save、现有登记读取故障、绑定/字面路线、真实冷启接缝及全部 `TestImport*`/`TestCoreApplyImport*`）。
+- 检查：`round24_build.log`、`round24_vet.log`、`round24_gofmt.txt`、`round24_diff_check.txt` 通过；SQLite 私有 077 临时 WAL/默认持久性，PG17 UTF8 私有 077 Unix socket 禁 TCP，`fsync=on`、`synchronous_commit=on`、`full_page_writes=on`，用后停止。无现场/2095/真实凭据/公网/面板/VM/其他树/其他智能体/版本/main/推送发布。
+- **边界**：仅新旧归档定点与相关定向测试，不跑整包/容量/5万/10万；SQLite 仅语义回归，PG/触发器/外键证据来自私有 PG17；UPDATE 孤儿为直接 SQL 故障注入，正常 API 不可制造；第 12 轮过宽结论已修正；数据库 constraints 未来修复不在本树；跨写者/其他损坏/最终规模仍不宣称可发布。
