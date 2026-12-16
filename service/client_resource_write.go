@@ -378,6 +378,9 @@ func validateClientOutboundAssignment(tx *gorm.DB, clientID uint, clientName str
 	if ce != nil {
 		return ce
 	}
+	if err := lockRouteConfigSharedTx(tx); err != nil {
+		return clientDBError("route config lock", err)
+	}
 	return validateClientOutboundAssignmentLocked(tx, clientID, clientName, outboundID, locked)
 }
 
@@ -516,6 +519,9 @@ func (s *ClientResourceService) CreateClient(raw json.RawMessage, actor string) 
 		lockedOutbounds, ce := lockClientOutboundRowsTx(tx, []uint{*outboundID})
 		if ce != nil {
 			return nil, ce
+		}
+		if err := lockRouteConfigSharedTx(tx); err != nil {
+			return nil, clientDBError("route config lock", err)
 		}
 		if ce := validateClientOutboundAssignmentLocked(tx, 0, client.Name, *outboundID, lockedOutbounds); ce != nil {
 			return nil, ce
@@ -1249,14 +1255,21 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 			changes["inbounds"] = ids
 		}
 	}
-	if outboundRebind {
-		lockIDs := []uint{*newOutboundID}
+	boundNameChanged := hasOldBinding && candidate.Name != client.Name
+	if outboundRebind || boundNameChanged {
+		lockIDs := make([]uint, 0, 2)
+		if outboundRebind {
+			lockIDs = append(lockIDs, *newOutboundID)
+		}
 		if hasOldBinding {
 			lockIDs = append(lockIDs, oldBinding)
 		}
 		lockedOutbounds, ce := lockClientOutboundRowsTx(tx, lockIDs)
 		if ce != nil {
 			return nil, ce
+		}
+		if err := lockRouteConfigSharedTx(tx); err != nil {
+			return nil, clientDBError("route config lock", err)
 		}
 		if hasOldBinding {
 			oldRow, ok := lockedOutbounds[oldBinding]
@@ -1265,10 +1278,16 @@ func (s *ClientResourceService) PatchClient(id uint, raw json.RawMessage, actor 
 			}
 			beforeState.OutboundTag = strings.TrimSpace(oldRow.Tag)
 		}
-		if ce := validateClientOutboundAssignmentLocked(tx, id, candidate.Name, *newOutboundID, lockedOutbounds); ce != nil {
-			return nil, ce
+		if outboundRebind {
+			if ce := validateClientOutboundAssignmentLocked(tx, id, candidate.Name, *newOutboundID, lockedOutbounds); ce != nil {
+				return nil, ce
+			}
+			changes["outboundId"] = *newOutboundID
+		} else if boundNameChanged {
+			if err := validateBoundClientNameAgainstStoredConfig(tx, candidate.Name, beforeState.OutboundTag); err != nil {
+				return nil, clientFieldErr("OUTBOUND_CONFLICT", "name", err.Error())
+			}
 		}
-		changes["outboundId"] = *newOutboundID
 	}
 	if len(changes) == 0 && len(updates) == 0 &&
 		(!hasNewInbounds || equalUintSlices(newInbounds, oldInbounds)) &&

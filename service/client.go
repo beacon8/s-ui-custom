@@ -429,6 +429,80 @@ func loadExistingClientIDs(tx *gorm.DB, ids []uint) (map[uint]bool, error) {
 	return out, nil
 }
 
+// lockManagedClientRenameSharedTx detects actual renames of exclusively bound
+// legacy clients and coordinates them with route-config/manual-rule writers.
+// It runs after client row/name locks and outbound row locks and acquires the
+// route-config shared lock at most once; unbound or unchanged-name edits do not
+// take it.
+func lockManagedClientRenameSharedTx(tx *gorm.DB, incoming []*model.Client) error {
+	if len(incoming) == 0 {
+		return nil
+	}
+	ids := make([]uint, 0, len(incoming))
+	byID := make(map[uint]*model.Client, len(incoming))
+	for _, c := range incoming {
+		if c == nil || c.Id == 0 {
+			continue
+		}
+		ids = append(ids, c.Id)
+		byID[c.Id] = c
+	}
+	ids = normalizeUintList(ids)
+	if len(ids) == 0 {
+		return nil
+	}
+	currentNames, err := loadClientNamesByIDsTx(tx, ids)
+	if err != nil {
+		return err
+	}
+	bindings, err := GetBindingByClientIDs(tx, ids)
+	if err != nil {
+		return err
+	}
+	type renamedBound struct {
+		client *model.Client
+		outID  uint
+	}
+	var renames []renamedBound
+	outIDs := make([]uint, 0)
+	for _, id := range ids {
+		oldName, ok := currentNames[id]
+		if !ok {
+			continue
+		}
+		c := byID[id]
+		if c == nil || strings.TrimSpace(c.Name) == oldName {
+			continue
+		}
+		if outID, bound := bindings[id]; bound {
+			renames = append(renames, renamedBound{client: c, outID: outID})
+			outIDs = append(outIDs, outID)
+		}
+	}
+	if len(renames) == 0 {
+		return nil
+	}
+	locked, err := lockOutboundRowsByIDsTx(tx, outIDs)
+	if err != nil {
+		return err
+	}
+	if err := lockRouteConfigSharedTx(tx); err != nil {
+		return err
+	}
+	tagOwner := make(map[string]string, len(renames))
+	boundUsers := make(map[string]string, len(renames))
+	for _, rename := range renames {
+		outbound, ok := locked[rename.outID]
+		if !ok {
+			return common.NewErrorf("exclusive outbound %d does not exist", rename.outID)
+		}
+		newName := strings.TrimSpace(rename.client.Name)
+		tagOwner[outbound.Tag] = newName
+		boundUsers[newName] = outbound.Tag
+	}
+	return validateProspectiveBindingsAgainstStoredRoute(tx, tagOwner, boundUsers)
+}
+
 func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, hostname string) ([]uint, error) {
 	var err error
 	var inboundIds []uint
@@ -465,6 +539,11 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		}
 		if clientLegacySaveAfterNameCheckHook != nil {
 			clientLegacySaveAfterNameCheckHook(act)
+		}
+		if act == "edit" {
+			if err = lockManagedClientRenameSharedTx(tx, []*model.Client{&client}); err != nil {
+				return nil, err
+			}
 		}
 		var resetUsage bool
 		if act == "edit" {
@@ -631,6 +710,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		}
 		if clientLegacySaveAfterNameCheckHook != nil {
 			clientLegacySaveAfterNameCheckHook(act)
+		}
+		if err = lockManagedClientRenameSharedTx(tx, clients); err != nil {
+			return nil, err
 		}
 		if len(inboundIds) > 0 {
 			err = s.updateLinksWithFixedInbounds(tx, clients, hostname)
