@@ -22,7 +22,7 @@ func TestRelayInboundOptionsBothBackends(t *testing.T) {
 		srv, token, _ := clientResourceServer(t)
 		panel := loginClientResource(t, srv)
 		db := database.GetDB()
-		groups := []model.SubscriptionGroup{{SubID: "bound"}, {SubID: "unbound"}, {SubID: "other"}}
+		groups := []model.SubscriptionGroup{{SubID: "bound"}, {SubID: "unbound"}, {SubID: "other"}, {SubID: "many"}}
 		inbounds := []model.Inbound{
 			{Tag: "Alpha"}, {Tag: "beta_1"}, {Tag: "betaX1"}, {Tag: "other-only"},
 		}
@@ -57,6 +57,14 @@ func TestRelayInboundOptionsBothBackends(t *testing.T) {
 			{GroupId: groups[0].Id, ClientId: first, SubID: "second", Revoked: true},
 			{GroupId: groups[1].Id, ClientId: unbound, SubID: "unbound"},
 			{GroupId: groups[2].Id, ClientId: other, SubID: "other"},
+		}
+		var orderedNames []string
+		for i := 55; i > 0; i-- {
+			name := fmt.Sprintf("preview-member-%02d", i)
+			orderedNames = append(orderedNames, name)
+			members = append(members, model.SubscriptionMember{
+				GroupId: groups[3].Id, ClientId: makeClient(name, inbounds[0].Id), SubID: name,
+			})
 		}
 		for _, member := range members {
 			if err := db.Create(&member).Error; err != nil {
@@ -117,6 +125,29 @@ func TestRelayInboundOptionsBothBackends(t *testing.T) {
 			if len(selected.Items) != 1 || !reflect.DeepEqual(selected.MemberNames, []string{"first-member", "first-client-id"}) {
 				t.Fatalf("backfill and member order: %+v", selected)
 			}
+			previewPath := path + fmt.Sprintf("%d&inboundId=%d", groups[3].Id, inbounds[0].Id)
+			preview := get(previewPath)
+			if !reflect.DeepEqual(preview.MemberNames, orderedNames[:20]) || preview.NextMemberAfter == 0 {
+				t.Fatalf("first preview page includes %d names and cursor %d", len(preview.MemberNames), preview.NextMemberAfter)
+			}
+			queries := log.all()
+			memberSQL := queries[len(queries)-1]
+			if !strings.Contains(memberSQL, "sm.group_id =") || !strings.Contains(memberSQL, "ci.inbound_id =") ||
+				!strings.Contains(memberSQL, "sm.id >") || !strings.Contains(memberSQL, "LIMIT 21") {
+				t.Fatalf("preview query is not a scoped keyset page: %s", memberSQL)
+			}
+			preview2 := get(previewPath + fmt.Sprintf("&memberAfter=%d", preview.NextMemberAfter))
+			if !reflect.DeepEqual(preview2.MemberNames, orderedNames[20:40]) || preview2.NextMemberAfter <= preview.NextMemberAfter {
+				t.Fatalf("second preview page: %+v", preview2)
+			}
+			preview3 := get(previewPath + fmt.Sprintf("&memberAfter=%d", preview2.NextMemberAfter))
+			if !reflect.DeepEqual(preview3.MemberNames, orderedNames[40:]) || preview3.NextMemberAfter != 0 {
+				t.Fatalf("last preview page: %+v", preview3)
+			}
+			largest := get(previewPath + "&limit=50")
+			if !reflect.DeepEqual(largest.MemberNames, orderedNames[:50]) || largest.NextMemberAfter <= preview2.NextMemberAfter {
+				t.Fatalf("50-member page: count=%d cursor=%d", len(largest.MemberNames), largest.NextMemberAfter)
+			}
 			if other := get(groupPath + fmt.Sprintf("&inboundId=%d", inbounds[3].Id)); len(other.Items) != 0 || len(other.MemberNames) != 0 {
 				t.Fatalf("other group backfill: %+v", other)
 			}
@@ -124,7 +155,10 @@ func TestRelayInboundOptionsBothBackends(t *testing.T) {
 			if !fallback.Unbound || len(fallback.Items) != 1 || fallback.Items[0].ID != inbounds[0].Id || fallback.NextAfter == 0 {
 				t.Fatalf("unbound group fallback: %+v", fallback)
 			}
-			for _, bad := range []string{path + "999999", groupPath + "&limit=51", groupPath + "&after=-1"} {
+			for _, bad := range []string{
+				path + "999999", groupPath + "&limit=51", groupPath + "&after=-1",
+				previewPath + "&limit=51", previewPath + "&memberAfter=-1", groupPath + "&memberAfter=1",
+			} {
 				_, _, msg, _ := iv6Req(t, auth.client, http.MethodGet, srv.URL+auth.base+bad, auth.token, "", "", auth.token == "")
 				if msg.Success || msg.Obj != nil {
 					t.Fatalf("invalid options request fell back: %s", bad)

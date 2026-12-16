@@ -21,20 +21,26 @@ type relayInboundOption struct {
 }
 
 type relayInboundOptions struct {
-	Items       []relayInboundOption `json:"items"`
-	NextAfter   uint                 `json:"nextAfter,omitempty"`
-	Unbound     bool                 `json:"unbound"`
-	MemberNames []string             `json:"memberNames,omitempty"`
+	Items           []relayInboundOption `json:"items"`
+	NextAfter       uint                 `json:"nextAfter,omitempty"`
+	Unbound         bool                 `json:"unbound"`
+	MemberNames     []string             `json:"memberNames,omitempty"`
+	NextMemberAfter uint                 `json:"nextMemberAfter,omitempty"`
 }
 
 func (a *ApiService) GetRelayInboundOptions(c *gin.Context) {
 	groupID, groupErr := strconv.ParseUint(c.Query("groupId"), 10, strconv.IntSize-1)
 	after, afterErr := strconv.ParseUint(c.DefaultQuery("after", "0"), 10, strconv.IntSize-1)
 	inboundID, inboundErr := strconv.ParseUint(c.DefaultQuery("inboundId", "0"), 10, strconv.IntSize-1)
-	limit, limitErr := strconv.Atoi(c.DefaultQuery("limit", "25"))
+	memberAfter, memberAfterErr := strconv.ParseUint(c.DefaultQuery("memberAfter", "0"), 10, strconv.IntSize-1)
+	defaultLimit := "25"
+	if inboundID > 0 {
+		defaultLimit = "20"
+	}
+	limit, limitErr := strconv.Atoi(c.DefaultQuery("limit", defaultLimit))
 	q := strings.TrimSpace(c.Query("q"))
-	if groupID == 0 || groupErr != nil || afterErr != nil || inboundErr != nil || limitErr != nil ||
-		limit < 1 || limit > 50 || len(q) > 256 || (inboundID > 0 && (after > 0 || q != "")) {
+	if groupID == 0 || groupErr != nil || afterErr != nil || inboundErr != nil || memberAfterErr != nil || limitErr != nil ||
+		limit < 1 || limit > 50 || len(q) > 256 || (inboundID > 0 && (after > 0 || q != "")) || (inboundID == 0 && memberAfter > 0) {
 		jsonMsg(c, "relayInboundOptions", common.NewError("invalid inbound options query"))
 		return
 	}
@@ -69,7 +75,24 @@ func (a *ApiService) GetRelayInboundOptions(c *gin.Context) {
 			if len(result.Items) == 0 || !hasBound {
 				return nil
 			}
-			return groupInbounds.Where("ci.inbound_id = ?", inboundID).Order("sm.id").Pluck("member.name", &result.MemberNames).Error
+			// Membership IDs are unique and preserve subscription group order.
+			var members []struct {
+				ID   uint
+				Name string
+			}
+			if err := groupInbounds.Select("sm.id, member.name").
+				Where("ci.inbound_id = ? AND sm.id > ?", inboundID, memberAfter).
+				Order("sm.id").Limit(limit + 1).Scan(&members).Error; err != nil {
+				return err
+			}
+			if len(members) > limit {
+				members = members[:limit]
+				result.NextMemberAfter = members[limit-1].ID
+			}
+			for _, member := range members {
+				result.MemberNames = append(result.MemberNames, member.Name)
+			}
+			return nil
 		}
 		if q != "" {
 			literal := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(strings.ToLower(q))

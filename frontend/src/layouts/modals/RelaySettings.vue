@@ -225,7 +225,17 @@
             </template>
           </a-alert>
           <div v-if="applyInboundId && !applyLoading && !applyError" class="relay-hint preview-members">
-            {{ previewMembers || $t('relay.noBoundMembers') }} {{ $t('relay.sharePreview') }}
+            {{ previewMemberNames.join('、') || $t('relay.noBoundMembers') }} {{ $t('relay.sharePreview') }}
+            <a-button
+              v-if="nextMemberAfter"
+              size="small"
+              type="link"
+              :loading="previewMoreLoading"
+              @click="loadMorePreviewMembers"
+            >
+              {{ $t('relay.loadMoreMembers') }}
+            </a-button>
+            <div v-if="previewMoreError" class="relay-error" role="alert">{{ $t('failed') }}</div>
           </div>
           <div
             v-if="applyPlanId > 0 && selectedPlanUses.length"
@@ -433,6 +443,7 @@ interface InboundOptionsReply {
   items: InboundOption[]
   nextAfter?: number
   memberNames?: string[]
+  nextMemberAfter?: number
 }
 
 const props = defineProps<{
@@ -464,7 +475,10 @@ const defaultInboundId = ref(0)
 const applyInboundId = ref(0)
 const defaultRows = ref<AddrRow[]>([])
 const applyPlanId = ref(0)
-const previewMembers = ref('')
+const previewMemberNames = ref<string[]>([])
+const nextMemberAfter = ref(0)
+const previewMoreLoading = ref(false)
+const previewMoreError = ref(false)
 let groupEpoch = 0
 let optionsSeq = 0
 let defaultSeq = 0
@@ -572,7 +586,7 @@ async function openGroup() {
   applyLoading.value = false
   applyError.value = false
   applyPlanId.value = 0
-  previewMembers.value = ''
+  resetMemberPreview()
   planEditorVisible.value = false
   if (!loading.value) return
   try {
@@ -695,6 +709,24 @@ function chooseApplyInbound() {
   return loadApplyInbound()
 }
 
+function resetMemberPreview() {
+  previewMemberNames.value = []
+  nextMemberAfter.value = 0
+  previewMoreLoading.value = false
+  previewMoreError.value = false
+}
+
+async function readMemberPreview(inboundId: number, memberAfter?: number) {
+  const msg = await HttpUtils.get<InboundOptionsReply>('api/relayInboundOptions', {
+    groupId: props.groupId,
+    inboundId,
+    memberAfter,
+  })
+  const option = msg.success ? msg.obj?.items?.find(row => row.id === inboundId) : undefined
+  if (!option) return null
+  return { option, names: msg.obj.memberNames ?? [], nextAfter: msg.obj.nextMemberAfter ?? 0 }
+}
+
 async function loadApplyInbound() {
   const epoch = groupEpoch
   const seq = ++applySeq
@@ -702,22 +734,40 @@ async function loadApplyInbound() {
   applyOption.value = optionRows.value.find(row => row.id === id) ?? applyOption.value
   applyLoading.value = true
   applyError.value = false
-  previewMembers.value = ''
+  resetMemberPreview()
   const needsDetails = !defaultRowsByInbound.value[id]
-  const [msg, rows] = await Promise.all([
-    HttpUtils.get<InboundOptionsReply>('api/relayInboundOptions', { groupId: props.groupId, inboundId: id }),
+  const [page, rows] = await Promise.all([
+    readMemberPreview(id),
     needsDetails ? loadInbound(id) : Promise.resolve(null),
   ])
   if (!active(epoch) || applySeq !== seq) return
   applyLoading.value = false
-  const option = msg.success ? msg.obj?.items?.find(row => row.id === id) : undefined
-  if (!option || (needsDetails && !rows)) {
+  if (!page || (needsDetails && !rows)) {
     applyError.value = true
     return
   }
-  applyOption.value = option
+  applyOption.value = page.option
   if (rows) defaultRowsByInbound.value[id] = rows
-  previewMembers.value = (msg.obj.memberNames ?? []).join('、')
+  previewMemberNames.value = page.names
+  nextMemberAfter.value = page.nextAfter
+}
+
+async function loadMorePreviewMembers() {
+  const after = nextMemberAfter.value
+  if (!after || previewMoreLoading.value) return
+  const epoch = groupEpoch
+  const seq = applySeq
+  previewMoreLoading.value = true
+  previewMoreError.value = false
+  const page = await readMemberPreview(applyInboundId.value, after)
+  if (!active(epoch) || applySeq !== seq) return
+  previewMoreLoading.value = false
+  if (!page) {
+    previewMoreError.value = true
+    return
+  }
+  previewMemberNames.value.push(...page.names)
+  nextMemberAfter.value = page.nextAfter
 }
 
 watch(() => [props.visible, props.groupId] as const, openGroup, { immediate: true, flush: 'sync' })

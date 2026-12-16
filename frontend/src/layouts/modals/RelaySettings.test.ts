@@ -178,6 +178,98 @@ describe('RelaySettings group inbound options', () => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
+  it('keeps loaded members on failure, retries the same cursor and applies to the whole group relation', async () => {
+    let failSecondPage = true
+    transport = installTransport((req) => {
+      if (req.url === 'api/relayPlans' || req.url === 'api/relayBindings') return ok([])
+      if (req.url === 'api/inbounds') return details(11)
+      if (req.url === 'api/assignRelayPlan') return ok(null)
+      if (req.url !== optionsPath) return fail('unexpected request')
+      if (req.params.memberAfter === 20) {
+        if (failSecondPage) return fail('preview unavailable', null, 503)
+        return ok({ items: [first], memberNames: ['second page member'], nextMemberAfter: 40 })
+      }
+      if (req.params.memberAfter === 40) return ok({ items: [first], memberNames: ['last page member'] })
+      if (req.params.inboundId === 11) return ok({ items: [first], memberNames: ['first page member'], nextMemberAfter: 20 })
+      return ok({ items: [first] })
+    })
+    const wrapper = mountRelay()
+    await flushPromises()
+    expect(Data().clients).toEqual([])
+    const preview = wrapper.get('.preview-members')
+    const more = i18n.global.t('relay.loadMoreMembers')
+    const readMore = () => button(more).trigger('click')
+    expect(preview.text()).toContain('first page member')
+
+    await readMore()
+    await flushPromises()
+    expect(preview.text()).toContain('first page member')
+    expect(preview.get('[role="alert"]').text()).toBe(i18n.global.t('failed'))
+    await button(i18n.global.t('relay.applyToGroup', { name: 'One' })).trigger('click')
+    await flushPromises()
+    expect(posted('api/assignRelayPlan')).toEqual([{ groupId: '1', inboundId: '11', planId: '0' }])
+
+    failSecondPage = false
+    await readMore()
+    await flushPromises()
+    expect(preview.text()).toContain('first page member、second page member')
+    expect(preview.find('[role="alert"]').exists()).toBe(false)
+    await readMore()
+    await flushPromises()
+    expect(preview.text()).toContain('first page member、second page member、last page member')
+    expect(button(more)).toBeUndefined()
+    expect(transport.find('GET', optionsPath).flatMap(req => req.params.memberAfter ? [req.params.memberAfter] : [])).toEqual([20, 20, 40])
+    expect(transport.find('GET', 'api/inbounds')).toHaveLength(1)
+    expect(transport.requests.some(req => req.url === 'api/load' || req.url.startsWith('api/clients'))).toBe(false)
+  })
+
+  it('discards delayed member pages on inbound or group change and when closing and reopening', async () => {
+    const pending = [deferred(), deferred(), deferred()]
+    let nextRequest = 0
+    transport = installTransport((req) => {
+      if (req.url === 'api/relayPlans' || req.url === 'api/relayBindings') return ok([])
+      if (req.url === 'api/inbounds') return details(Number(req.params.id))
+      if (req.url !== optionsPath) return fail('unexpected request')
+      if (req.params.memberAfter) return pending[nextRequest++].promise
+      if (req.params.inboundId === 11) return ok({ items: [first], memberNames: ['first current'], nextMemberAfter: 20 })
+      if (req.params.inboundId === 22) return ok({ items: [second], memberNames: ['second current'] })
+      if (req.params.inboundId === 33) return ok({ items: [other], memberNames: ['other current'], nextMemberAfter: 30 })
+      return ok({ items: req.params.groupId === 1 ? [first, second] : [other] })
+    })
+    const wrapper = mountRelay()
+    const readMore = async () => {
+      await button(i18n.global.t('relay.loadMoreMembers')).trigger('click')
+      await flushPromises()
+    }
+    const members = () => wrapper.get('.preview-members').text()
+    await flushPromises()
+    await readMore()
+    await choose(1, 22)
+    pending[0].resolve(ok({ items: [first], memberNames: ['late inbound name'] }))
+    await flushPromises()
+    expect(members()).toContain('second current')
+    expect(members()).not.toContain('late inbound name')
+
+    await choose(1, 11)
+    await readMore()
+    await wrapper.setProps({ groupId: 2 })
+    await flushPromises()
+    pending[1].resolve(fail('late group failure'))
+    await flushPromises()
+    expect(members()).toContain('other current')
+    expect(wrapper.find('.preview-members [role="alert"]').exists()).toBe(false)
+
+    await readMore()
+    await wrapper.setProps({ visible: false })
+    await wrapper.setProps({ visible: true })
+    await flushPromises()
+    pending[2].resolve(ok({ items: [other], memberNames: ['late closed name'], nextMemberAfter: 60 }))
+    await flushPromises()
+    expect(members()).toContain('other current')
+    expect(members()).not.toContain('late closed name')
+    expect(nextRequest).toBe(3)
+  })
+
   it('distinguishes an options failure from an unbound group and retries explicitly', async () => {
     let down = true
     transport = installTransport((req) => {
