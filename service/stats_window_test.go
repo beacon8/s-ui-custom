@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"runtime"
@@ -419,18 +421,54 @@ func TestStatsWindowOverflowRejectedDualBackend(t *testing.T) {
 			t.Fatalf("GetStats aggregate overflow result=%v, want nil", got)
 		}
 		statsWindowAssertErrorSafe(t, "aggregate overflow", err)
+		if statsWindowBackendName(t) == config.DBPostgres {
+			if err.Error() != "traffic stats aggregate overflow" || !errors.Is(err, strconv.ErrRange) {
+				t.Fatalf("PostgreSQL aggregate overflow err=%v, want exact parse-range classification preserving ErrRange", err)
+			}
+		} else if err.Error() != "traffic stats query failed" {
+			t.Fatalf("SQLite untyped aggregate overflow err=%v, want fixed safe query failure without substring guessing", err)
+		}
 		t.Logf("STATS_WINDOW_OVERFLOW backend=%s aggregate_rejected=true err=%q", statsWindowBackendName(t), err.Error())
 
 		maxInt := int(^uint(0) >> 1)
+		spanFits := int64(maxInt) <= math.MaxInt64/3600
 		gotRange, err := (&StatsService{}).GetStats("user", "missing", maxInt, 0, 0)
-		if err == nil {
-			t.Fatalf("GetStats limit overflow returned nil error and result=%v", gotRange)
+		if spanFits {
+			// 32-bit int max * 3600 fits int64: a valid large-window request
+			// must not be misreported as overflow.
+			if err != nil {
+				t.Fatalf("int-width %d max limit should fit int64 span, got err=%v", strconv.IntSize, err)
+			}
+			if gotRange == nil {
+				t.Fatal("int-width max limit returned nil result")
+			}
+			statsWindowDecode(t, gotRange, "int-width max limit")
+			t.Logf("STATS_WINDOW_OVERFLOW backend=%s int_bits=%d max_limit_fits=true no_overflow_report=true", statsWindowBackendName(t), strconv.IntSize)
+		} else {
+			if err == nil {
+				t.Fatalf("GetStats limit overflow returned nil error and result=%v", gotRange)
+			}
+			if gotRange != nil {
+				t.Fatalf("GetStats limit overflow result=%v, want nil", gotRange)
+			}
+			if !errors.Is(err, errStatsWindowOverflow) {
+				t.Fatalf("GetStats limit overflow err=%v, want errStatsWindowOverflow", err)
+			}
+			statsWindowAssertErrorSafe(t, "limit overflow", err)
+			t.Logf("STATS_WINDOW_OVERFLOW backend=%s int_bits=%d limit_rejected=true err=%q", statsWindowBackendName(t), strconv.IntSize, err.Error())
 		}
-		if gotRange != nil {
-			t.Fatalf("GetStats limit overflow result=%v, want nil", gotRange)
+		if _, err := statsWindowCheckedMul(math.MaxInt64/3600+1, 3600); !errors.Is(err, errStatsWindowOverflow) {
+			t.Fatalf("checked int64 multiply overflow err=%v, want errStatsWindowOverflow", err)
 		}
-		statsWindowAssertErrorSafe(t, "limit overflow", err)
-		t.Logf("STATS_WINDOW_OVERFLOW backend=%s limit_rejected=true err=%q", statsWindowBackendName(t), err.Error())
+		if _, err := statsWindowCheckedMul(math.MinInt64, -1); !errors.Is(err, errStatsWindowOverflow) {
+			t.Fatalf("checked MinInt64*-1 err=%v, want errStatsWindowOverflow", err)
+		}
+		if _, err := statsWindowCheckedSub(math.MinInt64, 1); !errors.Is(err, errStatsWindowOverflow) {
+			t.Fatalf("checked MinInt64-1 err=%v, want errStatsWindowOverflow", err)
+		}
+		if _, err := statsWindowCheckedSub(math.MaxInt64, -1); !errors.Is(err, errStatsWindowOverflow) {
+			t.Fatalf("checked MaxInt64-(-1) err=%v, want errStatsWindowOverflow", err)
+		}
 	})
 }
 
@@ -513,8 +551,8 @@ func statsWindowExplainPlan(t *testing.T, db *gorm.DB, backend string, start, en
 	const numBuckets = int64(360)
 	const bucketSpan = int64(10)
 	threshold := numBuckets * bucketSpan
-	query := statsWindowAggregateSQL(1)
-	args := []any{start, threshold, numBuckets - 1, start, bucketSpan, "user", "measure", start, end}
+	query := statsWindowAggregateSQL(backend == config.DBSQLite)
+	args := []any{start, threshold, numBuckets - 1, start, bucketSpan, []string{"user"}, "measure", start, end}
 	var prefix string
 	if backend == config.DBPostgres {
 		prefix = "EXPLAIN (FORMAT TEXT) "
@@ -626,5 +664,256 @@ func TestStatsWindowRowBoundMeasurementDualBackend(t *testing.T) {
 		}
 		t.Logf("STATS_WINDOW_MEASURE_NARROW backend=%s stats_queries=%d total_queries=%d stats_rows_returned=%d num_buckets=%d buckets_present=%d",
 			statsWindowBackendName(t), narrowQueries, narrowTotal, narrowRows, narrowRes.NumBuckets, len(narrowRes.Stats))
+	})
+}
+
+func statsWindowRawInsert(t *testing.T, db *gorm.DB, resource, tag string, dateTime, direction, traffic any) {
+	t.Helper()
+	if err := db.Exec("INSERT INTO stats (resource, tag, date_time, direction, traffic) VALUES (?, ?, ?, ?, ?)",
+		resource, tag, dateTime, direction, traffic).Error; err != nil {
+		t.Fatalf("raw insert stats row: %v", err)
+	}
+}
+
+func statsWindowRawInsertNullDirection(t *testing.T, db *gorm.DB, resource, tag string, dateTime int64, traffic int64) {
+	t.Helper()
+	if err := db.Exec("INSERT INTO stats (resource, tag, date_time, direction, traffic) VALUES (?, ?, ?, NULL, ?)",
+		resource, tag, dateTime, traffic).Error; err != nil {
+		t.Fatalf("raw insert NULL direction stats row: %v", err)
+	}
+}
+
+func statsWindowRawInsertNullTraffic(t *testing.T, db *gorm.DB, resource, tag string, dateTime int64, direction bool) {
+	t.Helper()
+	if err := db.Exec("INSERT INTO stats (resource, tag, date_time, direction, traffic) VALUES (?, ?, ?, ?, NULL)",
+		resource, tag, dateTime, direction).Error; err != nil {
+		t.Fatalf("raw insert NULL traffic stats row: %v", err)
+	}
+}
+
+func statsWindowRawTypes(t *testing.T, db *gorm.DB, resource, tag string) []string {
+	t.Helper()
+	rows, err := db.Raw("SELECT date_time, direction, traffic, typeof(date_time), typeof(direction), typeof(traffic) FROM stats WHERE resource = ? AND tag = ? ORDER BY id", resource, tag).Rows()
+	if err != nil {
+		t.Fatalf("raw typeof query: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var dt, direction, traffic any
+		var td, tdir, ttr string
+		if err := rows.Scan(&dt, &direction, &traffic, &td, &tdir, &ttr); err != nil {
+			t.Fatalf("scan raw typeof row: %v", err)
+		}
+		out = append(out, fmt.Sprintf("date=%v(%T,typeof=%s) direction=%v(%T,typeof=%s) traffic=%v(%T,typeof=%s)", dt, dt, td, direction, direction, tdir, traffic, traffic, ttr))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("raw typeof rows: %v", err)
+	}
+	return out
+}
+
+func statsWindowRawMatchedCount(t *testing.T, db *gorm.DB, resource, tag string, start, end int64) int64 {
+	t.Helper()
+	var count int64
+	if err := db.Raw("SELECT COUNT(*) FROM stats WHERE resource = ? AND tag = ? AND date_time > ? AND date_time <= ?",
+		resource, tag, start, end).Scan(&count).Error; err != nil {
+		t.Fatalf("raw matched count: %v", err)
+	}
+	return count
+}
+
+func statsWindowTraceGetStats(t *testing.T, db *gorm.DB, resource, tag string, start, end int64) (any, error, int64, int) {
+	t.Helper()
+	oldLogger := db.Logger
+	trace := &statsWindowTraceLogger{Interface: oldLogger}
+	db.Logger = trace
+	var got any
+	var err error
+	func() {
+		defer func() { db.Logger = oldLogger }()
+		got, err = (&StatsService{}).GetStats(resource, tag, 100, start, end)
+	}()
+	_, statsRows, totalQueries := trace.snapshot()
+	return got, err, statsRows, totalQueries
+}
+
+func TestStatsWindowAggregateErrorClassification(t *testing.T) {
+	rangeErr := &strconv.NumError{Func: "ParseInt", Num: "9223372036854775808", Err: strconv.ErrRange}
+	got := statsWindowAggregateError(rangeErr)
+	if got == nil || got.Error() != "traffic stats aggregate overflow" || !errors.Is(got, strconv.ErrRange) {
+		t.Fatalf("range classification err=%v, want safe overflow preserving ErrRange", got)
+	}
+	syntaxErr := &strconv.NumError{Func: "ParseInt", Num: "1.5", Err: strconv.ErrSyntax}
+	got = statsWindowAggregateError(syntaxErr)
+	if got == nil || got.Error() != "invalid traffic stats aggregate result" || !errors.Is(got, strconv.ErrSyntax) {
+		t.Fatalf("syntax classification err=%v, want safe invalid result preserving ErrSyntax", got)
+	}
+	raw := errors.New("server text mentions integer overflow and out of range")
+	got = statsWindowAggregateError(raw)
+	if got == nil || got.Error() != "traffic stats query failed" {
+		t.Fatalf("untyped error classification err=%v, want fixed query failure without substring guessing", got)
+	}
+	if !errors.Is(got, raw) {
+		t.Fatalf("untyped error classification lost cause: %v", got)
+	}
+	statsWindowAssertErrorSafe(t, "classification", got)
+	t.Logf("STATS_WINDOW_ERROR_CLASSIFY range=true syntax=true untyped_text_not_guessed=true sanitized=true")
+}
+
+func TestStatsWindowAbnormalRowsDualBackend(t *testing.T) {
+	forEachBackend(t, func(t *testing.T) {
+		backend := statsWindowBackendName(t)
+		db := statsWindowSetupBackend(t, 60)
+
+		// Legal normalized layout: GORM bool and raw integer 0/1 are accepted.
+		if backend == config.DBSQLite {
+			statsWindowInsert(t, db, []model.Stats{{Resource: "user", Tag: "legalgorm", DateTime: 15001, Direction: true, Traffic: 7}})
+			legalTypes := statsWindowRawTypes(t, db, "user", "legalgorm")
+			if len(legalTypes) != 1 || !strings.Contains(legalTypes[0], "typeof=integer") {
+				t.Fatalf("legal GORM sqlite types=%v, want integer", legalTypes)
+			}
+			statsWindowRawInsert(t, db, "user", "legalraw", int64(15001), int64(1), int64(7))
+			statsWindowRawInsert(t, db, "user", "legalraw", int64(15002), int64(0), int64(3))
+			rawTypes := statsWindowRawTypes(t, db, "user", "legalraw")
+			for _, line := range rawTypes {
+				if !strings.Contains(line, "typeof=integer") {
+					t.Fatalf("legal raw sqlite types=%v, want all integer", rawTypes)
+				}
+			}
+			gotLegal, errLegal, rowsLegal, _ := statsWindowTraceGetStats(t, db, "user", "legalraw", 15000, 15100)
+			if errLegal != nil || gotLegal == nil || rowsLegal > 1 {
+				t.Fatalf("legal raw integer layout err=%v rows=%d got=%v", errLegal, rowsLegal, gotLegal)
+			}
+			t.Logf("STATS_WINDOW_SQLITE_LEGAL_TYPES gorm=%v raw=%v accepted=true", legalTypes, rawTypes)
+		}
+
+		// NULL direction and NULL traffic are matched abnormal rows on both
+		// SQLite and PostgreSQL; they must reject without silently counting.
+		statsWindowInsert(t, db, []model.Stats{{Resource: "user", Tag: "null_dir", DateTime: 16001, Direction: true, Traffic: 5}})
+		statsWindowRawInsertNullDirection(t, db, "user", "null_dir", 16002, 7)
+		got, err, rows, totalQueries := statsWindowTraceGetStats(t, db, "user", "null_dir", 16000, 16100)
+		if err == nil || got != nil || !errors.Is(err, errStatsInvalidAggregation) {
+			t.Fatalf("%s NULL direction err=%v got=%v, want errStatsInvalidAggregation", backend, err, got)
+		}
+		statsWindowAssertErrorSafe(t, "NULL direction", err)
+		if rows > 1 || totalQueries > 2 {
+			t.Fatalf("%s NULL direction rows=%d totalQueries=%d, want bounded <=1/<=2", backend, rows, totalQueries)
+		}
+		t.Logf("STATS_WINDOW_NULL backend=%s null_direction_rejected=true err=%q rows_returned=%d total_queries=%d", backend, err.Error(), rows, totalQueries)
+
+		statsWindowInsert(t, db, []model.Stats{{Resource: "user", Tag: "null_traffic", DateTime: 16001, Direction: true, Traffic: 5}})
+		statsWindowRawInsertNullTraffic(t, db, "user", "null_traffic", 16002, true)
+		got, err, rows, totalQueries = statsWindowTraceGetStats(t, db, "user", "null_traffic", 16000, 16100)
+		if err == nil || got != nil || !errors.Is(err, errStatsInvalidAggregation) {
+			t.Fatalf("%s NULL traffic err=%v got=%v, want errStatsInvalidAggregation", backend, err, got)
+		}
+		statsWindowAssertErrorSafe(t, "NULL traffic", err)
+		if rows > 1 || totalQueries > 2 {
+			t.Fatalf("%s NULL traffic rows=%d totalQueries=%d, want bounded <=1/<=2", backend, rows, totalQueries)
+		}
+		t.Logf("STATS_WINDOW_NULL backend=%s null_traffic_rejected=true err=%q rows_returned=%d total_queries=%d", backend, err.Error(), rows, totalQueries)
+
+		if backend != config.DBSQLite {
+			return
+		}
+
+		// SQLite REAL date_time inside the range creates many floating-point
+		// buckets before the old post-scan check; narrow window has 1 bucket,
+		// so the guard must collapse 400 abnormal rows into one bounded invalid
+		// group and reject instead of returning unbounded floating groups.
+		statsWindowSetBucketSeconds(t, db, 60)
+		const realStart, realEnd = int64(20000), int64(20100)
+		const realNumBuckets = 1
+		for i := 0; i < 400; i++ {
+			statsWindowRawInsert(t, db, "user", "realtime", float64(realStart)+0.5+float64(i)*0.2, int64(1), int64(1))
+		}
+		realTypes := statsWindowRawTypes(t, db, "user", "realtime")
+		matched := statsWindowRawMatchedCount(t, db, "user", "realtime", realStart, realEnd)
+		got, err, rows, totalQueries = statsWindowTraceGetStats(t, db, "user", "realtime", realStart, realEnd)
+		t.Logf("STATS_WINDOW_SQLITE_DYNAMIC case=real_date matched=%d rows_returned=%d num_buckets=%d stats_queries_total=%d first_types=%s err=%v", matched, rows, realNumBuckets, totalQueries, realTypes[0], err)
+		if rows > realNumBuckets {
+			t.Errorf("SQLite REAL date_time stats query returned %d rows > numBuckets %d (unbounded floating groups)", rows, realNumBuckets)
+		}
+		if err == nil || got != nil || !errors.Is(err, errStatsInvalidAggregation) {
+			t.Errorf("SQLite REAL date_time err=%v got=%v, want guarded errStatsInvalidAggregation", err, got)
+		} else {
+			statsWindowAssertErrorSafe(t, "SQLite REAL date_time", err)
+		}
+
+		// Abnormal direction integer 2 and text must not silently count in
+		// either direction.
+		statsWindowSetBucketSeconds(t, db, 60)
+		for _, tc := range []struct {
+			name     string
+			tag      string
+			abnormal any
+			dateTime any
+		}{
+			{name: "dir_two", tag: "dir_two", abnormal: int64(2), dateTime: int64(30002)},
+			{name: "dir_text", tag: "dir_text", abnormal: "not-a-bool", dateTime: int64(30002)},
+		} {
+			statsWindowRawInsert(t, db, "user", tc.tag, int64(30001), false, int64(5))
+			statsWindowRawInsert(t, db, "user", tc.tag, tc.dateTime, tc.abnormal, int64(7))
+			types := statsWindowRawTypes(t, db, "user", tc.tag)
+			got, err, rows, totalQueries = statsWindowTraceGetStats(t, db, "user", tc.tag, 30000, 30100)
+			t.Logf("STATS_WINDOW_SQLITE_DYNAMIC case=%s types=%v rows_returned=%d err=%v", tc.name, types, rows, err)
+			if err == nil || got != nil || !errors.Is(err, errStatsInvalidAggregation) {
+				t.Errorf("SQLite abnormal direction %s err=%v got=%v, want guarded errStatsInvalidAggregation", tc.name, err, got)
+			} else {
+				statsWindowAssertErrorSafe(t, "SQLite abnormal direction "+tc.name, err)
+			}
+			if rows > 1 || totalQueries > 2 {
+				t.Errorf("SQLite abnormal direction %s rows=%d totalQueries=%d, want bounded <=1/<=2", tc.name, rows, totalQueries)
+			}
+		}
+
+		// Invalid traffic text/REAL must not silently sum zero/float or be
+		// dropped.
+		for _, tc := range []struct {
+			name    string
+			tag     string
+			traffic any
+		}{
+			{name: "traffic_text", tag: "traffic_text", traffic: "not-a-number"},
+			{name: "traffic_real", tag: "traffic_real", traffic: 1.5},
+		} {
+			statsWindowRawInsert(t, db, "user", tc.tag, int64(31001), true, int64(5))
+			statsWindowRawInsert(t, db, "user", tc.tag, int64(31002), true, tc.traffic)
+			types := statsWindowRawTypes(t, db, "user", tc.tag)
+			got, err, rows, totalQueries = statsWindowTraceGetStats(t, db, "user", tc.tag, 31000, 31100)
+			t.Logf("STATS_WINDOW_SQLITE_DYNAMIC case=%s types=%v rows_returned=%d err=%v", tc.name, types, rows, err)
+			if err == nil || got != nil || !errors.Is(err, errStatsInvalidAggregation) {
+				t.Errorf("SQLite invalid traffic %s err=%v got=%v, want guarded errStatsInvalidAggregation", tc.name, err, got)
+			} else {
+				statsWindowAssertErrorSafe(t, "SQLite invalid traffic "+tc.name, err)
+			}
+			if rows > 1 || totalQueries > 2 {
+				t.Errorf("SQLite invalid traffic %s rows=%d totalQueries=%d, want bounded <=1/<=2", tc.name, rows, totalQueries)
+			}
+		}
+
+		// Abnormal rows outside the requested range must not pollute or fail
+		// this window; only the valid in-range row is counted.
+		statsWindowSetBucketSeconds(t, db, 60)
+		statsWindowRawInsert(t, db, "user", "outside_dirty", int64(32001), int64(1), int64(9))
+		statsWindowRawInsert(t, db, "user", "outside_dirty", float64(31999.5), int64(1), int64(999))
+		statsWindowRawInsert(t, db, "user", "outside_dirty", float64(32200.5), int64(1), int64(888))
+		statsWindowRawInsert(t, db, "user", "outside_dirty", int64(31999), int64(2), int64(777))
+		statsWindowRawInsert(t, db, "user", "outside_dirty", int64(32201), int64(1), "not-a-number")
+		statsWindowRawInsertNullDirection(t, db, "user", "outside_dirty", 31950, 666)
+		statsWindowRawInsert(t, db, "user", "outside_dirty", "not-a-time", int64(1), int64(555))
+		got, err, rows, totalQueries = statsWindowTraceGetStats(t, db, "user", "outside_dirty", 32000, 32100)
+		if err != nil || got == nil {
+			t.Fatalf("out-of-range abnormal rows polluted valid window: err=%v got=%v", err, got)
+		}
+		outRes := statsWindowDecode(t, got, "outside_dirty")
+		if !reflect.DeepEqual(outRes.Stats, map[int64][]int64{0: {9, 0}}) {
+			t.Fatalf("out-of-range abnormal rows result=%v, want only valid row {0:[9,0]}", outRes.Stats)
+		}
+		if rows > 1 || totalQueries > 2 {
+			t.Fatalf("out-of-range query rows=%d totalQueries=%d, want bounded <=1/<=2", rows, totalQueries)
+		}
+		t.Logf("STATS_WINDOW_SQLITE_DYNAMIC case=outside_dirty valid_only=true rows_returned=%d total_queries=%d", rows, totalQueries)
 	})
 }

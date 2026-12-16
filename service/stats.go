@@ -6,7 +6,6 @@ import (
 	"math"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -267,6 +266,7 @@ const statsWindowMaxBuckets = int64(360)
 var (
 	errStatsWindowOverflow     = errors.New("traffic stats range overflow")
 	errStatsInvalidAggregation = errors.New("invalid traffic stats aggregate result")
+	errStatsAggregateType      = errors.New("unexpected traffic stats aggregate integer type")
 )
 
 type statsWindowReadError struct {
@@ -284,15 +284,12 @@ func (v *statsWindowExactInt) Scan(src any) error {
 	case int64:
 		*v = statsWindowExactInt(x)
 		return nil
-	case int32:
-		*v = statsWindowExactInt(x)
-		return nil
 	case []byte:
 		return v.parse(string(x))
 	case string:
 		return v.parse(x)
 	default:
-		return fmt.Errorf("unexpected traffic stats integer type %T", src)
+		return fmt.Errorf("%w: %T", errStatsAggregateType, src)
 	}
 }
 
@@ -337,43 +334,72 @@ func statsWindowCheckedSub(a, b int64) (int64, error) {
 }
 
 func statsWindowAggregateError(err error) error {
-	if err == nil {
-		return nil
+	var numErr *strconv.NumError
+	if errors.As(err, &numErr) {
+		if errors.Is(numErr.Err, strconv.ErrRange) {
+			return &statsWindowReadError{msg: "traffic stats aggregate overflow", cause: err}
+		}
+		if errors.Is(numErr.Err, strconv.ErrSyntax) {
+			return &statsWindowReadError{msg: "invalid traffic stats aggregate result", cause: err}
+		}
 	}
 	if errors.Is(err, strconv.ErrRange) {
 		return &statsWindowReadError{msg: "traffic stats aggregate overflow", cause: err}
 	}
-	lower := strings.ToLower(err.Error())
-	if strings.Contains(lower, "overflow") || strings.Contains(lower, "out of range") {
-		return &statsWindowReadError{msg: "traffic stats aggregate overflow", cause: err}
-	}
-	if errors.Is(err, strconv.ErrSyntax) || strings.Contains(lower, "unexpected traffic stats integer") {
+	if errors.Is(err, strconv.ErrSyntax) || errors.Is(err, errStatsAggregateType) {
 		return &statsWindowReadError{msg: "invalid traffic stats aggregate result", cause: err}
 	}
 	return &statsWindowReadError{msg: "traffic stats query failed", cause: err}
 }
 
-func statsWindowAggregateSQL(resourceCount int) string {
-	marks := "?"
-	if resourceCount > 1 {
-		marks = strings.TrimSuffix(strings.Repeat("?,", resourceCount), ",")
-	}
-	return fmt.Sprintf(`SELECT bucket,
-       SUM(CASE WHEN direction THEN traffic ELSE 0 END) AS up_traffic,
-       SUM(CASE WHEN NOT direction THEN traffic ELSE 0 END) AS down_traffic,
-       SUM(CASE WHEN direction IS NULL OR traffic IS NULL THEN 1 ELSE 0 END) AS invalid_rows
+const statsWindowAggregateSQLSQLite = `SELECT bucket,
+       SUM(CASE WHEN invalid_flag = 0 AND direction = 1 THEN traffic ELSE 0 END) AS up_traffic,
+       SUM(CASE WHEN invalid_flag = 0 AND direction = 0 THEN traffic ELSE 0 END) AS down_traffic,
+       SUM(CASE WHEN invalid_flag = 1 THEN 1 ELSE 0 END) AS invalid_rows
+FROM (
+    SELECT CASE
+             WHEN typeof(date_time) <> 'integer' THEN 0
+             WHEN date_time - ? >= ? THEN ?
+             ELSE (date_time - ?) / ?
+           END AS bucket,
+           CASE
+             WHEN typeof(date_time) <> 'integer'
+               OR typeof(direction) <> 'integer'
+               OR direction NOT IN (0, 1)
+               OR typeof(traffic) <> 'integer'
+             THEN 1 ELSE 0
+           END AS invalid_flag,
+           direction,
+           traffic
+    FROM stats
+    WHERE resource IN ? AND tag = ? AND date_time > ? AND date_time <= ?
+) AS stats_bucket_rows
+GROUP BY bucket
+ORDER BY bucket`
+
+const statsWindowAggregateSQLPostgres = `SELECT bucket,
+       SUM(CASE WHEN invalid_flag = 0 AND direction THEN traffic ELSE 0 END) AS up_traffic,
+       SUM(CASE WHEN invalid_flag = 0 AND NOT direction THEN traffic ELSE 0 END) AS down_traffic,
+       SUM(CASE WHEN invalid_flag = 1 THEN 1 ELSE 0 END) AS invalid_rows
 FROM (
     SELECT CASE
              WHEN date_time - ? >= ? THEN ?
              ELSE (date_time - ?) / ?
            END AS bucket,
+           CASE WHEN direction IS NULL OR traffic IS NULL THEN 1 ELSE 0 END AS invalid_flag,
            direction,
            traffic
     FROM stats
-    WHERE resource IN (%s) AND tag = ? AND date_time > ? AND date_time <= ?
+    WHERE resource IN ? AND tag = ? AND date_time > ? AND date_time <= ?
 ) AS stats_bucket_rows
 GROUP BY bucket
-ORDER BY bucket`, marks)
+ORDER BY bucket`
+
+func statsWindowAggregateSQL(sqliteGuard bool) string {
+	if sqliteGuard {
+		return statsWindowAggregateSQLSQLite
+	}
+	return statsWindowAggregateSQLPostgres
 }
 
 func (s *StatsService) GetStats(resource string, tag string, limit int, start int64, end int64) (any, error) {
@@ -425,19 +451,11 @@ func (s *StatsService) GetStats(resource string, tag string, limit int, start in
 	if resource == "endpoint" {
 		resources = []string{"inbound", "outbound"}
 	}
-	args := make([]any, 0, 8+len(resources))
-	args = append(args, startTime, threshold, numBuckets-1, startTime, bucketSpan)
-	for _, r := range resources {
-		args = append(args, r)
-	}
-	args = append(args, tag, startTime, endTime)
-
+	args := []any{startTime, threshold, numBuckets - 1, startTime, bucketSpan, resources, tag, startTime, endTime}
 	db := database.GetDB()
-	if db == nil {
-		return nil, statsWindowAggregateError(errors.New("database is not initialized"))
-	}
+	query := statsWindowAggregateSQL(db.Dialector != nil && db.Dialector.Name() == "sqlite")
 	var rows []statsWindowBucketRow
-	if err := db.Raw(statsWindowAggregateSQL(len(resources)), args...).Scan(&rows).Error; err != nil {
+	if err := db.Raw(query, args...).Scan(&rows).Error; err != nil {
 		return nil, statsWindowAggregateError(err)
 	}
 	if len(rows) > int(numBuckets) {
