@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -421,7 +422,8 @@ func TestCronJobPersistentStatsRegisteredEntryBothBackends(t *testing.T) {
 			t.Fatalf("cycle1 releases=%d acquires=%d", releases, lifecycle.calls())
 		}
 		statsJobRequireUsage(t, db, row.Id, 5, 7, "history on")
-		statsJobRequireHistory(t, db, row.Name, 5, 7, "history on")
+		statsJobRequireHistory(t, db, row.Id, row.Name, 5, 7, "history on")
+		statsJobRequireOnline(t, "history on", []string{"job-in"}, []string{"direct"}, []string{row.Name})
 		if pending, ok := tracker.PendingTrafficBatch(); ok {
 			t.Fatalf("cycle1 left pending %+v", pending)
 		}
@@ -448,7 +450,8 @@ func TestCronJobPersistentStatsRegisteredEntryBothBackends(t *testing.T) {
 			t.Fatalf("history-disabled settlement = %+v", reports.last(t).Result.Settlements[0])
 		}
 		statsJobRequireUsage(t, db, row.Id, 8, 11, "history off")
-		statsJobRequireHistory(t, db, row.Name, 5, 7, "history off")
+		statsJobRequireHistory(t, db, row.Id, row.Name, 5, 7, "history off")
+		statsJobRequireOnline(t, "history off", []string{"job-in"}, []string{"direct"}, []string{row.Name})
 		if atomic.LoadInt32(&releases) != 2 || lifecycle.calls() != 2 {
 			t.Fatalf("cycle2 releases=%d acquires=%d", releases, lifecycle.calls())
 		}
@@ -469,14 +472,15 @@ func statsJobRequireUsage(t *testing.T, db *gorm.DB, id uint, wantUp, wantDown i
 	}
 }
 
-func statsJobRequireHistory(t *testing.T, db *gorm.DB, user string, wantUp, wantDown int64, label string) {
+func statsJobRequireHistory(t *testing.T, db *gorm.DB, clientID uint, name string, wantUp, wantDown int64, label string) {
 	t.Helper()
+	tag := fmt.Sprintf("%d", clientID)
 	var rows []struct {
 		Direction bool
 		Traffic   int64
 	}
-	if err := db.Raw(`SELECT direction, COALESCE(SUM(traffic),0) AS traffic FROM stats WHERE resource = 'user' AND tag = ? GROUP BY direction`, user).Scan(&rows).Error; err != nil {
-		t.Fatalf("%s history: %v", label, err)
+	if err := db.Raw(`SELECT direction, COALESCE(SUM(traffic),0) AS traffic FROM stats WHERE resource = 'client' AND tag = ? GROUP BY direction`, tag).Scan(&rows).Error; err != nil {
+		t.Fatalf("%s client history: %v", label, err)
 	}
 	var up, down int64
 	for _, row := range rows {
@@ -487,7 +491,32 @@ func statsJobRequireHistory(t *testing.T, db *gorm.DB, user string, wantUp, want
 		}
 	}
 	if up != wantUp || down != wantDown {
-		t.Fatalf("%s history = %d/%d, want %d/%d", label, up, down, wantUp, wantDown)
+		t.Fatalf("%s client history id=%s = %d/%d, want %d/%d", label, tag, up, down, wantUp, wantDown)
+	}
+	var oldRows int64
+	if err := db.Model(&model.Stats{}).Where("resource = ? AND tag = ?", "user", name).Count(&oldRows).Error; err != nil {
+		t.Fatalf("%s legacy user history count: %v", label, err)
+	}
+	if oldRows != 0 {
+		t.Fatalf("%s legacy managed user history rows for %q = %d, want 0", label, name, oldRows)
+	}
+	var duplicateBuckets int64
+	if err := db.Raw(`SELECT COUNT(*) FROM (SELECT date_time, direction, COUNT(*) AS c FROM stats WHERE resource = 'client' AND tag = ? GROUP BY date_time, direction HAVING COUNT(*) > 1) dup`, tag).Scan(&duplicateBuckets).Error; err != nil {
+		t.Fatalf("%s client history duplicate query: %v", label, err)
+	}
+	if duplicateBuckets != 0 {
+		t.Fatalf("%s client history duplicate bucket rows = %d, want 0", label, duplicateBuckets)
+	}
+}
+
+func statsJobRequireOnline(t *testing.T, label string, wantInbound, wantOutbound, wantUser []string) {
+	t.Helper()
+	got, err := (&service.StatsService{}).GetOnlines()
+	if err != nil {
+		t.Fatalf("%s GetOnlines: %v", label, err)
+	}
+	if !slices.Equal(got.Inbound, wantInbound) || !slices.Equal(got.Outbound, wantOutbound) || !slices.Equal(got.User, wantUser) {
+		t.Fatalf("%s online = in:%v out:%v user:%v, want in:%v out:%v user:%v", label, got.Inbound, got.Outbound, got.User, wantInbound, wantOutbound, wantUser)
 	}
 }
 
@@ -612,7 +641,7 @@ func TestCronJobPersistentStatsFailureReportedNotFallback(t *testing.T) {
 		t.Fatalf("refusal report = %+v count=%d", reports.last(t), reports.count())
 	}
 	statsJobRequireUsage(t, db, row.Id, 0, 0, "refusal no usage")
-	statsJobRequireHistory(t, db, row.Name, 0, 0, "refusal no history")
+	statsJobRequireHistory(t, db, row.Id, row.Name, 0, 0, "refusal no history")
 	if tracker.TrafficBatchMode() {
 		t.Fatal("refusal switched tracker into batch mode")
 	}
