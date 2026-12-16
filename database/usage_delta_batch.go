@@ -22,7 +22,8 @@ type ClientUsageDelta struct {
 // ApplyClientUsageDeltas adds at most one delta per client inside the caller's
 // transaction. The caller must roll back on error and retry only uncommitted
 // traffic. The SELECT skips deleted clients and initializes missing usage from
-// legacy columns. On conflict, the current totals are incremented without
+// legacy columns. A short write is accepted only when it is explained by
+// deleted clients. On conflict, the current totals are incremented without
 // changing the baseline or cycle, so resets can interleave with accounting.
 func ApplyClientUsageDeltas(tx *gorm.DB, deltas []ClientUsageDelta) error {
 	rows := make([]ClientUsageDelta, 0, len(deltas))
@@ -59,7 +60,7 @@ func ApplyClientUsageDeltas(tx *gorm.DB, deltas []ClientUsageDelta) error {
 			args = append(args, row.ClientId, row.Up, row.Down, row.OnlineAt)
 		}
 		values := placeholders + strings.Repeat(","+placeholders, len(chunk)-1)
-		if err := tx.Exec(`WITH d(client_id, up, down, online_at) AS (VALUES `+values+`)
+		result := tx.Exec(`WITH d(client_id, up, down, online_at) AS (VALUES `+values+`)
 			INSERT INTO client_usage (client_id, total_up, total_down, base_up, base_down, online_at, cycle)
 			SELECT c.id, COALESCE(c.total_up,0)+COALESCE(c.up,0)+d.up, COALESCE(c.total_down,0)+COALESCE(c.down,0)+d.down,
 			       COALESCE(c.total_up,0), COALESCE(c.total_down,0), d.online_at, 0
@@ -68,8 +69,28 @@ func ApplyClientUsageDeltas(tx *gorm.DB, deltas []ClientUsageDelta) error {
 			ON CONFLICT (client_id) DO UPDATE SET
 				total_up = client_usage.total_up + (SELECT d.up FROM d WHERE d.client_id = excluded.client_id),
 				total_down = client_usage.total_down + (SELECT d.down FROM d WHERE d.client_id = excluded.client_id),
-				online_at = CASE WHEN excluded.online_at > 0 THEN excluded.online_at ELSE client_usage.online_at END`, args...).Error; err != nil {
+				online_at = CASE WHEN excluded.online_at > 0 THEN excluded.online_at ELSE client_usage.online_at END`, args...)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == int64(len(chunk)) {
+			continue
+		}
+		if result.RowsAffected < 0 || result.RowsAffected > int64(len(chunk)) {
+			return fmt.Errorf("client usage batch affected unexpected row count: %d for %d deltas", result.RowsAffected, len(chunk))
+		}
+		// The write locks live PostgreSQL clients until commit, and SQLite
+		// serializes writers. Count only this chunk in the same transaction.
+		ids := make([]uint, len(chunk))
+		for i, row := range chunk {
+			ids[i] = row.ClientId
+		}
+		var live int64
+		if err := tx.Table("clients").Where("id IN ?", ids).Count(&live).Error; err != nil {
 			return err
+		}
+		if result.RowsAffected != live {
+			return fmt.Errorf("client usage batch affected %d rows for %d live clients", result.RowsAffected, live)
 		}
 	}
 	return nil
