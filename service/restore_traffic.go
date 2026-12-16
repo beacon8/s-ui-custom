@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 
@@ -263,6 +264,7 @@ type trafficRestoreGuardState struct {
 	db         *gorm.DB
 	target     string
 	accounting *TrafficAccounting
+	core       *core.Core
 }
 
 // NewTrafficRestoreGuard returns the explicit guard callback for
@@ -310,8 +312,23 @@ func NewTrafficRestoreGuard(cfg TrafficRestoreGuardConfig) (func(context.Context
 			return database.RestoreResult{}, fmt.Errorf("%w: database target identity changed", ErrTrafficTargetMismatch)
 		}
 
+		markSettled := func() {
+			state.mu.Lock()
+			state.settled = true
+			state.db = db
+			state.target = target
+			state.accounting = cfg.Accounting
+			state.core = corePtr
+			state.mu.Unlock()
+		}
 		running := corePtr != nil && (corePtr.IsRunning() || corePtr.GetInstance() != nil)
+		handled := false
 		if running {
+			// A new/active core generation invalidates any earlier settled proof
+			// until it is stopped and settled on this same guard.
+			state.mu.Lock()
+			state.settled = false
+			state.mu.Unlock()
 			stopRes, stopErr := cfg.Lifecycle.StopCoreAndSettle(ctx, cfg.Accounting, cfg.SampleOptions)
 			if stopErr != nil {
 				return database.RestoreResult{}, stopErr
@@ -322,12 +339,35 @@ func NewTrafficRestoreGuard(cfg TrafficRestoreGuardConfig) (func(context.Context
 			if corePtr == nil || corePtr.IsRunning() || corePtr.GetInstance() != nil {
 				return database.RestoreResult{}, fmt.Errorf("%w: old core is still attached after stop", ErrTrafficCycleLifecycleUnproven)
 			}
-			state.mu.Lock()
-			state.settled = true
-			state.db = db
-			state.target = target
-			state.accounting = cfg.Accounting
-			state.mu.Unlock()
+			markSettled()
+			handled = true
+		} else if block := trafficCycleStopBlockedForCurrentCore(); block != nil {
+			// First stop succeeded but final settlement failed: retry only the
+			// settlement on the same confirmed holder/database/target/ledger.
+			// Unconfirmed stop, takeover, wrong generation or wrong ledger stay
+			// blocked and never clear the marker automatically.
+			if !block.stopConfirmed || block.owner != cfg.Lifecycle || block.accounting != cfg.Accounting ||
+				block.db != db || block.targetIdentity != target {
+				return database.RestoreResult{}, fmt.Errorf("%w: unresolved core stop settlement cannot be confirmed for this holder, database and accounting ledger", ErrTrafficCycleLifecycleUnproven)
+			}
+			if corePtr == nil || corePtr.IsRunning() || corePtr.GetInstance() != nil {
+				return database.RestoreResult{}, fmt.Errorf("%w: old core is still attached during stop settlement retry", ErrTrafficCycleLifecycleUnproven)
+			}
+			stopRes, stopErr := cfg.Lifecycle.StopCoreAndSettle(ctx, cfg.Accounting, cfg.SampleOptions)
+			if stopErr != nil {
+				return database.RestoreResult{}, stopErr
+			}
+			if !stopRes.Stopped || !stopRes.Succeeded {
+				return database.RestoreResult{}, fmt.Errorf("%w: core stop settlement retry was not confirmed", ErrTrafficCycleLifecycleUnproven)
+			}
+			if corePtr == nil || corePtr.IsRunning() || corePtr.GetInstance() != nil {
+				return database.RestoreResult{}, fmt.Errorf("%w: old core is still attached after stop settlement retry", ErrTrafficCycleLifecycleUnproven)
+			}
+			if trafficCycleStopBlockedForCurrentCore() != nil {
+				return database.RestoreResult{}, fmt.Errorf("%w: unresolved core stop settlement remains after retry", ErrTrafficCycleLifecycleUnproven)
+			}
+			markSettled()
+			handled = true
 		}
 
 		// Block new core starts/restarts/apply while the restore runs using the
@@ -343,9 +383,9 @@ func NewTrafficRestoreGuard(cfg TrafficRestoreGuardConfig) (func(context.Context
 		if trafficCycleStopBlockedForCurrentCore() != nil {
 			return database.RestoreResult{}, fmt.Errorf("%w: unresolved core stop settlement remains", ErrTrafficCycleLifecycleUnproven)
 		}
-		if !running {
+		if !handled {
 			state.mu.Lock()
-			ok := state.settled && state.db == db && state.target == target && state.accounting == cfg.Accounting
+			ok := state.settled && state.db == db && state.target == target && state.accounting == cfg.Accounting && state.core == corePtr
 			state.mu.Unlock()
 			if !ok {
 				return database.RestoreResult{}, fmt.Errorf("%w: no confirmed successful stop settlement for this database and accounting ledger", ErrTrafficCycleLifecycleUnproven)
