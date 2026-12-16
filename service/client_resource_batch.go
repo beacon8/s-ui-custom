@@ -3,9 +3,11 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -462,25 +464,33 @@ func applyBatchInbounds(tx *gorm.DB, ids []uint, params map[string]json.RawMessa
 				old := existing[id]
 				have := map[uint]bool{}
 				maxPos := -1
+				oldIDs := make([]uint, 0, len(old))
 				for _, row := range old {
 					have[row.InboundId] = true
+					oldIDs = append(oldIDs, row.InboundId)
 					if row.Position > maxPos {
 						maxPos = row.Position
 					}
-					affected[row.InboundId] = true
 				}
 				addedForClient := false
+				var addedIDs []uint
 				for _, addID := range addIDs {
 					if have[addID] {
 						continue
 					}
 					maxPos++
 					rows = append(rows, model.ClientInbound{ClientId: id, InboundId: addID, Position: maxPos})
-					affected[addID] = true
+					addedIDs = append(addedIDs, addID)
 					addedForClient = true
 				}
 				if addedForClient {
 					changedSet[id] = true
+					for _, oldID := range oldIDs {
+						affected[oldID] = true
+					}
+					for _, addID := range addedIDs {
+						affected[addID] = true
+					}
 				}
 			}
 			for startRow := 0; startRow < len(rows); startRow += copyDataBatch {
@@ -523,12 +533,14 @@ func applyBatchInbounds(tx *gorm.DB, ids []uint, params map[string]json.RawMessa
 				for _, row := range existing[id] {
 					if removeSet[row.InboundId] {
 						removedAny = true
-						affected[row.InboundId] = true
 					}
 				}
 				if removedAny {
 					changedSet[id] = true
 					deleteClientIDs = append(deleteClientIDs, id)
+					for _, row := range existing[id] {
+						affected[row.InboundId] = true
+					}
 				}
 			}
 			if len(deleteClientIDs) > 0 {
@@ -559,6 +571,152 @@ func applyBatchInbounds(tx *gorm.DB, ids []uint, params map[string]json.RawMessa
 		return changedSet, affected, nil
 	}
 	return changedSet, affected, nil
+}
+
+type clientBatchCoreBaselineRow struct {
+	ID                    uint `gorm:"column:id"`
+	Enable                bool `gorm:"column:enable"`
+	MaxConns              int  `gorm:"column:max_conns"`
+	IPLimit               int  `gorm:"column:ip_limit"`
+	UpMbps                int  `gorm:"column:up_mbps"`
+	DownMbps              int  `gorm:"column:down_mbps"`
+	DynamicDownEnabled    bool `gorm:"column:dynamic_down_enabled"`
+	DynamicThreshold      int  `gorm:"column:dynamic_down_threshold_mbps"`
+	DynamicTriggerSeconds int  `gorm:"column:dynamic_down_trigger_seconds"`
+	DynamicLimitMbps      int  `gorm:"column:dynamic_down_limit_mbps"`
+	DynamicLimitSeconds   int  `gorm:"column:dynamic_down_limit_seconds"`
+}
+
+func clientBatchCoreColumn(column string) bool {
+	switch column {
+	case "enable", "max_conns", "ip_limit", "up_mbps", "down_mbps",
+		"dynamic_down_enabled", "dynamic_down_threshold_mbps",
+		"dynamic_down_trigger_seconds", "dynamic_down_limit_mbps",
+		"dynamic_down_limit_seconds":
+		return true
+	}
+	return false
+}
+
+func clientBatchHasEnableSet(sets []clientBatchSet) bool {
+	for _, set := range sets {
+		if set.Column == "enable" {
+			return true
+		}
+	}
+	return false
+}
+
+func clientBatchCoreBaseline(tx *gorm.DB, ids []uint, sets []clientBatchSet) (map[uint]clientBatchCoreBaselineRow, *ClientResourceError) {
+	out := make(map[uint]clientBatchCoreBaselineRow)
+	columns := map[string]bool{}
+	for _, set := range sets {
+		if clientBatchCoreColumn(set.Column) {
+			columns[set.Column] = true
+		}
+	}
+	if len(columns) == 0 {
+		return out, nil
+	}
+	cols := []string{"id"}
+	for column := range columns {
+		cols = append(cols, column)
+	}
+	sort.Strings(cols[1:])
+	selectCols := strings.Join(cols, ", ")
+	for start := 0; start < len(ids); start += dataQueryChunk {
+		end := start + dataQueryChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		var rows []clientBatchCoreBaselineRow
+		if err := tx.Model(&model.Client{}).Select(selectCols).Where("id IN ?", ids[start:end]).Order("id ASC").Find(&rows).Error; err != nil {
+			return nil, clientDBError("batch core baseline", err)
+		}
+		for _, row := range rows {
+			out[row.ID] = row
+		}
+	}
+	return out, nil
+}
+
+func clientBatchCoreValue(row clientBatchCoreBaselineRow, column string) any {
+	switch column {
+	case "enable":
+		return row.Enable
+	case "max_conns":
+		return row.MaxConns
+	case "ip_limit":
+		return row.IPLimit
+	case "up_mbps":
+		return row.UpMbps
+	case "down_mbps":
+		return row.DownMbps
+	case "dynamic_down_enabled":
+		return row.DynamicDownEnabled
+	case "dynamic_down_threshold_mbps":
+		return row.DynamicThreshold
+	case "dynamic_down_trigger_seconds":
+		return row.DynamicTriggerSeconds
+	case "dynamic_down_limit_mbps":
+		return row.DynamicLimitMbps
+	case "dynamic_down_limit_seconds":
+		return row.DynamicLimitSeconds
+	}
+	return nil
+}
+
+func clientBatchCoreDelta(baseline map[uint]clientBatchCoreBaselineRow, sets []clientBatchSet) (map[uint]bool, bool) {
+	enableChanged := map[uint]bool{}
+	limitsChanged := false
+	for _, set := range sets {
+		if !clientBatchCoreColumn(set.Column) || set.AddMode != "" {
+			continue
+		}
+		for id, row := range baseline {
+			if clientBatchCoreValue(row, set.Column) == set.Value {
+				continue
+			}
+			if set.Column == "enable" {
+				enableChanged[id] = true
+			} else {
+				limitsChanged = true
+			}
+		}
+	}
+	return enableChanged, limitsChanged
+}
+
+func clientBatchBuildCoreRequest(enableChanged map[uint]bool, limitsChanged bool, oldInbounds map[uint][]model.ClientInbound, affectedIn map[uint]bool) CoreApplyRequest {
+	var req CoreApplyRequest
+	inboundIDs := map[uint]bool{}
+	if len(enableChanged) > 0 {
+		req.IdentityChanged = true
+		for id := range enableChanged {
+			for _, row := range oldInbounds[id] {
+				inboundIDs[row.InboundId] = true
+			}
+		}
+	}
+	for id := range affectedIn {
+		inboundIDs[id] = true
+	}
+	for id := range inboundIDs {
+		req.InboundIDs = append(req.InboundIDs, id)
+	}
+	req.SyncLimits = limitsChanged
+	return normalizeCoreApplyRequest(req)
+}
+
+func clientBatchOldInbounds(tx *gorm.DB, ids []uint, needed bool) (map[uint][]model.ClientInbound, *ClientResourceError) {
+	if !needed {
+		return map[uint][]model.ClientInbound{}, nil
+	}
+	rows, err := loadClientInboundRows(tx, ids)
+	if err != nil {
+		return nil, clientDBError("batch inbounds read", err)
+	}
+	return rows, nil
 }
 
 func batchAuditSummary(action string, matched, changed int, target *resolvedClientTarget, extra map[string]any) map[string]any {
@@ -639,38 +797,29 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 	if stored, found, ce := replayClientIdempotencyIfExists(db, actorID, key, hash); ce != nil {
 		return nil, ce
 	} else if found {
-		var replay ClientBatchResult
-		if err := json.Unmarshal(stored, &replay); err != nil {
-			return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-		}
-		return &replay, nil
+		return clientDecodeBatchResult(stored)
 	}
 	tx := db.Begin()
 	if tx.Error != nil {
 		return nil, clientDBError("begin batch", tx.Error)
 	}
-	committed := false
+	settled := false
+	var routeGuard *coreRouteWriteGuard
 	defer func() {
-		if !committed {
-			tx.Rollback()
+		if !settled {
+			_ = tx.Rollback().Error
+		}
+		if routeGuard != nil {
+			routeGuard.release()
 		}
 	}()
 	// Idempotency replay/conflict must be resolved before parsing a possibly
-	// expired selection or a since-deleted target.
-	if row, err := findClientIdempotency(tx, actorID, key); err != nil {
-		return nil, clientDBError("batch idempotency", err)
-	} else if row != nil {
-		stored, ce := clientIdempotencyReplay(row, hash)
-		if ce != nil {
-			return nil, ce
-		}
-		var result ClientBatchResult
-		if err := json.Unmarshal(stored, &result); err != nil {
-			return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-		}
-		tx.Rollback()
-		committed = true
-		return &result, nil
+	// expired selection or a since-deleted target; decoding happens after the
+	// transaction is rolled back so it never queries the pool holding tx.
+	if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
+		return nil, replayErr
+	} else if found {
+		return clientDecodeBatchResult(stored)
 	}
 	params, ce := parseBatchParamsObject(rawParams)
 	if ce != nil {
@@ -680,6 +829,21 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 	var target *resolvedClientTarget
 	var targetIDs []uint
 	var extraAudit map[string]any
+	var coreReq CoreApplyRequest
+	hasCore := false
+	var predictedVersion uint64
+	routeChanged := false
+	acquireGuard := func() *ClientResourceError {
+		if !routeChanged {
+			return nil
+		}
+		guard, guardErr := clientAcquireRouteWriteGuard()
+		if guardErr != nil {
+			return guardErr
+		}
+		routeGuard = guard
+		return nil
+	}
 	if action == "create" {
 		if _, ok := fields["target"]; ok {
 			return nil, clientFieldErr("INVALID_TARGET", "target", "create must not include target")
@@ -738,13 +902,18 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			itemInbounds = append(itemInbounds, inb)
 			itemOutbounds = append(itemOutbounds, outb)
 		}
-		// Batch existence checks: names, inbounds and outbounds in one query set
-		// each, never per item.
 		if clientBatchBeforeNameLockHook != nil {
 			clientBatchBeforeNameLockHook()
 		}
 		if err := LockClientName(tx, ""); err != nil {
 			return nil, clientDBError("name lock", err)
+		}
+		// Recheck after taking the name lock: a concurrent same-key create may
+		// have committed while this transaction waited for the lock.
+		if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
+			return nil, replayErr
+		} else if found {
+			return clientDecodeBatchResult(stored)
 		}
 		names := make([]string, 0, len(clients))
 		for _, client := range clients {
@@ -819,7 +988,18 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 		if err := database.EnsureClientUsageForClients(tx, clientIDs); err != nil {
 			return nil, clientDBError("batch create usage", err)
 		}
-		result = ClientBatchResult{Matched: len(clients), Changed: len(clients), Apply: ClientApply{State: "pending"}}
+		routeChanged = len(bindingRows) > 0
+		if ce := acquireGuard(); ce != nil {
+			return nil, ce
+		}
+		coreReq = CoreApplyRequest{
+			InboundIDs:      append([]uint{}, allInboundIDs...),
+			IdentityChanged: true,
+			SyncLimits:      true,
+			ReloadConfig:    routeChanged,
+		}
+		hasCore = true
+		result = ClientBatchResult{Matched: len(clients), Changed: len(clients)}
 		sampleNames := make([]string, 0, 20)
 		for _, client := range clients {
 			if len(sampleNames) < 20 {
@@ -838,6 +1018,11 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 		}
 		resolved, ce := resolveClientTarget(tx, actorID, spec, true)
 		if ce != nil {
+			if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
+				return nil, replayErr
+			} else if found {
+				return clientDecodeBatchResult(stored)
+			}
 			return nil, ce
 		}
 		target = resolved
@@ -846,7 +1031,19 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			return nil, clientErr("EMPTY_TARGET", "target matched no clients")
 		}
 		if ce := lockAndVerifyClientTargets(tx, targetIDs); ce != nil {
+			if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
+				return nil, replayErr
+			} else if found {
+				return clientDecodeBatchResult(stored)
+			}
 			return nil, ce
+		}
+		// Recheck after acquiring all target row locks (including a deleted
+		// target replay above) before any business write or audit.
+		if stored, found, replayErr := clientTryStoredReplayTx(tx, &settled, actorID, key, hash); replayErr != nil {
+			return nil, replayErr
+		} else if found {
+			return clientDecodeBatchResult(stored)
 		}
 		if clientBatchAfterVerifyHook != nil {
 			clientBatchAfterVerifyHook()
@@ -861,25 +1058,33 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			if ce != nil {
 				return nil, ce
 			}
+			baseline, ce := clientBatchCoreBaseline(tx, targetIDs, sets)
+			if ce != nil {
+				return nil, ce
+			}
+			oldInbounds, ce := clientBatchOldInbounds(tx, targetIDs, clientBatchHasEnableSet(sets))
+			if ce != nil {
+				return nil, ce
+			}
 			changedSet, ce := applyBatchSetUpdate(tx, targetIDs, sets)
 			if ce != nil {
 				return nil, ce
 			}
-			apply := clientApplyFor(clientFieldNamesFromBoolMap(patchFields))
-			affected := map[uint]bool{}
+			affectedIn := map[uint]bool{}
 			if patchFields["inbounds"] || patchFields["addInbounds"] || patchFields["removeInbounds"] {
-				inbChanged, affectedIn, ce := applyBatchInbounds(tx, targetIDs, params)
+				inbChanged, affected, ce := applyBatchInbounds(tx, targetIDs, params)
 				if ce != nil {
 					return nil, ce
 				}
 				for id := range inbChanged {
 					changedSet[id] = true
 				}
-				affected = affectedIn
-				apply = ClientApply{State: "pending"}
+				affectedIn = affected
 			}
-			_ = affected
-			result = ClientBatchResult{Matched: matched, Changed: len(changedSet), Apply: apply}
+			enableChanged, limitsChanged := clientBatchCoreDelta(baseline, sets)
+			coreReq = clientBatchBuildCoreRequest(enableChanged, limitsChanged, oldInbounds, affectedIn)
+			hasCore = coreReq.needsApply()
+			result = ClientBatchResult{Matched: matched, Changed: len(changedSet)}
 			extraAudit = map[string]any{"fields": clientFieldNamesFromBoolMap(patchFields)}
 		case "renew":
 			for key := range params {
@@ -916,6 +1121,7 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 				return nil, ce
 			}
 			var sets []clientBatchSet
+			patchSets := []clientBatchSet{}
 			patchFields := map[string]bool{}
 			if rawPatch, ok := params["patch"]; ok {
 				if ce := rejectNullField("params.patch", rawPatch); ce != nil {
@@ -934,11 +1140,12 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 						return nil, clientFieldErr("INVALID_FIELD", "params.patch."+key, "renew patch must not specify absolute expiry or volume")
 					}
 				}
-				patchSets, pf, ce := parseBatchPatchFields(patchParams, clientRenewPatchFields, "patch.")
+				ps, pf, ce := parseBatchPatchFields(patchParams, clientRenewPatchFields, "patch.")
 				if ce != nil {
 					return nil, ce
 				}
-				sets = append(sets, patchSets...)
+				patchSets = ps
+				sets = append(sets, ps...)
 				patchFields = pf
 			}
 			if addDays != 0 {
@@ -947,11 +1154,22 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			if addVolume != 0 {
 				sets = append(sets, clientBatchSet{AddMode: "volume", AddArg: addVolume * (1024 * 1024 * 1024), Field: "addVolume"})
 			}
+			baseline, ce := clientBatchCoreBaseline(tx, targetIDs, patchSets)
+			if ce != nil {
+				return nil, ce
+			}
+			oldInbounds, ce := clientBatchOldInbounds(tx, targetIDs, clientBatchHasEnableSet(patchSets))
+			if ce != nil {
+				return nil, ce
+			}
 			changedSet, ce := applyBatchSetUpdate(tx, targetIDs, sets)
 			if ce != nil {
 				return nil, ce
 			}
-			result = ClientBatchResult{Matched: matched, Changed: len(changedSet), Apply: ClientApply{State: "pending"}}
+			enableChanged, limitsChanged := clientBatchCoreDelta(baseline, patchSets)
+			coreReq = clientBatchBuildCoreRequest(enableChanged, limitsChanged, oldInbounds, nil)
+			hasCore = coreReq.needsApply()
+			result = ClientBatchResult{Matched: matched, Changed: len(changedSet)}
 			extraAudit = map[string]any{"fields": clientFieldNamesFromBoolMap(patchFields), "addDays": addDays, "addVolumeGB": addVolume}
 		case "resetUsage":
 			if len(params) != 0 {
@@ -965,49 +1183,91 @@ func (s *ClientResourceService) ClientBatch(raw json.RawMessage, actor, idemRaw 
 			if len(params) != 0 {
 				return nil, clientFieldErr("INVALID_PARAMS", "params", "delete params must be {}")
 			}
-			if _, _, err := (&ClientService{}).DeleteClients(tx, targetIDs); err != nil {
+			inboundIDs, changed, err := (&ClientService{}).DeleteClients(tx, targetIDs)
+			if err != nil {
 				return nil, clientDBError("batch delete", err)
 			}
-			result = ClientBatchResult{Matched: matched, Changed: matched, Apply: ClientApply{State: "pending"}}
+			routeChanged = changed
+			if ce := acquireGuard(); ce != nil {
+				return nil, ce
+			}
+			coreReq = CoreApplyRequest{
+				InboundIDs:      append([]uint{}, inboundIDs...),
+				IdentityChanged: true,
+				SyncLimits:      true,
+				ReloadConfig:    routeChanged,
+			}
+			hasCore = true
+			result = ClientBatchResult{Matched: matched, Changed: matched}
 		}
+	}
+	if !hasCore && result.Apply.State == "" {
+		result.Apply = ClientApply{State: "notRequired"}
 	}
 	if ce := insertClientAudit(tx, canonicalActor, action, batchAuditSummary(action, result.Matched, result.Changed, target, extraAudit)); ce != nil {
 		return nil, clientDBError("batch audit", ce)
 	}
+	var predictedHandle CoreApplyHandle
+	if hasCore {
+		currentState, err := loadCoreApplyStateTx(tx, true)
+		if err != nil {
+			return nil, clientDBError("load core apply state", err)
+		}
+		if currentState.Version == ^uint64(0) {
+			return nil, clientDBError("core apply version overflow", errors.New("core apply version overflow"))
+		}
+		expectedVersion := currentState.Version
+		predictedVersion = expectedVersion + 1
+		coreReq.ExpectedVersion = &expectedVersion
+		result.Apply = ClientApply{State: "pending", Version: strconv.FormatUint(predictedVersion, 10)}
+	}
 	if err := insertClientIdempotency(tx, actorID, key, hash, "batch", result); err != nil {
-		tx.Rollback()
-		if stored, found, ce := clientIdempotencyConflictResolve(db, actorID, key, hash); found {
-			if ce != nil {
-				return nil, ce
+		if rbErr := clientRollbackTxOnce(tx, &settled); rbErr != nil {
+			return nil, clientDBError("batch idempotency rollback", errors.Join(err, rbErr))
+		}
+		if routeGuard != nil {
+			routeGuard.release()
+			routeGuard = nil
+		}
+		replay, found, replayErr := clientLookupBatchReplay(db, actorID, key, hash)
+		if found {
+			if replayErr != nil {
+				return nil, replayErr
 			}
-			var replay ClientBatchResult
-			if err := json.Unmarshal(stored, &replay); err != nil {
-				return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-			}
-			return &replay, nil
-		} else if ce != nil {
-			return nil, ce
+			return replay, nil
 		}
 		return nil, clientDBError("batch idempotency save", err)
 	}
-	if err := clientResourceCommit(tx); err != nil {
-		tx.Rollback()
-		if stored, found, ce := clientIdempotencyConflictResolve(db, actorID, key, hash); found {
-			if ce != nil {
-				return nil, ce
-			}
-			var replay ClientBatchResult
-			if err := json.Unmarshal(stored, &replay); err != nil {
-				return nil, clientErr("IDEMPOTENCY_CORRUPT", "the stored result for this Idempotency-Key cannot be read")
-			}
-			return &replay, nil
-		} else if ce != nil {
+	if hasCore {
+		handle, ce := clientRegisterCoreApplyTx(tx, coreReq)
+		if ce != nil {
 			return nil, ce
 		}
-		return nil, clientDBError("batch commit", err)
+		if handle.Noop || handle.Version != predictedVersion {
+			return nil, clientDBError("verify batch core apply", fmt.Errorf("registered version %d does not match stored version %d", handle.Version, predictedVersion))
+		}
+		predictedHandle = handle
 	}
-	committed = true
+	commitCe, uncertain := clientCommitResourceTxOutcome(tx, "batch")
+	settled = true
+	if routeGuard != nil {
+		routeGuard.release()
+		routeGuard = nil
+	}
+	if uncertain {
+		replay, found, replayErr := clientLookupBatchReplay(db, actorID, key, hash)
+		if found && replayErr == nil {
+			return replay, nil
+		}
+		return nil, commitCe
+	}
+	if commitCe != nil {
+		return nil, commitCe
+	}
 	touchClientResourceLastUpdate()
+	if hasCore {
+		result.Apply = clientApplyResultFromHandle(predictedHandle)
+	}
 	return &result, nil
 }
 
@@ -1116,19 +1376,31 @@ func validateBatchCreateOutbounds(tx *gorm.DB, clients []*model.Client, itemOutb
 	if len(outboundIDs) == 0 {
 		return nil
 	}
+	// Lock all requested outbound rows once in globally deduplicated ascending
+	// ID order, using the same query that reads the latest row snapshot. The
+	// validation loop below stays in original item order so error indexes do not
+	// change with lock ordering.
+	outboundIDs = normalizeUintList(outboundIDs)
 	byID := make(map[uint]model.Outbound, len(outboundIDs))
 	for start := 0; start < len(outboundIDs); start += dataQueryChunk {
 		end := start + dataQueryChunk
 		if end > len(outboundIDs) {
 			end = len(outboundIDs)
 		}
+		q := tx.Model(&model.Outbound{}).Select("id", "type", "tag", "options").Where("id IN ?", outboundIDs[start:end]).Order("id ASC")
+		if tx.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
 		var rows []model.Outbound
-		if err := tx.Select("id", "type", "tag", "options").Where("id IN ?", outboundIDs[start:end]).Find(&rows).Error; err != nil {
+		if err := q.Find(&rows).Error; err != nil {
 			return clientDBError("batch outbound lookup", err)
 		}
 		for _, row := range rows {
 			byID[row.Id] = row
 		}
+	}
+	if err := lockRouteConfigSharedTx(tx); err != nil {
+		return clientDBError("route config lock", err)
 	}
 	bound := map[uint]bool{}
 	for start := 0; start < len(outboundIDs); start += dataQueryChunk {
@@ -1151,7 +1423,7 @@ func validateBatchCreateOutbounds(tx *gorm.DB, clients []*model.Client, itemOutb
 	ruleTags := map[string]bool{}
 	ruleUsers := map[string]bool{}
 	for _, raw := range route.Rules {
-		action, tag, ok := database.RouteRuleSummary(raw)
+		action, tag, ok := routeRuleSummaryForConstraints(raw)
 		if !ok {
 			continue
 		}

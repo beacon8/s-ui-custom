@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 
 	"github.com/alireza0/s-ui/database/model"
@@ -9,6 +10,31 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+// Route-config advisory lock coordinates managed-binding writers (shared) with
+// full route-config/outbound-delete/route-cleanup writers (exclusive). It uses
+// the existing PostgreSQL advisory namespace 1414089025 (same as core-apply
+// key 5) with independent key 6; the bigint client-name lock
+// 7283940011223344 is distinct. SQLite transactions are immediate-write and
+// already serialize all writers, so these helpers are no-ops there.
+const (
+	routeConfigLockNamespace int32 = 1414089025
+	routeConfigLockKey       int32 = 6
+)
+
+func lockRouteConfigSharedTx(tx *gorm.DB) error {
+	if tx == nil || tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	return tx.Exec(fmt.Sprintf("SELECT pg_advisory_xact_lock_shared(%d, %d)", routeConfigLockNamespace, routeConfigLockKey)).Error
+}
+
+func lockRouteConfigExclusiveTx(tx *gorm.DB) error {
+	if tx == nil || tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	return tx.Exec(fmt.Sprintf("SELECT pg_advisory_xact_lock(%d, %d)", routeConfigLockNamespace, routeConfigLockKey)).Error
+}
 
 // lockOutboundRowsByIDsTx locks the requested outbound rows in globally
 // ascending stable-ID order. IDs are deduplicated and sorted before chunking,

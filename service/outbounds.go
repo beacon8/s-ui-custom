@@ -116,7 +116,16 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			return common.NewErrorf("outbound tag %q is already in use", outbound.Tag)
 		}
 		if act == "edit" {
-			bound, err = validateManagedOutboundChangeStatus(tx, existing, outbound, outbound.Tag != existing.Tag)
+			boundNow, bindErr := isBoundOutbound(tx, existing.Id)
+			if bindErr != nil {
+				return bindErr
+			}
+			if boundNow {
+				if err = lockRouteConfigSharedTx(tx); err != nil {
+					return err
+				}
+			}
+			bound, err = validateManagedOutboundChangeStatusWithBound(tx, existing, outbound, outbound.Tag != existing.Tag, boundNow)
 			if err != nil {
 				return err
 			}
@@ -176,6 +185,11 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			// while we waited. A delete that found no locked row is a no-op and
 			// must not remove or schedule removal of another transaction's row.
 			return nil
+		}
+		// The outbound row is already locked; acquire the route-config exclusive
+		// lock only now, before checking bindings or the next implicit default.
+		if err = lockRouteConfigExclusiveTx(tx); err != nil {
+			return err
 		}
 		// A managed exclusive outbound must not be deleted out from under its
 		// authenticated client: removing it would silently fall that client

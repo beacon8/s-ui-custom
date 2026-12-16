@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -108,11 +109,16 @@ func ParseCmd() {
 		case reset:
 			resetAdmin(assumeYes)
 		default:
-			updateAdmin(username, password)
-			showAdmin()
+			updateAndShowAdmin(username, password)
 		}
 
 	case "uri":
+		if proceed, code := parseNoFlagCommand("uri", uriCommandUsage, os.Args[2:]); !proceed {
+			if code != 0 {
+				os.Exit(code)
+			}
+			return
+		}
 		getPanelURI()
 
 	case "dbtype":
@@ -124,6 +130,12 @@ func ParseCmd() {
 		fmt.Println(dbType)
 
 	case "healthcheck":
+		if proceed, code := parseNoFlagCommand("healthcheck", healthcheckCommandUsage, os.Args[2:]); !proceed {
+			if code != 0 {
+				os.Exit(code)
+			}
+			return
+		}
 		healthCheck()
 
 	case "dbmigrate":
@@ -133,19 +145,13 @@ func ParseCmd() {
 		}
 
 	case "migrate":
-		dbType, typeErr := config.GetDBType()
-		var err error
-		switch {
-		case typeErr != nil:
-			err = typeErr
-		case dbType == config.DBPostgres:
-			// PostgreSQL has no legacy schema chain; InitDB applies the current
-			// schema and records the version, and is safe to run repeatedly.
-			err = database.InitDB(config.GetDBPath())
-		default:
-			err = migration.MigrateDb()
+		if proceed, code := parseNoFlagCommand("migrate", migrateCommandUsage, os.Args[2:]); !proceed {
+			if code != 0 {
+				os.Exit(code)
+			}
+			return
 		}
-		if err != nil {
+		if err := migrateCommand(); err != nil {
 			fmt.Println("Migration failed:", err)
 			os.Exit(1)
 		}
@@ -162,8 +168,7 @@ func ParseCmd() {
 		case reset:
 			resetSetting()
 		default:
-			updateSetting(port, path, subPort, subPath)
-			showSetting()
+			updateAndShowSetting(port, path, subPort, subPath)
 		}
 
 	case "backup":
@@ -195,8 +200,29 @@ func ParseCmd() {
 // holding the lock for its execution does not block others while waiting for
 // a human.
 func runDBMigrateLocked(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		return runDBMigrate(args, stdout, stderr)
+	}
+	action := args[0]
+	if action != "preflight" && action != "run" {
+		return runDBMigrate(args, stdout, stderr)
+	}
+	// Parse flags before taking the maintenance lock so help, invalid flags and
+	// missing-confirm usage errors never acquire a lock; valid invocations are
+	// parsed again by runDBMigrate inside the lock (no side effects there).
+	rest := append([]string(nil), args[1:]...)
+	fs, _, confirm := newDBMigrateFlagSet("dbmigrate "+action, &rest)
+	if fs == nil {
+		return 2
+	}
+	if action == "run" && (confirm == nil || *confirm == "") {
+		return runDBMigrate(args, stdout, stderr)
+	}
 	code := 2
 	err := service.WithDatabaseOperation(func() error {
+		if err := checkOperationIntent(); err != nil {
+			return err
+		}
 		code = runDBMigrate(args, stdout, stderr)
 		return nil
 	})
@@ -205,4 +231,46 @@ func runDBMigrateLocked(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return code
+}
+
+func migrateCommand() error {
+	return runMaintenanceGuarded(func() error {
+		dbType, typeErr := config.GetDBType()
+		if typeErr != nil {
+			return typeErr
+		}
+		if dbType == config.DBPostgres {
+			// PostgreSQL has no legacy schema chain; InitDB applies the current
+			// schema and records the version, and is safe to run repeatedly.
+			return database.InitDB(config.GetDBPath())
+		}
+		return migration.MigrateDb()
+	})
+}
+
+const (
+	uriCommandUsage         = "Usage: s-ui uri\n\nShow the panel URI."
+	migrateCommandUsage     = "Usage: s-ui migrate\n\nMigrate the database from an older version."
+	healthcheckCommandUsage = "Usage: s-ui healthcheck\n\nExit 0 when the panel is listening on its configured port."
+)
+
+// parseNoFlagCommand validates arguments for the three no-option commands
+// before any lock, intent, database, network, or public-IP work. It uses a
+// standard FlagSet with no business flags, keeps help/parse errors free of
+// arbitrary positional/flag text, and preserves normal no-argument behavior.
+func parseNoFlagCommand(name, usage string, args []string) (proceed bool, exitCode int) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	err := fs.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, usage)
+		return false, 0
+	}
+	if err != nil || fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "s-ui %s: invalid arguments\n", name)
+		fmt.Fprintln(os.Stderr, usage)
+		return false, 2
+	}
+	return true, 0
 }

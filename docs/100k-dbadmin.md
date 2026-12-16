@@ -686,3 +686,83 @@ npm run build   # vue-tsc + vite build passed
   - `race-v6b2c-b1-binding.log`：`go test -race ./service ./cmd ./api . -run 'TestV6BCoherence|TestV6BSessionState|TestCLIRestoreSession|TestRestoreIntent|TestV6B2c|TestRunAppBlocksPendingRestoreIntentBeforeInitDB|TestV6B2a' -count=1 -v`（双库+fixtures，umask 077）→ exit 0，**39 PASS / 0 FAIL / 0 SKIP**。
   - `vet.log`、`build.log`、`build-linux-amd64.log`、`build-linux-386.log`、`build-linux-file.log`、`diff-check.log`：`go vet ./api ./service ./cmd .`、`go build ./api/... ./service/... ./cmd/... .`、`GOOS=linux GOARCH=amd64|386 CGO_ENABLED=0 go build .` 均通过（两个静态 x86 ELF）、`git diff --check` 通过。
 - 边界：本轮仅收口 CLI 预检→代际推进绑定与恢复意图句柄身份；不宣称抵抗持有宿主权限的持续恶意篡改，不改变 HTTP 切换/旧 B1 语义、其他 CLI、后台/核心/订阅/计费、HTTP restore/importdb、原始 ImportDB WAL/fallback；运营清理/恢复流程仍未实现（继续保留材料并另行派单）；旧版无 `intentId` 的意图仍按异常 fail closed 阻断。
+
+## 十六、V6-B2b2：其他数据库 CLI 遵守离线恢复阻断
+
+### 1. 起点、范围与红灯
+
+- 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `4c257448e2699e464112ae180719359e8fc25d3f`；未合入任何 SHA。仅改 `cmd/cmd.go`、`cmd/admin.go`、`cmd/setting.go`、`cmd/backup.go`、`cmd/healthcheck.go`，新增窄助手 `cmd/operation_guard.go` 与本阶段新增测试 `cmd/operation_guard_cli_test.go`/`cmd/operation_guard_normal_test.go`，及本文件；未改原测试、`main.go`、`cmd/restore.go`、`database/`、`service/`、API、安装器、其他 CLI、前端/版本；未推送/发布/操作现场、2095、真实凭据/其他工作树/main。
+- 已读同目录 `README.md`、`v6b2-offline-lock.md`、`v6b2-cli-intent.md`、`v6b2-cli-state-binding.md`、`v6b2-cli-operation-guard.md` 及仓库 `AGENTS.md`；不实现清标记/解锁、HTTP、后台/核心/账务或原始 ImportDB。
+- 修复前先保留真实红灯（`tmp/v6b2b2-evidence/`；真实 `ParseCmd` CLI 子进程，SQLite + 私有 PG17 Unix socket 禁 TCP，umask 077）：
+  - `red-cli-operation-guard-dual.log`（SQLite+PG，pending/corrupt/unsafe 三类意图）：旧版 `backup` 覆盖既有输出并成功；`dbmigrate preflight/run` 访问源并可能创建状态/触达目标；`admin -fresh` 忽略意图返回正常 1 而非 2；`admin -show/update/-reset`、`setting -show/update/-reset`、`uri`、`migrate` 在意图存在时照常打开/改写数据库并退出 0；`healthcheck` 打开 SQLite/连接 PG 并拨号 fake loopback 监听。
+  - 同日志 `TestV6B2b2UnreachablePGBlockedBeforeDialAndNoSecretEcho`：不可达 PG 监听收到旧版连接 14 次；旧版输出 PG 连接错误中的 `user=secretuser/database=secretdb` 等信息；备份 sentinel 被改写、dbmigrate 读取无效源而非先被意图拒绝、SQLite 未创建检查等失败。
+  - 同日志锁/确认/健康检查红灯：维护锁被父进程占用且无意图时，旧版 admin/setting/uri/migrate 忽略锁执行成功或改写 DB（admin -fresh 返回 1 非 2）；`admin -reset` 确认后忽略父进程锁重置成功；`healthcheck` 遇意图仍打开 SQLite（创建 `s-ui.db`/`-wal`/`-shm`）并连接 fake 监听；unreachable PG healthcheck 拨号。
+  - `red-cli-sqlite-probe.log` 为早期 SQLite 红灯探针，行为与 dual 日志一致。
+
+### 2. 命令路径与维护锁/意图检查
+
+- 新增窄助手 `cmd/operation_guard.go`（仅本包，不修改 `service.WithDatabaseOperation`）：
+  - `checkOperationIntent()` 调用既有 `service.CheckPendingRestoreIntent()`；生产返回固定 `unresolved database restore intent detected...` 或 `database restore intent state is unsafe, unreadable, or corrupt...`（含 `intent`/`manual verification`），不读取 DSN/凭据、不回显密钥；仅测试可在自建子进程中设置 `afterOperationIntentCheckHook` 屏障（生产恒 nil，不读环境/请求/运行时配置）。
+  - `runMaintenanceGuarded(fn)` = 既有同安装非阻塞维护锁 `service.WithDatabaseOperation` → `checkOperationIntent()` → `fn()`；不获取运行/离线排他锁，不嵌套已有锁。各命令只在既有 `WithDatabaseOperation` 处复用，不对 service 全局加检查。
+- `backup`（`cmd/backup.go`）：保留 `-output` 非空参数校验；在原有 `WithDatabaseOperation` 回调最前调用 `checkOperationIntent()`，早于 `database.InitDB`、`database.BuildBackup`、临时文件/输出发布；无重复套锁。锁冲突/意图拒绝时 `cmd.go` 照旧 `backup failed:` stderr + exit 1，不创建/覆盖输出、不留 `.s-ui-backup-*`。
+- `dbmigrate`（`cmd/cmd.go:runDBMigrateLocked`，未改 `cmd/dbmigrate.go`）：
+  - 先在锁外仅解析参数（复用既有 `newDBMigrateFlagSet`）以识别空参数/未知 action/`-h`/解析错误/`run` 缺 confirm：这些用法/帮助/解析路径直接走 `runDBMigrate`，不取维护锁、不检查意图、不访问业务库/目标/状态目录（解析错误输出语义保持原样）。
+  - 合法 `preflight`/`run` 仍在一个既有 `WithDatabaseOperation` 回调内、调用 `runDBMigrate` 之前执行 `checkOperationIntent()`，早于源检查、preflight 状态目录、target/state/safety 等全部迁移状态与目标操作；不重复套锁。锁冲突/意图拒绝时沿用 `dbmigrate failed:` stderr + exit 1，不创建 target/state、不读改源证据。
+- `admin`（`cmd/admin.go`、`cmd/cmd.go`）：
+  - `freshStatus()` 经 `runMaintenanceGuarded`：先拿维护锁并检查意图，再调用既有 `database.IsFresh()`；正常保持 0（fresh）/1（已有 admin）/2（连接或配置错误）；锁冲突、未决/损坏/不安全意图返回 `(2, err)`，`checkFresh` 打印 `admin -fresh:` 后 exit 2；SQLite fresh 仍不创建 `s-ui.db`。
+  - `-show`、显式 `-username/-password` 更新、默认无 `-show` 更新再展示、`-reset` 均经维护锁+意图检查后再 `database.InitDB`/`UpdateFirstUser`/`GetFirstUser`；默认更新+展示合并到同一个 `runMaintenanceGuardedVoid` 回调，整个 DB 操作期间不释放/重取锁。`-reset` 的警告与 `confirm` 交互仍在拿锁前：取消原样打印 `cancelled` 并返回 0（不建锁/不检查意图/不碰库）；确认后或 `-yes` 才进锁检查。守卫拒绝 stderr `admin: <err>` + exit 1；内部既有 DB 失败打印/返回语义保持不变。
+- `setting`（`cmd/setting.go`、`cmd/cmd.go`）：`-show`、`-reset`、显式更新、默认无参数更新再展示均经 `runMaintenanceGuarded`；默认更新+展示合并到同一个锁内回调；先检查意图再 `InitDB`/`GetAllSetting`/写设置；守卫拒绝 stderr `setting: <err>` + exit 1，内部既有失败语义保持不变。
+- `uri`（`cmd/setting.go`）：在 `runMaintenanceGuarded` 内检查意图并 `InitDB` 读取 port/path/listen/domain/cert 等设置，随后立即释放维护锁；地址渲染、`net.Interfaces` 与公网 IP 查询在锁外执行。守卫拒绝 stderr `uri: <err>` + exit 1；既有 `InitDB` 失败打印并提前返回语义保留。`getPanelPublicIP` 默认 `getPublicIP` 仅作为生产实现与测试本地替身接缝（生产不读环境/请求开关）；所有自动化 uri 测试均配置固定 domain 或替换该函数为本地桩，未向真实公网发起请求。
+- `migrate`（`cmd/cmd.go:migrateCommand`）：经维护锁+意图检查后才在回调内执行 `config.GetDBType`、PG `database.InitDB` 或 SQLite `migration.MigrateDb`，覆盖整个迁移过程；失败保持 `Migration failed:` + exit 1（守卫拒绝含固定意图/锁错误）。
+- 顶层参数解析/`-h`/`-v`/`dbtype` 与各子命令 flag 帮助/参数错误不经过守卫，不取锁、不检查意图、不访问业务库；`dbmigrate` 的解析/帮助/缺失 confirm 亦不取锁（测试以父进程持锁+未决意图验证）。
+- `restore` 未改：保留既有离线锁→维护锁→意图检查协议；本轮没有为清标记/解锁添加入口。
+
+### 3. healthcheck 特殊边界（显式意图拒绝、不占维护锁、待决只读窗口）
+
+- `cmd/healthcheck.go` 在 `database.OpenDB`（不是 `InitDB`）之前调用 `service.CheckPendingRestoreIntent()`；遇未决、损坏或不安全意图打印 `healthcheck: <固定意图错误>` 并 exit 1，不打开 SQLite（不产生目录/chmod/`s-ui.db`/`-wal`/`-shm`）、不连接 PostgreSQL、不拨号面板端口。
+- 正常健康探测**不获取维护锁**，保留原 `database.OpenDB` 只读路径，不因长时间正常备份/迁移预览持有维护锁而误杀在线容器；测试以真实 CLI `backup` 在意图检查后受控屏障持有维护锁，同时 fake 127.0.0.1 临时监听下 `healthcheck` 仍成功，并验证收到退出/被杀后维护锁可重获。
+- **单列待决只读风险**：healthcheck 的意图检查在维护锁外，检查通过到 `database.OpenDB` 之间仍存在意图出现的时间窗，不能称为完整隔离/原子只读；允许写区内没有可安全低成本复用的导出只读打开路径（`database.OpenDB` 对 SQLite 会建目录/chmod/WAL，`sqliteReadOnlyDSN` 位于未获授权的 `database/migration_transfer.go` 内部），本轮未改数据库层或锁协议，先保留显式意图拒绝并列为待决；不将 fake loopback 监听测试冒充真实面板生命周期/容器编排验收。
+
+### 4. 测试与证据（umask 077、临时 SQLite、私有 PG17 Unix socket 禁 TCP）
+
+- 资源：私有 PG17 集群 `/tmp/sui-dbadmin-pg-*` 以 `LC_ALL=C initdb -E UTF8 -U postgres` 初始化、`-h ''`/`listen_addresses=''` 仅私有 Unix socket（`?host=...` DSN）、无 TCP，回环临时端口仅用于假监听/uri 本地测试，运行后停止删除；全部数据与意图为树内临时合成，未碰现场/2095/真实凭据/其他树/main。
+- 红灯：`tmp/v6b2b2-evidence/red-cli-operation-guard-dual.log`（真实 CLI 子进程 SQLite+PG，全部命令在 pending/corrupt/unsafe 拒绝、不可达 PG 无回显/不先被意图拒绝、维护锁占用、admin reset 确认前锁、healthcheck 不打开/不拨号上失败）与 `red-cli-sqlite-probe.log`。
+- 绿灯：
+  - `green-v6b2b2-dual.log`：`SUI_TEST_PG_DSN=... go test ./cmd -run '^TestV6B2b2' -count=1 -v`（umask 077）→ 14 个顶层 PASS / 0 FAIL / 0 SKIP（含子项）；覆盖双库三类意图拒绝所有命令（SQLite DB 文件字节/sidecar、PG 持久化用户/设置状态均不变）、不可达 PG 无拨号/无凭据或 DSN 回显/证据字节不变/backup sentinel 不变/dbmigrate preflight+run 不生成目标或状态、维护锁无标记拒绝写者且健康探测成功、admin -reset 确认前未锁/取消/确认后检查、healthcheck 意图下无 SQLite 文件创建/无拨号、正常 -fresh 三态、双库 admin 显示/默认更新/重置与 setting 显示/default 更新/重置/uri/migrate/backup、SQLite/PG 正常 migrate、healthcheck 与真实 CLI backup 受控屏障并存及退出/被杀后锁重获、runtime 锁存在下在线 CLI 仍可用、顶层 -h/-v/dbtype/子命令帮助与解析错误不取锁、uri 公网 IP 本地桩期间维护锁已释放。
+  - `full-affected-packages-verbose.log`：`SUI_TEST_PG_DSN=... SUI_SCHEMA_FIXTURE_DIR=... go test ./cmd . -count=1 -v`（umask 077）→ exit 0，**57 个顶层 PASS / 0 FAIL / 0 SKIP**，含全部既有 B2a/B2b1 CLI/锁/恢复/会话绑定测试与 root `runApp` 锁/意图测试，无断言削弱或新增跳过。
+  - `race-v6b2b2.log`：`go test -race ./cmd . -run 'TestV6B2b2|TestCLIBackupRespectsInterprocessLock|TestCLIDBMigrateRespectsInterprocessLock|TestCLIRestoreWaitsWithoutHoldingLockThenRestores|TestV6B2a|TestRunAppBlocksPendingRestoreIntentBeforeInitDB' -count=1 -v`（双库+fixtures，umask 077）→ exit 0，**27 PASS / 0 FAIL / 0 SKIP**。
+  - `vet.log`、`build.log`、`build-linux-amd64.log`、`build-linux-386.log`、`build-linux-file.log`、`diff-check.log`：`go vet ./cmd .`、`go build ./cmd/... .`、`GOOS=linux GOARCH=amd64|386 CGO_ENABLED=0 go build .` 均通过（两个静态 x86 ELF）、`git diff --check` 通过。
+- 边界：本轮仅覆盖上述 CLI 的维护锁内意图拒绝/`admin -fresh` 2/退出码与 healthcheck 锁外显式意图拒绝；healthcheck 预检→OpenDB 时间窗与真正只读路径仍待决；不改 `restore` 协议、运行/离线排他锁、HTTP/面板生命周期、后台 cron/订阅/计费/核心与旧流量、原始 ImportDB WAL/fallback；不实现清标记/解锁；未改变 admin/setting/uri 等内部原 DB 错误退出语义，仅对锁/意图守卫拒绝按任务要求非零/2；`uri` 公网查询在锁外进行但生产实现仍沿用原 `getPublicIP`，不宣称离线/隔离环境外网可用性。
+
+## 十七、B2b2 补验：uri/migrate/healthcheck 无参数命令的帮助与解析错误前置
+
+### 1. 起点、脚本核对与红灯
+
+- 起点：干净工作树 / 分支 `beacon8/sui100k-dbadmin`，HEAD `1eacaf35527deb20735fff6a6e09842289b8e60d`；未合入任何 SHA，未推送/发布/改版本。只改 `cmd/cmd.go`、`cmd/operation_guard_cli_test.go`、新增 `cmd/operation_guard_help_test.go`、本文件；另按授权仅删除全仓无调用的 `cmd/admin.go:updateAdmin` 与 `cmd/setting.go:updateSetting` 外层死包装（保留 `updateAdminLocked`/`updateSettingLocked` 与默认更新再展示的同一维护锁岗位语义），未改其他旧测试、reset/restore 协议、database/service/API/安装器。
+- 已核对调用脚本：`install.sh`（`sui migrate`、`sui uri`）、`s-ui.sh`（`sui uri`）、`entrypoint.sh`（`./sui migrate`）、`Dockerfile` 与 `Dockerfile.frontend-artifact`（`CMD ["./sui", "healthcheck"]`）均不传任何参数；无兼容冲突，无需 ask。原规划证据 `backups/s-ui-custom-dbadmin-review-1eacaf3/independent-help.log` 保持原样，记有旧版 pending 安装 `uri -h`/`migrate -h`/`healthcheck -h` 均 rc=1 进入意图检查，空安装 `migrate -h` rc=0 并创建 `.s-ui-locks/.database-operation.lock`、PG 还走 InitDB。
+- 修复前先在临时 SQLite/私有 UTF8 PG17 Unix socket/随机回环/fake 监听环境下保留红灯（`tmp/v6b2b2-help-evidence/red-help.log`，umask 077；uri 使用测试子进程本地 `getPanelPublicIP` 桩，绝不请求公网）：
+  - 未决意图 SQLite：三个命令 `-h`/`--help`/未知旗标/多余位置参数全部被旧版忽略，进入意图守卫返回 rc=1，并创建 `.s-ui-locks`；健康检查还拨号 fake 回环并尝试打开 SQLite。
+  - 维护忙 SQLite：旧版 `uri`/`migrate` 遇到父进程维护锁返回 busy rc=1；`healthcheck -h` 等忽略参数，继续打开/读取 SQLite 并拨号 fake 监听（输出 listening 而非帮助）。
+  - 空 SQLite 安装：旧版 `uri -h`/`migrate -h`/`healthcheck -h` 及解析错误也执行命令，创建 `.s-ui-locks` 与 `s-ui.db`/`-wal`/`-shm`；`migrate -h` 在空安装 rc=0 而不显示帮助。
+  - 空/未决 PG：旧版 `migrate -h` 等忽略参数仍走维护锁并访问/初始化数据库（PG 空库产生 public 表，未决 PG 同样进入守卫/锁检查而非帮助）。
+  - 红灯结果为 5 个顶层测试失败、60 个子测试失败；旧证据未删改。
+
+### 2. 无业务旗标 FlagSet 前置参数处理（`cmd/cmd.go`）
+
+- 在 `ParseCmd` 的 `uri`、`migrate`、`healthcheck` 分支实际执行函数前调用 `parseNoFlagCommand(name, usage, os.Args[2:])`：
+  - 使用标准 `flag.NewFlagSet(name, flag.ContinueOnError)`、无任何业务旗标，丢弃 FlagSet 自身错误/用法输出，使任意附加旗标或位置参数内容不会回显。
+  - `-h`/`--help`（`flag.ErrHelp`）：向 stderr 输出固定可辨认用法 `Usage: s-ui uri` / `Usage: s-ui migrate` / `Usage: s-ui healthcheck` 及一行说明，返回成功退出 0；不取维护锁、不检查意图/配置、不初始化或读取数据库、不拨号、不查公网 IP。
+  - 未知旗标、多余位置参数（含 `--` 后的位置参数）：输出固定 `s-ui <name>: invalid arguments` 加同一用法，退出 2；不输出原始参数/旗标内容（测试用敏感哨兵值断言不回显）；不取锁、不检查意图、不碰 DB/网络。
+  - 无参数：FlagSet 解析成功且 `NArg()==0`，继续执行原函数，行为完全不变（既有正常 uri/migrate/healthcheck、healthcheck 锁外意图拒绝及维护锁并存语义保留）。
+- 仅针对这三个无参数命令；其他命令原有参数解析路径未改。`updateAdmin`/`updateSetting` 外层死包装删除后默认 `admin`/`setting` 仍经 `updateAndShowAdmin`/`updateAndShowSetting` 单锁回调覆盖更新再展示，`admin -reset` 仍在确认后才拿锁。
+
+### 3. 测试与证据（umask 077、临时 SQLite、私有 PG17 Unix socket 禁 TCP）
+
+- 资源：临时 SQLite、私有 PG17 集群 `/tmp/sui-dbadmin-pg-*` 以 `LC_ALL=C initdb -E UTF8 -U postgres` + `-h ''`/`listen_addresses=''` 仅私有 Unix socket、无 TCP，随机回环 fake 监听与测试子进程本地公网 IP 桩；运行后 PG 集群已停止删除；未接触现场/2095/真实凭据/其他工作树/main。
+- 新增 `cmd/operation_guard_help_test.go` 覆盖：三个命令的 `-h`/`--help` 与未知旗标/多余位置参数，在未决意图、父进程持维护锁、空 SQLite、空 PG、未决 PG 下，均不创建 `.s-ui-locks`/SQLite 文件、不改 SQLite 字节、不建 PG public 表、不拨号 fake 回环、不回显敏感参数；`cmd/operation_guard_cli_test.go` 测试子进程仅在测试环境变量下使用本地公网 IP 桩（生产 `getPanelPublicIP` 仍为 `getPublicIP`，不读环境）。
+- 绿灯日志（`tmp/v6b2b2-help-evidence/`）：
+  - `green-v6b2b2-help-dual.log`：`SUI_TEST_PG_DSN=... go test ./cmd -run '^TestV6B2b2' -count=1 -v`（umask 077）→ 19 个顶层 PASS / 0 FAIL / 0 SKIP，同时回归原有 14 项 B2b2 操作守卫/健康检查/维护锁测试。
+  - `race-v6b2b2-help.log`：`go test -race ./cmd -run '^TestV6B2b2' -count=1 -v`（双库，umask 077）→ 19 PASS / 0 FAIL / 0 SKIP。
+  - `green-existing-cli-smoke.log`：既有 `TestFreshStatusExitCodes`、`TestBackupDbErrorsAndSuccess`、`TestCLIBackupRespectsInterprocessLock`、`TestCLIDBMigrateRespectsInterprocessLock`、`TestCLIRestoreWaitsWithoutHoldingLockThenRestores`、`TestDBMigrateCLIPreflightConfirmAndReplay`、`TestDBMigrateCLICrossProcessState` → 7 PASS / 0 FAIL。
+  - `vet.log`、`build.log`、`build-linux-amd64.log`、`build-linux-386.log`、`diff-check.log`：`go vet ./cmd .`、`go build ./cmd/... .`、Linux amd64/386 静态构建、`git diff --check` 均通过。
+- 边界：本轮仅修正 `uri`/`migrate`/`healthcheck` 帮助与参数错误前置；不改变无参数运行路径、healthcheck 前轮已有“意图检查→OpenDB 时间窗待决只读”边界、维护锁/离线锁协议、restore、HTTP/后台/核心/ImportDB；未新增清标记/解锁/绕过开关；未复跑全仓矩阵。
