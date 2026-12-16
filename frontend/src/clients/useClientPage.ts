@@ -84,8 +84,6 @@ function persistLimit(n: number): void {
   }
 }
 
-const RUNTIME_USAGE_FIELDS = ['up', 'down', 'totalUp', 'totalDown', 'onlineAt'] as const
-
 export function useClientPage() {
   const filter = reactive<ClientPageFilterDraft>(emptyFilter())
   const page = ref(1)
@@ -384,37 +382,32 @@ export function useClientPage() {
         markRuntimeUnavailable()
         return { ok: false, detail: runtimeUnavailableDetail() }
       }
-      const seenIds = new Set<number>()
-      const ambiguousIds = new Set<number>()
-      const byId = new Map<number, NonNullable<typeof msg.obj.items>[number]>()
+      // null marks an ambiguous duplicate ID; later repetitions stay null and
+      // can never restore an item (no last-writer-wins).
+      const byId = new Map<number, NonNullable<typeof msg.obj.items>[number] | null>()
       for (const item of Array.isArray(msg.obj.items) ? msg.obj.items : []) {
-        const rawId: unknown = (item as { id?: unknown } | undefined)?.id
+        if (!item) continue
         // Data contract: IDs are JSON numbers; reject true, [1], "1", floats
         // and other coercions instead of letting Number() map them to a row.
-        if (typeof rawId !== 'number' || !Number.isSafeInteger(rawId) || rawId <= 0) continue
-        const id = rawId
-        if (ambiguousIds.has(id)) continue
-        if (seenIds.has(id)) {
-          // Duplicate IDs are ambiguous: drop the item and mark only that
-          // row's runtime unavailable without writing any usage field.
-          seenIds.delete(id)
-          ambiguousIds.add(id)
-          byId.delete(id)
+        const id = item.id
+        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) continue
+        if (byId.has(id)) {
+          byId.set(id, null)
           continue
         }
-        seenIds.add(id)
         byId.set(id, item)
       }
       items.value = items.value.map(row => {
-        if (ambiguousIds.has(row.id)) return { ...row, runtime: null }
         const item = byId.get(row.id)
+        // Missing ID and ambiguous duplicate both make only this row's
+        // runtime unavailable without touching its usage fields.
         if (!item) return { ...row, runtime: null }
         const next: ClientPageRow = { ...row, runtime: item.runtime ?? null }
-        for (const field of RUNTIME_USAGE_FIELDS) {
-          if (Object.hasOwn(item, field)) {
-            ;(next as unknown as Record<string, unknown>)[field] = item[field]
-          }
-        }
+        if (Object.hasOwn(item, 'up')) next.up = item.up
+        if (Object.hasOwn(item, 'down')) next.down = item.down
+        if (Object.hasOwn(item, 'totalUp')) next.totalUp = item.totalUp
+        if (Object.hasOwn(item, 'totalDown')) next.totalDown = item.totalDown
+        if (Object.hasOwn(item, 'onlineAt')) next.onlineAt = item.onlineAt
         return next
       })
       runtimeSampledAt.value = msg.obj.sampledAt ?? 0

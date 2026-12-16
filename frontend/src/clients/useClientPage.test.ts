@@ -3,12 +3,18 @@ import { createPinia, setActivePinia } from 'pinia'
 import { installTransport, ok, fail, type TestTransport, type TransportReply } from './testTransport'
 import { useClientPage } from './useClientPage'
 import api from '@/plugins/api'
+import type { AxiosAdapter, AxiosResponse, InternalAxiosRequestConfig } from 'axios'
 import { buildClientFilter, IdempotencyGuard, clientError } from './api'
 import Data from '@/store/modules/data'
 import type { ClientPageRow, ClientPageResponse, ClientSelection } from '@/types/clients'
 
 vi.mock('notivue', () => ({ push: { error: vi.fn(), success: vi.fn() } }))
 vi.mock('@/router', () => ({ default: { push: vi.fn() } }))
+
+const restoreVisibilityDescriptor = (descriptor: PropertyDescriptor | undefined): void => {
+  if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor)
+  else Reflect.deleteProperty(document, 'visibilityState')
+}
 
 const row = (id: number, extra: Partial<ClientPageRow> = {}): ClientPageRow => ({
   id,
@@ -654,8 +660,7 @@ describe('runtime snapshot ownership and failure semantics', () => {
       expect(runtimeCalls).toBe(2)
     } finally {
       page.stop()
-      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor)
-      else Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' })
+      restoreVisibilityDescriptor(descriptor)
     }
 
     // Unmount/stop while pending: late answer must not write state.
@@ -820,9 +825,6 @@ describe('runtime strict identity, duplicate handling and safe failure codes', (
 
 describe('runtime single in-flight, timeout, hidden/visible and unmount start races', () => {
   const live = (connections = 1) => ({ online: true, connections, ips: 1, upBps: 100, downBps: 200 })
-  const flushMicro = async (times = 12) => {
-    for (let i = 0; i < times; i++) await Promise.resolve()
-  }
 
   it('keeps exactly one real runtime POST while page changes/hide-show/timers fire, then resumes on the next regular tick', async () => {
     vi.useFakeTimers()
@@ -831,7 +833,39 @@ describe('runtime single in-flight, timeout, hidden/visible and unmount start ra
     Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility })
     let active = 0
     let maxActive = 0
-    const runtimeDeferred: Array<{ resolve: (reply: TransportReply) => void, ids: number[] }> = []
+    let runtimeRequestCount = 0
+    interface RuntimeDeferred {
+      ids: number[]
+      settled: boolean
+      resolve: (reply: TransportReply) => void
+    }
+    const runtimeDeferred: RuntimeDeferred[] = []
+    const runtimeWaiters: Array<{ count: number, resolve: () => void }> = []
+    const waitForRuntimeRequests = (count: number): Promise<void> => {
+      if (runtimeRequestCount >= count) return Promise.resolve()
+      return new Promise(resolve => { runtimeWaiters.push({ count, resolve }) })
+    }
+    const notifyRuntimeWaiters = (): void => {
+      for (let i = runtimeWaiters.length - 1; i >= 0; i--) {
+        if (runtimeRequestCount >= runtimeWaiters[i].count) {
+          const waiter = runtimeWaiters.splice(i, 1)[0]
+          waiter.resolve()
+        }
+      }
+    }
+    const bounded = async <T,>(promise: Promise<T>, ms = 50): Promise<{ type: 'value', value: T } | { type: 'timeout' }> => {
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const timeout = new Promise<{ type: 'timeout' }>(resolve => {
+        timer = setTimeout(() => resolve({ type: 'timeout' }), ms)
+      })
+      const raced = Promise.race([
+        promise.then(value => ({ type: 'value' as const, value })),
+        timeout,
+      ])
+      await vi.advanceTimersByTimeAsync(ms)
+      if (timer) clearTimeout(timer)
+      return raced
+    }
     let pageCalls = 0
     transport.setHandler((req) => {
       if (req.url === 'api/clients/page') {
@@ -839,15 +873,25 @@ describe('runtime single in-flight, timeout, hidden/visible and unmount start ra
         return ok(pageResponse([row(pageCalls, { runtime: live(pageCalls + 10) })], { sampledAt: 1000 + pageCalls }))
       }
       if (req.url === 'api/clients/runtime') {
+        runtimeRequestCount++
         active++
         maxActive = Math.max(maxActive, active)
         const ids = [...((req.data as { ids?: number[] }).ids ?? [])]
-        return new Promise(resolve => {
-          runtimeDeferred.push({
-            ids,
-            resolve: (reply) => { active--; resolve(reply) },
-          })
-        })
+        let settle: (reply: TransportReply) => void = () => {}
+        const replyPromise = new Promise<TransportReply>(resolve => { settle = resolve })
+        const entry: RuntimeDeferred = {
+          ids,
+          settled: false,
+          resolve: (reply: TransportReply) => {
+            if (entry.settled) return
+            entry.settled = true
+            active--
+            settle(reply)
+          },
+        }
+        runtimeDeferred.push(entry)
+        notifyRuntimeWaiters()
+        return replyPromise
       }
       return ok({})
     })
@@ -855,54 +899,78 @@ describe('runtime single in-flight, timeout, hidden/visible and unmount start ra
     try {
       const started = page.start()
       await started
-      await flushMicro()
+      const firstRequest = await bounded(waitForRuntimeRequests(1))
+      expect(firstRequest.type).toBe('value')
+      expect(runtimeRequestCount).toBe(1)
       expect(runtimeDeferred).toHaveLength(1)
       expect(runtimeDeferred[0].ids).toEqual([1])
       expect(page.items.value[0].runtime?.connections).toBe(11)
 
-      // Repeated page changes while the first POST is still pending.
+      // Repeated page changes while the first POST is still pending: bounded
+      // race between real adapter entry and the stale refresh outcome.
       await page.loadPage()
-      await flushMicro()
       expect(page.items.value[0].id).toBe(2)
-      const staleOnPage2 = await page.refreshRuntime()
-      expect(staleOnPage2.stale).toBe(true)
-      expect(runtimeDeferred).toHaveLength(1)
+      const stalePromise = page.refreshRuntime()
+      const page2Race = await bounded(Promise.race([
+        stalePromise.then(result => ({ kind: 'settled' as const, result })),
+        waitForRuntimeRequests(2).then(() => ({ kind: 'new-request' as const })),
+      ]))
+      expect(page2Race.type).toBe('value')
+      expect(maxActive).toBe(1)
+      expect(active).toBe(1)
+      expect(runtimeRequestCount).toBe(1)
+      if (page2Race.type === 'value') {
+        expect(page2Race.value.kind).toBe('settled')
+        if (page2Race.value.kind === 'settled') expect(page2Race.value.result.stale).toBe(true)
+      }
 
-      // Hide then show while still pending, plus timer ticks.
+      // Hide then show while still pending, plus a regular timer tick while
+      // the old POST has not finished: still no second runtime POST.
       visibility = 'hidden'
       document.dispatchEvent(new Event('visibilitychange'))
       visibility = 'visible'
       document.dispatchEvent(new Event('visibilitychange'))
-      await flushMicro()
+      await vi.advanceTimersByTimeAsync(2001)
+      expect(runtimeRequestCount).toBe(1)
       expect(runtimeDeferred).toHaveLength(1)
-      await vi.advanceTimersByTimeAsync(2000)
-      await flushMicro()
-      expect(runtimeDeferred).toHaveLength(1)
+      expect(active).toBe(1)
+      expect(maxActive).toBe(1)
+
       // Another page change while pending still must not create a second POST.
       await page.loadPage()
-      await flushMicro()
-      const staleOnPage3 = await page.refreshRuntime()
-      expect(staleOnPage3.stale).toBe(true)
-      expect(runtimeDeferred).toHaveLength(1)
+      const staleOnPage3 = page.refreshRuntime()
+      const page3Race = await bounded(Promise.race([
+        staleOnPage3.then(result => ({ kind: 'settled' as const, result })),
+        waitForRuntimeRequests(2).then(() => ({ kind: 'new-request' as const })),
+      ]))
+      expect(page3Race.type).toBe('value')
+      if (page3Race.type === 'value') {
+        expect(page3Race.value.kind).toBe('settled')
+        if (page3Race.value.kind === 'settled') expect(page3Race.value.result.stale).toBe(true)
+      }
+      expect(runtimeRequestCount).toBe(1)
       expect(maxActive).toBe(1)
       expect(page.items.value[0].id).toBe(3)
       expect(page.items.value[0].runtime?.connections).toBe(13)
       expect(page.runtimeSampledAt.value).toBe(1003)
 
-      // Old request completes after invalidation: no write, no time change; its finally releases the slot.
+      // Old request completes after invalidation: no write, no time change;
+      // only its finally releases the single-flight slot.
       runtimeDeferred[0].resolve(ok({
         sampledAt: 9999,
         items: [{ id: 1, runtime: live(99), up: 99, down: 99, totalUp: 99, totalDown: 99, onlineAt: 99 }],
       }))
-      await flushMicro()
+      await vi.advanceTimersByTimeAsync(0)
       expect(active).toBe(0)
       expect(page.items.value[0].id).toBe(3)
       expect(page.items.value[0].runtime?.connections).toBe(13)
       expect(page.runtimeSampledAt.value).toBe(1003)
 
       // Next regular 2-second tick resumes with current page IDs only.
-      await vi.advanceTimersByTimeAsync(2000)
-      await flushMicro()
+      await vi.advanceTimersByTimeAsync(2001)
+      const secondRequest = await bounded(waitForRuntimeRequests(2))
+      expect(secondRequest.type).toBe('value')
+      expect(runtimeRequestCount).toBe(2)
       expect(runtimeDeferred).toHaveLength(2)
       expect(runtimeDeferred[1].ids).toEqual([3])
       expect(maxActive).toBe(1)
@@ -910,7 +978,7 @@ describe('runtime single in-flight, timeout, hidden/visible and unmount start ra
         sampledAt: 5555,
         items: [{ id: 3, runtime: live(33), up: 3, down: 4, totalUp: 5, totalDown: 6, onlineAt: 7 }],
       }))
-      await flushMicro()
+      await vi.advanceTimersByTimeAsync(0)
       expect(page.items.value[0].runtime?.connections).toBe(33)
       expect(page.items.value[0].up).toBe(3)
       expect(page.runtimeSampledAt.value).toBe(5555)
@@ -918,42 +986,52 @@ describe('runtime single in-flight, timeout, hidden/visible and unmount start ra
       expect(maxActive).toBe(1)
     } finally {
       page.stop()
-      while (runtimeDeferred.length && active > 0) {
-        runtimeDeferred[runtimeDeferred.length - 1].resolve(ok({ sampledAt: 1, items: [] }))
-        await flushMicro()
-      }
-      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor)
-      else Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' })
+      // Release every still-pending deferred exactly once (never re-resolve
+      // the last item or decrement active more than once).
+      const pending = runtimeDeferred.filter(entry => !entry.settled)
+      for (const entry of pending) entry.resolve(ok({ sampledAt: 1, items: [] }))
+      if (pending.length) await vi.advanceTimersByTimeAsync(0)
+      restoreVisibilityDescriptor(descriptor)
       vi.useRealTimers()
     }
   })
 
   it('does not rebuild an interval/request when stop happens before start awaits loadPage', async () => {
     vi.useFakeTimers()
-    let resolvePage: ((reply: TransportReply) => void) | null = null
+    const pageGate: { resolve: ((reply: TransportReply) => void) | null } = { resolve: null }
+    let pageRequestStarted: (() => void) | null = null
+    const pageRequestPromise = new Promise<void>(resolve => { pageRequestStarted = resolve })
+    let pageSettled = false
     let runtimeCalls = 0
     transport.setHandler((req) => {
-      if (req.url === 'api/clients/page') return new Promise(resolve => { resolvePage = resolve })
+      if (req.url === 'api/clients/page') {
+        return new Promise(resolve => {
+          pageGate.resolve = resolve
+          pageRequestStarted?.()
+        })
+      }
       if (req.url === 'api/clients/runtime') { runtimeCalls++; return ok({ sampledAt: 1, items: [] }) }
       return ok({})
     })
     const page = useClientPage()
     try {
       const starting = page.start()
-      await flushMicro()
-      expect(resolvePage).not.toBeNull()
+      await pageRequestPromise
+      expect(pageGate.resolve).not.toBeNull()
       page.stop()
       const timersAfterStop = vi.getTimerCount()
-      resolvePage!(ok(pageResponse([row(1)], { sampledAt: 100 })))
+      pageSettled = true
+      pageGate.resolve!(ok(pageResponse([row(1)], { sampledAt: 100 })))
       await starting
-      await flushMicro()
       expect(vi.getTimerCount()).toBe(timersAfterStop)
       expect(runtimeCalls).toBe(0)
       await vi.advanceTimersByTimeAsync(10000)
-      await flushMicro()
       expect(runtimeCalls).toBe(0)
       expect(vi.getTimerCount()).toBe(timersAfterStop)
     } finally {
+      if (!pageSettled && pageGate.resolve) {
+        pageGate.resolve(ok(pageResponse([], { sampledAt: 0 })))
+      }
       page.stop()
       vi.useRealTimers()
     }
@@ -962,13 +1040,18 @@ describe('runtime single in-flight, timeout, hidden/visible and unmount start ra
   it('sets a finite timeout only on the clients/runtime POST', async () => {
     let runtimeTimeout: number | undefined
     const requestTimeouts: Record<string, number | undefined> = {}
-    const baseAdapter = api.defaults.adapter as unknown as ((config: any) => Promise<any>) | undefined
-    api.defaults.adapter = (async (config: any) => {
+    const originalAdapter = api.defaults.adapter
+    const baseAdapter: AxiosAdapter | null = typeof originalAdapter === 'function'
+      ? originalAdapter
+      : null
+    const adapter: AxiosAdapter = async (config: InternalAxiosRequestConfig): Promise<AxiosResponse> => {
       const url = String(config.url)
       requestTimeouts[url] = config.timeout
       if (url.includes('api/clients/runtime')) runtimeTimeout = config.timeout
-      return baseAdapter!(config)
-    }) as typeof api.defaults.adapter
+      if (!baseAdapter) throw new Error('test transport adapter unavailable')
+      return baseAdapter(config)
+    }
+    api.defaults.adapter = adapter
     try {
       transport.setHandler((req) => {
         if (req.url === 'api/clients/page') return ok(pageResponse([row(1, { runtime: live(1) })], { sampledAt: 100 }))
@@ -984,7 +1067,7 @@ describe('runtime single in-flight, timeout, hidden/visible and unmount start ra
       expect(requestTimeouts['api/clients/page'] ?? 0).toBe(0)
       page.stop()
     } finally {
-      api.defaults.adapter = baseAdapter as typeof api.defaults.adapter
+      api.defaults.adapter = originalAdapter
     }
   })
 
