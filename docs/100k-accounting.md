@@ -448,3 +448,50 @@ SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./se
 - 红绿：`tmp/06b-logs/round4-01-nonregular-red.log`、`round4-01-nonregular-green.log`；容量原始日志 5 份 `round4-capacity-*.log`；恢复小样 `round4-final-backup-restore.log`。
 - 回归：`round4-final-targeted-service.log`、`round4-final-race.log`、`round4-final-capacity-1k-race.log`、`round4-final-full.log`（`go test ./service ./database -count=1` 双库 PASS）、`round4-final-build-vet.log`（`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` PASS）。
 - 未测/边界：容量测试为合成稳定标签/内存计数器替身 + 真实双库/本地 spool，不包含真实认证握手、真实协议路由、并发会话/公网 IP、独立公网出口或生产 cron；仅 1 次预热+3 个活跃周期，不是持续 4h/24h 或可靠 P99；总进程 RSS/CPU 含测试夹具且 Darwin raw 单位，非纯 accounting 子进程指标；锁等待未测；100k PG 最大成功轮 5.27s 略超 5s 目标；未触发 32 MiB 上限（最大 entry 11.38MB，余量 22.18MB）；未重复原手工批重放 50k/100k 矩阵及 Linux 系统服务/安装；生产写入接线仍留给后续 06B 集成，未启用。
+
+
+---
+
+## 14. 第五轮：测量口径修正、PG 历史主耗时窄改与同口径复测
+
+### 14.1 提交、范围与基线
+
+- 起点：`7ea490f3cc4292a47c9346a238e29b6f1ffbaf23`（干净），未合任何 SHA。
+- 本地提交：
+  1. `4584212a9269bcc6ca5dc4f99a49d997c9289dbd` — `test(accounting): separate production-same timing from diagnostics and fix bucket/observed accounting`
+  2. `bda811588dd35ed343de92fdfad82dc1e1ebbf5a` — `test(accounting): count history distinct tags across buckets`
+  3. `2101fad5649c28793e587160790b7f0126ea92d6` — `perf(accounting): use bounded PG set-update path for existing history buckets`（生产改动，仅 `service/traffic_accounting.go`）
+  4. `f43640fe60c18978017bd85190fe754e4f700700` — `test(accounting): cover PG partial history bucket and deterministic bucket boundary`
+  5. `eb2411ed2f2f90c06f0e21ff1ffba5d3be3dce2b` — `perf(accounting): bound PG history chunk at 64MiB for single 100k update`
+  6. 本文件所在文档提交（最终 HEAD 以 `git rev-parse HEAD` / `worker_done` 为准）。
+- 未改模型、schema、旧 `SaveStats/GetStats`（`upsertStats` 原路径/`service/stats.go` 未改）、旧消费者、cron、API、core、接线；未加依赖、未改共享实例设置。
+
+### 14.2 测量口径修正（提交 4584212、bda8115）
+
+- 旧 §13 的 `CAPACITY_SUMMARY` 首次样本口径存在偏差，本节数据取代 §13 的容量判断：`first_batch_id` 改为真正记录 cycle0 的 batch ID 并单独记录 `last_batch_id`、`first_big_id_ok`；以实际采样时间的 `BucketSeconds=60` 桶区分 `first_write`（首次初始化桶）、`same_bucket_update`（同桶冲突更新）、`cross_bucket_insert`（真正跨桶插入），并分别计数（旧实现把首个空桶误记为 cross_bucket，且 `first_batch_id` 实为最后值）；同桶/跨桶通过与 Settle 前该桶已有行数和前后实际桶日期双重断言。
+- 逐桶核账：`capacityVerifyHistory` 不再只按 `(resource,tag,direction)` 跨桶相加；现在流式读取 `stats` 原始行 `(date_time,resource,tag,direction,traffic)`，用实际采样落入该 `date_time` 的周期集合逐桶计算期望金额，逐桶逐 tag 双向精确核对，同时校验每桶行数=`4N+2`、桶内所有用户/出口方向掩码齐全、全局 distinct 数（按跨桶 union 计算，修复 bda8115 初版把每桶 distinct 相加为 2N 的测试缺陷）、资源方向总量一致、原始行数=`每桶行数×桶数`。小样 `TestTrafficAccountingCapacityDeterministicBucketBoundaryBothBackends`（`round5-final-buckets-partial.log`）以真实 Sample 时间 + 合法 `BucketSeconds` 选项（首轮 `1<<40` 强制桶 0、第二轮真实 `BucketSeconds=60`）确定性产生两桶，验证每桶入站/用户/出口各向金额与 2 桶 12 行，不手造 batch、不改 Sample 时间、不用 sleep。
+- 预期/实测分离：每轮日志区分 `expected_cycle_up/down` 与从 DB 聚合观察的 `observed_total/cycle_up/down`、`observed_usage_rows`、`expected/observed_bucket_traffic`；故障前后逐客户全量流式摘要与观察总量一致；总结中的 `observed_usage_rows/orphans/total_up/down/history_*_distinct/unassigned/ack_observed_cycles/duplicate_ack_rejected_all/fault_*` 均来自实际观测返回值，不再写死事务次数、distinct 或输入金额。事务/commit/rollback 由测试专用 `gorm.ConnPool` 包装器观测：发现 Sample 第 0 轮 GORM 默认 Create 事务 begin+commit 1 次、后续 Sample 0 次、每轮 Settle 显式 begin+commit 1 次、故障尝试 begin+rollback 1 次（日志 `tx_*` 分列）。
+- 日志口径分离：生产口径端到端设置 `db.Logger=gormlogger.Discard`（与 `database/db.go` 非 debug 相同），`trafficSQLCounter.Trace` 不再调用 GORM `fc()` 渲染 SQL 参数（只计数）；诊断模式由 `SUI_TRAFFIC_CAPACITY_DIAGNOSTIC=1` 打开测试专用包装器，记录事务、SQL 条数、分类耗时、ACK（现有 `BeforeACKHook` 测 ackLiveTracker）、spool 重读校验（单独 `lockOp`+`loadEntriesWithLedger` 计时，不进入 Sample/Settle 计时）并输出单独 `CAPACITY_DIAGNOSTIC_CYCLE/SUMMARY` 行；生产口径与诊断结果分列，互不混用。
+- SQLite WAL 说明：生产 `database/db.go` 的 SQLite DSN 为 `_journal_mode=WAL&_busy_timeout=10000&_cache_size=-200&_txlock=immediate`，未设置 `wal_autocheckpoint`，沿用 SQLite 默认 1000 页（约 4MiB）自动检查点；容量测试中的 `PRAGMA wal_autocheckpoint=0` 仅用于观测本次运行的 WAL 增长，不代表生产配置，因此测试 `wal_delta` 是未触发自动检查点时的量级参考，不是生产稳态 WAL 大小。
+- 最小时延诊断（100k PG，诊断口径，`round5-measure-100k-pg-diag.log` 改前）：Sample SQL≤260/131ms；Settle SQL≤2412，其中同桶历史冲突更新平均约 `2,613ms`（首写约 `1,280ms`）、usage SQL 4 轮合计 `2,316ms`（约 0.58s/轮）、ACK 4 轮合计 `244ms`（~61ms/轮）、checkpoint SQL 合计 `2.6ms`、commit 合计 `0.35ms`、spool 重读校验合计 `720ms`（~180ms/轮）、失败回滚使用 SQL 仅 usage 约 `731ms`；`pg_stat_activity` 采样锁等待最大 0。证据表明主要耗时为 PG 同桶历史 `INSERT ... ON CONFLICT DO UPDATE`（40 万行冲突更新与重复唯一索引检查），其次为 usage 集合 SQL，ACK/checkpoint/commit 很小。
+
+### 14.3 最小生产窄改（提交 2101fad、eb2411e）
+
+- 仅 `service/traffic_accounting.go` 的 06B 历史写入调用改为 `upsertTrafficHistory`；SQLite 路径仍直接调用原 `upsertStats`（未改 `service/stats.go` 与旧 `SaveStats`/旧测试）。
+- PG 路径按桶是否存在选择：
+  - 桶不存在（首次/新跨桶）：保持原 `upsertStats` 的 `INSERT ... ON CONFLICT` 路径（保留重复键/并发冲突语义）。
+  - 桶已存在（同桶更新）：每批有界 `jsonb_to_recordset`（上限 500,000 行/64MiB）执行 `UPDATE stats AS s SET traffic = s.traffic + v.traffic FROM jsonb_to_recordset(...) WHERE s.date_time=? AND s.resource=v.resource AND s.tag=v.tag AND s.direction=v.direction`，单条集合 UPDATE 处理 100k 的 400,002 行；若 `RowsAffected < len(rows)`（桶中仅部分 tag 存在的真实边界），再对该批剩余键执行 `INSERT ... WHERE NOT EXISTS ... ON CONFLICT DO UPDATE traffic=stats.traffic+EXCLUDED.traffic` 仅补缺失键且保持累加语义。历史粒度、`(resource,tag,date_time,direction)` 冲突键、双向明细、同事务计费/历史/checkpoint、迟到/重放/未归属/溢出/32MiB spool 上限全部不变。
+- 回归测试 `TestTrafficAccountingHistoryPartialBucketAndRepeatedUpdateBothBackends`：同桶首批部分键、第二批新增用户/出口/Unmanaged 且旧键累加、第三批全旧键重复累加，双库核对每 tag 双向精确金额、14 行无重复、客户端用量精确；`round5-final-buckets-partial.log` PASS。旧 `upsertStats`/旧 SaveStats 双库整包回归通过。
+
+### 14.4 同口径前后对照与最终观测（硬件 Apple M5 Pro darwin/arm64、Go 1.27.3、私有 PG17.10 socket 禁 TCP、临时 SQLite、077）
+
+- 100k PG 生产口径（`db.Logger=Discard`，无 SQL 参数渲染；每轮真实 Sample 时间，1 预热 + 3 活跃周期，cycle1 注入事务内失败回滚后同周期恢复；原始日志）：
+  - 改前（代码 4584212，`round5-measure-100k-pg-prod.log`）：warmup 成功轮 `2,912.84ms`；健康活跃最大 `3,838.95ms`；故障恢复成功轮 `5,019.11ms`；含失败尝试完整轮 `6,361.95ms`；max Sample `356.29ms`、max Settle `4,662.83ms`。
+  - 改后观测 A（32MiB 分块代码 2101fad，`round5-final-100k-pg-prod.log`）：warmup `2,893.72ms`；健康活跃最大 `3,693.37ms`；故障恢复成功轮 `4,538.78ms`；含失败完整轮 `5,744.62ms`（failed settle `1,205.85ms`）；max Sample `269.70ms`、max Settle `4,269.08ms`。
+  - 改后最终代码观测 B（64MiB 单块代码 eb2411e，`round5-final-100k-pg-prod2.log`）：warmup `3,398.49ms`；健康活跃最大 `4,238.92ms`；故障恢复成功轮 `4,768.04ms`；含失败完整轮 `5,896.65ms`（failed settle `1,128.61ms`）；max Sample `294.68ms`、max Settle `4,483.25ms`。
+  - 100k PG 最终诊断口径（`round5-opt4-100k-pg-diag.log`）：同桶历史平均约 `2,906ms`（单轮 3.6/2.8/2.3s，受共享主机负载波动）、usage 4 轮合计 `2,767ms`、ACK 合计 `216ms`、spool 重读校验合计 `696ms`、Sample SQL 合计 `138ms`、失败 SQL 合计 `722ms`、checkpoint `27ms`、commit `0.31ms`；诊断包装器运行本身出现一次成功轮 `5,040.86ms`，与生产口径结果分列，不作生产时延结论。
+  - 结论：生产口径下 50k 两库与 100k SQLite/PG 的正常/故障恢复成功轮观察值在改后样本中均 `<5s`（改前 100k PG 故障恢复成功轮 `5,019ms` 超标）；但含一次注入失败的完整轮因失败回滚本身额外约 1.1–1.2s，改后样本为 `5.74s/5.90s`，仍超过 5s 目标但低于 10s 节拍；仅 1 预热+3 活跃周期（两段改后生产样本共 6 个活跃周期），**不构成可靠 P99 或持续 24h 结论**。未进一步调参/扩大批次，避免把少量样本波动当作收益。
+- 50k SQLite 受影响回归（`round5-final-50k-sqlite.log`，生产口径）：warmup `1,152.69ms`、健康活跃最大 `1,173.64ms`、故障恢复 `1,147.93ms`、含失败轮 `1,819.69ms`；observed buckets=2、`first_write=1/same_bucket_update=2/cross_bucket_insert=1`、`observed_history_raw_rows=400,004`、每桶金额/总量/逐客户核对全通过（SQLite 路径未改）。
+- 1k 双库小样（`round5-final-1k-prod.log`、`round5-final-1k-diag.log`）：SQLite/PG 生产口径最大成功轮 `56.51ms/81.48ms`（Sample 19.36/26.68、Settle 40.45/54.80），warmup/健康/故障恢复分列，fault diff zero、单次 ACK、观测用量/历史/桶金额/归属全通过；`round5-final-capacity-1k-race.log` 双库 `-race` PASS。确定性跨桶/部分桶测试双库 PASS（`round5-final-buckets-partial.log`）。
+- 最终校验：`round5-final-race.log`（新部分桶/确定性跨桶/旧 V3 回归 `-race` PASS）、`round5-final-capacity-1k-race.log`、`round5-final-full.log`（`go test ./service ./database -count=1` 双库整包 PASS）、`round5-final-build-vet.log`（`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` PASS）。
+- 未测/边界：容量仍为合成标签/内存 net.Conn 计数器 + 真实双库/本地 spool，不含真实认证/协议握手/同一账号并发会话/独立公网 IP/生产 cron；每档仅 1 预热+3 活跃轮，不是 P99；进程 RSS/CPU 含测试夹具且 Darwin raw；锁等待仅 PG 周期末 `pg_stat_activity` 采样最大 0，SQLite 未测；PG WAL 增量受私有集群其他测试活动影响仅量级参考；SQLite 测试关闭自动检查点以观察 WAL，生产默认 1000 页检查点；未重复整套 50k/100k 双库矩阵（仅 100k PG 前后对照、1k 双库、50k SQLite 回归），生产接线仍未启用。
