@@ -12,7 +12,7 @@
 - **节点 `Node`**：独立入口 HTTP 监听和签名的控制 HTTP 监听，只持有本节点控制密钥与自己范围内的最小授权 `Grant`（稳定 client ID、凭据 SHA-256、绑定出口、代次、租约、剩余配额）。节点没有数据库句柄、DSN 或管理员凭据。
 - **控制通道 `HTTPControlClient`**：标准库 `HMAC-SHA256` 覆盖方法、路径、目标节点、时间戳、随机 nonce 和请求体哈希；节点检查时间窗、常量时间签名及 nonce 防重放。
 - **节点入口转发**：客户端 `Authorization: Bearer <token>` 按凭据哈希定位唯一稳定 client ID，只转发到独占绑定的 `Egress`；客户端 `Authorization` 不转发给出口；无默认/共享/回退出口；`CheckRedirect=ErrUseLastResponse` 不自动跟随 3xx。
-- **在途排空与冻结快照**：节点按 `(client, generation)` 记录 `inflight`。`OpIsolate` 立即拒新，但只在 `inflight == 0` 且无歧义时冻结 `finalUsage` 与 `finalRemainingQuota` 并 `Settled=true`。请求体同步读完（小样上限 1 MiB）；请求体读失败、连出站失败、响应复制失败、客户端取消/超时均标记该代次 `Ambiguous`，永久阻断切换直到真实对账，不伪造已结清。线上模式 `countingConn.Close` 先停止新读写，再关闭底层并等待已有 Read/Write 退出和计数完成才标记连接关闭；关闭错误或等待超时按 `wire_close_failed`/`wire_lifecycle_unsettled` 阻断确认。有限额度客户在同客户同代次间共享可用额度，不再用 `quotaBusy` 拒绝正常并行：普通 body 口径在请求体发出前和响应每块写前原子预留、写失败/短写退回未用部分；真实 tracker 线上口径在 `countingConn` 读写边界按可用字节预留并在短读/写退回未用部分，额度不为负。额度不足时请求不完整成功（中途截断连接并标记歧义，后续 `quota_exhausted`），不再传完整响应后事后截 0；-1 仍无限、0 直接禁止。失败/断联歧义后有限配额拒绝继续服务（`quota_exhausted`）。
+- **在途排空与冻结快照**：节点按 `(client, generation)` 记录 `inflight`。`OpIsolate` 立即拒新，但只在 `inflight == 0` 且无歧义时冻结 `finalUsage` 与 `finalRemainingQuota` 并 `Settled=true`。请求体同步读完（小样上限 1 MiB）；请求体读失败、连出站失败、响应复制失败、客户端取消/超时均标记该代次 `Ambiguous`，永久阻断切换直到真实对账，不伪造已结清。线上模式 `countingConn.Close` 先停止新读写，再关闭底层并等待已有 Read/Write 退出和计数完成才标记连接关闭；关闭错误或等待超时按 `wire_close_failed`/`wire_lifecycle_unsettled` 阻断确认。有限额度客户在同客户同代次间共享可用额度，不再用 `quotaBusy` 拒绝正常并行：普通 body 口径在请求体发出前和响应每块写前原子预留、写失败/短写退回未用部分；真实 tracker 线上口径在 `countingConn` 读写边界按可用字节预留并在短读/写退回未用部分，额度不为负；底层读长度在调用前按剩余预算与有界块（64 字节）裁剪，绝不先读再看额度，发送写入按有界块逐段预留，阻塞读不会独占全部余额饿死同连接写；`n>0` 可随额度错误返回，EOF/零长度保持兼容。额度不足时请求不完整成功（中途截断连接并标记歧义，后续 `quota_exhausted`），不再传完整响应后事后截 0；-1 仍无限、0 直接禁止。失败/断联歧义后有限配额拒绝继续服务（`quota_exhausted`）。
 - **中心结算适配 `AccountingUsageConfirmer`**：只接受 `CommittedSettlementProof`，逐项核对客户、节点、代次、上下行用量、数据库目标地址、已提交批次/摘要、traffic_checkpoints 与历史行；同键重试返回同一真实批次派生回执，同键不同用量返回 `settlement_conflict`，缺失/不匹配返回 `settlement_proof_invalid`。`SettlementProofSource` 必须幂等，不得用模拟 ID 或显示名推断身份。
 - **稳定回环入口 `StableEntry`**：固定回环地址先按凭据哈希认证稳定 client ID，再每次经 `EntryResolver` 解析当前归属节点入口，不跟随 3xx；不是生产订阅/入口实现。
 - **边界接口**：`UsageConfirmer`/`SettlementProofSource` 为中心计费边界（测试用真实 `TrafficAccounting` 桥接）；`EntryResolver` 为入口边界；剩余配额仍是 `Grant` 本地快照，节点转发后扣减，非中心配额预留。
@@ -39,7 +39,7 @@ SUI_TEST_PG_DSN="postgres://postgres@localhost:5432/postgres?host=<private-socke
 git diff --check
 ```
 
-- `node_lifecycle_test.go`：确定性阻塞连接证明旧 `countingConn.Close` 竞态已修（Close 返回但活跃 Read/Write 未退出时 meter 不关闭、计数为 0；释放后先计数 5/3 再关闭，关闭错误保留）；充足额度 200 下两个并行请求均成功并按实际 14 字节扣减；小额度 15 下两个并行 10 字节响应合计只交付 15 字节（一个完整成功、一个截断失败并标记歧义），剩余 0 且后续 `quota_exhausted`；有限配额断联歧义后不继续服务。
+- `node_lifecycle_test.go`：确定性阻塞连接证明旧 `countingConn.Close` 竞态已修（Close 返回但活跃 Read/Write 未退出时 meter 不关闭、计数为 0；释放后先计数 5/3 再关闭，关闭错误保留）；充足额度 200 下两个并行请求均成功并按实际 14 字节扣减；小额度 15 下两个并行 10 字节响应合计只交付 15 字节（一个完整成功、一个截断失败并标记歧义），剩余 0 且后续 `quota_exhausted`；有限配额断联歧义后不继续服务；线上 `countingConn` 读写边界按余额裁剪底层读取（12 字节写方只读 10 字节，关闭回收余 2 字节）、短读 5 字节退回 11 字节预留、阻塞大读不饿死同连接 5 字节写并最终按 5+20 扣减。
 - 小样主用例 `TestSampleTwoNodeOwnershipForwardAndMigrate`：两用户、两节点、三个不同回环出口，真实经节点入口转发到出口并核对 marker、隔离旧节点、换节点、跨租户不串出口。
 - 排空/取消/上传失败/独占出口/稳定入口/重复迁移/延迟与丢失确认等原 15 项仍通过；新增 `quota_validation_test.go`：配额取严表、已消耗与排空中最后字节扣减后迁移、目标上限更严、旧耗尽 0 不因目标 `-1` 复活、目标上限 0 生效、冻结快照重试不变、迁移激活指令重放被拒且配额不被重置、超限请求 429 且不触达出口；ACK/Status 逐项篡改（客户/节点/代次/指令/序号/操作/冻结标志/额度/负用量/歧义）均阻断确认与目标激活。
 - `settlement_test.go`：中心适配器逐项拒绝未提交/身份/用量/数据库目标/批次摘要/checkpoint/历史不完整，幂等重试、冲突拒绝、并发单飞和缺失来源拒绝。

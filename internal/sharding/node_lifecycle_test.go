@@ -417,11 +417,113 @@ func TestCountingConnWireQuotaReservation(t *testing.T) {
 		if n != 10 || !errors.Is(err, errWireQuotaExceeded) {
 			t.Fatalf("capped Read = %d, %v; want 10, quota exceeded", n, err)
 		}
-		if got := <-writeDone; got != 12 {
-			t.Fatalf("peer wrote = %d, want 12", got)
-		}
 		if st := f.nodeA.Status(alice); st.RemainingQuota != 0 {
 			t.Fatalf("remaining quota = %d, want 0", st.RemainingQuota)
+		}
+		// The peer still has 2 bytes pending on net.Pipe; close our side and
+		// bound the wait instead of deadlocking on those bytes.
+		_ = conn.Close()
+		select {
+		case got := <-writeDone:
+			if got > 10 {
+				t.Fatalf("peer wrote = %d, underlying read exceeded quota 10", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("peer writer did not exit after close")
+		}
+		_ = right.Close()
+	})
+
+	t.Run("short read refunds unused reservation", func(t *testing.T) {
+		f := newFixture(t)
+		egress := newFixedEgress(t, "ok")
+		const (
+			alice = ClientID(9923)
+			token = "synthetic-alice-token-wire-quota-short"
+		)
+		ctx := context.Background()
+		_, err := f.coord.Assign(ctx, alice, "node-a", CredentialHash(token), egress.addr, time.Hour, 100)
+		requireNoError(t, err)
+		left, right := net.Pipe()
+		meter := &wireMeter{node: f.nodeA, clientID: alice, generation: 1, closed: make(chan struct{})}
+		conn := &countingConn{Conn: left, meter: meter}
+		meter.attach(conn)
+		writeDone := make(chan int, 1)
+		go func() {
+			n, _ := right.Write([]byte("short"))
+			writeDone <- n
+		}()
+		buf := make([]byte, 16)
+		n, err := conn.Read(buf)
+		if err != nil || n != 5 || string(buf[:n]) != "short" {
+			t.Fatalf("short Read = %d %q %v", n, string(buf[:n]), err)
+		}
+		if got := <-writeDone; got != 5 {
+			t.Fatalf("peer wrote = %d, want 5", got)
+		}
+		if st := f.nodeA.Status(alice); st.RemainingQuota != 95 {
+			t.Fatalf("remaining after short read = %d, want 95 (11-byte reservation refunded)", st.RemainingQuota)
+		}
+		if meter.readBytes.Load() != 5 {
+			t.Fatalf("meter read bytes = %d, want 5", meter.readBytes.Load())
+		}
+		_ = right.Close()
+		_ = conn.Close()
+	})
+
+	t.Run("blocked read does not starve same connection write", func(t *testing.T) {
+		f := newFixture(t)
+		egress := newFixedEgress(t, "ok")
+		const (
+			alice = ClientID(9924)
+			token = "synthetic-alice-token-wire-quota-fair"
+		)
+		ctx := context.Background()
+		_, err := f.coord.Assign(ctx, alice, "node-a", CredentialHash(token), egress.addr, time.Hour, 100)
+		requireNoError(t, err)
+		left, right := net.Pipe()
+		meter := &wireMeter{node: f.nodeA, clientID: alice, generation: 1, closed: make(chan struct{})}
+		conn := &countingConn{Conn: left, meter: meter}
+		meter.attach(conn)
+		readDone := make(chan int, 1)
+		go func() {
+			buf := make([]byte, 4096)
+			n, _ := conn.Read(buf)
+			readDone <- n
+		}()
+		time.Sleep(20 * time.Millisecond)
+		// Read is blocked holding at most a bounded reservation; write must fit.
+		writeDone := make(chan int, 1)
+		go func() {
+			buf := make([]byte, 5)
+			n, _ := io.ReadFull(right, buf)
+			writeDone <- n
+		}()
+		if n, err := conn.Write([]byte("hello")); err != nil || n != 5 {
+			t.Fatalf("same-connection Write during blocked Read = %d, %v", n, err)
+		}
+		if got := <-writeDone; got != 5 {
+			t.Fatalf("peer request read = %d, want 5", got)
+		}
+		// Now supply the response bytes and let the blocked Read complete.
+		respWrite := make(chan int, 1)
+		go func() {
+			n, _ := right.Write([]byte("0123456789abcdefghij"))
+			respWrite <- n
+		}()
+		select {
+		case got := <-readDone:
+			if got != 20 {
+				t.Fatalf("blocked Read returned %d, want 20", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("blocked Read did not finish")
+		}
+		if got := <-respWrite; got != 20 {
+			t.Fatalf("peer response wrote = %d, want 20", got)
+		}
+		if st := f.nodeA.Status(alice); st.RemainingQuota != 75 {
+			t.Fatalf("remaining after 5 write + 20 read = %d, want 75", st.RemainingQuota)
 		}
 		_ = right.Close()
 		_ = conn.Close()
