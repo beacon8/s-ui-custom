@@ -282,6 +282,7 @@ type Session struct {
 	ipKey          netip.Prefix
 	listElem       *list.Element
 	clientListElem *list.Element
+	tagLinks       [4]tagSessionLink
 	trafficDrain   trafficDrainCandidate
 }
 
@@ -354,6 +355,56 @@ type userSessionIndex struct {
 	order     *list.List
 }
 
+type tagSessionKey struct {
+	resource string
+	tag      string
+}
+
+type tagSessionLink struct {
+	prev, next *Session
+}
+
+type tagSessionIndex struct {
+	head  *Session
+	total int
+}
+
+// tagSessionSlot must match tagSessionKeys. An endpoint shared by both sides
+// uses the inbound slot, so the same session appears once in the union.
+func tagSessionSlot(session *Session, key tagSessionKey) int {
+	switch key.resource {
+	case "inbound":
+		if session.Inbound == key.tag {
+			return 0
+		}
+	case "outbound":
+		if session.Outbound == key.tag {
+			return 1
+		}
+	case "endpoint":
+		if session.Inbound == key.tag {
+			return 2
+		}
+		if session.Outbound == key.tag {
+			return 3
+		}
+	}
+	return -1
+}
+
+// tagSessionKeys gives a session one endpoint membership per distinct side.
+func tagSessionKeys(session *Session) [4]tagSessionKey {
+	keys := [4]tagSessionKey{
+		{"inbound", session.Inbound},
+		{"outbound", session.Outbound},
+		{"endpoint", session.Inbound},
+	}
+	if session.Outbound != session.Inbound {
+		keys[3] = tagSessionKey{"endpoint", session.Outbound}
+	}
+	return keys
+}
+
 func takeSessionPage(index *userSessionIndex, beforeID uint64, limit int, elemOf func(*Session) *list.Element) ([]*Session, uint64) {
 	var start *list.Element
 	if beforeID > 0 {
@@ -418,6 +469,7 @@ type SessionTracker struct {
 	sessions       map[uint64]*Session
 	userSessions   map[string]*userSessionIndex
 	clientSessions map[uint64]*userSessionIndex
+	tagSessions    map[tagSessionKey]tagSessionIndex
 	authSessions   map[*identity.AuthGeneration]map[uint64]*Session
 	userLimits     map[string]int
 	userConns      map[string]int
@@ -1287,6 +1339,22 @@ func (t *SessionTracker) newSessionWithContext(ctx context.Context, metadata ada
 		writeCounter = append(writeCounter, counter.write)
 	}
 	t.sessions[session.ID] = session
+	for slot, key := range tagSessionKeys(session) {
+		if key.tag == "" {
+			continue
+		}
+		if t.tagSessions == nil {
+			t.tagSessions = make(map[tagSessionKey]tagSessionIndex)
+		}
+		index := t.tagSessions[key]
+		if index.head != nil {
+			index.head.tagLinks[tagSessionSlot(index.head, key)].prev = session
+		}
+		session.tagLinks[slot].next = index.head
+		index.head = session
+		index.total++
+		t.tagSessions[key] = index
+	}
 	if session.User != "" {
 		index := t.userSessions[session.User]
 		if index == nil {
@@ -1329,6 +1397,31 @@ func (t *SessionTracker) removeSessionLocked(session *Session) bool {
 		return false
 	}
 	delete(t.sessions, session.ID)
+	for slot, key := range tagSessionKeys(session) {
+		if key.tag == "" {
+			continue
+		}
+		index := t.tagSessions[key]
+		link := session.tagLinks[slot]
+		if link.prev == nil {
+			index.head = link.next
+		} else {
+			link.prev.tagLinks[tagSessionSlot(link.prev, key)].next = link.next
+		}
+		if link.next != nil {
+			link.next.tagLinks[tagSessionSlot(link.next, key)].prev = link.prev
+		}
+		index.total--
+		if index.total == 0 {
+			delete(t.tagSessions, key)
+		} else {
+			t.tagSessions[key] = index
+		}
+	}
+	session.tagLinks = [4]tagSessionLink{}
+	if len(t.tagSessions) == 0 {
+		t.tagSessions = nil
+	}
 	if session.User != "" {
 		if index := t.userSessions[session.User]; index != nil {
 			delete(index.live, session.ID)
@@ -2260,6 +2353,78 @@ func (t *SessionTracker) Sessions() []SessionInfo {
 		sessions = append(sessions, sessionInfo(session))
 	}
 	return sessions
+}
+
+// StrictTagSessionPage describes one page of an exact resource and tag.
+type StrictTagSessionPage struct {
+	Instance        string
+	Sessions        []SessionInfo
+	Total           int
+	NextAnchor      uint64
+	AnchorValid     bool
+	InstanceMatched bool
+}
+
+// TagSessionsStrict reads an inbound, outbound or endpoint page in descending
+// registration ID. A continuation needs the original instance and a live
+// anchor in this exact resource and tag. An endpoint includes both sides.
+func (t *SessionTracker) TagSessionsStrict(resource, tag string, beforeID uint64, expectedInstance string, limit int) StrictTagSessionPage {
+	if limit <= 0 {
+		limit = DefaultSessionPageLimit
+	}
+	limit = min(limit, MaxSessionPageLimit)
+	page := StrictTagSessionPage{
+		Instance:        t.instanceID,
+		Sessions:        []SessionInfo{},
+		InstanceMatched: expectedInstance == t.instanceID || (expectedInstance == "" && beforeID == 0),
+	}
+	if !page.InstanceMatched {
+		return page
+	}
+	picked := t.takeTagSessionPage(tagSessionKey{resource, tag}, beforeID, limit, &page)
+	if len(picked) != 0 {
+		page.Sessions = make([]SessionInfo, 0, len(picked))
+		for _, session := range picked {
+			page.Sessions = append(page.Sessions, sessionInfo(session))
+		}
+	}
+	return page
+}
+
+func (t *SessionTracker) takeTagSessionPage(key tagSessionKey, beforeID uint64, limit int, page *StrictTagSessionPage) []*Session {
+	t.access.Lock()
+	defer t.access.Unlock()
+	index := t.tagSessions[key]
+	page.AnchorValid = beforeID == 0
+	if index.total == 0 {
+		return nil
+	}
+	page.Total = index.total
+	next := index.head
+	if beforeID != 0 {
+		anchor := t.sessions[beforeID]
+		if anchor == nil {
+			return nil
+		}
+		slot := tagSessionSlot(anchor, key)
+		if slot < 0 {
+			return nil
+		}
+		page.AnchorValid = true
+		next = anchor.tagLinks[slot].next
+	}
+	if next == nil {
+		return nil
+	}
+	picked := make([]*Session, 0, min(limit, page.Total))
+	for next != nil && len(picked) < limit {
+		picked = append(picked, next)
+		next = next.tagLinks[tagSessionSlot(next, key)].next
+	}
+	if next != nil {
+		page.NextAnchor = picked[len(picked)-1].ID
+	}
+	return picked
 }
 
 // UserSessions returns one bounded page of a user's live routed sessions,
