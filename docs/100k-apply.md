@@ -468,6 +468,7 @@ func RetryCoreApply() (CoreApplyResult, error)
 - 分项提交：
   - `15099ac2eed4dfffd85097dc49c6c875e671f997` `test(core-apply): add red coverage for unbounded compacted part history`（新增纯函数/真实 DB/真实 reload+restart 红灯测试；`parts` 结构/协议未改）
   - `48b1d68998a194c1707465b3d00478294501c1c8` `fix(core-apply): coalesce compacted pending intents to latest versions`（在现有 `coreApplyState`/`coreApplyTask.Parts` 内按原子意图最新必要版本归并；补旧多段/无 parts/delete token 兼容测试与绿灯断言校准）
+  - `4c23a2bec22078218492a1b1605a3a0092ea15ad` `fix(core-apply): align compacted removal slot with delete intent token version`（删除意图 token 大于原 part 版本时对齐 removal 版本桶，避免产生无 delete tag 的孤立旧 removal 段）
   - 本文件所在文档提交。
 - 原始红灯 `tmp/05-apply/round8_red.log`（SQLite + 私有 PG17 Unix socket 禁 TCP，双库真实进入业务）：
   - `TestCoreApplyRound8CompactionRepeatedIntentBounded`：同一 `IdentityChanged` 连续提交在不同压缩轮次留下 `pending=1` 但内部 `parts/intents` 分别为 33/65/97/129/161/257/513，`pendingBytes` 从 1566 增长到 24061，`stateBytes` 从 2792 增长到 28845（257 起已超过上限 16384）；同一 ID 反复 321 次留下 321 段；不同 ID/tag 循环 161 次留下 161 段而非按不同意图收敛。
