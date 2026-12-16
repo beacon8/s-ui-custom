@@ -148,6 +148,8 @@ export default {
     edit: "编辑",
     del: "删除",
     clone: "克隆",
+    moveUp: "上移",
+    moveDown: "下移",
     test: "测试",
     testAll: "测试全部",
     save: "保存",

@@ -66,6 +66,7 @@ const routes = [
       {
         path: '/dns',
         name: 'pages.dns',
+        meta: { boundedBootstrap: true },
         component: () => import('@/views/Dns.vue'),
       },
       {

@@ -148,6 +148,8 @@ export default {
     edit: "編輯",
     del: "刪除",
     clone: "複製",
+    moveUp: "上移",
+    moveDown: "下移",
     test: "測試",
     testAll: "測試全部",
     save: "儲存",

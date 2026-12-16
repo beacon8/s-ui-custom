@@ -56,18 +56,14 @@
           </template>
           <RuleOptions
             :rule="r"
-            :clients="clients"
-            :in-tags="inTags"
-            :rule-sets="ruleSets"
+            :options-active="visible"
           />
         </a-card>
       </template>
       <RuleOptions
         v-else
         :rule="ruleData.rules[0]"
-        :clients="clients"
-        :in-tags="inTags"
-        :rule-sets="ruleSets"
+        :options-active="visible"
       />
       <a-row
         :gutter="[12, 12]"
@@ -388,10 +384,7 @@ export default {
     // A JSON string of the rule being edited, empty when adding a new one.
     data: { type: String, default: '' },
     index: { type: Number, required: true },
-    clients: { type: Array as PropType<string[]>, default: () => [] },
-    inTags: { type: Array as PropType<string[]>, default: () => [] },
     serverTags: { type: Array as PropType<string[]>, default: () => [] },
-    ruleSets: { type: Array as PropType<string[]>, default: () => [] },
   },
   emits: ['close', 'save'],
   data() {
