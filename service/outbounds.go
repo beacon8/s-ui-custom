@@ -281,7 +281,7 @@ func (o *OutboundService) ReplaceServers(items []ReplaceOutboundItem) (*ReplaceO
 			if err != nil {
 				return CoreApplyRequest{}, err
 			}
-			changed, err := outboundOptionsChanged(outbound.Options, encoded)
+			changed, err := outboundOptionsChanged(outbound.Options, encoded, outbound.Type)
 			if err != nil {
 				return CoreApplyRequest{}, common.NewErrorf("outbound %q: invalid options", tag)
 			}
