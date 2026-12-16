@@ -5,7 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/alireza0/s-ui/core"
 )
 
 // TagSessionItem is the display projection shared by the three exact-tag pages.
@@ -23,6 +27,8 @@ type TagSessionItem struct {
 	CreatedAt   int64  `json:"createdAt"`
 	Upload      int64  `json:"up"`
 	Download    int64  `json:"down"`
+	TagSide     string `json:"tagSide,omitempty"`
+	RuleMatched *bool  `json:"ruleMatched,omitempty"`
 }
 
 type TagSessionPage struct {
@@ -40,6 +46,7 @@ type tagSessionCursor struct {
 	Tag      string `json:"t"`
 	Instance string `json:"i"`
 	Anchor   uint64 `json:"a"`
+	View     string `json:"w,omitempty"`
 }
 
 func invalidTagSessionCursor() *ClientResourceError {
@@ -59,7 +66,7 @@ func decodeTagSessionCursor(raw string, scope tagSessionCursor) (tagSessionCurso
 	}
 	var decoded tagSessionCursor
 	if json.Unmarshal(body, &decoded) != nil || decoded.Version != scope.Version ||
-		decoded.Resource != scope.Resource || decoded.Tag != scope.Tag || decoded.Instance == "" || decoded.Anchor == 0 {
+		decoded.Resource != scope.Resource || decoded.Tag != scope.Tag || decoded.View != scope.View || decoded.Instance == "" || decoded.Anchor == 0 {
 		return scope, invalidTagSessionCursor()
 	}
 	canonical, err := json.Marshal(decoded)
@@ -73,24 +80,36 @@ func decodeTagSessionCursor(raw string, scope tagSessionCursor) (tagSessionCurso
 // The cursor is a live continuation, so a removed anchor or replaced tracker
 // invalidates it. Total refers to the current page's live snapshot.
 func (s *StatsService) TagSessionsPage(resource, tag, cursor string, limit int) (*TagSessionPage, *ClientResourceError) {
+	return s.TagSessionsPageView(resource, tag, cursor, limit, "")
+}
+
+func validateTagSessionQuery(resource, tag string, limit int) (int, *ClientResourceError) {
 	switch resource {
 	case "inbound", "outbound", "endpoint":
 	default:
-		return nil, clientFieldErr("INVALID_RESOURCE", "resource", "resource must be inbound, outbound or endpoint")
+		return 0, clientFieldErr("INVALID_RESOURCE", "resource", "resource must be inbound, outbound or endpoint")
 	}
 	if tag == "" {
-		return nil, clientFieldErr("INVALID_TAG", "tag", "tag is required")
+		return 0, clientFieldErr("INVALID_TAG", "tag", "tag is required")
 	}
 	if limit == 0 {
 		limit = clientSessionDefaultLimit
 	}
 	if limit < 1 || limit > clientSessionMaxLimit {
-		return nil, clientFieldErr("INVALID_PAGINATION", "limit", "limit must be between 1 and 100")
+		return 0, clientFieldErr("INVALID_PAGINATION", "limit", "limit must be between 1 and 100")
+	}
+	return limit, nil
+}
+
+func (s *StatsService) TagSessionsPageView(resource, tag, cursor string, limit int, view string) (*TagSessionPage, *ClientResourceError) {
+	limit, ce := validateTagSessionQuery(resource, tag, limit)
+	if ce != nil {
+		return nil, ce
 	}
 	// Hash the unmodified tag to keep cursors bounded independently of tag size.
 	tagHash := sha256.Sum256([]byte(tag))
 	pageCursor, ce := decodeTagSessionCursor(cursor, tagSessionCursor{
-		Version: tagSessionCursorVersion, Resource: resource, Tag: base64.RawURLEncoding.EncodeToString(tagHash[:]),
+		Version: tagSessionCursorVersion, Resource: resource, Tag: base64.RawURLEncoding.EncodeToString(tagHash[:]), View: view,
 	})
 	if ce != nil {
 		return nil, ce
@@ -129,20 +148,7 @@ func (s *StatsService) TagSessionsPage(resource, tag, cursor string, limit int) 
 	}
 	items := make([]TagSessionItem, 0, len(page.Sessions))
 	for _, info := range page.Sessions {
-		items = append(items, TagSessionItem{
-			ID:          info.ID,
-			Inbound:     safeClientSessionString(info.Inbound, 256),
-			Outbound:    safeClientSessionString(info.Outbound, 256),
-			User:        safeClientSessionString(info.User, 256),
-			Network:     safeClientSessionString(info.Network, 32),
-			Source:      safeClientSessionString(info.Source, 256),
-			Client:      safeClientSessionString(info.Client, 256),
-			Destination: safeClientSessionString(info.Destination, 512),
-			Domain:      safeClientSessionString(info.Domain, 512),
-			CreatedAt:   info.CreatedAt,
-			Upload:      info.Upload,
-			Download:    info.Download,
-		})
+		items = append(items, projectTagSession(info, resource, tag, view == "tag"))
 	}
 	next := ""
 	if page.NextAnchor != 0 {
@@ -154,4 +160,46 @@ func (s *StatsService) TagSessionsPage(resource, tag, cursor string, limit int) 
 		next = base64.RawURLEncoding.EncodeToString(raw)
 	}
 	return &TagSessionPage{Items: items, Total: page.Total, NextCursor: next, SampledAt: time.Now().UnixMilli()}, nil
+}
+
+func projectTagSession(info core.SessionInfo, resource, tag string, expanded bool) TagSessionItem {
+	clean := safeClientSessionString
+	if expanded {
+		clean = safeTagSessionString
+	}
+	item := TagSessionItem{
+		ID: info.ID, Inbound: clean(info.Inbound, 256), Outbound: clean(info.Outbound, 256),
+		User: clean(info.User, 256), Network: clean(info.Network, 32), Source: clean(info.Source, 256),
+		Client: clean(info.Client, 256), Destination: clean(info.Destination, 512), Domain: clean(info.Domain, 512),
+		CreatedAt: info.CreatedAt, Upload: info.Upload, Download: info.Download,
+	}
+	if expanded {
+		inbound := resource != "outbound" && info.Inbound == tag
+		outbound := resource != "inbound" && info.Outbound == tag
+		switch {
+		case inbound && outbound:
+			item.TagSide = "both"
+		case inbound:
+			item.TagSide = "inbound"
+		case outbound:
+			item.TagSide = "outbound"
+		}
+		matched := info.Rule != ""
+		item.RuleMatched = &matched
+		item.ID = strings.Clone(info.ID)
+	}
+	return item
+}
+
+func safeTagSessionString(value string, limit int) string {
+	if len(value) > limit {
+		for limit > 0 && !utf8.RuneStart(value[limit]) {
+			limit--
+		}
+		value = value[:limit]
+	}
+	value = strings.ToValidUTF8(value, "")
+	// Clone even a short slice so cached display fields cannot retain the
+	// larger connection metadata string from which they were cut.
+	return strings.Clone(safeClientSessionString(value, len(value)))
 }
