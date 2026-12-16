@@ -163,7 +163,7 @@ func TestClientIPPageHTTPDualAuthDualBackend(t *testing.T) {
 		if !cookieMsg.Success || cookiePage.ClientID != uint64(aliceID) || cookiePage.Count != 3 || cookiePage.Limit != 7 || len(cookiePage.IPs) != 3 || cookiePage.NextCursor != "" || cookiePage.SampledAt <= 0 {
 			t.Fatalf("cookie IP page shape clientMatch=%v count=%d limit=%d ips=%d nextEmpty=%v", cookiePage.ClientID == uint64(aliceID), cookiePage.Count, cookiePage.Limit, len(cookiePage.IPs), cookiePage.NextCursor == "")
 		}
-		if cookiePage.IPs[0].IP != "192.0.2.10/32" || cookiePage.IPs[0].Sessions != 2 || cookiePage.IPs[1].IP != "192.0.2.11/32" || cookiePage.IPs[2].IP != "2001:db8:1:2::/64" {
+		if cookiePage.IPs[0].IP != "2001:db8:1:2::/64" || cookiePage.IPs[1].IP != "192.0.2.11/32" || cookiePage.IPs[2].IP != "192.0.2.10/32" || cookiePage.IPs[2].Sessions != 2 {
 			t.Fatalf("cookie IP prefixes wrong: %s/%d %s/%d %s/%d", cookiePage.IPs[0].IP, cookiePage.IPs[0].Sessions, cookiePage.IPs[1].IP, cookiePage.IPs[1].Sessions, cookiePage.IPs[2].IP, cookiePage.IPs[2].Sessions)
 		}
 		for _, item := range cookiePage.IPs {
@@ -236,7 +236,7 @@ func TestClientIPPageHTTPDualAuthDualBackend(t *testing.T) {
 		a10b.close()
 		afterPartialMsg, _, _ := crpIPHTTPGet(t, panel, srv.URL, "/api", "", true, aliceID, "")
 		afterPartial := crpIPHTTPPageDecode(t, afterPartialMsg)
-		if !afterPartialMsg.Success || afterPartial.Count != 2 || len(afterPartial.IPs) != 2 || afterPartial.IPs[0].IP != "192.0.2.11/32" || afterPartial.IPs[1].IP != "2001:db8:1:2::/64" {
+		if !afterPartialMsg.Success || afterPartial.Count != 2 || len(afterPartial.IPs) != 2 || afterPartial.IPs[0].IP != "2001:db8:1:2::/64" || afterPartial.IPs[1].IP != "192.0.2.11/32" {
 			t.Fatal("offline partial IP page wrong")
 		}
 		a11.close()
