@@ -5,7 +5,7 @@ export interface EndpointRow {
   id: number
   type: string
   tag: string
-  listen_port?: number
+  listen_port?: number | null
   firstAddress?: string | null
   peerCount: number | null
   online: boolean

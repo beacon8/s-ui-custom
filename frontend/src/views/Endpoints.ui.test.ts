@@ -13,11 +13,13 @@ import EndpointModal from '@/layouts/modals/Endpoint.vue'
 import Stats from '@/layouts/modals/Stats.vue'
 import Sessions from '@/layouts/modals/Sessions.vue'
 import QrCode from '@/layouts/modals/WgQrCode.vue'
+import type { EndpointRow } from '@/endpoints/api'
 
 vi.mock('notivue', () => ({ push: { error: vi.fn(), success: vi.fn() } }))
 
-const row = (id: number) => ({
-  id, tag: `endpoint-${id}`, type: id === 1 ? 'wireguard' : 'tailscale', listen_port: 51820,
+const row = (id: number): EndpointRow => ({
+  id, tag: `endpoint-${id}`, type: id === 1 ? 'wireguard' : 'tailscale',
+  listen_port: id === 2 ? null : id === 3 ? 0 : 51820,
   firstAddress: '192.0.2.1/32', peerCount: id === 1 ? 1 : null, online: id === 1,
 })
 const detail = {
@@ -44,7 +46,7 @@ beforeEach(() => {
   i18n.global.locale.value = 'en'
   transport = installTransport(req => {
     if (req.url === 'api/clients/bootstrap') return ok({ revision: 'r1', enableTraffic: true })
-    if (req.url === 'api/endpoints/page') return page([1, 2], 11)
+    if (req.url === 'api/endpoints/page') return page([1, 2, 3], 11)
     if (req.url === 'api/endpoints/1/detail') return ok(detail)
     return ok({})
   })
@@ -96,6 +98,11 @@ describe('endpoints bounded route', () => {
     expect(requests('endpoints/page')[0].params).toEqual({ page: 1, limit: 10, q: '' })
     expect(view.text()).toContain('endpoint-1')
     expect(view.text()).toContain('192.0.2.1/32')
+    const cardText = (tag: string) => view.findAll('.ant-card')
+      .find(card => card.get('.ant-card-head-title').text() === tag)?.text()
+    expect(cardText('endpoint-1')).toMatch(/Port\s*51820/)
+    expect(cardText('endpoint-2')).toMatch(/Port\s*-/)
+    expect(cardText('endpoint-3')).toMatch(/Port\s*-/)
     expect(transport.requests.some(req => req.url.includes('/detail'))).toBe(false)
     expect(view.text()).not.toContain('mock-peer-private')
     await view.findAll('.ant-tag').find(tag => tag.text() === i18n.global.t('online'))!.trigger('click')
