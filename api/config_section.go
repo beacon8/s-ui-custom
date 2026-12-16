@@ -24,6 +24,9 @@ func registerConfigSectionRoutes(g *gin.RouterGroup, actor func(*gin.Context) st
 	h := &configSectionAPI{actor: actor}
 	g.GET("/config/sections/:section", h.get)
 	g.POST("/config/sections/:section", h.save)
+	// Managed route rules are generated from client_egress_bindings, not part
+	// of the editable route section. Expose a bounded read-only view.
+	g.GET("/config/managed-route-rules", h.listManagedRouteRules)
 }
 
 func writeConfigSectionError(c *gin.Context, err error) {

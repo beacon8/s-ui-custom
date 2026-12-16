@@ -39,6 +39,7 @@ const visibility = (value: string) => {
 const defaultHandler = (req: RecordedRequest) => {
   if (req.url === 'api/clients/bootstrap') return ok({ revision: 'r', maintenance: ++polls % 2 === 0 })
   if (req.url === 'api/config/sections/route') return route()
+  if (req.url === 'api/config/managed-route-rules') return ok({ items: [], total: 0, page: 1, pageSize: 10, effectiveAvailable: true })
   if (req.url === 'api/config/sections/dns') return ok({ version: 'dns', value: { servers: [{ tag: 'new-dns', unrelated: true }] } })
   if (req.url === 'api/config/sections/basics') return ok({ version: 'b', value: { http_clients: [{ tag: 'new-http', unrelated: true }] } })
   if (req.url === 'api/clients/options') return ok({ items: [{ label: 'new-in', value: 7 }], nextCursor: '' })
@@ -107,7 +108,7 @@ describe('/rules bounded reads', () => {
     const vm = await openRules()
     expect(Data().clients).toEqual([])
     expect(Data().outbounds).toEqual([])
-    expect(transport.requests.map(r => r.url).sort()).toEqual(['api/clients/bootstrap', 'api/config/sections/route'])
+    expect(transport.requests.map(r => r.url).sort()).toEqual(['api/clients/bootstrap', 'api/config/managed-route-rules', 'api/config/sections/route'])
     expect(Data().maintenance).toBe(false)
     vm.routeMark = 123
     await vi.advanceTimersByTimeAsync(10000)

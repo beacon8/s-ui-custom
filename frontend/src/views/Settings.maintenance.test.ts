@@ -60,8 +60,11 @@ const settle = async () => {
   await flushPromises()
 }
 
+const findButton = (label: string) =>
+  wrapper!.findAll('button').find(item => item.text().trim() === label)
+
 const button = (label: string) => {
-  const found = wrapper!.findAll('button').find(item => item.text().trim() === label)
+  const found = findButton(label)
   expect(found).toBeTruthy()
   return found!
 }
@@ -72,6 +75,7 @@ beforeEach(() => {
   i18n.global.locale.value = 'en'
   confirmMock = vi.fn(() => true)
   vi.stubGlobal('confirm', confirmMock)
+  Data().maintenance = false
   transport = installTransport((req) => {
     if (req.method === 'GET' && req.url === 'api/settings') return ok(panelSettings)
     return ok({})
@@ -104,45 +108,16 @@ const mountSettings = async () => {
   await settle()
 }
 
-describe('Settings maintenance state linkage', () => {
-  it('keeps a late stale bootstrap reply from flipping maintenance back after turning it on', async () => {
-    Data().maintenance = false
-    const pendingBootstrap: Array<(reply: TransportReply) => void> = []
-    let resolveMaintenance: ((reply: TransportReply) => void) | undefined
-    transport.setHandler((req) => {
-      if (req.method === 'GET' && req.url === 'api/settings') return ok(panelSettings)
-      if (req.method === 'GET' && req.url === 'api/clients/bootstrap') {
-        return new Promise<TransportReply>((resolve) => { pendingBootstrap.push(resolve) })
-      }
-      if (req.method === 'POST' && req.url === 'api/maintenance') {
-        return new Promise<TransportReply>((resolve) => { resolveMaintenance = resolve })
-      }
-      return ok({})
-    })
+describe('Settings maintenance recovery', () => {
+  it('offers no manual stop-core control while maintenance is off', async () => {
     await mountSettings()
-
-    // Simulate a route poll that started before the switch.
-    void Data().loadClientsBootstrap()
-    await settle()
-    expect(pendingBootstrap).toHaveLength(1)
-
-    await button(i18n.global.t('actions.stopCore')).trigger('click')
-    await settle()
-    expect(transport.find('POST', 'api/maintenance')[0].data).toBe('enable=true')
-    expect(confirmMock).toHaveBeenCalledOnce()
-
-    resolveMaintenance!(ok({}))
-    await settle()
-    expect(Data().maintenance).toBe(true)
-
-    pendingBootstrap[0](ok({ revision: 'stale', maintenance: false }))
-    await settle()
-    expect(Data().maintenance).toBe(true)
-    expect(Data().clientRevision).toBe('')
-    expect(wrapper!.text()).toContain(i18n.global.t('actions.startCore'))
+    expect(findButton(i18n.global.t('actions.startCore'))).toBeUndefined()
+    expect(findButton('Stop Core')).toBeUndefined()
+    expect(transport.find('POST', 'api/maintenance')).toHaveLength(0)
+    expect(confirmMock).not.toHaveBeenCalled()
   })
 
-  it('keeps early and late stale polls from flipping maintenance back after turning it off', async () => {
+  it('allows explicit start recovery when maintenance is already true and never auto-starts', async () => {
     Data().maintenance = true
     const pendingBootstrap: Array<(reply: TransportReply) => void> = []
     let resolveMaintenance: ((reply: TransportReply) => void) | undefined
@@ -157,6 +132,8 @@ describe('Settings maintenance state linkage', () => {
       return ok({})
     })
     await mountSettings()
+    expect(transport.find('POST', 'api/maintenance')).toHaveLength(0)
+    expect(Data().maintenance).toBe(true)
 
     void Data().loadClientsBootstrap()
     await settle()
@@ -167,12 +144,11 @@ describe('Settings maintenance state linkage', () => {
     expect(confirmMock).not.toHaveBeenCalled()
     expect(transport.find('POST', 'api/maintenance')[0].data).toBe('enable=false')
 
-    // An older poll with a conflicting value answers while the switch is still in flight.
+    // An older poll with a conflicting value answers while recovery is in flight.
     pendingBootstrap[0](ok({ revision: 'early', maintenance: false }))
     await settle()
     expect(Data().maintenance).toBe(true)
 
-    // Another poll started in flight before the switch completed.
     void Data().loadClientsBootstrap()
     await settle()
     expect(pendingBootstrap).toHaveLength(2)
@@ -184,23 +160,24 @@ describe('Settings maintenance state linkage', () => {
     pendingBootstrap[1](ok({ revision: 'late', maintenance: true }))
     await settle()
     expect(Data().maintenance).toBe(false)
-    expect(Data().clientRevision).toBe('')
-    expect(wrapper!.text()).toContain(i18n.global.t('actions.stopCore'))
+    expect(findButton(i18n.global.t('actions.startCore'))).toBeUndefined()
+    expect(findButton('Stop Core')).toBeUndefined()
     expect(transport.find('POST', 'api/restartApp')).toHaveLength(0)
     expect(transport.find('POST', 'api/restartSb')).toHaveLength(0)
   })
 
-  it('leaves maintenance unchanged when the switch request fails', async () => {
-    Data().maintenance = false
+  it('keeps maintenance state and recovery control when starting fails', async () => {
+    Data().maintenance = true
     transport.setHandler((req) => {
       if (req.method === 'GET' && req.url === 'api/settings') return ok(panelSettings)
-      if (req.method === 'POST' && req.url === 'api/maintenance') return fail('stop failed')
+      if (req.method === 'POST' && req.url === 'api/maintenance') return fail('start failed')
       return ok({})
     })
     await mountSettings()
-    await button(i18n.global.t('actions.stopCore')).trigger('click')
+    await button(i18n.global.t('actions.startCore')).trigger('click')
     await settle()
-    expect(Data().maintenance).toBe(false)
-    expect(wrapper!.text()).toContain(i18n.global.t('actions.stopCore'))
+    expect(Data().maintenance).toBe(true)
+    expect(findButton(i18n.global.t('actions.startCore'))).toBeTruthy()
+    expect(wrapper!.text()).toContain(i18n.global.t('setting.maintenanceOnHint'))
   })
 })

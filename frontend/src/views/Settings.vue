@@ -54,16 +54,17 @@
           >
             {{ $t('actions.restartApp') }}
           </a-button>
-          <!-- The core cannot be held down any other way: a plain stop is undone by
-               the watchdog within five seconds. -->
+          <!-- A core already held in maintenance can only be recovered by
+               explicitly starting it; there is no manual stop control here. -->
           <a-button
-            :type="maintenance ? 'primary' : 'default'"
-            :danger="!maintenance"
+            v-if="maintenance"
+            type="primary"
             :loading="loading"
             :disabled="stateChange"
-            @click="toggleMaintenance"
+            data-testid="start-core-recovery"
+            @click="restoreCore"
           >
-            {{ maintenance ? $t('actions.startCore') : $t('actions.stopCore') }}
+            {{ $t('actions.startCore') }}
           </a-button>
         </div>
       </div>
@@ -675,24 +676,23 @@ const save = async () => {
 
 const maintenance = computed((): boolean => Data().maintenance)
 
-// Stopping the core is deliberate downtime for every user, so it is confirmed
-// rather than done on a single click.
-const toggleMaintenance = async () => {
-  const turningOn = !maintenance.value
-  if (turningOn && !confirm(i18n.global.t('setting.maintenanceConfirm'))) return
+// Recovery only: while maintenance=true the operator may explicitly start the
+// core. Nothing auto-starts it, and the control is absent when it is running.
+const restoreCore = async () => {
+  if (!maintenance.value) return
 
   // Drop polls started before the switch, then invalidate again on success
   // to discard any polls issued while the request was in flight.
   Data().invalidatePendingLoads()
   loading.value = true
-  const msg = await HttpUtils.post('api/maintenance', { enable: turningOn })
+  const msg = await HttpUtils.post('api/maintenance', { enable: false })
   if (msg.success) {
     Data().invalidatePendingLoads()
-    Data().maintenance = turningOn
+    Data().maintenance = false
     push.success({
       title: i18n.global.t('success'),
       duration: 5000,
-      message: i18n.global.t(turningOn ? 'setting.maintenanceOn' : 'setting.maintenanceOff')
+      message: i18n.global.t('setting.maintenanceOff')
     })
   }
   loading.value = false
