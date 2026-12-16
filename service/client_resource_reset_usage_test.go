@@ -1,22 +1,16 @@
 package service
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/alireza0/s-ui/core"
-	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/database/model"
-	"github.com/sagernet/sing-box/adapter"
-	M "github.com/sagernet/sing/common/metadata"
 	"gorm.io/gorm"
 )
 
@@ -24,35 +18,25 @@ func TestLegacyStatsClientResourceResetBoundary(t *testing.T) {
 	t.Setenv("SUI_DB_ENV_FILE", filepath.Join(t.TempDir(), "database.env"))
 	for _, mode := range []string{"single", "ids", "selection"} {
 		t.Run(mode, func(t *testing.T) {
-			forEachBackend(t, func(t *testing.T) { testLegacyStatsClientResourceReset(t, mode) })
+			for _, state := range []string{"pending", "unsampled"} {
+				t.Run(state, func(t *testing.T) {
+					forEachBackend(t, func(t *testing.T) { testLegacyStatsClientResourceReset(t, mode, state == "pending") })
+				})
+			}
 		})
 	}
 }
 
-func testLegacyStatsClientResourceReset(t *testing.T, mode string) {
+func testLegacyStatsClientResourceReset(t *testing.T, mode string, pending bool) {
 	t.Helper()
 	db := clientPageSetup(t)
 	target := createClient(t, db, &model.Client{Name: "reset-target", Enable: true})
 	excluded := createClient(t, db, &model.Client{Name: "reset-excluded", Enable: true})
-	legacyCore := core.NewCore()
-	if err := legacyCore.Start([]byte(`{"log":{"disabled":true}}`)); err != nil {
-		t.Fatal(err)
-	}
-	oldCore, oldStatsCommit, oldDrain := corePtr, statsCommit, afterStatsDrainHook
-	oldResourceCommit, oldUpdate := clientResourceCommit, atomic.LoadInt64(&LastUpdate)
-	statsMu.Lock()
-	oldStats, oldUsage, oldOnline := pendingStats, pendingUsage, onlineResources
-	pendingStats, pendingUsage = nil, nil
-	statsMu.Unlock()
-	corePtr = legacyCore
+	tracker := legacyResetTestTracker(t)
+	oldStatsCommit, oldDrain := statsCommit, afterStatsDrainHook
+	oldResourceCommit := clientResourceCommit
 	t.Cleanup(func() {
-		_ = legacyCore.Stop()
-		corePtr, statsCommit, afterStatsDrainHook = oldCore, oldStatsCommit, oldDrain
 		clientResourceCommit = oldResourceCommit
-		atomic.StoreInt64(&LastUpdate, oldUpdate)
-		statsMu.Lock()
-		pendingStats, pendingUsage, onlineResources = oldStats, oldUsage, oldOnline
-		statsMu.Unlock()
 		InvalidateClientSelections()
 	})
 
@@ -76,23 +60,9 @@ func testLegacyStatsClientResourceReset(t *testing.T, mode string) {
 		reset = func() (any, *ClientResourceError) { return svc.ClientBatch(body, "admin", key) }
 	}
 
-	tracker := legacyCore.GetInstance().SessionTracker()
 	inject := func(client *model.Client, up, down int) {
 		t.Helper()
-		ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(client.Id), Name: client.Name})
-		conn := tracker.RoutedConnection(ctx, &capacityMemConn{readRemaining: up}, adapter.InboundContext{
-			Inbound: "reset-in", User: client.Name, RouteOutbound: "direct",
-			Source: M.ParseSocksaddr("127.0.0.1:12001"), Destination: M.ParseSocksaddr("127.0.0.1:12002"),
-		}, nil, nil)
-		if n, err := conn.Read(make([]byte, up)); n != up || err != nil {
-			t.Fatalf("upload bytes=%d error=%v", n, err)
-		}
-		if n, err := conn.Write(make([]byte, down)); n != down || err != nil {
-			t.Fatalf("download bytes=%d error=%v", n, err)
-		}
-		if err := conn.Close(); err != nil {
-			t.Fatal(err)
-		}
+		injectLegacyResetTraffic(t, tracker, client, up, down)
 	}
 	sample := func() error { return (&StatsService{}).SaveStats(false, 60) }
 	requireUsage := func(client *model.Client, up, down, baseUp, baseDown, cycle int64) {
@@ -120,27 +90,49 @@ func testLegacyStatsClientResourceReset(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	fault := errors.New("injected stats commit failure")
-	statsCommit = func(*gorm.DB) error { return fault }
 	inject(target, 70, 40)
 	inject(excluded, 11, 13)
-	if err := sample(); !errors.Is(err, fault) {
-		t.Fatalf("failed sample: %v", err)
-	}
-	statsCommit = oldStatsCommit
-	if result, ce := reset(); ce == nil || ce.Code != "DB_BUSY" {
-		t.Fatalf("old usage pending: result=%+v error=%+v, want DB_BUSY", result, ce)
+	if pending {
+		statsCommit = func(*gorm.DB) error { return fault }
+		if err := sample(); !errors.Is(err, fault) {
+			t.Fatalf("failed sample: %v", err)
+		}
+		statsCommit = oldStatsCommit
+		if result, ce := reset(); ce == nil || ce.Code != "DB_BUSY" {
+			t.Fatalf("old usage pending: result=%+v error=%+v, want DB_BUSY", result, ce)
+		}
+	} else {
+		generation, ok, reason := DatabaseSwitchFence.CaptureGeneration()
+		if !ok {
+			t.Fatal(reason)
+		}
+		retire := BindResetStatsScheduler(db, generation, false, false, 60)
+		statsMu.Lock()
+		uncertainStatsCommit = &statsCommitBatch{err: errStatsCommitUnknown}
+		statsMu.Unlock()
+		if result, ce := reset(); ce == nil || ce.Code != "COMMIT_UNCERTAIN" {
+			t.Fatalf("unknown settlement: result=%+v error=%+v", result, ce)
+		}
+		statsMu.Lock()
+		uncertainStatsCommit = nil
+		statsMu.Unlock()
+		if result, ce := reset(); ce == nil || ce.Code != "DB_BUSY" {
+			t.Fatalf("explicit consumer: result=%+v error=%+v, want DB_BUSY", result, ce)
+		}
+		retire()
+		bindLegacyResetTestScheduler(t, db, false, 60)
 	}
 	requireUsage(target, 2, 3, 0, 0, 0)
 	requireUsage(excluded, 5, 7, 0, 0, 0)
 	requireResetWrites(0)
 
-	// Stop the default sampler after the core drain and before taking pending
-	// usage for the retry. The reset must wait for this batch to commit.
+	// Pause after the drain to exercise both a pending retry owned by the
+	// ordinary sampler and the cut owned by the reset itself.
 	drained, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	var workers sync.WaitGroup
 	defer func() { unblock(); workers.Wait() }()
-	afterStatsDrainHook = func() { close(drained); <-release }
+	afterStatsDrainHook = sync.OnceFunc(func() { close(drained); <-release })
 	lockedAtResetCommit := false
 	clientResourceCommit = func(*gorm.DB) error {
 		if legacyStatsSettlementMu.TryLock() {
@@ -151,34 +143,54 @@ func testLegacyStatsClientResourceReset(t *testing.T, mode string) {
 		return errors.New("injected reset pre-commit failure")
 	}
 	sampled := make(chan error, 1)
-	workers.Go(func() { sampled <- sample() })
+	started, resetDone := make(chan struct{}), make(chan *ClientResourceError, 1)
+	startReset := func() {
+		workers.Go(func() {
+			close(started)
+			_, ce := reset()
+			resetDone <- ce
+		})
+		<-started
+	}
+	if pending {
+		workers.Go(func() { sampled <- sample() })
+	} else {
+		startReset()
+	}
 	select {
 	case <-drained:
 	case err := <-sampled:
 		t.Fatalf("sampler exited before drain: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("sampler did not reach drain")
-	}
-	started, resetDone := make(chan struct{}), make(chan *ClientResourceError, 1)
-	workers.Go(func() {
-		close(started)
-		_, ce := reset()
-		resetDone <- ce
-	})
-	<-started
-	select {
 	case ce := <-resetDone:
-		t.Fatalf("reset returned during in-flight sample: %+v", ce)
-	case <-time.After(50 * time.Millisecond):
+		t.Fatalf("reset exited before its unsampled cut: %+v", ce)
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected a drain before reset")
+	}
+	if pending {
+		startReset()
+		select {
+		case ce := <-resetDone:
+			t.Fatalf("reset returned during in-flight sample: %+v", ce)
+		case <-time.After(50 * time.Millisecond):
+		}
+	} else {
+		requireUsage(target, 2, 3, 0, 0, 0)
+		requireUsage(excluded, 5, 7, 0, 0, 0)
+		if legacyStatsSettlementMu.TryRLock() {
+			legacyStatsSettlementMu.RUnlock()
+			t.Fatal("unsampled cut did not hold the exclusive lock")
+		}
 	}
 	unblock()
-	select {
-	case err := <-sampled:
-		if err != nil {
-			t.Fatal(err)
+	if pending {
+		select {
+		case err := <-sampled:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("sampler did not finish")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("sampler did not finish")
 	}
 	select {
 	case ce := <-resetDone:

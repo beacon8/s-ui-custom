@@ -1543,8 +1543,13 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	} else if found {
 		return clientDecodeActionResult(stored)
 	}
+	var unlockSettlement func()
 	if action == "resetUsage" {
-		unlockSettlement := lockLegacyStatsReset()
+		unlock, ce := beginDefaultTrafficReset(db)
+		if ce != nil {
+			return nil, ce
+		}
+		unlockSettlement = unlock
 		defer unlockSettlement()
 	}
 	tx := db.Begin()
@@ -1679,6 +1684,9 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 		if rbErr := clientRollbackTxOnce(tx, &settled); rbErr != nil {
 			return nil, clientDBError("action idempotency rollback", errors.Join(err, rbErr))
 		}
+		if unlockSettlement != nil {
+			unlockSettlement()
+		}
 		replay, found, replayErr := clientLookupActionResult(db, actorID, key, hash)
 		if found {
 			if replayErr != nil {
@@ -1700,6 +1708,9 @@ func (s *ClientResourceService) ClientAction(id uint, raw json.RawMessage, actor
 	}
 	commitCe, uncertain := clientCommitResourceTxOutcome(tx, "action")
 	settled = true
+	if unlockSettlement != nil {
+		unlockSettlement()
+	}
 	if uncertain {
 		// Only a verifiable committed idempotency result confirms this outcome;
 		// otherwise keep COMMIT_UNCERTAIN and do not publish or write again.
