@@ -403,7 +403,7 @@ func validateClientOutboundAssignmentLocked(tx *gorm.DB, clientID uint, clientNa
 		}
 	}
 	for i, raw := range route.Rules {
-		action, tag, ok := routeRuleSummaryForConstraints(raw)
+		action, tag, ok := database.RouteRuleSummary(raw)
 		if !ok {
 			continue
 		}
