@@ -1028,3 +1028,38 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
   - 核心启动错误验证是私有阶段替换，不解析真实无效 config JSON、不调用真实 `StartCore`；真实核心启动成功/失败解析路径未在本轮跑。初始可登录是维护模式下真实 HTTP 登录（默认 admin/admin、临时 SQLite），非生产凭据。
   - main 核心错误传播仅由运行时生命周期替身测试覆盖，非完整面板；真实面板只验证维护模式 SIGHUP 新连接/锁与 SIGTERM 释放。未测试真实运行中 cron job 与 HTTP 同时超时、APP 启动回滚失败注入、跨进程粘滞状态恢复。
   - 未跑整包/容量/前端/Linux 发行；`docs/100k-accounting.md` §21 中两项 maintenance=false 结果由本节撤回，旧日志保留。
+
+## 23. 06C2 P1 最小收尾：Stop 认领与粘滞 Core.Stop 失败的同一临界区
+
+### 23.1 起点、窄竞态与最小改动
+
+- 起点：`dbebdb14bc9cf99e83d0ca107c7c91e1a1032bd7`（干净工作树，分支 `beacon8/sui100k-accounting`），无新合并/未合其他 SHA。仅改允许文件：`app/app.go`（仅 `Stop` 开头的认领逻辑）、`app/app_cron_test.go`（仅新增一个有界确定性回归及其清理）与本文件；未改 `Start`/`RestartApp`/初始化/`main`/web/sub/`core`/`service`/`cronjob`/hook/生产计费/数据库/依赖/版本。
+- 复查指出的 TOCTOU：旧 `APP.Stop` 先在 `mu` 下读 `coreStopErr` 后解锁，再调用 `appBoundedStopContext`，最后再次加 `mu` 检查 `stopping` 并置位。若调用 A 读到 nil 后暂停，调用 B 可完成 core 失败、置粘滞 `coreStopErr` 并 `finish(sticky)` 解锁；A 随后第二次加锁看到 `stopping==false` 再次认领，走一遍已停服务并调用模拟“空 Stop 返回 nil”的 core 阶段，`finish(nil)` 清掉 `stopPending`/返回 nil，可能让后续 SIGHUP/SIGTERM 误判。主循环信号分派是串行的，因此不声称该交错已在生产线上发生；本单修复的是 APP 实例内的并发 Stop 认领窗口。
+- 最小修复：将“读粘滞错误 → 判 `stopping` → 认领 `stopping=true`”合并进同一个 `mu` 临界区，顺序固定：
+  1. `coreStopErr != nil` 优先返回已保存的原错误（即使同时 `stopping` 为 true、后续传入取消/过期 ctx 也不覆盖）；
+  2. 否则 `stopping` 为 true 返回 `stop app: stop already in progress`；
+  3. 否则置 `stopping=true` 后释放锁。
+  随后才在锁外调用 `appBoundedStopContext(ctx)`；若 ctx 为 nil/已取消/已过期，则在独立短临界区将本次认领的 `stopping=false` 后返回 context 错误，保证不遗留 stopping。任何阶段都不持 `mu` 等待 cron/HTTP/core 作业或排空。core 失败仍写入同一粘滞 `coreStopErr` 并保留原错误链/阶段；不再需要的早期 sticky 预读与第二次加锁检查已删除。
+
+### 23.2 确定性红灯与收齐后的绿证
+
+- 确定性场景：新增测试类型 `appStopDeadlineBarrierContext` 实现 `context.Context`，其 `Deadline()` 首次调用关闭 `entered` 并阻塞在 `release` 通道，`Err()==nil`；`Done()` 为 nil。新增唯一回归 `TestAppStopDelayedContextCannotBypassCoreStopFailure`（临时 SQLite、随机 127.0.0.1 web/sub 端口、`maintenance=true` 核实、真实 core 未启动、`coreStopHook` 仍为既有私有实例阶段接缝：第一次返回注入错误、第二次返回 nil 模拟空 Stop）。
+  1. `a.Stop(barrierCtx)` 在 goroutine 中运行；测试有界等待 `entered`，确认调用停在 `appBoundedStopContext` 的 `Deadline` 屏障。
+  2. 此时同步调用第二次 `a.Stop(正常 3s ctx)`；随后释放 `release`，有界等待延迟调用返回。
+  3. 断言最终粘滞失败不能被任何延迟/空 Stop 覆盖：延迟调用必须返回包裹注入 sentinel 的错误（`errors.Is` 成立、带 `core`/`manual reconciliation`），第二次并发调用必须是 `stop already in progress`；`coreStopHook` 只调用 1 次；之后传过期 ctx 的 `Stop` 仍返回原粘滞错误（不返回 DeadlineExceeded/不覆盖）；再之后的延迟 `Stop` 仍返回同一粘滞错误文本；`Start`/`RestartApp` 均被阻断且包裹注入 sentinel/带人工核对语义；web/sub 端口保持关闭、无新监听，直接探测 `cronJob.Start` 可成功（无遗留 cron）并立即停止探测任务。
+- 原始红灯（`tmp/06c2-stop-app/logs/red-stop-claim-race.log`，修复前 `dbebdb1` 执行 `go test -race -v -count=1 ./app -run '^TestAppStopDelayedContextCannotBypassCoreStopFailure$'`）：`delayed Stop err=<nil>`；并发 Stop 报注入 core 失败；`stop_calls=2`。直接复现延迟调用绕过已发生失败并返回 nil 的旧行为。
+- 修复后绿证（`tmp/06c2-stop-app/logs/green-stop-claim-race.log` 与 `final-p3-app-race.log`）：延迟调用在 context 屏障前已认领 `stopping`，并发 Stop 被以 `stop app: stop already in progress` 拒绝且不调用 core；释放后延迟调用成为唯一 core 阶段调用者并产生注入粘滞错误，`stop_calls=1`，后续延迟/过期 ctx 调用保持同一错误，Start/Restart 阻断，端口关闭且无新 cron。日志 `APP_STOP_CLAIM_RACE delayed_stop_err_preserves_injected=true concurrent_err="stop app: stop already in progress" stop_calls=1 later_delayed_stop_preserved=true start_blocked=true restart_blocked=true no_new_listeners=true no_new_cron=true`。
+- 回归清理：`release` 用 `sync.Once` 幂等释放；cleanup 总是释放屏障、3s 有界等待延迟 goroutine 收齐（`aDone` 缓冲通道），再核实 web/sub 无监听且真实 core 未运行时才关闭临时 SQLite；若 goroutine 未收齐或仍有监听/运行 core 则 `t.Errorf` 并禁止关库。不遗留阻塞 goroutine/全局状态。未收齐时禁止清理全局/关库的既有 web/sub/APP 清理约束保持。
+- 其他逻辑保持：既有 `TestAppCronStopAndRestartErrorPaths` 继续验证过期/取消 ctx 后 `stopping` 复位且后续 Restart 可用；HTTP 超时可重试后重启、粘滞失败 `stop_calls=1`、维护模式阶段注入登录/错误可见均保持 PASS。
+
+### 23.3 正式验证结果与未证边界
+
+- 受影响定向（`umask 077`；临时 SQLite + 随机 127.0.0.1 回环；无 PG17/现场/2095/真实凭据/其他树/新智能体）：
+  - `go test -race -v -count=1 -shuffle=574 ./app -run '^TestApp' -timeout 90s` → **7 个顶层测试全 PASS**，`ok github.com/alireza0/s-ui/app 3.666s`，无 DATA RACE（`tmp/06c2-stop-app/logs/final-p3-app-race.log`）。
+  - `go test -race -v -count=1 -shuffle=574 . -run '^(TestMainCron|TestV6B2a|TestV6B2b1)' -timeout 120s` → 全部 PASS，`ok github.com/alireza0/s-ui 8.895s`，无 DATA RACE（`final-p3-main-race.log`）；真实维护面板仍先核实 `maintenance=true`/127.0.0.1/不同随机端口，SIGHUP fresh connection/reload 12ms/运行锁、SIGTERM 释放锁关闭端口，运行锁替身日志中性 `runtime lock retained`。
+  - `go build ./...` rc=0（既有 ld warning）、`git diff --check` rc=0（`final-p3-build.log`、`final-p3-diff-check.log`）。旧日志全部保留。
+- 边界与未证：
+  - 主循环分派本身串行，本单未重新声称线上曾发生该并发交错；测试证明 APP 在并发调用时同一 `mu` 认领与粘滞错误优先级正确。
+  - 屏障测试使用私有 `coreStopHook` 阶段注入（生产 nil、非导出、无配置/环境绕过）；注入的是“首次错误、二次空 Stop nil”的阶段行为，不是上游真实 `Core.Stop`/`instance.Close` 故障；真实 core 未启动（`maintenance=true`），未验证真实 core Close 故障、真实运行中 cron 作业与 HTTP 同时停止或跨进程恢复。
+  - 粘滞错误仍是 APP 实例进程内本代状态；进程重启/新 APP 不保留，原 `ConfigService.StopCore` 清理 receipts 等生产行为未改，仍不能据此宣称旧计费受保护，生产遇核心停止未确证错误需人工/离线核对。
+  - 仅跑 APP 与主包相关定向；未跑整包、web/sub 本轮未改未重跑、容量、前端、Linux 发行构建。
