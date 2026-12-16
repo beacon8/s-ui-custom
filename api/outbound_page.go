@@ -18,6 +18,8 @@ func registerOutboundPageRoutes(g *gin.RouterGroup) {
 	h := &outboundPageAPI{}
 	g.GET("/outbounds/page", h.page)
 	g.POST("/outbounds/selection", h.selection)
+	g.POST("/outbounds/onlines", h.onlines)
+	g.POST("/outbounds/options", h.options)
 	g.GET("/outbounds/:id", h.detail)
 }
 
@@ -77,6 +79,45 @@ func (h *outboundPageAPI) selection(c *gin.Context) {
 		Scope: body.Scope,
 		Q:     body.Q,
 		Batch: body.Batch,
+	})
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	writeClientResourceObj(c, res)
+}
+
+func (h *outboundPageAPI) onlines(c *gin.Context) {
+	var body struct {
+		IDs []uint `json:"ids"`
+	}
+	if ce := decodeClientJSONBody(c, &body, 1<<20); ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	res, ce := (&service.OutboundService{}).OutboundOnlines(service.OutboundOnlineRequest{IDs: body.IDs})
+	if ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	writeClientResourceObj(c, res)
+}
+
+func (h *outboundPageAPI) options(c *gin.Context) {
+	var body struct {
+		Kind   string   `json:"kind"`
+		Q      string   `json:"q"`
+		Limit  int      `json:"limit"`
+		Cursor string   `json:"cursor"`
+		IDs    []uint   `json:"ids"`
+		Tags   []string `json:"tags"`
+	}
+	if ce := decodeClientJSONBody(c, &body, 1<<20); ce != nil {
+		writeClientResourceError(c, ce)
+		return
+	}
+	res, ce := (&service.OutboundService{}).OutboundOptions(service.OutboundOptionsRequest{
+		Kind: body.Kind, Q: body.Q, Limit: body.Limit, Cursor: body.Cursor, IDs: body.IDs, Tags: body.Tags,
 	})
 	if ce != nil {
 		writeClientResourceError(c, ce)
