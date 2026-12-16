@@ -1372,3 +1372,50 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 - 本修复只在共享 `ResetClientUsage` 按块核对真实 `RowsAffected`，不改 `EnsureClientUsageForClients`、`ResetAllClientUsage`、schema、锁序或外层事务；有事务调用者（全部生产路径）在错误时回滚整批，无事务旧直接调用在后续块失败时前块可能已各自提交，不宣称整批原子性。
 - 所有生产调用者均经审计为唯一、存在、同事务 ID；实现不复制/排序/跨块去重集合，因此若未来出现新的非生产直接调用在**不同块**传入同一 ID，本函数不会识别跨块重复并可能重复推进两次（同块重复会被 RowsAffected 校验拒绝）；调用方契约仍是提供唯一可靠 ID，若需要防御任意恶意重复输入应在明确写区另做契约评估。
 - 未实测整包/容量/面板/VM/386/真实驱动断连/无触发器生产数据路径；私有 PG17 已停止，旧 9745960 日志全部保留，新日志均位于 ignored `tmp/06d-logs/`。
+
+## 32. 06D 补单：ResetAllClientsTraffic 冻结锁定、精确更新与提交语义
+
+### 32.1 起点、调用者与写区
+
+- 起点：`249e87b286c459941d3e2a5f03c9c899314873fe`（干净工作树，分支 `beacon8/sui100k-accounting`，无合并；integration 另取此冻结 SHA）。本轮仅改 `service/client.go` 内 `ResetAllClientsTraffic` 及直接私有 helper、新增 `service/client_reset_all_transaction_test.go`、本文件；未改 `database/`（含 `database.ResetAllClientUsage` 导出函数、`ResetClientUsage`、schema）、api、cron、旧测试、05、计费消费者或其他模块。
+- 真实调用核对：仅 `cronjob/resetTrafficJob.go`（自动调度）与 `api/apiService.go` 的 `ResetTraffic`（手工触发）调用 `ResetAllClientsTraffic()`，无调用方事务参数；方法保留无参签名并自建单事务。cron 在成功后才会更新客户端入站用户并推进 `SetGlobalResetLast`；若后续“下次时间另写”失败导致重复重置，以及 05 核心刷新失败后的对账，均为后续依赖，本单未接线、不宣称已修。旧 `TestResetAllClientsTrafficReturnsReenabledInbounds` 及上一轮 06D 定点功能均未回退。
+- 原有风险：旧实现先读 `enable=false` 的 ID 与入站，再调用全表 `EnsureAllClientUsage`、宽条件 `UPDATE clients SET enable=true`、全表 `ResetAllClientUsage`（内部再次 `EnsureAllClientUsage`），并在事务内提前 `atomic.StoreInt64(&LastUpdate, dt)`；无客户行锁/冻结集合，提交失败仍提前发布，宽 UPDATE 与后续重算目标可能和已读禁用集合/返回入站不一致。
+
+### 32.2 原红证据（旧实现，保留于 ignored `tmp/06d-logs/`）
+
+- `red-reset-all-guards-child.log`（SQLite + PostgreSQL，触发器仅跳过指定行，真实执行旧 `ResetAllClientsTraffic`）：
+  - 501 客户第二块 `client_usage` 更新被静默跳过：旧实现仍返回 501 入站、发布 `LastUpdate`、提交 reset 审计、500 个周期推进与 1 个未推进，客户端启用状态与 usage 局部不一致；未按块校验 `RowsAffected`。
+  - 指定禁用客户 `clients` enable 更新被静默跳过：旧宽 UPDATE 忽略 `RowsAffected` 短少，仍提交审计/LastUpdate/usage 推进并返回入站，该客户实际仍未启用。
+  - `ResetTrafficJob` 审计插入被静默跳过：旧 `tx.Create` 未核对 `RowsAffected`，提交客户启用/usage 周期/`LastUpdate` 但审计缺失。
+  - 审计插入真实报错时旧实现返回原始数据库错误而非固定安全 `DB_ERROR`（事务虽回滚，错误文本未受控）。
+  - 提交接缝故障与真实 `tx.Commit()` 后 sentinel：旧实现使用 `db.Transaction` 直接提交，未调用 `clientResourceCommit`（seam calls=0），仍返回成功/入站并发布 `LastUpdate`。**此处旧红只证明未命中提交 seam，不等于观察到真实数据库 Commit 失败**；新实现才通过共享提交 helper 覆盖提交错误/回报丢失。
+- `red-reset-all-semantics-child.log`（SQLite + PostgreSQL）：501 混合客户上旧宽 UPDATE 影响 351 行（期望只精确更新 151 个禁用幸存者）；返回入站顺序不稳定（旧 map union）；PostgreSQL 有序客户锁语句 0（期望 2 块 400/101，覆盖 501 个冻结 ID）；旧审计 Create 在真实记录器下无批次信息；全空闲/零客户在旧实现本就不产生审计（新实现保留该基线）。
+- `red-reset-all-new-client-child.log`（真实 PostgreSQL 17，读集合与首写之间暂停）：旧实现没有在首写前取得有序客户行锁；暂停期间提交的新客户被旧全表 Ensure/Reset 修改并创建 usage，未留在下轮。
+- `red-reset-all-concurrent-disable.log`（私有临时红用例，已从最终树移除）：暂停旧实现于禁用 ID 读取与首写之间，并发禁用另一活跃客户后，旧宽 UPDATE 重新命中并将其启用，但返回入站未含该客户入站，审计/入站与实际启用不一致且并发禁用被覆盖。
+
+### 32.3 最小生产修复（仅 `service/client.go`）
+
+- 事务所有权与提交：`ResetAllClientsTraffic` 仍无参，读取全局 DB 后自建事务；业务在 `resetAllClientsTrafficTx` 执行。全部成功才复用 `clientCommitResourceTxOutcome` 提交；提交错误经真实回滚归类 `DB_ERROR`，回滚失败/结果不明归类 `COMMIT_UNCERTAIN`。只有确认 Commit 成功后才在 `auditNeeded` 时发布 `LastUpdate` 并返回入站；提交失败/不确定返回空入站、不发布，真实提交后故意返回 sentinel 的错误走 `COMMIT_UNCERTAIN`（不可盲重试）。不新增全局互斥、分次提交或事务外写入。
+- 冻结与锁：先单次查询全部现有客户主键（`ORDER BY id ASC`，PK 天然唯一有序，不重复 map/sort），在首写前复用 `lockClientResourceRows` 按既有 `dataQueryChunk=400` 升序分块持有 PostgreSQL `FOR UPDATE` 行锁（SQLite 依赖 `_txlock=immediate` 串行写）。锁后调用复用 `loadLockedClientRows(tx, lockedIDs, "id, enable, up, down", "1 = 1")` 以新 SELECT 按确切锁定 ID 复验存活客户及当前状态；本轮后插入的新客户不在冻结集合内，已删/未锁客户不处理、不复活；后续仅操作这些确切 ID。
+- 审计条件与启用：以复验后的存活行计算旧语义等价条件 `auditNeeded = 任一存活客户 enable=false 或 当期用量>0`；当期用量优先取现有 `client_usage` 的 `(total_up-base_up)+(total_down-base_down)`，缺失 usage 时按旧 Ensure 语义取 legacy `up+down`。仅对复验为禁用的确切存活 ID 加载入站关系（`loadClientInboundIDs`）并经 `normalizeUintList` 排序去重，作为返回入站；随后复用 `updateClientRowsByID` 仅更新这些禁用 ID 的 `enable=true`（逐块校验 `RowsAffected == 目标数`），不触碰备注/名称/其他字段，保护并发编辑；已启用有量/空闲客户端不重复写 enable。
+- 用量重置：仅对冻结后复验的存活目标 ID 调用一次 `database.ResetClientUsage(tx, targetIDs)`（复用其内部 `EnsureClientUsageForClients` 按 legacy total+up/down 补建缺失 usage、base=total、cycle+1 及分块 RowsAffected 校验；不再调用全表 `EnsureAllClientUsage` 或 `ResetAllClientUsage`，无重复 Ensure、无逐人查询/无界 IN）。每个存活目标（含有量、空闲、禁用）周期恰进一次，基线=累计，总量与在线时间不变；缺失 usage 的客户按 legacy 总量+当期补建后归零当期并保留总量/在线。
+- 审计与失败回滚：仅 `auditNeeded` 为 true 时插入一条 `ResetTrafficJob`/`clients`/`reset`/`"all"` 审计，复用 `insertClientChanges` 校验 `RowsAffected==1`；全空闲/零客户不插入审计也不发布 `LastUpdate`。任何锁/读取/更新/usage/审计/提交失败均由拥有事务整笔回滚；错误统一安全分类，不泄露原始 SQL/参数/DSN。
+
+### 32.4 新测试、证据与最终验证
+
+- 新增 `service/client_reset_all_transaction_test.go`（复用 06D 已有子进程严格标记校验、`withClientTxnBarrier`/`clientTxnRunProductionHolderEditor`/`clientTxnObserveWait`/`clientTxnEmitEvidence`、SQL 记录器、触发器、只读新连接等能力，未复制第二套框架；旧测试文件未改）：
+  - 双库语义 `TestResetAllClientsTrafficSemanticsDualBackend`：`reset_all_scale_mixed`（501 客户跨 400/101 两块，混合有量/空闲/禁用/缺 usage/legacy 正负当期、多个共享/重复入站关系、legacy 字段保留、精确更新/审计 RowsAffected、PG 有序锁 SQL、SQL 总数有界无 N+1、第二轮全空闲不重复审计/`LastUpdate` 且每客户周期再恰进一次）、`reset_all_all_idle`（无审计/LastUpdate，周期各进一次、缺失 usage 保留 legacy 总量在线）、`reset_all_zero_clients`。
+  - 双库失败 `TestResetAllClientsTrafficGuardsDualBackend`：`usage_later_chunk_rollback`（501 客户第二块 usage 更新局部短少后前块 400 usage、客户启用、审计、入站与 `LastUpdate` 全回滚）、`enable_update_skip_rejected`、`audit_insert_skip_rejected`、`audit_insert_error_rolls_back`、`commit_error_rollback`、`commit_ack_lost`（真实 `tx.Commit()` 后 sentinel：seam 恰一次、`COMMIT_UNCERTAIN`、无入站/不发布 `LastUpdate`、只读新连接确认客户/usage/审计已落库、不盲重投）。
+  - PG 并发 `TestResetAllClientsTrafficConcurrentPostgres`：`new_client_untouched`（暂停于冻结读与首写之间，新客户未建 usage/未被处理）、`disable_editor_waits`、`delete_editor_waits`、`reverse_disable_revalidated`（编辑方先锁并提交禁用，生产等待后复验并重新启用/返回入站；删除不复活；保护并发编辑）；三条锁等待证据由既有观察器核验同库、唯一 blocker=实际 holder、holder XID、`Lock`/`transactionid`、真实等待 SQL 分类（`clients_id_lock_for_update` / `clients_update` / `clients_delete`）、`clients` 表锁模式（`RowShareLock` / `RowExclusiveLock`），有界观察、释放收齐后移除回调。
+- 原红全部保留（`red-reset-all-guards-child.log`、`red-reset-all-semantics-child.log`、`red-reset-all-new-client-child.log`、`red-reset-all-concurrent-disable.log` 及首次夹具修正记录 `*-r1.log`）；旧 9745960 日志未覆盖。
+- 最终定向命令（`umask 077`，`GOPROXY=off`，私有 PG17 17.10 UTF8/C 仅 Unix socket、`listen_addresses=''`、`fsync/synchronous_commit/full_page_writes=on`，预核非空 `SUI_TEST_PG_DSN` 不回显）：
+  - `go test -race -count=1 -v ./service -run '^(TestResetAllClientsTraffic(SemanticsDualBackend|GuardsDualBackend|ConcurrentPostgres|ReturnsReenabledInbounds)|TestClientDepletion(TransactionRollbackAndPublishDualBackend|NormalAndBoundaryDualBackend|BatchBoundsDualBackend|BatchFailureRollbackDualBackend|UsageResetAffectedDualBackend|SQLiteSilentWriteGuards|ConcurrentEditsAndDeletePostgres|MarkerVerification)|TestDepleteUsesUsageNotLegacyColumns|TestPeriodicResetReenablesAndAnnounces|TestUsageConcurrentAccountingAndReset|TestTrafficAccountingCycleResetInterleaveBothBackends)$' -shuffle=589 -timeout 300s` → 全部 PASS，无 DATA RACE（`final-reset-all-service.log`）；含旧 `TestResetAllClientsTrafficReturnsReenabledInbounds`、上一轮 06D 定点与重置/计费交错用例全部通过。
+  - 无 PG 负对照：`env -u SUI_TEST_PG_DSN go test -race -count=1 -v ./service -run '^TestResetAllClientsTraffic(SemanticsDualBackend|GuardsDualBackend|ConcurrentPostgres)$' -timeout 180s` → 全部 PASS（`final-reset-all-no-pg.log`）：双库场景实际运行 SQLite 并显式列出 `postgres:skip:pg_dsn_unset=1`，PG-only 顶层测试外层显式 `SKIP`；普通 SQLite-only 开发不失败。
+  - 构建/差异与 PG 停止见 `final-reset-all-build.log`、`final-reset-all-diff-check.log`、`final-reset-all-pg-stop.log`；私有集群已停止。
+
+### 32.5 边界与后续依赖
+
+- 本修复只覆盖 `ResetAllClientsTraffic` 单次调用的冻结/锁/精确更新/审计/提交事务一致性；不拆提交、不新增全局互斥、不改 API/cron/05/计费消费者/schema/数据库函数；不宣称解决 10 万容量、极端并发锁竞争或 cron 调度可靠性。
+- 仍存在且未接线的后续项：cron 成功重置后若 `SetGlobalResetLast` 写失败，旧“下次时间”可能保持过期而导致下一轮重复重置；05 核心刷新/入站用户更新失败后的持久对账/重试未接线；核心内存状态与 DB 之间无跨进程事务，调用方需在提交后自行刷新。
+- 并发删除路径中 PostgreSQL `client_usage` 具备 `ON DELETE CASCADE`（SQLite 有删除触发器），客户端在提交后删除时其 usage 随删除清理；生产按锁定顺序先处理再被删除，不复活客户行。SQLite 依赖 immediate 整库写锁，无行锁 SQL/等待证据；PG 锁等待证据仅覆盖私有小样本协议。
+- 未跑整包、容量矩阵、真实面板/现场库/2095、VM/386、公网外联；未改 `database.ResetAllClientUsage` 导出函数且无调用者外部事务验证之外的新契约；私有 PG17 已停止，所有证据位于 ignored `tmp/06d-logs/`。
