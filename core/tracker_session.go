@@ -1880,6 +1880,25 @@ func addPeriodBytes(cur, delta int64) (int64, bool) {
 	return cur + delta, true
 }
 
+// LegacyStatsSample contains the two projections of one destructive drain.
+type LegacyStatsSample struct {
+	// Stats keeps the legacy history and online projection, including mixed
+	// user rows that may already be represented in Users and Unmanaged.
+	// Never use these rows to charge a client.
+	Stats []model.Stats
+	// Users preserves each authenticated identity counter's delta. One ID can
+	// have several names, and one name can belong to several IDs. Settle by ID
+	// only, even if that ID no longer exists. Check for overflow before adding
+	// fragments: the raw deltas remain exact even when their sum cannot fit.
+	Users []UserTrafficDelta
+	// Unmanaged contains traffic without a stable ID. Tags can repeat and do
+	// not establish client ownership. Both delta slices are unordered.
+	Unmanaged []TagTraffic
+	// HistoryOverflow means a name's compatibility projection exceeded int64.
+	// The raw Users and Unmanaged fragments do not depend on that projection.
+	HistoryOverflow bool
+}
+
 // GetStats returns the legacy projection of all traffic accumulated since the
 // previous GetStats call (or previous batch acknowledgment). It keeps the
 // original model.Stats shape and display-name/tag projection. Routed traffic is
@@ -1888,22 +1907,41 @@ func addPeriodBytes(cur, delta int64) (int64, bool) {
 // mode cannot lose or double-count bytes at the boundary. Once batch mode is
 // active this returns empty and consumes nothing.
 func (t *SessionTracker) GetStats() *[]model.Stats {
+	return t.drainLegacyStats(nil)
+}
+
+// DrainLegacyStats consumes the same window as GetStats and additionally
+// returns its exact per-source accounting deltas. In batch mode it returns
+// an empty sample and leaves the batch consumer's watermarks untouched.
+func (t *SessionTracker) DrainLegacyStats() LegacyStatsSample {
+	var sample LegacyStatsSample
+	sample.Stats = *t.drainLegacyStats(&sample)
+	return sample
+}
+
+func (t *SessionTracker) drainLegacyStats(sample *LegacyStatsSample) *[]model.Stats {
 	t.access.Lock()
 	defer t.access.Unlock()
 	if t.batchMode {
 		s := []model.Stats{}
 		return &s
 	}
-	// The lock is held before taking now, so clock reading happens after
-	// queueing and one time.Time provides both the legacy Unix seconds and the
-	// monotonic boundary used for duration/age.
-	return t.getStatsAtLocked(time.Now())
+	// Capture the clock only after queueing so the timestamp and the period
+	// boundary correspond to the same lock acquisition.
+	now := time.Now()
+	if sample == nil {
+		return t.getStatsAtLocked(now)
+	}
+	return t.collectLegacyStatsAtLocked(now, sample)
 }
 
-// getStatsAtLocked runs with t.access already held; callers verify non-batch
-// mode under the same lock. It accepts a monotonic time.Time (test helpers use
-// time.Now().Add with exact offsets).
+// getStatsAtLocked runs with t.access already held and batch mode disabled.
+// Its explicit clock is also used by the runtime period tests.
 func (t *SessionTracker) getStatsAtLocked(now time.Time) *[]model.Stats {
+	return t.collectLegacyStatsAtLocked(now, nil)
+}
+
+func (t *SessionTracker) collectLegacyStatsAtLocked(now time.Time, sample *LegacyStatsSample) *[]model.Stats {
 	s := []model.Stats{}
 	if t.statsBoundarySeq == 0 {
 		t.statsLastBoundary = now
@@ -1923,14 +1961,27 @@ func (t *SessionTracker) getStatsAtLocked(now time.Time) *[]model.Stats {
 		}
 	}
 	userDeltas := make(map[string]*userTrafficTotal)
-	addUserDelta := func(name string, up, down int64) {
-		if name == "" || (up <= 0 && down <= 0) {
+	addUserDelta := func(clientID uint64, name string, up, down int64) {
+		if up <= 0 && down <= 0 {
+			return
+		}
+		if sample != nil {
+			if clientID == 0 {
+				sample.Unmanaged = append(sample.Unmanaged, TagTraffic{Tag: name, Up: up, Down: down})
+			} else {
+				sample.Users = append(sample.Users, UserTrafficDelta{ClientID: clientID, Name: name, Up: up, Down: down})
+			}
+		}
+		if name == "" {
 			return
 		}
 		total := userDeltas[name]
 		if total == nil {
 			total = &userTrafficTotal{}
 			userDeltas[name] = total
+		}
+		if sample != nil && (total.up > math.MaxInt64-up || total.down > math.MaxInt64-down) {
+			sample.HistoryOverflow = true
 		}
 		total.up += up
 		total.down += down
@@ -1978,7 +2029,7 @@ func (t *SessionTracker) getStatsAtLocked(now time.Time) *[]model.Stats {
 				recentTraffic[key.ClientID] = pt
 			}
 		}
-		addUserDelta(key.Name, du, dd)
+		addUserDelta(key.ClientID, key.Name, du, dd)
 	}
 	t.recentTraffic = recentTraffic
 	recentUnmanagedNames := make(map[string]struct{})
@@ -1989,7 +2040,7 @@ func (t *SessionTracker) getStatsAtLocked(now time.Time) *[]model.Stats {
 		if name != "" && (du > 0 || dd > 0) {
 			recentUnmanagedNames[name] = struct{}{}
 		}
-		addUserDelta(name, du, dd)
+		addUserDelta(0, name, du, dd)
 	}
 	// Legacy display-name counters are normally zero placeholders for routed
 	// sessions, but direct/manual writes and old callers remain supported.
@@ -2000,7 +2051,7 @@ func (t *SessionTracker) getStatsAtLocked(now time.Time) *[]model.Stats {
 		if name != "" && (du > 0 || dd > 0) {
 			recentUnmanagedNames[name] = struct{}{}
 		}
-		addUserDelta(name, du, dd)
+		addUserDelta(0, name, du, dd)
 	}
 	t.recentUnmanagedNames = recentUnmanagedNames
 	names := make([]string, 0, len(userDeltas))
