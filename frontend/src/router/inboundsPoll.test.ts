@@ -8,6 +8,7 @@ import { installTransport, ok, fail, type TestTransport, type TransportReply } f
 import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
 import router from '@/router'
+import { legacyPollPath, registerLegacyPollRoute } from './legacyPollFixture'
 import Data from '@/store/modules/data'
 import Inbounds from '@/views/Inbounds.vue'
 import { createInbound } from '@/types/inbounds'
@@ -38,7 +39,10 @@ const noFullReads = () => {
   expect(transport.requests.filter(req => paths.includes(req.url) || (req.url === 'api/inbounds' && !req.params.id))).toEqual([])
 }
 
+let removeLegacyRoute: () => void
+
 beforeEach(() => {
+  removeLegacyRoute = registerLegacyPollRoute(router)
   vi.useFakeTimers()
   oldHidden = Object.getOwnPropertyDescriptor(document, 'hidden')
   Object.defineProperty(document, 'hidden', { configurable: true, value: false })
@@ -59,6 +63,7 @@ afterEach(async () => {
   root = undefined
   clearAuthenticated()
   await router.push('/login')
+  removeLegacyRoute()
   if (oldHidden) Object.defineProperty(document, 'hidden', oldHidden)
   else Reflect.deleteProperty(document, 'hidden')
   transport.restore()
@@ -162,7 +167,7 @@ describe('/inbounds bounded route and mounted view', () => {
 
     Data().lastLoad = 12345
     transport.reset()
-    await router.push('/services')
+    await router.push(legacyPollPath)
     await flushPromises()
     expect(root!.findComponent(Inbounds).exists()).toBe(false)
     const legacyReads = transport.find('GET', 'api/load')

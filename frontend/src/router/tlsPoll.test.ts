@@ -6,6 +6,7 @@ import { setAuthenticated, clearAuthenticated } from '@/plugins/auth'
 import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
 import router from '@/router'
+import { legacyPollPath, registerLegacyPollRoute } from './legacyPollFixture'
 import Data from '@/store/modules/data'
 import Tls from '@/views/Tls.vue'
 import CertProvider from '@/layouts/modals/CertProvider.vue'
@@ -26,7 +27,10 @@ const setVisibility = (value: string) => {
   document.dispatchEvent(new Event('visibilitychange'))
 }
 
+let removeLegacyRoute: () => void
+
 beforeEach(() => {
+  removeLegacyRoute = registerLegacyPollRoute(router)
   vi.useFakeTimers()
   oldVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
   setActivePinia(createPinia())
@@ -46,6 +50,7 @@ afterEach(async () => {
   wrapper = undefined
   clearAuthenticated()
   await router.push('/login')
+  removeLegacyRoute()
   if (oldVisibility) Object.defineProperty(document, 'visibilityState', oldVisibility)
   else Reflect.deleteProperty(document, 'visibilityState')
   transport.restore()
@@ -83,7 +88,7 @@ describe('/tls bounded startup and polling', () => {
     wrapper?.unmount()
     wrapper = undefined
     Data().lastLoad = 123
-    await router.push('/services')
+    await router.push(legacyPollPath)
     await flushPromises()
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
     await vi.advanceTimersByTimeAsync(10000)

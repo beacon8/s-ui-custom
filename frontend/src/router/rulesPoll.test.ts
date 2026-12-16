@@ -7,6 +7,7 @@ import { setAuthenticated, clearAuthenticated } from '@/plugins/auth'
 import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
 import router from '@/router'
+import { legacyPollPath, registerLegacyPollRoute } from './legacyPollFixture'
 import Data from '@/store/modules/data'
 import Rules from '@/views/Rules.vue'
 import RuleModal from '@/layouts/modals/Rule.vue'
@@ -58,7 +59,10 @@ const defaultHandler = (req: RecordedRequest) => {
   return ok({})
 }
 
+let removeLegacyRoute: () => void
+
 beforeEach(() => {
+  removeLegacyRoute = registerLegacyPollRoute(router)
   vi.useFakeTimers()
   oldVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
   localStorage.clear()
@@ -74,6 +78,7 @@ afterEach(async () => {
   wrapper = undefined
   clearAuthenticated()
   await router.push('/login')
+  removeLegacyRoute()
   if (oldVisibility) Object.defineProperty(document, 'visibilityState', oldVisibility)
   else Reflect.deleteProperty(document, 'visibilityState')
   transport.restore()
@@ -147,7 +152,7 @@ describe('/rules bounded reads', () => {
     wrapper!.unmount()
     wrapper = undefined
     Data().lastLoad = 21
-    await router.push('/services')
+    await router.push(legacyPollPath)
     await flushPromises()
     expect(transport.find('GET', 'api/load')).toHaveLength(1)
     expect(transport.find('GET', 'api/load')[0].params.lu).toBeUndefined()
