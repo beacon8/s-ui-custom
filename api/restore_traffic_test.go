@@ -320,3 +320,155 @@ func TestTrafficRestoreGuardErrorJSONShape(t *testing.T) {
 		t.Fatalf("unexpected msg=%+v", msg)
 	}
 }
+
+func restoreTrafficInstallSettleFailureTrigger(t *testing.T, db *gorm.DB) func() {
+	t.Helper()
+	dropped := false
+	var drop func() error
+	if db.Dialector.Name() == "postgres" {
+		if err := db.Exec(`CREATE OR REPLACE FUNCTION traffic_restore_fail_settle_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected settle failure'; END $$`).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec(`DROP TRIGGER IF EXISTS traffic_restore_fail_settle ON traffic_checkpoints`).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec(`CREATE TRIGGER traffic_restore_fail_settle BEFORE UPDATE ON traffic_checkpoints FOR EACH ROW EXECUTE FUNCTION traffic_restore_fail_settle_fn()`).Error; err != nil {
+			t.Fatal(err)
+		}
+		drop = func() error {
+			if err := db.Exec(`DROP TRIGGER IF EXISTS traffic_restore_fail_settle ON traffic_checkpoints`).Error; err != nil {
+				return err
+			}
+			return db.Exec(`DROP FUNCTION IF EXISTS traffic_restore_fail_settle_fn()`).Error
+		}
+	} else {
+		if err := db.Exec(`DROP TRIGGER IF EXISTS traffic_restore_fail_settle`).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec(`CREATE TRIGGER traffic_restore_fail_settle BEFORE UPDATE ON traffic_checkpoints BEGIN SELECT RAISE(ABORT, 'injected settle failure'); END`).Error; err != nil {
+			t.Fatal(err)
+		}
+		drop = func() error { return db.Exec(`DROP TRIGGER IF EXISTS traffic_restore_fail_settle`).Error }
+	}
+	remove := func() {
+		if dropped {
+			return
+		}
+		dropped = true
+		if err := drop(); err != nil {
+			t.Errorf("drop settle failure trigger: %v", err)
+		}
+	}
+	t.Cleanup(remove)
+	return remove
+}
+
+func TestTrafficRestoreAPIGuardRetriesConfirmedStopSettlementFailure(t *testing.T) {
+	clientResourceForEachBackend(t, func(t *testing.T) {
+		fenceReset(t)
+		fenceSwapRestart(t, func() error { return nil })
+		if err := database.InitDB(config.GetDBPath()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if db := database.GetDB(); db != nil {
+				if sqlDB, err := db.DB(); err == nil {
+					_ = sqlDB.Close()
+				}
+			}
+		})
+		coreInstance, tracker := restoreTrafficCore(t)
+		db := database.GetDB()
+		acc, err := service.NewTrafficAccounting(filepath.Join(t.TempDir(), "traffic-spool-retry"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := service.TrafficAccountingSampleOptions{EnableTraffic: false, BucketSeconds: 60}
+		sample, err := acc.Sample(tracker, db, opts)
+		if err != nil || !sample.Persisted {
+			t.Fatalf("initial sample = %+v err=%v", sample, err)
+		}
+		if settled, err := acc.Settle(tracker, db); err != nil || len(settled) != 1 || !settled[0].ACKed {
+			t.Fatalf("initial settle = %+v err=%v", settled, err)
+		}
+		instance := sample.Instance
+		cpBefore := restoreRequireCheckpoint(t, db, instance, sample.BatchID)
+		oldBackupBytes := buildCurrentBackupForConfirmTest(t)
+
+		cron := cronjob.NewCronJob()
+		if err := cron.Start(time.UTC, 0, 60); err != nil {
+			t.Fatalf("cron Start: %v", err)
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = cron.StopAndWait(ctx)
+		})
+		lifecycle, err := service.NewConfigTrafficCycleLifecycle(&service.ConfigService{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		guard, err := service.NewTrafficRestoreGuard(service.TrafficRestoreGuardConfig{
+			Lifecycle: lifecycle, Accounting: acc, SampleOptions: opts,
+			ConfirmSchedulerStopped: func(ctx context.Context) error { return cron.StopAndWait(ctx) },
+		})
+		if err != nil {
+			t.Fatalf("NewTrafficRestoreGuard: %v", err)
+		}
+		srv, token, _ := restoreTrafficServerOnDB(t, guard, "traffic-restore-api-token-32chars-010")
+		panel := loginClientResource(t, srv)
+		cookie, _ := fenceAuthPair(srv, panel, token)
+
+		removeTrigger := restoreTrafficInstallSettleFailureTrigger(t, db)
+		firstPreview := fencePreview(t, srv, cookie, "retry-first.suibak", oldBackupBytes)
+		status, msg, raw := fenceConfirm(t, srv, cookie, firstPreview.uploadID)
+		if status != http.StatusOK || msg.Success {
+			t.Fatalf("first restore with settle failure unexpectedly succeeded: status=%d body=%s", status, raw)
+		}
+		if strings.Contains(msg.Msg, "private-ledger") || strings.Contains(msg.Msg, "traffic-spool-retry") {
+			t.Fatalf("first settle failure leaked path: %q", msg.Msg)
+		}
+		if coreInstance.IsRunning() || coreInstance.GetInstance() != nil {
+			t.Fatal("confirmed stop did not detach old core before settlement failure")
+		}
+		cpFailed := restoreRequireCheckpoint(t, db, instance, cpBefore.LastBatchID)
+		if cpFailed.LastBatchID != cpBefore.LastBatchID {
+			t.Fatalf("failed settlement advanced checkpoint: %d -> %d", cpBefore.LastBatchID, cpFailed.LastBatchID)
+		}
+		t.Logf("TRAFFIC_RESTORE_STOP_OK_SETTLE_FAILED checkpoint=%d core_stopped=true pending_block_retained=true", cpFailed.LastBatchID)
+		removeTrigger()
+
+		// Second call retries only the same confirmed stop's settlement on the
+		// same holder/database/ledger; the old pre-failure backup is then rejected
+		// because the empty tail advanced the checkpoint.
+		secondPreview := fencePreview(t, srv, cookie, "retry-second.suibak", oldBackupBytes)
+		status, msg, raw = fenceConfirm(t, srv, cookie, secondPreview.uploadID)
+		if status != http.StatusOK || msg.Success || !strings.Contains(msg.Msg, "snapshot verification failed") {
+			t.Fatalf("second restore after settle retry: status=%d body=%s", status, raw)
+		}
+		cpRetried := restoreRequireCheckpoint(t, db, instance, 0)
+		if cpRetried.LastBatchID <= cpFailed.LastBatchID {
+			t.Fatalf("settlement retry did not advance checkpoint: %d -> %d", cpFailed.LastBatchID, cpRetried.LastBatchID)
+		}
+		if coreInstance.IsRunning() || coreInstance.GetInstance() != nil {
+			t.Fatal("settlement retry restarted or reattached core")
+		}
+		t.Logf("TRAFFIC_RESTORE_STOP_SETTLE_RETRIED checkpoint=%d old_backup_rejected=true core_stopped=true", cpRetried.LastBatchID)
+
+		// Fresh backup after the successful retry restores without repeating the
+		// stop or advancing the checkpoint again.
+		freshPreview := fencePreview(t, srv, cookie, "retry-fresh.suibak", buildCurrentBackupForConfirmTest(t))
+		status, msg, raw = fenceConfirm(t, srv, cookie, freshPreview.uploadID)
+		if status != http.StatusOK || !msg.Success {
+			t.Fatalf("fresh restore after retry failed: status=%d body=%s", status, raw)
+		}
+		cpFresh := restoreRequireCheckpoint(t, db, instance, cpRetried.LastBatchID)
+		if cpFresh.LastBatchID != cpRetried.LastBatchID {
+			t.Fatalf("fresh restore changed checkpoint: %d -> %d", cpRetried.LastBatchID, cpFresh.LastBatchID)
+		}
+		if coreInstance.IsRunning() || coreInstance.GetInstance() != nil {
+			t.Fatal("fresh restore started core inside HTTP handler")
+		}
+		t.Logf("TRAFFIC_RESTORE_FRESH_AFTER_RETRY checkpoint=%d no_duplicate_stop=true scheduler_stopped=true core_stopped=true", cpFresh.LastBatchID)
+	})
+}
