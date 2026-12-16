@@ -67,8 +67,8 @@ var (
 type StatsService struct {
 }
 
-// Legacy sampling is exclusive with global reset transactions. Resets share
-// the read side so the database still orders concurrent resets and replays.
+// Legacy sampling and resets that take a sample use the write side. Resets
+// without a live tracker and non-reset transactions can keep the read side.
 // Acquire this before any transaction and before statsMu.
 var legacyStatsSettlementMu sync.RWMutex
 
@@ -77,9 +77,16 @@ func lockLegacyStatsReset() func() {
 	return sync.OnceFunc(legacyStatsSettlementMu.RUnlock)
 }
 
+func uncertainLegacyStatsResetError() *ClientResourceError {
+	return clientErr("COMMIT_UNCERTAIN", "traffic settlement outcome is unknown; reset is blocked")
+}
+
 // checkLegacyStatsReset requires the caller to hold the legacy settlement
-// read lock until its transaction has completed.
+// lock until its transaction has completed.
 func checkLegacyStatsReset() *ClientResourceError {
+	if statsCommitBarrier() != nil {
+		return uncertainLegacyStatsResetError()
+	}
 	statsMu.Lock()
 	hasPending := len(pendingStats) != 0 || len(pendingUsage) != 0
 	statsMu.Unlock()
@@ -92,27 +99,42 @@ func checkLegacyStatsReset() *ClientResourceError {
 func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error {
 	legacyStatsSettlementMu.Lock()
 	defer legacyStatsSettlementMu.Unlock()
+	if statsCommitBarrier() != nil {
+		return errStatsCommitUnknown
+	}
+	tracker, _ := legacyStatsTracker()
+	if tracker == nil {
+		return nil
+	}
+	return s.saveStatsWindowLocked(database.GetDB(), tracker, enableTraffic, bucketSeconds)
+}
+
+func legacyStatsTracker() (*core.SessionTracker, bool) {
 	if corePtr == nil || !corePtr.IsRunning() {
-		return nil
+		return nil, false
 	}
-	box := corePtr.GetInstance()
-	if box == nil {
-		return nil
+	if box := corePtr.GetInstance(); box != nil {
+		return box.SessionTracker(), true
 	}
-	st := box.SessionTracker()
-	if st == nil {
-		return nil
-	}
-	db := database.GetDB()
+	return nil, true
+}
+
+// saveStatsWindowLocked advances exactly one default tracker window. It is
+// shared by the ordinary tick and the exclusive pre-reset cut.
+func (s *StatsService) saveStatsWindowLocked(db *gorm.DB, tracker *core.SessionTracker, enableTraffic bool, bucketSeconds int64) error {
 	identity, err := loadClientIdentitySnapshot(db)
 	if err != nil {
 		return err
 	}
-	drained := st.GetStats()
+	drained := tracker.GetStats()
 	if afterStatsDrainHook != nil {
 		afterStatsDrainHook()
 	}
-	return s.saveStatsDrained(db, identity, *drained, enableTraffic, bucketSeconds)
+	err = s.saveStatsDrained(db, identity, *drained, enableTraffic, bucketSeconds)
+	if errors.Is(err, errStatsCommitUnknown) {
+		return errStatsCommitUnknown
+	}
+	return err
 }
 
 // saveStatsDrained persists one drained batch plus any previously failed
@@ -192,20 +214,19 @@ func (s *StatsService) saveStatsDrained(db *gorm.DB, identity map[string]uint, d
 			return fail(err)
 		}
 	}
+	var bucket int64
 	if enableTraffic {
 		if bucketSeconds < 1 {
 			bucketSeconds = 1
 		}
-		bucket := now - (now % bucketSeconds)
+		bucket = now - (now % bucketSeconds)
 		if err := upsertStats(tx, batch, bucket); err != nil {
 			return fail(err)
 		}
 	}
-	if err := statsCommit(tx); err != nil {
-		return fail(err)
-	}
-	publishOnlineResources(online)
-	return nil
+	return finishStatsCommit(tx, statsCommitBatch{
+		db: db, stats: batch, usage: mergedUsage, writeHistory: enableTraffic, historyBucket: bucket,
+	}, online, restorePending)
 }
 
 // aggregateOnlineFromStats collects each resource tag once in first-appearance

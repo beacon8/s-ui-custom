@@ -10,6 +10,7 @@ import (
 
 	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/core/identity"
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
@@ -28,9 +29,18 @@ func TestLegacyStatsGlobalResetBoundary(t *testing.T) {
 	}
 }
 
-func testLegacyStatsGlobalReset(t *testing.T, scheduled bool) {
-	db := manualResetSimpleDB(t)
-	client := createClient(t, db, &model.Client{Name: "legacy-reset-boundary", Enable: true, Volume: 100})
+func bindLegacyResetTestScheduler(t *testing.T, db *gorm.DB, history bool, bucketSeconds int64) {
+	t.Helper()
+	generation, ok, reason := DatabaseSwitchFence.CaptureGeneration()
+	if !ok {
+		t.Fatalf("capture scheduler generation: %s", reason)
+	}
+	t.Cleanup(BindResetStatsScheduler(db, generation, true, history, bucketSeconds))
+}
+
+func legacyResetTestTracker(t *testing.T) *core.SessionTracker {
+	t.Helper()
+	bindLegacyResetTestScheduler(t, database.GetDB(), false, 60)
 	legacyCore := core.NewCore()
 	if err := legacyCore.Start([]byte(`{"log":{"disabled":true}}`)); err != nil {
 		t.Fatal(err)
@@ -38,8 +48,8 @@ func testLegacyStatsGlobalReset(t *testing.T, scheduled bool) {
 	oldCore, oldCommit, oldDrain := corePtr, statsCommit, afterStatsDrainHook
 	oldUpdate := atomic.LoadInt64(&LastUpdate)
 	statsMu.Lock()
-	oldStats, oldUsage, oldOnline := pendingStats, pendingUsage, onlineResources
-	pendingStats, pendingUsage = nil, nil
+	oldStats, oldUsage, oldOnline, oldUncertain := pendingStats, pendingUsage, onlineResources, uncertainStatsCommit
+	pendingStats, pendingUsage, uncertainStatsCommit = nil, nil, nil
 	statsMu.Unlock()
 	corePtr = legacyCore
 	t.Cleanup(func() {
@@ -47,27 +57,36 @@ func testLegacyStatsGlobalReset(t *testing.T, scheduled bool) {
 		corePtr, statsCommit, afterStatsDrainHook = oldCore, oldCommit, oldDrain
 		atomic.StoreInt64(&LastUpdate, oldUpdate)
 		statsMu.Lock()
-		pendingStats, pendingUsage, onlineResources = oldStats, oldUsage, oldOnline
+		pendingStats, pendingUsage, onlineResources, uncertainStatsCommit = oldStats, oldUsage, oldOnline, oldUncertain
 		statsMu.Unlock()
 	})
-	tracker := legacyCore.GetInstance().SessionTracker()
-	inject := func(up, down int) {
-		t.Helper()
-		ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(client.Id), Name: client.Name})
-		conn := tracker.RoutedConnection(ctx, &capacityMemConn{readRemaining: up}, adapter.InboundContext{
-			Inbound: "reset-in", User: client.Name, RouteOutbound: "direct",
-			Source: M.ParseSocksaddr("127.0.0.1:12001"), Destination: M.ParseSocksaddr("127.0.0.1:12002"),
-		}, nil, nil)
-		if n, err := conn.Read(make([]byte, up)); n != up || err != nil {
-			t.Fatalf("upload bytes=%d err=%v", n, err)
-		}
-		if n, err := conn.Write(make([]byte, down)); n != down || err != nil {
-			t.Fatalf("download bytes=%d err=%v", n, err)
-		}
-		if err := conn.Close(); err != nil {
-			t.Fatal(err)
-		}
+	return legacyCore.GetInstance().SessionTracker()
+}
+
+func injectLegacyResetTraffic(t *testing.T, tracker *core.SessionTracker, client *model.Client, up, down int) {
+	t.Helper()
+	ctx := identity.WithPrincipal(context.Background(), identity.Principal{ClientID: uint64(client.Id), Name: client.Name})
+	conn := tracker.RoutedConnection(ctx, &capacityMemConn{readRemaining: up}, adapter.InboundContext{
+		Inbound: "reset-in", User: client.Name, RouteOutbound: "direct",
+		Source: M.ParseSocksaddr("127.0.0.1:12001"), Destination: M.ParseSocksaddr("127.0.0.1:12002"),
+	}, nil, nil)
+	if n, err := conn.Read(make([]byte, up)); n != up || err != nil {
+		t.Fatalf("upload bytes=%d err=%v", n, err)
 	}
+	if n, err := conn.Write(make([]byte, down)); n != down || err != nil {
+		t.Fatalf("download bytes=%d err=%v", n, err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testLegacyStatsGlobalReset(t *testing.T, scheduled bool) {
+	db := manualResetSimpleDB(t)
+	client := createClient(t, db, &model.Client{Name: "legacy-reset-boundary", Enable: true, Volume: 100})
+	tracker := legacyResetTestTracker(t)
+	oldCommit, oldDrain := statsCommit, afterStatsDrainHook
+	inject := func(up, down int) { injectLegacyResetTraffic(t, tracker, client, up, down) }
 	stats := &StatsService{}
 	clients := &ClientService{}
 	settings := &SettingService{}
@@ -152,7 +171,7 @@ func testLegacyStatsGlobalReset(t *testing.T, scheduled bool) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	var workers sync.WaitGroup
 	defer func() { unblock(); workers.Wait() }()
-	afterStatsDrainHook = func() { close(drained); <-release }
+	afterStatsDrainHook = sync.OnceFunc(func() { close(drained); <-release })
 	statsCommit = func(tx *gorm.DB) error {
 		if !statsMu.TryLock() {
 			return errors.New("statsMu held during legacy stats commit")
