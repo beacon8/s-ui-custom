@@ -21,46 +21,29 @@ import (
 )
 
 type trafficSQLStats struct {
-	Total    int
-	Begin    int
-	Commit   int
-	Rollback int
+	Total int
 }
 
 type trafficSQLCounter struct {
-	mu       sync.Mutex
-	count    int
-	begin    int
-	commit   int
-	rollback int
+	mu    sync.Mutex
+	count int
 }
 
 func (c *trafficSQLCounter) LogMode(gormlogger.LogLevel) gormlogger.Interface { return c }
 func (c *trafficSQLCounter) Info(context.Context, string, ...interface{})     {}
 func (c *trafficSQLCounter) Warn(context.Context, string, ...interface{})     {}
 func (c *trafficSQLCounter) Error(context.Context, string, ...interface{})    {}
-func (c *trafficSQLCounter) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
-	sqlText, _ := fc()
-	trimmed := strings.TrimSpace(sqlText)
+func (c *trafficSQLCounter) Trace(_ context.Context, _ time.Time, _ func() (string, int64), _ error) {
+	// Count statements only; calling the GORM SQL renderer here would format
+	// every bind parameter and distort latency measurements.
 	c.mu.Lock()
 	c.count++
-	switch {
-	case strings.HasPrefix(trimmed, "BEGIN"):
-		c.begin++
-	case strings.HasPrefix(trimmed, "COMMIT"):
-		c.commit++
-	case strings.HasPrefix(trimmed, "ROLLBACK"):
-		c.rollback++
-	}
 	c.mu.Unlock()
 }
 
 func (c *trafficSQLCounter) reset() {
 	c.mu.Lock()
 	c.count = 0
-	c.begin = 0
-	c.commit = 0
-	c.rollback = 0
 	c.mu.Unlock()
 }
 
@@ -71,9 +54,7 @@ func (c *trafficSQLCounter) total() int {
 }
 
 func (c *trafficSQLCounter) stats() trafficSQLStats {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return trafficSQLStats{Total: c.count, Begin: c.begin, Commit: c.commit, Rollback: c.rollback}
+	return trafficSQLStats{Total: c.total()}
 }
 
 type trafficScaleMetrics struct {
