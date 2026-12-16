@@ -744,9 +744,9 @@ func writeImportError(c *gin.Context, ierr *service.ImportError) {
 		status = http.StatusNotFound
 	case "BATCH_FORBIDDEN":
 		status = http.StatusForbidden
-	case "DB_BUSY":
+	case "DB_BUSY", "DEPENDENCY_UNAVAILABLE":
 		status = http.StatusServiceUnavailable
-	case "CORE_APPLY_FAILED", "BATCH_STATUS_UNSAVED", "BATCH_CORRUPT", "DB_ERROR", "INTERNAL":
+	case "CORE_APPLY_FAILED", "BATCH_STATUS_UNSAVED", "BATCH_CORRUPT", "DB_ERROR", "INTERNAL", "COMMIT_UNCERTAIN":
 		status = http.StatusInternalServerError
 	case "BAD_REQUEST":
 		status = http.StatusBadRequest
