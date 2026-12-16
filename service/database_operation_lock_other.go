@@ -11,6 +11,12 @@ func acquireDatabaseOperationFileLock() (func(), error) {
 	return func() {}, nil
 }
 
+// The running-panel/offline-restore lock must never report success where no
+// inter-process flock implementation exists.
+func acquireRuntimeOfflineFileLock() (func(), error) {
+	return nil, ErrDatabaseLockUnsupported
+}
+
 func fileOwnedByCurrentUser(info os.FileInfo) bool {
 	return info != nil
 }

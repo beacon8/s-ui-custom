@@ -20,6 +20,11 @@ import (
 // environment settings or command-line flags.
 var afterRestorePreviewRevalidate func(path string)
 
+// beforeRestoreExecutionHook is a test seam invoked after the offline and
+// maintenance locks are acquired and before preview revalidation/InitDB/restore.
+// Nil in production; it is never read from environment settings or CLI flags.
+var beforeRestoreExecutionHook func()
+
 // backupFingerprint identifies the exact bytes the operator previewed without
 // opening or migrating the configured database.
 func backupFingerprint(path string) (string, int64, error) {
@@ -91,11 +96,28 @@ func restoreDb(input string, assumeYes bool) {
 		}
 	}
 
-	// The maintenance lock is taken only for the actual execution, after the
-	// interactive confirmation, so a CLI waiting for a human does not block
-	// panel backups or scheduled tasks.
+	code := runConfirmedRestoreWithLocks(input, fingerprint, manifest)
+	if code != 0 {
+		os.Exit(code)
+	}
+}
+
+// runConfirmedRestoreWithLocks acquires the same-installation offline lock
+// only after confirmation, then the maintenance lock, and releases both before
+// returning so restoreDb can exit without skipping deferred releases.
+func runConfirmedRestoreWithLocks(input, fingerprint string, manifest *database.BackupManifest) int {
+	offlineRelease, err := service.AcquireDatabaseOfflineRestoreLock()
+	if err != nil {
+		fmt.Println("restore failed:", err)
+		return 1
+	}
+	defer offlineRelease()
+
 	var result database.RestoreResult
 	err = service.WithDatabaseOperation(func() error {
+		if beforeRestoreExecutionHook != nil {
+			beforeRestoreExecutionHook()
+		}
 		if err := revalidateRestorePreview(input, fingerprint, manifest); err != nil {
 			return err
 		}
@@ -120,10 +142,11 @@ func restoreDb(input string, assumeYes bool) {
 	})
 	if err != nil {
 		fmt.Println("restore failed:", err)
-		os.Exit(1)
+		return 1
 	}
 	fmt.Println("restore completed")
 	fmt.Println("safety backup:", result.SafetyBackup)
+	return 0
 }
 
 func printBackupScope(manifest *database.BackupManifest) {
