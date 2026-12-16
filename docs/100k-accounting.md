@@ -1590,3 +1590,38 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
   - 私有 PG17 + SQLite race：`SUI_TEST_PG_DSN=... go test -race ./api -run '^TestResetTrafficManual' -count=1 -v` 全部 PASS，`ok api 6.542s`（`final-mixed-api-pg.log`），涵盖混合凭据落库主体、跨人重放、跨动作、非法/无键、多值头拒绝与同键重试不重清零。
   - `go build ./...`、`git diff --check` rc=0（`final-mixed-build.log`、`final-mixed-diff-check.log`）；私有 PG17 已停止（`final-mixed-pg-stop.log`）。
 - 边界：本单只修正手工 `ResetTraffic` 路由主体与多值头；未改变服务层幂等键规则、其它接口的路由/鉴权、全局版本、调度、schema 或前端；多值头仅按 `Header.Values` 多条目拒绝（单条内逗号仍是单个原样值按既有键规则处理）；未跑整包、容量、现场库、2095、VM 或公网。
+
+## 38. 06 定时到期与配额停用的事务内核心版本登记与恢复
+
+### 38.1 起点、写区与原链路
+
+- 起点：`84c0a0389431c6be3db1b25b23ba5bdd0824f97b`（干净工作树，分支 `beacon8/sui100k-accounting`，无合并）。仅改 `cronjob/depleteJob.go`、`service/client.go` 的 `DepleteClients` 事务区、新增 `service/deplete_job.go`、`service/deplete_job_test.go`、`cronjob/deplete_job_test.go` 与本文件；未改 `depleteClientsTx`/`resetClientsLocked` 业务条件与锁序、公共 API、schema/database、计费消费者、前端、其它写者或后台任务。
+- 原链路：每隔一分钟的 `cronjob.DepleteJob.Run` 调用无参 `ClientService.DepleteClients()`，其提交到期/配额停用与审计后才返回受影响入站，再在事务外调用 `InboundService.UpdateInboundsUsers(database.GetDB(), inboundIDs)`；核心更新失败只记日志，既无法用既有 `coreApplyState` 持久对账，后续调度重试也无法只补应用，而不是再次处理同一批客户。旧 `DepleteClients() ([]uint,error)` 仍被旧调用方与既有测试使用，需保留其“提交后返回入站由调用方刷新核心”的原合同。
+
+### 38.2 生产实现
+
+- `service/deplete_job.go` 提取共用事务边界 `runDepleteClientsTx(now, registerCore)`：保持既有 `depleteClientsTx` 的冻结升序客户/入站候选、`lockClientResourceRows` 行锁、锁后新 SELECT 复验、精确 `enable=false` 与 reset 字段更新、审计批次与 `database.ResetClientUsage` 行数校验及原事务锁序；统一由它执行开始事务、可选核心登记、`clientCommitResourceTxOutcome` 分类提交、确认提交后按 `changed` 发布 `LastUpdate`、以及 SQLite `PRAGMA wal_checkpoint(FULL)`（PostgreSQL 不做）。`DepleteClients()` 仅委托该边界且 `registerCore=false`，返回入站/错误行为与提交/回滚/WAL 语义保持，不登记新核心版本；旧调用方仍自行刷新核心。
+- 新 `RunScheduledDepleteClients(now time.Time) (DepleteClientsResult, error)`：以 `registerCore=true` 运行同一事务；仅当本轮确有变化且存在受影响入站（`changed && len(inboundIDs)>0`）时，在 `depleteClientsTx` 之后调用既有 `clientRegisterCoreApplyTx`（内部 `RegisterCoreApplyTx`），以 `CoreApplyRequest{InboundIDs: inboundIDs}` 作为提交前最后一笔数据库操作登记版本。到期、延迟周期重置与配额用尽仍由同一 `depleteClientsTx` 处理，`InboundIDs` 归一化去重；无变化或无受影响入站不登记核心版本。登记失败、业务写入/审计/usage 失败或配置校验拒绝整笔回滚（客户启用状态、reset 字段、usage、审计、`LastUpdate`、core state 均不落库）；提交错误经真实回滚确认返回 `DB_ERROR`，提交结果不明返回 `COMMIT_UNCERTAIN` 且无结果、不发布 `LastUpdate`/WAL/核心。确认提交后先发布 `LastUpdate` 与执行 WAL（保持旧顺序），再由 `PublishCoreApply(handle)` 发布一次，结果随 `DepleteClientsResult.CoreApply/CoreApplyResult` 返回；应用失败或 pending 不会重复执行业务停用，待恢复版本保留在既有 `coreApplyState` 中由现有 `RetryCoreApply` 补应用。
+- `cronjob/depleteJob.go:DepleteJob.Run` 改为调用 `RunScheduledDepleteClients(time.Now())`，删除提交后 `InboundService.UpdateInboundsUsers` 调用，禁止登记与旧调用双执行，也不重启整核。成功/无变化保持静默；`CoreApplyResult.State=="failed"` 记录 `DepleteJob: depletion committed; core apply failed; RetryCoreApply reconciliation required` 并返回日志路径，`pending` 记录含待应用版本号的 `RetryCoreApply required` 告警；预提交错误保留原 `Disable depleted users failed` 警告。沿用既有 `coreApplyState` 版本机制与 `RetryCoreApply`，不新增表/守护任务。
+
+### 38.3 测试与验证
+
+- 新增 `service/deplete_job_test.go`（复用现有 `forEachBackend`、`setupProductionApplyCore`、`saveVLESSClientMany`、`withClientTxnFreshReadDB`、`resetScheduleInstallCoreApplyFailureTrigger`、核心故障钩子/提交 seam，未造新框架）：
+  - `TestScheduledDepleteCoreApplyRecoveryBothBackends/expired_and_quota_apply_failure_then_retry`（SQLite/PostgreSQL 均 PASS）：真实 VLESS 核心 + 同时到期与配额超限两个客户，`coreApplyApplyHook` 使首次核心发布失败；确认客户已停用、两条 `DepleteJob` disable 审计、`LastUpdate` 与 pending 版本已提交，结果为 `failed`；后续无变化 tick 不重登记/不重审计/不改 `LastUpdate`；清除故障后 `RetryCoreApply` 只补应用同一 pending 版本，客户保持停用，之后 tick 仍无重复。
+  - `.../lost_commit_ack_no_publish_then_retry`：`clientResourceCommit` 真实 `tx.Commit()` 后返回 sentinel；结果为 `COMMIT_UNCERTAIN`、无入站/handle、不发布 `LastUpdate`；只读新连接核实客户停用、disable 审计及唯一 pending 版本已提交；下一 tick 不重登记，`RetryCoreApply` 补应用一次且审计仍一条。
+  - `.../registration_failure_rolls_back`：对 `coreApplyState` 写入注入故障；返回安全 `DB_ERROR` 且到期/超限客户保持启用、无审计、`LastUpdate` 不变、core state 版本/pending 不变；移除故障后重试成功一次并应用一个版本，再 tick 无重复。
+  - `.../no_changes_no_registration`：无候选客户时返回零结果，core state 版本/pending、`LastUpdate` 与审计均不变，不登记核心版本。
+- 新增 `cronjob/deplete_job_test.go`（复用既有 `resetTrafficJobTestDB` 与模型夹具）：`TestDepleteJobRunSchedulesCoreApplyOnceAndNoRepeat` 实际调用 `NewDepleteJob().Run()`，覆盖到期停用、配额用尽停用（严格 `101>100` 停用、`100=100` 保留）、零到期/配额保留、挂起 pending 版本、无重复 tick；`TestDepleteJobNoChangesDoesNotRegisterCoreApply` 覆盖无变化不登记/无变更发布；`TestDepleteJobCoreApplyRegistrationFailureRollsBack` 实际调度在登记被 SQLite 触发器拒绝时整笔回滚，移除故障后重试成功且后续 tick 不重复。
+- 既有合同回归：`TestClientDepletionNormalAndBoundaryDualBackend`（SQLite/PostgreSQL）与 `TestDepleteUsesUsageNotLegacyColumns`（SQLite/PostgreSQL）继续 PASS，确认旧 `DepleteClients()` 合同/边界/使用当前 usage 语义未被重构破坏。
+- 定向验证日志（`umask 077`、`GOPROXY=off`；私有 PG17 UTF8/C Unix socket 禁 TCP、三项持久性全开，已停止；均位于 ignored `tmp/deplete-core-logs/`）：
+  - `SUI_TEST_PG_DSN=... go test -race ./service -run '^TestScheduledDepleteCoreApplyRecoveryBothBackends$' -count=1 -v -timeout=180s` → 全部 PASS，`ok service 2.993s`（`green-service-pg.log`）。
+  - 无 PG SQLite 对照同命令去 DSN → PASS，`ok service 1.891s`，PG 场景显式 `SKIP`（`final-service-no-pg.log`）。
+  - `SUI_TEST_PG_DSN=... go test -race ./service -run '^(TestClientDepletionNormalAndBoundaryDualBackend|TestDepleteUsesUsageNotLegacyColumns)$' -count=1 -v -timeout=180s` → PASS，`ok service 3.135s`（`final-old-contract.log`）。
+  - `go test -race ./cronjob -run '^(TestDepleteJob.*|TestResetTrafficJob.*)$' -count=1 -v -timeout=180s` → PASS，`ok cronjob 1.733s`（`final-cronjob.log`）。
+  - `go build ./...`、`git diff --check` rc=0（`final-build.log`、`final-diff-check.log`）；私有 PG17 已停止（`final-pg-stop.log`）。
+
+### 38.4 边界与未完成
+
+- 定时调度不再在提交后直接调用 `UpdateInboundsUsers`；已提交核心应用失败/pending 时只保留原有 `coreApplyState` 待处理版本，由现有 `RetryCoreApply` 或核心恢复路径补应用，不新增自动后台补偿调度、面板 UI 提示或跨进程崩溃瞬间恢复协议，不宣称核心列表已自动更新。
+- `DepleteJob.Run` 无返回值，只记录失败/pending 日志；`COMMIT_UNCERTAIN` 时不发布 `LastUpdate`/核心，面板标记可能滞后，后续需按既有数据库核实/重试边界处理。旧 `DepleteClients()` 仍不登记核心版本且不自动重试核心，保留给旧调用合同；手工 `ResetAllClientsTraffic`/`ResetClients` 与定时全局重置保持各自既有语义。
+- SQLite 依赖现有 immediate 写事务/WAL 检查点，无行锁等待证据；未跑整包、容量矩阵、现场库/2095、真实面板、VM、外网或重压。

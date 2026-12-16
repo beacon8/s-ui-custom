@@ -1342,33 +1342,11 @@ func (s *ClientService) depleteClientsTx(tx *gorm.DB, dt int64) ([]uint, bool, *
 }
 
 func (s *ClientService) DepleteClients() ([]uint, error) {
-	dt := time.Now().Unix()
-	db := database.GetDB()
-	if db == nil {
-		return nil, clientErr("DB_ERROR", "database is unavailable")
+	result, err := s.runDepleteClientsTx(time.Now(), false)
+	if err != nil {
+		return nil, err
 	}
-	tx := db.Begin()
-	if tx.Error != nil {
-		return nil, clientDBError("deplete clients begin", tx.Error)
-	}
-	inboundIDs, changed, ce := s.depleteClientsTx(tx, dt)
-	if ce != nil {
-		_ = tx.Rollback().Error
-		return nil, ce
-	}
-	if commitCe, _ := clientCommitResourceTxOutcome(tx, "deplete clients"); commitCe != nil {
-		return nil, commitCe
-	}
-	if changed {
-		atomic.StoreInt64(&LastUpdate, dt)
-	}
-	// WAL checkpoint is a SQLite concept; PostgreSQL checkpoints itself.
-	if db.Dialector.Name() != "postgres" {
-		if err := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err != nil {
-			logger.Error("Error checkpointing WAL: ", err.Error())
-		}
-	}
-	return inboundIDs, nil
+	return result.inboundIDs, nil
 }
 
 func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
