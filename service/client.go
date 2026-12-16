@@ -19,6 +19,11 @@ import (
 	"gorm.io/gorm"
 )
 
+// Test seams for legacy client save/import name and row-lock coordination.
+var clientLegacySaveBeforeNameLockHook func(act string)
+var clientLegacySaveAfterNameCheckHook func(act string)
+var clientLegacyEditBeforeRowLockHook func()
+
 type ClientService struct{}
 
 const clientCurrentUsageExpr = "COALESCE((SELECT (cu.total_up - cu.base_up + cu.total_down - cu.base_down) FROM client_usage cu WHERE cu.client_id = clients.id), 0)"
@@ -375,8 +380,17 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if act == "edit" && client.Id == 0 {
 			return nil, common.NewError("client id is required for edit")
 		}
+		if act == "edit" && clientLegacyEditBeforeRowLockHook != nil {
+			clientLegacyEditBeforeRowLockHook()
+		}
+		if clientLegacySaveBeforeNameLockHook != nil {
+			clientLegacySaveBeforeNameLockHook(act)
+		}
 		if err = s.validateClientName(tx, &client); err != nil {
 			return nil, err
+		}
+		if clientLegacySaveAfterNameCheckHook != nil {
+			clientLegacySaveAfterNameCheckHook(act)
 		}
 		var resetUsage bool
 		if act == "edit" {
@@ -458,6 +472,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			return nil, err
 		}
 		now := time.Now().Unix()
+		if clientLegacySaveBeforeNameLockHook != nil {
+			clientLegacySaveBeforeNameLockHook(act)
+		}
 		// Every client is validated before any of them is written, so the
 		// batch has to be checked against itself as well as against the table.
 		seen := make(map[string]bool, len(clients))
@@ -506,6 +523,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			}
 			inboundIds = common.UnionUintArray(inboundIds, ids)
 		}
+		if clientLegacySaveAfterNameCheckHook != nil {
+			clientLegacySaveAfterNameCheckHook(act)
+		}
 		err = s.updateLinksWithFixedInbounds(tx, clients, hostname)
 		if err != nil {
 			return nil, err
@@ -534,6 +554,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		err = json.Unmarshal(data, &clients)
 		if err != nil {
 			return nil, err
+		}
+		if clientLegacySaveBeforeNameLockHook != nil {
+			clientLegacySaveBeforeNameLockHook(act)
 		}
 		s.preserveMissingRatesBulk(tx, clients, data)
 		s.preserveMissingDynamicRuleBulk(tx, clients, data)
@@ -594,6 +617,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			if len(changedInboundIds) > 0 {
 				inboundIds = common.UnionUintArray(inboundIds, changedInboundIds)
 			}
+		}
+		if clientLegacySaveAfterNameCheckHook != nil {
+			clientLegacySaveAfterNameCheckHook(act)
 		}
 		if len(inboundIds) > 0 {
 			err = s.updateLinksWithFixedInbounds(tx, clients, hostname)

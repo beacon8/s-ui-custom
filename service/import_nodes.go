@@ -34,6 +34,10 @@ import (
 // writes share one transaction, and the core is only touched after that
 // transaction commits. A failed preflight therefore cannot leave a half batch
 // in the database or in the running core.
+// Test seams for real import name coordination.
+var importBeforeNameLockHook func()
+var importAfterNameCheckHook func()
+
 type ImportService struct{}
 
 const (
@@ -361,6 +365,9 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 		}
 	}
 
+	if importBeforeNameLockHook != nil {
+		importBeforeNameLockHook()
+	}
 	prepared := s.prepare(tx, req)
 	if len(prepared.issues) > 0 {
 		return nil, &ImportError{
@@ -368,6 +375,9 @@ func (s *ImportService) Import(req *ImportRequest, actor, idemKey, hostname stri
 			Message: "the batch was not created; every listed issue must be fixed first",
 			Errors:  prepared.issues,
 		}
+	}
+	if importAfterNameCheckHook != nil {
+		importAfterNameCheckHook()
 	}
 
 	batchID, err := newBatchID()
