@@ -125,7 +125,7 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 					return err
 				}
 			}
-			bound, err = validateManagedOutboundChangeStatus(tx, existing, outbound, outbound.Tag != existing.Tag)
+			bound, err = validateManagedOutboundChangeStatusWithBound(tx, existing, outbound, outbound.Tag != existing.Tag, boundNow)
 			if err != nil {
 				return err
 			}
