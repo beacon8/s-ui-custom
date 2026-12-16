@@ -123,10 +123,10 @@ describe('router home bounded polling and login redirect', () => {
     transport.reset()
     await router.push('/outbounds')
     await flushPromises()
-    expect(transport.requests).toHaveLength(0)
+    expect(transport.requests.map(req => req.url)).toEqual(['api/clients/bootstrap'])
     await vi.advanceTimersByTimeAsync(20000)
     await flushPromises()
-    expect(transport.requests).toHaveLength(0)
+    expect(transport.requests.map(req => req.url)).toEqual(Array(3).fill('api/clients/bootstrap'))
 
     transport.reset()
     await router.push(legacyPollPath)

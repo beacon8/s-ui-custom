@@ -100,16 +100,14 @@ const isDocumentHidden = (): boolean =>
 
 // Migrated routes use bounded polls: home adds the bounded onlineSummary poll
 // to clients/bootstrap; clients, admins and settings share that bootstrap poll
-// (revision, maintenance and small globals only); outbounds owns its bounded
-// page and page-id online polls inside the view, so the router starts no full
-// poll there. Other (not yet migrated) routes keep the full api/load poll for
-// compatibility; switching routes replaces the one interval rather than
-// stacking a second timer.
+// (revision, maintenance and small globals only). Outbounds refreshes those
+// flags on entry and owns its separate page and page-id online polls. Explicitly
+// registered legacy routes keep the full poll for compatibility.
 const pollOnce = () => {
   if (pollMode === 'home') {
     void Data().loadClientsBootstrap()
     void Data().loadOnlineSummary(true)
-  } else if (pollMode === 'bootstrap') {
+  } else if (pollMode === 'bootstrap' || pollMode === 'outbounds') {
     void Data().loadClientsBootstrap()
   } else if (pollMode === 'full') {
     void Data().loadData()
@@ -136,16 +134,13 @@ const stopDataInterval = () => {
 }
 
 const startDataInterval = (mode: 'home' | 'bootstrap' | 'outbounds' | 'full') => {
-  if (pollMode === mode && (mode === 'outbounds' || intervalId)) return
+  if (pollMode === mode && intervalId) return
   const previous = pollMode
   stopDataInterval()
   // Leaving a partial route must leave unmigrated pages with a complete
   // global store; they must never see a stale partial snapshot.
   if (mode === 'full' && previous !== 'none') Data().lastLoad = 0
   pollMode = mode
-  // The outbounds view polls its own bounded server page and page-id online
-  // query; the router adds no full api/load or api/onlines poll.
-  if (mode === 'outbounds') return
   if (isDocumentHidden()) {
     pollPausedForHidden = true
     return
@@ -155,7 +150,7 @@ const startDataInterval = (mode: 'home' | 'bootstrap' | 'outbounds' | 'full') =>
 }
 
 const onRouterVisibilityChange = () => {
-  if (pollMode === 'none' || pollMode === 'outbounds') return
+  if (pollMode === 'none') return
   if (isDocumentHidden()) {
     if (pollPausedForHidden) return
     pollPausedForHidden = true
@@ -177,6 +172,11 @@ if (typeof document !== 'undefined') {
 router.beforeEach((to) => {
   // The session cookie is HttpOnly, so this is a flag the panel keeps itself.
   const authenticated = isAuthenticated()
+
+  if (to.matched.length === 0) {
+    stopDataInterval()
+    return authenticated ? undefined : '/login'
+  }
 
   // If the route requires authentication and the user is not authenticated, redirect to /login
   if (to.meta.requiresAuth && !authenticated) {
