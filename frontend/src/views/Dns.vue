@@ -21,6 +21,20 @@
     @close="closeDnsRuleModal"
     @save="saveDnsRuleModal"
   />
+  <a-alert
+    v-if="errorMessage"
+    type="error"
+    show-icon
+    :message="errorMessage"
+    style="margin-bottom: 12px;"
+  />
+  <a-alert
+    v-if="saveNotice"
+    :type="applyAlertType"
+    show-icon
+    :message="saveNotice"
+    style="margin-bottom: 12px;"
+  />
   <a-row
     :gutter="[12, 12]"
     justify="center"
@@ -377,31 +391,61 @@
 <script lang="ts" setup>
 import Data from '@/store/modules/data'
 import { computed, ref, onBeforeMount } from 'vue'
+import { push } from 'notivue'
+import { i18n } from '@/locales'
 import DnsVue from '@/layouts/modals/Dns.vue'
 import DnsRuleVue from '@/layouts/modals/DnsRule.vue'
-import { Config } from '@/types/config'
 import { actionDnsRuleKeys, Dns, dnsRule, DnsServer } from '@/types/dns'
 import { FindDiff } from '@/plugins/utils'
+import {
+  cloneConfigSectionValue,
+  configSectionApplyAlertType,
+  configSectionApplyNotice,
+  getConfigSection,
+  saveConfigSection,
+  type ConfigSectionApply,
+} from '@/clients/configSections'
 
-const oldConfig = ref(<Partial<Config>>{})
+const emptyDns = (): Dns => ({ servers: [], rules: [] })
+const normalizeDns = (value: unknown): Dns => {
+  const base = cloneConfigSectionValue(value, emptyDns())
+  if (!Array.isArray(base.servers)) base.servers = []
+  if (!Array.isArray(base.rules)) base.rules = []
+  return base
+}
+
+// The draft and its saved baseline belong to this page only. Poll-driven
+// Data().config replacements therefore never overwrite unsaved form inputs.
+const dnsDraft = ref<Dns>(emptyDns())
+const savedDns = ref<Dns>(emptyDns())
+const dnsVersion = ref('')
 const loading = ref(false)
+const errorMessage = ref('')
+const saveNotice = ref('')
+const applyResult = ref<ConfigSectionApply | undefined>(undefined)
+const applyAlertType = computed(() => configSectionApplyAlertType(applyResult.value))
 
-const appConfig = computed((): Config => {
-  return <Config> Data().config
-})
-
-onBeforeMount( async () => {
-  // fix old configs
-  if (!appConfig.value.dns) appConfig.value.dns = { servers: [], rules: [] }
-  if (!appConfig.value.dns.servers) appConfig.value.dns.servers = []
-  if (!appConfig.value.dns.rules) appConfig.value.dns.rules = []
-
+const loadDnsSection = async () => {
   loading.value = true
-  while (Data().lastLoad == 0) {
-    await new Promise(resolve => setTimeout(resolve, 100))
+  errorMessage.value = ''
+  try {
+    const msg = await getConfigSection<unknown>('dns')
+    if (!msg.success || !msg.obj) {
+      errorMessage.value = msg.msg || i18n.global.t('rebind.errors.precheckFailed')
+      push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
+      return
+    }
+    const loaded = normalizeDns(msg.obj.value)
+    dnsDraft.value = cloneConfigSectionValue(loaded, emptyDns())
+    savedDns.value = cloneConfigSectionValue(loaded, emptyDns())
+    dnsVersion.value = msg.obj.version
+  } finally {
+    loading.value = false
   }
-  oldConfig.value = JSON.parse(JSON.stringify(Data().config))
-  loading.value = false
+}
+
+onBeforeMount(() => {
+  void loadDnsSection()
 })
 
 const tsTags = computed((): string[] => {
@@ -417,16 +461,32 @@ const clients = computed((): string[] => {
 })
 
 const stateChange = computed(() => {
-  return FindDiff.deepCompare(appConfig.value.dns,oldConfig.value.dns)
+  return FindDiff.deepCompare(dnsDraft.value, savedDns.value)
 })
 
 const saveConfig = async () => {
+  if (loading.value) return
   loading.value = true
-  const success = await Data().save("config", "set", appConfig.value)
-  if (success) {
-    oldConfig.value = JSON.parse(JSON.stringify(Data().config))
+  errorMessage.value = ''
+  saveNotice.value = ''
+  applyResult.value = undefined
+  try {
+    const msg = await saveConfigSection('dns', cloneConfigSectionValue(dnsDraft.value, emptyDns()), dnsVersion.value)
+    if (!msg.success || !msg.obj) {
+      errorMessage.value = msg.msg || i18n.global.t('failed')
+      push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
+      return
+    }
+    const saved = normalizeDns(msg.obj.value)
+    dnsDraft.value = cloneConfigSectionValue(saved, emptyDns())
+    savedDns.value = cloneConfigSectionValue(saved, emptyDns())
+    dnsVersion.value = msg.obj.version
+    applyResult.value = msg.obj.apply
+    saveNotice.value = configSectionApplyNotice(msg.obj.apply, (key: string) => i18n.global.t(key))
+    push.success({ title: i18n.global.t('success'), message: saveNotice.value })
+  } finally {
+    loading.value = false
   }
-  loading.value = false
 }
 
 const inboundTags = computed((): string[] => {
@@ -434,7 +494,7 @@ const inboundTags = computed((): string[] => {
 })
 
 const dns = computed((): Dns => {
-  return appConfig.value.dns
+  return dnsDraft.value
 })
 
 const dnsServerTags = computed((): string[] => {
@@ -452,7 +512,7 @@ const dnsRules = computed((): dnsRule[] => {
 })
 
 const ruleSets = computed((): string[] => {
-  return appConfig.value?.route?.rule_set?.map(r => r.tag) ?? []
+  return Data().config?.route?.rule_set?.map(r => r.tag) ?? []
 })
 
 let delDnsOverlay = ref(new Array<boolean>)

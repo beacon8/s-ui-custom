@@ -146,6 +146,20 @@
       </a-button>
     </div>
   </div>
+  <a-alert
+    v-if="errorMessage"
+    type="error"
+    show-icon
+    :message="errorMessage"
+    style="margin-bottom: 12px;"
+  />
+  <a-alert
+    v-if="saveNotice"
+    :type="applyAlertType"
+    show-icon
+    :message="saveNotice"
+    style="margin-bottom: 12px;"
+  />
 
   <div
     v-if="settingsOpen"
@@ -483,6 +497,7 @@
 <script lang="ts" setup>
 import Data from '@/store/modules/data'
 import { httpClientTags } from '@/plugins/httpClient'
+import { push } from 'notivue'
 import { computed, reactive, ref, watch, onBeforeMount, onMounted, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import RuleVue from '@/layouts/modals/Rule.vue'
@@ -491,11 +506,18 @@ import RulesetImport from '@/layouts/modals/RulesetImport.vue'
 import { useListLoading } from '@/composables/useListLoading'
 import RulesetPreset from '@/layouts/modals/RulesetPreset.vue'
 import RuleImport from '@/layouts/modals/RuleImport.vue'
-import { Config } from '@/types/config'
-import { actionKeys, logicalRule, rule, ruleset } from '@/types/rules'
+import { logicalRule, rule, ruleset } from '@/types/rules'
 import { FindDiff } from '@/plugins/utils'
 import { summarizeRule } from '@/utils/ruleSummary'
 import { i18n } from '@/locales'
+import {
+  cloneConfigSectionValue,
+  configSectionApplyAlertType,
+  configSectionApplyNotice,
+  getConfigSection,
+  saveConfigSection,
+  type ConfigSectionApply,
+} from '@/clients/configSections'
 
 // A routing rule as this page moves it around. The rule modal fills in a whole
 // one, but an imported or preset rule carries only the keys it sets, and a
@@ -525,45 +547,89 @@ interface ImportedRouteBlock {
   final?: string
 }
 
-const oldConfig = ref({})
+const emptyRoute = (): RouteBlock => ({ rules: [], rule_set: [] })
+const normalizeRoute = (value: unknown): RouteBlock => {
+  const base = cloneConfigSectionValue<RouteBlock>(value, emptyRoute())
+  if (!Array.isArray(base.rules)) base.rules = []
+  if (!Array.isArray(base.rule_set)) base.rule_set = []
+  return base
+}
+
+// Local route draft/saved baseline: Data().loadData polling can replace the
+// store's config without clobbering unsaved rules edits.
+const routeDraft = ref<RouteBlock>(emptyRoute())
+const savedRoute = ref<RouteBlock>(emptyRoute())
+const routeVersion = ref('')
 const loading = ref(false)
+const errorMessage = ref('')
+const saveNotice = ref('')
+const applyResult = ref<ConfigSectionApply | undefined>(undefined)
+const applyAlertType = computed(() => configSectionApplyAlertType(applyResult.value))
 const actionMenu = ref(false)
 const activeTab = ref<'rules' | 'rulesets'>('rules')
 const settingsOpen = ref(false)
-const appConfig = computed((): Config => {
-  return <Config> Data().config
+
+const loadRouteSection = async () => {
+  loading.value = true
+  errorMessage.value = ''
+  try {
+    const msg = await getConfigSection<unknown>('route')
+    if (!msg.success || !msg.obj) {
+      errorMessage.value = msg.msg || i18n.global.t('failed')
+      push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
+      return
+    }
+    const loaded = normalizeRoute(msg.obj.value)
+    routeDraft.value = cloneConfigSectionValue(loaded, emptyRoute())
+    savedRoute.value = cloneConfigSectionValue(loaded, emptyRoute())
+    routeVersion.value = msg.obj.version
+  } finally {
+    loading.value = false
+  }
+}
+
+onBeforeMount(() => {
+  void loadRouteSection()
 })
 
-onBeforeMount(async () => {
-  loading.value = true
-  while (Data().lastLoad == 0) {
-    await new Promise(resolve => setTimeout(resolve, 100))
-  }
-  oldConfig.value = JSON.parse(JSON.stringify(Data().config))
-  loading.value = false
-})
+const route = computed((): RouteBlock => routeDraft.value)
 
 const routeMark = computed({
   get() { return route.value.default_mark ?? 0 },
   set(v: number | null) {
     if (v && v > 0) route.value.default_mark = v
-    else delete appConfig.value.route.default_mark
+    else delete route.value.default_mark
   }
 })
 
-const stateChange = computed(() => FindDiff.deepCompare(appConfig.value, oldConfig.value))
+const stateChange = computed(() => FindDiff.deepCompare(routeDraft.value, savedRoute.value))
 
 const saveConfig = async () => {
+  if (loading.value) return
   loading.value = true
-  const success = await Data().save("config", "set", appConfig.value)
-  if (success) {
-    oldConfig.value = JSON.parse(JSON.stringify(Data().config))
+  errorMessage.value = ''
+  saveNotice.value = ''
+  applyResult.value = undefined
+  try {
+    const msg = await saveConfigSection('route', cloneConfigSectionValue(routeDraft.value, emptyRoute()), routeVersion.value)
+    if (!msg.success || !msg.obj) {
+      errorMessage.value = msg.msg || i18n.global.t('failed')
+      push.error({ title: i18n.global.t('failed'), message: errorMessage.value })
+      return
+    }
+    const saved = normalizeRoute(msg.obj.value)
+    routeDraft.value = cloneConfigSectionValue(saved, emptyRoute())
+    savedRoute.value = cloneConfigSectionValue(saved, emptyRoute())
+    routeVersion.value = msg.obj.version
+    applyResult.value = msg.obj.apply
+    saveNotice.value = configSectionApplyNotice(msg.obj.apply, (key: string) => i18n.global.t(key))
+    push.success({ title: i18n.global.t('success'), message: saveNotice.value })
+  } finally {
     loading.value = false
   }
 }
 
 const clients = computed((): string[] => Data().clients.map(c => c.name))
-const route = computed((): RouteBlock => (appConfig.value.route as unknown as RouteBlock) ?? {})
 
 const rules = computed((): RuleEntry[] => {
   const data = route.value
@@ -685,7 +751,7 @@ const rulesetTags = computed((): string[] => rulesets.value.map(rs => rs.tag))
 const httpClients = computed((): string[] => httpClientTags())
 
 const dnsTags = computed((): string[] =>
-  (appConfig.value.dns?.servers ?? []).map(s => s.tag).filter((t: string) => t?.length > 0))
+  (Data().config?.dns?.servers ?? []).map(s => s.tag).filter((t: string) => t?.length > 0))
 
 const outboundTags = computed((): string[] => [
   ...(Data().outbounds?.map(o => o.tag) ?? []),

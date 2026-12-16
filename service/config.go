@@ -506,6 +506,15 @@ func (s *ConfigService) CheckOutbound(tag string, link string) core.CheckOutboun
 }
 
 func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string) ([]string, error) {
+	return s.saveInternal(obj, act, data, initUsers, loginUser, hostname, nil, nil)
+}
+
+// saveInternal is the shared ConfigService transaction entry. Section saves
+// pass a non-nil sectionWrite so the config case checks that section's baseline
+// and merges only that block inside the same exclusive lock/transaction; applyOut
+// optionally receives the committed core-apply state for callers that surface
+// saved-versus-applied separately.
+func (s *ConfigService) saveInternal(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string, sectionWrite *configSectionWrite, applyOut *ConfigSectionApply) ([]string, error) {
 	var err error
 	var objs []string = []string{obj}
 	var restartForClients bool
@@ -605,9 +614,21 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		if err = lockRouteConfigExclusiveTx(tx); err != nil {
 			return nil, err
 		}
-		stripped, stripErr := stripManagedRouteRules(tx, data)
+		configData := data
+		if sectionWrite != nil {
+			configData, err = mergeConfigSectionTx(tx, sectionWrite)
+			if err != nil {
+				return nil, err
+			}
+		}
+		stripped, stripErr := stripManagedRouteRules(tx, configData)
 		if stripErr != nil {
 			return nil, stripErr
+		}
+		if sectionWrite != nil {
+			if err = sectionWrite.recordStoredConfig(stripped); err != nil {
+				return nil, err
+			}
 		}
 		if err = validateBindingsAgainstManualRules(tx, stripped); err != nil {
 			return nil, err
@@ -724,13 +745,24 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		}
 	}
 
+	auditData := data
+	if sectionWrite != nil {
+		var auditErr error
+		auditData, auditErr = json.Marshal(struct {
+			Section string          `json:"section"`
+			Value   json.RawMessage `json:"value"`
+		}{Section: sectionWrite.Section, Value: data})
+		if auditErr != nil {
+			return nil, auditErr
+		}
+	}
 	dt := time.Now().Unix()
 	err = tx.Create(&model.Changes{
 		DateTime: dt,
 		Actor:    loginUser,
 		Key:      obj,
 		Action:   act,
-		Obj:      sanitizeAuditData(data),
+		Obj:      sanitizeAuditData(auditData),
 	}).Error
 	if err != nil {
 		return nil, err
@@ -769,6 +801,13 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	if corePtr != nil && !corePtr.IsRunning() {
 		if startErr := s.StartCore(); startErr != nil {
 			logger.Warning("unable to start core after save: ", startErr)
+		}
+	}
+	if applyOut != nil {
+		finalResult := CoreApplyResultOf(handle.Version)
+		applyOut.State = clientApplyStateFromResult(finalResult, handle.Version)
+		if handle.Version > 0 {
+			applyOut.Version = strconv.FormatUint(handle.Version, 10)
 		}
 	}
 	return objs, nil
