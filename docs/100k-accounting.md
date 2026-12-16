@@ -1142,3 +1142,47 @@ func (a *TrafficAccounting) RunTrafficFinalSettlement(ctx context.Context, track
 - 本单只优化历史图表读路径：不改计费写入/旧 `SaveStats`/结算/清理/保留设置/迁移/模型/其他模块/旧测试；旧 `stats` 表和现有历史数据保持；未运行整包或旧 `TestServiceQueriesOnBothBackends`（仅有针对性地一次运行本单新增测试），旧测试文件未改。
 - `GetStats` 合法旧输入（正/零 limit、自定义 start/end、endpoint、窄窗/不可整除、空集、缺桶、大整数、重跑）保持元数据与值；负 limit 等非图表常规输入仍沿用旧窗口/空结果语义（溢出除外）；settings 读取失败从“忽略后按 1 秒”改为明确报错（满足不吞错/拒绝非法设置）。API 层对查询字符串的旧解析（如非法 limit 回退 100、start/end 忽略 parse error）未在允许写区内改动。
 - 未测试：NULL direction/traffic 明确非法行用例虽有 SQL 检测与拒绝但未单独构造测试；极端超大时间窗/大量匹配行下真实查询超时；SQLite 锁竞争与 PG 故障切换；分页/多消费者；前端真实浏览器渲染；未改索引/schema所以未承诺 O(桶) 数据库扫描；PG17 私有集群已停止，日志位于 ignored `tmp/07b-logs`。
+
+## 26. 07B 边界补强：SQLite 动态类型守卫、错误分类收敛与 32 位边界
+
+### 26.1 起点与原红
+
+- 起点：`c5e36cb04dd2b6c1886957d1b443647f2f0771cc`（干净工作树，分支 `beacon8/sui100k-accounting`），无合并/其他 SHA。沿用 07B 独占写区：仅改 `service/stats.go`（GetStats 紧邻 SQL/错误 helpers）、`service/stats_window_test.go`、本文件；未改 schema/索引/清理/保留设置/其他模块/旧测试/依赖。原 07B 测量日志 `tmp/07b-logs/red-measure.log`、`final-green.log` 保留未覆盖。
+- 私有双库环境：`umask 077`；临时 SQLite；私有 PG17 17.10 UTF8/C（ignored `tmp/07b-pg17`）仅 Unix socket、`listen_addresses=''` 禁 TCP、默认 `fsync=on` 等持久性全开，测试后 `pg_ctl stop`；无现场/2095/真实凭据/公网/面板/其他树/新智能体/main/版本/推送发布。
+- 原生 SQL 注入与回读（修复前 `tmp/07b-logs/red-anomaly.log`、`red-anomaly-full.log`；后者中 out-of-range 夹具曾误把 NULL direction 放在范围内，修正为范围外后最终绿，原日志保留说明）：
+  - SQLite 合法布局回读：GORM 插入与原生整数插入均为 `date_time/direction/traffic typeof=integer`（direction 0/1），旧规范合法值被兼容。
+  - REAL `date_time`（400 条范围匹配、窗口仅 1 桶）：旧 SQL `(date_time-?)/?` 产生 400 个浮点分组，stats 查询向 GORM/应用返回 `rows_returned=400` > `numBuckets=1`，随后靠类型扫描偶发报错；原红明确命中 `matched=400 rows_returned=400 num_buckets=1`，事后 len 检查无法保证数据库返回有界。
+  - 异常 direction `2`：旧查询静默成功 `stats:map[0:[7 5]]`（把 abnormal 7 计入上行）；异常 direction 文本 `"not-a-bool"`：旧查询静默成功 `map[0:[0 12]]`（把 abnormal 7 计入下行）。两者均无错误、类型违规被静默计入。
+  - 非法 traffic 文本/REAL：旧查询进入 SQLite SUM 浮点/文本失败路径，但仅凭 GORM 扫描偶发报错（不是 SQLite 类型守卫的 `errStatsInvalidAggregation`），无法防止变浮点累加/错误归类。
+  - NULL direction/traffic：SQLite/PostgreSQL 旧查询已有 `invalid_rows` 检测，均返回 `errStatsInvalidAggregation`、`rows_returned=1`、总查询 2；本轮保留并纳入双库回归。
+  - 错误分类原红：`statsWindowAggregateError(errors.New("server text mentions integer overflow and out of range"))` 旧实现按英文子串误报 `traffic stats aggregate overflow`；SQLite 原生 SUM 溢出同样被文本猜测误报为 aggregate overflow。
+  - 对 386 的 `maxInt*3600`：原测试无条件把真实 int 位宽最大值当溢出，386 下该乘积在 int64 内合法；改为按 `strconv.IntSize`/int64 上限断言并另加确定的 int64 算术溢出检查，保留 64 位原溢出断言。
+
+### 26.2 生产改动（仅 `service/stats.go`）
+
+- SQLite 局部类型守卫 + 有界异常桶（仅 SQLite SQL 方言，PG 保持强类型 + NULL 检测；WHERE 过滤与索引条件不变）：内层计算
+  - `bucket`：`WHEN typeof(date_time) <> 'integer' THEN 0`，否则保持原整数 `CASE WHEN date_time - ? >= ? THEN ? ELSE (date_time - ?) / ? END`，异常时间不再产生浮点 GROUP BY / 无界组。
+  - `invalid_flag`：`typeof(date_time) <> 'integer' OR typeof(direction) <> 'integer' OR direction NOT IN (0,1) OR typeof(traffic) <> 'integer'` 为 1；兼容 SQLite GORM bool 与旧规范整数 0/1 布局；REAL/TEXT/BLOB/NULL 等一律标记异常。
+  - 外层仅对 `invalid_flag=0` 且 direction 合法 0/1 的规范行求上行/下行 `SUM(...)`（不把异常行以文本/REAL 计入任何方向或触发浮点 SUM），并计算 `invalid_rows`；异常匹配行都归入有界桶（仅 0..numBuckets-1），查询始终返回 ≤numBuckets 行；应用发现 `invalid_rows != 0` 直接返回 `errStatsInvalidAggregation`（不返回部分结果、不丢弃异常行、不静默计数）。
+  - PostgreSQL SQL 保持 typed bigint/boolean 的同一桶 `CASE`，`invalid_flag = direction IS NULL OR traffic IS NULL`，条件 SUM 排除异常行并统计 invalid；NULL width 行/方向返回错误，不静默计入。范围外异常行由 WHERE 过滤，不参与 invalid/统计，不污染当前窗口（SQLite 用例实测只返回范围内合法行）。
+- 错误分类去掉英文子串猜测：仅当 `errors.As(*strconv.NumError)` 的 `ErrRange`/`ErrSyntax` 或 `errors.Is(strconv.ErrRange/ErrSyntax)` 命中时分别分类 `traffic stats aggregate overflow` / `invalid traffic stats aggregate result`；`errors.Is(err, errStatsAggregateType)`（扫描器类型哨兵）归类 invalid result；其余数据库/未类型化错误一律固定安全文案 `traffic stats query failed`，保留 cause 经 `Unwrap` 但不输出 SQL/DSN。SQLite 原生 SUM 溢出无类型错误保守归 `traffic stats query failed`（不伪报溢出），PostgreSQL numeric 扫描越界可 `errors.Is(ErrRange)` 精确归类 overflow。设置读取失败仍固定安全 `unable to read traffic stats bucket setting` 并保留 cause。溢出/SQL/设置均返回非 nil、result=nil。
+- 简化：改用 GORM Raw 原生 `resource IN ?` 传 `[]string`（移除手拼 `?` 占位 helper），SQLite/PG 真 SQL 与 EXPLAIN 已确认展开为 `IN (?)`/`IN (?,?)` 并继续命中现有索引；删除冗余 `db==nil` 假错误包装、`statsWindowAggregateError` nil 判断及未用 int32 扫描分支；返回结构、`numBuckets`/`bucketSpan`、精确 int64 与合法值语义保持不变。未新增依赖/索引/schema/清理。
+
+### 26.3 测试与验证（最终一次性定向命令）
+
+- 新增/调整 `service/stats_window_test.go`：
+  - `TestStatsWindowAbnormalRowsDualBackend`（sqlite/postgres 子项）：合法 GORM/raw 整数 layout typeof 回读；NULL direction/traffic 双库拒绝（errStatsInvalidAggregation，stats 行 ≤1、总查询 ≤2）；SQLite REAL date_time 400 行/1 桶 → 守卫返回 1 行并报 invalid（红时 400 行）；direction 2/text 与 traffic text/REAL → `errStatsInvalidAggregation`、行数 ≤1、总查询 ≤2（不再静默计入或依赖浮点扫描偶发错）；范围外 REAL/异常方向/非法 traffic/NULL/文本时间不污染窗口，仅合法行 `[9,0]`。
+  - `TestStatsWindowAggregateErrorClassification`：ErrRange/ErrSyntax 精确分类并保留 cause；含 "overflow/out of range" 文本的无类型错误固定 `traffic stats query failed`，不伪报。
+  - `TestStatsWindowOverflowRejectedDualBackend`：按真实 int 位宽判断 `maxInt*3600`（64 位保留溢出断言；32 位合法不误报并解码有效结果）；另直接断言 checkedMul/checkedSub 的确定 int64 溢出（MaxInt64/3600+1 × 3600、MinInt64×-1、MinInt64-1、MaxInt64-(-1)）；SQLite SUM 溢出固定安全 query failed，PostgreSQL 精确 overflow 并 errors.Is ErrRange。
+  - 原有合法双库逐桶/总量/JSON 对照、大整数、default/limit0、row-bound 5000 行测量与 EXPLAIN 保留；`statsWindowExplainPlan` 随 `resource IN ?` 更新。
+- 最终唯一正式命令（`umask 077`，私有 PG17 Unix socket 环境）：
+  `go test -race -count=1 -v ./service -run '^(TestStatsWindow|TestServiceQueriesOnBothBackends$)' -timeout 180s` → 7 个顶层测试及全部 sqlite/postgres 子项 PASS（含补跑既有 `TestServiceQueriesOnBothBackends` 双库夹具），`ok github.com/alireza0/s-ui/service 2.962s`，无 DATA RACE（`tmp/07b-logs/final-p2.log`；另有首次编译失败日志 `final-p2-compile-fail.log` 保留）。
+- 最终实测（同一 5000 行/360 桶数据集；5000 旧测量 `red-measure.log` 保留）：SQLite `stats_rows_returned=360 stats_queries=1 total_queries=2 output_json_bytes=6719 alloc_bytes=847760 duration_ms=5.608`；PostgreSQL `stats_rows_returned=360 stats_queries=1 total_queries=2 output_json_bytes=6719 alloc_bytes=1416552 duration_ms=5.151`；窄窗各 `rows=1 num_buckets=1 stats=1 total=2`；totals 仍 `149997000/82715500`。EXPLAIN 仍显示 SQLite `SEARCH stats USING INDEX idx_stats_bucket (...) | USE TEMP B-TREE FOR GROUP BY`，PostgreSQL `Index Scan using idx_stats_bucket on stats` + `Sort` + `GroupAggregate`（`IN ?` 展开后 SQL/真实计划确认，未改索引）。
+- `go build ./...` rc=0（仅既有 macOS ld warning）、`git diff --check` rc=0（`final-p2-build.log`、`final-p2-diff-check.log`）；私有 PG17 集群已停止（`pg-stop-p2.log`）。
+
+### 26.4 边界与未覆盖
+
+- 守卫只在 SELECT 表达式/异常计数层增加 SQLite 类型检查，不改变 WHERE 范围条件，故仍使用既有 `(resource,tag,date_time,direction)` 索引范围扫描；数据库仍需读取匹配明细并在 DB 内分组（扫描成本随匹配行数），有界的是应用接收 ≤numBuckets 行与避免异常时间无界浮点分组；未改 schema/索引/清理/保留策略。
+- SQLite 异常类型行在范围内被整体拒绝（返回 errStatsInvalidAggregation），不会返回部分合法行；范围外异常行不影响当前窗口。SQLite 中终值为 REAL 的布尔/整数字段（如 `direction=1.0`、`traffic=1.0`）按非法拒绝（合法 GORM/旧规范布局为 integer，已核对）；PG 强类型只构造 NULL 异常；BLOB 非法 traffic 未单独构造（typeof 守卫按非 integer 拒绝）。
+- SQLite 原生 SUM 溢出是不带类型码的错误，按固定安全 `traffic stats query failed` 拒绝，不宣称其具体是溢出；只有 typed ErrRange/ErrSyntax 才分类。错误文案不含 SQL/DSN，但 Rows/Plan 仅测试日志记录表/索引/谓词计划，不是生产输出。
+- 未实际在 386 VM 运行（禁 VM/下载工具）；按 `strconv.IntSize` 编写 32 位合法分支并保留 64 位断言，确定 int64 溢出由直接 helper 测试覆盖；未跑整包、其他模块、5/10 万矩阵或旧双库以外测试；旧 `TestServiceQueriesOnBothBackends` 已补跑且未改。
