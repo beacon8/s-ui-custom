@@ -371,3 +371,80 @@ SUI_TRAFFIC_SCALE_N=100000 go test ./service -run '^TestTrafficAccountingScaleSy
 - 原始红绿日志：`tmp/06b-logs/round3-01-reset-pending-red.log`、`round3-01-reset-pending-green.log`、`round3-02-quarantine-order-red.log`、`round3-02-quarantine-order-green.log`；全量本轮服务检查 `round3-02-all-check.log`；最终双库定向/整包/`-race`/bundle 构建日志见 `round3-final-*.log`。
 - 定向 `-race`、双库 SQLite+私有 PG17 Unix socket、真实 VLESS 回环与独立子进程重开、既有 `TestIntegrationV306ALegacySaveStatsIndependentTracker` 均要求通过；`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` 要求通过（见最终日志）。
 - 未测/边界：本轮未重复 50k/100k 大矩阵与持续多周期 P99（仍按 §11.6 门控命令/历史复核记录，不代表生产采集）；真实断电内核行为由确定性故障 hook/子进程/重开覆盖；非 Unix 文件锁/文件身份仍非发行平台未适配；生产接线仍按 §9 待集成，未启用。
+
+
+---
+
+## 13. 第四轮：合入 data schema、非普通 spool 文件收尾与 06B 首轮全计数链容量试跑
+
+### 13.1 合并 data 与提交边界
+
+- 起点：`ec80c187dd60b1b725648789ee2310392553835b`（干净）。
+- 仅按授权执行 `git merge --no-ff --no-edit 5bf5912c38859410f0da162c86b5ee95cb79ae29`，合并提交 `60d2bb96b1748cdc0d3dd8d064c23165a110b3a5`，双亲 `ec80c187dd60b1b725648789ee2310392553835b` + `5bf5912c38859410f0da162c86b5ee95cb79ae29`；`git merge-base --all` 唯一为 `43cdc6d2b1add83d46edb1b42935d180a9ca75ae`。
+- 核对：合并带入对方自 `43cdc6d` 独有 23 个文件（V5.1 确认绑定、`traffic_checkpoints` 注册为 `s-ui-21` 21 表、权威布局标记修复及对应测试/文档），合并后这些文件与 `5bf5912` 的 blob 逐一一致；我方自 `43cdc6d` 独有的 17 个文件在 merge 后相对我方父提交零改动；未合其他 SHA。
+- 生产 schema 现由 `database.InitDB` 建立 21 张表（含 `traffic_checkpoints`）；本线 `setupTrafficAccountingDB` 已移除重复 `AutoMigrate(&model.TrafficCheckpoint{})`，改为显式断言生产建表存在且表计数=21（SQLite/PG）。独立的 `database/traffic_checkpoint_test.go` 单表 AutoMigrate 约束测试保持原样未改。新容量/恢复小样均只复用生产 `database.InitDB`。
+
+### 13.2 项 1：非普通 spool 文件不阻塞、不当作空队列（提交 `9cf7862a900d5f7b46bcd15e306be9e3bfd06023`）
+
+- `traffic_accounting_fs_unix.go`：共用打开助手 `trafficOpenNoFollow` 增加 `O_NONBLOCK`（Unix），因此 `readEntryFile` / `readInstallation` / `loadLedger` / lock 等对无写端 FIFO 不再卡在 open；打开后 `f.Stat` 立即按非普通文件拒绝；不 chmod、不跟随 symlink。`readInstallation`/`loadLedger`/`readEntryFile` 已知大小读取改为 `io.ReadFull`。
+- `loadEntriesWithLedger` 对所有带 `*.entry.json` 后缀的目录项（包括目录/链接）都进入条目校验，不再用 `item.IsDir()` 跳过；`checkQueueCapacity` 同样按实际后缀 Lstat 并拒绝目录/symlink/非普通项，防止把坏类型视为空队列让 reset/ACK 越过；证据原样保留。
+- 红绿证据：`tmp/06b-logs/round4-01-nonregular-red.log`（旧实现 installation/ledger/pending FIFO 子进程均 4s 超时被有界杀死，同后缀目录 reset 被放行、ACK 越过）、`round4-01-nonregular-green.log`（FIFO 入口不挂、返回错误且 FIFO 原权限 0600/类型不变、无 quarantine 移动；同后缀目录双库 reset/verified ACK 均拒绝且目录证据保留）。原始安全/重开隔离回归见 `round4-final-targeted-service.log`、`round4-final-full.log`。
+
+### 13.3 项 2：显式门控全计数链容量试跑（提交 `18ee27b09c2fe6d20bf2e239b94c493990d689d1`）
+
+- 新增 `service/traffic_accounting_capacity_test.go`，原 `TestTrafficAccountingScaleSyntheticGated` 保留未改。门控变量：
+  - `SUI_TRAFFIC_CAPACITY_N` ∈ `{1000,50000,100000}`（未设时 SKIP，最大 100000 硬上限）；
+  - `SUI_TRAFFIC_CAPACITY_BACKEND` ∈ `sqlite|postgres|空`（空=依次跑两库）；
+  - `SUI_TRAFFIC_CAPACITY_ACTIVE_CYCLES` ∈ `3..5`（默认 3；总轮数=1 次预热+active 轮活跃完整周期）；
+  - `SUI_TRAFFIC_CAPACITY_MAX_CYCLE_MS` 默认 120000（安全上限 ≤300000），任一轮超界即诊断并停止，不跑下一轮。
+- 真实计数入口：`core.NewSessionTracker()` + `identity.WithPrincipal(ClientID=1..N, Name=cap-%06d)` + `RoutedConnection(ctx, capacityMemConn, metadata{RouteOutbound=cap-out-%06d, Inbound=cap-in}, nil, nil)`；`capacityMemConn` 为纯内存 `net.Conn` 替身，无 socket/网络、无每用户 goroutine、不直接捏 `TrafficBatch`、不改 core；N 个稳定 ID/N 个独立出站 tag，每周期所有用户上下行非零且金额按 `(ID,cycle)` 变化；历史 `EnableTraffic=true`、真实采样时刻、`BucketSeconds=60` 实际桶对齐。每周期完整走生产 `Sample`（tracker Read+周期 SQL+序列化+fsync 落盘）→ 真实本地 spool → `Settle`（事务内用量集合 SQL+历史 upsert+checkpoint+删 spool+ACK）→ SQLite/PG 生产 21 表；预热 1 轮 + 活跃 3 轮；活跃第 1 轮确定性注入 `trafficAccountingAfterApplyHook` 事务内失败（回滚），故障前后全量分块流式逐客户核对摘要一致（账差 0），清除注入后重放恰好一次并拒绝重复 ACK。
+- 数据一致性/观测断言：每周期结果 `UnassignedClients=0`、`ChangedClients=N`、`Unassigned 字节 0`、`HistoryRows=4N+2`、`Chunks=ceil(N/150)`；tracker pending 在 Settle 前为同一 `(Instance,ID,payload)`、ACK 后清空且重复 `AckTrafficBatch` 返回 false；spool pending 深度峰值=1、健康/恢复后=0；每周期 batch ID 为 UnixNano 级（首 ID > 1<<60）且严格 +1 连续，checkpoint 仅 1 行且 `LastBatchID/LastDigest` 与批次一致；每次成功后按 keyset `LIMIT 1000` 流式核对全部客户端累计/基线 0/周期 0/当期/online_at/归属名（无逐用户 SQL），并查 `client_usage` 行数=N、全表孤儿=0；历史按 `GROUP BY resource,tag,direction` 流式核对入站/用户/出口每 tag 双向精确等于公式累计、distinct 入站 1/用户 N/出口 N、总流量=3×(up+down)，原始行数=每桶行数×实际桶数；`status` 中 `same_bucket_cycles/cross_bucket_cycles` 记录同桶冲突更新与跨桶插入，均实观测到。
+- 运行命令（四组分开顺序执行，未并发；临时 SQLite + 本树 PG17 私有 socket 禁 TCP、`LC_ALL=C LANG=C`、`umask 077`、`SUI_DB_ENV_FILE` 指向不存在路径；硬件 Apple M5 Pro darwin/arm64，Go 1.27.3，PostgreSQL 17.10）：
+
+```bash
+export LC_ALL=C LANG=C
+export SUI_DB_ENV_FILE="$PWD/tmp/absent.env"
+export SUI_TEST_PG_DSN="postgres://yuzai@localhost:55467/postgres?host=$PWD/tmp/pg17/sock&sslmode=disable"
+umask 077
+SUI_TRAFFIC_CAPACITY_N=1000 go test ./service -run '^TestTrafficAccountingCapacityGated$' -count=1 -timeout 180s -v
+SUI_TRAFFIC_CAPACITY_N=50000  SUI_TRAFFIC_CAPACITY_BACKEND=sqlite   go test ./service -run '^TestTrafficAccountingCapacityGated$' -count=1 -timeout 420s -v
+SUI_TRAFFIC_CAPACITY_N=50000  SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./service -run '^TestTrafficAccountingCapacityGated$' -count=1 -timeout 420s -v
+SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=sqlite   go test ./service -run '^TestTrafficAccountingCapacityGated$' -count=1 -timeout 480s -v
+SUI_TRAFFIC_CAPACITY_N=100000 SUI_TRAFFIC_CAPACITY_BACKEND=postgres go test ./service -run '^TestTrafficAccountingCapacityGated$' -count=1 -timeout 600s -v
+```
+
+- 五组均 PASS（每档两库各一次预热 + 3 个完整活跃周期；活跃第 1 轮含故障回滚+重放一次）。观察值（单次连续 4 轮峰值，3 个活跃周期不是可靠 P99；原始逐轮行见 `tmp/06b-logs/round4-capacity-{1k,50k-sqlite,50k-postgres,100k-sqlite,100k-postgres}.log`）：
+
+| 后端 | N | max Sample ms | max Settle ms | max 成功轮 ms | max 含故障轮 ms | 失败 Settle ms | max Sample SQL | max Settle SQL | 分块 | 每轮历史行 | 最大 entry 字节 | 32MiB 余量 | seed/inject/verify ms | WAL 增量 | DB 增量 | RSS raw 后 | CPU user/sys s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SQLite | 1,000 | 18.86 | 43.64 | 54.51 | 78.56 | 24.05 | 9 | 32 | 7 | 4,002 | 110,689 | 33,443,743 | 7.1 / 6.7 / 13.8 | 1,009,400 | 1,009,400 | 55,820,288 | 0.183 / 0.030 |
+| PG17 | 1,000 | 19.55 | 66.79 | 80.10 | 92.65 | 17.35 | 11 | 34 | 7 | 4,002 | 110,586 | 33,443,846 | 32.7 / 5.0 / 11.6 | 10,166,272 | 2,564,096 | 60,407,808 | 0.187 / 0.035 |
+| SQLite | 50,000 | 145.11 | 1,095.42 | 1,221.83 | 1,911.78 | 689.95 | 131 | 1,209 | 334 | 200,002 | 5,678,693 | 27,875,739 | 303.6 / 267.7 / 614.3 | 66,669,840 | 66,800,912 | 257,982,464 | 8.232 / 0.411 |
+| PG17 | 50,000 | 149.52 | 2,582.51 | 2,722.96 | 3,374.87 | 651.90 | 133 | 1,211 | 334 | 200,002 | 5,678,591 | 27,875,841 | 1,281.4 / 266.4 / 1,466.2 | 471,002,192 | 120,332,288 | 273,498,112 | 8.414 / 0.556 |
+| SQLite | 100,000 | 275.39 | 2,121.31 | 2,380.09 | 3,763.00 | 1,382.91 | 256 | 2,408 | 667 | 400,002 | 11,378,697 | 22,175,735 | 598.6 / 563.7 / 1,068.7 | 95,052,520 | 95,249,128 | 457,424,896 | 17.248 / 0.669 |
+| PG17 | 100,000 | 293.01 | 4,980.56 | 5,266.49 | 6,618.98 | 1,352.49 | 258 | 2,410 | 667 | 400,002 | 11,378,594 | 22,175,838 | 2,325.9 / 545.4 / 4,814.8 | 926,991,456 | 286,810,112 | 460,750,848 | 18.592 / 0.980 |
+
+  说明：`max 成功轮 ms` = Sample + 成功 Settle；`max 含故障轮 ms` 额外含一次注入失败 Settle（回滚）。每成功轮显式事务 1 次 commit；失败轮额外 1 次显式 begin+rollback；Sample 无显式事务（只读/单语句）。逐轮 WAL/磁盘/RSS 记录见 summary 行（SQLite `wal_delta` 为实际 `-wal` 字节增长，PG 为 `pg_wal_lsn_diff` 区间增量，PG WAL 受共享集群其他活动影响仅作量级参考，`db_delta` 为 `pg_database_size` 精确增量）；`maxrss_raw` 为 Darwin `getrusage` 原始字节单位（进程含测试夹具，非纯 accounting RSS）。目标“每 10s 周期全链 ≤5s”：100k SQLite/PG 与 50k 两库成功轮均满足，但 100k PG 的最大成功轮采样 `5,266.49ms` 略高于 5s 目标（+266ms，仍远低于 10s 节拍与 120s 安全上限），记录为观察到的目标差距，未调上限、未关历史或放宽断言。
+- 历史总量/唯一数（最终流式核对；入站 1 个公共 tag、用户 N 个、出口 N 个）：
+
+| 后端 | N | 入站 up/down | 用户 up/down (distinct) | 出口 up/down (distinct) | 桶数/原始 stats 行 | 同桶更新/跨桶插入轮数 |
+|---|---:|---:|---:|---:|---:|---:|
+| SQLite | 1,000 | 665,980 / 1,075,144 | 同值 (1,000) | 同值 (1,000) | 1 / 4,002 | 3 / 1（两者均发生） |
+| PG17 | 1,000 | 665,980 / 1,075,144 | 同值 (1,000) | 同值 (1,000) | 1 / 4,002 | 3 / 1 |
+| SQLite | 50,000 | 33,495,320 / 53,897,444 | 同值 (50,000) | 同值 (50,000) | 2 / 400,004 | 2 / 2 |
+| PG17 | 50,000 | 33,495,320 / 53,897,444 | 同值 (50,000) | 同值 (50,000) | 1 / 200,002 | 3 / 1 |
+| SQLite | 100,000 | 66,998,740 / 107,796,184 | 同值 (100,000) | 同值 (100,000) | 1 / 400,002 | 3 / 1 |
+| PG17 | 100,000 | 66,998,740 / 107,796,184 | 同值 (100,000) | 同值 (100,000) | 2 / 800,004 | 2 / 2 |
+
+  （最终核对额外断言 `raw_rows == 4N+2 × buckets`、三个资源总量精确相等、`client_usage` 全表逐客户累计/基线0/当期/周期0/归属无误、`Unassigned=0`、孤儿=0、重复 ACK 拒绝、故障前后全量使用摘要一致；锁等待未测 `lock_wait=not_measured`，单消费者顺序运行无并发锁争用观测。）
+- 1k 双库小样日志：`tmp/06b-logs/round4-capacity-1k.log`；另 `round4-final-capacity-1k-race.log` 双库 `-race` 通过。
+
+### 13.4 真实确认恢复小样（`18ee27b`）
+
+- `TestTrafficAccountingRestoreBackupConfirmedRejectsStaleLedgerBothBackends` 双库 PASS（日志 `round4-final-backup-restore.log`）：生产 `InitDB` 21 表下，批1提交（usage 5/6、checkpoint 9501）→ 真实 `database.BuildBackup` 生成 `.suibak`（`schemaLayout=s-ui-21`）并用 `InspectBackup` 取得确认 manifest → 随后提交批2（12/14、ledger anchor 9502）→ 将批3（9/10）采样落入真实 spool → `database.RestoreBackupConfirmed` 恢复旧备份回到批1水位（DB usage 5/6、checkpoint 9501，ledger anchor 仍 9502）。此后 `Settle` 拒绝盲投批3（`ErrTrafficRestoredSnapshot`/目标不匹配隔离，批3证据进入 quarantine，DB 仍 5/6，checkpoint 仍 9501，spool pending 清空），`RunTrafficResetBoundary` 亦拒绝且不执行 reset 回调、不改水位。未改任何生产恢复入口，非删除 checkpoint 模拟。
+
+### 13.5 第四轮验证与未测
+
+- 红绿：`tmp/06b-logs/round4-01-nonregular-red.log`、`round4-01-nonregular-green.log`；容量原始日志 5 份 `round4-capacity-*.log`；恢复小样 `round4-final-backup-restore.log`。
+- 回归：`round4-final-targeted-service.log`、`round4-final-race.log`、`round4-final-capacity-1k-race.log`、`round4-final-full.log`（`go test ./service ./database -count=1` 双库 PASS）、`round4-final-build-vet.log`（`go build ./...`、`go vet ./...`、`git diff --check`、Linux amd64/386 `CGO_ENABLED=0 go build ./...` PASS）。
+- 未测/边界：容量测试为合成稳定标签/内存计数器替身 + 真实双库/本地 spool，不包含真实认证握手、真实协议路由、并发会话/公网 IP、独立公网出口或生产 cron；仅 1 次预热+3 个活跃周期，不是持续 4h/24h 或可靠 P99；总进程 RSS/CPU 含测试夹具且 Darwin raw 单位，非纯 accounting 子进程指标；锁等待未测；100k PG 最大成功轮 5.27s 略超 5s 目标；未触发 32 MiB 上限（最大 entry 11.38MB，余量 22.18MB）；未重复原手工批重放 50k/100k 矩阵及 Linux 系统服务/安装；生产写入接线仍留给后续 06B 集成，未启用。
