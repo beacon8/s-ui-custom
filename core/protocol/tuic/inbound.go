@@ -135,10 +135,9 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	if principal, loaded := auth.UserFromContext[identity.Principal](ctx); loaded {
 		ctx = identity.WithPrincipal(ctx, principal)
 		userName := principal.Name
-		if userName != "" {
+		if userName != "" || principal.ClientID != 0 {
 			metadata.User = userName
-			h.sessions.Bind(userName, source.String())
-			h.sessions.Track(source.String(), h.quic.Closer(source.String()))
+			h.sessions.TrackIdentity(principal, source.String(), h.quic.Closer(source.String()))
 			h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 		} else {
 			h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
@@ -168,10 +167,9 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	if principal, loaded := auth.UserFromContext[identity.Principal](ctx); loaded {
 		ctx = identity.WithPrincipal(ctx, principal)
 		userName := principal.Name
-		if userName != "" {
+		if userName != "" || principal.ClientID != 0 {
 			metadata.User = userName
-			h.sessions.Bind(userName, source.String())
-			h.sessions.Track(source.String(), h.quic.Closer(source.String()))
+			h.sessions.TrackIdentity(principal, source.String(), h.quic.Closer(source.String()))
 			h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
 		} else {
 			h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)

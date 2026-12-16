@@ -31,4 +31,17 @@ func (h *Inbound) KickUserSessions(user string) int {
 	return h.sessions.KickUserSessions(user)
 }
 
+// CloseClientSessions permanently revokes protocol carriers by captured stable
+// ClientID (permanent blockTimeout fallback when a carrier cannot be located).
+func (h *Inbound) CloseClientSessions(clientIDs []uint64) int {
+	return h.sessions.CloseClients(clientIDs)
+}
+
+// KickClientSessions actively disconnects one still-authorized stable ClientID
+// (temporary kickMuteWindow fallback), preserving active-kick semantics.
+func (h *Inbound) KickClientSessions(clientID uint64) int {
+	return h.sessions.KickClient(clientID)
+}
+
+var _ usersession.ClientCloser = (*Inbound)(nil)
 var _ usersession.Closer = (*Inbound)(nil)
