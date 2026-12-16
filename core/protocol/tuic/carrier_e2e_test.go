@@ -199,8 +199,8 @@ func assertTUICActorRoute(t *testing.T, route tuicRoute, wantID uint64, wantName
 		t.Fatalf("routed principal id=%d name=%q metadata.user=%q, want id=%d name=%q",
 			route.principal.ClientID, route.principal.Name, route.user, wantID, wantName)
 	}
-	if route.carrier == nil {
-		t.Fatalf("routed %s stream did not resolve exact carrier", wantName)
+	if route.carrier == nil || route.carrier != quicgrace.CarrierFromConn(route.conn) {
+		t.Fatalf("routed %s stream did not resolve exact carrier from routed conn", wantName)
 	}
 	if !route.exactTracked || !route.carrier.ExactTracked() {
 		t.Fatalf("routed %s carrier not exact-tracked by production before test assertion", wantName)
