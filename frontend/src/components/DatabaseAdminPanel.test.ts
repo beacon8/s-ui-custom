@@ -89,6 +89,13 @@ async function mountPanel() {
   return wrapper
 }
 
+async function openPanel(wrapper: Awaited<ReturnType<typeof mountPanel>>, header: string) {
+  const target = wrapper.findAll('.ant-collapse-header').find(item => item.text().includes(header))
+  expect(target, `collapse panel ${header} not found`).toBeTruthy()
+  await target!.trigger('click')
+  await flushPromises()
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   getMock.mockResolvedValue({ success: true, msg: '', obj: status })
@@ -96,17 +103,37 @@ beforeEach(() => {
 })
 
 describe('DatabaseAdminPanel', () => {
-  it('renders status, schedule and backup metadata without dead cross-migration action', async () => {
+  it('renders concise summary and primary actions without the measurement basis text', async () => {
     const wrapper = await mountPanel()
     const text = wrapper.text()
     expect(text).toContain('sqlite')
     expect(text).toContain('s-ui.db')
-    expect(text).toContain('42')
+    expect(text).toContain('Connected')
+    expect(text).toContain('Success')
+    expect(wrapper.find('.db-admin-download-local').exists()).toBe(true)
+    expect(wrapper.find('.db-admin-backup-now').exists()).toBe(true)
+    expect(wrapper.find('.db-admin-restore').exists()).toBe(true)
+    expect(wrapper.find('.db-admin-backups').exists()).toBe(true)
+    expect(text).not.toContain('sqlite page_count*page_size')
+    expect(text).not.toContain('own files only')
+    expect(wrapper.findAll('.ant-collapse-item-active')).toHaveLength(0)
+    expect(getMock).toHaveBeenCalledWith('api/databaseAdmin')
+  })
+
+  it('folds details, schedule and migration while keeping their controls available', async () => {
+    const wrapper = await mountPanel()
+    expect(wrapper.find('.db-admin-timezone').exists()).toBe(false)
+
+    await openPanel(wrapper, i18n.global.t('ui.dbAdmin.scheduledSection'))
     expect((wrapper.find('.db-admin-timezone').element as HTMLInputElement).value).toBe('Asia/Shanghai')
     expect((wrapper.find('.db-admin-retention input').element as HTMLInputElement).value).toBe('2')
-    expect(text).toContain('Controlled snapshot migration')
+
+    await openPanel(wrapper, i18n.global.t('ui.dbAdmin.detailsSection'))
+    expect(wrapper.text()).toContain('42')
+
+    await openPanel(wrapper, i18n.global.t('ui.dbAdmin.crossMigration'))
+    expect(wrapper.text()).toContain('Controlled snapshot migration')
     expect(wrapper.find('.db-admin-cross-migrate').exists()).toBe(false)
-    expect(getMock).toHaveBeenCalledWith('api/databaseAdmin')
   })
 
   it('runs immediate backup with the selected history option and reloads status', async () => {
@@ -125,6 +152,7 @@ describe('DatabaseAdminPanel', () => {
 
   it('saves schedule parameters and shows server failures inline', async () => {
     const wrapper = await mountPanel()
+    await openPanel(wrapper, i18n.global.t('ui.dbAdmin.scheduledSection'))
     await wrapper.find('.db-admin-save-schedule').trigger('click')
     await flushPromises()
     expect(postMock).toHaveBeenCalledWith('api/databaseScheduleSave', {

@@ -1,14 +1,5 @@
 <template>
-  <a-card :bordered="false" class="db-admin">
-    <template #title>
-      <a-space wrap>
-        <span>{{ $t('ui.dbAdmin.title') }}</span>
-        <a-button size="small" :loading="loading" @click="load()">
-          {{ $t('ui.dbAdmin.refresh') }}
-        </a-button>
-      </a-space>
-    </template>
-
+  <div class="db-admin">
     <a-alert
       v-if="loadError"
       type="error"
@@ -27,80 +18,112 @@
           :message="$t('ui.dbAdmin.schemaMismatch', { stored: status.engine.storedSchemaVersion, current: status.engine.schemaVersion })"
         />
 
-        <a-descriptions
-          :column="{ xs: 1, sm: 2, md: 2 }"
-          size="small"
-          bordered
-          class="db-admin-block db-admin-engine"
-        >
-          <a-descriptions-item :label="$t('ui.dbAdmin.engine')">
-            {{ status.engine.type }}
-            <a-tag :color="status.engine.connected ? 'success' : 'error'">
-              {{ status.engine.connected ? $t('ui.dbAdmin.connected') : $t('ui.dbAdmin.disconnected') }}
-            </a-tag>
+        <div class="db-admin-summary">
+          <div class="db-admin-summary-item">
+            <span class="db-admin-summary-label">{{ $t('ui.dbAdmin.engine') }}</span>
+            <span class="db-admin-summary-value">
+              {{ status.engine.type }}
+              <a-tag :color="status.engine.connected ? 'success' : 'error'">
+                {{ status.engine.connected ? $t('ui.dbAdmin.connected') : $t('ui.dbAdmin.disconnected') }}
+              </a-tag>
+            </span>
+            <span v-if="status.engine.databaseName" class="db-admin-summary-sub">{{ status.engine.databaseName }}</span>
             <div v-if="status.engine.connectionError" class="db-admin-error-text">
               {{ status.engine.connectionError }}
             </div>
-          </a-descriptions-item>
-          <a-descriptions-item :label="$t('ui.dbAdmin.databaseName')">
-            {{ status.engine.databaseName || '-' }}
-          </a-descriptions-item>
-          <a-descriptions-item :label="$t('ui.dbAdmin.serverVersion')">
-            {{ status.engine.serverVersion || '-' }}
-          </a-descriptions-item>
-          <a-descriptions-item :label="$t('ui.dbAdmin.schemaVersion')">
-            {{ status.engine.schemaVersion || '-' }}
-          </a-descriptions-item>
-          <a-descriptions-item :label="$t('ui.dbAdmin.storedSchemaVersion')">
-            {{ status.engine.storedSchemaVersion || '-' }}
-          </a-descriptions-item>
-          <a-descriptions-item :label="$t('ui.dbAdmin.capacity')">
-            <div class="db-admin-kv">
-              <span>{{ $t('ui.dbAdmin.databaseSize') }}: {{ formatBytes(status.capacity.databaseBytes) }}</span>
-              <span>{{ $t('ui.dbAdmin.diskUsage') }}: {{ formatBytes(status.capacity.diskBytes) }}</span>
-              <span>{{ $t('ui.dbAdmin.managedBackupUsage') }}: {{ formatBytes(status.capacity.managedBackupBytes) }} ({{ status.capacity.managedBackupCount }})</span>
-            </div>
-          </a-descriptions-item>
-          <a-descriptions-item :label="$t('ui.dbAdmin.counts')">
-            <div class="db-admin-kv">
-              <span>{{ $t('ui.dbAdmin.clients') }}: {{ status.capacity.clients }}</span>
-              <span>{{ $t('ui.dbAdmin.panelUsers') }}: {{ status.capacity.panelUsers }}</span>
-              <span>{{ $t('ui.dbAdmin.statsRows') }}: {{ status.capacity.statsRows }}</span>
-            </div>
-          </a-descriptions-item>
-        </a-descriptions>
+          </div>
+          <div class="db-admin-summary-item">
+            <span class="db-admin-summary-label">{{ $t('ui.dbAdmin.databaseSize') }}</span>
+            <span class="db-admin-summary-value">{{ formatBytes(status.capacity.databaseBytes) }}</span>
+          </div>
+          <div class="db-admin-summary-item">
+            <span class="db-admin-summary-label">{{ $t('ui.dbAdmin.lastBackup') }}</span>
+            <span class="db-admin-summary-value">
+              {{ status.lastBackup.at ? formatDateTime(status.lastBackup.at) : $t('ui.never') }}
+              <a-tag :color="statusColor(status.lastBackup.status)">
+                {{ statusLabel(status.lastBackup.status) }}
+              </a-tag>
+            </span>
+            <span v-if="status.lastBackup.sizeBytes" class="db-admin-summary-sub">
+              {{ $t('ui.dbAdmin.size') }}: {{ formatBytes(status.lastBackup.sizeBytes) }}
+            </span>
+            <a-button
+              v-if="status.lastBackup.fileId && managedBackupDownloadUrl(status.lastBackup.fileId)"
+              size="small"
+              type="link"
+              class="db-admin-download-last"
+              @click="downloadBackup(status.lastBackup.fileId)"
+            >
+              {{ $t('ui.dbAdmin.download') }}
+            </a-button>
+          </div>
+        </div>
 
         <a-alert
-          type="info"
+          v-if="status.lastBackup.error"
+          type="error"
           show-icon
           class="db-admin-block"
-          :message="$t('ui.dbAdmin.caliber')"
-        >
-          <template #description>
-            <div class="db-admin-kv">
-              <span>{{ status.caliber.databaseBytes }}</span>
-              <span>{{ status.caliber.diskBytes }}</span>
-              <span>{{ status.caliber.counts }}</span>
-              <span>{{ status.caliber.managedBackups }}</span>
-            </div>
-          </template>
-        </a-alert>
+          :message="`${$t('ui.dbAdmin.error')}: ${status.lastBackup.error}`"
+        />
+        <a-alert
+          v-if="status.lastBackup.warning"
+          type="warning"
+          show-icon
+          class="db-admin-block"
+          :message="`${$t('ui.dbAdmin.warning')}: ${status.lastBackup.warning}`"
+        />
 
-        <a-divider orientation="left">{{ $t('ui.dbAdmin.backupNowSection') }}</a-divider>
-        <a-space wrap align="center" class="db-admin-block">
-          <a-checkbox v-model:checked="includeHistory">
-            {{ $t('ui.dbAdmin.includeHistory') }}
-          </a-checkbox>
-          <a-button
-            type="primary"
-            class="db-admin-backup-now"
-            :loading="backupBusy"
-            :disabled="backupBusy"
-            @click="backupNow"
-          >
-            {{ $t('ui.dbAdmin.backupNow') }}
-          </a-button>
-        </a-space>
+        <div class="db-admin-actions">
+          <a-space wrap :size="[8, 8]">
+            <a-button
+              type="primary"
+              class="db-admin-download-local"
+              @click="downloadLocal"
+            >
+              <template #icon>
+                <AppIcon name="download" />
+              </template>
+              {{ $t('ui.dbAdmin.downloadLocal') }}
+            </a-button>
+            <a-button
+              type="primary"
+              class="db-admin-backup-now"
+              :loading="backupBusy"
+              :disabled="backupBusy"
+              @click="backupNow"
+            >
+              {{ $t('ui.dbAdmin.backupToServer') }}
+            </a-button>
+            <a-button class="db-admin-restore" @click="restore">
+              <template #icon>
+                <AppIcon name="upload" />
+              </template>
+              {{ $t('ui.dbAdmin.uploadRestore') }}
+            </a-button>
+            <a-button @click="downloadConfig">
+              {{ $t('main.backup.sbConfig') }}
+            </a-button>
+          </a-space>
+
+          <div class="db-admin-options">
+            <span class="db-admin-options-label">{{ $t('ui.excludeLabel') }}</span>
+            <a-checkbox-group v-model:value="exclude">
+              <a-space wrap>
+                <a-checkbox value="stats">
+                  {{ $t('main.backup.exclStats') }}
+                </a-checkbox>
+                <a-checkbox value="changes">
+                  {{ $t('main.backup.exclChanges') }}
+                </a-checkbox>
+              </a-space>
+            </a-checkbox-group>
+            <a-checkbox v-model:checked="includeHistory" class="db-admin-include-history">
+              {{ $t('ui.dbAdmin.includeHistory') }}
+            </a-checkbox>
+          </div>
+        </div>
+
         <a-alert
           v-if="actionSuccess"
           type="success"
@@ -115,182 +138,180 @@
           :message="actionError"
           class="db-admin-block"
         />
-
-        <a-descriptions
-          :column="{ xs: 1, sm: 2, md: 2 }"
-          size="small"
-          bordered
-          class="db-admin-block db-admin-last-backup"
-        >
-          <a-descriptions-item :label="$t('ui.dbAdmin.lastBackup')">
-            {{ status.lastBackup.at ? formatDateTime(status.lastBackup.at) : $t('ui.never') }}
-            <a-tag :color="statusColor(status.lastBackup.status)">
-              {{ statusLabel(status.lastBackup.status) }}
-            </a-tag>
-          </a-descriptions-item>
-          <a-descriptions-item :label="$t('ui.dbAdmin.lastBackupDetail')">
-            <div class="db-admin-kv">
-              <span v-if="status.lastBackup.trigger">{{ $t('ui.dbAdmin.trigger') }}: {{ status.lastBackup.trigger }}</span>
-              <span v-if="status.lastBackup.fileId">{{ $t('ui.dbAdmin.file') }}: {{ status.lastBackup.fileId }}</span>
-              <span v-if="status.lastBackup.sizeBytes">{{ $t('ui.dbAdmin.size') }}: {{ formatBytes(status.lastBackup.sizeBytes) }}</span>
-              <span>{{ $t('ui.dbAdmin.includesHistory') }}: {{ status.lastBackup.includesHistory ? $t('ui.dbAdmin.yes') : $t('ui.dbAdmin.no') }}</span>
-              <a-button
-                v-if="status.lastBackup.fileId && managedBackupDownloadUrl(status.lastBackup.fileId)"
-                size="small"
-                type="link"
-                class="db-admin-download-last"
-                @click="downloadBackup(status.lastBackup.fileId)"
-              >
-                {{ $t('ui.dbAdmin.download') }}
-              </a-button>
-            </div>
-          </a-descriptions-item>
-          <a-descriptions-item v-if="status.lastBackup.error" :label="$t('ui.dbAdmin.error')" :span="2">
-            <span class="db-admin-error-text">{{ status.lastBackup.error }}</span>
-          </a-descriptions-item>
-          <a-descriptions-item v-if="status.lastBackup.warning" :label="$t('ui.dbAdmin.warning')" :span="2">
-            {{ status.lastBackup.warning }}
-          </a-descriptions-item>
-        </a-descriptions>
-
-        <a-divider orientation="left">{{ $t('ui.dbAdmin.restoreSection') }}</a-divider>
         <a-alert
           type="info"
           show-icon
           class="db-admin-block"
           :message="$t('ui.dbAdmin.restoreHint')"
         />
-        <a-space wrap class="db-admin-block">
-          <a-button class="db-admin-restore" @click="restore">
-            <template #icon>
-              <AppIcon name="upload" />
-            </template>
-            {{ $t('ui.restoreBackup') }}
-          </a-button>
-        </a-space>
-        <DatabaseMigrationPanel
-          v-if="status.restore.crossDatabaseMigration"
-          :status="status"
-          @refresh="load(false)"
-        />
-        <a-alert
-          v-else
-          type="warning"
-          show-icon
-          class="db-admin-block"
-          :message="$t('ui.dbAdmin.crossMigration')"
-          :description="status.restore.crossDatabaseNote"
-        />
 
-        <a-divider orientation="left">{{ $t('ui.dbAdmin.scheduledSection') }}</a-divider>
-        <a-form layout="vertical" class="db-admin-schedule">
-          <a-row :gutter="[12, 0]">
-            <a-col :xs="24" :sm="12" :md="6">
-              <a-form-item :label="$t('ui.dbAdmin.enabled')">
-                <a-switch v-model:checked="schedule.enabled" />
-              </a-form-item>
-            </a-col>
-            <a-col :xs="24" :sm="12" :md="6">
-              <a-form-item :label="$t('ui.dbAdmin.time')">
-                <a-input v-model:value="schedule.time" placeholder="03:00" class="db-admin-time" />
-              </a-form-item>
-            </a-col>
-            <a-col :xs="24" :sm="12" :md="6">
-              <a-form-item :label="$t('ui.dbAdmin.timezone')">
-                <a-input v-model:value="schedule.timezone" placeholder="Asia/Shanghai" class="db-admin-timezone" />
-              </a-form-item>
-            </a-col>
-            <a-col :xs="24" :sm="12" :md="6">
-              <a-form-item :label="$t('ui.dbAdmin.retention')">
-                <a-input-number
-                  v-model:value="schedule.retention"
-                  :min="1"
-                  :max="100"
-                  class="db-admin-retention"
-                />
-              </a-form-item>
-            </a-col>
-          </a-row>
-          <a-space wrap align="center">
-            <a-checkbox v-model:checked="schedule.includeHistory">
-              {{ $t('ui.dbAdmin.includeHistory') }}
-            </a-checkbox>
-            <a-button
-              type="primary"
-              class="db-admin-save-schedule"
-              :loading="scheduleBusy"
-              :disabled="scheduleBusy"
-              @click="saveSchedule"
+        <a-collapse class="db-admin-more">
+          <a-collapse-panel key="schedule" :header="$t('ui.dbAdmin.scheduledSection')">
+            <a-form layout="vertical" class="db-admin-schedule">
+              <a-row :gutter="[12, 0]">
+                <a-col :xs="24" :sm="12" :md="6">
+                  <a-form-item :label="$t('ui.dbAdmin.enabled')">
+                    <a-switch v-model:checked="schedule.enabled" />
+                  </a-form-item>
+                </a-col>
+                <a-col :xs="24" :sm="12" :md="6">
+                  <a-form-item :label="$t('ui.dbAdmin.time')">
+                    <a-input v-model:value="schedule.time" placeholder="03:00" class="db-admin-time" />
+                  </a-form-item>
+                </a-col>
+                <a-col :xs="24" :sm="12" :md="6">
+                  <a-form-item :label="$t('ui.dbAdmin.timezone')">
+                    <a-input v-model:value="schedule.timezone" placeholder="Asia/Shanghai" class="db-admin-timezone" />
+                  </a-form-item>
+                </a-col>
+                <a-col :xs="24" :sm="12" :md="6">
+                  <a-form-item :label="$t('ui.dbAdmin.retention')">
+                    <a-input-number
+                      v-model:value="schedule.retention"
+                      :min="1"
+                      :max="100"
+                      class="db-admin-retention"
+                    />
+                  </a-form-item>
+                </a-col>
+              </a-row>
+              <a-space wrap align="center">
+                <a-checkbox v-model:checked="schedule.includeHistory">
+                  {{ $t('ui.dbAdmin.includeHistory') }}
+                </a-checkbox>
+                <a-button
+                  type="primary"
+                  class="db-admin-save-schedule"
+                  :loading="scheduleBusy"
+                  :disabled="scheduleBusy"
+                  @click="saveSchedule"
+                >
+                  {{ $t('ui.dbAdmin.saveSchedule') }}
+                </a-button>
+              </a-space>
+            </a-form>
+            <a-alert
+              v-if="scheduleError"
+              type="error"
+              show-icon
+              class="db-admin-block"
+              :message="scheduleError"
+            />
+            <a-alert
+              v-if="scheduleSaved"
+              type="success"
+              show-icon
+              class="db-admin-block"
+              :message="$t('ui.dbAdmin.scheduleSaved')"
+            />
+
+            <a-descriptions
+              :column="{ xs: 1, sm: 2, md: 2 }"
+              size="small"
+              bordered
+              class="db-admin-block db-admin-schedule-status"
             >
-              {{ $t('ui.dbAdmin.saveSchedule') }}
-            </a-button>
-          </a-space>
-        </a-form>
-        <a-alert
-          v-if="scheduleError"
-          type="error"
-          show-icon
-          class="db-admin-block"
-          :message="scheduleError"
-        />
-        <a-alert
-          v-if="scheduleSaved"
-          type="success"
-          show-icon
-          class="db-admin-block"
-          :message="$t('ui.dbAdmin.scheduleSaved')"
-        />
+              <a-descriptions-item :label="$t('ui.dbAdmin.nextRun')">
+                {{ status.scheduled.nextRunAt ? formatScheduleTime(status.scheduled.nextRunAt, status.scheduled.timezone) : $t('ui.dbAdmin.disabled') }}
+              </a-descriptions-item>
+              <a-descriptions-item :label="$t('ui.dbAdmin.lastRun')">
+                {{ status.scheduled.lastRunAt ? formatDateTime(status.scheduled.lastRunAt) : $t('ui.never') }}
+                <a-tag :color="statusColor(status.scheduled.lastStatus)">
+                  {{ statusLabel(status.scheduled.lastStatus) }}
+                </a-tag>
+              </a-descriptions-item>
+              <a-descriptions-item :label="$t('ui.dbAdmin.lastSuccess')">
+                {{ status.scheduled.lastSuccessAt ? formatDateTime(status.scheduled.lastSuccessAt) : $t('ui.never') }}
+                <span v-if="status.scheduled.lastSuccessFileId"> ({{ status.scheduled.lastSuccessFileId }})</span>
+              </a-descriptions-item>
+              <a-descriptions-item v-if="status.scheduled.lastError" :label="$t('ui.dbAdmin.lastError')" :span="2">
+                <span class="db-admin-error-text">{{ status.scheduled.lastError }}</span>
+              </a-descriptions-item>
+            </a-descriptions>
+          </a-collapse-panel>
 
-        <a-descriptions
-          :column="{ xs: 1, sm: 2, md: 2 }"
-          size="small"
-          bordered
-          class="db-admin-block db-admin-schedule-status"
-        >
-          <a-descriptions-item :label="$t('ui.dbAdmin.nextRun')">
-            {{ status.scheduled.nextRunAt ? formatScheduleTime(status.scheduled.nextRunAt, status.scheduled.timezone) : $t('ui.dbAdmin.disabled') }}
-          </a-descriptions-item>
-          <a-descriptions-item :label="$t('ui.dbAdmin.lastRun')">
-            {{ status.scheduled.lastRunAt ? formatDateTime(status.scheduled.lastRunAt) : $t('ui.never') }}
-            <a-tag :color="statusColor(status.scheduled.lastStatus)">
-              {{ statusLabel(status.scheduled.lastStatus) }}
-            </a-tag>
-          </a-descriptions-item>
-          <a-descriptions-item :label="$t('ui.dbAdmin.lastSuccess')">
-            {{ status.scheduled.lastSuccessAt ? formatDateTime(status.scheduled.lastSuccessAt) : $t('ui.never') }}
-            <span v-if="status.scheduled.lastSuccessFileId"> ({{ status.scheduled.lastSuccessFileId }})</span>
-          </a-descriptions-item>
-          <a-descriptions-item v-if="status.scheduled.lastError" :label="$t('ui.dbAdmin.lastError')" :span="2">
-            <span class="db-admin-error-text">{{ status.scheduled.lastError }}</span>
-          </a-descriptions-item>
-        </a-descriptions>
+          <a-collapse-panel key="details" :header="$t('ui.dbAdmin.detailsSection')">
+            <a-descriptions
+              :column="{ xs: 1, sm: 2, md: 2 }"
+              size="small"
+              bordered
+              class="db-admin-engine"
+            >
+              <a-descriptions-item :label="$t('ui.dbAdmin.databaseName')">
+                {{ status.engine.databaseName || '-' }}
+              </a-descriptions-item>
+              <a-descriptions-item :label="$t('ui.dbAdmin.serverVersion')">
+                {{ status.engine.serverVersion || '-' }}
+              </a-descriptions-item>
+              <a-descriptions-item :label="$t('ui.dbAdmin.schemaVersion')">
+                {{ status.engine.schemaVersion || '-' }}
+              </a-descriptions-item>
+              <a-descriptions-item :label="$t('ui.dbAdmin.storedSchemaVersion')">
+                {{ status.engine.storedSchemaVersion || '-' }}
+              </a-descriptions-item>
+              <a-descriptions-item :label="$t('ui.dbAdmin.capacity')">
+                <div class="db-admin-kv">
+                  <span>{{ $t('ui.dbAdmin.diskUsage') }}: {{ formatBytes(status.capacity.diskBytes) }}</span>
+                  <span>{{ $t('ui.dbAdmin.managedBackupUsage') }}: {{ formatBytes(status.capacity.managedBackupBytes) }} ({{ status.capacity.managedBackupCount }})</span>
+                </div>
+              </a-descriptions-item>
+              <a-descriptions-item :label="$t('ui.dbAdmin.counts')">
+                <div class="db-admin-kv">
+                  <span>{{ $t('ui.dbAdmin.clients') }}: {{ status.capacity.clients }}</span>
+                  <span>{{ $t('ui.dbAdmin.panelUsers') }}: {{ status.capacity.panelUsers }}</span>
+                  <span>{{ $t('ui.dbAdmin.statsRows') }}: {{ status.capacity.statsRows }}</span>
+                </div>
+              </a-descriptions-item>
+            </a-descriptions>
+          </a-collapse-panel>
 
-        <a-divider orientation="left">{{ $t('ui.dbAdmin.backups') }}</a-divider>
-        <a-table
-          v-if="status.backups && status.backups.length > 0"
-          :columns="backupColumns"
-          :data-source="status.backups"
-          :pagination="false"
-          row-key="id"
-          size="small"
-          class="db-admin-backups"
-        >
-          <template #bodyCell="{ column, record }">
-            <template v-if="column.key === 'createdAt'">
-              {{ formatDateTime(record.createdAt) }}
+          <a-collapse-panel key="migration" :header="$t('ui.dbAdmin.crossMigration')">
+            <div class="db-admin-migration">
+              <DatabaseMigrationPanel
+                v-if="status.restore.crossDatabaseMigration"
+                :status="status"
+                @refresh="load(false)"
+              />
+              <a-alert
+                v-else
+                type="warning"
+                show-icon
+                :message="$t('ui.dbAdmin.crossMigration')"
+                :description="status.restore.crossDatabaseNote"
+              />
+            </div>
+          </a-collapse-panel>
+        </a-collapse>
+
+        <div class="db-admin-block db-admin-history">
+          <div class="db-admin-section-title">{{ $t('ui.dbAdmin.backups') }}</div>
+          <a-table
+            v-if="status.backups && status.backups.length > 0"
+            :columns="backupColumns"
+            :data-source="status.backups"
+            :pagination="false"
+            :scroll="{ x: 'max-content' }"
+            row-key="id"
+            size="small"
+            class="db-admin-backups"
+          >
+            <template #bodyCell="{ column, record }">
+              <template v-if="column.key === 'createdAt'">
+                {{ formatDateTime(record.createdAt) }}
+              </template>
+              <template v-else-if="column.key === 'sizeBytes'">
+                {{ formatBytes(record.sizeBytes) }}
+              </template>
+              <template v-else-if="column.key === 'action'">
+                <a-button size="small" type="link" @click="downloadBackup(record.id)">
+                  {{ $t('ui.dbAdmin.download') }}
+                </a-button>
+              </template>
             </template>
-            <template v-else-if="column.key === 'sizeBytes'">
-              {{ formatBytes(record.sizeBytes) }}
-            </template>
-            <template v-else-if="column.key === 'action'">
-              <a-button size="small" type="link" @click="downloadBackup(record.id)">
-                {{ $t('ui.dbAdmin.download') }}
-              </a-button>
-            </template>
-          </template>
-        </a-table>
-        <div v-else class="db-admin-block db-admin-no-backups">
-          {{ $t('ui.dbAdmin.noBackups') }}
+          </a-table>
+          <div v-else class="db-admin-no-backups">
+            {{ $t('ui.dbAdmin.noBackups') }}
+          </div>
         </div>
 
         <a-alert
@@ -304,7 +325,7 @@
         {{ $t('ui.dbAdmin.noData') }}
       </div>
     </a-spin>
-  </a-card>
+  </div>
 </template>
 
 <script lang="ts" setup>
@@ -327,6 +348,7 @@ import {
 } from '@/utils/databaseAdmin'
 
 const t = (key: string, params?: Record<string, unknown>) => i18n.global.t(key, params ?? {})
+const emit = defineEmits<{ (e: 'restore'): void }>()
 
 const loading = ref(false)
 const status = ref<DatabaseAdminStatus | null>(null)
@@ -338,6 +360,7 @@ const scheduleBusy = ref(false)
 const scheduleError = ref('')
 const scheduleSaved = ref(false)
 const includeHistory = ref(false)
+const exclude = ref<string[]>(['stats', 'changes'])
 
 const schedule = reactive<ScheduledBackupUpdate>({
   enabled: false,
@@ -392,6 +415,16 @@ async function load(showSpinner = true) {
   }
 }
 
+function downloadLocal() {
+  const option = exclude.value.length > 0 ? '?exclude=' + exclude.value.join(',') : ''
+  localStorage.setItem('lastBackupAt', String(Date.now()))
+  window.location.href = 'api/getdb' + option
+}
+
+function downloadConfig() {
+  window.location.href = 'api/singbox-config'
+}
+
 async function backupNow() {
   if (backupBusy.value) return
   actionError.value = ''
@@ -442,6 +475,7 @@ function downloadBackup(id: string) {
 
 function restore() {
   pickBackupFile()
+  emit('restore')
 }
 
 function formatScheduleTime(unixSeconds: number, timezone: string) {
@@ -476,6 +510,66 @@ onMounted(() => {
   margin-top: 16px;
 }
 
+.db-admin-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.db-admin-summary-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #f0f0f0;
+  border-radius: 6px;
+}
+
+.db-admin-summary-label,
+.db-admin-summary-sub,
+.db-admin-options-label {
+  color: rgba(0, 0, 0, 0.55);
+  font-size: 12px;
+}
+
+.db-admin-summary-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-weight: 500;
+  word-break: break-word;
+}
+
+.db-admin-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.db-admin-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  font-size: 13px;
+}
+
+.db-admin-more {
+  margin-top: 16px;
+}
+
+.db-admin-history {
+  min-width: 0;
+}
+
+.db-admin-section-title {
+  margin-bottom: 8px;
+  font-weight: 500;
+}
+
 .db-admin-kv {
   display: flex;
   flex-direction: column;
@@ -486,5 +580,20 @@ onMounted(() => {
   color: #cf1322;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.db-admin-migration :deep(.ant-card) {
+  border: 0;
+  box-shadow: none;
+}
+
+.db-admin-migration :deep(.ant-card-head) {
+  padding-left: 0;
+}
+
+@media (max-width: 640px) {
+  .db-admin-summary {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

@@ -1,58 +1,16 @@
 <template>
   <a-modal
     :open="visible"
-    :width="820"
+    :width="760"
     :title="$t('main.backup.title')"
     :footer="null"
     @cancel="model.visible = false"
   >
-    <a-row :gutter="[12, 12]">
-      <a-col :span="24">
-        <a-checkbox-group v-model:value="exclude">
-          <a-space wrap>
-            <a-checkbox value="stats">
-              {{ $t('main.backup.exclStats') }}
-            </a-checkbox>
-            <a-checkbox value="changes">
-              {{ $t('main.backup.exclChanges') }}
-            </a-checkbox>
-          </a-space>
-        </a-checkbox-group>
-      </a-col>
-    </a-row>
-    <a-flex
-      justify="space-between"
-      align="center"
-      style="margin-top: 16px;"
-    >
-      <a-button
-        type="primary"
-        @click="backup()"
-      >
-        {{ $t('main.backup.backup') }}
-      </a-button>
-      <a-button
-        type="primary"
-        @click="restore()"
-      >
-        {{ $t('main.backup.restore') }}
-      </a-button>
-    </a-flex>
-    <a-divider />
-    <a-button
-      type="primary"
-      @click="config()"
-    >
-      {{ $t('main.backup.sbConfig') }}
-    </a-button>
-    <a-divider />
-    <DatabaseAdminPanel />
+    <DatabaseAdminPanel @restore="model.visible = false" />
   </a-modal>
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-import { pickBackupFile } from '@/utils/restoreBackup'
 import DatabaseAdminPanel from '@/components/DatabaseAdminPanel.vue'
 
 // The dialog handle the parent owns and this modal closes.
@@ -64,29 +22,7 @@ interface ModalControl {
 // model rather than a plain prop.
 const model = defineModel<ModalControl>('control', { required: true })
 
-const props = defineProps<{
+defineProps<{
   visible: boolean
 }>()
-
-const exclude = ref<string[]>(["stats", "changes"])
-
-watch(() => props.visible, (v) => {
-  if (v) {
-    exclude.value = ["stats", "changes"]
-  }
-})
-
-function backup() {
-  const excludeOption = exclude.value.length>0 ? '?exclude=' +exclude.value.join(',') : ''
-  window.location.href = 'api/getdb' + excludeOption
-}
-
-function config() {
-  window.location.href = 'api/singbox-config'
-}
-
-function restore() {
-  model.value.visible = false
-  pickBackupFile()
-}
 </script>
