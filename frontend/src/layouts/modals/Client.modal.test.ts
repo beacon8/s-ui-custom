@@ -197,7 +197,6 @@ const selectControls = (w: ReturnType<typeof mount>) => {
   const all = w.findAllComponents({ name: 'ASelect' })
   return {
     inbound: all.find(control => control.props('mode') === 'multiple')!,
-    outbound: all.find(control => control.props('placeholder') === i18n.global.t('client.outboundPlaceholder'))!,
   }
 }
 
@@ -214,12 +213,37 @@ const waitSearch = async () => {
   await flushPromises()
 }
 
+describe('Client form exclusive outbound removal', () => {
+  it('does not render the exclusive outbound field or query outbounds, and preserves existing bindings on save', async () => {
+    wrapper = await mountClient(1)
+    const vm = wrapper.vm as unknown as { client: Client, saveChanges: () => Promise<void> }
+    expect(transport.requests.filter(req => req.url === 'api/clients/options' && req.params.kind === 'outbound')).toHaveLength(0)
+    expect(wrapper.text()).not.toContain(i18n.global.t('client.outboundBinding'))
+    expect(wrapper.findAllComponents({ name: 'ASelect' }).some(
+      control => control.props('placeholder') === i18n.global.t('client.outboundPlaceholder'),
+    )).toBe(false)
+    expect(vm.client.outboundId).toBe(5)
+
+    vm.client.remark = 'keep binding'
+    await vm.saveChanges()
+    await flushPromises()
+    expect(transport.find('PATCH', 'api/clients/1')[0].data).toEqual({ remark: 'keep binding' })
+    expect(vm.client.outboundId).toBe(5)
+  })
+
+  it('does not query outbounds when creating a client', async () => {
+    wrapper = await mountClient(0)
+    const vm = wrapper.vm as unknown as { client: Client }
+    expect(transport.requests.filter(req => req.url === 'api/clients/options' && req.params.kind === 'outbound')).toHaveLength(0)
+    expect(vm.client.outboundId ?? null).toBeNull()
+  })
+})
+
 describe('Client remote dropdowns load on open', () => {
-  it('loads each unfiltered first page once on first open without changing a new client selection', async () => {
+  it('prefetches the first inbound page on open and rapid dropdown expansion reuses it without duplicate requests', async () => {
     transport.setHandler((req) => {
       if (req.method === 'GET' && req.url === 'api/clients/options') {
         if (req.params.kind === 'inbound') return ok(optionPage('in', 1, 50, 'in-next'))
-        if (req.params.kind === 'outbound') return ok(optionPage('out', 101, 50))
         return ok({ items: [], nextCursor: '' })
       }
       return ok({})
@@ -230,53 +254,91 @@ describe('Client remote dropdowns load on open', () => {
     const calls = (kind: string) => transport.requests.filter(
       req => req.url === 'api/clients/options' && req.params.kind === kind,
     )
-    expect(calls('inbound')).toHaveLength(0)
-    expect(calls('outbound')).toHaveLength(0)
-
-    controls.inbound.vm.$emit('dropdownVisibleChange', true)
-    await flushPromises()
     expect(calls('inbound')).toHaveLength(1)
     expect(calls('inbound')[0].params).toMatchObject({ kind: 'inbound', limit: 50 })
     expect(calls('inbound')[0].params.q).toBeUndefined()
     expect(calls('inbound')[0].params.ids).toBeUndefined()
     expect(calls('inbound')[0].params.cursor).toBeUndefined()
-    expect(controls.inbound.props('options')).toHaveLength(50)
     expect(calls('outbound')).toHaveLength(0)
+    expect(controls.inbound.props('options')).toHaveLength(50)
     expect(vm.client.inbounds).toEqual([])
+
+    controls.inbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(calls('inbound')).toHaveLength(1)
 
     controls.inbound.vm.$emit('dropdownVisibleChange', false)
     controls.inbound.vm.$emit('dropdownVisibleChange', true)
     await flushPromises()
     expect(calls('inbound')).toHaveLength(1)
-
-    controls.outbound.vm.$emit('dropdownVisibleChange', true)
-    await flushPromises()
-    expect(calls('outbound')).toHaveLength(1)
-    expect(calls('outbound')[0].params).toMatchObject({ kind: 'outbound', limit: 50 })
-    expect(calls('outbound')[0].params.q).toBeUndefined()
-    expect(calls('outbound')[0].params.ids).toBeUndefined()
-    expect(calls('outbound')[0].params.cursor).toBeUndefined()
+    expect(calls('outbound')).toHaveLength(0)
     expect(vm.client.inbounds).toEqual([])
-    expect(vm.client.outboundId ?? null).toBeNull()
   })
 
-  it('lets an edit browse the first page while keeping off-page selected values and labels', async () => {
+  it('shows loading while the prefetch is in flight and no data only for a successful empty page', async () => {
+    let resolveFirst: ((reply: ReturnType<typeof ok>) => void) | null = null
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/clients/options' && req.params.kind === 'inbound') {
+        return new Promise(resolve => { resolveFirst = resolve as (reply: ReturnType<typeof ok>) => void })
+      }
+      return ok({})
+    })
+    wrapper = await mountClient(0)
+    const controls = selectControls(wrapper)
+    expect(controls.inbound.props('loading')).toBe(true)
+    expect(controls.inbound.props('notFoundContent')).toBe(i18n.global.t('loading'))
+    controls.inbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(transport.requests.filter(req => req.url === 'api/clients/options' && req.params.kind === 'inbound')).toHaveLength(1)
+    resolveFirst!(ok({ items: [], nextCursor: '' }))
+    await flushPromises()
+    expect(controls.inbound.props('loading')).toBe(false)
+    expect(controls.inbound.props('notFoundContent')).toBe(i18n.global.t('noData'))
+  })
+
+  it('surfaces a failed prefetch separately and retries on open', async () => {
+    let fails = true
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/clients/options') {
+        if (req.params.kind === 'inbound') {
+          if (fails) return fail('inbound load failed', { code: 'UPSTREAM' }, 503)
+          return ok({ items: [], nextCursor: '' })
+        }
+        return ok({ items: [], nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = await mountClient(0)
+    const controls = selectControls(wrapper)
+    expect(controls.inbound.props('notFoundContent')).toContain('inbound load failed')
+    expect(controls.inbound.props('notFoundContent')).not.toBe(i18n.global.t('noData'))
+
+    fails = false
+    controls.inbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(controls.inbound.props('notFoundContent')).toBe(i18n.global.t('noData'))
+    const inboundCalls = transport.requests.filter(
+      req => req.url === 'api/clients/options' && req.params.kind === 'inbound',
+    )
+    expect(inboundCalls).toHaveLength(2)
+  })
+
+  it('lets an edit prefetch and browse the first page while keeping off-page selected values and labels', async () => {
     transport.setHandler((req) => {
       if (req.method === 'GET' && req.url === 'api/clients/1') {
         return ok({ ...detail(), inbounds: [1, 120], outboundId: 120 })
       }
       if (req.method === 'GET' && req.url === 'api/clients/options') {
-        const kind = String(req.params.kind)
-        const prefix = kind === 'inbound' ? 'in' : 'out'
-        if (req.params.ids) {
-          const ids = String(req.params.ids).split(',').map(Number)
-          return ok({
-            items: ids.map(id => ({ value: id, label: `${prefix}-${id}` })),
-            nextCursor: '',
-          })
+        if (req.params.kind === 'inbound') {
+          if (req.params.ids) {
+            const ids = String(req.params.ids).split(',').map(Number)
+            return ok({
+              items: ids.map(id => ({ value: id, label: `in-${id}` })),
+              nextCursor: '',
+            })
+          }
+          return ok(optionPage('in', 1, 50, 'in-next'))
         }
-        if (kind === 'inbound') return ok(optionPage('in', 1, 50, 'in-next'))
-        if (kind === 'outbound') return ok(optionPage('out', 1, 50))
         return ok({ items: [], nextCursor: '' })
       }
       return ok({})
@@ -285,28 +347,22 @@ describe('Client remote dropdowns load on open', () => {
     const vm = wrapper.vm as unknown as { client: Client }
     const controls = selectControls(wrapper)
 
-    controls.inbound.vm.$emit('dropdownVisibleChange', true)
-    await flushPromises()
     const inboundPage = transport.requests.filter(req => req.url === 'api/clients/options'
       && req.params.kind === 'inbound' && req.params.ids === undefined)
     expect(inboundPage).toHaveLength(1)
     expect(inboundPage[0].params.q).toBeUndefined()
     expect(inboundPage[0].params.cursor).toBeUndefined()
-    const inboundOptions = controls.inbound.props('options') as { title: string, value: number }[]
-    expect(inboundOptions.map(option => option.value)).toHaveLength(51)
-    expect(inboundOptions).toContainEqual({ title: 'in-120', value: 120 })
+    const prefetchedOptions = controls.inbound.props('options') as { title: string, value: number }[]
+    expect(prefetchedOptions.map(option => option.value)).toHaveLength(51)
+    expect(prefetchedOptions).toContainEqual({ title: 'in-120', value: 120 })
     expect(vm.client.inbounds).toEqual([1, 120])
+    expect(vm.client.outboundId).toBe(120)
 
-    controls.outbound.vm.$emit('dropdownVisibleChange', true)
+    controls.inbound.vm.$emit('dropdownVisibleChange', true)
     await flushPromises()
-    const outboundPage = transport.requests.filter(req => req.url === 'api/clients/options'
-      && req.params.kind === 'outbound' && req.params.ids === undefined)
-    expect(outboundPage).toHaveLength(1)
-    expect(outboundPage[0].params.q).toBeUndefined()
-    expect(outboundPage[0].params.cursor).toBeUndefined()
-    const outboundOptions = controls.outbound.props('options') as { title: string, value: number }[]
-    expect(outboundOptions.map(option => option.value)).toHaveLength(51)
-    expect(outboundOptions).toContainEqual({ title: 'out-120', value: 120 })
+    expect(transport.requests.filter(req => req.url === 'api/clients/options'
+      && req.params.kind === 'inbound' && req.params.ids === undefined)).toHaveLength(1)
+    expect(vm.client.inbounds).toEqual([1, 120])
     expect(vm.client.outboundId).toBe(120)
   })
 
@@ -372,43 +428,6 @@ describe('Client remote dropdowns load on open', () => {
     expect(vm.client.inbounds).toEqual([])
   })
 
-  it('distinguishes an empty successful page from a failed load and retries on reopen', async () => {
-    let outboundFails = true
-    transport.setHandler((req) => {
-      if (req.method === 'GET' && req.url === 'api/clients/options') {
-        if (req.params.kind === 'inbound') return ok({ items: [], nextCursor: '' })
-        if (req.params.kind === 'outbound') {
-          if (outboundFails) return fail('outbound load failed', { code: 'UPSTREAM' }, 503)
-          return ok({ items: [], nextCursor: '' })
-        }
-        return ok({ items: [], nextCursor: '' })
-      }
-      return ok({})
-    })
-    wrapper = await mountClient(0)
-    const controls = selectControls(wrapper)
-    const emptyText = i18n.global.t('noData')
-
-    controls.inbound.vm.$emit('dropdownVisibleChange', true)
-    await flushPromises()
-    expect(controls.inbound.props('notFoundContent')).toBe(emptyText)
-
-    controls.outbound.vm.$emit('dropdownVisibleChange', true)
-    await flushPromises()
-    expect(controls.outbound.props('notFoundContent')).not.toBe(emptyText)
-    expect(String(controls.outbound.props('notFoundContent'))).toContain('outbound load failed')
-
-    outboundFails = false
-    controls.outbound.vm.$emit('dropdownVisibleChange', false)
-    controls.outbound.vm.$emit('dropdownVisibleChange', true)
-    await flushPromises()
-    expect(controls.outbound.props('notFoundContent')).toBe(emptyText)
-    const outboundCalls = transport.requests.filter(
-      req => req.url === 'api/clients/options' && req.params.kind === 'outbound',
-    )
-    expect(outboundCalls).toHaveLength(2)
-  })
-
   it('discards a stale search response and restores the unfiltered first page on reopen', async () => {
     let resolveOld: ((reply: ReturnType<typeof ok>) => void) | null = null
     let deferOld = true
@@ -472,39 +491,24 @@ describe('Client remote dropdowns load on open', () => {
         return ok({ ...detail(), id: 2, inbounds: [7], outboundId: 8 })
       }
       if (req.method === 'GET' && req.url === 'api/clients/options') {
-        const kind = String(req.params.kind)
-        const prefix = kind === 'inbound' ? 'in' : 'out'
         if (req.params.ids) {
           const ids = String(req.params.ids).split(',').map(Number)
-          return ok({ items: ids.map(id => ({ value: id, label: `${prefix}-${id}` })), nextCursor: '' })
+          return ok({ items: ids.map(id => ({ value: id, label: `in-${id}` })), nextCursor: '' })
         }
-        if (kind === 'inbound') {
-          return ok({
-            items: phase === 1
-              ? [{ value: 1, label: 'in-1' }, { value: 7, label: 'in-7' }, { value: 9, label: 'in-9' }]
-              : [{ value: 7, label: 'in-7' }, { value: 9, label: 'in-9' }],
-            nextCursor: '',
-          })
-        }
-        if (kind === 'outbound') {
-          return ok({
-            items: phase === 1
-              ? [{ value: 5, label: 'out-5' }, { value: 8, label: 'out-8' }, { value: 9, label: 'out-9' }]
-              : [{ value: 8, label: 'out-8' }, { value: 9, label: 'out-9' }],
-            nextCursor: '',
-          })
-        }
-        return ok({ items: [], nextCursor: '' })
+        return ok({
+          items: phase === 1
+            ? [{ value: 1, label: 'in-1' }, { value: 7, label: 'in-7' }, { value: 9, label: 'in-9' }]
+            : [{ value: 7, label: 'in-7' }, { value: 9, label: 'in-9' }],
+          nextCursor: '',
+        })
       }
       return ok({})
     })
     wrapper = await mountClient(1)
     let controls = selectControls(wrapper)
     controls.inbound.vm.$emit('dropdownVisibleChange', true)
-    controls.outbound.vm.$emit('dropdownVisibleChange', true)
     await flushPromises()
     expect((controls.inbound.props('options') as { value: number }[]).map(option => option.value)).toEqual([1, 7, 9])
-    expect((controls.outbound.props('options') as { value: number }[]).map(option => option.value)).toEqual([5, 8, 9])
 
     phase = 2
     await wrapper.setProps({ visible: false })
@@ -513,17 +517,12 @@ describe('Client remote dropdowns load on open', () => {
     await new Promise(resolve => setTimeout(resolve, 0))
     await flushPromises()
     controls = selectControls(wrapper)
-    expect((controls.inbound.props('options') as { value: number }[]).map(option => option.value)).toEqual([7])
-    expect((controls.outbound.props('options') as { value: number }[]).map(option => option.value)).toEqual([8])
+    expect((controls.inbound.props('options') as { value: number }[]).map(option => option.value)).toEqual([7, 9])
 
     controls.inbound.vm.$emit('dropdownVisibleChange', true)
-    controls.outbound.vm.$emit('dropdownVisibleChange', true)
     await flushPromises()
     expect((controls.inbound.props('options') as { value: number, title: string }[]).map(option => option.title)).toEqual([
       'in-7', 'in-9',
-    ])
-    expect((controls.outbound.props('options') as { value: number, title: string }[]).map(option => option.title)).toEqual([
-      'out-8', 'out-9',
     ])
   })
 })
@@ -568,7 +567,7 @@ describe('Client inbound selector order and explicit select-all', () => {
     expect(vm.client.inbounds).toEqual([8, 9, 10, 11, 12])
     const allCalls = transport.requests.filter(r => r.url === 'api/clients/options'
       && r.params.kind === 'inbound' && r.params.ids === undefined && r.params.q === undefined)
-    expect(allCalls.map(r => r.params.cursor ?? '')).toEqual(['', 'c2'])
+    expect(allCalls.map(r => r.params.cursor ?? '')).toEqual(['', '', 'c2'])
 
     // Second page failure must leave the previous selection untouched.
     const before = [...vm.client.inbounds]

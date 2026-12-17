@@ -458,25 +458,6 @@
                 </div>
               </section>
 
-              <section class="form-group">
-                <div class="form-group-title">
-                  {{ $t('client.outboundBinding') }}
-                </div>
-                <a-select
-                  v-model:value="outboundId"
-                  :options="outboundSelectOptions"
-                  :field-names="{ label: 'title', value: 'value' }"
-                  :placeholder="$t('client.outboundPlaceholder')"
-                  show-search
-                  :filter-option="false"
-                  :loading="outboundRemote.loading"
-                  :not-found-content="outboundNotFoundContent"
-                  style="width: 100%"
-                  @search="onOutboundSearch"
-                  @dropdown-visible-change="onOutboundDropdown"
-                  @popup-scroll="onOutboundPopupScroll"
-                />
-              </section>
             </a-form>
           </div>
         </a-tab-pane>
@@ -846,7 +827,6 @@ export default {
       initialClient: <ReturnType<typeof createClient> | null>(null),
       initialSnapshot: '',
       inboundRemote: useRemoteOptions('inbound'),
-      outboundRemote: useRemoteOptions('outbound'),
       groupRemote: useRemoteOptions('group'),
       actionGuard: new IdempotencyGuard(),
       tab: "t1",
@@ -874,14 +854,9 @@ export default {
     inboundSelectOptions(): { title: string, value: number }[] {
       return this.inboundRemote.options.map((o: { value: number | string, label: string }) => ({ title: o.label, value: Number(o.value) }))
     },
-    outboundSelectOptions(): { title: string, value: number }[] {
-      return this.outboundRemote.options.map((o: { value: number | string, label: string }) => ({ title: o.label, value: Number(o.value) }))
-    },
     inboundNotFoundContent(): string {
+      if (this.inboundRemote.loading || this.inboundRemote.loadingMore) return this.$t('loading')
       return this.inboundRemote.error || this.$t('noData')
-    },
-    outboundNotFoundContent(): string {
-      return this.outboundRemote.error || this.$t('noData')
     },
     groupSelectOptions(): { value: string }[] {
       const list = this.groupRemote.options.map((o: { value: number | string, label: string }) => ({ value: String(o.value) }))
@@ -889,13 +864,6 @@ export default {
         list.unshift({ value: this.client.group })
       }
       return list
-    },
-    outboundId: {
-      get() { return this.client.outboundId && Number(this.client.outboundId) > 0 ? Number(this.client.outboundId) : undefined },
-      set(v: number | undefined) {
-        const n = Number(v)
-        if (Number.isInteger(n) && n > 0) this.client.outboundId = n
-      },
     },
     clientInbounds: {
       get() { return [...(this.client.inbounds ?? [])] },
@@ -1069,6 +1037,8 @@ export default {
   methods: {
     async updateData(id: number) {
       const seq = ++this.loadSeq
+      this.inboundRemote.reset()
+      void this.inboundRemote.open()
       if (id > 0) {
         this.loading = true
         // Detail is fetched only when the editor opens (or links/QR are
@@ -1105,8 +1075,6 @@ export default {
     },
     resetFormState() {
       this.actionGuard.reset()
-      this.inboundRemote.reset()
-      this.outboundRemote.reset()
       this.expandedLink = ''
       this.extInputs = {}
       this.subInputs = {}
@@ -1125,31 +1093,18 @@ export default {
     voidRemoteResolve() {
       const inbounds = (this.client.inbounds ?? []).map(Number).filter(id => Number.isInteger(id) && id > 0)
       if (inbounds.length) void this.inboundRemote.resolveIds(inbounds)
-      const outbound = Number(this.client.outboundId ?? 0)
-      if (Number.isInteger(outbound) && outbound > 0) void this.outboundRemote.resolveIds([outbound])
       if (!this.groupRemote.options.length) void this.groupRemote.searchNow('')
     },
     onInboundDropdown(open: boolean) {
       if (open) void this.inboundRemote.open()
     },
-    onOutboundDropdown(open: boolean) {
-      if (open) void this.outboundRemote.open()
-    },
     onInboundSearch(q: string) { this.inboundRemote.search(q) },
-    onOutboundSearch(q: string) { this.outboundRemote.search(q) },
     onGroupSearch(q: string) { this.groupRemote.search(q) },
     onInboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
       const el = event?.target ?? event?.currentTarget
       if (!el || !this.inboundRemote.hasMore) return
       if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
         void this.inboundRemote.loadMore()
-      }
-    },
-    onOutboundPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
-      const el = event?.target ?? event?.currentTarget
-      if (!el || !this.outboundRemote.hasMore) return
-      if ((el.scrollTop ?? 0) + (el.clientHeight ?? 0) >= (el.scrollHeight ?? 0) - 24) {
-        void this.outboundRemote.loadMore()
       }
     },
     onGroupPopupScroll(event: { target?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number }, currentTarget?: { scrollTop?: number, scrollHeight?: number, clientHeight?: number } }) {
@@ -1361,7 +1316,6 @@ export default {
   beforeUnmount() {
     this.loadSeq++
     this.inboundRemote.cancel()
-    this.outboundRemote.cancel()
     this.groupRemote.cancel()
   },
 }
