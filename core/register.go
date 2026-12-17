@@ -4,7 +4,9 @@ import (
 	suiAnytls "github.com/alireza0/s-ui/core/protocol/anytls"
 	suiHysteria "github.com/alireza0/s-ui/core/protocol/hysteria"
 	suiHysteria2 "github.com/alireza0/s-ui/core/protocol/hysteria2"
+	suiNaive "github.com/alireza0/s-ui/core/protocol/naive"
 	suiShadowsocks "github.com/alireza0/s-ui/core/protocol/shadowsocks"
+	suiShadowtls "github.com/alireza0/s-ui/core/protocol/shadowtls"
 	suiSnell "github.com/alireza0/s-ui/core/protocol/snell"
 	suiTrojan "github.com/alireza0/s-ui/core/protocol/trojan"
 	suiTuic "github.com/alireza0/s-ui/core/protocol/tuic"
@@ -34,7 +36,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/hysteria"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
 	"github.com/sagernet/sing-box/protocol/mixed"
-	"github.com/sagernet/sing-box/protocol/naive"
 	_ "github.com/sagernet/sing-box/protocol/naive/quic"
 	"github.com/sagernet/sing-box/protocol/redirect"
 	"github.com/sagernet/sing-box/protocol/shadowsocks"
@@ -76,8 +77,8 @@ func InboundRegistry() *inbound.Registry {
 	suiSnell.RegisterInbound(registry)
 	suiVmess.RegisterInbound(registry)
 	suiTrojan.RegisterInbound(registry)
-	naive.RegisterInbound(registry)
-	shadowtls.RegisterInbound(registry)
+	suiNaive.RegisterInbound(registry)
+	suiShadowtls.RegisterInbound(registry)
 	suiVless.RegisterInbound(registry)
 	suiAnytls.RegisterInbound(registry)
 

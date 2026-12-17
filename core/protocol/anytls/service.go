@@ -1,0 +1,147 @@
+package anytls
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"net"
+	"os"
+	stdatomic "sync/atomic"
+
+	"github.com/alireza0/s-ui/core/identity"
+	"github.com/anytls/sing-anytls/padding"
+	"github.com/anytls/sing-anytls/session"
+	singatomic "github.com/sagernet/sing/common/atomic"
+	"github.com/sagernet/sing/common/auth"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+// serviceUser is the authenticated table entry for one rendered row. Verified
+// means the same-instance row evidence matched this principal, so only then
+// may the handler attach provenance to the routed connection.
+type serviceUser struct {
+	Name      string
+	Password  string
+	Principal identity.Principal
+	Slot      int
+	Verified  bool
+}
+
+type Service struct {
+	users           stdatomic.Pointer[map[[32]byte]serviceUser]
+	padding         singatomic.TypedValue[*padding.PaddingFactory]
+	handler         N.TCPConnectionHandlerEx
+	fallbackHandler N.TCPConnectionHandlerEx
+	logger          logger.ContextLogger
+}
+
+type ServiceConfig struct {
+	PaddingScheme   []byte
+	Users           []serviceUser
+	Handler         N.TCPConnectionHandlerEx
+	FallbackHandler N.TCPConnectionHandlerEx
+	Logger          logger.ContextLogger
+}
+
+func userTable(users []serviceUser) *map[[32]byte]serviceUser {
+	table := make(map[[32]byte]serviceUser, len(users))
+	for _, user := range users {
+		table[sha256.Sum256([]byte(user.Password))] = user
+	}
+	return &table
+}
+
+func NewService(config ServiceConfig) (*Service, error) {
+	service := &Service{
+		handler:         config.Handler,
+		fallbackHandler: config.FallbackHandler,
+		logger:          config.Logger,
+	}
+	if service.handler == nil || service.logger == nil {
+		return nil, os.ErrInvalid
+	}
+	service.users.Store(userTable(config.Users))
+	if !padding.UpdatePaddingScheme(config.PaddingScheme, &service.padding) {
+		return nil, errors.New("incorrect padding scheme format")
+	}
+	return service, nil
+}
+
+func (s *Service) UpdateUsers(users []serviceUser) {
+	s.users.Store(userTable(users))
+}
+
+func (s *Service) lookup(hash [32]byte) (serviceUser, bool) {
+	table := s.users.Load()
+	if table == nil {
+		return serviceUser{}, false
+	}
+	user, ok := (*table)[hash]
+	return user, ok
+}
+
+// NewConnection `conn` should be plaintext
+func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
+	b := buf.NewPacket()
+	defer b.Release()
+
+	n, err := b.ReadOnceFrom(conn)
+	if err != nil {
+		return err
+	}
+	conn = bufio.NewCachedConn(conn, b)
+
+	by, err := b.ReadBytes(32)
+	if err != nil {
+		b.Resize(0, n)
+		return s.fallback(ctx, conn, source, err, onClose)
+	}
+	var passwordSha256 [32]byte
+	copy(passwordSha256[:], by)
+	user, ok := s.lookup(passwordSha256)
+	if ok {
+		ctx = auth.ContextWithUser(ctx, user)
+	} else {
+		b.Resize(0, n)
+		return s.fallback(ctx, conn, source, E.New("unknown user password"), onClose)
+	}
+	by, err = b.ReadBytes(2)
+	if err != nil {
+		b.Resize(0, n)
+		return s.fallback(ctx, conn, source, E.Extend(err, "read padding length"), onClose)
+	}
+	paddingLen := binary.BigEndian.Uint16(by)
+	if paddingLen > 0 {
+		_, err = b.ReadBytes(int(paddingLen))
+		if err != nil {
+			b.Resize(0, n)
+			return s.fallback(ctx, conn, source, E.Extend(err, "read padding"), onClose)
+		}
+	}
+
+	serverSession := session.NewServerSession(conn, func(stream *session.Stream) {
+		destination, err := M.SocksaddrSerializer.ReadAddrPort(stream)
+		if err != nil {
+			s.logger.ErrorContext(ctx, "ReadAddrPort:", err)
+			return
+		}
+		s.handler.NewConnectionEx(ctx, stream, source, destination, onClose)
+	}, &s.padding, s.logger)
+	serverSession.Run()
+	serverSession.Close()
+	return nil
+}
+
+func (s *Service) fallback(ctx context.Context, conn net.Conn, source M.Socksaddr, err error, onClose N.CloseHandlerFunc) error {
+	if s.fallbackHandler == nil {
+		return E.Extend(err, "fallback disabled")
+	}
+	s.fallbackHandler.NewConnectionEx(ctx, conn, source, M.Socksaddr{}, onClose)
+	return nil
+}

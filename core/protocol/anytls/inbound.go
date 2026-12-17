@@ -5,6 +5,8 @@ import (
 	"net"
 	"strings"
 
+	"github.com/alireza0/s-ui/core/identity"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -23,7 +25,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
-	anytls "github.com/anytls/sing-anytls"
 	"github.com/anytls/sing-anytls/padding"
 )
 
@@ -33,19 +34,23 @@ func RegisterInbound(registry *inbound.Registry) {
 
 type Inbound struct {
 	inbound.Adapter
-	tlsConfig tls.ServerConfig
-	router    adapter.ConnectionRouterEx
-	logger    logger.ContextLogger
-	listener  *listener.Listener
-	service   *anytls.Service
-	sessions  *usersession.Registry
+	identities *identity.Registry
+	tlsConfig  tls.ServerConfig
+	router     adapter.ConnectionRouterEx
+	logger     logger.ContextLogger
+	listener   *listener.Listener
+	service    *Service
+	usage      *usageorigin.Holder
+	sessions   *usersession.Registry
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.AnyTLSInboundOptions) (adapter.Inbound, error) {
 	inbound := &Inbound{
-		Adapter: inbound.NewAdapter(C.TypeAnyTLS, tag),
-		router:  uot.NewRouter(router, logger),
-		logger:  logger,
+		Adapter:    inbound.NewAdapter(C.TypeAnyTLS, tag),
+		router:     uot.NewRouter(router, logger),
+		logger:     logger,
+		identities: identity.RegistryFromContext(ctx),
+		usage:      usageorigin.NewHolder(ctx, usageorigin.FromContext(ctx)),
 	}
 
 	if options.TLS != nil && options.TLS.Enabled {
@@ -61,10 +66,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		paddingScheme = []byte(strings.Join(options.PaddingScheme, "\n"))
 	}
 
-	service, err := anytls.NewService(anytls.ServiceConfig{
-		Users: common.Map(options.Users, func(it option.AnyTLSUser) anytls.User {
-			return anytls.User(it)
-		}),
+	service, err := NewService(ServiceConfig{
+		Users:         inbound.serviceUsers(options.Users, usageorigin.FromContext(ctx)),
 		PaddingScheme: paddingScheme,
 		Handler:       (*inboundHandler)(inbound),
 		Logger:        logger,
@@ -142,10 +145,15 @@ func (h *inboundHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sou
 	metadata.Source = source
 	metadata.ClientAddr = sbListener.ClientAddrFromContext(ctx)
 	metadata.Destination = destination.Unwrap()
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
-		metadata.User = userName
-		h.sessions.Bind(userName, source.String())
-		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
+	user, loaded := auth.UserFromContext[serviceUser](ctx)
+	if loaded && user.Verified {
+		ctx = identity.WithPrincipal(ctx, user.Principal)
+		ctx = h.usage.ApplySlot(ctx, user.Slot, user.Principal.ClientID)
+	}
+	if loaded && user.Name != "" {
+		metadata.User = user.Name
+		h.sessions.Bind(user.Name, source.String())
+		h.logger.InfoContext(ctx, "[", user.Name, "] inbound connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	}

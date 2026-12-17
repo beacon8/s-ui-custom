@@ -77,7 +77,7 @@ func updateInboundUsers(inb adapter.Inbound, decoded any, vless []VLESSUsageOrig
 		}
 	case *option.AnyTLSInboundOptions:
 		if in, ok := inb.(*suiAnytls.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return true, in.UpdateUsersWithUsage(options.Users, rows)
 		}
 	case *option.SnellInboundOptions:
 		if len(options.Users) == 0 {
