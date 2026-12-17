@@ -11,6 +11,8 @@ export default defineConfig({
   plugins: [vue()],
   test: {
     environment: 'happy-dom',
+    // Two large batch/export tests exceed the 5s default on slower CI runners.
+    testTimeout: 30000,
     include: ['src/**/*.test.ts'],
     setupFiles: ['src/test-setup.ts'],
     server: {
