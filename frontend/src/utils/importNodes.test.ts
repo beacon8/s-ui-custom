@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { classifyNodeLines, importGroupName } from './importNodes'
+import { classifyNodeLines, importGroupName, localizeImportErrorCode } from './importNodes'
 
 describe('classifyNodeLines', () => {
   it('keeps original line numbers across blank lines', () => {
@@ -29,5 +29,16 @@ describe('importGroupName', () => {
   it('is empty without a prefix or members', () => {
     expect(importGroupName('  ', 1, 3)).toBe('')
     expect(importGroupName('US', 1, 0)).toBe('')
+  })
+})
+
+
+describe('localizeImportErrorCode', () => {
+  it('maps known codes for the Chinese UI and keeps other locales on the original server message', () => {
+    expect(localizeImportErrorCode('CLIENT_NAME_CONFLICT', 'client name is already in use', 'zhHans')).toBe('客户名称已被占用')
+    expect(localizeImportErrorCode('OUTBOUND_TAG_CONFLICT', 'outbound tag is already in use', 'zhHans')).toBe('出站标签已被占用')
+    expect(localizeImportErrorCode('SOME_FUTURE_CODE', 'future error', 'zhHans')).toBe('导入失败，请稍后重试。')
+    expect(localizeImportErrorCode('CLIENT_NAME_CONFLICT', 'client name is already in use', 'en')).toBe('client name is already in use')
+    expect(localizeImportErrorCode('SOME_FUTURE_CODE', 'future error', 'zhtw')).toBe('future error')
   })
 })

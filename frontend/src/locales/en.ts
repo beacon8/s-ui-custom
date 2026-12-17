@@ -1552,6 +1552,7 @@ export default {
     personalSubscription: "Personal subscription",
     copyPersonalSubscription: "Copy personal link",
     errors: "Issues",
+    line: "Line",
     errorCode: "Code",
     errorMessage: "Message",
     conflict: "Conflict",

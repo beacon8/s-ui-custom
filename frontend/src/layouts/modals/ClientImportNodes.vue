@@ -338,7 +338,7 @@
           {{ $t('importNodes.errors') }}
         </div>
         <a-table
-          :data-source="issues"
+          :data-source="displayIssues"
           :columns="issueColumns"
           :pagination="false"
           :row-key="(r: ImportIssue, i: number) => String(r.code + '-' + (r.index ?? i))"
@@ -399,7 +399,7 @@ import { useRemoteOptions } from '@/clients/useRemoteOptions'
 import { i18n } from '@/locales'
 import { push } from 'notivue'
 import { computed, reactive, ref, watch, onUnmounted } from 'vue'
-import { classifyNodeLines, importGroupName } from '@/utils/importNodes'
+import { classifyNodeLines, importGroupName, localizeImportErrorCode } from '@/utils/importNodes'
 
 interface ImportIssue {
   code: string
@@ -536,18 +536,32 @@ function nodeLines() {
 const canSubmit = computed(() => nodeLines().length > 0 && form.inboundIds.length > 0)
 const groupPreview = computed(() => importGroupName(form.prefix, form.startId, nodeLines().length) || '—')
 const issues = computed((): ImportIssue[] => {
+  const failed = failedBatch.value?.errors ?? []
+  if (failed.length > 0) return failed
   const list = result.value?.errors ?? preview.value?.errors ?? []
-  return list.length > 0 ? list : (failedBatch.value?.errors ?? [])
+  return list.length > 0 ? list : failed
 })
 const failedBatch = ref<ImportFailure | null>(null)
 
-const previewColumns = [
-  { title: 'Line', dataIndex: 'line', key: 'line', width: 64 },
-  { title: i18n.global.t('client.name'), dataIndex: 'clientName', key: 'clientName' },
-  { title: i18n.global.t('outbounds'), dataIndex: 'outboundTag', key: 'outboundTag' },
-  { title: i18n.global.t('protocol'), dataIndex: 'protocol', key: 'protocol' },
-  { title: i18n.global.t('importNodes.address'), dataIndex: 'address', key: 'address' },
-]
+function localizedImportError(code: string | undefined, fallback: string): string {
+  return localizeImportErrorCode(code, fallback || i18n.global.t('failed'), String(i18n.global.locale.value))
+}
+
+const displayIssues = computed((): ImportIssue[] => issues.value.map(issue => ({
+  ...issue,
+  message: localizedImportError(issue.code, issue.message),
+})))
+
+const previewColumns = computed(() => {
+  void i18n.global.locale.value
+  return [
+    { title: i18n.global.t('importNodes.line'), dataIndex: 'line', key: 'line', width: 64 },
+    { title: i18n.global.t('client.name'), dataIndex: 'clientName', key: 'clientName' },
+    { title: i18n.global.t('outbounds'), dataIndex: 'outboundTag', key: 'outboundTag' },
+    { title: i18n.global.t('protocol'), dataIndex: 'protocol', key: 'protocol' },
+    { title: i18n.global.t('importNodes.address'), dataIndex: 'address', key: 'address' },
+  ]
+})
 const resultColumns = [
   { title: 'ID', dataIndex: 'clientId', key: 'clientId', width: 70 },
   { title: i18n.global.t('client.name'), dataIndex: 'clientName', key: 'clientName' },
@@ -556,12 +570,15 @@ const resultColumns = [
   { title: i18n.global.t('protocol'), dataIndex: 'protocol', key: 'protocol' },
   { title: i18n.global.t('importNodes.address'), dataIndex: 'address', key: 'address' },
 ]
-const issueColumns = [
-  { title: 'Line', dataIndex: 'line', key: 'line', width: 64 },
-  { title: i18n.global.t('importNodes.errorCode'), dataIndex: 'code', key: 'code' },
-  { title: i18n.global.t('importNodes.errorMessage'), dataIndex: 'message', key: 'message' },
-  { title: i18n.global.t('importNodes.conflict'), dataIndex: 'conflict', key: 'conflict' },
-]
+const issueColumns = computed(() => {
+  void i18n.global.locale.value
+  return [
+    { title: i18n.global.t('importNodes.line'), dataIndex: 'line', key: 'line', width: 64 },
+    { title: i18n.global.t('importNodes.errorCode'), dataIndex: 'code', key: 'code' },
+    { title: i18n.global.t('importNodes.errorMessage'), dataIndex: 'message', key: 'message' },
+    { title: i18n.global.t('importNodes.conflict'), dataIndex: 'conflict', key: 'conflict' },
+  ]
+})
 
 watch(form, () => {
   if (submitting.value) return
@@ -668,8 +685,12 @@ async function runPreview() {
   if (response.ok && response.msg.success) {
     preview.value = response.msg.obj as ImportResult
   } else {
-    failedBatch.value = (response.msg.obj as ImportFailure) ?? null
-    errorMessage.value = response.msg.msg || (response.msg.obj as ImportFailure)?.message || i18n.global.t('failed')
+    const failure = (response.msg.obj as ImportFailure) ?? null
+    failedBatch.value = failure
+    errorMessage.value = localizedImportError(
+      failure?.code,
+      response.msg.msg || failure?.message || i18n.global.t('failed'),
+    )
   }
 }
 
@@ -695,7 +716,10 @@ async function submit() {
   }
   const failure = (response.msg.obj as ImportFailure) ?? null
   failedBatch.value = failure
-  errorMessage.value = response.msg.msg || failure?.message || i18n.global.t('failed')
+  errorMessage.value = localizedImportError(
+    failure?.code,
+    response.msg.msg || failure?.message || i18n.global.t('failed'),
+  )
   if (failure?.batchId) {
     failedBatchId.value = failure.batchId
   }
@@ -725,7 +749,10 @@ async function reapply() {
   } catch (error: unknown) {
     const err = error as { response?: { data?: Envelope<ImportFailure> } }
     const failure = err.response?.data?.obj
-    errorMessage.value = err.response?.data?.msg || failure?.message || String(error)
+    errorMessage.value = localizedImportError(
+      failure?.code,
+      err.response?.data?.msg || failure?.message || String(error),
+    )
   } finally {
     reapplying.value = false
   }

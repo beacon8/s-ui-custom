@@ -1550,6 +1550,7 @@ export default {
     personalSubscription: "個人訂閱",
     copyPersonalSubscription: "複製個人連結",
     errors: "問題",
+    line: "行號",
     errorCode: "錯誤碼",
     errorMessage: "說明",
     conflict: "衝突項",

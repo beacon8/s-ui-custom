@@ -1550,6 +1550,7 @@ export default {
     personalSubscription: "个人订阅",
     copyPersonalSubscription: "复制个人链接",
     errors: "问题",
+    line: "行号",
     errorCode: "错误码",
     errorMessage: "说明",
     conflict: "冲突项",
