@@ -56,11 +56,19 @@ type ConfigSectionSaveResult struct {
 }
 
 type configSectionWrite struct {
-	Section      string
-	Version      string
-	Value        json.RawMessage
-	SavedValue   json.RawMessage
-	SavedVersion string
+	Section                 string
+	Version                 string
+	Value                   json.RawMessage
+	SavedValue              json.RawMessage
+	SavedVersion            string
+	RemovedBindingClientIDs []uint
+}
+
+// ConfigSectionSaveOptions carries route-section changes that are not part of
+// the sing-box route JSON itself. RemovedBindingClientIDs are managed route
+// rows the operator deleted or replaced with explicit rules in the same save.
+type ConfigSectionSaveOptions struct {
+	RemovedBindingClientIDs []uint
 }
 
 func normalizeConfigSection(section string) (string, error) {
@@ -308,6 +316,10 @@ func mergeConfigSectionTx(tx *gorm.DB, write *configSectionWrite) (json.RawMessa
 // version/publish machinery. A stale or malformed request leaves no section
 // write, audit row or core version change.
 func (s *ConfigService) SaveConfigSection(section string, version string, value json.RawMessage, loginUser string, hostname string) (*ConfigSectionSaveResult, error) {
+	return s.SaveConfigSectionWithOptions(section, version, value, ConfigSectionSaveOptions{}, loginUser, hostname)
+}
+
+func (s *ConfigService) SaveConfigSectionWithOptions(section string, version string, value json.RawMessage, opts ConfigSectionSaveOptions, loginUser string, hostname string) (*ConfigSectionSaveResult, error) {
 	sec, err := normalizeConfigSection(section)
 	if err != nil {
 		return nil, err
@@ -319,10 +331,28 @@ func (s *ConfigService) SaveConfigSection(section string, version string, value 
 	if err := validateConfigSectionValue(sec, value); err != nil {
 		return nil, err
 	}
+	var removed []uint
+	if len(opts.RemovedBindingClientIDs) > 0 {
+		if sec != configSectionRoute {
+			return nil, configSectionErr("INVALID_SECTION_VALUE", "removedBindingClientIds", "removedBindingClientIds is only supported for the route section")
+		}
+		seen := make(map[uint]bool, len(opts.RemovedBindingClientIDs))
+		for _, id := range opts.RemovedBindingClientIDs {
+			if id == 0 {
+				return nil, configSectionErr("INVALID_SECTION_VALUE", "removedBindingClientIds", "removedBindingClientIds entries must be positive client ids")
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			removed = append(removed, id)
+		}
+	}
 	write := &configSectionWrite{
-		Section: sec,
-		Version: version,
-		Value:   append(json.RawMessage(nil), value...),
+		Section:                 sec,
+		Version:                 version,
+		Value:                   append(json.RawMessage(nil), value...),
+		RemovedBindingClientIDs: removed,
 	}
 	applyOut := &ConfigSectionApply{}
 	_, err = s.saveInternal("config", "section", write.Value, "", loginUser, hostname, write, applyOut)

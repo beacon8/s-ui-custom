@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { installTransport, ok, type TestTransport, type TransportReply, type RecordedRequest } from '@/clients/testTransport'
+import { fail, installTransport, ok, type TestTransport, type TransportReply, type RecordedRequest } from '@/clients/testTransport'
 import { setAuthenticated, clearAuthenticated } from '@/plugins/auth'
 import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
@@ -122,11 +122,11 @@ describe('Rules generated managed route rows', () => {
     for (const row of rows.slice(2)) {
       expect(row.attributes('draggable')).toBeUndefined()
       expect(row.attributes('data-managed-row')).toBeTruthy()
-      expect(row.findAll('button')).toHaveLength(0)
-      expect(row.text()).toContain(i18n.global.t('rule.managed.badge'))
+      expect(row.findAll('button').length).toBe(4)
+      expect(row.text()).not.toContain(i18n.global.t('rule.managed.badge'))
     }
     rows.slice(0, 2).forEach(row => {
-      expect(row.findAll('button').length).toBeGreaterThan(0)
+      expect(row.findAll('button').length).toBe(4)
     })
     // Manual editing state remains manual-only.
     const vm = wrapper!.vm as unknown as Record<string, any>
@@ -231,5 +231,121 @@ describe('Rules generated managed route rows', () => {
     expect(vm.rules.map((rule: { outbound?: string }) => rule.outbound)).toEqual(['manual-edit', 'manual-one'])
     expect(ruleRows().some(row => row.attributes('data-managed-row'))).toBe(true)
     expect(ruleRows().filter(row => row.attributes('draggable') === 'true')).toHaveLength(2)
+  })
+
+  it('edits, reorders and deletes imported route rows and persists them like manual rules', async () => {
+    let manualRules: Array<Record<string, unknown>> = [
+      { action: 'sniff' },
+      { action: 'hijack-dns' },
+      { action: 'route', outbound: 'manual-one', domain_suffix: ['one.example'] },
+      { action: 'route', outbound: 'manual-two', domain_suffix: ['two.example'] },
+    ]
+    let managed = usRows(6)
+    let version = 1
+    transport.setHandler((req: RecordedRequest) => {
+      if (req.url === 'api/clients/bootstrap') return ok({ revision: 'r', maintenance: false })
+      if (req.url === 'api/config/sections/route' && req.method === 'GET') {
+        return ok({ section: 'route', version: `r${version}`, value: { final: 'direct', rules: manualRules, rule_set: [] } })
+      }
+      if (req.url === 'api/config/sections/route' && req.method === 'POST') {
+        const data = req.data as { value: { rules: Array<Record<string, unknown>> }, removedBindingClientIds?: number[] }
+        manualRules = data.value.rules
+        const removed = new Set(data.removedBindingClientIds ?? [])
+        managed = managed.filter(row => !removed.has(row.clientId))
+        version++
+        return ok({ section: 'route', version: `r${version}`, value: { final: 'direct', rules: manualRules, rule_set: [] }, apply: { state: 'applied' } })
+      }
+      if (req.url === 'api/config/managed-route-rules') return managedPage(managed)
+      return ok({})
+    })
+    const vm = await openRules()
+    expect(ruleRows()).toHaveLength(10)
+    const byText = (needle: string) => wrapper!.findAll('tbody tr.ant-table-row').find(row => row.text().includes(needle))!
+    const rowRecord = (needle: string) => vm.displayedRuleRows.find((row: Record<string, unknown>) => {
+      const users = Array.isArray(row.auth_user) ? row.auth_user.join(',') : row.auth_user
+      return String(users ?? '').includes(needle) || String(row.outbound ?? '').includes(needle)
+    })
+
+    // Cancel leaves the managed row unchanged and does not create pending edits.
+    vm.showManagedRuleModal(rowRecord('out-US-001'))
+    await settle()
+    vm.closeRuleModal()
+    await settle()
+    expect(vm.managedEdits).toEqual({})
+    expect(vm.managedRemoved).toEqual({})
+    expect(byText('out-US-001').text()).toContain('US-001')
+
+    // Edit match condition and outbound.
+    vm.showManagedRuleModal(rowRecord('out-US-001'))
+    await settle()
+    vm.saveRuleModal({ auth_user: ['US-001'], domain_suffix: ['edited.example'], action: 'route', outbound: 'out-edit' })
+    await settle()
+    expect(byText('US-001').text()).toContain('edited.example')
+    expect(byText('US-001').text()).toContain('out-edit')
+
+    // Move US-006 down past the first manual rule; it becomes an explicit rule.
+    vm.moveRuleRow(rowRecord('out-US-006'), 1)
+    await settle()
+    const order = wrapper!.findAll('tbody tr.ant-table-row').map(row => row.text())
+    const manualPos = order.findIndex(text => text.includes('manual-one'))
+    const movedPos = order.findIndex(text => text.includes('out-US-006'))
+    expect(manualPos).toBeGreaterThan(0)
+    expect(movedPos).toBeGreaterThan(manualPos)
+
+    // Delete a still-generated imported row from the draft, then save all once.
+    vm.removeRuleRow(rowRecord('out-US-003'))
+    await settle()
+    expect(vm.stateChange).toBe(true)
+    const saving = vm.saveConfig()
+    await settle()
+    await saving
+    await settle()
+    const posts = transport.find('POST', 'api/config/sections/route')
+    expect(posts).toHaveLength(1)
+    const body = posts[0].data as { value: { rules: Array<Record<string, unknown>> }, removedBindingClientIds: number[] }
+    expect(body.removedBindingClientIds).toEqual(expect.arrayContaining([1, 3, 6]))
+    expect(body.value.rules.map(rule => rule.outbound ?? rule.action)).toEqual([
+      'sniff', 'hijack-dns', 'out-edit', 'manual-one', 'out-US-006', 'manual-two',
+    ])
+    expect(body.value.rules.some(rule => rule.outbound === 'out-US-003')).toBe(false)
+    expect(vm.managedEdits).toEqual({})
+    expect(vm.managedRemoved).toEqual({})
+    expect(ruleRows()).toHaveLength(9)
+    expect(ruleRows().some(row => row.text().includes('US-003'))).toBe(false)
+
+    // Reload the page from the updated server state: edits survive, untouched
+    // imported bindings remain present and nothing is duplicated.
+    wrapper!.unmount()
+    wrapper = undefined
+    const reloaded = await openRules()
+    expect(reloaded.rules.map((rule: Record<string, unknown>) => rule.outbound ?? rule.action)).toEqual([
+      'sniff', 'hijack-dns', 'out-edit', 'manual-one', 'out-US-006', 'manual-two',
+    ])
+    expect(ruleRows()).toHaveLength(9)
+    expect(ruleRows().some(row => row.text().includes('edited.example') && row.text().includes('out-edit'))).toBe(true)
+    expect(ruleRows().some(row => row.text().includes('US-002'))).toBe(true)
+    expect(ruleRows().some(row => row.text().includes('US-005'))).toBe(true)
+    expect(ruleRows().some(row => row.text().includes('US-003'))).toBe(false)
+  })
+
+  it('keeps pending managed edits and server state intact when saving fails', async () => {
+    const vm = await openRules()
+    const record = vm.displayedRuleRows.find((row: Record<string, unknown>) => row.__managed && row.__bindingTag === 'socks-a')
+    vm.showManagedRuleModal(record)
+    await settle()
+    vm.saveRuleModal({ auth_user: ['alice'], domain_suffix: ['failed.example'], action: 'route', outbound: 'out-edit' })
+    await settle()
+    transport.setHandler((req: RecordedRequest) => {
+      if (req.url === 'api/clients/bootstrap') return ok({ revision: 'r', maintenance: false })
+      if (req.url === 'api/config/sections/route' && req.method === 'GET') return routeSection()
+      if (req.url === 'api/config/sections/route' && req.method === 'POST') return fail('save failed')
+      if (req.url === 'api/config/managed-route-rules') return managedPage([managedRow(1, 'alice', 11, 'socks-a')])
+      return ok({})
+    })
+    await vm.saveConfig()
+    await settle()
+    expect(vm.errorMessage).toBe('save failed')
+    expect(vm.managedEdits[1]).toMatchObject({ domain_suffix: ['failed.example'], outbound: 'out-edit' })
+    expect(ruleRows().some(row => row.text().includes('failed.example'))).toBe(true)
   })
 })

@@ -642,6 +642,11 @@ func (s *ConfigService) saveWithInboundSelection(obj string, act string, data js
 			if err != nil {
 				return nil, err
 			}
+			if sectionWrite.Section == configSectionRoute {
+				if err = applyRouteSectionBindingChangesTx(tx, configData, sectionWrite.RemovedBindingClientIDs); err != nil {
+					return nil, err
+				}
+			}
 		}
 		stripped, stripErr := stripManagedRouteRules(tx, configData)
 		if stripErr != nil {

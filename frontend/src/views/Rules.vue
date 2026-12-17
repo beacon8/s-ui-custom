@@ -362,22 +362,13 @@
             {{ $t((record.invert ?? false) ? 'yes' : 'no') }}
           </template>
           <template v-else-if="column.key === 'actions'">
-            <a-tag
-              v-if="record.__managed"
-              color="blue"
-            >
-              {{ $t('rule.managed.badge') }}
-            </a-tag>
-            <a-space
-              v-else
-              size="small"
-            >
+            <a-space size="small">
               <a-tooltip :title="$t('actions.edit')">
                 <a-button
                   type="text"
                   shape="circle"
                   :aria-label="$t('actions.edit')"
-                  @click="showRuleModal(record.__index)"
+                  @click="editRuleRow(record)"
                 >
                   <template #icon>
                     <AppIcon name="file-edit" />
@@ -389,7 +380,7 @@
                 :ok-text="$t('yes')"
                 :cancel-text="$t('no')"
                 ok-type="danger"
-                @confirm="delRule(record.__index)"
+                @confirm="removeRuleRow(record)"
               >
                 <a-tooltip :title="$t('actions.del')">
                   <a-button
@@ -409,8 +400,8 @@
                   type="text"
                   shape="circle"
                   :aria-label="$t('actions.moveUp')"
-                  :disabled="record.__index === 0"
-                  @click="moveRule(record.__index, -1)"
+                  :disabled="!canMoveRuleRow(record, -1)"
+                  @click="moveRuleRow(record, -1)"
                 >
                   <template #icon>
                     <AppIcon name="arrow-up" />
@@ -422,8 +413,8 @@
                   type="text"
                   shape="circle"
                   :aria-label="$t('actions.moveDown')"
-                  :disabled="record.__index === rules.length - 1"
-                  @click="moveRule(record.__index, 1)"
+                  :disabled="!canMoveRuleRow(record, 1)"
+                  @click="moveRuleRow(record, 1)"
                 >
                   <template #icon>
                     <AppIcon name="arrow-down" />
@@ -612,6 +603,8 @@ const loadRouteSection = async () => {
     routeDraft.value = cloneConfigSectionValue(loaded, emptyRoute())
     savedRoute.value = cloneConfigSectionValue(loaded, emptyRoute())
     routeVersion.value = version
+    managedEdits.value = {}
+    managedRemoved.value = {}
     saveNotice.value = ''
     applyResult.value = undefined
   } finally {
@@ -661,7 +654,43 @@ const routeMark = computed({
   }
 })
 
-const stateChange = computed(() => FindDiff.deepCompare(routeDraft.value, savedRoute.value))
+// Managed rows that have been edited or removed in this draft. Edits stay in
+// their binding slot until save; removing/moving a row takes the binding out of
+// the generated set in the same save transaction.
+const managedEdits = ref<Record<number, RuleEntry>>({})
+const managedRemoved = ref<Record<number, boolean>>({})
+const managedDirty = computed(() =>
+  Object.keys(managedEdits.value).length > 0 || Object.keys(managedRemoved.value).length > 0,
+)
+const stateChange = computed(() => FindDiff.deepCompare(routeDraft.value, savedRoute.value) || managedDirty.value)
+
+const buildRequestedRoute = (): RouteBlock => {
+  const draft = cloneConfigSectionValue(routeDraft.value, emptyRoute())
+  const editEntries = Object.entries(managedEdits.value)
+  if (editEntries.length > 0) {
+    const order = new Map(managedRules.value.map((row, index) => [row.clientId, index]))
+    editEntries.sort((a, b) => (order.get(Number(a[0])) ?? Number.MAX_SAFE_INTEGER) - (order.get(Number(b[0])) ?? Number.MAX_SAFE_INTEGER))
+    const editedRules = editEntries.map(([, rule]) => JSON.parse(JSON.stringify(rule)) as RuleEntry)
+    let insertAt = 0
+    while (insertAt < draft.rules!.length) {
+      const action = String(draft.rules![insertAt].action ?? '')
+      if (action === 'sniff' || action === 'hijack-dns') {
+        insertAt++
+        continue
+      }
+      break
+    }
+    draft.rules!.splice(insertAt, 0, ...editedRules)
+  }
+  return draft
+}
+
+const pendingRemovedBindingIds = (): number[] => {
+  const ids = new Set<number>()
+  Object.keys(managedEdits.value).forEach(key => ids.add(Number(key)))
+  Object.keys(managedRemoved.value).forEach(key => { if (managedRemoved.value[Number(key)]) ids.add(Number(key)) })
+  return [...ids]
+}
 
 const saveConfig = async () => {
   if (loading.value || !sectionReady.value || !alive || basicsHidden()) return
@@ -669,9 +698,13 @@ const saveConfig = async () => {
   errorMessage.value = ''
   saveNotice.value = ''
   applyResult.value = undefined
-  const requestedDraft = cloneConfigSectionValue(routeDraft.value, emptyRoute())
+  const draftBeforeSave = cloneConfigSectionValue(routeDraft.value, emptyRoute())
+  const requestedDraft = buildRequestedRoute()
+  const editsBeforeSave = JSON.stringify(managedEdits.value)
+  const removedBeforeSave = JSON.stringify(managedRemoved.value)
+  const removedBindingClientIds = pendingRemovedBindingIds()
   try {
-    const msg = await saveConfigSection('route', requestedDraft, routeVersion.value)
+    const msg = await saveConfigSection('route', requestedDraft, routeVersion.value, removedBindingClientIds)
     if (!alive) return
     const version = typeof msg.obj?.version === 'string' ? msg.obj.version.trim() : ''
     if (!msg.success || !msg.obj || !version || !validRouteRead(msg.obj.value)) {
@@ -680,15 +713,20 @@ const saveConfig = async () => {
       return
     }
     const saved = normalizeRoute(msg.obj.value)
-    const editedDuringSave = !FindDiff.deepCompare(routeDraft.value, requestedDraft)
+    const editedDuringSave = !FindDiff.deepCompare(routeDraft.value, draftBeforeSave)
+      || JSON.stringify(managedEdits.value) !== editsBeforeSave
+      || JSON.stringify(managedRemoved.value) !== removedBeforeSave
     savedRoute.value = cloneConfigSectionValue(saved, emptyRoute())
     if (!editedDuringSave) {
       routeDraft.value = cloneConfigSectionValue(saved, emptyRoute())
+      managedEdits.value = {}
+      managedRemoved.value = {}
     }
     routeVersion.value = version
     applyResult.value = msg.obj.apply
     saveNotice.value = configSectionApplyNotice(msg.obj.apply, (key: string) => i18n.global.t(key))
     push.success({ title: i18n.global.t('success'), message: saveNotice.value })
+    refreshManagedRules()
   } finally {
     loading.value = false
   }
@@ -710,14 +748,15 @@ const rulesets = computed((): ruleset[] => {
 
 type RulesetRow = ruleset & { __index: number, __key: string | number }
 type RuleRow = RuleEntry & { __index: number, __key: number, __displayIndex?: number }
-type ManagedRuleDisplayRow = {
+type ManagedRuleDisplayRow = RuleEntry & {
   __managed: true
   __key: string
   __index: number
   __displayIndex: number
-  action: 'route'
-  auth_user: string[]
-  outbound: string
+  __clientId: number
+  __clientName: string
+  __outboundId: number
+  __bindingTag: string
 }
 type RuleTableRow = RuleRow | ManagedRuleDisplayRow
 
@@ -736,10 +775,10 @@ const ruleRows = computed((): RuleRow[] => rules.value.map((item, index) => ({
 const tableLoading = useListLoading(() => ruleRows.value)
 const search = ref('')
 
-// Managed rules are generated from client_egress_bindings. They are shown in
-// the route table at the same canonical position the core injects them (after
-// leading sniff/hijack-dns rules), but stay outside routeDraft so manual edits
-// and saves cannot add, remove, reorder or duplicate generated rules.
+// Managed rules come from client_egress_bindings and are shown in the shared
+// route table. Unedited bindings keep their generated runtime route; editing,
+// moving or deleting a row turns that binding into an explicit stored rule (or
+// removes the route) in the same save transaction.
 const managedRules = ref<ManagedRouteRuleRow[]>([])
 const managedTotal = ref(0)
 const managedAllTotal = ref(0)
@@ -787,8 +826,16 @@ const managedInsertAt = computed(() => {
   return insertAt
 })
 
-const ruleTotalCount = computed(() => rules.value.length + managedAllTotal.value)
-const filteredRuleCount = computed(() => manualFilteredRows.value.length + managedTotal.value)
+const removedBindingCount = computed(() => Object.keys(managedRemoved.value).filter(key => managedRemoved.value[Number(key)]).length)
+const effectiveManagedTotal = computed(() => Math.max(0, managedTotal.value - removedBindingCount.value))
+const effectiveManagedAllTotal = computed(() => Math.max(0, managedAllTotal.value - removedBindingCount.value))
+const visibleManagedRules = computed(() => managedRules.value.filter(row => !managedRemoved.value[row.clientId]))
+
+const managedRuleEntry = (row: ManagedRouteRuleRow): RuleEntry =>
+  managedEdits.value[row.clientId] ?? { auth_user: [row.clientName], action: 'route', outbound: row.outboundTag }
+
+const ruleTotalCount = computed(() => rules.value.length + effectiveManagedAllTotal.value)
+const filteredRuleCount = computed(() => manualFilteredRows.value.length + effectiveManagedTotal.value)
 
 const displayedRuleRows = computed((): RuleTableRow[] => {
   const pageSize = rulePage.pageSize
@@ -796,8 +843,8 @@ const displayedRuleRows = computed((): RuleTableRow[] => {
   const end = start + pageSize
   const manual = manualFilteredRows.value
   const insertAt = managedInsertAt.value
-  const totalManaged = managedTotal.value
-  const managed = managedRules.value
+  const totalManaged = effectiveManagedTotal.value
+  const managed = visibleManagedRules.value
   const managedOffset = managedSliceStart.value
   const rows: RuleTableRow[] = []
   for (let pos = start; pos < end; pos++) {
@@ -809,14 +856,17 @@ const displayedRuleRows = computed((): RuleTableRow[] => {
     if (pos < insertAt + totalManaged) {
       const row = managed[pos - insertAt - managedOffset]
       if (!row) continue
+      const rule = managedRuleEntry(row)
       rows.push({
+        ...rule,
         __managed: true,
         __key: `managed-${row.clientId}`,
         __index: -1,
         __displayIndex: pos,
-        action: 'route',
-        auth_user: [row.clientName],
-        outbound: row.outboundTag,
+        __clientId: row.clientId,
+        __clientName: row.clientName,
+        __outboundId: row.outboundId,
+        __bindingTag: row.outboundTag,
       })
       continue
     }
@@ -1018,10 +1068,12 @@ const ruleHeaders = computed(() => [
 const rulesetTags = computed((): string[] => rulesets.value.map(rs => rs.tag))
 
 const ruleModal = ref({ visible: false, index: -1, data: '', defaultOutbound: 'direct' })
+const managedEditClientId = ref<number | null>(null)
 const ruleLookup = useRuleLookup(() => sectionReady.value && activeTab.value === 'rules')
 const newRuleLoading = ruleLookup.lookupLoading
 const showRuleModal = (index: number) => {
   if (!sectionReady.value) return
+  managedEditClientId.value = null
   const open = (defaultOutbound: string) => {
     ruleModal.value = { visible: true, index, data: index === -1 ? '' : JSON.stringify(rules.value[index]), defaultOutbound }
   }
@@ -1032,9 +1084,36 @@ const showRuleModal = (index: number) => {
     open('direct')
   }
 }
-const closeRuleModal = () => { ruleModal.value.visible = false }
+const showManagedRuleModal = (record: ManagedRuleDisplayRow) => {
+  if (!sectionReady.value) return
+  ruleLookup.cancelLookup()
+  const row: ManagedRouteRuleRow = {
+    clientId: record.__clientId,
+    clientName: record.__clientName,
+    outboundId: record.__outboundId,
+    outboundTag: record.__bindingTag,
+    binding: true,
+  }
+  managedEditClientId.value = record.__clientId
+  ruleModal.value = {
+    visible: true,
+    index: record.__displayIndex,
+    data: JSON.stringify(managedRuleEntry(row)),
+    defaultOutbound: 'direct',
+  }
+}
+const closeRuleModal = () => {
+  ruleModal.value.visible = false
+  managedEditClientId.value = null
+}
 const saveRuleModal = (data:RuleEntry) => {
   if (!sectionReady.value) return
+  if (managedEditClientId.value !== null) {
+    managedEdits.value = { ...managedEdits.value, [managedEditClientId.value]: data }
+    managedEditClientId.value = null
+    ruleModal.value.visible = false
+    return
+  }
   if (ruleModal.value.index == -1) rules.value.push(data)
   else rules.value[ruleModal.value.index] = data
   ruleModal.value.visible = false
@@ -1042,6 +1121,21 @@ const saveRuleModal = (data:RuleEntry) => {
 const delRule = (index: number) => {
   if (!sectionReady.value) return
   rules.value.splice(index, 1)
+}
+const delManagedRule = (clientId: number) => {
+  if (!sectionReady.value) return
+  const nextEdits = { ...managedEdits.value }
+  delete nextEdits[clientId]
+  managedEdits.value = nextEdits
+  managedRemoved.value = { ...managedRemoved.value, [clientId]: true }
+}
+const editRuleRow = (record: RuleTableRow) => {
+  if ('__managed' in record && record.__managed) showManagedRuleModal(record)
+  else showRuleModal((record as RuleRow).__index)
+}
+const removeRuleRow = (record: RuleTableRow) => {
+  if ('__managed' in record && record.__managed) delManagedRule(record.__clientId)
+  else delRule((record as RuleRow).__index)
 }
 
 const rulesetModal = ref({ visible: false, index: -1, data: "" })
@@ -1072,6 +1166,49 @@ const moveRule = (index: number, delta: number) => {
   if (target < 0 || target >= rules.value.length) return
   const [item] = rules.value.splice(index, 1)
   rules.value.splice(target, 0, item)
+}
+
+const moveManagedRule = (record: ManagedRuleDisplayRow, delta: number) => {
+  if (!sectionReady.value) return
+  const rows = displayedRuleRows.value
+  const currentPos = rows.findIndex(row => row.__key === record.__key)
+  const neighbor = currentPos >= 0 ? rows[currentPos + delta] : undefined
+  if (!neighbor) return
+  const row: ManagedRouteRuleRow = {
+    clientId: record.__clientId,
+    clientName: record.__clientName,
+    outboundId: record.__outboundId,
+    outboundTag: record.__bindingTag,
+    binding: true,
+  }
+  const rule = JSON.parse(JSON.stringify(managedRuleEntry(row))) as RuleEntry
+  let target = managedInsertAt.value
+  if (!('__managed' in neighbor && neighbor.__managed)) {
+    const manual = neighbor as RuleRow
+    target = delta < 0 ? manual.__index : manual.__index + 1
+  }
+  target = Math.max(0, Math.min(target, rules.value.length))
+  const nextEdits = { ...managedEdits.value }
+  delete nextEdits[record.__clientId]
+  managedEdits.value = nextEdits
+  rules.value.splice(target, 0, rule)
+  managedRemoved.value = { ...managedRemoved.value, [record.__clientId]: true }
+}
+
+const canMoveRuleRow = (record: RuleTableRow, delta: number): boolean => {
+  if ('__managed' in record && record.__managed) {
+    const rows = displayedRuleRows.value
+    const index = rows.findIndex(row => row.__key === record.__key)
+    return index >= 0 && index + delta >= 0 && index + delta < rows.length
+  }
+  const manual = record as RuleRow
+  const target = manual.__index + delta
+  return target >= 0 && target < rules.value.length
+}
+
+const moveRuleRow = (record: RuleTableRow, delta: number) => {
+  if ('__managed' in record && record.__managed) moveManagedRule(record, delta)
+  else moveRule((record as RuleRow).__index, delta)
 }
 
 const draggedItemIndex = ref<number | null>(null)

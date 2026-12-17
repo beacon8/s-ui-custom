@@ -27,8 +27,10 @@ export function getConfigSection<T = unknown>(section: ConfigSectionName): Promi
   return HttpUtils.get<ConfigSectionResponse<T>>(configSectionPath(section))
 }
 
-export function saveConfigSection<T = unknown>(section: ConfigSectionName, value: T, version: string): Promise<Msg<ConfigSectionSaveResponse<T>>> {
-  return HttpUtils.post<ConfigSectionSaveResponse<T>>(configSectionPath(section), { value, version }, {
+export function saveConfigSection<T = unknown>(section: ConfigSectionName, value: T, version: string, removedBindingClientIds: number[] = []): Promise<Msg<ConfigSectionSaveResponse<T>>> {
+  const body: Record<string, unknown> = { value, version }
+  if (removedBindingClientIds.length > 0) body.removedBindingClientIds = removedBindingClientIds
+  return HttpUtils.post<ConfigSectionSaveResponse<T>>(configSectionPath(section), body, {
     headers: JSON_HEADERS,
   }, true)
 }

@@ -708,6 +708,136 @@ func stripManagedRouteRules(db *gorm.DB, data json.RawMessage) (json.RawMessage,
 	return encoded, nil
 }
 
+type routeBindingSnapshot struct {
+	ClientID    uint   `gorm:"column:client_id"`
+	ClientName  string `gorm:"column:client_name"`
+	OutboundTag string `gorm:"column:outbound_tag"`
+}
+
+func loadRouteBindingSnapshotsTx(tx *gorm.DB) ([]routeBindingSnapshot, error) {
+	var rows []routeBindingSnapshot
+	err := tx.Table("client_egress_bindings").
+		Select("client_egress_bindings.client_id AS client_id, COALESCE(clients.name, '') AS client_name, COALESCE(outbounds.tag, '') AS outbound_tag").
+		Joins("LEFT JOIN clients ON clients.id = client_egress_bindings.client_id").
+		Joins("LEFT JOIN outbounds ON outbounds.id = client_egress_bindings.outbound_id").
+		Order("client_egress_bindings.client_id ASC").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if row.ClientName == "" || row.OutboundTag == "" {
+			return nil, common.NewError("managed route bindings reference incomplete client or outbound data")
+		}
+	}
+	return rows, nil
+}
+
+// applyRouteSectionBindingChangesTx turns route-section edits of managed
+// binding rows into real stored rules. Unedited bindings keep their generated
+// runtime rule; a binding that is deleted or whose client appears in an
+// explicit rule is removed in this same transaction so the old binding cannot
+// preempt the edited rule. Outbound and client rows are never touched here.
+func applyRouteSectionBindingChangesTx(tx *gorm.DB, configData json.RawMessage, removedIDs []uint) error {
+	snapshots, err := loadRouteBindingSnapshotsTx(tx)
+	if err != nil || len(snapshots) == 0 {
+		return err
+	}
+	route, parseErr := parseStoredRouteValue(string(configData))
+	if parseErr != nil {
+		return nil
+	}
+	rules := route.Rules
+	insertAt := 0
+	for insertAt < len(rules) {
+		action, _, ok := database.RouteRuleSummary(rules[insertAt])
+		if !ok || (action != "sniff" && action != "hijack-dns") {
+			break
+		}
+		insertAt++
+	}
+	pairSnap := make(map[managedBindingRule]routeBindingSnapshot, len(snapshots))
+	byName := make(map[string]routeBindingSnapshot, len(snapshots))
+	byID := make(map[uint]routeBindingSnapshot, len(snapshots))
+	for _, snap := range snapshots {
+		pairSnap[managedBindingRule{ClientName: snap.ClientName, OutboundTag: snap.OutboundTag}] = snap
+		if _, exists := byName[snap.ClientName]; !exists {
+			byName[snap.ClientName] = snap
+		}
+		byID[snap.ClientID] = snap
+	}
+	exactAt := make(map[int]routeBindingSnapshot)
+	for i, raw := range rules {
+		if user, tag, ok := database.ExactManagedRulePair(raw); ok {
+			if snap, exists := pairSnap[managedBindingRule{ClientName: user, OutboundTag: tag}]; exists {
+				exactAt[i] = snap
+			}
+		}
+	}
+	canonicalFull := false
+	canonicalCount := 0
+	if inspectAt := insertAt; true {
+		seenID := make(map[uint]bool)
+		for i := inspectAt; i < len(rules); i++ {
+			snap, ok := exactAt[i]
+			if !ok || seenID[snap.ClientID] {
+				break
+			}
+			seenID[snap.ClientID] = true
+			canonicalCount++
+		}
+		if canonicalCount == len(snapshots) {
+			canonicalFull = true
+			for _, id := range removedIDs {
+				if seenID[id] {
+					canonicalFull = false
+					break
+				}
+			}
+		}
+	}
+	canonicalIdx := make(map[int]bool)
+	if canonicalFull {
+		for i := insertAt; i < insertAt+canonicalCount; i++ {
+			canonicalIdx[i] = true
+		}
+	}
+	removeSet := make(map[uint]bool)
+	for _, id := range removedIDs {
+		if _, exists := byID[id]; exists {
+			removeSet[id] = true
+		}
+	}
+	for i, raw := range rules {
+		if canonicalIdx[i] {
+			continue
+		}
+		if snap, ok := exactAt[i]; ok {
+			removeSet[snap.ClientID] = true
+		}
+		for _, user := range database.RouteRuleAuthUsers(raw) {
+			if snap, exists := byName[user]; exists {
+				removeSet[snap.ClientID] = true
+			}
+		}
+	}
+	var ids []uint
+	for _, snap := range snapshots {
+		if removeSet[snap.ClientID] {
+			ids = append(ids, snap.ClientID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	for _, chunk := range chunkUintIDs(ids) {
+		if err := tx.Where("client_id IN ?", chunk).Delete(&model.ClientEgressBinding{}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // validateBindingsAgainstManualRules rejects a config save that would break an
 // exclusive binding: a manual rule using a bound outbound tag, route.final
 // pointing at it, or a manual rule explicitly naming a bound client. Global
