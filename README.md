@@ -2,13 +2,13 @@
 
 基于 [alireza0/s-ui](https://github.com/alireza0/s-ui) 1.6.8 与 [alireza0/s-ui-frontend](https://github.com/alireza0/s-ui-frontend) 的定制版，面向 Debian 等 Linux 系统发布。管理界面使用 Ant Design Vue + Vite，后端使用 Go 与 sing-box 内核，前端源码位于 `frontend/` 并随主仓库一起发布。
 
-本版本为 **v1.10.3**。保留上游后端与前端的 GPLv3 授权，见 [LICENSE](LICENSE) 与 [frontend/LICENSE](frontend/LICENSE)。
+本版本为 **v1.10.4**。保留上游后端与前端的 GPLv3 授权，见 [LICENSE](LICENSE) 与 [frontend/LICENSE](frontend/LICENSE)。
 
 [下载发行包](https://github.com/beacon8/s-ui-custom/releases) · [上游后端](https://github.com/alireza0/s-ui) · [上游前端](https://github.com/alireza0/s-ui-frontend)
 
 ## 目录
 
-- [版本亮点](#版本亮点v1103)
+- [版本亮点](#版本亮点v1104)
 - [目录结构](#目录结构)
 - [环境与架构](#环境与架构)
 - [同标签安装与校验](#同标签安装与校验)
@@ -22,6 +22,10 @@
 - [常见问题](#常见问题)
 - [构建与发布](#构建与发布)
 - [文档链接](#文档链接)
+
+## 版本亮点（v1.10.4）
+
+- **客户表单全选按钮样式**：客户新增/编辑弹窗入站标签右侧的“全选”改为主题蓝描边次按钮，去掉易误解为已选复选框的图标，与选择框同行等高、窄屏不挤出，保留提示、可访问名称、全选事件与分页行为。
 
 ## 版本亮点（v1.10.3）
 
@@ -117,7 +121,7 @@ build-tags.sh        构建标签与链接参数统一入口
 固定标签安装命令（脚本与安装包均固定到同一标签）：
 
 ```bash
-SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.3/install.sh") "v1.10.3"
+SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.4/install.sh") "v1.10.4"
 ```
 
 安装器根据 CPU 架构下载 `s-ui-linux-386.tar.gz` 或 `s-ui-linux-amd64.tar.gz`，下载同标签的 `SHA256SUMS` 并逐文件校验后解包，安装到 `/usr/local/s-ui`，写入 `/usr/bin/s-ui` 并启用服务。校验失败、缺少校验项或归档异常都会中止，不会继续安装。
@@ -125,8 +129,8 @@ SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-
 手动校验下载文件：
 
 ```bash
-base="https://github.com/beacon8/s-ui-custom/releases/download/v1.10.3"
-mkdir -p s-ui-v1.10.3 && cd s-ui-v1.10.3
+base="https://github.com/beacon8/s-ui-custom/releases/download/v1.10.4"
+mkdir -p s-ui-v1.10.4 && cd s-ui-v1.10.4
 curl -fsSLO "$base/SHA256SUMS"
 curl -fsSLO "$base/s-ui-linux-amd64.tar.gz"
 # 如需 32 位包，同时下载 s-ui-linux-386.tar.gz
@@ -157,18 +161,18 @@ tar tzf s-ui-linux-amd64.tar.gz   # 应包含 s-ui/sui、s-ui/s-ui.service、s-u
 
 ```bash
 # 自动读取当前后端（SQLite 默认；PostgreSQL 读取 /etc/s-ui/database.env）
-sui backup -output /root/s-ui-before-v1.10.3.suibak
+sui backup -output /root/s-ui-before-v1.10.4.suibak
 # 如需同时保留数据库配置与 SQLite 物理文件
-cp -a /etc/s-ui /root/etc-s-ui-before-v1.10.3 2>/dev/null || true
-cp -a /usr/local/s-ui/db /root/s-ui-db-before-v1.10.3
+cp -a /etc/s-ui /root/etc-s-ui-before-v1.10.4 2>/dev/null || true
+cp -a /usr/local/s-ui/db /root/s-ui-db-before-v1.10.4
 ```
 
 > 备份包含敏感凭据且默认不加密，请存放在仅 root 可读的位置。PostgreSQL 安装还需备份 `/etc/s-ui/database.env` 或在数据库侧保留快照/逻辑备份。
 
-### 升级到 v1.10.3
+### 升级到 v1.10.4
 
 ```bash
-SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.3/install.sh") "v1.10.3"
+SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.4/install.sh") "v1.10.4"
 # 升级后核对版本、数据库类型与服务状态
 sui -v
 sui dbtype
@@ -182,10 +186,10 @@ systemctl status s-ui --no-pager   # OpenRC: rc-service s-ui status
 本版本**没有自动降级，也没有“重启即降级”入口**；面板“立即更新”只升级到本仓库较新版本，不会回退。需要回退时按以下步骤手动处理，并优先在非生产环境演练：
 
 1. 停止服务：`s-ui stop`（或 `systemctl stop s-ui` / `rc-service s-ui stop`）。
-2. 再备份一份当前 v1.10.3 数据，避免回退期间丢失升级后的变更。
-3. 使用与备份匹配的 **v1.9.0 程序**恢复升级前的 v1.9.0 `.suibak`。v1.10.3 的备份预检要求备份 `schemaVersion` 与当前程序版本一致，因此 v1.10.3 会拒绝直接恢复 `schemaVersion=1.9.0` 的旧备份；不要把 v1.10.3 的恢复结果当作回退。SQLite 也可在停服后直接用升级前复制的 `/usr/local/s-ui/db` 文件替换（连同 `-wal`/`-shm`，权限保持）；PostgreSQL 使用同库一致的数据库快照或由 v1.9.0 执行同后端恢复。
-4. 将可执行文件换回 v1.9.0（可使用 v1.9.0 发行包中的 `s-ui/sui`，同时恢复对应 `s-ui.sh` 与 `s-ui.service`），在服务停止状态下执行 v1.9.0 的 `sui restore -input /root/s-ui-before-v1.10.3.suibak` 并确认；随后启动 v1.9.0 服务并验证登录、客户与订阅。
-5. 回退会使 v1.10.3 新增表/字段对应的功能不可用；若之后再次升级，请重新备份并按升级流程执行。
+2. 再备份一份当前 v1.10.4 数据，避免回退期间丢失升级后的变更。
+3. 使用与备份匹配的 **v1.9.0 程序**恢复升级前的 v1.9.0 `.suibak`。v1.10.4 的备份预检要求备份 `schemaVersion` 与当前程序版本一致，因此 v1.10.4 会拒绝直接恢复 `schemaVersion=1.9.0` 的旧备份；不要把 v1.10.4 的恢复结果当作回退。SQLite 也可在停服后直接用升级前复制的 `/usr/local/s-ui/db` 文件替换（连同 `-wal`/`-shm`，权限保持）；PostgreSQL 使用同库一致的数据库快照或由 v1.9.0 执行同后端恢复。
+4. 将可执行文件换回 v1.9.0（可使用 v1.9.0 发行包中的 `s-ui/sui`，同时恢复对应 `s-ui.sh` 与 `s-ui.service`），在服务停止状态下执行 v1.9.0 的 `sui restore -input /root/s-ui-before-v1.10.4.suibak` 并确认；随后启动 v1.9.0 服务并验证登录、客户与订阅。
+5. 回退会使 v1.10.4 新增表/字段对应的功能不可用；若之后再次升级，请重新备份并按升级流程执行。
 
 ## 面板登录与服务管理
 
