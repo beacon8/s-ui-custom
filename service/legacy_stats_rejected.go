@@ -195,43 +195,50 @@ func writeRejectedLegacyStats(path string, data []byte) error {
 
 // readRejectedLegacyStats reads a record for inspection. No replay consumes it.
 func readRejectedLegacyStats(path string) (rejectedLegacyStatsRecord, error) {
+	record, _, err := readRejectedLegacyStatsWithChecksum(path)
+	return record, err
+}
+
+// readRejectedLegacyStatsWithChecksum also returns the stored checksum of the
+// exact record payload so reconciliation can bind its audit proof to it.
+func readRejectedLegacyStatsWithChecksum(path string) (rejectedLegacyStatsRecord, string, error) {
 	var record rejectedLegacyStatsRecord
 	before, err := os.Lstat(path)
 	if err != nil {
-		return record, err
+		return record, "", err
 	}
 	if !before.Mode().IsRegular() || before.Mode().Perm() != 0o600 || !trafficFileOwnedByUser(before) {
-		return record, ErrTrafficSpoolUnsafe
+		return record, "", ErrTrafficSpoolUnsafe
 	}
 	file, err := trafficOpenNoFollow(path, os.O_RDONLY, 0)
 	if err != nil {
-		return record, err
+		return record, "", err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return record, err
+		return record, "", err
 	}
 	if !os.SameFile(before, info) || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || !trafficFileOwnedByUser(info) {
-		return record, ErrTrafficSpoolUnsafe
+		return record, "", ErrTrafficSpoolUnsafe
 	}
 	data, err := io.ReadAll(io.LimitReader(file, TrafficAccountingMaxEntryBytes+1))
 	if err != nil {
-		return record, err
+		return record, "", err
 	}
 	var stored rejectedLegacyStatsFile
 	if len(data) > TrafficAccountingMaxEntryBytes || json.Unmarshal(data, &stored) != nil || stored.Checksum != rejectedLegacyStatsChecksum(stored.Record) {
-		return record, errors.New("invalid retained traffic checksum or file")
+		return record, "", errors.New("invalid retained traffic checksum or file")
 	}
 	if err := json.Unmarshal(stored.Record, &record); err != nil {
-		return record, err
+		return record, "", err
 	}
 	name := filepath.Base(path)
 	validName := name == record.ID+trafficSpoolEntrySuffix ||
 		(strings.HasPrefix(name, trafficSpoolTempPrefix+"rejected-"+record.ID+"-") && strings.HasSuffix(name, trafficSpoolEntrySuffix))
 	if record.Version != trafficSpoolVersion || record.ID == "" || !validName ||
 		!validTrafficTargetIdentity(record.Target) || record.CapturedAt.IsZero() || record.Reason == "" {
-		return record, errors.New("invalid retained traffic metadata")
+		return record, "", errors.New("invalid retained traffic metadata")
 	}
-	return record, nil
+	return record, stored.Checksum, nil
 }

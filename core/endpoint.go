@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	suiVless "github.com/alireza0/s-ui/core/protocol/vless"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/logger"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -26,6 +27,10 @@ func (c *Core) AddInboundWithProxyAuthOwners(config []byte, owners []ProxyAuthOw
 }
 
 func (c *Core) AddInboundWithOrigins(config []byte, owners []ProxyAuthOwner, vless []VLESSUsageOrigin) error {
+	return c.AddInboundWithArtifact(config, owners, vless, usageorigin.Rendered{})
+}
+
+func (c *Core) AddInboundWithArtifact(config []byte, owners []ProxyAuthOwner, vless []VLESSUsageOrigin, usage usageorigin.Rendered) error {
 	box, err := c.running()
 	if err != nil {
 		return err
@@ -73,13 +78,14 @@ func (c *Core) AddInboundWithOrigins(config []byte, owners []ProxyAuthOwner, vle
 	if plan != nil {
 		createCtx = suiVless.WithRebuildPlan(createCtx, plan)
 	}
-	if err = box.inbound.Create(
+	if err = box.inbound.CreateWithUsage(
 		createCtx,
 		proxyAuthConstructorRouter(box.router, inbound_config.Type, owners),
 		box.logFactory.NewLogger("inbound/"+inbound_config.Type+"["+tag+"]"),
 		tag,
 		inbound_config.Type,
-		inbound_config.Options); err != nil {
+		inbound_config.Options,
+		usage.Bind(config, inbound_config)); err != nil {
 		if vlessTarget {
 			state.mu.Lock()
 			if state.busy[tag] == busyToken {

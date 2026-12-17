@@ -2,6 +2,7 @@ package snell
 
 import (
 	"github.com/alireza0/s-ui/core/identity"
+	"github.com/alireza0/s-ui/core/usageorigin"
 
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -14,7 +15,12 @@ import (
 // connection, so a removed user is locked out as soon as the service is
 // updated; no session has to be cut beyond the connections already in flight.
 func (h *Inbound) UpdateUsers(users []option.SnellUser) error {
+	return h.UpdateUsersWithUsage(users, usageorigin.Rows{})
+}
+
+func (h *Inbound) UpdateUsersWithUsage(users []option.SnellUser, rows usageorigin.Rows) error {
 	if h.multiService == nil {
+		h.usage.Store(usageorigin.Rows{})
 		return E.New("snell: inbound is not multi-user")
 	}
 	userList := make([]identity.Principal, len(users))
@@ -28,7 +34,9 @@ func (h *Inbound) UpdateUsers(users []option.SnellUser) error {
 	h.users.Store(&users)
 	err := h.multiService.UpdateUsers(userList, keyList)
 	if err != nil {
+		h.usage.Store(usageorigin.Rows{})
 		return err
 	}
+	h.usage.Store(rows)
 	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/alireza0/s-ui/core/identity"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -47,6 +48,8 @@ type MultiInbound struct {
 	listener   *listener.Listener
 	service    shadowsocks.MultiService[identity.Principal]
 	identities *identity.Registry
+	// usage keeps the row metadata of this exact inbound instance.
+	usage *usageorigin.Holder
 	// users is replaced wholesale by UpdateUsers while connections read it.
 	users    atomic.Pointer[[]option.ShadowsocksUser]
 	tracker  adapter.SSMTracker
@@ -60,6 +63,7 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
 		router:     uot.NewRouter(router, logger),
 		logger:     logger,
 		identities: identity.RegistryFromContext(ctx),
+		usage:      usageorigin.NewHolder(ctx, usageorigin.FromContext(ctx)),
 	}
 	var err error
 	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
@@ -141,6 +145,10 @@ func (h *MultiInbound) principalAt(index int, name string) identity.Principal {
 }
 
 func (h *MultiInbound) UpdateUsers(users []string, uPSKs []string) error {
+	return h.UpdateUsersWithUsage(users, uPSKs, usageorigin.Rows{})
+}
+
+func (h *MultiInbound) UpdateUsersWithUsage(users []string, uPSKs []string, rows usageorigin.Rows) error {
 	// Store first: the service is what hands out the indexes read from this
 	// list, so it must never point past the list a connection can see.
 	userList := common.Map(users, func(user string) option.ShadowsocksUser {
@@ -149,9 +157,15 @@ func (h *MultiInbound) UpdateUsers(users []string, uPSKs []string) error {
 		}
 	})
 	h.users.Store(&userList)
-	return h.service.UpdateUsersWithPasswords(common.MapIndexed(users, func(index int, user string) identity.Principal {
+	err := h.service.UpdateUsersWithPasswords(common.MapIndexed(users, func(index int, user string) identity.Principal {
 		return h.principalAt(index, user)
 	}), uPSKs)
+	if err != nil {
+		h.usage.Store(usageorigin.Rows{})
+		return err
+	}
+	h.usage.Store(rows)
+	return nil
 }
 
 //nolint:staticcheck
@@ -181,6 +195,7 @@ func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadat
 		return os.ErrInvalid
 	}
 	ctx = identity.WithPrincipal(ctx, principal)
+	ctx = h.usage.Apply(ctx, principal.Index, principal.ClientID)
 	user := principal.Name
 	if user == "" {
 		user = F.ToString(principal.Index)
@@ -219,6 +234,7 @@ func (h *MultiInbound) newPacketConnection(ctx context.Context, conn N.PacketCon
 		return os.ErrInvalid
 	}
 	ctx = identity.WithPrincipal(ctx, principal)
+	ctx = h.usage.Apply(ctx, principal.Index, principal.ClientID)
 	user := principal.Name
 	if user == "" {
 		user = F.ToString(principal.Index)

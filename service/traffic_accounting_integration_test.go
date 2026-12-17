@@ -41,7 +41,7 @@ func iv306aUsageOrigins(t *testing.T, db *gorm.DB) map[string][]core.VLESSUsageO
 		t.Fatalf("begin snapshot read for usage origins: %v", err)
 	}
 	origins := make(map[string][]core.VLESSUsageOrigin)
-	if _, err := (&ConfigService{}).getConfigFromDB(tx, "", nil, origins); err != nil {
+	if _, err := (&ConfigService{}).getConfigFromDB(tx, "", nil, origins, nil); err != nil {
 		finishSnapshotRead(tx)
 		t.Fatalf("collect VLESS usage origins: %v", err)
 	}

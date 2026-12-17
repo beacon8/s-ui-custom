@@ -138,6 +138,8 @@ func (a *APIv2Handler) postHandler(c *gin.Context) {
 		a.ApiService.AssignRelayPlan(c)
 	case "enableClientSubscription":
 		a.ApiService.EnableClientSubscription(c)
+	case "reconcileRejectedTraffic":
+		a.ApiService.ReconcileRejectedTraffic(c)
 	default:
 		jsonMsg(c, "failed", common.NewError("unknown action: ", action))
 	}
@@ -209,6 +211,8 @@ func (a *APIv2Handler) getHandler(c *gin.Context) {
 		a.ApiService.GetRelayBindings(c)
 	case "relayInboundOptions":
 		a.ApiService.GetRelayInboundOptions(c)
+	case "rejectedTraffic":
+		a.ApiService.GetRejectedTraffic(c)
 	default:
 		jsonMsg(c, "failed", common.NewError("unknown action: ", action))
 	}

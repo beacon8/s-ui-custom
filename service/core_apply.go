@@ -15,6 +15,7 @@ import (
 	"weak"
 
 	"github.com/alireza0/s-ui/core"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
@@ -1417,6 +1418,11 @@ type preparedInbound struct {
 	NeedsUsers      bool
 	ProxyAuthOwners []core.ProxyAuthOwner
 	VLESSOrigins    []core.VLESSUsageOrigin
+	InboundUsage    usageorigin.Rendered
+}
+
+func (item preparedInbound) addToCore() error {
+	return corePtr.AddInboundWithArtifact(item.Config, item.ProxyAuthOwners, item.VLESSOrigins, item.InboundUsage)
 }
 
 type preparedResource struct {
@@ -1435,6 +1441,7 @@ type corePreparedApply struct {
 	Identities           map[string]uint64
 	ProxyAuthOwners      map[string][]core.ProxyAuthOwner
 	VLESSOrigins         map[string][]core.VLESSUsageOrigin
+	InboundUsage         []usageorigin.Rendered
 	Inbounds             []preparedInbound
 	Outbounds            []preparedResource
 	Endpoints            []preparedResource
@@ -1516,7 +1523,7 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 	if req.ReloadConfig {
 		prepared.ProxyAuthOwners = make(map[string][]core.ProxyAuthOwner)
 		prepared.VLESSOrigins = make(map[string][]core.VLESSUsageOrigin)
-		raw, err := (&ConfigService{}).getCoreConfigFromDB(tx, "", prepared.ProxyAuthOwners, prepared.VLESSOrigins)
+		raw, err := (&ConfigService{}).getCoreConfigFromDB(tx, "", prepared.ProxyAuthOwners, prepared.VLESSOrigins, &prepared.InboundUsage)
 		if err != nil {
 			return prepared, err
 		}
@@ -1566,7 +1573,8 @@ func loadPreparedCoreApply() (*corePreparedApply, error) {
 			item.Restart = restartSet[id]
 			item.NeedsUsers = userSet[id]
 			if row.Enable {
-				rendered, err := (&InboundService{}).renderInboundConfig(tx, row, &inboundUserSources{proxy: &item.ProxyAuthOwners, vless: &item.VLESSOrigins})
+				sources := inboundUserSources{proxy: &item.ProxyAuthOwners, vless: &item.VLESSOrigins}
+				rendered, err := (&InboundService{}).renderInboundArtifact(tx, row, sources, &item.InboundUsage)
 				if err != nil {
 					return prepared, err
 				}
@@ -1676,7 +1684,7 @@ func preValidateCoreApplyTx(tx *gorm.DB, req CoreApplyRequest) error {
 	}
 	vc := validationCore()
 	if req.ReloadConfig {
-		raw, err := (&ConfigService{}).getConfigFromDB(tx, "", nil, nil)
+		raw, err := (&ConfigService{}).getConfigFromDB(tx, "", nil, nil, nil)
 		if err != nil {
 			if storageFailure := coreApplyStorageFailureOf(err); storageFailure != nil {
 				return storageFailure
@@ -2422,7 +2430,7 @@ func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uin
 				errs = append(errs, err)
 				continue
 			}
-			if err := corePtr.AddInboundWithOrigins(item.Config, item.ProxyAuthOwners, item.VLESSOrigins); err != nil {
+			if err := item.addToCore(); err != nil {
 				errs = append(errs, err)
 				continue
 			}
@@ -2485,7 +2493,7 @@ func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uin
 				errs = append(errs, err)
 				continue
 			}
-			if err := corePtr.AddInboundWithOrigins(item.Config, item.ProxyAuthOwners, item.VLESSOrigins); err != nil {
+			if err := item.addToCore(); err != nil {
 				errs = append(errs, err)
 				continue
 			}
@@ -2510,7 +2518,7 @@ func applyInboundRevocationPhasesLocked(prepared *corePreparedApply, version uin
 			errs = append(errs, err)
 			continue
 		}
-		if err := corePtr.AddInboundWithOrigins(item.Config, item.ProxyAuthOwners, item.VLESSOrigins); err != nil {
+		if err := item.addToCore(); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -2550,7 +2558,7 @@ func applyDeferredFreshInboundAddsLocked(version uint64, deferred []preparedInbo
 			errs = append(errs, err)
 			continue
 		}
-		if err := corePtr.AddInboundWithOrigins(item.Config, item.ProxyAuthOwners, item.VLESSOrigins); err != nil {
+		if err := item.addToCore(); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -2757,7 +2765,7 @@ func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, 
 	if fault := coreApplyFault(version, "inbound_users", item.Tag); fault != nil {
 		err = fault
 	} else {
-		handled, err = corePtr.UpdateInboundUsersWithOrigins(item.Config, item.VLESSOrigins)
+		handled, err = corePtr.UpdateInboundUsersWithArtifact(item.Config, item.VLESSOrigins, item.InboundUsage)
 	}
 	if err == nil && handled {
 		// Auth-table switch succeeded; retire invalidation generations and
@@ -2800,7 +2808,7 @@ func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, 
 		if addFault := coreApplyFault(version, "inbound_add", item.Tag); addFault != nil {
 			return addFault
 		}
-		if addErr := corePtr.AddInboundWithOrigins(item.Config, item.ProxyAuthOwners, item.VLESSOrigins); addErr != nil {
+		if addErr := item.addToCore(); addErr != nil {
 			return fmt.Errorf("inbound %s rebuild failed: %w", item.Tag, addErr)
 		}
 		closeStaleInboundUsers(item.Tag, item.KeepNames)
@@ -2830,7 +2838,7 @@ func applyInboundUsersLocked(prepared *corePreparedApply, item preparedInbound, 
 	if addFault := coreApplyFault(version, "inbound_add", item.Tag); addFault != nil {
 		return addFault
 	}
-	if addErr := corePtr.AddInboundWithOrigins(item.Config, item.ProxyAuthOwners, item.VLESSOrigins); addErr != nil {
+	if addErr := item.addToCore(); addErr != nil {
 		// Keep the listener down: revoked/old credentials must not silently
 		// keep working while the task is marked failed for retry.
 		if box != nil && box.SessionTracker() != nil {
@@ -2868,7 +2876,7 @@ func restartCoreFromPrepared(prepared *corePreparedApply) error {
 	corePtr.SetUserIPLimits(prepared.IPLimits)
 	corePtr.SetIPOptions(prepared.IPv4Prefix, prepared.IPv6Prefix, prepared.DryRun)
 	corePtr.SetProxyProtocolPolicies(prepared.Policies)
-	if err := corePtr.StartWithRuntimeStateAndOrigins(prepared.FullConfig, prepared.ProxyAuthOwners, prepared.ManagedRoutes, prepared.VLESSOrigins); err != nil {
+	if err := corePtr.StartWithRuntimeStateAndArtifacts(prepared.FullConfig, prepared.ProxyAuthOwners, prepared.ManagedRoutes, prepared.VLESSOrigins, prepared.InboundUsage); err != nil {
 		return err
 	}
 	return nil
@@ -3027,6 +3035,7 @@ type coreStartSnapshot struct {
 	Identities      map[string]uint64
 	ProxyAuthOwners map[string][]core.ProxyAuthOwner
 	VLESSOrigins    map[string][]core.VLESSUsageOrigin
+	InboundUsage    []usageorigin.Rendered
 	Limits          map[string]int
 	Rates           map[string]core.UserRate
 	IPLimits        map[string]int
@@ -3052,7 +3061,8 @@ func loadStartSnapshot(baseOverride string) (*coreStartSnapshot, error) {
 	}
 	owners := make(map[string][]core.ProxyAuthOwner)
 	vlessOrigins := make(map[string][]core.VLESSUsageOrigin)
-	raw, err := (&ConfigService{}).getCoreConfigFromDB(tx, baseOverride, owners, vlessOrigins)
+	var usage []usageorigin.Rendered
+	raw, err := (&ConfigService{}).getCoreConfigFromDB(tx, baseOverride, owners, vlessOrigins, &usage)
 	if err != nil {
 		return nil, err
 	}
@@ -3092,6 +3102,7 @@ func loadStartSnapshot(baseOverride string) (*coreStartSnapshot, error) {
 		Identities:      identities,
 		ProxyAuthOwners: owners,
 		VLESSOrigins:    vlessOrigins,
+		InboundUsage:    usage,
 		Limits:          limits,
 		Rates:           rates,
 		IPLimits:        ipLimits,

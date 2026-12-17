@@ -13,19 +13,25 @@ import (
 	suiTuic "github.com/alireza0/s-ui/core/protocol/tuic"
 	suiVless "github.com/alireza0/s-ui/core/protocol/vless"
 	suiVmess "github.com/alireza0/s-ui/core/protocol/vmess"
+	"github.com/alireza0/s-ui/core/usageorigin"
 
 	"github.com/alireza0/s-ui/core/usersession"
 	"github.com/alireza0/s-ui/util/common"
+	"github.com/sagernet/sing-box/adapter"
 
 	"github.com/sagernet/sing-box/option"
 	sbCommon "github.com/sagernet/sing/common"
 )
 
 func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
-	return c.UpdateInboundUsersWithOrigins(config, nil)
+	return c.UpdateInboundUsersWithArtifact(config, nil, usageorigin.Rendered{})
 }
 
 func (c *Core) UpdateInboundUsersWithOrigins(config []byte, vless []VLESSUsageOrigin) (bool, error) {
+	return c.UpdateInboundUsersWithArtifact(config, vless, usageorigin.Rendered{})
+}
+
+func (c *Core) UpdateInboundUsersWithArtifact(config []byte, vless []VLESSUsageOrigin, usage usageorigin.Rendered) (bool, error) {
 	box, err := c.running()
 	if err != nil {
 		return false, err
@@ -38,30 +44,36 @@ func (c *Core) UpdateInboundUsersWithOrigins(config []byte, vless []VLESSUsageOr
 	if !found {
 		return false, nil
 	}
-	switch options := inboundConfig.Options.(type) {
+	return box.inbound.UsageBinding(inb).Update(usage.Bind(config, inboundConfig), func(rows usageorigin.Rows) (bool, error) {
+		return updateInboundUsers(inb, inboundConfig.Options, vless, rows)
+	})
+}
+
+func updateInboundUsers(inb adapter.Inbound, decoded any, vless []VLESSUsageOrigin, rows usageorigin.Rows) (bool, error) {
+	switch options := decoded.(type) {
 	case *option.VLESSInboundOptions:
 		if in, ok := inb.(*suiVless.Inbound); ok {
 			return true, in.UpdateUsersWithOrigins(options.Users, vless)
 		}
 	case *option.VMessInboundOptions:
 		if in, ok := inb.(*suiVmess.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return true, in.UpdateUsersWithUsage(options.Users, rows)
 		}
 	case *option.TrojanInboundOptions:
 		if in, ok := inb.(*suiTrojan.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return true, in.UpdateUsersWithUsage(options.Users, rows)
 		}
 	case *option.TUICInboundOptions:
 		if in, ok := inb.(*suiTuic.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return true, in.UpdateUsersWithUsage(options.Users, rows)
 		}
 	case *option.HysteriaInboundOptions:
 		if in, ok := inb.(*suiHysteria.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return true, in.UpdateUsersWithUsage(options.Users, rows)
 		}
 	case *option.Hysteria2InboundOptions:
 		if in, ok := inb.(*suiHysteria2.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return true, in.UpdateUsersWithUsage(options.Users, rows)
 		}
 	case *option.AnyTLSInboundOptions:
 		if in, ok := inb.(*suiAnytls.Inbound); ok {
@@ -72,18 +84,18 @@ func (c *Core) UpdateInboundUsersWithOrigins(config []byte, vless []VLESSUsageOr
 			return false, nil
 		}
 		if in, ok := inb.(*suiSnell.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return true, in.UpdateUsersWithUsage(options.Users, rows)
 		}
 	case *option.ShadowsocksInboundOptions:
 		if options.Managed || len(options.Users) == 0 {
 			return false, nil
 		}
 		if in, ok := inb.(*suiShadowsocks.MultiInbound); ok {
-			return true, in.UpdateUsers(sbCommon.Map(options.Users, func(it option.ShadowsocksUser) string {
+			return true, in.UpdateUsersWithUsage(sbCommon.Map(options.Users, func(it option.ShadowsocksUser) string {
 				return it.Name
 			}), sbCommon.Map(options.Users, func(it option.ShadowsocksUser) string {
 				return it.Password
-			}))
+			}), rows)
 		}
 	}
 	return false, nil

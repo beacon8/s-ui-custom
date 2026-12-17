@@ -7,6 +7,7 @@ import (
 
 	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/quicgrace"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -35,6 +36,7 @@ type Inbound struct {
 	tlsConfig  tls.ServerConfig
 	service    *hysteria.Service[identity.Principal]
 	identities *identity.Registry
+	usage      *usageorigin.Holder
 	sessions   *usersession.Registry
 	quic       *quicgrace.Sessions
 }
@@ -59,6 +61,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		tlsConfig:  tlsConfig,
 		quic:       quicgrace.NewSessions(),
 		identities: identity.RegistryFromContext(ctx),
+		usage:      usageorigin.NewHolder(ctx, usageorigin.FromContext(ctx)),
 	}
 	var sendBps, receiveBps uint64
 	if options.Up.Value() > 0 {
@@ -92,21 +95,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	userList := make([]identity.Principal, 0, len(options.Users))
-	userPasswordList := make([]string, 0, len(options.Users))
-	for _, user := range options.Users {
-		userList = append(userList, inbound.identities.Principal(user.Name))
-		var password string
-		if user.AuthString != "" {
-			password = user.AuthString
-		} else {
-			password = string(user.Auth)
-		}
-		userPasswordList = append(userPasswordList, password)
-	}
-	service.UpdateUsers(userList, userPasswordList)
 	inbound.sessions = usersession.NewRegistry()
 	inbound.service = service
+	_ = inbound.UpdateUsersWithUsage(options.Users, usageorigin.FromContext(ctx))
 	return inbound, nil
 }
 
@@ -129,6 +120,7 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
 	if principal, loaded := auth.UserFromContext[identity.Principal](ctx); loaded {
 		ctx = identity.WithPrincipal(ctx, principal)
+		ctx = h.usage.ApplySlot(ctx, principal.Index, principal.ClientID)
 		userName := principal.Name
 		if userName != "" || principal.ClientID != 0 {
 			metadata.User = userName
@@ -172,6 +164,7 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
 	if principal, loaded := auth.UserFromContext[identity.Principal](ctx); loaded {
 		ctx = identity.WithPrincipal(ctx, principal)
+		ctx = h.usage.ApplySlot(ctx, principal.Index, principal.ClientID)
 		userName := principal.Name
 		if userName != "" || principal.ClientID != 0 {
 			metadata.User = userName

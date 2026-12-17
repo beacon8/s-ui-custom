@@ -2,6 +2,7 @@ package vmess
 
 import (
 	"github.com/alireza0/s-ui/core/identity"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/option"
@@ -9,13 +10,26 @@ import (
 )
 
 func (h *Inbound) UpdateUsers(users []option.VMessUser) error {
-	return h.service.UpdateUsers(common.Map(users, func(it option.VMessUser) identity.Principal {
-		return h.identities.Principal(it.Name)
+	return h.UpdateUsersWithUsage(users, usageorigin.Rows{})
+}
+
+func (h *Inbound) UpdateUsersWithUsage(users []option.VMessUser, rows usageorigin.Rows) error {
+	slots := usageorigin.RowSlots(common.Map(users, func(it option.VMessUser) string { return it.Name }))
+	err := h.service.UpdateUsers(common.MapIndexed(users, func(index int, it option.VMessUser) identity.Principal {
+		principal := h.identities.Principal(it.Name)
+		principal.Index = slots[index]
+		return principal
 	}), common.Map(users, func(it option.VMessUser) string {
 		return it.UUID
 	}), common.Map(users, func(it option.VMessUser) int {
 		return it.AlterId
 	}))
+	if err != nil {
+		h.usage.Store(usageorigin.Rows{})
+		return err
+	}
+	h.usage.Store(rows)
+	return nil
 }
 
 // CloseUserSessions cuts the multiplex sessions of users no longer enabled on

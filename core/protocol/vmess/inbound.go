@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/alireza0/s-ui/core/identity"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -46,6 +47,7 @@ type Inbound struct {
 	listener   *listener.Listener
 	service    *vmess.Service[identity.Principal]
 	identities *identity.Registry
+	usage      *usageorigin.Holder
 	sessions   *usersession.Registry
 	tlsConfig  tls.ServerConfig
 	transport  adapter.V2RayServerTransport
@@ -58,6 +60,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		router:     uot.NewRouter(router, logger),
 		logger:     logger,
 		identities: identity.RegistryFromContext(ctx),
+		usage:      usageorigin.NewHolder(ctx, usageorigin.FromContext(ctx)),
 	}
 	var err error
 	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
@@ -73,13 +76,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 	service := vmess.NewService[identity.Principal](adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx), serviceOptions...)
 	inbound.service = service
-	err = service.UpdateUsers(common.Map(options.Users, func(it option.VMessUser) identity.Principal {
-		return inbound.identities.Principal(it.Name)
-	}), common.Map(options.Users, func(it option.VMessUser) string {
-		return it.UUID
-	}), common.Map(options.Users, func(it option.VMessUser) int {
-		return it.AlterId
-	}))
+	err = inbound.UpdateUsersWithUsage(options.Users, usageorigin.FromContext(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -185,6 +182,7 @@ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata a
 		return
 	}
 	ctx = identity.WithPrincipal(ctx, principal)
+	ctx = h.usage.ApplySlot(ctx, principal.Index, principal.ClientID)
 	user := principal.Name
 	if user != "" {
 		metadata.User = user
@@ -216,6 +214,7 @@ func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 		return
 	}
 	ctx = identity.WithPrincipal(ctx, principal)
+	ctx = h.usage.ApplySlot(ctx, principal.Index, principal.ClientID)
 	user := principal.Name
 	if user != "" {
 		metadata.User = user

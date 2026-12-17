@@ -7,6 +7,7 @@ import (
 
 	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/manager"
+	"github.com/alireza0/s-ui/core/usageorigin"
 
 	"github.com/sagernet/sing-box/adapter"
 	boxCertificate "github.com/sagernet/sing-box/adapter/certificate"
@@ -78,6 +79,7 @@ type Options struct {
 	proxyAuthOwners      map[string][]ProxyAuthOwner
 	vlessUsageOrigins    map[string][]VLESSUsageOrigin
 	staticVLESSConfig    bool
+	inboundUsage         []usageorigin.Config
 	managedRoutes        map[string]string
 	managedRoutesEnabled bool
 }
@@ -156,6 +158,7 @@ func NewBox(options Options) (*Box, error) {
 	}
 
 	ctx = pause.WithDefaultManager(ctx)
+	ctx = usageorigin.WithOriginBinder(ctx, bindInboundUsageOrigin)
 	if identity.RegistryFromContext(ctx) == nil {
 		ctx = identity.ContextWithRegistry(ctx, identity.NewRegistry())
 	}
@@ -350,13 +353,18 @@ func NewBox(options Options) (*Box, error) {
 		if inboundOptions.Type == C.TypeVLESS {
 			inboundCtx = withVLESSUsageOrigins(ctx, options.vlessUsageOrigins[tag], options.staticVLESSConfig)
 		}
-		err = inboundManager.Create(
+		var usage usageorigin.Config
+		if len(options.inboundUsage) > i {
+			usage = options.inboundUsage[i]
+		}
+		err = inboundManager.CreateWithUsage(
 			inboundCtx,
 			proxyAuthConstructorRouter(runtimeRouter, inboundOptions.Type, options.proxyAuthOwners[tag]),
 			logFactory.NewLogger(F.ToString("inbound/", inboundOptions.Type, "[", tag, "]")),
 			tag,
 			inboundOptions.Type,
 			inboundOptions.Options,
+			usage,
 		)
 		if err != nil {
 			return nil, E.Cause(err, "initialize inbound[", i, "]")

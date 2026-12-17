@@ -7,6 +7,7 @@ import (
 
 	"github.com/alireza0/s-ui/core/identity"
 	"github.com/alireza0/s-ui/core/quicgrace"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -21,11 +22,8 @@ import (
 	"github.com/sagernet/sing-quic/tuic"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
-	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"github.com/gofrs/uuid/v5"
 )
 
 func RegisterInbound(registry *inbound.Registry) {
@@ -40,6 +38,7 @@ type Inbound struct {
 	tlsConfig  tls.ServerConfig
 	server     *tuic.Service[identity.Principal]
 	identities *identity.Registry
+	usage      *usageorigin.Holder
 	sessions   *usersession.Registry
 	quic       *quicgrace.Sessions
 }
@@ -64,6 +63,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		tlsConfig:  tlsConfig,
 		quic:       quicgrace.NewSessions(),
 		identities: identity.RegistryFromContext(ctx),
+		usage:      usageorigin.NewHolder(ctx, usageorigin.FromContext(ctx)),
 	}
 	var udpTimeout time.Duration
 	if options.UDPTimeout != 0 {
@@ -95,24 +95,11 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	var userList []identity.Principal
-	var userUUIDList [][16]byte
-	var userPasswordList []string
-	for index, user := range options.Users {
-		if user.UUID == "" {
-			return nil, E.New("missing uuid for user ", index)
-		}
-		userUUID, err := uuid.FromString(user.UUID)
-		if err != nil {
-			return nil, E.Cause(err, "invalid uuid for user ", index)
-		}
-		userList = append(userList, inbound.identities.Principal(user.Name))
-		userUUIDList = append(userUUIDList, userUUID)
-		userPasswordList = append(userPasswordList, user.Password)
-	}
-	service.UpdateUsers(userList, userUUIDList, userPasswordList)
 	inbound.sessions = usersession.NewRegistry()
 	inbound.server = service
+	if err = inbound.UpdateUsersWithUsage(options.Users, usageorigin.FromContext(ctx)); err != nil {
+		return nil, err
+	}
 	return inbound, nil
 }
 
@@ -135,6 +122,7 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
 	if principal, loaded := auth.UserFromContext[identity.Principal](ctx); loaded {
 		ctx = identity.WithPrincipal(ctx, principal)
+		ctx = h.usage.ApplySlot(ctx, principal.Index, principal.ClientID)
 		userName := principal.Name
 		if userName != "" || principal.ClientID != 0 {
 			metadata.User = userName
@@ -178,6 +166,7 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
 	if principal, loaded := auth.UserFromContext[identity.Principal](ctx); loaded {
 		ctx = identity.WithPrincipal(ctx, principal)
+		ctx = h.usage.ApplySlot(ctx, principal.Index, principal.ClientID)
 		userName := principal.Name
 		if userName != "" || principal.ClientID != 0 {
 			metadata.User = userName

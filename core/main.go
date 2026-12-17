@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/alireza0/s-ui/core/identity"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/util/common"
 
 	sb "github.com/sagernet/sing-box"
@@ -161,7 +162,7 @@ func (c *Core) running() (*Box, error) {
 // publish is locked, so a half-built box is never visible.
 // Start uses an independent, explicitly supplied static config.
 func (c *Core) Start(sbConfig []byte) error {
-	return c.startWithInboundOrigins(sbConfig, nil, nil, true, nil)
+	return c.startWithInboundOrigins(sbConfig, nil, nil, nil, true, nil)
 }
 
 func (c *Core) StartWithProxyAuthOwners(sbConfig []byte, owners map[string][]ProxyAuthOwner) error {
@@ -169,7 +170,11 @@ func (c *Core) StartWithProxyAuthOwners(sbConfig []byte, owners map[string][]Pro
 }
 
 func (c *Core) StartWithInboundOrigins(sbConfig []byte, owners map[string][]ProxyAuthOwner, vless map[string][]VLESSUsageOrigin) error {
-	return c.startWithInboundOrigins(sbConfig, owners, vless, false, nil)
+	return c.StartWithInboundArtifacts(sbConfig, owners, vless, nil)
+}
+
+func (c *Core) StartWithInboundArtifacts(sbConfig []byte, owners map[string][]ProxyAuthOwner, vless map[string][]VLESSUsageOrigin, usage []usageorigin.Rendered) error {
+	return c.startWithInboundOrigins(sbConfig, owners, vless, usage, false, nil)
 }
 
 // StartWithRuntimeState starts a box with both construction-time proxy
@@ -183,10 +188,16 @@ func (c *Core) StartWithRuntimeState(sbConfig []byte, owners map[string][]ProxyA
 // StartWithRuntimeStateAndOrigins is StartWithRuntimeState plus the VLESS
 // credential-row origin sidecar used by confirmed panel accounting.
 func (c *Core) StartWithRuntimeStateAndOrigins(sbConfig []byte, owners map[string][]ProxyAuthOwner, routes map[string]string, vless map[string][]VLESSUsageOrigin) error {
-	return c.startWithInboundOrigins(sbConfig, owners, vless, false, routes)
+	return c.StartWithRuntimeStateAndArtifacts(sbConfig, owners, routes, vless, nil)
 }
 
-func (c *Core) startWithInboundOrigins(sbConfig []byte, owners map[string][]ProxyAuthOwner, vless map[string][]VLESSUsageOrigin, static bool, routes map[string]string) error {
+// StartWithRuntimeStateAndArtifacts is StartWithRuntimeStateAndOrigins plus
+// the rendered per-inbound row metadata sidecar for confirmed panel accounting.
+func (c *Core) StartWithRuntimeStateAndArtifacts(sbConfig []byte, owners map[string][]ProxyAuthOwner, routes map[string]string, vless map[string][]VLESSUsageOrigin, usage []usageorigin.Rendered) error {
+	return c.startWithInboundOrigins(sbConfig, owners, vless, usage, false, routes)
+}
+
+func (c *Core) startWithInboundOrigins(sbConfig []byte, owners map[string][]ProxyAuthOwner, vless map[string][]VLESSUsageOrigin, usage []usageorigin.Rendered, static bool, routes map[string]string) error {
 	prepared, err := prepareManagedRouteConfig(sbConfig, routes)
 	if err != nil {
 		return common.NewErrorf("unmarshal config: %v", err)
@@ -205,6 +216,7 @@ func (c *Core) startWithInboundOrigins(sbConfig []byte, owners map[string][]Prox
 		proxyAuthOwners:      owners,
 		vlessUsageOrigins:    vless,
 		staticVLESSConfig:    static,
+		inboundUsage:         resolveInboundUsage(sbConfig, opt.Inbounds, usage, static),
 		managedRoutes:        routes,
 		managedRoutesEnabled: routes != nil,
 	})

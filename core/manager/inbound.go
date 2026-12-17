@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/alireza0/s-ui/core/usageorigin"
+
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -20,6 +22,7 @@ type InboundManager struct {
 	access       sync.Mutex
 	inbounds     []adapter.Inbound
 	inboundByTag map[string]adapter.Inbound
+	usage        map[adapter.Inbound]*usageorigin.Binding
 }
 
 func NewInboundManager(logger log.ContextLogger, registry adapter.InboundRegistry, endpoint adapter.EndpointManager) *InboundManager {
@@ -28,6 +31,7 @@ func NewInboundManager(logger log.ContextLogger, registry adapter.InboundRegistr
 		endpoint:     endpoint,
 		scopes:       newComponentScopes(logger),
 		inboundByTag: make(map[string]adapter.Inbound),
+		usage:        make(map[adapter.Inbound]*usageorigin.Binding),
 	}
 }
 
@@ -65,6 +69,12 @@ func (m *InboundManager) Get(tag string) (adapter.Inbound, bool) {
 	return m.endpoint.Get(tag)
 }
 
+func (m *InboundManager) UsageBinding(inbound adapter.Inbound) *usageorigin.Binding {
+	m.access.Lock()
+	defer m.access.Unlock()
+	return m.usage[inbound]
+}
+
 func (m *InboundManager) Remove(tag string) error {
 	m.access.Lock()
 	inbound, found := m.inboundByTag[tag]
@@ -73,6 +83,7 @@ func (m *InboundManager) Remove(tag string) error {
 		return os.ErrInvalid
 	}
 	delete(m.inboundByTag, tag)
+	delete(m.usage, inbound)
 	m.inbounds = slices.DeleteFunc(slices.Clone(m.inbounds), func(it adapter.Inbound) bool {
 		return it == inbound
 	})
@@ -81,6 +92,14 @@ func (m *InboundManager) Remove(tag string) error {
 }
 
 func (m *InboundManager) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, inboundType string, options any) error {
+	return m.CreateWithUsage(ctx, router, logger, tag, inboundType, options, usageorigin.Config{})
+}
+
+func (m *InboundManager) CreateWithUsage(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, inboundType string, options any, usage usageorigin.Config) error {
+	binding := usage.NewBinding()
+	if binding != nil {
+		ctx = usageorigin.WithRows(ctx, usage.Rows)
+	}
 	inbound, err := m.registry.Create(ctx, router, logger, tag, inboundType, options)
 	if err != nil {
 		return err
@@ -107,5 +126,8 @@ func (m *InboundManager) Create(ctx context.Context, router adapter.Router, logg
 	}
 	m.inbounds = append(slices.Clone(m.inbounds), inbound)
 	m.inboundByTag[tag] = inbound
+	if binding != nil {
+		m.usage[inbound] = binding
+	}
 	return nil
 }

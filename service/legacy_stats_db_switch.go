@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
@@ -147,16 +146,7 @@ func CheckLegacyStatsBeforeDatabaseSwitch() error {
 	if !info.IsDir() || info.Mode().Perm() != 0o700 || !trafficFileOwnedByUser(info) {
 		return errors.New("cannot verify rejected traffic retention before database switch: unsafe directory")
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return fmt.Errorf("cannot verify rejected traffic retention before database switch: %w", err)
-	}
-	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), trafficSpoolEntrySuffix) || strings.HasPrefix(entry.Name(), trafficSpoolTempPrefix+"rejected-") {
-			return errors.New("rejected traffic requires reconciliation before database switch")
-		}
-	}
-	return nil
+	return checkRejectedLegacyStatsPending(dir)
 }
 
 func checkLegacyStatsSwitchMemory() error {

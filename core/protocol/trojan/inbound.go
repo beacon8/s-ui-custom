@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/alireza0/s-ui/core/identity"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -40,6 +41,7 @@ type Inbound struct {
 	listener                 *listener.Listener
 	service                  *trojan.Service[identity.Principal]
 	identities               *identity.Registry
+	usage                    *usageorigin.Holder
 	sessions                 *usersession.Registry
 	tlsConfig                tls.ServerConfig
 	fallbackAddr             M.Socksaddr
@@ -54,6 +56,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		router:     router,
 		logger:     logger,
 		identities: identity.RegistryFromContext(ctx),
+		usage:      usageorigin.NewHolder(ctx, usageorigin.FromContext(ctx)),
 	}
 	if options.TLS != nil {
 		tlsConfig, err := tls.NewServerWithOptions(tls.ServerOptions{
@@ -96,14 +99,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		fallbackHandler = adapter.NewUpstreamContextHandler(inbound.fallbackConnection, nil)
 	}
 	service := trojan.NewService[identity.Principal](adapter.NewUpstreamContextHandler(inbound.newConnection, inbound.newPacketConnection), fallbackHandler, logger)
-	err := service.UpdateUsers(common.Map(options.Users, func(it option.TrojanUser) identity.Principal {
-		return inbound.identities.Principal(it.Name)
-	}), common.Map(options.Users, func(it option.TrojanUser) string {
-		return it.Password
-	}))
-	if err != nil {
-		return nil, err
-	}
+	var err error
 	if options.Transport != nil {
 		inbound.transport, err = v2ray.NewServerTransport(ctx, logger, common.PtrValueOrDefault(options.Transport), inbound.tlsConfig, (*inboundTransportHandler)(inbound))
 		if err != nil {
@@ -115,6 +111,10 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		return nil, err
 	}
 	inbound.service = service
+	err = inbound.UpdateUsersWithUsage(options.Users, usageorigin.FromContext(ctx))
+	if err != nil {
+		return nil, err
+	}
 	inbound.listener = listener.New(listener.Options{
 		Context:           ctx,
 		Logger:            logger,
@@ -200,6 +200,7 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 		return
 	}
 	ctx = identity.WithPrincipal(ctx, principal)
+	ctx = h.usage.ApplySlot(ctx, principal.Index, principal.ClientID)
 	user := principal.Name
 	if user != "" {
 		metadata.User = user
@@ -231,6 +232,7 @@ func (h *Inbound) newPacketConnection(ctx context.Context, conn N.PacketConn, me
 		return
 	}
 	ctx = identity.WithPrincipal(ctx, principal)
+	ctx = h.usage.ApplySlot(ctx, principal.Index, principal.ClientID)
 	user := principal.Name
 	if user != "" {
 		metadata.User = user

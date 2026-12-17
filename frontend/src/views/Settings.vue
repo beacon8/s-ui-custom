@@ -29,7 +29,7 @@
           </button>
         </div>
         <div
-          v-if="tab !== 't5'"
+          v-if="tab !== 't5' && tab !== 't6'"
           class="settings-actions"
         >
           <a-button
@@ -549,6 +549,8 @@
       />
 
       <BackupPanel v-else-if="tab === 't5'" />
+
+      <LegacyStatsReconcilePanel v-else-if="tab === 't6'" />
     </div>
   </a-card>
 </template>
@@ -563,6 +565,7 @@ import { FindDiff } from '@/plugins/utils'
 import SubJsonExtVue from '@/components/SubJsonExt.vue'
 import SubClashExtVue from '@/components/SubClashExt.vue'
 import BackupPanel from '@/components/BackupPanel.vue'
+import LegacyStatsReconcilePanel from '@/components/LegacyStatsReconcilePanel.vue'
 import TokenModal from '@/layouts/modals/Token.vue'
 import { push } from 'notivue'
 import Data from '@/store/modules/data'
@@ -573,6 +576,7 @@ const tabs = [
   { key: 't3', label: 'setting.jsonSub' },
   { key: 't4', label: 'setting.clashSub' },
   { key: 't5', label: 'ui.backupTab' },
+  { key: 't6', label: 'ui.rejectedTraffic.tab' },
 ]
 const tab = ref("t1")
 

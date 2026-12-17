@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/alireza0/s-ui/core"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
@@ -84,21 +85,21 @@ func (s *ConfigService) GetConfig(data string) (*[]byte, error) {
 		return nil, tx.Error
 	}
 	defer finishSnapshotRead(tx)
-	return s.getConfigFromDB(tx, data, nil, nil)
+	return s.getConfigFromDB(tx, data, nil, nil, nil)
 }
 
-func (s *ConfigService) getConfigFromDB(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin) (*[]byte, error) {
-	return s.getConfigFromDBWithManaged(db, data, owners, vlessOrigins, true)
+func (s *ConfigService) getConfigFromDB(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin, usage *[]usageorigin.Rendered) (*[]byte, error) {
+	return s.getConfigFromDBWithManaged(db, data, owners, vlessOrigins, usage, true)
 }
 
 // getCoreConfigFromDB renders the config consumed by the running core. Managed
 // auth_user rules are not injected here because the core owns them through
 // its hot-switchable runtime route table and sentinel rule.
-func (s *ConfigService) getCoreConfigFromDB(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin) (*[]byte, error) {
-	return s.getConfigFromDBWithManaged(db, data, owners, vlessOrigins, false)
+func (s *ConfigService) getCoreConfigFromDB(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin, usage *[]usageorigin.Rendered) (*[]byte, error) {
+	return s.getConfigFromDBWithManaged(db, data, owners, vlessOrigins, usage, false)
 }
 
-func (s *ConfigService) getConfigFromDBWithManaged(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin, includeManagedRules bool) (*[]byte, error) {
+func (s *ConfigService) getConfigFromDBWithManaged(db *gorm.DB, data string, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin, usage *[]usageorigin.Rendered, includeManagedRules bool) (*[]byte, error) {
 	var err error
 	if len(data) == 0 {
 		data, err = readBaseConfigFromDB(db)
@@ -112,7 +113,7 @@ func (s *ConfigService) getConfigFromDBWithManaged(db *gorm.DB, data string, own
 		return nil, err
 	}
 
-	singboxConfig.Inbounds, err = s.InboundService.getAllConfig(db, owners, vlessOrigins)
+	singboxConfig.Inbounds, err = s.InboundService.getAllConfig(db, owners, vlessOrigins, usage)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +307,7 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	}
 	clearCoreApplyReceipts()
 	publishStartSnapshot(snapshot)
-	if err = corePtr.StartWithRuntimeStateAndOrigins(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.ManagedRoutes, snapshot.VLESSOrigins); err != nil {
+	if err = corePtr.StartWithRuntimeStateAndArtifacts(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.ManagedRoutes, snapshot.VLESSOrigins, snapshot.InboundUsage); err != nil {
 		failMu.Lock()
 		lastStartFailTime = time.Now()
 		failMu.Unlock()
@@ -397,7 +398,7 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 		return err
 	}
 	publishStartSnapshot(snapshot)
-	if err := corePtr.StartWithRuntimeStateAndOrigins(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.ManagedRoutes, snapshot.VLESSOrigins); err != nil {
+	if err := corePtr.StartWithRuntimeStateAndArtifacts(snapshot.RawConfig, snapshot.ProxyAuthOwners, snapshot.ManagedRoutes, snapshot.VLESSOrigins, snapshot.InboundUsage); err != nil {
 		logger.Error("restart sing-box err (start):", err.Error())
 		return err
 	}

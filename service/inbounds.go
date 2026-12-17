@@ -12,6 +12,7 @@ import (
 
 	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/core/protocol/vless"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
@@ -358,21 +359,21 @@ func (s *InboundService) saveWithClientSelection(tx *gorm.DB, act string, data j
 			}
 
 			if inbound.Enable {
-				inboundConfig, err := inbound.MarshalJSON()
-				if err != nil {
-					return err
-				}
-
+				var inboundConfig []byte
+				var usage usageorigin.Rendered
 				if act == "edit" {
-					inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
+					inboundConfig, err = s.renderInboundArtifact(tx, &inbound, inboundUserSources{}, &usage)
 				} else {
-					inboundConfig, err = s.initUsers(tx, inboundConfig, initUserIds, inbound.Type)
+					inboundConfig, err = inbound.MarshalJSON()
+					if err == nil {
+						inboundConfig, err = s.initUsers(tx, inboundConfig, initUserIds, inbound.Type)
+					}
 				}
 				if err != nil {
 					return err
 				}
 
-				err = corePtr.AddInbound(inboundConfig)
+				err = corePtr.AddInboundWithArtifact(inboundConfig, nil, nil, usage)
 				if err != nil {
 					return err
 				}
@@ -470,22 +471,27 @@ func (s *InboundService) UpdateOutJsons(tx *gorm.DB, inboundIds []uint, hostname
 }
 
 func (s *InboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
-	return s.getAllConfig(db, nil, nil)
+	return s.getAllConfig(db, nil, nil, nil)
 }
 
 type inboundUserSources struct {
-	proxy *[]core.ProxyAuthOwner
-	vless *[]core.VLESSUsageOrigin
+	proxy    *[]core.ProxyAuthOwner
+	vless    *[]core.VLESSUsageOrigin
+	usageIDs *[]uint64
 }
 
-func (s *InboundService) getAllConfig(db *gorm.DB, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin) ([]json.RawMessage, error) {
+func (s *InboundService) getAllConfig(db *gorm.DB, owners map[string][]core.ProxyAuthOwner, vlessOrigins map[string][]core.VLESSUsageOrigin, usage *[]usageorigin.Rendered) ([]json.RawMessage, error) {
 	var inboundsJson []json.RawMessage
 	var inbounds []*model.Inbound
 	err := db.Model(model.Inbound{}).Preload("Tls").Where("enable = ?", true).Find(&inbounds).Error
 	if err != nil {
 		return nil, newStorageReadError(err)
 	}
-	for _, inbound := range inbounds {
+	var renderedUsage []usageorigin.Rendered
+	if usage != nil {
+		renderedUsage = make([]usageorigin.Rendered, len(inbounds))
+	}
+	for i, inbound := range inbounds {
 		var captured []core.ProxyAuthOwner
 		var vless []core.VLESSUsageOrigin
 		var capture inboundUserSources
@@ -495,7 +501,11 @@ func (s *InboundService) getAllConfig(db *gorm.DB, owners map[string][]core.Prox
 		if vlessOrigins != nil {
 			capture.vless = &vless
 		}
-		inboundJson, err := s.renderInboundConfig(db, inbound, &capture)
+		var usageTarget *usageorigin.Rendered
+		if usage != nil {
+			usageTarget = &renderedUsage[i]
+		}
+		inboundJson, err := s.renderInboundArtifact(db, inbound, capture, usageTarget)
 		if err != nil {
 			return nil, err
 		}
@@ -506,6 +516,9 @@ func (s *InboundService) getAllConfig(db *gorm.DB, owners map[string][]core.Prox
 			vlessOrigins[inbound.Tag] = vless
 		}
 		inboundsJson = append(inboundsJson, inboundJson)
+	}
+	if usage != nil {
+		*usage = renderedUsage
 	}
 	return inboundsJson, nil
 }
@@ -534,7 +547,7 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 	var idColumn string
 	if len(capture) > 0 {
 		sources = capture[0]
-		if sources.proxy != nil || sources.vless != nil {
+		if sources.proxy != nil || sources.vless != nil || sources.usageIDs != nil {
 			idColumn = ", clients.id AS client_id"
 		}
 	}
@@ -608,8 +621,27 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 			*sources.vless = append(*sources.vless, origin)
 		}
 		usersJson = append(usersJson, json.RawMessage(user))
+		if sources.usageIDs != nil {
+			*sources.usageIDs = append(*sources.usageIDs, raw.ClientID)
+		}
 	}
 	return usersJson, nil
+}
+
+func (s *InboundService) renderInboundArtifact(db *gorm.DB, inbound *model.Inbound, sources inboundUserSources, usage *usageorigin.Rendered) ([]byte, error) {
+	if usage != nil {
+		*usage = usageorigin.Rendered{}
+	}
+	if usage == nil || !usageorigin.Handles(inbound.Type) {
+		return s.renderInboundConfig(db, inbound, &sources)
+	}
+	var ids []uint64
+	sources.usageIDs = &ids
+	config, err := s.renderInboundConfig(db, inbound, &sources)
+	if err == nil {
+		*usage = usageorigin.Capture(inbound.Id, config, ids)
+	}
+	return config, err
 }
 
 func (s *InboundService) renderInboundConfig(db *gorm.DB, inbound *model.Inbound, sources *inboundUserSources) ([]byte, error) {
@@ -641,6 +673,10 @@ func (s *InboundService) addUsers(db *gorm.DB, inboundJson []byte, inboundId uin
 			sources.proxy = capture[0].proxy
 		case "vless":
 			sources.vless = capture[0].vless
+		default:
+			if usageorigin.Handles(inboundType) {
+				sources.usageIDs = capture[0].usageIDs
+			}
 		}
 	}
 	condition := "id IN (SELECT client_id FROM client_inbounds WHERE inbound_id = ?)"

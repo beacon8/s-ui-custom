@@ -2,19 +2,32 @@ package hysteria2
 
 import (
 	"github.com/alireza0/s-ui/core/identity"
+	"github.com/alireza0/s-ui/core/usageorigin"
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/option"
 )
 
 func (h *Inbound) UpdateUsers(users []option.Hysteria2User) error {
+	return h.UpdateUsersWithUsage(users, usageorigin.Rows{})
+}
+
+func (h *Inbound) UpdateUsersWithUsage(users []option.Hysteria2User, rows usageorigin.Rows) error {
+	names := make([]string, len(users))
+	for i, user := range users {
+		names[i] = user.Name
+	}
+	slots := usageorigin.RowSlots(names)
 	userList := make([]identity.Principal, 0, len(users))
 	userPasswordList := make([]string, 0, len(users))
-	for _, user := range users {
-		userList = append(userList, h.identities.Principal(user.Name))
+	for index, user := range users {
+		principal := h.identities.Principal(user.Name)
+		principal.Index = slots[index]
+		userList = append(userList, principal)
 		userPasswordList = append(userPasswordList, user.Password)
 	}
 	h.service.UpdateUsers(userList, userPasswordList)
+	h.usage.Store(rows)
 	return nil
 }
 

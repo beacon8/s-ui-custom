@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/alireza0/s-ui/core/identity"
+	"github.com/alireza0/s-ui/core/usageorigin"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
@@ -38,6 +39,7 @@ type Inbound struct {
 	logger     logger.ContextLogger
 	listener   *listener.Listener
 	identities *identity.Registry
+	usage      *usageorigin.Holder
 	service    snellprotocol.Service
 	// multiService is the same value as service when the inbound is
 	// multi-user, kept typed so users can be updated in place.
@@ -63,6 +65,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		router:     uot.NewRouter(router, logger),
 		logger:     logger,
 		identities: identity.RegistryFromContext(ctx),
+		usage:      usageorigin.NewHolder(ctx, usageorigin.FromContext(ctx)),
 	}
 	inbound.users.Store(&options.Users)
 	var userList []identity.Principal
@@ -197,6 +200,7 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 			return
 		}
 		ctx = identity.WithPrincipal(ctx, principal)
+		ctx = h.usage.Apply(ctx, principal.Index, principal.ClientID)
 		user := principal.Name
 		if user == "" {
 			user = F.ToString(principal.Index)
@@ -222,6 +226,7 @@ func (h *Inbound) newPacketConnection(ctx context.Context, conn N.PacketConn, me
 			return
 		}
 		ctx = identity.WithPrincipal(ctx, principal)
+		ctx = h.usage.Apply(ctx, principal.Index, principal.ClientID)
 		user := principal.Name
 		if user == "" {
 			user = F.ToString(principal.Index)
