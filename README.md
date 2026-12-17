@@ -2,13 +2,13 @@
 
 基于 [alireza0/s-ui](https://github.com/alireza0/s-ui) 1.6.8 与 [alireza0/s-ui-frontend](https://github.com/alireza0/s-ui-frontend) 的定制版，面向 Debian 等 Linux 系统发布。管理界面使用 Ant Design Vue + Vite，后端使用 Go 与 sing-box 内核，前端源码位于 `frontend/` 并随主仓库一起发布。
 
-本版本为 **v1.10.5**。保留上游后端与前端的 GPLv3 授权，见 [LICENSE](LICENSE) 与 [frontend/LICENSE](frontend/LICENSE)。
+本版本为 **v1.10.6**。保留上游后端与前端的 GPLv3 授权，见 [LICENSE](LICENSE) 与 [frontend/LICENSE](frontend/LICENSE)。
 
 [下载发行包](https://github.com/beacon8/s-ui-custom/releases) · [上游后端](https://github.com/alireza0/s-ui) · [上游前端](https://github.com/alireza0/s-ui-frontend)
 
 ## 目录
 
-- [版本亮点](#版本亮点v1105)
+- [版本亮点](#版本亮点v1106)
 - [目录结构](#目录结构)
 - [环境与架构](#环境与架构)
 - [同标签安装与校验](#同标签安装与校验)
@@ -23,8 +23,11 @@
 - [构建与发布](#构建与发布)
 - [文档链接](#文档链接)
 
-## 版本亮点（v1.10.5）
+## 版本亮点（v1.10.6）
 
+- **同库恢复安全停止旧核心**：默认模式恢复不再被“旧核心仍可能持有流量”直接阻断；管理员完成备份预览并明确确认覆盖与断网后，系统安全有序停止旧核心并结清流量，再沿用既有切库保护。恢复成功按正常流程重启面板；明确失败且原数据库安全时自动恢复核心服务；未决、未结或代次不符仍阻断并返回中文提示。未放宽预览校验、通用停核入口或迁移限制。
+- **本地备份默认保留变更记录**：面板「下载到本地」默认仅排除图表数据（`stats`），保留变更记录（`changes`），新默认备份可直接通过跨库迁移预检。手动勾选排除变更数据时明确提示该备份仅供同库恢复，不能用于跨库迁移；仍支持旧包的同库上传恢复，旧包跨库会提示中文重新导出步骤；界面区分“上传恢复（仅同库）”与“跨库迁移”入口。
+- **限制与操作提示**：旧版本备份仍要求 `schemaVersion` 与当前程序版本一致，不会放宽兼容性预检；排除 `changes` 的备份仅可用于同库上传恢复，不能用于跨库迁移；确认恢复会中断网络并重启面板，请提前安排维护窗口并保留恢复前安全备份；`SUI_LANG=zhcn` 安装/升级仍固定使用同标签脚本与安装包。
 - **备份恢复界面精简**：设置→备份与主页备份弹窗复用同一界面，首屏只显示连接状态、数据库大小、最近备份结果和“下载到本地 / 备份到服务器 / 上传恢复”主操作；排除项、配置导出、备份历史下载、预览确认、覆盖重启与敏感数据提醒保留，定时备份、数据库详情、跨库迁移默认折叠，移除统计口径英文原文块。
 
 - **客户表单全选按钮样式**：客户新增/编辑弹窗入站标签右侧的“全选”改为主题蓝描边次按钮，去掉易误解为已选复选框的图标，与选择框同行等高、窄屏不挤出，保留提示、可访问名称、全选事件与分页行为。
@@ -123,7 +126,7 @@ build-tags.sh        构建标签与链接参数统一入口
 固定标签安装命令（脚本与安装包均固定到同一标签）：
 
 ```bash
-SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.5/install.sh") "v1.10.5"
+SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.6/install.sh") "v1.10.6"
 ```
 
 安装器根据 CPU 架构下载 `s-ui-linux-386.tar.gz` 或 `s-ui-linux-amd64.tar.gz`，下载同标签的 `SHA256SUMS` 并逐文件校验后解包，安装到 `/usr/local/s-ui`，写入 `/usr/bin/s-ui` 并启用服务。校验失败、缺少校验项或归档异常都会中止，不会继续安装。
@@ -131,8 +134,8 @@ SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-
 手动校验下载文件：
 
 ```bash
-base="https://github.com/beacon8/s-ui-custom/releases/download/v1.10.5"
-mkdir -p s-ui-v1.10.5 && cd s-ui-v1.10.5
+base="https://github.com/beacon8/s-ui-custom/releases/download/v1.10.6"
+mkdir -p s-ui-v1.10.6 && cd s-ui-v1.10.6
 curl -fsSLO "$base/SHA256SUMS"
 curl -fsSLO "$base/s-ui-linux-amd64.tar.gz"
 # 如需 32 位包，同时下载 s-ui-linux-386.tar.gz
@@ -163,18 +166,18 @@ tar tzf s-ui-linux-amd64.tar.gz   # 应包含 s-ui/sui、s-ui/s-ui.service、s-u
 
 ```bash
 # 自动读取当前后端（SQLite 默认；PostgreSQL 读取 /etc/s-ui/database.env）
-sui backup -output /root/s-ui-before-v1.10.5.suibak
+sui backup -output /root/s-ui-before-v1.10.6.suibak
 # 如需同时保留数据库配置与 SQLite 物理文件
-cp -a /etc/s-ui /root/etc-s-ui-before-v1.10.5 2>/dev/null || true
-cp -a /usr/local/s-ui/db /root/s-ui-db-before-v1.10.5
+cp -a /etc/s-ui /root/etc-s-ui-before-v1.10.6 2>/dev/null || true
+cp -a /usr/local/s-ui/db /root/s-ui-db-before-v1.10.6
 ```
 
 > 备份包含敏感凭据且默认不加密，请存放在仅 root 可读的位置。PostgreSQL 安装还需备份 `/etc/s-ui/database.env` 或在数据库侧保留快照/逻辑备份。
 
-### 升级到 v1.10.5
+### 升级到 v1.10.6
 
 ```bash
-SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.5/install.sh") "v1.10.5"
+SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.6/install.sh") "v1.10.6"
 # 升级后核对版本、数据库类型与服务状态
 sui -v
 sui dbtype
@@ -188,10 +191,10 @@ systemctl status s-ui --no-pager   # OpenRC: rc-service s-ui status
 本版本**没有自动降级，也没有“重启即降级”入口**；面板“立即更新”只升级到本仓库较新版本，不会回退。需要回退时按以下步骤手动处理，并优先在非生产环境演练：
 
 1. 停止服务：`s-ui stop`（或 `systemctl stop s-ui` / `rc-service s-ui stop`）。
-2. 再备份一份当前 v1.10.5 数据，避免回退期间丢失升级后的变更。
-3. 使用与备份匹配的 **v1.9.0 程序**恢复升级前的 v1.9.0 `.suibak`。v1.10.5 的备份预检要求备份 `schemaVersion` 与当前程序版本一致，因此 v1.10.5 会拒绝直接恢复 `schemaVersion=1.9.0` 的旧备份；不要把 v1.10.5 的恢复结果当作回退。SQLite 也可在停服后直接用升级前复制的 `/usr/local/s-ui/db` 文件替换（连同 `-wal`/`-shm`，权限保持）；PostgreSQL 使用同库一致的数据库快照或由 v1.9.0 执行同后端恢复。
-4. 将可执行文件换回 v1.9.0（可使用 v1.9.0 发行包中的 `s-ui/sui`，同时恢复对应 `s-ui.sh` 与 `s-ui.service`），在服务停止状态下执行 v1.9.0 的 `sui restore -input /root/s-ui-before-v1.10.5.suibak` 并确认；随后启动 v1.9.0 服务并验证登录、客户与订阅。
-5. 回退会使 v1.10.5 新增表/字段对应的功能不可用；若之后再次升级，请重新备份并按升级流程执行。
+2. 再备份一份当前 v1.10.6 数据，避免回退期间丢失升级后的变更。
+3. 使用与备份匹配的 **v1.9.0 程序**恢复升级前的 v1.9.0 `.suibak`。v1.10.6 的备份预检要求备份 `schemaVersion` 与当前程序版本一致，因此 v1.10.6 会拒绝直接恢复 `schemaVersion=1.9.0` 的旧备份；不要把 v1.10.6 的恢复结果当作回退。SQLite 也可在停服后直接用升级前复制的 `/usr/local/s-ui/db` 文件替换（连同 `-wal`/`-shm`，权限保持）；PostgreSQL 使用同库一致的数据库快照或由 v1.9.0 执行同后端恢复。
+4. 将可执行文件换回 v1.9.0（可使用 v1.9.0 发行包中的 `s-ui/sui`，同时恢复对应 `s-ui.sh` 与 `s-ui.service`），在服务停止状态下执行 v1.9.0 的 `sui restore -input /root/s-ui-before-v1.10.6.suibak` 并确认；随后启动 v1.9.0 服务并验证登录、客户与订阅。
+5. 回退会使 v1.10.6 新增表/字段对应的功能不可用；若之后再次升级，请重新备份并按升级流程执行。
 
 ## 面板登录与服务管理
 
