@@ -47,8 +47,9 @@ func restoreUploadFingerprint(path string) (string, error) {
 }
 
 // revalidatePendingRestore reuses the existing backup inspector and
-// same-backend compatibility check, and refuses content that differs from the
-// exact file and manifest shown at preview time. It runs inside the
+// layout/version compatibility check (older layouts normalized, cross-engine
+// converted, newer/unknown versions refused), and refuses content that differs
+// from the exact file and manifest shown at preview time. It runs inside the
 // maintenance lock before RestoreBackupConfirmed writes anything; the original
 // preview manifest is also carried into RestoreBackupConfirmed so the inner
 // reopened-stream validation binds that confirmed manifest rather than a fresh

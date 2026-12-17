@@ -12,6 +12,7 @@ export interface BackupManifest {
   format: string
   formatVersion: number
   schemaVersion: string
+  schemaLayout?: string
   dbType: string
   createdAt: string
   excluded?: string[]
@@ -39,14 +40,18 @@ export function buildRestorePreviewSummary(data: RestorePreview): string[] {
     `${t('ui.dbAdmin.previewVersion')}: ${data.manifest.schemaVersion} (${t('ui.dbAdmin.previewCurrentVersion')}: ${data.currentVersion})`,
     `${t('ui.dbAdmin.previewCreated')}: ${data.manifest.createdAt}`,
   ]
+  if (data.manifest.schemaLayout) {
+    lines.push(`${t('ui.dbAdmin.previewLayout')}: ${data.manifest.schemaLayout}`)
+  }
   for (const table of data.manifest.tables) {
     lines.push(`${table.name}: ${table.rows}`)
   }
   if (data.manifest.excluded && data.manifest.excluded.length > 0) {
     lines.push(`${t('ui.dbAdmin.previewExcluded')}: ${data.manifest.excluded.join(', ')}`)
+    lines.push(t('ui.dbAdmin.previewExcludedCleared'))
   }
-  if (data.manifest.excluded?.includes('changes')) {
-    lines.push(t('ui.dbAdmin.backupChangesSameDbOnly'))
+  if (data.manifest.dbType !== data.currentDbType) {
+    lines.push(t('ui.dbAdmin.previewCrossEngine', { source: data.manifest.dbType, target: data.currentDbType }))
   }
   lines.push(t('ui.dbAdmin.previewWarning'))
   if (!data.compatible) {

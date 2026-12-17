@@ -305,7 +305,7 @@ func normalizeLegacyBackup(path string, manifest *BackupManifest, specs []backup
 		cleanup()
 		return "", nil, nil, err
 	}
-	if _, err := restoreBackupInTransactionOnDB(stagingDB, config.DBSQLite, path, manifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
+	if _, err := restoreBackupInTransactionOnDB(stagingDB, config.DBSQLite, path, manifest, specs, workDir, false, false, nil, nil, nil, nil, false); err != nil {
 		return fail(fmt.Errorf("staging legacy backup for upgrade: %w", err))
 	}
 	// Layout 20 already contains every phase-02 table: upgrading it to layout
@@ -380,9 +380,10 @@ func normalizeLegacyBackup(path string, manifest *BackupManifest, specs []backup
 }
 
 // verifyRestoreTargetSchema protects same-library restore from writing a
-// current-layout backup into an older or unfamiliar target schema. Migration
-// targets that explicitly prepare/upgrade their schema in one locked
-// transaction skip this check.
+// current-layout backup into an older or unfamiliar target schema. Extra
+// tables unrelated to the s-ui schema are ignored and never deleted; every
+// current s-ui table/column must exist. Migration targets that explicitly
+// prepare/upgrade their schema in one locked transaction skip this check.
 func verifyRestoreTargetSchema(tx *gorm.DB, specs []backupTableSpec) error {
 	known := make(map[string]bool, len(specs))
 	for _, spec := range specs {
@@ -398,7 +399,9 @@ func verifyRestoreTargetSchema(tx *gorm.DB, specs []backupTableSpec) error {
 			continue
 		}
 		if !known[table] {
-			return fmt.Errorf("target database contains unknown table %q; refusing to restore into an unfamiliar schema", table)
+			// Unrelated target tables are left untouched, not dropped or
+			// treated as part of the restore.
+			continue
 		}
 		present[table] = true
 	}

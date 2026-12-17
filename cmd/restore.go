@@ -73,7 +73,7 @@ func backupFingerprint(path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// revalidateRestorePreview re-checks the file and same-backend compatibility
+// revalidateRestorePreview re-checks the file and layout/version compatibility
 // after the maintenance lock is taken. The operator confirmed one specific
 // preview; a changed file or changed manifest is refused before InitDB writes
 // anything to the business database.

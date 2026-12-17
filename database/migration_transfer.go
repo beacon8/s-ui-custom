@@ -1503,7 +1503,7 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if normCleanup != nil {
 			defer normCleanup()
 		}
-		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, normPath, normManifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
+		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, normPath, normManifest, specs, workDir, false, false, nil, nil, nil, nil, false); err != nil {
 			return fail(fmt.Errorf("staging source backup: %w", err))
 		}
 		// Layout 20/21 backups already contain all phase-02 tables; staging
@@ -1581,7 +1581,7 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if err != nil {
 			return fail(err)
 		}
-		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, backupPath, &manifest, specs, workDir, false, false, nil, nil, nil, nil); err != nil {
+		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, backupPath, &manifest, specs, workDir, false, false, nil, nil, nil, nil, false); err != nil {
 			return fail(fmt.Errorf("staging PostgreSQL source: %w", err))
 		}
 		if err := runDataMigration(workDB, config.DBSQLite); err != nil {
@@ -2134,7 +2134,7 @@ func applySQLiteExistingMigration(opts MigrationOptions, target *targetState, ba
 		return nil
 	}
 	restoreStart := time.Now()
-	safetyPath, err := restoreBackupInTransactionOnDB(targetDB, config.DBSQLite, backupPath, manifest, specs, target.SafeDir, true, true, verify, preVerify, afterLock, afterSafety)
+	safetyPath, err := restoreBackupInTransactionOnDB(targetDB, config.DBSQLite, backupPath, manifest, specs, target.SafeDir, true, true, verify, preVerify, afterLock, afterSafety, false)
 	stopDuration := time.Since(restoreStart)
 	if err != nil {
 		return wrapApplyFailure(err, safetyPath, stopDuration, 0)
@@ -2188,7 +2188,7 @@ func applySQLiteNewMigration(opts MigrationOptions, target *targetState, src *pr
 		return "", 0, 0, &migrationApplyError{Err: err, Retryable: true}
 	}
 	restoreStart := time.Now()
-	_, err = restoreBackupInTransactionOnDB(tempDB, config.DBSQLite, backupPath, manifest, specs, src.workDir, false, false, verify, nil, nil, nil)
+	_, err = restoreBackupInTransactionOnDB(tempDB, config.DBSQLite, backupPath, manifest, specs, src.workDir, false, false, verify, nil, nil, nil, false)
 	stopDuration := time.Since(restoreStart)
 	if err != nil {
 		closeGorm(tempDB)
@@ -2312,7 +2312,7 @@ func applyPostgresMigration(opts MigrationOptions, target *targetState, src *pre
 		return nil
 	}
 	restoreStart := time.Now()
-	safetyPath, err := restoreBackupInTransactionOnDB(tgtDB, config.DBPostgres, backupPath, manifest, specs, safetyDir, target.Exists, true, verify, verifyPresent, verifyLocked, afterSafety)
+	safetyPath, err := restoreBackupInTransactionOnDB(tgtDB, config.DBPostgres, backupPath, manifest, specs, safetyDir, target.Exists, true, verify, verifyPresent, verifyLocked, afterSafety, false)
 	stopDuration := time.Since(restoreStart)
 	if err != nil {
 		redacted := redactMigrationError(err, opts.Target.DSN)

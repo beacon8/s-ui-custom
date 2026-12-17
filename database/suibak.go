@@ -656,18 +656,81 @@ func openBackupPayload(path string) (*os.File, *BackupManifest, io.Reader, error
 	return f, &manifest, br, nil
 }
 
+// compareBackupVersions orders dotted numeric versions, returning -1, 0 or 1.
+func compareBackupVersions(a, b string) (int, error) {
+	parse := func(raw string) ([]int, error) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil, errors.New("version is empty")
+		}
+		parts := strings.Split(raw, ".")
+		out := make([]int, len(parts))
+		for i, part := range parts {
+			if part == "" {
+				return nil, fmt.Errorf("invalid version %q", raw)
+			}
+			n, err := strconv.Atoi(part)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("invalid version %q", raw)
+			}
+			out[i] = n
+		}
+		return out, nil
+	}
+	av, err := parse(a)
+	if err != nil {
+		return 0, err
+	}
+	bv, err := parse(b)
+	if err != nil {
+		return 0, err
+	}
+	for i := 0; i < len(av) || i < len(bv); i++ {
+		var ai, bi int
+		if i < len(av) {
+			ai = av[i]
+		}
+		if i < len(bv) {
+			bi = bv[i]
+		}
+		if ai < bi {
+			return -1, nil
+		}
+		if ai > bi {
+			return 1, nil
+		}
+	}
+	return 0, nil
+}
+
 // CheckRestoreCompatibility reports whether a backup can be restored into the
-// currently configured database. It does not look at the file extension.
+// currently configured database. Compatibility is decided by the backup's real
+// table layout and the existing isolated upgrade path, not by requiring an
+// exact application version or matching backend: older known layouts are
+// normalized, cross-engine backups convert into the configured target, and
+// newer versions or unknown layouts are refused before the caller stops the
+// core. It does not look at the file extension.
 func CheckRestoreCompatibility(manifest *BackupManifest) error {
-	currentType, err := config.GetDBType()
+	if manifest == nil {
+		return errors.New("backup manifest is missing")
+	}
+	if _, err := config.GetDBType(); err != nil {
+		return err
+	}
+	currentVersion := config.GetVersion()
+	cmp, err := compareBackupVersions(manifest.SchemaVersion, currentVersion)
+	if err != nil {
+		return fmt.Errorf("invalid backup schema version %q: %w", manifest.SchemaVersion, err)
+	}
+	if cmp > 0 {
+		return fmt.Errorf("backup schema version %s is newer than current version %s; downgrade is not supported", manifest.SchemaVersion, currentVersion)
+	}
+	specs, err := standaloneBackupSpecs()
 	if err != nil {
 		return err
 	}
-	if manifest.DBType != currentType {
-		return fmt.Errorf("backup is from %s but the configured database is %s; cross-database restore is not supported", manifest.DBType, currentType)
-	}
-	if manifest.SchemaVersion != config.GetVersion() {
-		return fmt.Errorf("backup schema version %s is not compatible with current version %s", manifest.SchemaVersion, config.GetVersion())
+	if _, err := resolveBackupLayout(manifest, specs); err != nil {
+		return err
 	}
 	return nil
 }
@@ -965,10 +1028,17 @@ func restoreBackup(path string, confirmed *BackupManifest, callbacks *RestoreVer
 		defer cleanup()
 	}
 	safety, err := restoreBackupInTransaction(normPath, normManifest, callbacks)
-	if err != nil {
-		return RestoreResult{Manifest: *normManifest, SafetyBackup: safety}, err
+	resultManifest := *normManifest
+	// The restored rows now live in the configured target backend; report that
+	// backend in the result even when the uploaded package came from the other
+	// engine (the confirmed/preview manifest remains the source package).
+	if currentType, typeErr := config.GetDBType(); typeErr == nil {
+		resultManifest.DBType = currentType
 	}
-	return RestoreResult{Manifest: *normManifest, SafetyBackup: safety}, nil
+	if err != nil {
+		return RestoreResult{Manifest: resultManifest, SafetyBackup: safety}, err
+	}
+	return RestoreResult{Manifest: resultManifest, SafetyBackup: safety}, nil
 }
 
 func writeSafetyBackupWithTx(tx *gorm.DB, dbType string, specs []backupTableSpec) (string, error) {
@@ -1027,13 +1097,16 @@ func restoreBackupInTransaction(path string, manifest *BackupManifest, callbacks
 		afterSafety = callbacks.AfterSafetyVerify
 		verify = callbacks.Verify
 	}
-	return restoreBackupInTransactionOnDB(db, dbType, path, manifest, specs, backupArtifactDir(), true, false, verify, preSwitch, afterLock, afterSafety)
+	return restoreBackupInTransactionOnDB(db, dbType, path, manifest, specs, backupArtifactDir(), true, false, verify, preSwitch, afterLock, afterSafety, true)
 }
 
 // restoreBackupInTransactionOnDB restores one validated .suibak into an
 // explicit target handle inside one transaction. "postgres" selects PostgreSQL
 // locking/sequence behaviour; SQLite handles composite tables without an id.
-func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manifest *BackupManifest, specs []backupTableSpec, safetyDir string, writeSafety bool, prepareSchema bool, verify func(tx *gorm.DB) error, preSwitchVerify func(tx *gorm.DB) error, afterLockVerify func(tx *gorm.DB) error, afterSafetyVerify func(tx *gorm.DB) error) (string, error) {
+// clearExcluded is set for direct restore so tables omitted from the backup are
+// emptied instead of leaving the target's old rows mixed with restored data;
+// controlled migration keeps its explicit preserve semantics.
+func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manifest *BackupManifest, specs []backupTableSpec, safetyDir string, writeSafety bool, prepareSchema bool, verify func(tx *gorm.DB) error, preSwitchVerify func(tx *gorm.DB) error, afterLockVerify func(tx *gorm.DB) error, afterSafetyVerify func(tx *gorm.DB) error, clearExcluded bool) (string, error) {
 	specByName, layout, err := validateManifestTablesWithLayout(manifest, specs)
 	if err != nil {
 		return "", err
@@ -1214,8 +1287,10 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		}
 	}
 
+	touched := make([]backupTableSpec, 0, len(manifest.Tables)+len(manifest.Excluded))
 	for _, table := range manifest.Tables {
 		spec := specByName[table.Name]
+		touched = append(touched, spec)
 		cols := make([]string, len(spec.columns))
 		for i, c := range spec.columns {
 			cols[i] = quoteIdentifier(c.name)
@@ -1229,35 +1304,42 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		if err := tx.Exec(fmt.Sprintf("INSERT INTO %s (%s) SELECT %s FROM %s", tableName, colList, colList, tmpName)).Error; err != nil {
 			return safetyPath, fmt.Errorf("switching %s: %w", spec.name, err)
 		}
-		if postgres && backupSpecHasColumn(spec, "id") {
-			if err := resetPostgresSequence(tx, spec.name); err != nil {
-				return safetyPath, fmt.Errorf("resetting sequence for %s: %w", spec.name, err)
+	}
+	if clearExcluded {
+		for _, name := range manifest.Excluded {
+			spec := specByName[name]
+			touched = append(touched, spec)
+			if err := tx.Exec("DELETE FROM " + quoteIdentifier(spec.name)).Error; err != nil {
+				return safetyPath, fmt.Errorf("clearing excluded %s: %w", spec.name, err)
 			}
 		}
 	}
-	if !postgres {
-		for _, table := range manifest.Tables {
-			spec := specByName[table.Name]
-			if !backupSpecHasColumn(spec, "id") {
-				// Composite-key tables have no sqlite_sequence entry.
-				continue
+	for _, spec := range touched {
+		if !backupSpecHasColumn(spec, "id") {
+			// Composite-key tables have no sequence entry.
+			continue
+		}
+		if postgres {
+			if err := resetPostgresSequence(tx, spec.name); err != nil {
+				return safetyPath, fmt.Errorf("resetting sequence for %s: %w", spec.name, err)
 			}
-			var maxID sql.NullInt64
-			if err := tx.Raw("SELECT MAX(\"id\") FROM " + quoteIdentifier(spec.name)).Row().Scan(&maxID); err != nil {
+			continue
+		}
+		var maxID sql.NullInt64
+		if err := tx.Raw("SELECT MAX(\"id\") FROM " + quoteIdentifier(spec.name)).Row().Scan(&maxID); err != nil {
+			return safetyPath, err
+		}
+		if !maxID.Valid {
+			if err := tx.Exec("DELETE FROM sqlite_sequence WHERE name = ?", spec.name).Error; err != nil {
 				return safetyPath, err
 			}
-			if !maxID.Valid {
-				if err := tx.Exec("DELETE FROM sqlite_sequence WHERE name = ?", spec.name).Error; err != nil {
-					return safetyPath, err
-				}
-				continue
-			}
-			if err := tx.Exec("UPDATE sqlite_sequence SET seq = ? WHERE name = ?", maxID.Int64, spec.name).Error; err != nil {
-				return safetyPath, err
-			}
-			if err := tx.Exec("INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)", spec.name, maxID.Int64, spec.name).Error; err != nil {
-				return safetyPath, err
-			}
+			continue
+		}
+		if err := tx.Exec("UPDATE sqlite_sequence SET seq = ? WHERE name = ?", maxID.Int64, spec.name).Error; err != nil {
+			return safetyPath, err
+		}
+		if err := tx.Exec("INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)", spec.name, maxID.Int64, spec.name).Error; err != nil {
+			return safetyPath, err
 		}
 	}
 
@@ -1268,6 +1350,17 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 		}
 		if count != expected[table.Name] {
 			return safetyPath, fmt.Errorf("restored %s has %d rows, manifest says %d", table.Name, count, expected[table.Name])
+		}
+	}
+	if clearExcluded {
+		for _, name := range manifest.Excluded {
+			var count int64
+			if err := tx.Raw("SELECT COUNT(*) FROM " + quoteIdentifier(name)).Scan(&count).Error; err != nil {
+				return safetyPath, err
+			}
+			if count != 0 {
+				return safetyPath, fmt.Errorf("excluded %s still has %d rows after clearing", name, count)
+			}
 		}
 	}
 
@@ -1281,8 +1374,13 @@ func restoreBackupInTransactionOnDB(db *gorm.DB, targetType, path string, manife
 	// package whose marker row was removed). Record the missing minimal layout
 	// state inside this same transaction after the original manifest row-count
 	// verification, so a later InitDB does not re-authorize old JSON/columns.
-	if err := ensureAuthoritativeLayoutMarkers(tx, layout.Key, manifest.Excluded); err != nil {
+	if err := ensureAuthoritativeLayoutMarkers(tx, layout.Key, manifest.Excluded, clearExcluded); err != nil {
 		return safetyPath, err
+	}
+	if clearExcluded {
+		if err := setDataMarker(tx, "version", config.GetVersion()); err != nil {
+			return safetyPath, fmt.Errorf("recording current schema version: %w", err)
+		}
 	}
 	if verify != nil {
 		if err := verify(tx); err != nil {

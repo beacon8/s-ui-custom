@@ -100,16 +100,19 @@ func authoritativeLayoutMarkerValue(layoutKey string) string {
 // ensureAuthoritativeLayoutMarkers marks a verified layout-20/21 restore as
 // already containing authoritative relation/binding/usage tables. It runs
 // only inside the restore transaction after manifest/layout validation and
-// row-count verification, preserves every existing non-empty marker value, and
-// does nothing when settings are excluded (the preserved target settings must
-// not be touched). Layouts 16-19 still use the existing marker-based backfill.
-func ensureAuthoritativeLayoutMarkers(tx *gorm.DB, layoutKey string, excludedNames []string) error {
+// row-count verification and preserves every existing non-empty marker value.
+// Direct restore clears excluded tables (settingsCleared=true), so markers are
+// still recorded even when settings was excluded; controlled migration keeps
+// its explicit preserve semantics and leaves target settings untouched.
+func ensureAuthoritativeLayoutMarkers(tx *gorm.DB, layoutKey string, excludedNames []string, settingsCleared bool) error {
 	if layoutKey != "20" && layoutKey != "21" {
 		return nil
 	}
-	for _, name := range excludedNames {
-		if name == "settings" {
-			return nil
+	if !settingsCleared {
+		for _, name := range excludedNames {
+			if name == "settings" {
+				return nil
+			}
 		}
 	}
 	value := authoritativeLayoutMarkerValue(layoutKey)

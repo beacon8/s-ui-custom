@@ -177,8 +177,7 @@ func TestSuibakRoundTripBothBackends(t *testing.T) {
 			t.Fatalf("empty table sequence restarted at %d, want 1", svc.Id)
 		}
 
-		// Excluding stats keeps the current stats rows while restoring the rest.
-		statsBefore := tableCount(t, "stats")
+		// Excluding stats clears the current stats rows while restoring the rest.
 		excludePath, excludeManifest := writeSuibakToFile(t, "stats")
 		if len(excludeManifest.Excluded) != 1 || excludeManifest.Excluded[0] != "stats" {
 			t.Fatalf("excluded = %v", excludeManifest.Excluded)
@@ -192,8 +191,8 @@ func TestSuibakRoundTripBothBackends(t *testing.T) {
 		if _, err := database.RestoreBackup(excludePath); err != nil {
 			t.Fatalf("RestoreBackup exclude stats: %v", err)
 		}
-		if got := tableCount(t, "stats"); got != statsBefore+1 {
-			t.Fatalf("stats after excluded restore = %d, want %d", got, statsBefore+1)
+		if got := tableCount(t, "stats"); got != 0 {
+			t.Fatalf("stats after excluded restore = %d, want 0 (cleared, not mixed)", got)
 		}
 		// The exclude backup was taken while "after-restore" existed, so the
 		// restore brings all three clients back.
@@ -385,19 +384,31 @@ func TestSuibakRejectsBrokenOrForeignBackups(t *testing.T) {
 			}
 		})
 
-		t.Run("incompatible version", func(t *testing.T) {
+		t.Run("newer version rejected", func(t *testing.T) {
 			bad := rewriteManifest(t, backupPath, func(m map[string]any) {
-				m["schemaVersion"] = "0.0.1"
+				m["schemaVersion"] = "99.0.0"
 			})
 			if _, err := database.InspectBackup(bad); err != nil {
 				t.Fatalf("inspect should pass before compatibility check: %v", err)
 			}
-			if _, err := database.RestoreBackup(bad); err == nil || !strings.Contains(err.Error(), "not compatible") {
-				t.Fatalf("incompatible version restore: %v", err)
+			if _, err := database.RestoreBackup(bad); err == nil || !strings.Contains(err.Error(), "newer than current") {
+				t.Fatalf("newer version restore: %v", err)
 			}
 		})
 
-		t.Run("wrong backend", func(t *testing.T) {
+		t.Run("older version accepted by layout", func(t *testing.T) {
+			old := rewriteManifest(t, backupPath, func(m map[string]any) {
+				m["schemaVersion"] = "1.9.0"
+			})
+			if _, err := database.InspectBackup(old); err != nil {
+				t.Fatalf("inspect old version: %v", err)
+			}
+			if _, err := database.RestoreBackup(old); err != nil {
+				t.Fatalf("older version restore: %v", err)
+			}
+		})
+
+		t.Run("cross backend manifest converts to configured target", func(t *testing.T) {
 			other := config.DBPostgres
 			if mustDBType(t) == config.DBPostgres {
 				other = config.DBSQLite
@@ -405,14 +416,14 @@ func TestSuibakRejectsBrokenOrForeignBackups(t *testing.T) {
 			bad := rewriteManifest(t, backupPath, func(m map[string]any) {
 				m["dbType"] = other
 			})
-			// Checksum covers only the payload, so InspectBackup accepts a
-			// manifest claiming another backend; the backend comparison must
-			// reject it without touching data.
 			if _, err := database.InspectBackup(bad); err != nil {
 				t.Fatalf("inspect: %v", err)
 			}
-			if _, err := database.RestoreBackup(bad); err == nil || !strings.Contains(err.Error(), "cross-database") {
-				t.Fatalf("wrong backend restore: %v", err)
+			if _, err := database.RestoreBackup(bad); err != nil {
+				t.Fatalf("cross-backend restore: %v", err)
+			}
+			if (&service.UserService{}).CheckUser("root", "s3cret", "127.0.0.1") == nil {
+				t.Fatal("cross-backend restore lost admin credentials")
 			}
 		})
 

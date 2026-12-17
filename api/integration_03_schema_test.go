@@ -337,11 +337,8 @@ func iv5VerifyLegacyFixtureRestored(t *testing.T, db *gorm.DB, expectStatsInclud
 		if totalStats != 1 || fixtureStats != 1 || sentinelStats != 0 {
 			t.Fatalf("included history stats = total=%d fixture=%d sentinel=%d", totalStats, fixtureStats, sentinelStats)
 		}
-	}
-	if expectStatsIncluded == false && expectStatsSentinel {
-		if totalStats != 1 || sentinelStats != 1 || fixtureStats != 0 {
-			t.Fatalf("excluded history stats = total=%d fixture=%d sentinel=%d", totalStats, fixtureStats, sentinelStats)
-		}
+	} else if totalStats != 0 || sentinelStats != 0 || fixtureStats != 0 {
+		t.Fatalf("excluded history stats was not cleared = total=%d fixture=%d sentinel=%d", totalStats, fixtureStats, sentinelStats)
 	}
 }
 
@@ -356,7 +353,7 @@ func TestIntegrationV503HistoricalBackupHTTPRestore(t *testing.T) {
 		expectSentinel  bool
 	}{
 		{name: "16_full", fixture: "01f-16.suibak", sha: iv5Fixture16SHA, previewTables: 16, expectStats: true},
-		{name: "16_exclude_stats", fixture: "01f-16-no-stats.suibak", sha: iv5Fixture16NoStatsSHA, previewTables: 15, previewExcluded: []string{"stats"}, expectSentinel: true},
+		{name: "16_exclude_stats", fixture: "01f-16-no-stats.suibak", sha: iv5Fixture16NoStatsSHA, previewTables: 15, previewExcluded: []string{"stats"}},
 		{name: "19_relations_usage", fixture: "02d-19.suibak", sha: iv5Fixture19SHA, previewTables: 19, expectStats: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -374,7 +371,7 @@ func TestIntegrationV503HistoricalBackupHTTPRestore(t *testing.T) {
 
 			// Pre-existing target state: stale idempotency and target-only stats
 			// must appear in the safety backup; old fixture restores clear stale
-			// idempotency and keep target stats only when stats is excluded.
+			// idempotency and clear target stats when stats is excluded.
 			if err := db.Create(&model.ClientIdempotency{ActorId: 1, IdemKey: "api-stale-check", RequestHash: "hash", Kind: "batch", Result: `{"clientId":99}`, CreatedAt: 123}).Error; err != nil {
 				t.Fatal(err)
 			}

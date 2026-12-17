@@ -345,8 +345,8 @@ func TestAuthoritativeMarkersLegacy20RestoreAndReopen(t *testing.T) {
 				if err := db.Find(&stats).Error; err != nil {
 					t.Fatal(err)
 				}
-				if len(stats) != 1 || stats[0].Tag != "old20-sentinel" || stats[0].Traffic != 777 {
-					t.Fatalf("old20 excluded stats sentinel changed: %+v", stats)
+				if len(stats) != 0 {
+					t.Fatalf("old20 excluded stats was not cleared: %+v", stats)
 				}
 			}
 			check(target)
@@ -383,12 +383,18 @@ func TestAuthoritativeMarkersLegacy20RestoreAndReopen(t *testing.T) {
 				t.Fatalf("restore coupled excluded old20: %v", err)
 			}
 			check := func(db *gorm.DB) {
-				if got := snapshotAllSettings(t, db); strings.Join(got, "\n") != strings.Join(settingsBefore, "\n") {
-					t.Fatalf("coupled excluded old20 changed target settings:\nbefore=%v\nafter=%v", settingsBefore, got)
+				got := snapshotAllSettings(t, db)
+				joined := strings.Join(got, "\n")
+				if len(got) != 4 ||
+					!strings.Contains(joined, authMarkerValue("s-ui-21")) ||
+					!strings.Contains(joined, "version|"+config.GetVersion()) ||
+					strings.Contains(joined, "target-settings-sentinel") {
+					t.Fatalf("coupled excluded old20 did not clear target settings or maintain current structure markers:\nbefore=%v\nafter=%v", settingsBefore, got)
 				}
-				var cp model.TrafficCheckpoint
-				if err := db.Where("instance = ?", "target-coupled-old20-keep").First(&cp).Error; err != nil || cp.LastBatchID != 1700000000222222222 {
-					t.Fatalf("coupled excluded old20 changed target checkpoint: %+v err=%v", cp, err)
+				var cp int64
+				db.Model(&model.TrafficCheckpoint{}).Where("instance = ?", "target-coupled-old20-keep").Count(&cp)
+				if cp != 0 {
+					t.Fatalf("coupled excluded old20 did not clear target checkpoint: %d", cp)
 				}
 				var rels int64
 				db.Model(&model.ClientInbound{}).Where("client_id = ?", 42).Count(&rels)
@@ -431,8 +437,8 @@ func TestAuthoritativeMarkersCurrent21RestoreAndExcludedSettings(t *testing.T) {
 				if err := db.Find(&stats).Error; err != nil {
 					t.Fatal(err)
 				}
-				if len(stats) != 1 || stats[0].Tag != "current21-sentinel" || stats[0].Traffic != 888 {
-					t.Fatalf("current21 excluded stats sentinel changed: %+v", stats)
+				if len(stats) != 0 {
+					t.Fatalf("current21 excluded stats was not cleared: %+v", stats)
 				}
 				assertCheckpointProbeSequence(t, db, 19)
 			}
@@ -496,12 +502,18 @@ func TestAuthoritativeMarkersCurrent21RestoreAndExcludedSettings(t *testing.T) {
 				t.Fatalf("restore current21 coupled excluded: %v", err)
 			}
 			check := func(db *gorm.DB) {
-				if got := snapshotAllSettings(t, db); strings.Join(got, "\n") != strings.Join(settingsBefore, "\n") {
-					t.Fatalf("coupled excluded current21 changed target settings:\nbefore=%v\nafter=%v", settingsBefore, got)
+				got := snapshotAllSettings(t, db)
+				joined := strings.Join(got, "\n")
+				if len(got) != 4 ||
+					!strings.Contains(joined, authMarkerValue("s-ui-21")) ||
+					!strings.Contains(joined, "version|"+config.GetVersion()) ||
+					strings.Contains(joined, "target-coupled-settings") {
+					t.Fatalf("coupled excluded current21 did not clear target settings or maintain current structure markers:\nbefore=%v\nafter=%v", settingsBefore, got)
 				}
-				var cp model.TrafficCheckpoint
-				if err := db.Where("instance = ?", "target-coupled-current21").First(&cp).Error; err != nil || cp.LastBatchID != 1700000000444444444 {
-					t.Fatalf("coupled excluded current21 changed checkpoint: %+v err=%v", cp, err)
+				var cp int64
+				db.Model(&model.TrafficCheckpoint{}).Where("instance = ?", "target-coupled-current21").Count(&cp)
+				if cp != 0 {
+					t.Fatalf("coupled excluded current21 did not clear target checkpoint: %d", cp)
 				}
 				var rels int64
 				db.Model(&model.ClientInbound{}).Where("client_id = ?", 42).Count(&rels)

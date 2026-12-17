@@ -41,25 +41,44 @@ describe('buildRestorePreviewSummary', () => {
     expect(text).toContain('clients: 2')
     expect(text).toContain('settings: 5')
     expect(text).toContain('stats')
+    expect(text).toContain(i18n.global.t('ui.dbAdmin.previewExcludedCleared'))
     expect(text).toContain('overwrites')
     expect(text).not.toContain('incompatible backup')
   })
 
-  it('shows the incompatibility reason for cross-backend or stale backups', () => {
+  it('shows the incompatibility reason for newer, unknown or incompatible backups', () => {
     const lines = buildRestorePreviewSummary({
       ...preview,
       compatible: false,
-      reason: 'backup is from sqlite but the configured database is postgres',
+      reason: 'backup schema version 99.0.0 is newer than current version',
     })
-    expect(lines.join('\n')).toContain('backup is from sqlite but the configured database is postgres')
+    expect(lines.join('\n')).toContain('backup schema version 99.0.0 is newer than current version')
   })
 
-  it('marks changes-excluded packages as same-db only', () => {
+  it('shows exclusion clearing consequences and no same-db-only restriction for old default exclusions', () => {
     const lines = buildRestorePreviewSummary({
       ...preview,
-      manifest: { ...preview.manifest, excluded: ['stats', 'changes'] },
+      manifest: {
+        ...preview.manifest,
+        schemaLayout: 's-ui-21',
+        excluded: ['stats', 'changes'],
+      },
     })
-    expect(lines.join('\n')).toContain(i18n.global.t('ui.dbAdmin.backupChangesSameDbOnly'))
+    const text = lines.join('\n')
+    expect(text).toContain(i18n.global.t('ui.dbAdmin.previewExcluded'))
+    expect(text).toContain('stats, changes')
+    expect(text).toContain(i18n.global.t('ui.dbAdmin.previewExcludedCleared'))
+    expect(text).toContain('s-ui-21')
+    expect(text).not.toContain(i18n.global.t('ui.dbAdmin.backupChangesSameDbOnly'))
+  })
+
+  it('shows automatic cross-engine conversion without changing connection settings', () => {
+    const lines = buildRestorePreviewSummary({
+      ...preview,
+      manifest: { ...preview.manifest, dbType: 'postgres' },
+      currentDbType: 'sqlite',
+    })
+    expect(lines.join('\n')).toContain(i18n.global.t('ui.dbAdmin.previewCrossEngine', { source: 'postgres', target: 'sqlite' }))
   })
 })
 

@@ -404,8 +404,8 @@ func TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback(t *testing.T
 		assertTrafficCheckpoints(t, db, rows)
 		var keptStats int64
 		db.Model(&model.Stats{}).Where("tag = ?", "target-keep-stats").Count(&keptStats)
-		if keptStats != 1 {
-			t.Fatalf("excluded stats sentinel lost: %d", keptStats)
+		if keptStats != 0 {
+			t.Fatalf("excluded stats target sentinel leaked: %d", keptStats)
 		}
 		if err := db.Create(&model.Changes{DateTime: 888, Actor: "target-keep-change", Key: "clients", Action: "custom", Obj: json.RawMessage(`"keep"`)}).Error; err != nil {
 			t.Fatal(err)
@@ -423,8 +423,8 @@ func TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback(t *testing.T
 		assertTrafficCheckpoints(t, db, rows)
 		var keptChange int64
 		db.Model(&model.Changes{}).Where("actor = ?", "target-keep-change").Count(&keptChange)
-		if keptChange != 1 {
-			t.Fatalf("excluded changes sentinel lost: %d", keptChange)
+		if keptChange != 0 {
+			t.Fatalf("excluded changes target sentinel leaked: %d", keptChange)
 		}
 
 		// Writer/read consistency: excluding checkpoint or one coupled table is
@@ -464,9 +464,10 @@ func TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback(t *testing.T
 		if _, err := database.RestoreBackupConfirmed(coupledPath, &coupledManifest); err != nil {
 			t.Fatalf("restore all-coupled-excluded: %v", err)
 		}
-		var coupledKeep model.TrafficCheckpoint
-		if err := db.Where("instance = ?", "target-coupled-keep").First(&coupledKeep).Error; err != nil || coupledKeep.LastBatchID != 912345678901234567 {
-			t.Fatalf("coupled exclusion did not preserve target checkpoint: %+v err=%v", coupledKeep, err)
+		var coupledCount int64
+		db.Model(&model.TrafficCheckpoint{}).Where("instance = ?", "target-coupled-keep").Count(&coupledCount)
+		if coupledCount != 0 {
+			t.Fatalf("coupled exclusion did not clear target checkpoint: %d", coupledCount)
 		}
 		// Restore current rows for failure test.
 		if _, err := database.RestoreBackupConfirmed(currentPath, inspected); err != nil {
@@ -708,7 +709,11 @@ func TestTrafficCheckpointLegacy20AndOldLayouts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("restore coupled old20: %v", err)
 		}
-		assertTrafficCheckpoints(t, db, []model.TrafficCheckpoint{keepTarget})
+		var keptCoupledCP int64
+		db.Model(&model.TrafficCheckpoint{}).Where("instance = ?", "target-coupled-old20").Count(&keptCoupledCP)
+		if keptCoupledCP != 0 {
+			t.Fatalf("coupled old20 exclusion did not clear target checkpoint: %d", keptCoupledCP)
+		}
 		var excludedCheckpoint bool
 		for _, name := range result.Manifest.Excluded {
 			if name == "traffic_checkpoints" {

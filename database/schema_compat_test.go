@@ -334,7 +334,7 @@ func TestSchemaCompatLegacyLayoutRestoreAndNormalization(t *testing.T) {
 			}
 		})
 
-		t.Run("legacy-exclude-stats-preserves-target-stats", func(t *testing.T) {
+		t.Run("legacy-exclude-stats-clears-target-stats", func(t *testing.T) {
 			if err := database.GetDB().Where("resource = ?", "user").Delete(&model.Stats{}).Error; err != nil {
 				t.Fatal(err)
 			}
@@ -347,8 +347,11 @@ func TestSchemaCompatLegacyLayoutRestoreAndNormalization(t *testing.T) {
 			verifyFixtureClientState(t, database.GetDB(), false)
 			var kept int64
 			database.GetDB().Model(&model.Stats{}).Where("tag = ?", "keep-target-stat").Count(&kept)
-			if kept != 1 {
-				t.Fatalf("excluded stats target row lost: %d", kept)
+			if kept != 0 {
+				t.Fatalf("excluded stats target row leaked into restored database: %d", kept)
+			}
+			if total := countRows(t, database.GetDB(), "stats"); total != 0 {
+				t.Fatalf("excluded stats table was not cleared: %d", total)
 			}
 		})
 
@@ -541,7 +544,7 @@ func TestSchemaCompatTargetOlderOrForeignSchemaRefused(t *testing.T) {
 		}
 		closeGormTest(checkDB)
 	})
-	t.Run("unknown-target-table-refused", func(t *testing.T) {
+	t.Run("unrelated-target-table-preserved", func(t *testing.T) {
 		forEachBackend(t, func(t *testing.T) {
 			if err := database.InitDB(config.GetDBPath()); err != nil {
 				t.Fatal(err)
@@ -554,9 +557,17 @@ func TestSchemaCompatTargetOlderOrForeignSchemaRefused(t *testing.T) {
 			if err := db.Exec(`CREATE TABLE foreign_target_table (id INTEGER PRIMARY KEY)`).Error; err != nil {
 				db.Exec(`CREATE TABLE foreign_target_table (id BIGSERIAL PRIMARY KEY)`)
 			}
-			if _, err := database.RestoreBackup(legacy16); err == nil || !strings.Contains(err.Error(), "unknown table") {
-				t.Fatalf("unknown target table restore err = %v", err)
+			if err := db.Exec(`INSERT INTO foreign_target_table (id) VALUES (7)`).Error; err != nil {
+				t.Fatal(err)
 			}
+			if _, err := database.RestoreBackup(legacy16); err != nil {
+				t.Fatalf("restore with unrelated target table failed: %v", err)
+			}
+			var unrelated int64
+			if err := db.Table("foreign_target_table").Where("id = ?", 7).Count(&unrelated).Error; err != nil || unrelated != 1 {
+				t.Fatalf("unrelated target table was deleted or changed: count=%d err=%v", unrelated, err)
+			}
+			verifyFixtureClientState(t, db, false)
 		})
 	})
 }
@@ -757,13 +768,14 @@ func TestSchemaCompatPlannedFixtures(t *testing.T) {
 				}
 				var keptStats int64
 				database.GetDB().Model(&model.Stats{}).Where("tag = ?", "fixture-keep-stats").Count(&keptStats)
-				if tc.excluded {
-					if keptStats != 1 {
-						t.Fatalf("excluded stats fixture did not preserve target stats: %d", keptStats)
-					}
+				if keptStats != 0 {
+					t.Fatalf("target stats sentinel leaked into restored database: %d", keptStats)
 				}
 				var totalStats int64
 				database.GetDB().Model(&model.Stats{}).Count(&totalStats)
+				if tc.excluded && totalStats != 0 {
+					t.Fatalf("excluded stats fixture did not clear target stats: %d", totalStats)
+				}
 				if !tc.excluded && totalStats != 1 {
 					t.Fatalf("included stats fixture did not replace target stats: %d", totalStats)
 				}
@@ -1135,45 +1147,33 @@ func TestSchemaCompatExclusionPolicyAndWriteSide(t *testing.T) {
 			if err := database.GetDB().Create(&model.TrafficCheckpoint{Instance: "coupled-checkpoint-keep", LastBatchID: 1700000000123456789, LastDigest: strings.Repeat("e", 64), UpdatedAt: 1700000000123456789}).Error; err != nil {
 				t.Fatal(err)
 			}
-			clientsBefore := countRows(t, database.GetDB(), "clients")
 			if _, err := database.RestoreBackup(coupledPath); err != nil {
 				t.Fatalf("coupled marked backup restore failed: %v", err)
 			}
-			var coupledCheckpoint int64
-			database.GetDB().Model(&model.TrafficCheckpoint{}).Where("instance = ? AND last_batch_id = ?", "coupled-checkpoint-keep", uint64(1700000000123456789)).Count(&coupledCheckpoint)
-			if coupledCheckpoint != 1 {
-				t.Fatalf("coupled exclusion did not preserve target checkpoint: %d", coupledCheckpoint)
+			if countRows(t, database.GetDB(), "traffic_checkpoints") != 0 {
+				t.Fatal("coupled exclusion did not clear target checkpoint")
 			}
-			if countRows(t, database.GetDB(), "clients") != clientsBefore {
-				t.Fatal("coupled exclusion did not preserve target clients")
+			if countRows(t, database.GetDB(), "clients") != 0 {
+				t.Fatal("coupled exclusion did not clear target clients")
 			}
-			var coupledKeep int64
-			database.GetDB().Model(&model.ClientIdempotency{}).Where("idem_key = ?", "coupled-keep").Count(&coupledKeep)
-			if coupledKeep != 1 {
-				t.Fatalf("coupled exclusion did not preserve target idempotency: %d", coupledKeep)
+			if countRows(t, database.GetDB(), "client_idempotencies") != 0 {
+				t.Fatal("coupled exclusion did not clear target idempotency")
 			}
 		})
 
-		t.Run("legacy-does-not-guess-or-clear-stats-with-stats-excluded", func(t *testing.T) {
+		t.Run("legacy-excluding-changes-clears-target-changes", func(t *testing.T) {
 			// Legacy layout 16 excluding changes is a legal historical exclusion:
-			// target changes stay, relation/usage are upgraded, stats included.
+			// relation/usage are upgraded, stats included, target changes cleared.
 			legacyNoChanges := filterBackup(t, currentBackup, layout16Tables, []string{"changes"}, "")
 			if err := database.GetDB().Create(&model.Changes{DateTime: 999, Actor: "target-keep", Key: "clients", Action: "custom", Obj: json.RawMessage(`"keep"`)}).Error; err != nil {
 				t.Fatal(err)
 			}
-			if err := database.GetDB().Where("key = ?", "norway-noop").Delete(&model.Changes{}).Error; err != nil {
-				t.Fatal(err)
-			}
-			var changesBefore int64
-			database.GetDB().Model(&model.Changes{}).Where("actor = ?", "target-keep").Count(&changesBefore)
 			if _, err := database.RestoreBackup(legacyNoChanges); err != nil {
 				t.Fatalf("restore legacy excluding changes: %v", err)
 			}
 			verifyFixtureClientState(t, database.GetDB(), false)
-			var targetKeep int64
-			database.GetDB().Model(&model.Changes{}).Where("actor = ?", "target-keep").Count(&targetKeep)
-			if targetKeep != 1 {
-				t.Fatalf("excluded legacy changes target row lost: %d", targetKeep)
+			if countRows(t, database.GetDB(), "changes") != 0 {
+				t.Fatal("excluded legacy changes table was not cleared")
 			}
 		})
 	})
