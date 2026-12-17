@@ -60,7 +60,7 @@ func TestInboundSavedAndClientSelection(t *testing.T) {
 		db.Logger = rec
 		defer func() { db.Logger = previous }()
 		makeForm := func(action, tag string) url.Values {
-			return url.Values{"object": {"inbounds"}, "action": {action}, "response": {"inboundSaved"}, "data": {fmt.Sprintf(`{"type":"mixed","tag":%q,"enable":false,"listen":"127.0.0.1","listen_port":1080,"addrs":[],"out_json":{},"password":"fixture-secret"}`, tag)}}
+			return url.Values{"object": {"inbounds"}, "action": {action}, "response": {"inboundSaved"}, "data": {fmt.Sprintf(`{"type":"mixed","tag":%q,"enable":false,"listen":"127.0.0.1","listen_port":1080,"addrs":[],"out_json":{}}`, tag)}}
 		}
 		for _, auth := range []fenceAuth{cookie, tokenAuth} {
 			t.Run(auth.name, func(t *testing.T) {
