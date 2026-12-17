@@ -510,11 +510,11 @@ write_db_env() {
 # statement on stdin, so the generated password never appears in argv.
 pg_admin_psql() {
     local db="${1:-postgres}"
-    su -s /bin/sh postgres -c "psql -X -q -v ON_ERROR_STOP=1 -d '$db'"
+    su -s /bin/sh postgres -c "cd / && psql -X -q -v ON_ERROR_STOP=1 -d '$db'"
 }
 
 pg_admin_query() {
-    su -s /bin/sh postgres -c 'psql -X -q -t -A -v ON_ERROR_STOP=1 -d postgres'
+    su -s /bin/sh postgres -c 'cd / && psql -X -q -t -A -v ON_ERROR_STOP=1 -d postgres'
 }
 
 pg_local_listen_is_loopback() {
@@ -547,14 +547,14 @@ install_local_postgres() {
     arch | manjaro | parch)
         pacman -S --needed --noconfirm postgresql || return 1
         if [[ ! -f /var/lib/postgres/data/PG_VERSION ]]; then
-            su -s /bin/sh postgres -c 'initdb -D /var/lib/postgres/data' >/dev/null || return 1
+            su -s /bin/sh postgres -c 'cd / && initdb -D /var/lib/postgres/data' >/dev/null || return 1
         fi
         ;;
     alpine)
         apk add --no-cache postgresql postgresql-client || return 1
         if [[ ! -f /var/lib/postgresql/data/PG_VERSION ]]; then
             install -d -o postgres -g postgres -m 0700 /var/lib/postgresql/data
-            su -s /bin/sh postgres -c 'initdb -D /var/lib/postgresql/data' >/dev/null || return 1
+            su -s /bin/sh postgres -c 'cd / && initdb -D /var/lib/postgresql/data' >/dev/null || return 1
         fi
         ;;
     *)
