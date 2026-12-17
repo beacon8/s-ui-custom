@@ -445,13 +445,10 @@
                   <a-tooltip :title="$t('client.selectAllHint')">
                     <a-button
                       :aria-label="$t('client.selectAllHint')"
-                      type="text"
+                      type="default"
                       class="tags-select-all"
                       @click="setAllInbounds"
                     >
-                      <template #icon>
-                        <AppIcon name="set-all" />
-                      </template>
                       {{ $t('client.selectAll') }}
                     </a-button>
                   </a-tooltip>
@@ -1597,6 +1594,23 @@ export default {
 
 .tags-select-all {
   align-self: center;
+  height: 32px;
+  padding: 0 12px;
+  color: var(--ant-color-primary, #1677ff);
+  border-color: var(--ant-color-primary, #1677ff);
+  background: transparent;
+  white-space: nowrap;
+}
+
+.tags-select-all:hover {
+  color: var(--ant-color-primary-hover, #4096ff);
+  border-color: var(--ant-color-primary-hover, #4096ff);
+  background: var(--ant-color-primary-bg, rgba(22, 119, 255, 0.06));
+}
+
+.tags-select-all:focus-visible {
+  outline: 2px solid var(--ant-color-primary, #1677ff);
+  outline-offset: 1px;
 }
 
 .switch-field {
