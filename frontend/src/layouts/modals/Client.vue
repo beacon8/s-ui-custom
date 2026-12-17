@@ -433,7 +433,9 @@
                     show-search
                     :filter-option="false"
                     :loading="inboundRemote.loading"
+                    :not-found-content="inboundNotFoundContent"
                     @search="onInboundSearch"
+                    @dropdown-visible-change="onInboundDropdown"
                     @popup-scroll="onInboundPopupScroll"
                     mode="multiple"
                     allow-clear
@@ -468,9 +470,10 @@
                   show-search
                   :filter-option="false"
                   :loading="outboundRemote.loading"
-                  :not-found-content="null"
+                  :not-found-content="outboundNotFoundContent"
                   style="width: 100%"
                   @search="onOutboundSearch"
+                  @dropdown-visible-change="onOutboundDropdown"
                   @popup-scroll="onOutboundPopupScroll"
                 />
               </section>
@@ -874,6 +877,12 @@ export default {
     outboundSelectOptions(): { title: string, value: number }[] {
       return this.outboundRemote.options.map((o: { value: number | string, label: string }) => ({ title: o.label, value: Number(o.value) }))
     },
+    inboundNotFoundContent(): string {
+      return this.inboundRemote.error || this.$t('noData')
+    },
+    outboundNotFoundContent(): string {
+      return this.outboundRemote.error || this.$t('noData')
+    },
     groupSelectOptions(): { value: string }[] {
       const list = this.groupRemote.options.map((o: { value: number | string, label: string }) => ({ value: String(o.value) }))
       if (this.client.group && !list.some((o: { value: string }) => o.value === this.client.group)) {
@@ -1096,6 +1105,8 @@ export default {
     },
     resetFormState() {
       this.actionGuard.reset()
+      this.inboundRemote.reset()
+      this.outboundRemote.reset()
       this.expandedLink = ''
       this.extInputs = {}
       this.subInputs = {}
@@ -1117,6 +1128,12 @@ export default {
       const outbound = Number(this.client.outboundId ?? 0)
       if (Number.isInteger(outbound) && outbound > 0) void this.outboundRemote.resolveIds([outbound])
       if (!this.groupRemote.options.length) void this.groupRemote.searchNow('')
+    },
+    onInboundDropdown(open: boolean) {
+      if (open) void this.inboundRemote.open()
+    },
+    onOutboundDropdown(open: boolean) {
+      if (open) void this.outboundRemote.open()
     },
     onInboundSearch(q: string) { this.inboundRemote.search(q) },
     onOutboundSearch(q: string) { this.outboundRemote.search(q) },

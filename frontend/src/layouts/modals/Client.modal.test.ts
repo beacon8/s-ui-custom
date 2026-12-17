@@ -5,7 +5,7 @@ import antd from '@/plugins/antd'
 import { i18n } from '@/locales'
 import ClientModal from './Client.vue'
 import QrCode from './QrCode.vue'
-import { installTransport, ok, type TestTransport } from '@/clients/testTransport'
+import { installTransport, ok, fail, type TestTransport } from '@/clients/testTransport'
 import type { Client } from '@/types/clients'
 
 vi.mock('notivue', () => ({ push: { error: vi.fn(), success: vi.fn() } }))
@@ -192,6 +192,341 @@ describe('QrCode detail loading', () => {
   })
 })
 
+
+const selectControls = (w: ReturnType<typeof mount>) => {
+  const all = w.findAllComponents({ name: 'ASelect' })
+  return {
+    inbound: all.find(control => control.props('mode') === 'multiple')!,
+    outbound: all.find(control => control.props('placeholder') === i18n.global.t('client.outboundPlaceholder'))!,
+  }
+}
+
+const optionPage = (prefix: string, start: number, count: number, nextCursor = '') => ({
+  items: Array.from({ length: count }, (_, index) => ({
+    value: start + index,
+    label: `${prefix}-${start + index}`,
+  })),
+  nextCursor,
+})
+
+const waitSearch = async () => {
+  await new Promise(resolve => setTimeout(resolve, 300))
+  await flushPromises()
+}
+
+describe('Client remote dropdowns load on open', () => {
+  it('loads each unfiltered first page once on first open without changing a new client selection', async () => {
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/clients/options') {
+        if (req.params.kind === 'inbound') return ok(optionPage('in', 1, 50, 'in-next'))
+        if (req.params.kind === 'outbound') return ok(optionPage('out', 101, 50))
+        return ok({ items: [], nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = await mountClient(0)
+    const vm = wrapper.vm as unknown as { client: Client }
+    const controls = selectControls(wrapper)
+    const calls = (kind: string) => transport.requests.filter(
+      req => req.url === 'api/clients/options' && req.params.kind === kind,
+    )
+    expect(calls('inbound')).toHaveLength(0)
+    expect(calls('outbound')).toHaveLength(0)
+
+    controls.inbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(calls('inbound')).toHaveLength(1)
+    expect(calls('inbound')[0].params).toMatchObject({ kind: 'inbound', limit: 50 })
+    expect(calls('inbound')[0].params.q).toBeUndefined()
+    expect(calls('inbound')[0].params.ids).toBeUndefined()
+    expect(calls('inbound')[0].params.cursor).toBeUndefined()
+    expect(controls.inbound.props('options')).toHaveLength(50)
+    expect(calls('outbound')).toHaveLength(0)
+    expect(vm.client.inbounds).toEqual([])
+
+    controls.inbound.vm.$emit('dropdownVisibleChange', false)
+    controls.inbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(calls('inbound')).toHaveLength(1)
+
+    controls.outbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(calls('outbound')).toHaveLength(1)
+    expect(calls('outbound')[0].params).toMatchObject({ kind: 'outbound', limit: 50 })
+    expect(calls('outbound')[0].params.q).toBeUndefined()
+    expect(calls('outbound')[0].params.ids).toBeUndefined()
+    expect(calls('outbound')[0].params.cursor).toBeUndefined()
+    expect(vm.client.inbounds).toEqual([])
+    expect(vm.client.outboundId ?? null).toBeNull()
+  })
+
+  it('lets an edit browse the first page while keeping off-page selected values and labels', async () => {
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/clients/1') {
+        return ok({ ...detail(), inbounds: [1, 120], outboundId: 120 })
+      }
+      if (req.method === 'GET' && req.url === 'api/clients/options') {
+        const kind = String(req.params.kind)
+        const prefix = kind === 'inbound' ? 'in' : 'out'
+        if (req.params.ids) {
+          const ids = String(req.params.ids).split(',').map(Number)
+          return ok({
+            items: ids.map(id => ({ value: id, label: `${prefix}-${id}` })),
+            nextCursor: '',
+          })
+        }
+        if (kind === 'inbound') return ok(optionPage('in', 1, 50, 'in-next'))
+        if (kind === 'outbound') return ok(optionPage('out', 1, 50))
+        return ok({ items: [], nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = await mountClient(1)
+    const vm = wrapper.vm as unknown as { client: Client }
+    const controls = selectControls(wrapper)
+
+    controls.inbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    const inboundPage = transport.requests.filter(req => req.url === 'api/clients/options'
+      && req.params.kind === 'inbound' && req.params.ids === undefined)
+    expect(inboundPage).toHaveLength(1)
+    expect(inboundPage[0].params.q).toBeUndefined()
+    expect(inboundPage[0].params.cursor).toBeUndefined()
+    const inboundOptions = controls.inbound.props('options') as { title: string, value: number }[]
+    expect(inboundOptions.map(option => option.value)).toHaveLength(51)
+    expect(inboundOptions).toContainEqual({ title: 'in-120', value: 120 })
+    expect(vm.client.inbounds).toEqual([1, 120])
+
+    controls.outbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    const outboundPage = transport.requests.filter(req => req.url === 'api/clients/options'
+      && req.params.kind === 'outbound' && req.params.ids === undefined)
+    expect(outboundPage).toHaveLength(1)
+    expect(outboundPage[0].params.q).toBeUndefined()
+    expect(outboundPage[0].params.cursor).toBeUndefined()
+    const outboundOptions = controls.outbound.props('options') as { title: string, value: number }[]
+    expect(outboundOptions.map(option => option.value)).toHaveLength(51)
+    expect(outboundOptions).toContainEqual({ title: 'out-120', value: 120 })
+    expect(vm.client.outboundId).toBe(120)
+  })
+
+  it('keeps search, clear search and cursor paging without auto-selecting a result', async () => {
+    const all = optionPage('in', 1, 120).items
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/clients/options' && req.params.kind === 'inbound') {
+        const q = String(req.params.q ?? '')
+        if (q) {
+          return ok({
+            items: all.filter(item => item.label.includes(q)),
+            nextCursor: '',
+          })
+        }
+        if (req.params.cursor === 'page-2') return ok({ items: all.slice(50, 100), nextCursor: 'page-3' })
+        if (req.params.cursor === 'page-3') return ok({ items: all.slice(100), nextCursor: '' })
+        return ok({ items: all.slice(0, 50), nextCursor: 'page-2' })
+      }
+      if (req.method === 'GET' && req.url === 'api/clients/options') return ok({ items: [], nextCursor: '' })
+      return ok({})
+    })
+    wrapper = await mountClient(0)
+    const vm = wrapper.vm as unknown as { client: Client }
+    const control = selectControls(wrapper).inbound
+    const inboundCalls = () => transport.requests.filter(
+      req => req.url === 'api/clients/options' && req.params.kind === 'inbound',
+    )
+    const values = () => (control.props('options') as { value: number }[]).map(option => option.value)
+
+    control.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(values()).toHaveLength(50)
+    expect(inboundCalls()[0].params).toMatchObject({ limit: 50 })
+
+    control.vm.$emit('popupScroll', { target: { scrollTop: 100, clientHeight: 100, scrollHeight: 200 } })
+    await flushPromises()
+    expect(values()).toHaveLength(100)
+    expect(inboundCalls().at(-1)?.params.cursor).toBe('page-2')
+    expect(inboundCalls().at(-1)?.params.q).toBeUndefined()
+
+    control.vm.$emit('popupScroll', { target: { scrollTop: 100, clientHeight: 100, scrollHeight: 200 } })
+    await flushPromises()
+    expect(values()).toHaveLength(120)
+    expect(inboundCalls().at(-1)?.params.cursor).toBe('page-3')
+    const loadedCount = inboundCalls().length
+    control.vm.$emit('popupScroll', { target: { scrollTop: 100, clientHeight: 100, scrollHeight: 200 } })
+    await flushPromises()
+    expect(inboundCalls()).toHaveLength(loadedCount)
+
+    control.vm.$emit('search', 'in-11')
+    await waitSearch()
+    expect(inboundCalls().at(-1)?.params.q).toBe('in-11')
+    expect(inboundCalls().at(-1)?.params.cursor).toBeUndefined()
+    expect(values()).toEqual([11, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119])
+    expect(vm.client.inbounds).toEqual([])
+
+    control.vm.$emit('search', '')
+    await waitSearch()
+    expect(inboundCalls().at(-1)?.params.q).toBeUndefined()
+    expect(inboundCalls().at(-1)?.params.cursor).toBeUndefined()
+    expect(values()).toHaveLength(50)
+    expect(values()[0]).toBe(1)
+    expect(vm.client.inbounds).toEqual([])
+  })
+
+  it('distinguishes an empty successful page from a failed load and retries on reopen', async () => {
+    let outboundFails = true
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/clients/options') {
+        if (req.params.kind === 'inbound') return ok({ items: [], nextCursor: '' })
+        if (req.params.kind === 'outbound') {
+          if (outboundFails) return fail('outbound load failed', { code: 'UPSTREAM' }, 503)
+          return ok({ items: [], nextCursor: '' })
+        }
+        return ok({ items: [], nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = await mountClient(0)
+    const controls = selectControls(wrapper)
+    const emptyText = i18n.global.t('noData')
+
+    controls.inbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(controls.inbound.props('notFoundContent')).toBe(emptyText)
+
+    controls.outbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(controls.outbound.props('notFoundContent')).not.toBe(emptyText)
+    expect(String(controls.outbound.props('notFoundContent'))).toContain('outbound load failed')
+
+    outboundFails = false
+    controls.outbound.vm.$emit('dropdownVisibleChange', false)
+    controls.outbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(controls.outbound.props('notFoundContent')).toBe(emptyText)
+    const outboundCalls = transport.requests.filter(
+      req => req.url === 'api/clients/options' && req.params.kind === 'outbound',
+    )
+    expect(outboundCalls).toHaveLength(2)
+  })
+
+  it('discards a stale search response and restores the unfiltered first page on reopen', async () => {
+    let resolveOld: ((reply: ReturnType<typeof ok>) => void) | null = null
+    let deferOld = true
+    let unfiltered = 0
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/clients/options' && req.params.kind === 'inbound') {
+        if (req.params.q === 'old') {
+          if (deferOld) {
+            return new Promise(resolve => { resolveOld = resolve as (reply: ReturnType<typeof ok>) => void })
+          }
+          return ok({ items: [{ value: 99, label: 'in-99' }], nextCursor: '' })
+        }
+        if (req.params.q === 'new') {
+          return ok({ items: [{ value: 3, label: 'in-3' }], nextCursor: '' })
+        }
+        unfiltered++
+        return ok({ items: [{ value: 1, label: 'in-1' }, { value: 2, label: 'in-2' }], nextCursor: '' })
+      }
+      if (req.method === 'GET' && req.url === 'api/clients/options') return ok({ items: [], nextCursor: '' })
+      return ok({})
+    })
+    wrapper = await mountClient(0)
+    const control = selectControls(wrapper).inbound
+    const values = () => (control.props('options') as { value: number }[]).map(option => option.value)
+
+    control.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(values()).toEqual([1, 2])
+    expect(unfiltered).toBe(1)
+
+    control.vm.$emit('search', 'old')
+    await waitSearch()
+    expect(resolveOld).not.toBeNull()
+    control.vm.$emit('search', 'new')
+    await waitSearch()
+    expect(values()).toEqual([3])
+    resolveOld!(ok({ items: [{ value: 99, label: 'in-99' }], nextCursor: '' }))
+    await flushPromises()
+    expect(values()).toEqual([3])
+
+    deferOld = false
+    control.vm.$emit('search', 'old')
+    await waitSearch()
+    expect(values()).toEqual([99])
+    control.vm.$emit('dropdownVisibleChange', false)
+    control.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect(unfiltered).toBe(2)
+    expect(values()).toEqual([1, 2])
+    expect(transport.requests.filter(req => req.url === 'api/clients/options'
+      && req.params.kind === 'inbound').at(-1)?.params.q).toBeUndefined()
+  })
+
+  it('clears dropdown data when the modal is reopened for another client', async () => {
+    let phase = 1
+    transport.setHandler((req) => {
+      if (req.method === 'GET' && req.url === 'api/clients/1') {
+        return ok({ ...detail(), inbounds: [1], outboundId: 5 })
+      }
+      if (req.method === 'GET' && req.url === 'api/clients/2') {
+        return ok({ ...detail(), id: 2, inbounds: [7], outboundId: 8 })
+      }
+      if (req.method === 'GET' && req.url === 'api/clients/options') {
+        const kind = String(req.params.kind)
+        const prefix = kind === 'inbound' ? 'in' : 'out'
+        if (req.params.ids) {
+          const ids = String(req.params.ids).split(',').map(Number)
+          return ok({ items: ids.map(id => ({ value: id, label: `${prefix}-${id}` })), nextCursor: '' })
+        }
+        if (kind === 'inbound') {
+          return ok({
+            items: phase === 1
+              ? [{ value: 1, label: 'in-1' }, { value: 7, label: 'in-7' }, { value: 9, label: 'in-9' }]
+              : [{ value: 7, label: 'in-7' }, { value: 9, label: 'in-9' }],
+            nextCursor: '',
+          })
+        }
+        if (kind === 'outbound') {
+          return ok({
+            items: phase === 1
+              ? [{ value: 5, label: 'out-5' }, { value: 8, label: 'out-8' }, { value: 9, label: 'out-9' }]
+              : [{ value: 8, label: 'out-8' }, { value: 9, label: 'out-9' }],
+            nextCursor: '',
+          })
+        }
+        return ok({ items: [], nextCursor: '' })
+      }
+      return ok({})
+    })
+    wrapper = await mountClient(1)
+    let controls = selectControls(wrapper)
+    controls.inbound.vm.$emit('dropdownVisibleChange', true)
+    controls.outbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect((controls.inbound.props('options') as { value: number }[]).map(option => option.value)).toEqual([1, 7, 9])
+    expect((controls.outbound.props('options') as { value: number }[]).map(option => option.value)).toEqual([5, 8, 9])
+
+    phase = 2
+    await wrapper.setProps({ visible: false })
+    await wrapper.setProps({ visible: true, id: 2 })
+    await flushPromises()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await flushPromises()
+    controls = selectControls(wrapper)
+    expect((controls.inbound.props('options') as { value: number }[]).map(option => option.value)).toEqual([7])
+    expect((controls.outbound.props('options') as { value: number }[]).map(option => option.value)).toEqual([8])
+
+    controls.inbound.vm.$emit('dropdownVisibleChange', true)
+    controls.outbound.vm.$emit('dropdownVisibleChange', true)
+    await flushPromises()
+    expect((controls.inbound.props('options') as { value: number, title: string }[]).map(option => option.title)).toEqual([
+      'in-7', 'in-9',
+    ])
+    expect((controls.outbound.props('options') as { value: number, title: string }[]).map(option => option.title)).toEqual([
+      'out-8', 'out-9',
+    ])
+  })
+})
 
 describe('Client inbound selector order and explicit select-all', () => {
   const orderedDetail = (): Client => ({ ...detail(), inbounds: [12, 10, 11] })

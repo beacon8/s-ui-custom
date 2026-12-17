@@ -98,6 +98,66 @@ describe('useRemoteOptions bounded paging', () => {
     expect(allCalls.map(r => r.params.cursor ?? '')).toEqual(['', 'c2'])
   })
 
+  it('open loads the unfiltered first page once and restores it after a search', async () => {
+    transport.setHandler((req) => {
+      if (req.url !== 'api/clients/options') return ok({})
+      if (req.params.q === 'needle') return page([99], '')
+      if (req.params.cursor === 'c2') return page([51], '')
+      return page(Array.from({ length: 50 }, (_, i) => i + 1), 'c2')
+    })
+    const remote = useRemoteOptions('inbound')
+    await remote.open()
+    expect(transport.requests).toHaveLength(1)
+    expect(transport.requests[0].params).toMatchObject({ kind: 'inbound', limit: 50 })
+    expect(transport.requests[0].params.q).toBeUndefined()
+    expect(transport.requests[0].params.ids).toBeUndefined()
+    expect(remote.options.value).toHaveLength(50)
+    await remote.open()
+    expect(transport.requests).toHaveLength(1)
+    await remote.loadMore()
+    expect(transport.requests).toHaveLength(2)
+    expect(transport.requests[1].params.cursor).toBe('c2')
+    await remote.searchNow('needle')
+    expect(remote.options.value.map(option => option.value)).toEqual([99])
+    await remote.open()
+    expect(remote.options.value).toHaveLength(50)
+    expect(remote.nextCursor.value).toBe('c2')
+    expect(transport.requests.at(-1)?.params.q).toBeUndefined()
+  })
+
+  it('reset discards late selected-id labels and open ignores stale default responses', async () => {
+    let resolveIds: ((reply: ReturnType<typeof ok>) => void) | null = null
+    let resolveFirst: ((reply: ReturnType<typeof ok>) => void) | null = null
+    let defer = true
+    transport.setHandler((req) => {
+      if (req.url !== 'api/clients/options') return ok({})
+      if (req.params.ids) {
+        if (defer) {
+          return new Promise(resolve => { resolveIds = resolve as (reply: ReturnType<typeof ok>) => void })
+        }
+        return page([1], '')
+      }
+      if (defer) {
+        return new Promise(resolve => { resolveFirst = resolve as (reply: ReturnType<typeof ok>) => void })
+      }
+      return page([2], '')
+    })
+    const remote = useRemoteOptions('inbound')
+    const lateIds = remote.resolveIds([1])
+    await vi.waitFor(() => expect(resolveIds).not.toBeNull())
+    const lateOpen = remote.open()
+    await vi.waitFor(() => expect(resolveFirst).not.toBeNull())
+    remote.reset()
+    defer = false
+    resolveIds!(page([1], ''))
+    resolveFirst!(page([1], ''))
+    await Promise.all([lateIds, lateOpen])
+    expect(remote.options.value).toEqual([])
+
+    await remote.open()
+    expect(remote.options.value.map(option => option.value)).toEqual([2])
+  })
+
   it('fetchAll rejects on a later-page failure and reports stale cancellation', async () => {
     let calls = 0
     transport.setHandler((req) => {

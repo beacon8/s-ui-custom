@@ -24,6 +24,9 @@ export function useRemoteOptions(kind: 'inbound' | 'outbound' | 'group', debounc
   const version = ref(0)
   let seq = 0
   let allSeq = 0
+  let epoch = 0
+  let attemptDefault = false
+  let firstPageQuery: string | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
   let lastQuery = ''
   let lastIds: (number | string)[] = []
@@ -77,6 +80,7 @@ export function useRemoteOptions(kind: 'inbound' | 'outbound' | 'group', debounc
     loadingMore.value = false
     error.value = ''
     const normalizedIds = ids.filter(id => typeof id === 'number' || typeof id === 'string')
+    attemptDefault = q === '' && normalizedIds.length === 0
     for (const id of normalizedIds) {
       if (typeof id === 'number' && (!Number.isInteger(id) || id <= 0)) continue
       pinned.add(keyOf(id))
@@ -96,9 +100,13 @@ export function useRemoteOptions(kind: 'inbound' | 'outbound' | 'group', debounc
       nextCursor.value = msg.obj.nextCursor ?? ''
       lastQuery = q
       lastIds = normalizedIds
+      firstPageQuery = normalizedIds.length === 0 ? q : null
       return items
     } finally {
-      if (token === seq) loading.value = false
+      if (token === seq) {
+        loading.value = false
+        attemptDefault = false
+      }
     }
   }
 
@@ -115,10 +123,42 @@ export function useRemoteOptions(kind: 'inbound' | 'outbound' | 'group', debounc
 
   function search(q: string): void {
     if (timer !== null) clearTimeout(timer)
+    // Invalidate any in-flight list request now so it cannot land during the
+    // debounce window and overwrite the upcoming search.
+    seq++
+    attemptDefault = false
+    loading.value = false
+    loadingMore.value = false
     timer = setTimeout(() => {
       timer = null
       void fetchFirst(q)
     }, debounceMs)
+  }
+
+  // First dropdown expansion loads the unfiltered first page once. Reopening
+  // after a search restores that page; selected items stay pinned separately.
+  async function open(): Promise<void> {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    if (loading.value && attemptDefault) return
+    if (firstPageQuery === '') {
+      if (loading.value) {
+        seq++
+        attemptDefault = false
+        loading.value = false
+        loadingMore.value = false
+      }
+      error.value = ''
+      return
+    }
+    if (firstPageQuery !== null) {
+      resultOptions.value = []
+      nextCursor.value = ''
+      firstPageQuery = null
+    }
+    await fetchFirst('', [])
   }
 
   async function loadMore(): Promise<boolean> {
@@ -152,12 +192,14 @@ export function useRemoteOptions(kind: 'inbound' | 'outbound' | 'group', debounc
       .map(v => (typeof v === 'number' ? v : Number(v)))
       .filter(v => Number.isFinite(v) && v > 0)))
     if (!unique.length) return
+    const token = epoch
     for (const value of unique) pinned.add(keyOf(value))
     version.value++
     const missing = unique.filter(value => !known.has(keyOf(value)))
     for (let i = 0; i < missing.length; i += 100) {
       const chunk = missing.slice(i, i + 100)
       const msg = await clientApi.options(kind, '', chunk, '', Math.min(100, chunk.length))
+      if (token !== epoch) return
       if (msg.success && msg.obj) {
         remember(msg.obj.items ?? [])
       }
@@ -211,6 +253,8 @@ export function useRemoteOptions(kind: 'inbound' | 'outbound' | 'group', debounc
     }
     seq++
     allSeq++
+    epoch++
+    attemptDefault = false
     loading.value = false
     loadingMore.value = false
   }
@@ -225,6 +269,7 @@ export function useRemoteOptions(kind: 'inbound' | 'outbound' | 'group', debounc
     version.value++
     lastQuery = ''
     lastIds = []
+    firstPageQuery = null
   }
 
   return {
@@ -235,6 +280,7 @@ export function useRemoteOptions(kind: 'inbound' | 'outbound' | 'group', debounc
     nextCursor,
     error,
     search,
+    open,
     searchNow,
     fetchNow,
     fetchAll,
