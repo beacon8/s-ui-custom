@@ -45,6 +45,9 @@ export function buildRestorePreviewSummary(data: RestorePreview): string[] {
   if (data.manifest.excluded && data.manifest.excluded.length > 0) {
     lines.push(`${t('ui.dbAdmin.previewExcluded')}: ${data.manifest.excluded.join(', ')}`)
   }
+  if (data.manifest.excluded?.includes('changes')) {
+    lines.push(t('ui.dbAdmin.backupChangesSameDbOnly'))
+  }
   lines.push(t('ui.dbAdmin.previewWarning'))
   if (!data.compatible) {
     lines.push(data.reason ?? t('ui.dbAdmin.previewIncompatible'))
@@ -68,12 +71,16 @@ export function previewAndRestore(file: File): void {
     Modal.confirm({
       title: i18n.global.t('ui.restoreBackup'),
       content: h('pre', { style: 'white-space: pre-wrap; max-height: 320px; overflow: auto;' }, lines.join('\n')),
-      okText: i18n.global.t('ui.restoreBackup'),
+      okText: i18n.global.t('ui.dbAdmin.confirmRestoreAction'),
       cancelText: i18n.global.t('no'),
       okType: 'danger',
       okButtonProps: { disabled: !data.compatible },
       onOk: async () => {
-        const result = await HttpUtils.post<{ safetyBackup?: string }>('api/restoreConfirm', { uploadId: data.uploadId })
+        const result = await HttpUtils.post<{ safetyBackup?: string }>('api/restoreConfirm', {
+          uploadId: data.uploadId,
+          confirmOverwrite: true,
+          confirmDisconnect: true,
+        })
         if (result && result.success) {
           await new Promise(resolve => setTimeout(resolve, 1000))
           location.reload()

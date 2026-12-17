@@ -315,6 +315,7 @@ import {
   formBoolean,
   formatBytes,
   isMigrationBusyResponse,
+  isOldChangesExcludedMigrationError,
   type DatabaseAdminStatus,
   type MigrationPreflightView,
   type MigrationResultView,
@@ -406,7 +407,10 @@ async function preflight() {
       })
     }
     if (!msg || !msg.success) {
-      error.value = msg?.msg || t('ui.dbAdmin.migrationPreflightFailed')
+      const raw = msg?.msg || ''
+      error.value = isOldChangesExcludedMigrationError(raw)
+        ? t('ui.dbAdmin.migrationOldBackupReexport')
+        : (raw || t('ui.dbAdmin.migrationPreflightFailed'))
       return
     }
     const obj = msg.obj as unknown

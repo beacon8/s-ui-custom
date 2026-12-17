@@ -1,14 +1,31 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildLocalBackupDownloadUrl,
   buildMigrationConfirmText,
+  DEFAULT_LOCAL_BACKUP_EXCLUDES,
   formatBytes,
   formatUnixInTimezone,
   isManagedBackupId,
+  isOldChangesExcludedMigrationError,
   managedBackupDownloadUrl,
   scheduleFormParams,
   validateScheduleInput,
   type MigrationPreflightView,
 } from './databaseAdmin'
+
+describe('local backup download defaults', () => {
+  it('keeps change records by default and excludes only stats', () => {
+    expect(DEFAULT_LOCAL_BACKUP_EXCLUDES).toEqual(['stats'])
+    expect(buildLocalBackupDownloadUrl(DEFAULT_LOCAL_BACKUP_EXCLUDES)).toBe('api/getdb?exclude=stats')
+    expect(buildLocalBackupDownloadUrl(['stats', 'changes'])).toBe('api/getdb?exclude=stats,changes')
+    expect(buildLocalBackupDownloadUrl([])).toBe('api/getdb')
+  })
+
+  it('detects old changes-excluded migration rejections', () => {
+    expect(isOldChangesExcludedMigrationError('source backup excludes unsupported table "changes"; controlled migration only supports excluding stats')).toBe(true)
+    expect(isOldChangesExcludedMigrationError('backup schema version 1.9.0 is not compatible')).toBe(false)
+  })
+})
 
 describe('managed backup identifiers', () => {
   it('accepts only own generated ids', () => {

@@ -248,8 +248,160 @@ func (s *DefaultTrafficStop) stopAndSettleLocked(ctx context.Context, cfg *Confi
 }
 
 func (s *DefaultTrafficStop) targetChanged() bool {
-	generation, ok, _ := DatabaseSwitchFence.CaptureGeneration()
-	return !ok || generation != s.generation || s.db == nil || database.GetDB() != s.db
+	// Read the generation directly: the confirmed restore stop legitimately
+	// runs while this same operation holds the exclusive switch fence, where
+	// CaptureGeneration intentionally refuses new bindings.
+	fence := DatabaseSwitchFence
+	fence.mu.Lock()
+	generation, blocked := fence.generation, fence.blocked
+	fence.mu.Unlock()
+	return blocked || generation != s.generation || s.db == nil || database.GetDB() != s.db
+}
+
+// DefaultRestoreCoreActive reports whether the default core generation still
+// owns a running core or attached instance that a confirmed restore must stop.
+func DefaultRestoreCoreActive() bool {
+	return corePtr != nil && (corePtr.IsRunning() || corePtr.GetInstance() != nil)
+}
+
+// StopCoreForConfirmedRestore is the narrow default-accounting stop/settle
+// used by the confirmed same-database restore handler while it already holds
+// the exclusive database-switch fence and maintenance lock. It never reacquires
+// a shared fence slot and only uses the existing non-blocking lifecycle locks
+// with the caller's bounded context, so it cannot wait forever inside a lock.
+func (s *DefaultTrafficStop) StopCoreForConfirmedRestore(ctx context.Context, cfg *ConfigService, appCore *core.Core) (bool, error) {
+	if ctx == nil {
+		return false, errors.New("default traffic stop requires a context")
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return false, errors.New("default traffic stop requires a deadline")
+	}
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	fence := DatabaseSwitchFence
+	fence.mu.Lock()
+	admitted := fence.switching && !fence.blocked && fence.generation == s.generation
+	fence.mu.Unlock()
+	if !admitted {
+		return false, fmt.Errorf("%w: confirmed restore stop requires the exclusive database switch", ErrTrafficCycleLifecycleUnproven)
+	}
+	if !lifecycleMu.TryLock() {
+		return true, fmt.Errorf("%w: core lifecycle transition in progress", ErrTrafficCycleLifecycleUnproven)
+	}
+	defer lifecycleMu.Unlock()
+	if s.finished {
+		return false, nil
+	}
+	if appCore == nil || appCore != corePtr {
+		return false, fmt.Errorf("%w: default traffic stop core changed", ErrTrafficTargetMismatch)
+	}
+	if !legacyStatsSettlementMu.TryLock() {
+		return true, errors.New("default traffic settlement is busy")
+	}
+	defer legacyStatsSettlementMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	if s.targetChanged() {
+		return false, fmt.Errorf("%w: default traffic stop source changed", ErrTrafficTargetMismatch)
+	}
+	if binding := currentResetStatsScheduler.Load(); binding != nil {
+		if !binding.legacy || binding.db != s.db || binding.generation != s.generation ||
+			binding.enableTraffic != s.enableTraffic || binding.bucketSeconds != s.bucketSeconds {
+			return false, fmt.Errorf("%w: default traffic scheduler is not the confirmed restore owner", ErrTrafficCycleLifecycleUnproven)
+		}
+	}
+	return s.stopAndSettleLocked(ctx, cfg, appCore)
+}
+
+// StopDefaultCoreAndSettleForConfirmedRestore stops the running default core
+// and settles its legacy traffic for a confirmed restore. It fails closed on
+// unresolved/unconfirmed stop markers, explicit accounting bindings, or a
+// scheduler generation/target mismatch; it never bypasses Begin's switch checks.
+func StopDefaultCoreAndSettleForConfirmedRestore(ctx context.Context, cfg *ConfigService) error {
+	if cfg == nil {
+		cfg = &ConfigService{}
+	}
+	if !DefaultRestoreCoreActive() {
+		if block := trafficCycleStopBlockedForCurrentCore(); block != nil {
+			if !block.stopConfirmed {
+				return errLegacySwitchStopUnconfirmed
+			}
+			return errLegacySwitchPending
+		}
+		return nil
+	}
+	if block := trafficCycleStopBlockedForCurrentCore(); block != nil {
+		if !block.stopConfirmed {
+			return errLegacySwitchStopUnconfirmed
+		}
+		return errLegacySwitchPending
+	}
+	fence := DatabaseSwitchFence
+	fence.mu.Lock()
+	switching, blocked, generation := fence.switching, fence.blocked, fence.generation
+	fence.mu.Unlock()
+	if blocked {
+		return fmt.Errorf("%w: database switch fence is quarantined", ErrTrafficCycleLifecycleUnproven)
+	}
+	if !switching {
+		return fmt.Errorf("%w: confirmed restore requires the exclusive database switch", ErrTrafficCycleLifecycleUnproven)
+	}
+	db := database.GetDB()
+	if db == nil {
+		return errors.New("database is unavailable")
+	}
+	enableTraffic := false
+	bucketSeconds := int64(60)
+	if binding := currentResetStatsScheduler.Load(); binding != nil {
+		if !binding.legacy {
+			return fmt.Errorf("%w: explicit traffic scheduler must use its protected restore guard", ErrTrafficCycleLifecycleUnproven)
+		}
+		if binding.db != db || binding.generation != generation {
+			return fmt.Errorf("%w: default traffic scheduler generation or target changed", ErrTrafficTargetMismatch)
+		}
+		enableTraffic, bucketSeconds = binding.enableTraffic, binding.bucketSeconds
+	} else {
+		if age, err := (&SettingService{}).GetTrafficAge(); err == nil {
+			enableTraffic = age > 0
+		}
+		if b, err := (&SettingService{}).GetStatsBucketSeconds(); err == nil && b > 0 {
+			bucketSeconds = b
+		}
+	}
+	owner := NewDefaultTrafficStop(db, generation, enableTraffic, bucketSeconds)
+	_, err := owner.StopCoreForConfirmedRestore(ctx, cfg, corePtr)
+	return err
+}
+
+// RecoverDefaultCoreAfterFailedRestore restarts the default core after a
+// definite (rolled back) restore failure once the confirmed stop/settlement
+// succeeded. It refuses while any stop marker or lifecycle transition remains.
+func RecoverDefaultCoreAfterFailedRestore(cfg *ConfigService) error {
+	if cfg == nil {
+		cfg = &ConfigService{}
+	}
+	if corePtr == nil {
+		return errors.New("core is not initialized")
+	}
+	if corePtr.IsRunning() {
+		return nil
+	}
+	if err := trafficCycleStartBlockedError(); err != nil {
+		return err
+	}
+	if !lifecycleMu.TryLock() {
+		return fmt.Errorf("%w: core lifecycle transition in progress during restore recovery", ErrTrafficCycleLifecycleUnproven)
+	}
+	defer lifecycleMu.Unlock()
+	if corePtr.IsRunning() {
+		return nil
+	}
+	if err := trafficCycleStartBlockedError(); err != nil {
+		return err
+	}
+	return cfg.startCoreLocked(true)
 }
 
 const defaultCoreRestartSettlementBudget = 30 * time.Second

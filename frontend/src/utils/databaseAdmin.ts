@@ -250,6 +250,22 @@ export function isMigrationBusyResponse(value: unknown): value is MigrationConfi
   return Boolean(value && typeof value === 'object' && (value as { busy?: unknown }).busy === true)
 }
 
+export const DEFAULT_LOCAL_BACKUP_EXCLUDES = ['stats']
+
+export function buildLocalBackupDownloadUrl(exclude: string[]): string {
+  const option = exclude.length > 0 ? '?exclude=' + exclude.join(',') : ''
+  return 'api/getdb' + option
+}
+
+export function isOldChangesExcludedMigrationError(message: string): boolean {
+  const text = (message || '').toLowerCase()
+  return text.includes('changes') && (
+    text.includes('unsupported table') ||
+    text.includes('excludes unsupported') ||
+    text.includes('controlled migration only supports')
+  )
+}
+
 export function buildMigrationConfirmText(view: MigrationPreflightView): string {
   const t = (key: string) => i18n.global.t(`ui.dbAdmin.${key}`)
   const tables = Object.entries(view.tables || {})

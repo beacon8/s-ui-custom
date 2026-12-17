@@ -1,5 +1,18 @@
-import { describe, expect, it } from 'vitest'
-import { buildRestorePreviewSummary, type RestorePreview } from './restoreBackup'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { Modal } from 'ant-design-vue'
+import { i18n } from '@/locales'
+import HttpUtils from '@/plugins/httputil'
+import { buildRestorePreviewSummary, previewAndRestore, type RestorePreview } from './restoreBackup'
+
+vi.mock('@/plugins/httputil', () => ({
+  default: { post: vi.fn() },
+}))
+
+const postMock = vi.mocked(HttpUtils.post)
+
+beforeEach(() => {
+  vi.clearAllMocks()
+})
 
 const preview: RestorePreview = {
   uploadId: 'u1',
@@ -39,5 +52,34 @@ describe('buildRestorePreviewSummary', () => {
       reason: 'backup is from sqlite but the configured database is postgres',
     })
     expect(lines.join('\n')).toContain('backup is from sqlite but the configured database is postgres')
+  })
+
+  it('marks changes-excluded packages as same-db only', () => {
+    const lines = buildRestorePreviewSummary({
+      ...preview,
+      manifest: { ...preview.manifest, excluded: ['stats', 'changes'] },
+    })
+    expect(lines.join('\n')).toContain(i18n.global.t('ui.dbAdmin.backupChangesSameDbOnly'))
+  })
+})
+
+describe('previewAndRestore', () => {
+  it('sends explicit overwrite and disconnect confirmation after preview', async () => {
+    postMock.mockResolvedValueOnce({ success: true, msg: '', obj: preview })
+    postMock.mockResolvedValueOnce({ success: true, msg: '', obj: { safetyBackup: '/tmp/safety.suibak' } })
+    const confirmSpy = vi.spyOn(Modal, 'confirm').mockImplementation(((config: { onOk?: () => Promise<void> | void }) => {
+      void config.onOk?.()
+      return { destroy: vi.fn(), update: vi.fn() } as never
+    }) as never)
+    previewAndRestore(new File(['backup'], 'same-db.suibak'))
+    await vi.waitFor(() => {
+      expect(postMock).toHaveBeenLastCalledWith('api/restoreConfirm', {
+        uploadId: 'u1',
+        confirmOverwrite: true,
+        confirmDisconnect: true,
+      })
+    })
+    expect(confirmSpy).toHaveBeenCalled()
+    confirmSpy.mockRestore()
   })
 })

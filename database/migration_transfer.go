@@ -199,10 +199,14 @@ func parseMigrationExclude(raw string) ([]string, string, error) {
 	}
 	for _, name := range strings.Split(normalized, ",") {
 		if name != "stats" {
-			return nil, "", fmt.Errorf("controlled migration only allows excluding stats (got %q)", name)
+			return nil, "", fmt.Errorf("controlled migration only allows excluding stats (got %q); 跨库迁移仅支持排除 stats，排除变更数据的备份仅供同库恢复，请取消“排除变更数据”后重新导出备份", name)
 		}
 	}
 	return []string{"stats"}, "stats", nil
+}
+
+func unsupportedMigrationExclusionError(table string) error {
+	return fmt.Errorf("source backup excludes unsupported table %q; 该旧备份排除了变更记录，仅供同库恢复，不能用于跨库迁移。请重新导出：在“数据库管理 → 下载到本地”中取消勾选“排除变更数据”（保留变更记录），重新下载 .suibak 后再预检迁移", table)
 }
 
 type migrationConfirmState struct {
@@ -1468,7 +1472,7 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		}
 		for _, excludedTable := range manifest.Excluded {
 			if excludedTable != "stats" {
-				return fail(fmt.Errorf("source backup excludes unsupported table %q; controlled migration only supports excluding stats", excludedTable))
+				return fail(unsupportedMigrationExclusionError(excludedTable))
 			}
 			src.Excluded = append(src.Excluded, excludedTable)
 		}
@@ -1796,7 +1800,7 @@ func RunMigration(opts MigrationOptions, confirmToken string) (*MigrationResult,
 	// Merge source-backup exclusions; validate all are supported before writes.
 	for _, e := range src.Excluded {
 		if e != "stats" {
-			return nil, fmt.Errorf("source backup excludes unsupported table %q; controlled migration only supports stats", e)
+			return nil, unsupportedMigrationExclusionError(e)
 		}
 		found := false
 		for _, existing := range excluded {

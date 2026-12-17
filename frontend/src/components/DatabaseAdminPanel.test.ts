@@ -136,6 +136,18 @@ describe('DatabaseAdminPanel', () => {
     expect(wrapper.find('.db-admin-cross-migrate').exists()).toBe(false)
   })
 
+  it('keeps changes by default and warns that excluding changes is same-db only', async () => {
+    const wrapper = await mountPanel()
+    expect(wrapper.find('.db-admin-changes-warning').exists()).toBe(false)
+    const changes = wrapper.findAll('.ant-checkbox-wrapper').find(item => item.text().includes(i18n.global.t('main.backup.exclChanges')))
+    expect(changes).toBeTruthy()
+    await changes!.find('input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.find('.db-admin-changes-warning').exists()).toBe(true)
+    expect(wrapper.text()).toContain(i18n.global.t('ui.dbAdmin.changesSameDbOnly'))
+    expect(wrapper.find('.db-admin-restore-scope').text()).toContain(i18n.global.t('ui.dbAdmin.sameDbRestoreHint'))
+  })
+
   it('runs immediate backup with the selected history option and reloads status', async () => {
     const wrapper = await mountPanel()
     postMock.mockResolvedValue({

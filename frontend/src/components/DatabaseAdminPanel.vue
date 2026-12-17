@@ -122,6 +122,13 @@
               {{ $t('ui.dbAdmin.includeHistory') }}
             </a-checkbox>
           </div>
+          <a-alert
+            v-if="exclude.includes('changes')"
+            type="warning"
+            show-icon
+            class="db-admin-block db-admin-changes-warning"
+            :message="$t('ui.dbAdmin.changesSameDbOnly')"
+          />
         </div>
 
         <a-alert
@@ -137,6 +144,12 @@
           show-icon
           :message="actionError"
           class="db-admin-block"
+        />
+        <a-alert
+          type="info"
+          show-icon
+          class="db-admin-block db-admin-restore-scope"
+          :message="$t('ui.dbAdmin.sameDbRestoreHint')"
         />
         <a-alert
           type="info"
@@ -336,6 +349,8 @@ import { pickBackupFile } from '@/utils/restoreBackup'
 import DatabaseMigrationPanel from '@/components/DatabaseMigrationPanel.vue'
 import { formatDateTime } from '@/utils/formatDate'
 import {
+  DEFAULT_LOCAL_BACKUP_EXCLUDES,
+  buildLocalBackupDownloadUrl,
   formBoolean,
   formatBytes,
   formatUnixInTimezone,
@@ -360,7 +375,7 @@ const scheduleBusy = ref(false)
 const scheduleError = ref('')
 const scheduleSaved = ref(false)
 const includeHistory = ref(false)
-const exclude = ref<string[]>(['stats', 'changes'])
+const exclude = ref<string[]>([...DEFAULT_LOCAL_BACKUP_EXCLUDES])
 
 const schedule = reactive<ScheduledBackupUpdate>({
   enabled: false,
@@ -416,9 +431,8 @@ async function load(showSpinner = true) {
 }
 
 function downloadLocal() {
-  const option = exclude.value.length > 0 ? '?exclude=' + exclude.value.join(',') : ''
   localStorage.setItem('lastBackupAt', String(Date.now()))
-  window.location.href = 'api/getdb' + option
+  window.location.href = buildLocalBackupDownloadUrl(exclude.value)
 }
 
 function downloadConfig() {

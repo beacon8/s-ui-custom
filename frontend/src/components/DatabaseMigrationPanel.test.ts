@@ -115,6 +115,21 @@ describe('DatabaseMigrationPanel', () => {
     expect(wrapper.find('.db-migration-confirm').exists()).toBe(false)
   })
 
+  it('shows Chinese re-export steps when an old changes-excluded backup is rejected', async () => {
+    postMock.mockResolvedValueOnce({
+      success: false,
+      msg: 'source backup excludes unsupported table "changes"; controlled migration only supports excluding stats',
+      obj: null,
+    })
+    const wrapper = await mountPanel()
+    await wrapper.find('.db-migration-preflight').trigger('click')
+    await flushPromises()
+    const text = wrapper.find('.db-migration-error').text()
+    expect(text).toContain('重新导出')
+    expect(text).toContain('排除变更数据')
+    expect(text).toContain('仅供同库恢复')
+  })
+
   it('shows blocking conflicts and disables confirmation for an invalid preflight', async () => {
     postMock.mockResolvedValueOnce({
       success: true,

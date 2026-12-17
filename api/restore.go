@@ -1,13 +1,16 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -271,6 +274,99 @@ func protectedRestoreError(err error) error {
 	}
 }
 
+var defaultRestoreStopTimeout = 30 * time.Second
+
+type restoreConfirmInput struct {
+	uploadID          string
+	confirmOverwrite  bool
+	confirmDisconnect bool
+}
+
+func restoreConfirmBoolField(payload map[string]json.RawMessage, key string) bool {
+	raw, ok := payload[key]
+	if !ok {
+		return false
+	}
+	var value bool
+	if json.Unmarshal(raw, &value) == nil {
+		return value
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		text = strings.TrimSpace(text)
+		return text == "true" || text == "1"
+	}
+	return false
+}
+
+func parseRestoreConfirmInput(c *gin.Context) restoreConfirmInput {
+	var in restoreConfirmInput
+	contentType := strings.ToLower(c.GetHeader("Content-Type"))
+	if strings.Contains(contentType, "application/json") {
+		body, err := io.ReadAll(io.LimitReader(c.Request.Body, 8192))
+		if err != nil {
+			return in
+		}
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(body, &payload) != nil {
+			return in
+		}
+		if raw, ok := payload["uploadId"]; ok {
+			_ = json.Unmarshal(raw, &in.uploadID)
+		}
+		in.confirmOverwrite = restoreConfirmBoolField(payload, "confirmOverwrite")
+		in.confirmDisconnect = restoreConfirmBoolField(payload, "confirmDisconnect")
+		return in
+	}
+	in.uploadID = c.PostForm("uploadId")
+	if raw := strings.TrimSpace(c.PostForm("confirmOverwrite")); raw == "true" || raw == "1" {
+		in.confirmOverwrite = true
+	}
+	if raw := strings.TrimSpace(c.PostForm("confirmDisconnect")); raw == "true" || raw == "1" {
+		in.confirmDisconnect = true
+	}
+	if in.uploadID == "" {
+		var body struct {
+			UploadID          string `json:"uploadId"`
+			ConfirmOverwrite  bool   `json:"confirmOverwrite"`
+			ConfirmDisconnect bool   `json:"confirmDisconnect"`
+		}
+		if json.NewDecoder(io.LimitReader(c.Request.Body, 8192)).Decode(&body) == nil {
+			in.uploadID = body.UploadID
+			in.confirmOverwrite = in.confirmOverwrite || body.ConfirmOverwrite
+			in.confirmDisconnect = in.confirmDisconnect || body.ConfirmDisconnect
+		}
+	}
+	return in
+}
+
+// confirmedRestoreBlockedError maps confirmed-default-restore stop/settlement
+// failures to fixed Chinese messages without leaking internal ledger paths.
+func confirmedRestoreBlockedError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "requires reconciliation"):
+		return common.NewError("存在待人工核对的流量记录，数据库恢复已阻断；请先完成对账后再试")
+	case strings.Contains(msg, "traffic settlement is pending"):
+		return common.NewError("仍有未结流量，数据库恢复已阻断；请先完成流量结清后再试")
+	case strings.Contains(msg, "outcome is unknown"):
+		return common.NewError("流量结清结果未决，数据库恢复已阻断；请先人工核对后再试")
+	case strings.Contains(msg, "old core stop is unconfirmed"):
+		return common.NewError("旧核心停止结果未确认，数据库恢复已阻断；请人工核对后再试")
+	case strings.Contains(msg, "old tracker can still hold traffic"):
+		return common.NewError("旧核心仍在运行，数据库恢复已阻断；请明确确认覆盖并接受断网后再试")
+	case errors.Is(err, service.ErrTrafficTargetMismatch) || strings.Contains(msg, "generation") || strings.Contains(msg, "target"):
+		return common.NewError("数据库代次或目标已变化，数据库恢复已阻断")
+	case errors.Is(err, service.ErrTrafficCycleLifecycleUnproven):
+		return common.NewError("旧核心停止或流量结清未能确认，数据库恢复已阻断；请人工核对后再试")
+	default:
+		return common.NewError("恢复前安全检查未通过，数据库恢复已阻断：" + service.SanitizeDatabaseError(err))
+	}
+}
+
 // RestoreConfirm restores the previously previewed upload after writing a
 // safety backup, inside one transaction with staging tables.
 func (a *ApiService) RestoreConfirm(c *gin.Context) {
@@ -278,21 +374,17 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 	if !ok {
 		return
 	}
-	uploadID := c.PostForm("uploadId")
-	if uploadID == "" {
-		var body struct {
-			UploadID string `json:"uploadId"`
-		}
-		_ = c.ShouldBindJSON(&body)
-		uploadID = body.UploadID
-	}
+	in := parseRestoreConfirmInput(c)
+	uploadID := in.uploadID
 	if uploadID == "" {
 		jsonMsg(c, "", common.NewError("missing uploadId"))
 		return
 	}
+	confirmed := in.confirmOverwrite && in.confirmDisconnect
 	var result database.RestoreResult
 	outcomeUncertain := false
 	authRefreshFailed := false
+	defaultCoreStopped := false
 	err := service.WithDatabaseOperation(func() error {
 		cleanupPendingRestores()
 		pendingRestoreMu.Lock()
@@ -300,6 +392,79 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		if ok && pending.actorID != identity.ID {
 			pendingRestoreMu.Unlock()
 			return common.NewError("not authorized for this restore request")
+		}
+		if a.trafficRestoreGuard == nil && ok && service.DefaultRestoreCoreActive() {
+			pendingRestoreMu.Unlock()
+			// Keep the authorized preview available while pending/rejected
+			// traffic or a stop marker still blocks the switch.
+			if preErr := service.CheckLegacyStatsBeforeDatabaseSwitch(); preErr != nil {
+				if confirmed {
+					return confirmedRestoreBlockedError(preErr)
+				}
+				return preErr
+			}
+			if !confirmed {
+				return common.NewError("请明确确认覆盖当前数据并接受恢复期间断网后再恢复；the old tracker can still hold traffic; enable maintenance and wait for the orderly stop before retrying the database switch")
+			}
+			pendingRestoreMu.Lock()
+			current, still := pendingRestores[uploadID]
+			if !still {
+				pendingRestoreMu.Unlock()
+				return common.NewError("unknown or expired restore upload")
+			}
+			if current.actorID != identity.ID {
+				pendingRestoreMu.Unlock()
+				return common.NewError("not authorized for this restore request")
+			}
+			if current.timer != nil {
+				current.timer.Stop()
+			}
+			delete(pendingRestores, uploadID)
+			pendingRestoreMu.Unlock()
+			pending = current
+			defer os.Remove(pending.path)
+
+			// Validate the exact previewed backup before stopping the old core.
+			if err := revalidatePendingRestore(&pending); err != nil {
+				return common.NewError("恢复前预览校验失败，备份文件在预览后发生变化或不再兼容，恢复已中止")
+			}
+			if afterRestorePreviewRevalidate != nil {
+				afterRestorePreviewRevalidate(pending.path)
+			}
+			stopCtx, cancel := context.WithTimeout(c.Request.Context(), defaultRestoreStopTimeout)
+			stopErr := service.StopDefaultCoreAndSettleForConfirmedRestore(stopCtx, &a.ConfigService)
+			cancel()
+			if stopErr != nil {
+				return confirmedRestoreBlockedError(stopErr)
+			}
+			defaultCoreStopped = true
+			// Now run the existing default switch protection across replacement.
+			release, err := service.BeginLegacyStatsDatabaseSwitch()
+			if err != nil {
+				return confirmedRestoreBlockedError(err)
+			}
+			defer release()
+
+			restored, restoreErr := database.RestoreBackupConfirmed(pending.path, &pending.manifest)
+			result = restored
+			if restoreErr != nil {
+				if database.IsMigrationCommitUncertain(restoreErr) {
+					outcomeUncertain = true
+					invalidateAfterDatabaseSwitch()
+					abandonDatabaseSwitchAuth(c)
+					quarantineDatabaseSwitchAfterCleanup(restoreOutcomeUncertainMessage)
+					return common.NewError(restoreOutcomeUncertainMessage)
+				}
+				return restoreErr
+			}
+			invalidateAfterDatabaseSwitch()
+			if refreshErr := refreshDatabaseSwitchAuth(c); refreshErr != nil {
+				authRefreshFailed = true
+				abandonDatabaseSwitchAuth(c)
+				quarantineDatabaseSwitchAfterCleanup(restoreAuthRefreshFailedMessage)
+				return common.NewError(restoreAuthRefreshFailedMessage)
+			}
+			return nil
 		}
 		if ok {
 			if a.trafficRestoreGuard != nil {
@@ -315,6 +480,9 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 				release, err := service.BeginLegacyStatsDatabaseSwitch()
 				if err != nil {
 					pendingRestoreMu.Unlock()
+					if confirmed {
+						return confirmedRestoreBlockedError(err)
+					}
 					return err
 				}
 				defer release()
@@ -331,6 +499,9 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		defer os.Remove(pending.path)
 
 		if err := revalidatePendingRestore(&pending); err != nil {
+			if a.trafficRestoreGuard == nil && confirmed {
+				return common.NewError("恢复前预览校验失败，备份文件在预览后发生变化或不再兼容，恢复已中止")
+			}
 			return err
 		}
 		if afterRestorePreviewRevalidate != nil {
@@ -358,6 +529,9 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 			if a.trafficRestoreGuard != nil {
 				return protectedRestoreError(restoreErr)
 			}
+			if confirmed {
+				return common.NewError("恢复失败，原数据库保持安全：" + service.SanitizeDatabaseError(restoreErr))
+			}
 			return restoreErr
 		}
 		// Still exclusive here: old selections, continuations, previews and
@@ -381,6 +555,14 @@ func (a *ApiService) RestoreConfirm(c *gin.Context) {
 		return
 	}
 	if err != nil {
+		if defaultCoreStopped {
+			if recErr := service.RecoverDefaultCoreAfterFailedRestore(&a.ConfigService); recErr != nil {
+				databaseAdminError(c, common.NewError("恢复失败且原数据库保持安全，但核心服务未能自动恢复，请人工核对："+service.SanitizeDatabaseError(err)+"；"+service.SanitizeDatabaseError(recErr)))
+				return
+			}
+			databaseAdminError(c, common.NewError("恢复失败，原数据库保持安全，核心服务已恢复："+service.SanitizeDatabaseError(err)))
+			return
+		}
 		databaseAdminError(c, err)
 		return
 	}

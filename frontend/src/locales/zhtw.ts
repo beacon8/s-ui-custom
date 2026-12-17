@@ -273,7 +273,7 @@ export default {
       backupNow: "立即備份",
       downloadLocal: "下載到本機",
       backupToServer: "備份到伺服器",
-      uploadRestore: "上傳還原",
+      uploadRestore: "上傳還原（僅同庫）",
       detailsSection: "資料庫詳情",
       backupDone: "備份已建立並校驗",
       backupFailed: "備份失敗",
