@@ -76,7 +76,7 @@
         :aria-selected="activeTab === 'rules'"
         @click="activeTab = 'rules'"
       >
-        {{ $t('rule.rulesTab') }} ({{ rules.length }})
+        {{ $t('rule.rulesTab') }} ({{ ruleTotalCount }})
       </button>
       <button
         type="button"
@@ -305,7 +305,7 @@
     <a-input
       v-model:value="search"
       allow-clear
-      :placeholder="$t('ui.searchPlaceholder')"
+      :placeholder="activeTab === 'rules' ? $t('rule.managed.searchPlaceholder') : $t('ui.searchPlaceholder')"
       style="width: 280px; max-width: 100%;"
     >
       <template #prefix>
@@ -313,7 +313,7 @@
       </template>
     </a-input>
     <span class="rules-search-count">
-      {{ activeTab === 'rules' ? filteredRuleRows.length + ' / ' + ruleRows.length : filteredRulesetRows.length + ' / ' + rulesetRows.length }}
+      {{ activeTab === 'rules' ? filteredRuleCount + ' / ' + ruleTotalCount : filteredRulesetRows.length + ' / ' + rulesetRows.length }}
     </span>
   </div>
 
@@ -322,91 +322,27 @@
     class="rules-content"
   >
     <template v-if="activeTab === 'rules'">
-      <div
-        class="managed-rules"
-        data-testid="managed-rules"
-      >
-        <div class="managed-rules-head">
-          <div class="managed-rules-title">
-            <span class="managed-rules-title-text">{{ $t('rule.managed.title') }}</span>
-            <a-tag color="blue">
-              {{ $t('rule.managed.badge') }}
-            </a-tag>
-          </div>
-          <div class="managed-rules-actions">
-            <a-input
-              v-model:value="managedSearch"
-              allow-clear
-              class="managed-rules-search"
-              :placeholder="$t('rule.managed.searchPlaceholder')"
-            />
-            <a-button
-              :loading="managedLoading"
-              data-testid="managed-rules-refresh"
-              @click="refreshManagedRules"
-            >
-              {{ $t('rule.managed.refresh') }}
-            </a-button>
-          </div>
-        </div>
-        <div
-          class="managed-rules-notice"
-          data-testid="managed-rules-notice"
-        >
-          {{ $t('rule.managed.bindingNotice') }}
-        </div>
-        <a-alert
-          v-if="managedError"
-          type="error"
-          show-icon
-          :message="managedError"
-          style="margin-bottom: 8px;"
-        />
-        <a-table
-          class="managed-rules-table"
-          :columns="managedHeaders"
-          :data-source="managedRules"
-          :pagination="managedPage"
-          :loading="managedLoading"
-          :row-key="(record: ManagedRouteRuleRow) => record.clientId"
-          :scroll="{ x: 'max-content' }"
-          size="small"
-          @change="onManagedTableChange"
-        >
-          <template #bodyCell="{ column, record }">
-            <template v-if="column.key === 'managed'">
-              <a-tag color="blue">
-                {{ $t('rule.managed.badge') }}
-              </a-tag>
-            </template>
-            <template v-else-if="column.key === 'client'">
-              {{ record.clientName }}
-            </template>
-            <template v-else-if="column.key === 'outbound'">
-              {{ record.outboundTag }}
-            </template>
-            <template v-else-if="column.key === 'binding'">
-              <a-tag color="blue">
-                {{ record.binding ? $t('rule.managed.bound') : $t('rule.managed.unbound') }}
-              </a-tag>
-            </template>
-          </template>
-        </a-table>
-      </div>
+      <a-alert
+        v-if="managedError"
+        type="error"
+        show-icon
+        :message="managedError"
+        style="margin-bottom: 8px;"
+      />
       <a-table
         :columns="ruleHeaders"
-        :data-source="filteredRuleRows"
+        :data-source="displayedRuleRows"
         :pagination="rulePage"
-        :loading="tableLoading"
+        :loading="tableLoading || managedLoading"
         @change="onRuleTableChange"
         :scroll="{ x: 'max-content' }"
-        :row-key="(record: RuleRow) => record.__key"
+        :row-key="(record: RuleTableRow) => record.__key"
         :custom-row="ruleRowProps"
         size="small"
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'index'">
-            {{ record.__index + 1 }}
+            {{ record.__displayIndex + 1 }}
           </template>
           <template v-else-if="column.key === 'type'">
             {{ record.type !== undefined ? $t('rule.logical') + ' (' + record.mode + ')' : $t('rule.simple') }}
@@ -426,7 +362,16 @@
             {{ $t((record.invert ?? false) ? 'yes' : 'no') }}
           </template>
           <template v-else-if="column.key === 'actions'">
-            <a-space size="small">
+            <a-tag
+              v-if="record.__managed"
+              color="blue"
+            >
+              {{ $t('rule.managed.badge') }}
+            </a-tag>
+            <a-space
+              v-else
+              size="small"
+            >
               <a-tooltip :title="$t('actions.edit')">
                 <a-button
                   type="text"
@@ -764,7 +709,17 @@ const rulesets = computed((): ruleset[] => {
 })
 
 type RulesetRow = ruleset & { __index: number, __key: string | number }
-type RuleRow = RuleEntry & { __index: number, __key: number }
+type RuleRow = RuleEntry & { __index: number, __key: number, __displayIndex?: number }
+type ManagedRuleDisplayRow = {
+  __managed: true
+  __key: string
+  __index: number
+  __displayIndex: number
+  action: 'route'
+  auth_user: string[]
+  outbound: string
+}
+type RuleTableRow = RuleRow | ManagedRuleDisplayRow
 
 const rulesetRows = computed((): RulesetRow[] => rulesets.value.map((item, index) => ({
   ...item,
@@ -781,58 +736,175 @@ const ruleRows = computed((): RuleRow[] => rules.value.map((item, index) => ({
 const tableLoading = useListLoading(() => ruleRows.value)
 const search = ref('')
 
-// Managed rules live in a separate read-only projection. They come from
-// client_egress_bindings and are never part of routeDraft, so manual edits and
-// saves cannot add, remove, reorder or duplicate generated rules.
+// Managed rules are generated from client_egress_bindings. They are shown in
+// the route table at the same canonical position the core injects them (after
+// leading sniff/hijack-dns rules), but stay outside routeDraft so manual edits
+// and saves cannot add, remove, reorder or duplicate generated rules.
 const managedRules = ref<ManagedRouteRuleRow[]>([])
 const managedTotal = ref(0)
+const managedAllTotal = ref(0)
 const managedLoading = ref(false)
 const managedError = ref('')
-const managedSearch = ref('')
+const managedSliceStart = ref(0)
 let managedSeq = 0
 let managedSearchTimer: ReturnType<typeof setTimeout> | undefined
-const managedPage = reactive({
+
+interface ManagedPageCacheEntry {
+  items: ManagedRouteRuleRow[]
+  total: number
+}
+const managedCache = new Map<string, ManagedPageCacheEntry>()
+
+const rulePage = reactive({
   current: 1,
   pageSize: 10,
   showSizeChanger: true,
   pageSizeOptions: ['10', '20', '50'],
   total: 0,
 })
+const managedPage = rulePage
+const managedSearch = computed({
+  get: () => search.value,
+  set: (value: string) => { search.value = value },
+})
 
-const managedHeaders = computed(() => [
-  { title: i18n.global.t('rule.managed.mode'), key: 'managed', width: 100 },
-  { title: i18n.global.t('rule.managed.client'), key: 'client' },
-  { title: i18n.global.t('objects.outbound'), key: 'outbound' },
-  { title: i18n.global.t('rule.managed.binding'), key: 'binding', width: 100 },
-])
+const manualFilteredRows = computed((): RuleRow[] => {
+  const q = search.value.trim().toLowerCase()
+  if (!q) return ruleRows.value
+  return ruleRows.value.filter(r => JSON.stringify(r).toLowerCase().includes(q))
+})
+
+const managedInsertAt = computed(() => {
+  let insertAt = 0
+  while (insertAt < manualFilteredRows.value.length) {
+    const action = String(manualFilteredRows.value[insertAt].action ?? '')
+    if (action === 'sniff' || action === 'hijack-dns') {
+      insertAt++
+      continue
+    }
+    break
+  }
+  return insertAt
+})
+
+const ruleTotalCount = computed(() => rules.value.length + managedAllTotal.value)
+const filteredRuleCount = computed(() => manualFilteredRows.value.length + managedTotal.value)
+
+const displayedRuleRows = computed((): RuleTableRow[] => {
+  const pageSize = rulePage.pageSize
+  const start = Math.max(0, rulePage.current - 1) * pageSize
+  const end = start + pageSize
+  const manual = manualFilteredRows.value
+  const insertAt = managedInsertAt.value
+  const totalManaged = managedTotal.value
+  const managed = managedRules.value
+  const managedOffset = managedSliceStart.value
+  const rows: RuleTableRow[] = []
+  for (let pos = start; pos < end; pos++) {
+    if (pos < insertAt) {
+      const source = manual[pos]
+      if (source) rows.push({ ...source, __displayIndex: pos })
+      continue
+    }
+    if (pos < insertAt + totalManaged) {
+      const row = managed[pos - insertAt - managedOffset]
+      if (!row) continue
+      rows.push({
+        __managed: true,
+        __key: `managed-${row.clientId}`,
+        __index: -1,
+        __displayIndex: pos,
+        action: 'route',
+        auth_user: [row.clientName],
+        outbound: row.outboundTag,
+      })
+      continue
+    }
+    const source = manual[pos - totalManaged]
+    if (source) rows.push({ ...source, __displayIndex: pos })
+  }
+  return rows
+})
+const filteredRuleRows = displayedRuleRows
 
 const loadManagedRules = async () => {
   if (!alive || basicsHidden() || !sectionReady.value) return
   const seq = ++managedSeq
   managedLoading.value = true
   managedError.value = ''
-  try {
-    const msg = await getManagedRouteRules({
-      q: managedSearch.value,
-      page: managedPage.current,
-      pageSize: managedPage.pageSize,
-    })
-    if (!alive || basicsHidden() || seq !== managedSeq) return
+  const q = search.value.trim()
+  const tablePageSize = Math.max(1, rulePage.pageSize)
+  const serverPageSize = Math.min(100, tablePageSize)
+  const cachePrefix = `${q}\u0000${serverPageSize}\u0000`
+  const fetchServerPage = async (pageNo: number): Promise<ManagedPageCacheEntry | null> => {
+    const key = `${cachePrefix}${pageNo}`
+    const cached = managedCache.get(key)
+    if (cached) return cached
+    const msg = await getManagedRouteRules({ q, page: pageNo, pageSize: serverPageSize })
+    if (!alive || basicsHidden() || seq !== managedSeq) return null
     if (!msg.success || !msg.obj || !Array.isArray(msg.obj.items)) {
       managedError.value = msg.msg || i18n.global.t('failed')
+      return null
+    }
+    const entry: ManagedPageCacheEntry = {
+      items: msg.obj.items,
+      total: typeof msg.obj.total === 'number' ? msg.obj.total : msg.obj.items.length,
+    }
+    managedCache.set(key, entry)
+    if (!q) managedAllTotal.value = entry.total
+    return entry
+  }
+  try {
+    const first = await fetchServerPage(1)
+    if (seq !== managedSeq) return
+    if (!first) {
       managedRules.value = []
       managedTotal.value = 0
-      managedPage.total = 0
+      managedSliceStart.value = 0
+      rulePage.total = manualFilteredRows.value.length
       return
     }
-    managedRules.value = msg.obj.items
-    managedTotal.value = typeof msg.obj.total === 'number' ? msg.obj.total : msg.obj.items.length
-    managedPage.total = managedTotal.value
-    const maxPage = Math.max(1, Math.ceil(managedTotal.value / managedPage.pageSize))
-    if (managedPage.current > maxPage) {
-      managedPage.current = maxPage
+    const total = first.total
+    managedTotal.value = total
+    const combinedTotal = manualFilteredRows.value.length + total
+    rulePage.total = combinedTotal
+    const maxPage = Math.max(1, Math.ceil(combinedTotal / tablePageSize))
+    if (rulePage.current > maxPage) {
+      rulePage.current = maxPage
       void loadManagedRules()
+      return
     }
+    const start = (rulePage.current - 1) * tablePageSize
+    const end = start + tablePageSize
+    const insertAt = managedInsertAt.value
+    const sliceStart = Math.max(0, start - insertAt)
+    const sliceEnd = Math.min(total, Math.max(sliceStart, end - insertAt))
+    managedSliceStart.value = sliceStart
+    if (sliceEnd <= sliceStart) {
+      managedRules.value = []
+      return
+    }
+    const firstServerPage = Math.floor(sliceStart / serverPageSize) + 1
+    const lastServerPage = Math.floor((sliceEnd - 1) / serverPageSize) + 1
+    for (let pageNo = firstServerPage; pageNo <= lastServerPage; pageNo++) {
+      if (pageNo === 1 && first) continue
+      const fetched = await fetchServerPage(pageNo)
+      if (seq !== managedSeq) return
+      if (!fetched) {
+        managedRules.value = []
+        return
+      }
+    }
+    const slice: ManagedRouteRuleRow[] = []
+    for (let pageNo = firstServerPage; pageNo <= lastServerPage; pageNo++) {
+      const entry = managedCache.get(`${cachePrefix}${pageNo}`)
+      if (!entry) continue
+      for (let i = 0; i < entry.items.length; i++) {
+        const index = (pageNo - 1) * serverPageSize + i
+        if (index >= sliceStart && index < sliceEnd) slice.push(entry.items[i])
+      }
+    }
+    managedRules.value = slice
   } finally {
     if (seq === managedSeq) managedLoading.value = false
   }
@@ -840,25 +912,36 @@ const loadManagedRules = async () => {
 
 const refreshManagedRules = () => {
   if (!alive || basicsHidden()) return
+  managedCache.clear()
   void loadManagedRules()
 }
 
-const onManagedTableChange = (p: { current?: number, pageSize?: number }) => {
-  const nextPageSize = p.pageSize ?? managedPage.pageSize
-  if (nextPageSize !== managedPage.pageSize) {
-    managedPage.pageSize = nextPageSize
-    managedPage.current = 1
+const onRuleTableChange = (p: { current?: number, pageSize?: number }) => {
+  const nextPageSize = p.pageSize ?? rulePage.pageSize
+  if (nextPageSize !== rulePage.pageSize) {
+    rulePage.pageSize = nextPageSize
+    rulePage.current = 1
+    managedCache.clear()
   } else {
-    managedPage.current = p.current ?? 1
+    rulePage.current = p.current ?? 1
   }
   void loadManagedRules()
 }
+const onManagedTableChange = onRuleTableChange
 
-watch(managedSearch, () => {
+watch(search, () => {
   if (managedSearchTimer) clearTimeout(managedSearchTimer)
+  managedSeq++
+  managedLoading.value = false
+  managedCache.clear()
+  managedError.value = ''
+  managedTotal.value = 0
+  managedRules.value = []
+  managedSliceStart.value = 0
+  rulePage.total = manualFilteredRows.value.length
   managedSearchTimer = setTimeout(() => {
     managedSearchTimer = undefined
-    managedPage.current = 1
+    rulePage.current = 1
     void loadManagedRules()
   }, 250)
 })
@@ -867,23 +950,10 @@ watch(sectionReady, (ready) => {
   if (ready) void loadManagedRules()
 })
 
-const filteredRuleRows = computed(() => {
-  const q = search.value.trim().toLowerCase()
-  if (!q) return ruleRows.value
-  return ruleRows.value.filter(r => JSON.stringify(r).toLowerCase().includes(q))
-})
-
 const filteredRulesetRows = computed(() => {
   const q = search.value.trim().toLowerCase()
   if (!q) return rulesetRows.value
   return rulesetRows.value.filter(r => JSON.stringify(r).toLowerCase().includes(q))
-})
-
-const rulePage = reactive({
-  current: 1,
-  pageSize: 10,
-  showSizeChanger: true,
-  pageSizeOptions: ['10', '20', '50'],
 })
 
 const rulesetPage = reactive({
@@ -913,11 +983,6 @@ onMounted(async () => {
   window.setTimeout(() => { row.style.background = '' }, 2500)
 })
 
-const onRuleTableChange = (p: { current?: number, pageSize?: number }) => {
-  rulePage.current = p.current ?? 1
-  rulePage.pageSize = p.pageSize ?? rulePage.pageSize
-}
-
 const onRulesetTableChange = (p: { current?: number, pageSize?: number }) => {
   rulesetPage.current = p.current ?? 1
   rulesetPage.pageSize = p.pageSize ?? rulesetPage.pageSize
@@ -928,7 +993,7 @@ watch([search, activeTab], () => {
   rulesetPage.current = 1
 })
 
-const conditionSummary = (record: RuleRow): string =>
+const conditionSummary = (record: RuleTableRow): string =>
   summarizeRule(record as Record<string, unknown>, (key: string) => i18n.global.t(key))
 
 const rulesetHeaders = computed(() => [
@@ -1021,13 +1086,20 @@ const onDrop = (index: number) => {
   }
 }
 
-function ruleRowProps(record: RuleRow) {
+function ruleRowProps(record: RuleTableRow) {
+  if ('__managed' in record && record.__managed) {
+    return {
+      'data-managed-row': record.__key,
+      class: 'managed-rule-row',
+    }
+  }
+  const manual = record as RuleRow
   return {
-    'data-rule-index': String(record.__index),
+    'data-rule-index': String(manual.__index),
     draggable: true,
-    onDragstart: () => onDragStart(record.__index),
+    onDragstart: () => onDragStart(manual.__index),
     onDragover: (event: DragEvent) => event.preventDefault(),
-    onDrop: () => onDrop(record.__index),
+    onDrop: () => onDrop(manual.__index),
     style: { cursor: 'move' },
   }
 }
@@ -1203,47 +1275,6 @@ function savePresetRulesets(items: ruleset[], rule: RuleEntry | null) {
   .rules-tab {
     padding: 6px 8px;
   }
-}
-.managed-rules {
-  margin-bottom: 14px;
-  padding: 10px 12px;
-  border: 1px solid rgba(22, 119, 255, 0.2);
-  border-radius: 8px;
-  background: rgba(22, 119, 255, 0.03);
-}
-.managed-rules-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  margin-bottom: 8px;
-}
-.managed-rules-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.managed-rules-title-text {
-  font-weight: 600;
-}
-.managed-rules-notice {
-  margin-bottom: 8px;
-  color: rgba(0, 0, 0, 0.55);
-  font-size: 12px;
-  line-height: 18px;
-}
-.managed-rules-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
-}
-.managed-rules-search {
-  width: 240px;
-  max-width: 100%;
 }
 .condition-summary {
   display: inline-block;
