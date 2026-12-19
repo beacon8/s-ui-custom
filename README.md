@@ -2,13 +2,13 @@
 
 基于 [alireza0/s-ui](https://github.com/alireza0/s-ui) 1.6.8 与 [alireza0/s-ui-frontend](https://github.com/alireza0/s-ui-frontend) 的定制版，面向 Debian 等 Linux 系统发布。管理界面使用 Ant Design Vue + Vite，后端使用 Go 与 sing-box 内核，前端源码位于 `frontend/` 并随主仓库一起发布。
 
-本版本为 **v1.10.8**。保留上游后端与前端的 GPLv3 授权，见 [LICENSE](LICENSE) 与 [frontend/LICENSE](frontend/LICENSE)。
+本版本为 **v1.10.9**。保留上游后端与前端的 GPLv3 授权，见 [LICENSE](LICENSE) 与 [frontend/LICENSE](frontend/LICENSE)。
 
 [下载发行包](https://github.com/beacon8/s-ui-custom/releases) · [上游后端](https://github.com/alireza0/s-ui) · [上游前端](https://github.com/alireza0/s-ui-frontend)
 
 ## 目录
 
-- [版本亮点](#版本亮点v1108)
+- [版本亮点](#版本亮点v1109)
 - [目录结构](#目录结构)
 - [环境与架构](#环境与架构)
 - [同标签安装与校验](#同标签安装与校验)
@@ -23,10 +23,10 @@
 - [构建与发布](#构建与发布)
 - [文档链接](#文档链接)
 
-## 版本亮点（v1.10.8）
+## 版本亮点（v1.10.9）
 
-- **修复客户端上行限速短测虚高**：对启用上行限速（`upMbps > 0`）的客户端连接，按约 300 ms BDP 收紧入站 TCP 接收缓冲（64 KiB–512 KiB），并在 `upMbps` 热更新时补设一次；`upMbps = 0` 的连接保持内核自动调优。VLESS 等协议的短时上传测速不再因服务端内核缓冲而明显高于设定上限，同时兼顾高 RTT 链路吞吐。
-- **补齐 VLESS 限速回归测试**：新增 plain TCP + managed route 的 VLESS 上下行独立限速 E2E（含下载 10→20 Mbps 热更新且上传稳定在 6 Mbps），并修复 `ratee2e` 构建下 `freeTCPPort` 重复定义导致的编译冲突。
+- **回退 accept 后设置接收缓冲的逻辑**：v1.10.8 对已建立的 TCP 连接调用 `SO_RCVBUF` 会锁住 Linux 接收窗口自动调优，在 170 ms 高 RTT 链路上把上行吞吐压到约 3 Mbps；v1.10.9 移除该逻辑，恢复内核自动调优，上行限速继续由用户态令牌桶按配置生效。
+- **保留 VLESS 限速回归测试**：保留 plain TCP + managed route 的 VLESS 上下行独立限速 E2E（验证服务端转发速率 `sinkRecv` 受 6 Mbps 约束、下载 10→20 Mbps 热更新生效且上传仍受限），并保留 `ratee2e` 构建下 `freeTCPPort` 重复定义的修复。
 
 ## 版本亮点（v1.10.7）
 
@@ -132,7 +132,7 @@ build-tags.sh        构建标签与链接参数统一入口
 固定标签安装命令（脚本与安装包均固定到同一标签）：
 
 ```bash
-SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.8/install.sh") "v1.10.8"
+SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.9/install.sh") "v1.10.9"
 ```
 
 安装器根据 CPU 架构下载 `s-ui-linux-386.tar.gz` 或 `s-ui-linux-amd64.tar.gz`，下载同标签的 `SHA256SUMS` 并逐文件校验后解包，安装到 `/usr/local/s-ui`，写入 `/usr/bin/s-ui` 并启用服务。校验失败、缺少校验项或归档异常都会中止，不会继续安装。
@@ -140,8 +140,8 @@ SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-
 手动校验下载文件：
 
 ```bash
-base="https://github.com/beacon8/s-ui-custom/releases/download/v1.10.8"
-mkdir -p s-ui-v1.10.8 && cd s-ui-v1.10.8
+base="https://github.com/beacon8/s-ui-custom/releases/download/v1.10.9"
+mkdir -p s-ui-v1.10.9 && cd s-ui-v1.10.9
 curl -fsSLO "$base/SHA256SUMS"
 curl -fsSLO "$base/s-ui-linux-amd64.tar.gz"
 # 如需 32 位包，同时下载 s-ui-linux-386.tar.gz
@@ -172,18 +172,18 @@ tar tzf s-ui-linux-amd64.tar.gz   # 应包含 s-ui/sui、s-ui/s-ui.service、s-u
 
 ```bash
 # 自动读取当前后端（SQLite 默认；PostgreSQL 读取 /etc/s-ui/database.env）
-sui backup -output /root/s-ui-before-v1.10.8.suibak
+sui backup -output /root/s-ui-before-v1.10.9.suibak
 # 如需同时保留数据库配置与 SQLite 物理文件
-cp -a /etc/s-ui /root/etc-s-ui-before-v1.10.8 2>/dev/null || true
-cp -a /usr/local/s-ui/db /root/s-ui-db-before-v1.10.8
+cp -a /etc/s-ui /root/etc-s-ui-before-v1.10.9 2>/dev/null || true
+cp -a /usr/local/s-ui/db /root/s-ui-db-before-v1.10.9
 ```
 
 > 备份包含敏感凭据且默认不加密，请存放在仅 root 可读的位置。PostgreSQL 安装还需备份 `/etc/s-ui/database.env` 或在数据库侧保留快照/逻辑备份。
 
-### 升级到 v1.10.8
+### 升级到 v1.10.9
 
 ```bash
-SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.8/install.sh") "v1.10.8"
+SUI_LANG=zhcn bash <(curl -fsSL "https://raw.githubusercontent.com/beacon8/s-ui-custom/v1.10.9/install.sh") "v1.10.9"
 # 升级后核对版本、数据库类型与服务状态
 sui -v
 sui dbtype
@@ -197,10 +197,10 @@ systemctl status s-ui --no-pager   # OpenRC: rc-service s-ui status
 本版本**没有自动降级，也没有“重启即降级”入口**；面板“立即更新”只升级到本仓库较新版本，不会回退。需要回退时按以下步骤手动处理，并优先在非生产环境演练：
 
 1. 停止服务：`s-ui stop`（或 `systemctl stop s-ui` / `rc-service s-ui stop`）。
-2. 再备份一份当前 v1.10.8 数据，避免回退期间丢失升级后的变更。
-3. 本版本的上传恢复已支持直接读取 v1.9.0 等旧版 `.suibak`，并按真实表布局升级到当前 21 表结构（含排除表清空与跨引擎转换），因此 v1.10.8 可直接恢复旧备份；但恢复结果会被升级为当前结构，**不等于回退到 v1.9.0**。如确实需要降级到 v1.9.0，请使用与备份匹配的 **v1.9.0 程序**恢复升级前的 v1.9.0 `.suibak`；SQLite 也可在停服后直接用升级前复制的 `/usr/local/s-ui/db` 文件替换（连同 `-wal`/`-shm`，权限保持）；PostgreSQL 使用同库一致的数据库快照或由 v1.9.0 执行同后端恢复。
-4. 将可执行文件换回 v1.9.0（可使用 v1.9.0 发行包中的 `s-ui/sui`，同时恢复对应 `s-ui.sh` 与 `s-ui.service`），在服务停止状态下执行 v1.9.0 的 `sui restore -input /root/s-ui-before-v1.10.8.suibak` 并确认；随后启动 v1.9.0 服务并验证登录、客户与订阅。
-5. 回退会使 v1.10.8 新增表/字段对应的功能不可用；若之后再次升级，请重新备份并按升级流程执行。
+2. 再备份一份当前 v1.10.9 数据，避免回退期间丢失升级后的变更。
+3. 本版本的上传恢复已支持直接读取 v1.9.0 等旧版 `.suibak`，并按真实表布局升级到当前 21 表结构（含排除表清空与跨引擎转换），因此 v1.10.9 可直接恢复旧备份；但恢复结果会被升级为当前结构，**不等于回退到 v1.9.0**。如确实需要降级到 v1.9.0，请使用与备份匹配的 **v1.9.0 程序**恢复升级前的 v1.9.0 `.suibak`；SQLite 也可在停服后直接用升级前复制的 `/usr/local/s-ui/db` 文件替换（连同 `-wal`/`-shm`，权限保持）；PostgreSQL 使用同库一致的数据库快照或由 v1.9.0 执行同后端恢复。
+4. 将可执行文件换回 v1.9.0（可使用 v1.9.0 发行包中的 `s-ui/sui`，同时恢复对应 `s-ui.sh` 与 `s-ui.service`），在服务停止状态下执行 v1.9.0 的 `sui restore -input /root/s-ui-before-v1.10.9.suibak` 并确认；随后启动 v1.9.0 服务并验证登录、客户与订阅。
+5. 回退会使 v1.10.9 新增表/字段对应的功能不可用；若之后再次升级，请重新备份并按升级流程执行。
 
 ## 面板登录与服务管理
 
