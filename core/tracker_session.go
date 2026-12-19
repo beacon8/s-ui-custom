@@ -187,6 +187,7 @@ type rateWaiter interface {
 type limiterBox struct {
 	limiter rateWaiter
 	changed chan struct{}
+	mbps    int
 }
 
 // rateLimiter turns rate.Limiter's blocking wait into an interruptible one.
@@ -879,6 +880,7 @@ func newRateLimiter(mbps int) (*limiterBox, error) {
 			changed: changed,
 		},
 		changed: changed,
+		mbps:    mbps,
 	}, nil
 }
 
@@ -919,6 +921,64 @@ type rateConn struct {
 	N.ExtendedConn
 	ctx  context.Context
 	rate *userRate
+	// appliedUpMbps records the upload cap whose receive buffer is already in
+	// place, so hot updates only issue one syscall and unlimited connections
+	// never touch the kernel's autotuning.
+	appliedUpMbps atomic.Int32
+}
+
+// uploadReadBufferSize returns the receive buffer for an upload cap: roughly
+// 300 ms of BDP, clamped high enough for a 250-500 ms RTT link but low enough
+// that a short speed test cannot hide megabytes of kernel-buffered data ahead
+// of the user-space limiter.
+func uploadReadBufferSize(mbps int) int {
+	bytesPerSecond := int64(mbps) * rateconv.BytesPerMbps
+	target := bytesPerSecond * 3 / 10
+	if target < 64*1024 {
+		target = 64 * 1024
+	}
+	if target > 512*1024 {
+		target = 512 * 1024
+	}
+	return int(target)
+}
+
+// applyReadBuffer walks the safe Upstream()/NetConn() chain for a connection
+// that can tune its receive buffer and applies size. It never uses unsafe or
+// reflection and leaves unsupported bottoms untouched.
+func applyReadBuffer(conn any, size int) bool {
+	current := conn
+	for depth := 0; depth < 64 && current != nil; depth++ {
+		if setter, ok := current.(interface{ SetReadBuffer(int) error }); ok {
+			return setter.SetReadBuffer(size) == nil
+		}
+		if upstream, ok := current.(interface{ Upstream() any }); ok {
+			current = upstream.Upstream()
+			continue
+		}
+		if netConn, ok := current.(interface{ NetConn() net.Conn }); ok {
+			current = netConn.NetConn()
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+func (c *rateConn) ensureUploadReadBuffer() {
+	if c.rate == nil {
+		return
+	}
+	box := c.rate.up.Load()
+	if box == nil || box.mbps <= 0 {
+		c.appliedUpMbps.Store(0)
+		return
+	}
+	if c.appliedUpMbps.Load() == int32(box.mbps) {
+		return
+	}
+	applyReadBuffer(c.ExtendedConn, uploadReadBufferSize(box.mbps))
+	c.appliedUpMbps.Store(int32(box.mbps))
 }
 
 func (c *rateConn) limiter(upload bool) rateWaiter {
@@ -944,6 +1004,7 @@ func (c *rateConn) wait(upload bool, n int) error {
 }
 
 func (c *rateConn) Read(p []byte) (int, error) {
+	c.ensureUploadReadBuffer()
 	if len(p) > maxRateChunk {
 		p = p[:maxRateChunk]
 	}
@@ -957,6 +1018,7 @@ func (c *rateConn) Read(p []byte) (int, error) {
 }
 
 func (c *rateConn) ReadBuffer(buffer *buf.Buffer) error {
+	c.ensureUploadReadBuffer()
 	if err := c.ExtendedConn.ReadBuffer(buffer); err != nil {
 		return err
 	}
@@ -1966,7 +2028,9 @@ func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, me
 	if session.rate != nil {
 		var rateCtx context.Context
 		rateCtx, cancel = context.WithCancel(context.Background())
-		extended = &rateConn{ExtendedConn: extended, ctx: rateCtx, rate: session.rate}
+		rate := &rateConn{ExtendedConn: extended, ctx: rateCtx, rate: session.rate}
+		rate.ensureUploadReadBuffer()
+		extended = rate
 	}
 	// The limiter goes inside the counter so the copy/splice fast paths still
 	// observe it; the counter itself is not replaceable, so unwrapping stops
