@@ -65,6 +65,35 @@
       </a-card>
     </div>
 
+    <!-- Lightweight Backup Coverage Health Alert -->
+    <a-alert
+      v-if="store.coverage"
+      :type="coverageHasIssue ? 'warning' : 'success'"
+      show-icon
+      class="coverage-alert"
+    >
+      <template #message>
+        <div class="coverage-row">
+          <span v-if="!coverageHasIssue">
+            {{ $t('backups.coverageHealthy', { count: store.coverage.totalSupported }) }}
+          </span>
+          <span v-else>
+            {{ $t('backups.coverageWarning', { detail: coverageSummaryText }) }}
+          </span>
+          <a-button
+            v-if="coverageNeedsBackupKeys.length > 0"
+            size="small"
+            type="primary"
+            ghost
+            :loading="store.running"
+            @click="backfillMissing"
+          >
+            {{ $t('backups.backfillNow') }}
+          </a-button>
+        </div>
+      </template>
+    </a-alert>
+
     <!-- Main Tabs Card -->
     <a-card size="small">
       <a-tabs v-model:activeKey="activeTab">
@@ -94,7 +123,10 @@
                   :key="tgt.targetKey"
                   :value="tgt.targetKey"
                 >
-                  [{{ tgt.role === 'primary' ? $t('nodes.rolePrimary') : $t('nodes.roleSecondary') }}] {{ tgt.name }}
+                  [{{ roleLabel(tgt.role) }}] {{ tgt.name }}
+                </a-select-option>
+                <a-select-option value="external">
+                  [{{ $t('backups.roleExternal') }}] {{ $t('backups.uploadTargetExternal') }}
                 </a-select-option>
               </a-select>
               <a-select
@@ -110,6 +142,9 @@
                 <a-select-option value="scheduled">
                   {{ $t('backups.triggerScheduled') }}
                 </a-select-option>
+                <a-select-option value="upload">
+                  {{ $t('backups.triggerUpload') }}
+                </a-select-option>
               </a-select>
               <a-button
                 :loading="store.loadingArchives"
@@ -121,17 +156,39 @@
                 </template>
                 {{ $t('backups.refresh') }}
               </a-button>
+              <a-button
+                v-if="selectedArchiveIds.length > 0"
+                danger
+                class="toolbar-btn"
+                @click="confirmBatchDelete"
+              >
+                <template #icon>
+                  <AppIcon name="delete" />
+                </template>
+                {{ $t('backups.batchDelete', { count: selectedArchiveIds.length }) }}
+              </a-button>
             </div>
-            <a-button
-              type="primary"
-              class="toolbar-btn"
-              @click="openRunModal"
-            >
-              <template #icon>
-                <AppIcon name="backup-restore" />
-              </template>
-              {{ $t('backups.runNowBtn') }}
-            </a-button>
+            <div class="toolbar-right">
+              <a-button
+                class="toolbar-btn"
+                @click="openUploadModal"
+              >
+                <template #icon>
+                  <AppIcon name="upload" />
+                </template>
+                {{ $t('backups.uploadBtn') }}
+              </a-button>
+              <a-button
+                type="primary"
+                class="toolbar-btn"
+                @click="openRunModal"
+              >
+                <template #icon>
+                  <AppIcon name="backup-restore" />
+                </template>
+                {{ $t('backups.runNowBtn') }}
+              </a-button>
+            </div>
           </div>
 
           <a-table
@@ -139,9 +196,10 @@
             :columns="archiveColumns"
             :data-source="store.archives"
             :row-key="(r: FleetBackupArchive) => r.id"
+            :row-selection="archiveRowSelection"
             :loading="store.loadingArchives"
             :pagination="archivePagination"
-            :scroll="{ x: 1080 }"
+            :scroll="{ x: 1200 }"
             size="middle"
             style="margin-top: 12px;"
             @change="onArchiveTableChange"
@@ -150,23 +208,30 @@
               <template v-if="column.key === 'target'">
                 <div class="target-cell">
                   <a-tag
-                    :color="record.targetRole === 'primary' ? 'blue' : 'default'"
+                    :color="roleColor(record.targetRole)"
                     class="tight-tag"
                   >
-                    {{ record.targetRole === 'primary' ? $t('nodes.rolePrimary') : $t('nodes.roleSecondary') }}
+                    {{ roleLabel(record.targetRole) }}
                   </a-tag>
                   <a-typography-text strong>
                     {{ record.targetName }}
                   </a-typography-text>
+                  <a-tag
+                    v-if="record.locked"
+                    color="gold"
+                    class="tight-tag"
+                  >
+                    <LockOutlined /> {{ $t('backups.lockedTag') }}
+                  </a-tag>
                 </div>
               </template>
 
               <template v-else-if="column.key === 'trigger'">
                 <a-tag
-                  :color="record.trigger === 'scheduled' ? 'cyan' : 'geekblue'"
+                  :color="triggerColor(record.trigger)"
                   class="tight-tag"
                 >
-                  {{ record.trigger === 'scheduled' ? $t('backups.triggerScheduled') : $t('backups.triggerManual') }}
+                  {{ triggerLabel(record.trigger) }}
                 </a-tag>
               </template>
 
@@ -201,11 +266,40 @@
               </template>
 
               <template v-else-if="column.key === 'remark'">
-                <span class="sub-text">{{ record.remark || '—' }}</span>
+                <div class="remark-cell">
+                  <span class="sub-text remark-text">{{ record.remark || '—' }}</span>
+                  <a-button
+                    type="link"
+                    size="small"
+                    :title="$t('backups.editRemark')"
+                    @click="openRemarkModal(record)"
+                  >
+                    <template #icon>
+                      <AppIcon name="pencil" />
+                    </template>
+                  </a-button>
+                </div>
               </template>
 
               <template v-else-if="column.key === 'actions'">
                 <div class="actions-cell">
+                  <a-tooltip :title="record.locked ? $t('backups.unlock') : $t('backups.lock')">
+                    <a-button
+                      size="small"
+                      @click="toggleLock(record)"
+                    >
+                      <template #icon>
+                        <LockOutlined v-if="record.locked" />
+                        <UnlockOutlined v-else />
+                      </template>
+                    </a-button>
+                  </a-tooltip>
+                  <a-button
+                    size="small"
+                    @click="openDetailDrawer(record)"
+                  >
+                    {{ $t('backups.detail') }}
+                  </a-button>
                   <a-button
                     type="primary"
                     size="small"
@@ -219,13 +313,16 @@
                   >
                     {{ $t('backups.download') }}
                   </a-button>
-                  <a-button
-                    danger
-                    size="small"
-                    @click="confirmDeleteArchive(record)"
-                  >
-                    {{ $t('backups.delete') }}
-                  </a-button>
+                  <a-tooltip :title="record.locked ? $t('backups.lockedNoDeleteHint') : ''">
+                    <a-button
+                      danger
+                      size="small"
+                      :disabled="record.locked"
+                      @click="confirmDeleteArchive(record)"
+                    >
+                      {{ $t('backups.delete') }}
+                    </a-button>
+                  </a-tooltip>
                 </div>
               </template>
             </template>
@@ -283,13 +380,22 @@
               <template v-else-if="column.key === 'targets'">
                 <div class="tags-wrap">
                   <a-tag
-                    v-for="tk in parsePlanTargetKeys(record.targetsJson)"
-                    :key="tk"
-                    :color="tk === 'local' ? 'blue' : 'default'"
+                    v-if="record.allTargets || parsePlanTargetKeys(record.targetsJson).includes('*')"
+                    color="blue"
                     class="tight-tag"
                   >
-                    {{ targetLabel(tk) }}
+                    {{ $t('backups.allTargetsDynamicTag') }}
                   </a-tag>
+                  <template v-else>
+                    <a-tag
+                      v-for="tk in parsePlanTargetKeys(record.targetsJson)"
+                      :key="tk"
+                      :color="tk === 'local' ? 'blue' : 'default'"
+                      class="tight-tag"
+                    >
+                      {{ targetLabel(tk) }}
+                    </a-tag>
+                  </template>
                 </div>
               </template>
 
@@ -410,6 +516,23 @@
                 </a-select-option>
               </a-select>
               <a-select
+                v-model:value="logFilter.trigger"
+                :placeholder="$t('backups.allTriggers')"
+                allow-clear
+                class="toolbar-select-sm"
+                @change="reloadLogs(1)"
+              >
+                <a-select-option value="manual">
+                  {{ $t('backups.triggerManual') }}
+                </a-select-option>
+                <a-select-option value="scheduled">
+                  {{ $t('backups.triggerScheduled') }}
+                </a-select-option>
+                <a-select-option value="upload">
+                  {{ $t('backups.triggerUpload') }}
+                </a-select-option>
+              </a-select>
+              <a-select
                 v-model:value="logFilter.targetKey"
                 :placeholder="$t('backups.allTargets')"
                 allow-clear
@@ -421,7 +544,7 @@
                   :key="tgt.targetKey"
                   :value="tgt.targetKey"
                 >
-                  [{{ tgt.role === 'primary' ? $t('nodes.rolePrimary') : $t('nodes.roleSecondary') }}] {{ tgt.name }}
+                  [{{ roleLabel(tgt.role) }}] {{ tgt.name }}
                 </a-select-option>
               </a-select>
               <a-button
@@ -435,6 +558,19 @@
                 {{ $t('backups.refresh') }}
               </a-button>
             </div>
+            <div class="toolbar-right">
+              <a-button
+                danger
+                ghost
+                class="toolbar-btn"
+                @click="pruneModalOpen = true"
+              >
+                <template #icon>
+                  <AppIcon name="delete" />
+                </template>
+                {{ $t('backups.pruneLogs') }}
+              </a-button>
+            </div>
           </div>
 
           <a-table
@@ -444,7 +580,7 @@
             :row-key="(r: FleetBackupLog) => r.id"
             :loading="store.loadingLogs"
             :pagination="logPagination"
-            :scroll="{ x: 1080 }"
+            :scroll="{ x: 1180 }"
             size="middle"
             style="margin-top: 12px;"
             @change="onLogTableChange"
@@ -469,16 +605,16 @@
               <template v-else-if="column.key === 'target'">
                 <div class="target-cell">
                   <a-tag
-                    :color="record.targetRole === 'primary' ? 'blue' : 'default'"
+                    :color="roleColor(record.targetRole)"
                     class="tight-tag"
                   >
-                    {{ record.targetRole === 'primary' ? $t('nodes.rolePrimary') : $t('nodes.roleSecondary') }}
+                    {{ roleLabel(record.targetRole) }}
                   </a-tag>
                   <span>{{ record.targetName }}</span>
                 </div>
               </template>
               <template v-else-if="column.key === 'trigger'">
-                <span>{{ record.trigger === 'scheduled' ? $t('backups.triggerScheduled') : $t('backups.triggerManual') }}</span>
+                <span>{{ triggerLabel(record.trigger) }}</span>
               </template>
               <template v-else-if="column.key === 'status'">
                 <a-tag
@@ -511,11 +647,205 @@
                 </a-tooltip>
                 <span v-else>—</span>
               </template>
+              <template v-else-if="column.key === 'actions'">
+                <div class="actions-cell">
+                  <a-button
+                    v-if="canRetryLog(record)"
+                    type="primary"
+                    ghost
+                    size="small"
+                    :loading="store.running"
+                    @click="retryFailedLog(record)"
+                  >
+                    {{ $t('backups.retry') }}
+                  </a-button>
+                </div>
+              </template>
             </template>
           </a-table>
         </a-tab-pane>
       </a-tabs>
     </a-card>
+
+    <!-- Upload External .suibak Modal -->
+    <a-modal
+      v-model:open="uploadModalOpen"
+      :title="$t('backups.uploadModalTitle')"
+      :confirm-loading="store.running"
+      :width="520"
+      @ok="submitUpload"
+    >
+      <a-form
+        layout="vertical"
+        style="margin-top: 12px;"
+      >
+        <a-form-item
+          :label="$t('backups.uploadFileLabel')"
+          required
+        >
+          <input
+            ref="uploadInputRef"
+            type="file"
+            accept=".suibak"
+            @change="onUploadFileChange"
+          >
+        </a-form-item>
+        <a-form-item :label="$t('backups.uploadTargetLabel')">
+          <a-select v-model:value="uploadForm.targetKey">
+            <a-select-option value="external">
+              {{ $t('backups.uploadTargetExternal') }}
+            </a-select-option>
+            <a-select-option
+              v-for="tgt in restorableTargets"
+              :key="tgt.targetKey"
+              :value="tgt.targetKey"
+            >
+              [{{ roleLabel(tgt.role) }}] {{ tgt.name }}
+            </a-select-option>
+          </a-select>
+        </a-form-item>
+        <a-form-item :label="$t('backups.remark')">
+          <a-input
+            v-model:value="uploadForm.remark"
+            :placeholder="$t('backups.remarkPlaceholder')"
+          />
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <!-- Edit Remark Modal -->
+    <a-modal
+      v-model:open="remarkModalOpen"
+      :title="$t('backups.editRemarkTitle')"
+      :width="460"
+      @ok="submitRemark"
+    >
+      <a-input
+        v-model:value="remarkDraft"
+        :placeholder="$t('backups.remarkPlaceholder')"
+        style="margin-top: 12px;"
+      />
+    </a-modal>
+
+    <!-- Archive Details & Integrity Verify Drawer -->
+    <a-drawer
+      v-model:open="detailDrawerOpen"
+      :title="$t('backups.detailTitle')"
+      :width="580"
+    >
+      <template v-if="detailArchive">
+        <a-descriptions
+          size="small"
+          bordered
+          :column="1"
+        >
+          <a-descriptions-item :label="$t('backups.colTarget')">
+            <a-space :size="6">
+              <a-tag
+                :color="roleColor(detailArchive.targetRole)"
+                class="tight-tag"
+              >
+                {{ roleLabel(detailArchive.targetRole) }}
+              </a-tag>
+              <span>{{ detailArchive.targetName }}</span>
+            </a-space>
+          </a-descriptions-item>
+          <a-descriptions-item :label="$t('backups.colSchema')">
+            <span class="tabular">{{ detailArchive.dbType }} · {{ detailArchive.schemaLayout }} (v{{ detailArchive.schemaVersion }})</span>
+          </a-descriptions-item>
+          <a-descriptions-item :label="$t('backups.colSize')">
+            <span class="tabular">{{ formatBytes(detailArchive.sizeBytes) }}</span>
+          </a-descriptions-item>
+          <a-descriptions-item label="SHA256">
+            <a-typography-text
+              code
+              class="sha-chip tabular"
+              @click="copyText(detailArchive.payloadSha256)"
+            >
+              {{ detailArchive.payloadSha256 }}
+            </a-typography-text>
+          </a-descriptions-item>
+          <a-descriptions-item :label="$t('backups.colTime')">
+            <span class="tabular">{{ formatTime(detailArchive.createdAt) }}</span>
+          </a-descriptions-item>
+          <a-descriptions-item :label="$t('backups.remark')">
+            {{ detailArchive.remark || '—' }}
+          </a-descriptions-item>
+        </a-descriptions>
+
+        <div class="verify-bar">
+          <a-button
+            type="primary"
+            :loading="verifyLoading"
+            @click="runVerify"
+          >
+            {{ $t('backups.verifyNow') }}
+          </a-button>
+        </div>
+
+        <a-alert
+          v-if="verifyResult"
+          :type="verifyResult.valid ? 'success' : 'error'"
+          show-icon
+          :message="verifyResult.valid ? $t('backups.verifyValid') : $t('backups.verifyInvalid', { error: verifyResult.error || '' })"
+          style="margin-bottom: 12px;"
+        />
+
+        <a-table
+          :data-source="detailTables"
+          :columns="previewTableColumns"
+          :row-key="(r: { name: string }) => r.name"
+          :pagination="false"
+          size="small"
+          :scroll="{ y: 320 }"
+        />
+      </template>
+    </a-drawer>
+
+    <!-- Prune Old Logs Modal -->
+    <a-modal
+      v-model:open="pruneModalOpen"
+      :title="$t('backups.pruneLogsTitle')"
+      :width="420"
+      @ok="submitPruneLogs"
+    >
+      <a-form
+        layout="vertical"
+        style="margin-top: 12px;"
+      >
+        <a-form-item :label="$t('backups.pruneLogsDays')">
+          <a-space
+            :size="8"
+            style="margin-bottom: 8px;"
+          >
+            <a-button
+              size="small"
+              @click="pruneDays = 7"
+            >
+              7d
+            </a-button>
+            <a-button
+              size="small"
+              @click="pruneDays = 30"
+            >
+              30d
+            </a-button>
+            <a-button
+              size="small"
+              @click="pruneDays = 90"
+            >
+              90d
+            </a-button>
+          </a-space>
+          <a-input-number
+            v-model:value="pruneDays"
+            :min="0"
+            :max="365"
+            style="width: 100%;"
+          />
+        </a-form-item>
+      </a-form>
+    </a-modal>
 
     <!-- Run Immediate Centralized Backup Modal -->
     <a-modal
@@ -557,10 +887,10 @@
                 >
                   <a-space :size="6">
                     <a-tag
-                      :color="tgt.role === 'primary' ? 'blue' : 'default'"
+                      :color="roleColor(tgt.role)"
                       class="tight-tag"
                     >
-                      {{ tgt.role === 'primary' ? $t('nodes.rolePrimary') : $t('nodes.roleSecondary') }}
+                      {{ roleLabel(tgt.role) }}
                     </a-tag>
                     <span>{{ tgt.name }}</span>
                     <a-tag
@@ -617,7 +947,21 @@
           <a-input v-model:value="planForm.name" />
         </a-form-item>
 
+        <a-form-item>
+          <a-switch v-model:checked="planForm.allTargets" />
+          <span style="margin-left: 8px;">{{ $t('backups.allTargetsDynamic') }}</span>
+        </a-form-item>
+
+        <a-alert
+          v-if="planForm.allTargets"
+          type="info"
+          show-icon
+          :message="$t('backups.allTargetsHint')"
+          style="margin-bottom: 12px;"
+        />
+
         <a-form-item
+          v-else
           :label="$t('backups.selectTargets')"
           required
         >
@@ -645,10 +989,10 @@
                 >
                   <a-space :size="6">
                     <a-tag
-                      :color="tgt.role === 'primary' ? 'blue' : 'default'"
+                      :color="roleColor(tgt.role)"
                       class="tight-tag"
                     >
-                      {{ tgt.role === 'primary' ? $t('nodes.rolePrimary') : $t('nodes.roleSecondary') }}
+                      {{ roleLabel(tgt.role) }}
                     </a-tag>
                     <span>{{ tgt.name }}</span>
                     <a-tag
@@ -686,9 +1030,11 @@
             :span="12"
           >
             <a-form-item :label="$t('backups.timeOfDay')">
-              <a-input
+              <a-time-picker
                 v-model:value="planForm.timeOfDay"
-                placeholder="03:00"
+                format="HH:mm"
+                value-format="HH:mm"
+                style="width: 100%;"
               />
             </a-form-item>
           </a-col>
@@ -726,9 +1072,11 @@
           </a-col>
           <a-col :span="planForm.scheduleType === 'weekly' ? 8 : 12">
             <a-form-item :label="$t('backups.timezone')">
-              <a-input
+              <a-auto-complete
                 v-model:value="planForm.timezone"
+                :options="timezoneOptions"
                 placeholder="Asia/Shanghai"
+                style="width: 100%;"
               />
             </a-form-item>
           </a-col>
@@ -777,10 +1125,10 @@
         >
           <a-descriptions-item :label="$t('backups.sourceServer')">
             <a-tag
-              :color="restoreArchive.targetRole === 'primary' ? 'blue' : 'default'"
+              :color="roleColor(restoreArchive.targetRole)"
               class="tight-tag"
             >
-              {{ restoreArchive.targetRole === 'primary' ? $t('nodes.rolePrimary') : $t('nodes.roleSecondary') }}
+              {{ roleLabel(restoreArchive.targetRole) }}
             </a-tag>
             {{ restoreArchive.targetName }}
           </a-descriptions-item>
@@ -810,7 +1158,7 @@
                 :value="tgt.targetKey"
                 :disabled="!tgt.online"
               >
-                [{{ tgt.role === 'primary' ? $t('nodes.rolePrimary') : $t('nodes.roleSecondary') }}] {{ tgt.name }}
+                [{{ roleLabel(tgt.role) }}] {{ tgt.name }}
                 <template v-if="tgt.targetKey === restoreArchive.targetKey">
                   ({{ $t('backups.originalServer') }})
                 </template>
@@ -899,6 +1247,7 @@
 <script lang="ts" setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { LockOutlined, UnlockOutlined } from '@ant-design/icons-vue'
 import { Modal } from 'ant-design-vue'
 import { push } from 'notivue'
 import useFleetBackupsStore from '@/store/modules/fleetBackups'
@@ -907,6 +1256,7 @@ import {
   type FleetBackupArchive,
   type FleetBackupLog,
   type FleetBackupPlan,
+  type FleetBackupVerifyResult,
   type FleetRestorePreviewResult,
   type FleetScheduleType,
 } from '@/types/fleetBackups'
@@ -923,14 +1273,36 @@ const archiveFilter = reactive({
   trigger: undefined as string | undefined,
   search: '',
 })
+const selectedArchiveIds = ref<number[]>([])
 
 const logFilter = reactive({
   page: 1,
   pageSize: 20,
   action: undefined as string | undefined,
   status: undefined as string | undefined,
+  trigger: undefined as string | undefined,
   targetKey: undefined as string | undefined,
 })
+
+const uploadModalOpen = ref(false)
+const uploadInputRef = ref<HTMLInputElement | null>(null)
+const uploadFile = ref<File | null>(null)
+const uploadForm = reactive({
+  targetKey: 'external',
+  remark: '',
+})
+
+const remarkModalOpen = ref(false)
+const remarkTargetId = ref<number | null>(null)
+const remarkDraft = ref('')
+
+const detailDrawerOpen = ref(false)
+const detailArchive = ref<FleetBackupArchive | null>(null)
+const verifyLoading = ref(false)
+const verifyResult = ref<FleetBackupVerifyResult | null>(null)
+
+const pruneModalOpen = ref(false)
+const pruneDays = ref(30)
 
 const runModalOpen = ref(false)
 const runForm = reactive({
@@ -944,6 +1316,7 @@ const editingPlanId = ref<number | null>(null)
 const savingPlan = ref(false)
 const planForm = reactive({
   name: '',
+  allTargets: false,
   targetKeys: [] as string[],
   scheduleType: 'daily' as FleetScheduleType,
   timeOfDay: '03:00',
@@ -955,6 +1328,17 @@ const planForm = reactive({
   includeHistory: false,
 })
 
+const timezoneOptions = [
+  'Asia/Shanghai',
+  'Asia/Hong_Kong',
+  'Asia/Tokyo',
+  'Asia/Singapore',
+  'UTC',
+  'America/Los_Angeles',
+  'America/New_York',
+  'Europe/London',
+].map((v) => ({ value: v }))
+
 const restoreModalOpen = ref(false)
 const restoreArchive = ref<FleetBackupArchive | null>(null)
 const restoreTargetKey = ref('')
@@ -964,7 +1348,34 @@ const confirmLoading = ref(false)
 const restoreConfirmedCheck = ref(false)
 
 const enabledPlansCount = computed(() => store.plans.filter((p) => p.enabled).length)
-const restorableTargets = computed(() => store.targets.filter((t) => t.backupSupported))
+const restorableTargets = computed(() => store.targets.filter((x) => x.backupSupported))
+
+const coverageHasIssue = computed(() => {
+  const c = store.coverage
+  if (!c) return false
+  return c.neverBackedUp > 0 || c.staleOver7Days > 0 || c.uncovered > 0
+})
+
+const coverageNeedsBackupKeys = computed(() => {
+  const c = store.coverage
+  if (!c) return []
+  return c.targets
+    .filter((x) => x.backupSupported && x.online && (x.neverBackedUp || x.staleOver7Days))
+    .map((x) => x.targetKey)
+})
+
+const coverageSummaryText = computed(() => {
+  const c = store.coverage
+  if (!c) return ''
+  const parts: string[] = []
+  const never = c.targets.filter((x) => x.backupSupported && x.neverBackedUp).map((x) => x.name)
+  const stale = c.targets.filter((x) => x.backupSupported && !x.neverBackedUp && x.staleOver7Days).map((x) => x.name)
+  const uncov = c.targets.filter((x) => x.backupSupported && !x.coveredByPlan).map((x) => x.name)
+  if (never.length > 0) parts.push(t('backups.coverageNeverItem', { names: never.join(', ') }))
+  if (stale.length > 0) parts.push(t('backups.coverageStaleItem', { names: stale.join(', ') }))
+  if (uncov.length > 0) parts.push(t('backups.coverageUncoveredItem', { names: uncov.join(', ') }))
+  return parts.join(' · ')
+})
 
 const recentOkCount = computed(() => {
   const cutoff = Math.floor(Date.now() / 1000) - 86400
@@ -989,20 +1400,31 @@ const logPagination = computed(() => ({
   showSizeChanger: true,
 }))
 
+const archiveRowSelection = computed(() => ({
+  selectedRowKeys: selectedArchiveIds.value,
+  onChange: (keys: (string | number)[]) => {
+    selectedArchiveIds.value = keys.map(Number)
+  },
+  getCheckboxProps: (record: FleetBackupArchive) => ({
+    disabled: record.locked,
+    title: record.locked ? t('backups.lockedNoDeleteHint') : '',
+  }),
+}))
+
 const archiveColumns = computed(() => [
-  { title: t('backups.colTarget'), key: 'target', width: 200 },
-  { title: t('backups.colTrigger'), key: 'trigger', width: 95 },
-  { title: t('backups.colSchema'), key: 'schema', width: 155 },
-  { title: t('backups.colSize'), key: 'size', width: 105 },
+  { title: t('backups.colTarget'), key: 'target', width: 220 },
+  { title: t('backups.colTrigger'), key: 'trigger', width: 90 },
+  { title: t('backups.colSchema'), key: 'schema', width: 150 },
+  { title: t('backups.colSize'), key: 'size', width: 100 },
   { title: 'SHA256', key: 'sha', width: 130 },
-  { title: t('backups.colTime'), key: 'createdAt', width: 170 },
-  { title: t('backups.remark'), key: 'remark', width: 140 },
-  { title: t('backups.colActions'), key: 'actions', width: 190, align: 'right' as const, fixed: 'right' as const },
+  { title: t('backups.colTime'), key: 'createdAt', width: 165 },
+  { title: t('backups.remark'), key: 'remark', width: 150 },
+  { title: t('backups.colActions'), key: 'actions', width: 280, align: 'right' as const, fixed: 'right' as const },
 ])
 
 const planColumns = computed(() => [
   { title: t('backups.planName'), key: 'name', width: 165 },
-  { title: t('backups.colTargets'), key: 'targets', width: 220 },
+  { title: t('backups.colTargets'), key: 'targets', width: 230 },
   { title: t('backups.colSchedule'), key: 'schedule', width: 155 },
   { title: t('backups.colNextRun'), key: 'nextRun', width: 165 },
   { title: t('backups.colLastRun'), key: 'lastRun', width: 165 },
@@ -1020,7 +1442,8 @@ const logColumns = computed(() => [
   { title: t('backups.colSize'), key: 'size', width: 100 },
   { title: t('backups.colDuration'), key: 'duration', width: 95 },
   { title: t('backups.colTime'), key: 'startedAt', width: 165 },
-  { title: t('backups.colDetail'), key: 'detail', width: 200 },
+  { title: t('backups.colDetail'), key: 'detail', width: 190 },
+  { title: t('backups.colActions'), key: 'actions', width: 90, align: 'right' as const, fixed: 'right' as const },
 ])
 
 const previewTableColumns = computed(() => [
@@ -1037,6 +1460,41 @@ const weekdayOptions = computed(() => [
   t('backups.weekFri'),
   t('backups.weekSat'),
 ])
+
+const detailTables = computed<{ name: string; rows: number }[]>(() => {
+  if (verifyResult.value?.tables?.length) return verifyResult.value.tables
+  if (!detailArchive.value?.tablesSummary) return []
+  try {
+    const parsed = JSON.parse(detailArchive.value.tablesSummary)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+})
+
+const roleLabel = (role: string): string => {
+  if (role === 'primary') return t('nodes.rolePrimary')
+  if (role === 'external') return t('backups.roleExternal')
+  return t('nodes.roleSecondary')
+}
+
+const roleColor = (role: string): string => {
+  if (role === 'primary') return 'blue'
+  if (role === 'external') return 'purple'
+  return 'default'
+}
+
+const triggerLabel = (tr: string): string => {
+  if (tr === 'scheduled') return t('backups.triggerScheduled')
+  if (tr === 'upload') return t('backups.triggerUpload')
+  return t('backups.triggerManual')
+}
+
+const triggerColor = (tr: string): string => {
+  if (tr === 'scheduled') return 'cyan'
+  if (tr === 'upload') return 'purple'
+  return 'geekblue'
+}
 
 const formatBytes = (bytes: number): string => {
   if (!bytes || bytes <= 0) return '0 B'
@@ -1100,12 +1558,14 @@ const reloadLogs = (page = logFilter.page) => {
     pageSize: logFilter.pageSize,
     action: logFilter.action,
     status: logFilter.status,
+    trigger: logFilter.trigger,
     targetKey: logFilter.targetKey,
   })
 }
 
 const reloadAll = () => {
   void store.fetchTargets()
+  void store.fetchCoverage()
   reloadArchives(archiveFilter.page)
   void store.fetchPlans()
   reloadLogs(logFilter.page)
@@ -1119,6 +1579,156 @@ const onArchiveTableChange = (pag: { current?: number; pageSize?: number }) => {
 const onLogTableChange = (pag: { current?: number; pageSize?: number }) => {
   logFilter.pageSize = pag.pageSize ?? 20
   reloadLogs(pag.current ?? 1)
+}
+
+const backfillMissing = async () => {
+  const keys = coverageNeedsBackupKeys.value
+  if (keys.length === 0) return
+  const msg = await store.runBackup({ targetKeys: keys, remark: 'coverage-backfill' })
+  if (msg.success && msg.obj) {
+    const okN = msg.obj.results.filter((r) => r.status === 'success').length
+    const failN = msg.obj.results.length - okN
+    push.success({ message: failN === 0 ? t('backups.runDoneAll', { ok: okN }) : t('backups.runDonePartial', { ok: okN, fail: failN }) })
+    reloadAll()
+  } else {
+    push.error({ message: msg.msg || t('failed') })
+  }
+}
+
+const openUploadModal = () => {
+  uploadFile.value = null
+  uploadForm.targetKey = 'external'
+  uploadForm.remark = ''
+  if (uploadInputRef.value) uploadInputRef.value.value = ''
+  uploadModalOpen.value = true
+}
+
+const onUploadFileChange = (ev: Event) => {
+  const input = ev.target as HTMLInputElement
+  uploadFile.value = input.files?.[0] ?? null
+}
+
+const submitUpload = async () => {
+  if (!uploadFile.value) {
+    push.warning({ message: t('backups.uploadFileRequired') })
+    return
+  }
+  const fd = new FormData()
+  fd.append('file', uploadFile.value)
+  fd.append('targetKey', uploadForm.targetKey)
+  fd.append('remark', uploadForm.remark.trim())
+  const msg = await store.uploadArchive(fd)
+  if (msg.success) {
+    push.success({ message: t('backups.uploadSuccess') })
+    uploadModalOpen.value = false
+    reloadAll()
+  } else {
+    push.error({ message: msg.msg || t('failed') })
+  }
+}
+
+const toggleLock = async (arc: FleetBackupArchive) => {
+  const msg = await store.updateArchive(arc.id, { locked: !arc.locked })
+  if (msg.success) {
+    push.success({ message: t('backups.saved') })
+    selectedArchiveIds.value = selectedArchiveIds.value.filter((id) => id !== arc.id)
+    reloadArchives()
+  } else {
+    push.error({ message: msg.msg || t('failed') })
+  }
+}
+
+const openRemarkModal = (arc: FleetBackupArchive) => {
+  remarkTargetId.value = arc.id
+  remarkDraft.value = arc.remark || ''
+  remarkModalOpen.value = true
+}
+
+const submitRemark = async () => {
+  if (!remarkTargetId.value) return
+  const msg = await store.updateArchive(remarkTargetId.value, { remark: remarkDraft.value.trim() })
+  if (msg.success) {
+    push.success({ message: t('backups.saved') })
+    remarkModalOpen.value = false
+    reloadArchives()
+  } else {
+    push.error({ message: msg.msg || t('failed') })
+  }
+}
+
+const confirmBatchDelete = () => {
+  const ids = [...selectedArchiveIds.value]
+  if (ids.length === 0) return
+  Modal.confirm({
+    title: t('backups.batchDeleteTitle', { count: ids.length }),
+    content: t('backups.batchDeleteDesc'),
+    okType: 'danger',
+    onOk: async () => {
+      const msg = await store.batchDeleteArchives(ids)
+      if (msg.success && msg.obj) {
+        push.success({
+          message: t('backups.batchDeleteResult', {
+            deleted: msg.obj.deletedIds.length,
+            locked: msg.obj.skippedLockedIds.length,
+          }),
+        })
+        selectedArchiveIds.value = []
+        reloadAll()
+      } else {
+        push.error({ message: msg.msg || t('failed') })
+      }
+    },
+  })
+}
+
+const openDetailDrawer = (arc: FleetBackupArchive) => {
+  detailArchive.value = arc
+  verifyResult.value = null
+  detailDrawerOpen.value = true
+}
+
+const runVerify = async () => {
+  if (!detailArchive.value) return
+  verifyLoading.value = true
+  try {
+    const msg = await store.verifyArchive(detailArchive.value.id)
+    if (msg.success && msg.obj) {
+      verifyResult.value = msg.obj
+    } else {
+      push.error({ message: msg.msg || t('failed') })
+    }
+  } finally {
+    verifyLoading.value = false
+  }
+}
+
+const canRetryLog = (log: FleetBackupLog): boolean => {
+  if (log.action !== 'backup' || log.status !== 'failed') return false
+  if (log.trigger === 'upload') return false
+  const tgt = store.targets.find((x) => x.targetKey === log.targetKey)
+  return Boolean(tgt && tgt.backupSupported && tgt.online)
+}
+
+const retryFailedLog = async (log: FleetBackupLog) => {
+  const msg = await store.runBackup({ targetKeys: [log.targetKey], remark: `retry:${log.runId}` })
+  if (msg.success && msg.obj) {
+    const okN = msg.obj.results.filter((r) => r.status === 'success').length
+    push.success({ message: okN > 0 ? t('backups.runDoneAll', { ok: okN }) : t('failed') })
+    reloadAll()
+  } else {
+    push.error({ message: msg.msg || t('failed') })
+  }
+}
+
+const submitPruneLogs = async () => {
+  const msg = await store.pruneLogs(pruneDays.value)
+  if (msg.success && msg.obj) {
+    push.success({ message: t('backups.pruneLogsDone', { count: msg.obj.deletedCount }) })
+    pruneModalOpen.value = false
+    reloadLogs(1)
+  } else {
+    push.error({ message: msg.msg || t('failed') })
+  }
 }
 
 const openRunModal = () => {
@@ -1174,7 +1784,7 @@ const confirmDeleteArchive = (arc: FleetBackupArchive) => {
       const msg = await store.deleteArchive(arc.id)
       if (msg.success) {
         push.success({ message: t('backups.deleted') })
-        reloadArchives()
+        reloadAll()
       } else {
         push.error({ message: msg.msg || t('failed') })
       }
@@ -1185,6 +1795,7 @@ const confirmDeleteArchive = (arc: FleetBackupArchive) => {
 const openCreatePlanModal = (preselected?: string[]) => {
   editingPlanId.value = null
   planForm.name = ''
+  planForm.allTargets = !preselected || preselected.length === 0
   planForm.targetKeys = preselected && preselected.length > 0
     ? [...preselected]
     : store.targets.filter((x) => x.backupSupported).map((x) => x.targetKey)
@@ -1202,7 +1813,9 @@ const openCreatePlanModal = (preselected?: string[]) => {
 const openEditPlanModal = (p: FleetBackupPlan) => {
   editingPlanId.value = p.id
   planForm.name = p.name
-  planForm.targetKeys = parsePlanTargetKeys(p.targetsJson)
+  const isAll = Boolean(p.allTargets) || parsePlanTargetKeys(p.targetsJson).includes('*')
+  planForm.allTargets = isAll
+  planForm.targetKeys = isAll ? [] : parsePlanTargetKeys(p.targetsJson)
   planForm.scheduleType = p.scheduleType
   planForm.timeOfDay = p.timeOfDay || '03:00'
   planForm.weekday = p.weekday ?? 0
@@ -1219,7 +1832,7 @@ const submitPlan = async () => {
     push.warning({ message: t('backups.planNameRequired') })
     return
   }
-  if (planForm.targetKeys.length === 0) {
+  if (!planForm.allTargets && planForm.targetKeys.length === 0) {
     push.warning({ message: t('backups.selectAtLeastOne') })
     return
   }
@@ -1227,7 +1840,8 @@ const submitPlan = async () => {
   try {
     const payload = {
       name: planForm.name.trim(),
-      targetKeys: [...planForm.targetKeys],
+      allTargets: planForm.allTargets,
+      targetKeys: planForm.allTargets ? ['*'] : [...planForm.targetKeys],
       scheduleType: planForm.scheduleType,
       timeOfDay: planForm.timeOfDay,
       weekday: planForm.weekday,
@@ -1243,6 +1857,7 @@ const submitPlan = async () => {
     if (msg.success) {
       push.success({ message: t('backups.saved') })
       planModalOpen.value = false
+      void store.fetchCoverage()
     } else {
       push.error({ message: msg.msg || t('failed') })
     }
@@ -1253,7 +1868,9 @@ const submitPlan = async () => {
 
 const togglePlan = async (p: FleetBackupPlan, enabled: boolean) => {
   const msg = await store.updatePlan(p.id, { enabled })
-  if (!msg.success) {
+  if (msg.success) {
+    void store.fetchCoverage()
+  } else {
     push.error({ message: msg.msg || t('failed') })
   }
 }
@@ -1279,6 +1896,7 @@ const confirmDeletePlan = (p: FleetBackupPlan) => {
       const msg = await store.deletePlan(p.id)
       if (msg.success) {
         push.success({ message: t('backups.deleted') })
+        void store.fetchCoverage()
       } else {
         push.error({ message: msg.msg || t('failed') })
       }
@@ -1288,7 +1906,8 @@ const confirmDeletePlan = (p: FleetBackupPlan) => {
 
 const openRestoreModal = (arc: FleetBackupArchive) => {
   restoreArchive.value = arc
-  restoreTargetKey.value = arc.targetKey
+  const hasOriginal = restorableTargets.value.some((x) => x.targetKey === arc.targetKey)
+  restoreTargetKey.value = hasOriginal ? arc.targetKey : (restorableTargets.value[0]?.targetKey || 'local')
   restorePreviewData.value = null
   restoreConfirmedCheck.value = false
   restoreModalOpen.value = true
@@ -1343,6 +1962,7 @@ const copyText = async (text: string) => {
 
 onMounted(async () => {
   await store.fetchTargets()
+  void store.fetchCoverage()
   reloadArchives(1)
   void store.fetchPlans()
   reloadLogs(1)
@@ -1372,7 +1992,6 @@ onMounted(async () => {
   line-height: 20px;
 }
 
-/* Top 4 equal-height KPI cards */
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1431,6 +2050,14 @@ onMounted(async () => {
   color: #ff4d4f;
 }
 
+.coverage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 .toolbar {
   display: flex;
   align-items: center;
@@ -1439,7 +2066,8 @@ onMounted(async () => {
   flex-wrap: wrap;
 }
 
-.toolbar-left {
+.toolbar-left,
+.toolbar-right {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1447,7 +2075,7 @@ onMounted(async () => {
 }
 
 .toolbar-search {
-  width: 220px;
+  width: 210px;
 }
 
 .toolbar-select {
@@ -1455,7 +2083,7 @@ onMounted(async () => {
 }
 
 .toolbar-select-sm {
-  width: 130px;
+  width: 125px;
 }
 
 .toolbar-btn {
@@ -1471,7 +2099,7 @@ onMounted(async () => {
 .target-cell {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
@@ -1480,6 +2108,19 @@ onMounted(async () => {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.remark-cell {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.remark-text {
+  max-width: 105px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .actions-cell {
@@ -1502,11 +2143,17 @@ onMounted(async () => {
 
 .detail-ellipsis {
   display: inline-block;
-  max-width: 190px;
+  max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12px;
+}
+
+.verify-bar {
+  margin: 12px 0;
+  display: flex;
+  justify-content: flex-end;
 }
 
 .target-check-list {

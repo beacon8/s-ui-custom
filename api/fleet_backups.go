@@ -33,6 +33,14 @@ func registerFleetBackupRoutes(g *gin.RouterGroup, apiSvc *ApiService) {
 			}
 			jsonObj(c, targets, nil)
 		})
+		fb.GET("/coverage", func(c *gin.Context) {
+			cov, err := svc.GetCoverage()
+			if err != nil {
+				jsonMsg(c, "fleetBackups", err)
+				return
+			}
+			jsonObj(c, cov, nil)
+		})
 		fb.GET("/archives", func(c *gin.Context) {
 			page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 			pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "20"))
@@ -90,6 +98,100 @@ func registerFleetBackupRoutes(g *gin.RouterGroup, apiSvc *ApiService) {
 			c.Header("Content-Disposition", "attachment; filename="+downloadName)
 			c.File(absPath)
 		})
+		fb.POST("/archives/upload", func(c *gin.Context) {
+			identity, ok := requireDatabaseAdmin(c)
+			if !ok {
+				return
+			}
+			// Guard against unbounded upload sizes (512 MiB cap).
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 512<<20)
+			file, _, err := c.Request.FormFile("file")
+			if err != nil {
+				c.JSON(http.StatusBadRequest, Msg{Success: false, Msg: "missing backup file field 'file'"})
+				return
+			}
+			defer file.Close()
+			tmp, err := os.CreateTemp("", "s-ui-fleet-upload-*.suibak")
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, Msg{Success: false, Msg: err.Error()})
+				return
+			}
+			tmpPath := tmp.Name()
+			defer os.Remove(tmpPath)
+			if _, err := io.Copy(tmp, file); err != nil {
+				_ = tmp.Close()
+				c.JSON(http.StatusBadRequest, Msg{Success: false, Msg: err.Error()})
+				return
+			}
+			if err := tmp.Close(); err != nil {
+				c.JSON(http.StatusInternalServerError, Msg{Success: false, Msg: err.Error()})
+				return
+			}
+			archive, err := svc.ImportUploadedArchive(tmpPath, c.PostForm("targetKey"), c.PostForm("remark"), identity.Username)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, Msg{Success: false, Msg: err.Error()})
+				return
+			}
+			jsonMsgObj(c, "save", archive, nil)
+		})
+		fb.POST("/archives/batchDelete", func(c *gin.Context) {
+			if _, ok := requireDatabaseAdmin(c); !ok {
+				return
+			}
+			var body struct {
+				IDs []uint `json:"ids"`
+			}
+			if err := c.ShouldBindJSON(&body); err != nil {
+				c.JSON(http.StatusBadRequest, Msg{Success: false, Msg: "invalid request body"})
+				return
+			}
+			res, err := svc.BatchDeleteArchives(body.IDs)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, Msg{Success: false, Msg: err.Error()})
+				return
+			}
+			jsonObj(c, res, nil)
+		})
+		fb.POST("/archives/:id/verify", func(c *gin.Context) {
+			if _, ok := requireDatabaseAdmin(c); !ok {
+				return
+			}
+			id, err := parseUintIDParam(c, "id")
+			if err != nil {
+				c.JSON(http.StatusBadRequest, Msg{Success: false, Msg: err.Error()})
+				return
+			}
+			res, err := svc.VerifyArchive(id)
+			if err != nil {
+				handleFleetDBErr(c, err)
+				return
+			}
+			jsonObj(c, res, nil)
+		})
+		fb.PATCH("/archives/:id", func(c *gin.Context) {
+			if _, ok := requireDatabaseAdmin(c); !ok {
+				return
+			}
+			id, err := parseUintIDParam(c, "id")
+			if err != nil {
+				c.JSON(http.StatusBadRequest, Msg{Success: false, Msg: err.Error()})
+				return
+			}
+			var body struct {
+				Locked *bool   `json:"locked"`
+				Remark *string `json:"remark"`
+			}
+			if err := c.ShouldBindJSON(&body); err != nil {
+				c.JSON(http.StatusBadRequest, Msg{Success: false, Msg: "invalid request body"})
+				return
+			}
+			row, err := svc.UpdateArchive(id, body.Locked, body.Remark)
+			if err != nil {
+				handleFleetDBErr(c, err)
+				return
+			}
+			jsonMsgObj(c, "save", row, nil)
+		})
 		fb.DELETE("/archives/:id", func(c *gin.Context) {
 			if _, ok := requireDatabaseAdmin(c); !ok {
 				return
@@ -100,6 +202,14 @@ func registerFleetBackupRoutes(g *gin.RouterGroup, apiSvc *ApiService) {
 				return
 			}
 			if err := svc.DeleteArchive(id); err != nil {
+				if errors.Is(err, service.ErrArchiveLocked) {
+					c.JSON(http.StatusConflict, Msg{
+						Success: false,
+						Msg:     err.Error(),
+						Obj:     gin.H{"code": "ARCHIVE_LOCKED"},
+					})
+					return
+				}
 				handleFleetDBErr(c, err)
 				return
 			}
@@ -239,12 +349,30 @@ func registerFleetBackupRoutes(g *gin.RouterGroup, apiSvc *ApiService) {
 		fb.GET("/logs", func(c *gin.Context) {
 			page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 			pageSize, _ := strconv.Atoi(c.DefaultQuery("pageSize", "20"))
-			resp, err := svc.ListLogs(page, pageSize, c.Query("action"), c.Query("status"), c.Query("targetKey"), c.Query("trigger"))
+			resp, err := svc.ListLogs(page, pageSize, c.Query("action"), c.Query("status"), c.Query("targetKey"), c.Query("trigger"), c.Query("runId"))
 			if err != nil {
 				jsonMsg(c, "fleetBackups", err)
 				return
 			}
 			jsonObj(c, resp, nil)
+		})
+		fb.POST("/logs/prune", func(c *gin.Context) {
+			if _, ok := requireDatabaseAdmin(c); !ok {
+				return
+			}
+			var body struct {
+				OlderThanDays int `json:"olderThanDays"`
+			}
+			if err := c.ShouldBindJSON(&body); err != nil {
+				c.JSON(http.StatusBadRequest, Msg{Success: false, Msg: "invalid request body"})
+				return
+			}
+			deleted, err := svc.PruneLogs(body.OlderThanDays)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, Msg{Success: false, Msg: err.Error()})
+				return
+			}
+			jsonObj(c, gin.H{"deletedCount": deleted}, nil)
 		})
 	}
 }

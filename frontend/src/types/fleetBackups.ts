@@ -1,6 +1,6 @@
 import type { NodeCapability, NodeRole } from './nodes'
 
-export type FleetTrigger = 'manual' | 'scheduled'
+export type FleetTrigger = 'manual' | 'scheduled' | 'upload'
 export type FleetAction = 'backup' | 'restore'
 export type FleetStatus = 'running' | 'success' | 'partial' | 'failed' | 'skipped'
 export type FleetScheduleType = 'daily' | 'weekly' | 'interval'
@@ -18,6 +18,33 @@ export interface FleetBackupTarget {
   enabled: boolean
   backupSupported: boolean
   disabledReason?: string
+  lastSuccessAt?: number
+  neverBackedUp?: boolean
+  staleOver7Days?: boolean
+  coveredByPlan?: boolean
+}
+
+export interface FleetBackupCoverage {
+  totalSupported: number
+  neverBackedUp: number
+  staleOver7Days: number
+  uncovered: number
+  targets: FleetBackupTarget[]
+}
+
+export interface FleetBackupVerifyResult {
+  valid: boolean
+  checkedAt: number
+  sizeBytes: number
+  payloadSha256: string
+  tables: { name: string; rows: number }[]
+  error?: string
+}
+
+export interface FleetBackupBatchDeleteResult {
+  deletedIds: number[]
+  skippedLockedIds: number[]
+  notFoundIds: number[]
 }
 
 export interface FleetBackupArchive {
@@ -38,6 +65,7 @@ export interface FleetBackupArchive {
   includeHistory: boolean
   tablesSummary: string
   remark: string
+  locked: boolean
   createdAt: number
 }
 
@@ -55,6 +83,7 @@ export interface FleetBackupPlan {
   id: number
   name: string
   enabled: boolean
+  allTargets?: boolean
   targetsJson: string
   scheduleType: FleetScheduleType
   timeOfDay: string
@@ -157,6 +186,7 @@ export interface FleetRestoreConfirmResult {
 export interface FleetBackupPlanInput {
   name?: string
   enabled?: boolean
+  allTargets?: boolean
   targetKeys?: string[]
   scheduleType?: FleetScheduleType
   timeOfDay?: string

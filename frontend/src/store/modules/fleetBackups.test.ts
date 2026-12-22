@@ -32,4 +32,8 @@ describe('fleet backup store and route protection', () => {
     expect(store.openPlanModalOnEnter).toBe(false)
     expect(store.preselectedTargets).toEqual([])
   })
+
+  it('recognizes dynamic allTargets wildcard plans', () => {
+    expect(parsePlanTargetKeys('["*"]')).toEqual(['*'])
+  })
 })

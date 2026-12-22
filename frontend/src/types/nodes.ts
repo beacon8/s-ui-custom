@@ -1,4 +1,4 @@
-export type NodeRole = 'primary' | 'secondary'
+export type NodeRole = 'primary' | 'secondary' | 'external'
 export type NodeConnectMode = 'agent' | 'pull'
 export type NodeCapability = 'panel' | 'monitor' | 'relay'
 

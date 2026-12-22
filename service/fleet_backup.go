@@ -33,9 +33,13 @@ const (
 	fleetBackupsDirName       = "fleet-backups"
 	fleetMaxConcurrentWorkers = 3
 	fleetPreviewTokenTTL      = 15 * time.Minute
+	fleetStaleThresholdSec    = 7 * 24 * 3600
 )
 
-var safeTargetDirRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var (
+	ErrArchiveLocked = errors.New("archive is locked; unlock before deleting")
+	safeTargetDirRe  = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+)
 
 // FleetBackupTarget represents a primary or secondary server available for backup/restore.
 type FleetBackupTarget struct {
@@ -51,6 +55,42 @@ type FleetBackupTarget struct {
 	Enabled         bool   `json:"enabled"`         // primary is always enabled
 	BackupSupported bool   `json:"backupSupported"` // monitor-only is false
 	DisabledReason  string `json:"disabledReason,omitempty"`
+	LastSuccessAt   int64  `json:"lastSuccessAt"`
+	NeverBackedUp   bool   `json:"neverBackedUp"`
+	StaleOver7Days  bool   `json:"staleOver7Days"`
+	CoveredByPlan   bool   `json:"coveredByPlan"`
+}
+
+// FleetBackupCoverage summarizes backup health across all backup-capable servers.
+type FleetBackupCoverage struct {
+	TotalSupported int                 `json:"totalSupported"`
+	NeverBackedUp  int                 `json:"neverBackedUp"`
+	StaleOver7Days int                 `json:"staleOver7Days"`
+	Uncovered      int                 `json:"uncovered"`
+	Targets        []FleetBackupTarget `json:"targets"`
+}
+
+// FleetBackupVerifyResult reports disk integrity check outcome for an archive.
+type FleetBackupVerifyResult struct {
+	Valid         bool                       `json:"valid"`
+	CheckedAt     int64                      `json:"checkedAt"`
+	SizeBytes     int64                      `json:"sizeBytes"`
+	PayloadSha256 string                     `json:"payloadSha256"`
+	Tables        []database.BackupTableInfo `json:"tables"`
+	Error         string                     `json:"error,omitempty"`
+}
+
+// FleetBackupBatchDeleteResult reports per-archive results of batch deletion.
+type FleetBackupBatchDeleteResult struct {
+	DeletedIds       []uint `json:"deletedIds"`
+	SkippedLockedIds []uint `json:"skippedLockedIds"`
+	NotFoundIds      []uint `json:"notFoundIds"`
+}
+
+// FleetBackupPlanView augments FleetBackupPlan with explicit allTargets flag.
+type FleetBackupPlanView struct {
+	model.FleetBackupPlan
+	AllTargets bool `json:"allTargets"`
 }
 
 // FleetBackupRunRequest triggers an immediate backup of one or more targets.
@@ -103,6 +143,7 @@ type FleetBackupLogListResponse struct {
 type FleetBackupPlanInput struct {
 	Name           *string  `json:"name"`
 	Enabled        *bool    `json:"enabled"`
+	AllTargets     *bool    `json:"allTargets"`
 	TargetKeys     []string `json:"targetKeys"`
 	ScheduleType   *string  `json:"scheduleType"` // daily | weekly | interval
 	TimeOfDay      *string  `json:"timeOfDay"`    // HH:MM
@@ -217,6 +258,8 @@ func safeTargetDirName(targetKey string) (string, error) {
 	switch {
 	case targetKey == model.FleetTargetLocal:
 		dir = "local"
+	case targetKey == model.FleetTargetExternal:
+		dir = "external"
 	case strings.HasPrefix(targetKey, "node_"):
 		dir = targetKey
 	case strings.HasPrefix(targetKey, "node:"):
@@ -342,7 +385,80 @@ func (s *FleetBackupService) ListTargets() ([]FleetBackupTarget, error) {
 			DisabledReason:  reason,
 		})
 	}
+	s.populateTargetHealth(db, targets)
 	return targets, nil
+}
+
+func (s *FleetBackupService) populateTargetHealth(db *gorm.DB, targets []FleetBackupTarget) {
+	if db == nil || len(targets) == 0 {
+		return
+	}
+	// Latest successful backup archive timestamp per target_key (excluding upload-only external).
+	var lastRows []struct {
+		TargetKey string
+		LastAt    int64
+	}
+	_ = db.Model(&model.FleetBackup{}).
+		Select("target_key, MAX(created_at) AS last_at").
+		Where("trigger IN ?", []string{model.FleetTriggerManual, model.FleetTriggerScheduled}).
+		Group("target_key").
+		Scan(&lastRows).Error
+	lastMap := make(map[string]int64, len(lastRows))
+	for _, r := range lastRows {
+		lastMap[r.TargetKey] = r.LastAt
+	}
+
+	// Coverage by enabled plans (including dynamic allTargets ["*"]).
+	var plans []model.FleetBackupPlan
+	_ = db.Where("enabled = ?", true).Find(&plans).Error
+	coveredAll := false
+	coveredKeys := map[string]bool{}
+	for _, p := range plans {
+		keys := ParsePlanTargets(p.TargetsJson)
+		for _, k := range keys {
+			if k == model.FleetTargetAll {
+				coveredAll = true
+			} else {
+				coveredKeys[k] = true
+			}
+		}
+	}
+
+	cutoff := time.Now().Unix() - fleetStaleThresholdSec
+	for i := range targets {
+		if !targets[i].BackupSupported {
+			continue
+		}
+		lastAt := lastMap[targets[i].TargetKey]
+		targets[i].LastSuccessAt = lastAt
+		targets[i].NeverBackedUp = lastAt == 0
+		targets[i].StaleOver7Days = lastAt > 0 && lastAt < cutoff
+		targets[i].CoveredByPlan = coveredAll || coveredKeys[targets[i].TargetKey]
+	}
+}
+
+// GetCoverage summarizes backup health across all backup-capable targets.
+func (s *FleetBackupService) GetCoverage() (*FleetBackupCoverage, error) {
+	targets, err := s.ListTargets()
+	if err != nil {
+		return nil, err
+	}
+	out := &FleetBackupCoverage{Targets: targets}
+	for _, t := range targets {
+		if !t.BackupSupported {
+			continue
+		}
+		out.TotalSupported++
+		if t.NeverBackedUp {
+			out.NeverBackedUp++
+		} else if t.StaleOver7Days {
+			out.StaleOver7Days++
+		}
+		if !t.CoveredByPlan {
+			out.Uncovered++
+		}
+	}
+	return out, nil
 }
 
 // RunBackup executes a centralized backup across one or more target keys.
@@ -600,7 +716,7 @@ func (s *FleetBackupService) pruneScheduledArchives(targetKey string, keep int) 
 		return
 	}
 	var rows []model.FleetBackup
-	if err := db.Where("target_key = ? AND trigger = ?", targetKey, model.FleetTriggerScheduled).
+	if err := db.Where("target_key = ? AND trigger = ? AND locked = ?", targetKey, model.FleetTriggerScheduled, false).
 		Order("created_at DESC, id DESC").Find(&rows).Error; err != nil {
 		return
 	}
@@ -773,13 +889,265 @@ func (s *FleetBackupService) DeleteArchive(id uint) error {
 	if err != nil {
 		return err
 	}
+	if row.Locked {
+		return ErrArchiveLocked
+	}
 	if path, pErr := s.ResolveArchivePath(row); pErr == nil {
 		_ = os.Remove(path)
 	}
 	return s.db().Delete(&model.FleetBackup{}, id).Error
 }
 
-func (s *FleetBackupService) ListLogs(page, pageSize int, action, status, targetKey, trigger string) (*FleetBackupLogListResponse, error) {
+// UpdateArchive updates lock state and/or remark on an existing archive.
+func (s *FleetBackupService) UpdateArchive(id uint, locked *bool, remark *string) (*model.FleetBackup, error) {
+	db := s.db()
+	if db == nil {
+		return nil, errors.New("database is not open")
+	}
+	var row model.FleetBackup
+	if err := db.First(&row, id).Error; err != nil {
+		return nil, err
+	}
+	updates := map[string]any{}
+	if locked != nil {
+		updates["locked"] = *locked
+		row.Locked = *locked
+	}
+	if remark != nil {
+		r := truncateString(strings.TrimSpace(*remark), 500)
+		updates["remark"] = r
+		row.Remark = r
+	}
+	if len(updates) > 0 {
+		if err := db.Model(&model.FleetBackup{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+			return nil, err
+		}
+	}
+	return &row, nil
+}
+
+// BatchDeleteArchives deletes unlocked archives and skips locked or missing ones.
+func (s *FleetBackupService) BatchDeleteArchives(ids []uint) (*FleetBackupBatchDeleteResult, error) {
+	db := s.db()
+	if db == nil {
+		return nil, errors.New("database is not open")
+	}
+	res := &FleetBackupBatchDeleteResult{
+		DeletedIds:       []uint{},
+		SkippedLockedIds: []uint{},
+		NotFoundIds:      []uint{},
+	}
+	seen := map[uint]bool{}
+	for _, id := range ids {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		var row model.FleetBackup
+		if err := db.First(&row, id).Error; err != nil {
+			res.NotFoundIds = append(res.NotFoundIds, id)
+			continue
+		}
+		if row.Locked {
+			res.SkippedLockedIds = append(res.SkippedLockedIds, id)
+			continue
+		}
+		if path, pErr := s.ResolveArchivePath(&row); pErr == nil {
+			_ = os.Remove(path)
+		}
+		if err := db.Delete(&model.FleetBackup{}, id).Error; err == nil {
+			res.DeletedIds = append(res.DeletedIds, id)
+		}
+	}
+	return res, nil
+}
+
+// VerifyArchive validates file existence, byte size, .suibak structure, and SHA256.
+func (s *FleetBackupService) VerifyArchive(id uint) (*FleetBackupVerifyResult, error) {
+	row, err := s.GetArchive(id)
+	if err != nil {
+		return nil, err
+	}
+	checkedAt := time.Now().Unix()
+	absPath, err := s.ResolveArchivePath(row)
+	if err != nil {
+		return &FleetBackupVerifyResult{Valid: false, CheckedAt: checkedAt, Error: err.Error()}, nil
+	}
+	stat, err := os.Stat(absPath)
+	if err != nil {
+		return &FleetBackupVerifyResult{Valid: false, CheckedAt: checkedAt, Error: "backup file missing on disk: " + err.Error()}, nil
+	}
+	if row.SizeBytes > 0 && stat.Size() != row.SizeBytes {
+		return &FleetBackupVerifyResult{
+			Valid:     false,
+			CheckedAt: checkedAt,
+			SizeBytes: stat.Size(),
+			Error:     fmt.Sprintf("file size mismatch: disk=%d expected=%d", stat.Size(), row.SizeBytes),
+		}, nil
+	}
+	manifest, err := database.InspectBackup(absPath)
+	if err != nil {
+		return &FleetBackupVerifyResult{
+			Valid:     false,
+			CheckedAt: checkedAt,
+			SizeBytes: stat.Size(),
+			Error:     "invalid archive: " + err.Error(),
+		}, nil
+	}
+	if row.PayloadSha256 != "" && manifest.PayloadSHA256 != row.PayloadSha256 {
+		return &FleetBackupVerifyResult{
+			Valid:         false,
+			CheckedAt:     checkedAt,
+			SizeBytes:     stat.Size(),
+			PayloadSha256: manifest.PayloadSHA256,
+			Error:         "payload SHA256 mismatch (file may be tampered or corrupted)",
+		}, nil
+	}
+	return &FleetBackupVerifyResult{
+		Valid:         true,
+		CheckedAt:     checkedAt,
+		SizeBytes:     stat.Size(),
+		PayloadSha256: manifest.PayloadSHA256,
+		Tables:        manifest.Tables,
+	}, nil
+}
+
+// ImportUploadedArchive validates an uploaded temp .suibak file, stores it
+// atomically under the controlled fleet-backups directory, and records metadata + log.
+func (s *FleetBackupService) ImportUploadedArchive(tmpPath, targetKey, remark, actor string) (*model.FleetBackup, error) {
+	started := time.Now()
+	db := s.db()
+	if db == nil {
+		return nil, errors.New("database is not open")
+	}
+	tk := strings.TrimSpace(targetKey)
+	var (
+		role   string
+		name   string
+		nodeID uint
+	)
+	if tk == "" || tk == model.FleetTargetExternal {
+		tk = model.FleetTargetExternal
+		role = model.NodeRoleExternal
+		name = "外部导入"
+	} else if tk == model.FleetTargetLocal {
+		role = model.NodeRolePrimary
+		host, _ := os.Hostname()
+		if strings.TrimSpace(host) != "" {
+			name = host
+		} else {
+			name = "Primary Hub"
+		}
+	} else {
+		isLocal, nid, err := parseNodeTargetID(tk)
+		if err != nil {
+			return nil, err
+		}
+		if isLocal {
+			role = model.NodeRolePrimary
+			name = "Primary Hub"
+		} else {
+			var node model.ManagedNode
+			if err := db.First(&node, nid).Error; err != nil {
+				return nil, fmt.Errorf("target node not found: %w", err)
+			}
+			role = model.NodeRoleSecondary
+			name = node.Name
+			nodeID = node.Id
+		}
+	}
+
+	logRow := model.FleetBackupLog{
+		RunId:      "upl_" + strconv.FormatInt(started.Unix(), 10) + "_" + fleetRandHex(4),
+		Action:     model.FleetActionBackup,
+		Trigger:    model.FleetTriggerUpload,
+		TargetKey:  tk,
+		TargetRole: role,
+		TargetName: name,
+		NodeId:     nodeID,
+		Status:     model.FleetStatusRunning,
+		Actor:      actor,
+		StartedAt:  started.Unix(),
+	}
+
+	manifest, inspectErr := database.InspectBackup(tmpPath)
+	if inspectErr != nil {
+		s.finishLog(logRow, started, model.FleetStatusFailed, 0, 0, "uploaded backup verification failed", inspectErr.Error())
+		return nil, fmt.Errorf("invalid .suibak file: %w", inspectErr)
+	}
+	dirName, absDir, err := s.ensureTargetDir(tk)
+	if err != nil {
+		s.finishLog(logRow, started, model.FleetStatusFailed, 0, 0, "storage error", err.Error())
+		return nil, err
+	}
+	baseName := fmt.Sprintf("upload-%d-%s.suibak", started.Unix(), fleetRandHex(4))
+	finalAbs := filepath.Join(absDir, baseName)
+	relName := filepath.ToSlash(filepath.Join(dirName, baseName))
+
+	// Copy then remove (works across tmpfs and DB volume filesystems).
+	src, err := os.Open(tmpPath)
+	if err != nil {
+		s.finishLog(logRow, started, model.FleetStatusFailed, 0, 0, "open temp upload failed", err.Error())
+		return nil, err
+	}
+	dst, err := os.OpenFile(finalAbs, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		_ = src.Close()
+		s.finishLog(logRow, started, model.FleetStatusFailed, 0, 0, "create archive file failed", err.Error())
+		return nil, err
+	}
+	size, copyErr := io.Copy(dst, src)
+	_ = src.Close()
+	closeErr := dst.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(finalAbs)
+		errOut := copyErr
+		if errOut == nil {
+			errOut = closeErr
+		}
+		s.finishLog(logRow, started, model.FleetStatusFailed, 0, 0, "write archive failed", errOut.Error())
+		return nil, errOut
+	}
+
+	tablesJSON, _ := json.Marshal(manifest.Tables)
+	archive := model.FleetBackup{
+		BackupUid:      "arc_" + fleetRandHex(8),
+		TargetKey:      tk,
+		TargetRole:     role,
+		TargetName:     name,
+		NodeId:         nodeID,
+		PlanId:         0,
+		Trigger:        model.FleetTriggerUpload,
+		FileName:       relName,
+		SizeBytes:      size,
+		PayloadSha256:  manifest.PayloadSHA256,
+		DbType:         manifest.DBType,
+		SchemaVersion:  manifest.SchemaVersion,
+		SchemaLayout:   manifest.SchemaLayout,
+		IncludeHistory: !sliceContains(manifest.Excluded, "stats"),
+		TablesSummary:  string(tablesJSON),
+		Remark:         truncateString(strings.TrimSpace(remark), 500),
+		CreatedAt:      started.Unix(),
+	}
+	if err := db.Create(&archive).Error; err != nil {
+		_ = os.Remove(finalAbs)
+		s.finishLog(logRow, started, model.FleetStatusFailed, 0, 0, "save archive metadata failed", err.Error())
+		return nil, err
+	}
+	s.finishLog(logRow, started, model.FleetStatusSuccess, archive.Id, archive.SizeBytes, "uploaded backup imported", "")
+	return &archive, nil
+}
+
+func sliceContains(arr []string, target string) bool {
+	for _, s := range arr {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *FleetBackupService) ListLogs(page, pageSize int, action, status, targetKey, trigger, runId string) (*FleetBackupLogListResponse, error) {
 	db := s.db()
 	if db == nil {
 		return nil, errors.New("database is not open")
@@ -803,6 +1171,9 @@ func (s *FleetBackupService) ListLogs(page, pageSize int, action, status, target
 	if tr := strings.TrimSpace(trigger); tr != "" {
 		q = q.Where("trigger = ?", tr)
 	}
+	if rid := strings.TrimSpace(runId); rid != "" {
+		q = q.Where("run_id = ?", rid)
+	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, err
@@ -817,6 +1188,23 @@ func (s *FleetBackupService) ListLogs(page, pageSize int, action, status, target
 		Page:     page,
 		PageSize: pageSize,
 	}, nil
+}
+
+// PruneLogs deletes fleet_backup_logs entries older than olderThanDays (0..365).
+func (s *FleetBackupService) PruneLogs(olderThanDays int) (int64, error) {
+	db := s.db()
+	if db == nil {
+		return 0, errors.New("database is not open")
+	}
+	if olderThanDays < 0 || olderThanDays > 365 {
+		return 0, errors.New("olderThanDays must be 0..365")
+	}
+	cutoff := time.Now().Unix() - int64(olderThanDays)*86400
+	if olderThanDays == 0 {
+		cutoff = time.Now().Unix() + 1
+	}
+	tx := db.Where("started_at < ?", cutoff).Delete(&model.FleetBackupLog{})
+	return tx.RowsAffected, tx.Error
 }
 
 // ComputeNextRunAt computes the next Unix timestamp strictly after `now` for a plan.
@@ -886,7 +1274,23 @@ func ParsePlanTargets(raw string) []string {
 	return out
 }
 
-func (s *FleetBackupService) ListPlans() ([]model.FleetBackupPlan, error) {
+func planUsesAllTargets(targetsJSON string) bool {
+	for _, k := range ParsePlanTargets(targetsJSON) {
+		if k == model.FleetTargetAll {
+			return true
+		}
+	}
+	return false
+}
+
+func toPlanView(p model.FleetBackupPlan) FleetBackupPlanView {
+	return FleetBackupPlanView{
+		FleetBackupPlan: p,
+		AllTargets:      planUsesAllTargets(p.TargetsJson),
+	}
+}
+
+func (s *FleetBackupService) ListPlans() ([]FleetBackupPlanView, error) {
 	db := s.db()
 	if db == nil {
 		return nil, errors.New("database is not open")
@@ -895,7 +1299,11 @@ func (s *FleetBackupService) ListPlans() ([]model.FleetBackupPlan, error) {
 	if err := db.Order("id ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	return rows, nil
+	views := make([]FleetBackupPlanView, 0, len(rows))
+	for _, r := range rows {
+		views = append(views, toPlanView(r))
+	}
+	return views, nil
 }
 
 func (s *FleetBackupService) CreatePlan(in FleetBackupPlanInput) (*model.FleetBackupPlan, error) {
@@ -905,6 +1313,10 @@ func (s *FleetBackupService) CreatePlan(in FleetBackupPlanInput) (*model.FleetBa
 	}
 	if in.Name == nil || strings.TrimSpace(*in.Name) == "" {
 		return nil, errors.New("plan name is required")
+	}
+	allTargets := in.AllTargets != nil && *in.AllTargets
+	if allTargets {
+		in.TargetKeys = []string{model.FleetTargetAll}
 	}
 	if len(in.TargetKeys) == 0 {
 		return nil, errors.New("at least one target server is required")
@@ -1000,12 +1412,17 @@ func (s *FleetBackupService) UpdatePlan(id uint, in FleetBackupPlanInput) (*mode
 	if in.Enabled != nil {
 		plan.Enabled = *in.Enabled
 	}
-	if in.TargetKeys != nil {
+	if in.AllTargets != nil && *in.AllTargets {
+		b, _ := json.Marshal([]string{model.FleetTargetAll})
+		plan.TargetsJson = string(b)
+	} else if in.TargetKeys != nil {
 		if len(in.TargetKeys) == 0 {
 			return nil, errors.New("at least one target server is required")
 		}
 		b, _ := json.Marshal(in.TargetKeys)
 		plan.TargetsJson = string(b)
+	} else if in.AllTargets != nil && !*in.AllTargets && planUsesAllTargets(plan.TargetsJson) {
+		return nil, errors.New("targetKeys required when disabling allTargets")
 	}
 	if in.ScheduleType != nil {
 		sched := strings.ToLower(strings.TrimSpace(*in.ScheduleType))
@@ -1074,6 +1491,18 @@ func (s *FleetBackupService) RunPlanNow(ctx context.Context, id uint, actor stri
 		return nil, err
 	}
 	targets := ParsePlanTargets(plan.TargetsJson)
+	if planUsesAllTargets(plan.TargetsJson) {
+		all, tErr := s.ListTargets()
+		if tErr != nil {
+			return nil, tErr
+		}
+		targets = make([]string, 0, len(all))
+		for _, tgt := range all {
+			if tgt.BackupSupported {
+				targets = append(targets, tgt.TargetKey)
+			}
+		}
+	}
 	res, err := s.RunBackup(ctx, FleetBackupRunRequest{
 		TargetKeys:     targets,
 		IncludeHistory: plan.IncludeHistory,

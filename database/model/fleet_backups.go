@@ -3,10 +3,14 @@ package model
 const (
 	NodeRolePrimary   = "primary"
 	NodeRoleSecondary = "secondary"
+	NodeRoleExternal  = "external"
 
 	FleetTargetLocal      = "local"
+	FleetTargetExternal   = "external"
+	FleetTargetAll        = "*"
 	FleetTriggerManual    = "manual"
 	FleetTriggerScheduled = "scheduled"
+	FleetTriggerUpload    = "upload"
 
 	FleetActionBackup  = "backup"
 	FleetActionRestore = "restore"
@@ -63,6 +67,7 @@ type FleetBackup struct {
 	IncludeHistory bool   `json:"includeHistory"`
 	TablesSummary  string `json:"tablesSummary" gorm:"type:text"` // JSON: [{name,rows}]
 	Remark         string `json:"remark" gorm:"size:512"`
+	Locked         bool   `json:"locked" gorm:"default:false;index"` // protected from delete & rotation
 	CreatedAt      int64  `json:"createdAt" gorm:"index"`
 }
 

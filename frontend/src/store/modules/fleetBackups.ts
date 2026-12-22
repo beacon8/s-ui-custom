@@ -3,12 +3,15 @@ import HttpUtils from '@/plugins/httputil'
 import type {
   FleetBackupArchive,
   FleetBackupArchiveListResponse,
+  FleetBackupBatchDeleteResult,
+  FleetBackupCoverage,
   FleetBackupLog,
   FleetBackupLogListResponse,
   FleetBackupPlan,
   FleetBackupPlanInput,
   FleetBackupRunResult,
   FleetBackupTarget,
+  FleetBackupVerifyResult,
   FleetRestoreConfirmResult,
   FleetRestorePreviewResult,
 } from '@/types/fleetBackups'
@@ -16,6 +19,7 @@ import type {
 export const useFleetBackupsStore = defineStore('FleetBackups', {
   state: () => ({
     targets: [] as FleetBackupTarget[],
+    coverage: null as FleetBackupCoverage | null,
     archives: [] as FleetBackupArchive[],
     archivesTotal: 0,
     totalArchives: 0,
@@ -57,6 +61,14 @@ export const useFleetBackupsStore = defineStore('FleetBackups', {
         this.loadingTargets = false
       }
     },
+    async fetchCoverage(): Promise<boolean> {
+      const msg = await HttpUtils.get<FleetBackupCoverage>('api/fleetBackups/coverage')
+      if (msg.success && msg.obj) {
+        this.coverage = msg.obj
+        return true
+      }
+      return false
+    },
     async fetchArchives(params: { page?: number; pageSize?: number; targetKey?: string; trigger?: string; search?: string } = {}): Promise<boolean> {
       this.loadingArchives = true
       try {
@@ -86,6 +98,27 @@ export const useFleetBackupsStore = defineStore('FleetBackups', {
     },
     async deleteArchive(id: number) {
       return await HttpUtils.delete(`api/fleetBackups/archives/${id}`, undefined, true)
+    },
+    async updateArchive(id: number, payload: { locked?: boolean; remark?: string }) {
+      return await HttpUtils.patch<FleetBackupArchive>(`api/fleetBackups/archives/${id}`, payload, {
+        headers: { 'Content-Type': 'application/json' },
+      }, true)
+    },
+    async batchDeleteArchives(ids: number[]) {
+      return await HttpUtils.post<FleetBackupBatchDeleteResult>('api/fleetBackups/archives/batchDelete', { ids }, {
+        headers: { 'Content-Type': 'application/json' },
+      }, true)
+    },
+    async verifyArchive(id: number) {
+      return await HttpUtils.post<FleetBackupVerifyResult>(`api/fleetBackups/archives/${id}/verify`, {}, undefined, true)
+    },
+    async uploadArchive(formData: FormData) {
+      this.running = true
+      try {
+        return await HttpUtils.post<FleetBackupArchive>('api/fleetBackups/archives/upload', formData, undefined, true)
+      } finally {
+        this.running = false
+      }
     },
     async restorePreview(id: number, targetKey: string) {
       return await HttpUtils.post<FleetRestorePreviewResult>(`api/fleetBackups/archives/${id}/restorePreview`, { targetKey }, {
@@ -139,7 +172,7 @@ export const useFleetBackupsStore = defineStore('FleetBackups', {
         this.running = false
       }
     },
-    async fetchLogs(params: { page?: number; pageSize?: number; action?: string; status?: string; targetKey?: string; trigger?: string } = {}): Promise<boolean> {
+    async fetchLogs(params: { page?: number; pageSize?: number; action?: string; status?: string; targetKey?: string; trigger?: string; runId?: string } = {}): Promise<boolean> {
       this.loadingLogs = true
       try {
         const msg = await HttpUtils.get<FleetBackupLogListResponse>('api/fleetBackups/logs', params)
@@ -152,6 +185,11 @@ export const useFleetBackupsStore = defineStore('FleetBackups', {
       } finally {
         this.loadingLogs = false
       }
+    },
+    async pruneLogs(olderThanDays: number) {
+      return await HttpUtils.post<{ deletedCount: number }>('api/fleetBackups/logs/prune', { olderThanDays }, {
+        headers: { 'Content-Type': 'application/json' },
+      }, true)
     },
   },
 })
