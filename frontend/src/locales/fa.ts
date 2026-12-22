@@ -65,6 +65,7 @@ export default {
     dns: "DNS",
     admins: "ادمین‌ها",
     nodes: "سرورها",
+    backups: "مرکز پشتیبان",
     settings: "پیکربندی",
   },
   main: {

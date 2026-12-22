@@ -65,6 +65,7 @@ export default {
     dns: "DNS",
     admins: "Quản trị viên",
     nodes: "Máy chủ",
+    backups: "Trung tâm sao lưu",
     settings: "Cài đặt",
   },
   main: {

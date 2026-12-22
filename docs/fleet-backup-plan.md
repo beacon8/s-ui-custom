@@ -204,3 +204,19 @@ type FleetBackupLog struct {
    - 补齐备份中心/节点多选相关单测；`npm --prefix frontend test`、`npx --prefix frontend vue-tsc --noEmit`、`npm --prefix frontend run build` 同步 `web/html/` 后 `go build ./...` 全部通过。
 3. **刷新 22095 隔离演示环境**：
    - 重编 `/tmp/sui-fleet-demo/sui` 并重启隔离演示环境的 Hub（22095）和 Node-HK（22195）（绝不触碰 2095 现场进程或数据），确认两台副服务器均在线，并实测一次集中备份落盘成功，方便用户直接打开浏览器体验。
+
+---
+
+## 七、实施记录与已知限制
+
+### 实施摘要（分支 `feat/multi-node-fleet`）
+- **数据层与升级兼容**：新增 `database/model/fleet_backups.go`（`fleet_backup_plans`、`fleet_backups`、`fleet_backup_logs`，仅含 `uint/int/int64/string/bool` 列）并纳入 `database/schema.go`；`.suibak` 当前布局升至 `s-ui-23`（25 表），保留对 `s-ui-21` 与 `s-ui-22` 历史备份的严格兼容与自动升级。
+- **集中备份/调度/恢复引擎**：新增 `service/fleet_backup.go` 与 `service/fleet_backup_scheduler.go`（在 `app/app.go` 联动启停）：受控目录 `<SUI_DB_FOLDER>/fleet-backups/<safe_target_dir>/`（0700/0600，严格防路径穿越）、最多 3 并发 worker、主服务器侧 `database.InspectBackup` 校验后原子落盘、定时轮换仅清理同目标超额 `scheduled` 档案绝不删除 `manual` 备份、两步安全恢复（一次性 15 分钟 `previewToken` 绑定 `actorID` + 原机/跨机恢复并记录 `action=restore` 审计日志）。
+- **跨管理员隧道与路由保护**：`api/apiV2Handler.go` 的 `resolveInternalTunnelActor` 在 `X-SUI-Hub-User` 不存在于副机时自动回退至本机首个有效管理员，保障主副不同管理员用户名下 `getdb`/`restorePreview`/`restoreConfirm` 畅通；`api/fleet_backups.go` 挂载全部 13 个 v1/v2 接口，并由 `api/node_proxy.go` 的 `isReservedLocalRoute` 强制留在主服务器本地执行。
+- **前端界面**：`Nodes.vue` 将主服务器置顶首行高亮展示（`主服务器` 徽标）、副服务器标明 `副服务器` + 能力子标签，支持表格多选（纯探针禁用）及工具栏「立即备份所选」「配置定时备份」「备份中心」快捷入口；新增 `frontend/src/views/Backups.vue`（`/backups`，含 4 张等高 KPI 卡、备份档案与两步恢复向导、定时备份计划、备份与恢复日志三大 Tab）；`AppBar.vue` 与 `Default.vue` 区分主/副角色并在 `/backups` 远程视图提示操作目标为主服务器。补齐 `en`/`zhcn`/`zhtw` 全量文案及 `fa`/`ru`/`vi` 导航键。
+
+### 已知限制
+- 本地未配置 `SUI_TEST_PG_DSN`，PostgreSQL 双库用例在本次回归中跳过（列类型严格符合 SQLite/PostgreSQL 双库规范）。
+- 定时计划调度依赖主服务器进程运行；若主服务器停机跨过计划窗口，将在下次启动后按 `NextRunAt <= now` 补触发一次。
+- 下载 `.suibak` 通过浏览器直接打开 `./api/fleetBackups/archives/:id/download` 依赖当前管理员同域 Cookie 会话。
+- 跨机恢复执行 `restoreConfirm` 后目标副服务器会自动重载服务（`SIGHUP`），短时间内隧道会短暂重连；日志已完整记录发起与结果状态。

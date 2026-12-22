@@ -1,3 +1,4 @@
+export type NodeRole = 'primary' | 'secondary'
 export type NodeConnectMode = 'agent' | 'pull'
 export type NodeCapability = 'panel' | 'monitor' | 'relay'
 
@@ -45,6 +46,7 @@ export interface NodeMetricPoint {
 
 export interface ManagedNodeView {
   id: number
+  role?: NodeRole
   nodeKey: string
   name: string
   groupName: string
@@ -70,6 +72,7 @@ export interface ManagedNodeView {
 export interface NodeListResponse {
   nodes: ManagedNodeView[]
   local: NodeMetricsSnapshot | null
+  localRole?: NodeRole
 }
 
 export interface InstallCommands {
@@ -125,6 +128,8 @@ export function isReservedHubApiPath(rawUrl?: string): boolean {
     || rel === '/logout'
     || rel === '/nodes'
     || rel.startsWith('/nodes/')
+    || rel === '/fleetBackups'
+    || rel.startsWith('/fleetBackups/')
     || rel === '/users'
     || rel === '/addToken'
     || rel === '/deleteToken'

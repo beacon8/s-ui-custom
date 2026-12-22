@@ -11,7 +11,10 @@
           {{ $t('nodes.kpiTotal') }}
         </div>
         <div class="kpi-value tabular">
-          {{ nodesStore.nodes.length }}
+          {{ nodesStore.nodes.length + (nodesStore.local ? 1 : 0) }}
+          <span class="kpi-inline-sub">
+            {{ $t('nodes.primarySecondaryCount', { primary: nodesStore.local ? 1 : 0, secondary: nodesStore.nodes.length }) }}
+          </span>
         </div>
       </a-card>
 
@@ -24,7 +27,7 @@
           {{ $t('nodes.kpiOnline') }}
         </div>
         <div class="kpi-value tabular is-success">
-          {{ onlineCount }}
+          {{ onlineCount + (nodesStore.local ? 1 : 0) }}
         </div>
       </a-card>
 
@@ -72,93 +75,7 @@
       </a-card>
     </div>
 
-    <!-- Local Hub Summary Banner -->
-    <a-card
-      v-if="nodesStore.local"
-      size="small"
-      class="local-card"
-    >
-      <div class="local-summary">
-        <div class="local-items">
-          <div class="local-group">
-            <a-tag
-              color="blue"
-              class="tight-tag"
-            >
-              {{ $t('nodes.localHub') }}
-            </a-tag>
-            <a-typography-text
-              strong
-              class="local-host"
-            >
-              {{ nodesStore.local.hostname || $t('nodes.local') }}
-            </a-typography-text>
-          </div>
-
-          <span
-            v-if="nodesStore.local.egressIpv4 || nodesStore.local.egressIpv6"
-            class="local-sep"
-            aria-hidden="true"
-          />
-          <a-typography-text
-            v-if="nodesStore.local.egressIpv4 || nodesStore.local.egressIpv6"
-            type="secondary"
-            class="tabular local-meta"
-          >
-            {{ nodesStore.local.egressIpv4 || nodesStore.local.egressIpv6 }}
-          </a-typography-text>
-
-          <span
-            class="local-sep"
-            aria-hidden="true"
-          />
-          <span class="local-meta tabular">
-            <span class="meta-key">CPU</span>
-            {{ nodesStore.local.cpuPercent.toFixed(1) }}%
-          </span>
-          <span class="local-meta tabular">
-            <span class="meta-key">MEM</span>
-            {{ formatMem(nodesStore.local.memUsed, nodesStore.local.memTotal) }}
-          </span>
-
-          <span
-            class="local-sep"
-            aria-hidden="true"
-          />
-          <span class="local-meta tabular">
-            ↑ {{ formatRate(nodesStore.local.netUpBps) }} / ↓ {{ formatRate(nodesStore.local.netDownBps) }}
-          </span>
-
-          <span
-            class="local-sep"
-            aria-hidden="true"
-          />
-          <span class="local-meta tabular">
-            <span class="meta-key">{{ $t('nodes.uptime') }}:</span>
-            {{ formatUptime(nodesStore.local.uptimeSeconds) }}
-          </span>
-
-          <a-tag
-            :color="nodesStore.local.coreRunning ? 'success' : 'default'"
-            class="tight-tag"
-          >
-            sing-box {{ nodesStore.local.coreRunning ? $t('nodes.running') : $t('nodes.stopped') }}
-          </a-tag>
-        </div>
-
-        <a-button
-          v-if="nodesStore.isRemote"
-          size="small"
-          type="primary"
-          ghost
-          @click="enterNode('local')"
-        >
-          {{ $t('nodes.returnLocal') }}
-        </a-button>
-      </div>
-    </a-card>
-
-    <!-- Toolbar + Table -->
+    <!-- Toolbar + Unified Primary/Secondary Table -->
     <a-card
       size="small"
       class="table-card"
@@ -195,28 +112,65 @@
             </template>
             {{ $t('nodes.refresh') }}
           </a-button>
-        </div>
-        <a-button
-          type="primary"
-          class="toolbar-btn"
-          @click="openCreateModal"
-        >
-          <template #icon>
-            <AppIcon name="plus" />
+          <template v-if="selectedKeys.length > 0">
+            <a-button
+              type="primary"
+              ghost
+              class="toolbar-btn"
+              :loading="backupsStore.running"
+              @click="backupSelected"
+            >
+              <template #icon>
+                <AppIcon name="backup-restore" />
+              </template>
+              {{ $t('nodes.backupSelected', { count: selectedKeys.length }) }}
+            </a-button>
+            <a-button
+              class="toolbar-btn"
+              @click="scheduleSelected"
+            >
+              <template #icon>
+                <AppIcon name="calendar" />
+              </template>
+              {{ $t('nodes.scheduleSelected', { count: selectedKeys.length }) }}
+            </a-button>
           </template>
-          {{ $t('nodes.addNode') }}
-        </a-button>
+        </div>
+
+        <div class="toolbar-right">
+          <a-button
+            class="toolbar-btn"
+            @click="router.push('/backups')"
+          >
+            <template #icon>
+              <AppIcon name="backup-restore" />
+            </template>
+            {{ $t('pages.backups') }}
+          </a-button>
+          <a-button
+            type="primary"
+            class="toolbar-btn"
+            @click="openCreateModal"
+          >
+            <template #icon>
+              <AppIcon name="plus" />
+            </template>
+            {{ $t('nodes.addNode') }}
+          </a-button>
+        </div>
       </div>
 
-      <!-- Nodes Table -->
+      <!-- Unified Server Table (Primary pinned on top) -->
       <a-table
         class="nodes-table"
         :columns="columns"
-        :data-source="filteredNodes"
-        :row-key="(r: ManagedNodeView) => r.id"
+        :data-source="unifiedRows"
+        :row-key="(r: UnifiedServerRow) => r.rowKey"
+        :row-class-name="(r: UnifiedServerRow) => r.role === 'primary' ? 'row-primary' : ''"
+        :row-selection="rowSelection"
         :loading="nodesStore.loading && !nodesStore.loaded"
         :pagination="{ pageSize: 20, hideOnSinglePage: true }"
-        :scroll="{ x: 1120 }"
+        :scroll="{ x: 1180 }"
         size="middle"
         style="margin-top: 12px;"
       >
@@ -235,7 +189,14 @@
                   {{ record.name }}
                 </a-typography-text>
                 <a-tag
-                  v-if="String(record.id) === nodesStore.activeNodeId"
+                  v-if="record.role === 'primary' && !nodesStore.isRemote"
+                  color="processing"
+                  class="tight-tag"
+                >
+                  {{ $t('nodes.current') }}
+                </a-tag>
+                <a-tag
+                  v-else-if="record.role === 'secondary' && record.node && String(record.node.id) === nodesStore.activeNodeId"
                   color="processing"
                   class="tight-tag"
                 >
@@ -244,27 +205,34 @@
               </div>
               <div class="node-tags-line">
                 <a-tag
-                  v-if="record.groupName"
+                  :color="record.role === 'primary' ? 'blue' : 'default'"
+                  class="tight-tag"
+                >
+                  {{ record.role === 'primary' ? $t('nodes.rolePrimary') : $t('nodes.roleSecondary') }}
+                </a-tag>
+                <a-tag
+                  v-if="record.node?.groupName"
                   color="default"
                   class="tight-tag"
                 >
-                  {{ record.groupName }}
+                  {{ record.node.groupName }}
                 </a-tag>
                 <a-tag
-                  v-if="record.region"
+                  v-if="record.node?.region"
                   color="geekblue"
                   class="tight-tag"
                 >
-                  {{ record.region }}
+                  {{ record.node.region }}
                 </a-tag>
                 <a-tag
-                  :color="modeTagColor(record)"
+                  v-if="record.node"
+                  :color="modeTagColor(record.node)"
                   class="tight-tag"
                 >
-                  {{ modeLabel(record) }}
+                  {{ modeLabel(record.node) }}
                 </a-tag>
                 <a-tag
-                  v-if="!record.enabled"
+                  v-if="record.node && !record.node.enabled"
                   color="warning"
                   class="tight-tag"
                 >
@@ -288,13 +256,13 @@
               </template>
               <div class="egress-cell tabular">
                 <div class="cell-primary">
-                  {{ primaryEgress(record) || '—' }}
+                  {{ rowPrimaryEgress(record) || '—' }}
                 </div>
                 <div
-                  v-if="secondaryEgress(record)"
+                  v-if="rowSecondaryEgress(record)"
                   class="sub-text"
                 >
-                  {{ secondaryEgress(record) }}
+                  {{ rowSecondaryEgress(record) }}
                 </div>
               </div>
             </a-tooltip>
@@ -392,7 +360,7 @@
             <span
               v-else
               class="sub-text tabular"
-            >{{ record.lastSeenAt ? formatTime(record.lastSeenAt) : '—' }}</span>
+            >{{ record.node?.lastSeenAt ? formatTime(record.node.lastSeenAt) : '—' }}</span>
           </template>
 
           <template v-else-if="column.key === 'summary'">
@@ -416,55 +384,85 @@
 
           <template v-else-if="column.key === 'actions'">
             <div class="actions-cell">
-              <a-button
-                v-if="record.capability !== 'monitor' && record.enabled"
-                type="primary"
-                size="small"
-                :disabled="!record.online"
-                @click="enterNode(String(record.id))"
-              >
-                {{ $t('nodes.manage') }}
-              </a-button>
-              <a-button
-                size="small"
-                @click="openHistory(record)"
-              >
-                {{ $t('nodes.trend') }}
-              </a-button>
-              <a-dropdown trigger="click">
-                <a-button size="small">
-                  {{ $t('nodes.more') }}
+              <template v-if="record.role === 'primary'">
+                <a-button
+                  v-if="nodesStore.isRemote"
+                  type="primary"
+                  size="small"
+                  @click="enterNode('local')"
+                >
+                  {{ $t('nodes.returnLocal') }}
                 </a-button>
-                <template #overlay>
-                  <a-menu>
-                    <a-menu-item @click="openEditModal(record)">
-                      {{ $t('nodes.edit') }}
-                    </a-menu-item>
-                    <a-menu-item @click="doRefreshEgress(record)">
-                      {{ $t('nodes.refreshIp') }}
-                    </a-menu-item>
-                    <a-menu-item
-                      v-if="record.connectMode === 'agent'"
-                      @click="doRotateSecret(record)"
-                    >
-                      {{ $t('nodes.rotateSecret') }}
-                    </a-menu-item>
-                    <a-menu-item
-                      v-if="record.connectMode === 'pull'"
-                      @click="doTestPull(record)"
-                    >
-                      {{ $t('nodes.testConnection') }}
-                    </a-menu-item>
-                    <a-menu-divider />
-                    <a-menu-item
-                      danger
-                      @click="doDelete(record)"
-                    >
-                      {{ $t('nodes.delete') }}
-                    </a-menu-item>
-                  </a-menu>
-                </template>
-              </a-dropdown>
+                <a-button
+                  size="small"
+                  @click="backupSingle('local')"
+                >
+                  {{ $t('backups.backupOne') }}
+                </a-button>
+                <a-button
+                  size="small"
+                  @click="router.push('/backups')"
+                >
+                  {{ $t('pages.backups') }}
+                </a-button>
+              </template>
+              <template v-else-if="record.node">
+                <a-button
+                  v-if="record.node.capability !== 'monitor' && record.node.enabled"
+                  type="primary"
+                  size="small"
+                  :disabled="!record.node.online"
+                  @click="enterNode(String(record.node.id))"
+                >
+                  {{ $t('nodes.manage') }}
+                </a-button>
+                <a-button
+                  size="small"
+                  @click="openHistory(record.node)"
+                >
+                  {{ $t('nodes.trend') }}
+                </a-button>
+                <a-dropdown trigger="click">
+                  <a-button size="small">
+                    {{ $t('nodes.more') }}
+                  </a-button>
+                  <template #overlay>
+                    <a-menu>
+                      <a-menu-item
+                        v-if="record.backupSupported && record.node.online"
+                        @click="backupSingle(`node:${record.node.id}`)"
+                      >
+                        {{ $t('backups.backupOne') }}
+                      </a-menu-item>
+                      <a-menu-item @click="openEditModal(record.node)">
+                        {{ $t('nodes.edit') }}
+                      </a-menu-item>
+                      <a-menu-item @click="doRefreshEgress(record.node)">
+                        {{ $t('nodes.refreshIp') }}
+                      </a-menu-item>
+                      <a-menu-item
+                        v-if="record.node.connectMode === 'agent'"
+                        @click="doRotateSecret(record.node)"
+                      >
+                        {{ $t('nodes.rotateSecret') }}
+                      </a-menu-item>
+                      <a-menu-item
+                        v-if="record.node.connectMode === 'pull'"
+                        @click="doTestPull(record.node)"
+                      >
+                        {{ $t('nodes.testConnection') }}
+                      </a-menu-item>
+                      <a-menu-divider />
+                      <a-menu-item
+                        danger
+                        @click="doDelete(record.node)"
+                      >
+                        {{ $t('nodes.delete') }}
+                      </a-menu-item>
+                    </a-menu>
+                  </template>
+                </a-dropdown>
+              </template>
             </div>
           </template>
         </template>
@@ -714,20 +712,34 @@ import {
 } from 'chart.js'
 import { Line } from 'vue-chartjs'
 import useNodesStore from '@/store/modules/nodes'
+import useFleetBackupsStore from '@/store/modules/fleetBackups'
 import type {
   ManagedNodeView,
   NodeCapability,
   NodeConnectMode,
   NodeMetricPoint,
   NodeMetricsSnapshot,
+  NodeRole,
   NodeSecretResult,
 } from '@/types/nodes'
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Tooltip, Legend, Filler)
 
+interface UnifiedServerRow {
+  rowKey: string // "local" | "node:<id>"
+  role: NodeRole
+  name: string
+  online: boolean
+  capability: NodeCapability
+  backupSupported: boolean
+  snapshot?: NodeMetricsSnapshot
+  node?: ManagedNodeView
+}
+
 const { t } = useI18n()
 const router = useRouter()
 const nodesStore = useNodesStore()
+const backupsStore = useFleetBackupsStore()
 
 const isCompact = ref(typeof window !== 'undefined' ? window.innerWidth < 768 : false)
 const onWindowResize = () => {
@@ -737,6 +749,7 @@ const onWindowResize = () => {
 
 const search = ref('')
 const groupFilter = ref<string | undefined>(undefined)
+const selectedKeys = ref<string[]>([])
 
 const editModalOpen = ref(false)
 const editingId = ref<number | null>(null)
@@ -767,9 +780,18 @@ let pollTimer: ReturnType<typeof setInterval> | undefined
 
 const onlineCount = computed(() => nodesStore.nodes.filter((n) => n.online).length)
 const offlineCount = computed(() => nodesStore.nodes.filter((n) => !n.online).length)
-const totalUpBps = computed(() => nodesStore.nodes.reduce((sum, n) => sum + (n.online ? n.snapshot?.netUpBps ?? 0 : 0), 0))
-const totalDownBps = computed(() => nodesStore.nodes.reduce((sum, n) => sum + (n.online ? n.snapshot?.netDownBps ?? 0 : 0), 0))
-const totalOnlineClients = computed(() => nodesStore.nodes.reduce((sum, n) => sum + (n.online && n.capability !== 'monitor' ? n.snapshot?.clientsOnline ?? 0 : 0), 0))
+const totalUpBps = computed(() =>
+  (nodesStore.local?.netUpBps ?? 0)
+  + nodesStore.nodes.reduce((sum, n) => sum + (n.online ? n.snapshot?.netUpBps ?? 0 : 0), 0)
+)
+const totalDownBps = computed(() =>
+  (nodesStore.local?.netDownBps ?? 0)
+  + nodesStore.nodes.reduce((sum, n) => sum + (n.online ? n.snapshot?.netDownBps ?? 0 : 0), 0)
+)
+const totalOnlineClients = computed(() =>
+  (nodesStore.local?.clientsOnline ?? 0)
+  + nodesStore.nodes.reduce((sum, n) => sum + (n.online && n.capability !== 'monitor' ? n.snapshot?.clientsOnline ?? 0 : 0), 0)
+)
 
 const filteredNodes = computed(() => {
   const q = search.value.trim().toLowerCase()
@@ -781,8 +803,53 @@ const filteredNodes = computed(() => {
   })
 })
 
+const unifiedRows = computed<UnifiedServerRow[]>(() => {
+  const rows: UnifiedServerRow[] = []
+  const q = search.value.trim().toLowerCase()
+  if (nodesStore.local && !groupFilter.value) {
+    const localName = nodesStore.local.hostname || t('nodes.local')
+    const matchLocal = !q || [localName, t('nodes.rolePrimary'), nodesStore.local.egressIpv4, nodesStore.local.egressIpv6]
+      .some((v) => String(v ?? '').toLowerCase().includes(q))
+    if (matchLocal) {
+      rows.push({
+        rowKey: 'local',
+        role: 'primary',
+        name: localName,
+        online: true,
+        capability: 'panel',
+        backupSupported: true,
+        snapshot: nodesStore.local,
+      })
+    }
+  }
+  for (const n of filteredNodes.value) {
+    rows.push({
+      rowKey: `node:${n.id}`,
+      role: 'secondary',
+      name: n.name,
+      online: n.online,
+      capability: n.capability,
+      backupSupported: n.connectMode === 'pull' || n.capability !== 'monitor',
+      snapshot: n.snapshot,
+      node: n,
+    })
+  }
+  return rows
+})
+
+const rowSelection = computed(() => ({
+  selectedRowKeys: selectedKeys.value,
+  onChange: (keys: (string | number)[]) => {
+    selectedKeys.value = keys.map(String)
+  },
+  getCheckboxProps: (record: UnifiedServerRow) => ({
+    disabled: !record.backupSupported,
+    title: record.backupSupported ? '' : t('nodes.monitorNoBackupHint'),
+  }),
+}))
+
 const columns = computed(() => [
-  { title: t('nodes.colName'), key: 'name', width: 230 },
+  { title: t('nodes.colName'), key: 'name', width: 250 },
   { title: t('nodes.colEgress'), key: 'egress', width: 155 },
   { title: t('nodes.colCpuMem'), key: 'cpuMem', width: 245 },
   { title: t('nodes.colBandwidth'), key: 'bandwidth', width: 170 },
@@ -791,7 +858,7 @@ const columns = computed(() => [
   {
     title: t('nodes.colActions'),
     key: 'actions',
-    width: 215,
+    width: 225,
     align: 'right' as const,
     fixed: isCompact.value ? undefined : ('right' as const),
   },
@@ -831,12 +898,14 @@ const formatTime = (unixSec: number): string => {
   return new Date(unixSec * 1000).toLocaleString()
 }
 
-const primaryEgress = (n: ManagedNodeView): string => n.displayEgressIp || n.snapshot?.egressIpv4 || n.snapshot?.egressIpv6 || ''
-const secondaryEgress = (n: ManagedNodeView): string => {
-  const prim = primaryEgress(n)
-  const v6 = n.snapshot?.egressIpv6
+const rowPrimaryEgress = (r: UnifiedServerRow): string =>
+  r.node?.displayEgressIp || r.snapshot?.egressIpv4 || r.snapshot?.egressIpv6 || ''
+
+const rowSecondaryEgress = (r: UnifiedServerRow): string => {
+  const prim = rowPrimaryEgress(r)
+  const v6 = r.snapshot?.egressIpv6
   if (v6 && v6 !== prim) return v6
-  const v4 = n.snapshot?.egressIpv4
+  const v4 = r.snapshot?.egressIpv4
   if (v4 && v4 !== prim) return v4
   return ''
 }
@@ -863,6 +932,43 @@ const enterNode = (id: string) => {
   if (id !== 'local') {
     router.push('/')
   }
+}
+
+const backupSingle = async (targetKey: string) => {
+  const msg = await backupsStore.runBackup({ targetKeys: [targetKey], remark: 'quick-backup' })
+  if (msg.success && msg.obj) {
+    const okN = msg.obj.results.filter((r) => r.status === 'success').length
+    if (okN > 0) {
+      push.success({ message: t('backups.runDoneAll', { ok: okN }) })
+    } else {
+      push.error({ message: msg.obj.results[0]?.error || t('failed') })
+    }
+  } else {
+    push.error({ message: msg.msg || t('failed') })
+  }
+}
+
+const backupSelected = async () => {
+  if (selectedKeys.value.length === 0) return
+  const msg = await backupsStore.runBackup({ targetKeys: [...selectedKeys.value] })
+  if (msg.success && msg.obj) {
+    const okN = msg.obj.results.filter((r) => r.status === 'success').length
+    const failN = msg.obj.results.length - okN
+    if (failN === 0) {
+      push.success({ message: t('backups.runDoneAll', { ok: okN }) })
+    } else {
+      push.warning({ message: t('backups.runDonePartial', { ok: okN, fail: failN }) })
+    }
+    selectedKeys.value = []
+  } else {
+    push.error({ message: msg.msg || t('failed') })
+  }
+}
+
+const scheduleSelected = () => {
+  if (selectedKeys.value.length === 0) return
+  backupsStore.setPreselectedPlanTargets(selectedKeys.value)
+  router.push('/backups')
 }
 
 const openCreateModal = () => {
@@ -1176,7 +1282,16 @@ onUnmounted(() => {
   line-height: 30px;
   min-height: 30px;
   display: flex;
-  align-items: center;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.kpi-inline-sub {
+  font-size: 12px;
+  font-weight: 400;
+  opacity: 0.65;
+  white-space: nowrap;
 }
 
 .kpi-value.is-success {
@@ -1191,68 +1306,15 @@ onUnmounted(() => {
   font-size: 15px;
   font-weight: 600;
   line-height: 22px;
-  flex-wrap: wrap;
+  align-items: center;
   gap: 2px 10px;
-  align-content: center;
 }
 
 .bw-pair {
   white-space: nowrap;
 }
 
-/* 2. Local Hub Summary Bar */
-.local-card :deep(.ant-card-body) {
-  padding: 10px 16px;
-}
-
-.local-summary {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 16px;
-  flex-wrap: wrap;
-}
-
-.local-items {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  min-width: 0;
-}
-
-.local-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.local-host {
-  line-height: 22px;
-}
-
-.local-meta {
-  font-size: 13px;
-  line-height: 22px;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-}
-
-.meta-key {
-  opacity: 0.6;
-}
-
-.local-sep {
-  display: inline-block;
-  width: 1px;
-  height: 14px;
-  background-color: rgba(128, 128, 128, 0.28);
-  flex-shrink: 0;
-}
-
-/* 3. Toolbar */
+/* 2. Toolbar */
 .toolbar {
   display: flex;
   align-items: center;
@@ -1261,7 +1323,8 @@ onUnmounted(() => {
   flex-wrap: wrap;
 }
 
-.toolbar-left {
+.toolbar-left,
+.toolbar-right {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1270,11 +1333,11 @@ onUnmounted(() => {
 }
 
 .toolbar-search {
-  width: 240px;
+  width: 220px;
 }
 
 .toolbar-select {
-  width: 160px;
+  width: 150px;
 }
 
 .toolbar-btn {
@@ -1283,7 +1346,7 @@ onUnmounted(() => {
   height: 32px;
 }
 
-/* 4-7. Table Alignment & Precision */
+/* 3. Unified Table with Primary row highlight */
 .table-card {
   width: 100%;
   min-width: 0;
@@ -1291,6 +1354,10 @@ onUnmounted(() => {
 
 .nodes-table :deep(.ant-table-cell) {
   vertical-align: middle;
+}
+
+.nodes-table :deep(.row-primary > td) {
+  background-color: rgba(22, 119, 255, 0.05) !important;
 }
 
 .node-name-cell {
@@ -1349,7 +1416,6 @@ onUnmounted(() => {
   gap: 2px;
 }
 
-/* Fixed-grid CPU / MEM cell with clear gap before Bandwidth column */
 .metric-cell {
   display: flex;
   flex-direction: column;
@@ -1423,7 +1489,6 @@ onUnmounted(() => {
   gap: 2px;
 }
 
-/* Right-aligned actions keep Trend & More buttons vertically stacked across rows */
 .actions-cell {
   display: flex;
   align-items: center;
@@ -1473,7 +1538,6 @@ onUnmounted(() => {
   height: 220px;
 }
 
-/* Responsive Breakpoints */
 @media (max-width: 1200px) {
   .kpi-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1500,16 +1564,13 @@ onUnmounted(() => {
     min-height: 26px;
   }
 
-  .local-sep {
-    display: none;
-  }
-
   .toolbar {
     flex-direction: column;
     align-items: stretch;
   }
 
-  .toolbar-left {
+  .toolbar-left,
+  .toolbar-right {
     width: 100%;
   }
 

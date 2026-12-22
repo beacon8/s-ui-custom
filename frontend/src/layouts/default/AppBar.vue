@@ -33,7 +33,7 @@
         @change="onSwitchNode"
       >
         <a-select-option value="local">
-          {{ $t('nodes.local') }}
+          [{{ $t('nodes.rolePrimary') }}] {{ $t('nodes.local') }}
         </a-select-option>
         <a-select-option
           v-for="node in nodesStore.manageableNodes"
@@ -44,7 +44,7 @@
             class="node-dot"
             :class="node.online ? 'online' : 'offline'"
           />
-          {{ node.name }}
+          [{{ $t('nodes.roleSecondary') }}] {{ node.name }}
         </a-select-option>
       </a-select>
       <CoreStatus />

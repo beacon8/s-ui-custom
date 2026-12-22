@@ -19,12 +19,17 @@
         <template #message>
           <div class="remote-node-banner">
             <span>
-              {{ $t('nodes.managingRemote', { name: nodesStore.activeNode?.name || `#${nodesStore.activeNodeId}` }) }}
-              <template v-if="nodesStore.activeNodeEgress">
-                ({{ nodesStore.activeNodeEgress }})
+              <template v-if="route.path === '/backups'">
+                {{ $t('backups.primaryOnlyBanner') }}
               </template>
-              <template v-if="nodesStore.proxyError">
-                — {{ nodesStore.proxyError.message }}
+              <template v-else>
+                {{ $t('nodes.managingRemote', { name: nodesStore.activeNode?.name || `#${nodesStore.activeNodeId}` }) }}
+                <template v-if="nodesStore.activeNodeEgress">
+                  ({{ nodesStore.activeNodeEgress }})
+                </template>
+                <template v-if="nodesStore.proxyError">
+                  — {{ nodesStore.proxyError.message }}
+                </template>
               </template>
             </span>
             <a-button
@@ -47,6 +52,7 @@
 
 <script lang="ts" setup>
 import { onMounted, onUnmounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import DefaultBar from './AppBar.vue'
 import Drawer from './Drawer.vue'
 import DefaultView from './View.vue'
@@ -56,6 +62,7 @@ import UpdateModal from '@/layouts/modals/Update.vue'
 import CoreBanner from '@/components/CoreBanner.vue'
 import { storeToRefs } from 'pinia'
 
+const route = useRoute()
 const nodesStore = useNodesStore()
 const returnToLocal = () => {
   nodesStore.selectNode('local')

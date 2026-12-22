@@ -121,6 +121,7 @@ const currentPath = computed(() => router.currentRoute.value.path)
 const menu = [
   { title: 'pages.home', icon: 'home', path: '/' },
   { title: 'pages.nodes', icon: 'server', path: '/nodes' },
+  { title: 'pages.backups', icon: 'backup-restore', path: '/backups' },
   { title: 'pages.inbounds', icon: 'cloud-download', path: '/inbounds' },
   { title: 'pages.clients', icon: 'account-multiple', path: '/clients' },
   { title: 'pages.outbounds', icon: 'cloud-upload', path: '/outbounds' },

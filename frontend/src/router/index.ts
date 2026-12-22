@@ -27,6 +27,12 @@ const routes = [
         meta: { boundedBootstrap: true },
       },
       {
+        path: '/backups',
+        name: 'pages.backups',
+        component: () => import('@/views/Backups.vue'),
+        meta: { boundedBootstrap: true },
+      },
+      {
         path: '/inbounds',
         name: 'pages.inbounds',
         component: () => import('@/views/Inbounds.vue'),
