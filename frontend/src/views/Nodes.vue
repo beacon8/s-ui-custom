@@ -1,89 +1,76 @@
 <template>
   <div class="nodes-page">
-    <!-- KPI Summary Row -->
-    <a-row
-      :gutter="[12, 12]"
-      class="kpi-row"
-    >
-      <a-col
-        :xs="12"
-        :sm="8"
-        :md="4"
+    <!-- KPI Summary Row (5 equal-width, equal-height cards) -->
+    <div class="kpi-grid">
+      <a-card
+        size="small"
+        :bordered="true"
+        class="kpi-card"
       >
-        <a-card
-          size="small"
-          :bordered="true"
-        >
-          <a-statistic
-            :title="$t('nodes.kpiTotal')"
-            :value="nodesStore.nodes.length"
-          />
-        </a-card>
-      </a-col>
-      <a-col
-        :xs="12"
-        :sm="8"
-        :md="4"
+        <div class="kpi-title">
+          {{ $t('nodes.kpiTotal') }}
+        </div>
+        <div class="kpi-value tabular">
+          {{ nodesStore.nodes.length }}
+        </div>
+      </a-card>
+
+      <a-card
+        size="small"
+        :bordered="true"
+        class="kpi-card"
       >
-        <a-card
-          size="small"
-          :bordered="true"
-        >
-          <a-statistic
-            :title="$t('nodes.kpiOnline')"
-            :value="onlineCount"
-            :value-style="{ color: '#52c41a' }"
-          />
-        </a-card>
-      </a-col>
-      <a-col
-        :xs="12"
-        :sm="8"
-        :md="4"
+        <div class="kpi-title">
+          {{ $t('nodes.kpiOnline') }}
+        </div>
+        <div class="kpi-value tabular is-success">
+          {{ onlineCount }}
+        </div>
+      </a-card>
+
+      <a-card
+        size="small"
+        :bordered="true"
+        class="kpi-card"
       >
-        <a-card
-          size="small"
-          :bordered="true"
+        <div class="kpi-title">
+          {{ $t('nodes.kpiOffline') }}
+        </div>
+        <div
+          class="kpi-value tabular"
+          :class="{ 'is-danger': offlineCount > 0 }"
         >
-          <a-statistic
-            :title="$t('nodes.kpiOffline')"
-            :value="offlineCount"
-            :value-style="{ color: offlineCount > 0 ? '#ff4d4f' : undefined }"
-          />
-        </a-card>
-      </a-col>
-      <a-col
-        :xs="12"
-        :sm="12"
-        :md="6"
+          {{ offlineCount }}
+        </div>
+      </a-card>
+
+      <a-card
+        size="small"
+        :bordered="true"
+        class="kpi-card kpi-card--bw"
       >
-        <a-card
-          size="small"
-          :bordered="true"
-        >
-          <a-statistic
-            :title="$t('nodes.kpiBandwidth')"
-            :value="`↑ ${formatRate(totalUpBps)}  ↓ ${formatRate(totalDownBps)}`"
-            :value-style="{ fontSize: '15px' }"
-          />
-        </a-card>
-      </a-col>
-      <a-col
-        :xs="24"
-        :sm="12"
-        :md="6"
+        <div class="kpi-title">
+          {{ $t('nodes.kpiBandwidth') }}
+        </div>
+        <div class="kpi-value kpi-value--bw tabular">
+          <span class="bw-pair">↑ {{ formatRate(totalUpBps) }}</span>
+          <span class="bw-pair">↓ {{ formatRate(totalDownBps) }}</span>
+        </div>
+      </a-card>
+
+      <a-card
+        size="small"
+        :bordered="true"
+        class="kpi-card"
       >
-        <a-card
-          size="small"
-          :bordered="true"
-        >
-          <a-statistic
-            :title="$t('nodes.kpiOnlineClients')"
-            :value="totalOnlineClients"
-          />
-        </a-card>
-      </a-col>
-    </a-row>
+        <div class="kpi-title">
+          {{ $t('nodes.kpiOnlineClients') }}
+        </div>
+        <div class="kpi-value tabular">
+          {{ totalOnlineClients }}
+        </div>
+      </a-card>
+    </div>
 
     <!-- Local Hub Summary Banner -->
     <a-card
@@ -92,38 +79,73 @@
       class="local-card"
     >
       <div class="local-summary">
-        <a-space
-          wrap
-          :size="12"
-        >
-          <a-tag color="blue">
-            {{ $t('nodes.localHub') }}
-          </a-tag>
-          <a-typography-text strong>
-            {{ nodesStore.local.hostname || $t('nodes.local') }}
-          </a-typography-text>
+        <div class="local-items">
+          <div class="local-group">
+            <a-tag
+              color="blue"
+              class="tight-tag"
+            >
+              {{ $t('nodes.localHub') }}
+            </a-tag>
+            <a-typography-text
+              strong
+              class="local-host"
+            >
+              {{ nodesStore.local.hostname || $t('nodes.local') }}
+            </a-typography-text>
+          </div>
+
+          <span
+            v-if="nodesStore.local.egressIpv4 || nodesStore.local.egressIpv6"
+            class="local-sep"
+            aria-hidden="true"
+          />
           <a-typography-text
             v-if="nodesStore.local.egressIpv4 || nodesStore.local.egressIpv6"
             type="secondary"
+            class="tabular local-meta"
           >
             {{ nodesStore.local.egressIpv4 || nodesStore.local.egressIpv6 }}
           </a-typography-text>
-          <a-typography-text type="secondary">
-            CPU {{ nodesStore.local.cpuPercent.toFixed(1) }}%
-          </a-typography-text>
-          <a-typography-text type="secondary">
-            MEM {{ formatMem(nodesStore.local.memUsed, nodesStore.local.memTotal) }}
-          </a-typography-text>
-          <a-typography-text type="secondary">
+
+          <span
+            class="local-sep"
+            aria-hidden="true"
+          />
+          <span class="local-meta tabular">
+            <span class="meta-key">CPU</span>
+            {{ nodesStore.local.cpuPercent.toFixed(1) }}%
+          </span>
+          <span class="local-meta tabular">
+            <span class="meta-key">MEM</span>
+            {{ formatMem(nodesStore.local.memUsed, nodesStore.local.memTotal) }}
+          </span>
+
+          <span
+            class="local-sep"
+            aria-hidden="true"
+          />
+          <span class="local-meta tabular">
             ↑ {{ formatRate(nodesStore.local.netUpBps) }} / ↓ {{ formatRate(nodesStore.local.netDownBps) }}
-          </a-typography-text>
-          <a-typography-text type="secondary">
-            {{ $t('nodes.uptime') }}: {{ formatUptime(nodesStore.local.uptimeSeconds) }}
-          </a-typography-text>
-          <a-tag :color="nodesStore.local.coreRunning ? 'success' : 'default'">
+          </span>
+
+          <span
+            class="local-sep"
+            aria-hidden="true"
+          />
+          <span class="local-meta tabular">
+            <span class="meta-key">{{ $t('nodes.uptime') }}:</span>
+            {{ formatUptime(nodesStore.local.uptimeSeconds) }}
+          </span>
+
+          <a-tag
+            :color="nodesStore.local.coreRunning ? 'success' : 'default'"
+            class="tight-tag"
+          >
             sing-box {{ nodesStore.local.coreRunning ? $t('nodes.running') : $t('nodes.stopped') }}
           </a-tag>
-        </a-space>
+        </div>
+
         <a-button
           v-if="nodesStore.isRemote"
           size="small"
@@ -136,21 +158,24 @@
       </div>
     </a-card>
 
-    <!-- Toolbar -->
-    <a-card size="small">
+    <!-- Toolbar + Table -->
+    <a-card
+      size="small"
+      class="table-card"
+    >
       <div class="toolbar">
-        <a-space wrap>
+        <div class="toolbar-left">
           <a-input-search
             v-model:value="search"
             :placeholder="$t('nodes.searchPlaceholder')"
             allow-clear
-            style="width: 220px;"
+            class="toolbar-search"
           />
           <a-select
             v-model:value="groupFilter"
             :placeholder="$t('nodes.allGroups')"
             allow-clear
-            style="width: 160px;"
+            class="toolbar-select"
           >
             <a-select-option
               v-for="grp in nodesStore.groups"
@@ -162,6 +187,7 @@
           </a-select>
           <a-button
             :loading="nodesStore.loading"
+            class="toolbar-btn"
             @click="refreshNow"
           >
             <template #icon>
@@ -169,9 +195,10 @@
             </template>
             {{ $t('nodes.refresh') }}
           </a-button>
-        </a-space>
+        </div>
         <a-button
           type="primary"
+          class="toolbar-btn"
           @click="openCreateModal"
         >
           <template #icon>
@@ -183,60 +210,67 @@
 
       <!-- Nodes Table -->
       <a-table
+        class="nodes-table"
         :columns="columns"
         :data-source="filteredNodes"
         :row-key="(r: ManagedNodeView) => r.id"
         :loading="nodesStore.loading && !nodesStore.loaded"
         :pagination="{ pageSize: 20, hideOnSinglePage: true }"
-        :scroll="{ x: 1080 }"
+        :scroll="{ x: 1120 }"
         size="middle"
         style="margin-top: 12px;"
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'name'">
             <div class="node-name-cell">
-              <a-space :size="6">
+              <div class="node-name-line">
                 <span
                   class="status-dot"
                   :class="record.online ? 'online' : 'offline'"
                 />
-                <a-typography-text strong>
+                <a-typography-text
+                  strong
+                  class="node-title"
+                >
                   {{ record.name }}
                 </a-typography-text>
                 <a-tag
                   v-if="String(record.id) === nodesStore.activeNodeId"
                   color="processing"
+                  class="tight-tag"
                 >
                   {{ $t('nodes.current') }}
                 </a-tag>
-              </a-space>
-              <a-space
-                :size="4"
-                wrap
-                style="margin-top: 4px;"
-              >
+              </div>
+              <div class="node-tags-line">
                 <a-tag
                   v-if="record.groupName"
                   color="default"
+                  class="tight-tag"
                 >
                   {{ record.groupName }}
                 </a-tag>
                 <a-tag
                   v-if="record.region"
                   color="geekblue"
+                  class="tight-tag"
                 >
                   {{ record.region }}
                 </a-tag>
-                <a-tag :color="modeTagColor(record)">
+                <a-tag
+                  :color="modeTagColor(record)"
+                  class="tight-tag"
+                >
                   {{ modeLabel(record) }}
                 </a-tag>
                 <a-tag
                   v-if="!record.enabled"
                   color="warning"
+                  class="tight-tag"
                 >
                   {{ $t('nodes.disabled') }}
                 </a-tag>
-              </a-space>
+              </div>
             </div>
           </template>
 
@@ -252,8 +286,10 @@
                   {{ $t('nodes.updatedAt') }}: {{ formatTime(record.snapshot.egressUpdatedAt) }}
                 </div>
               </template>
-              <div class="egress-cell">
-                <div>{{ primaryEgress(record) || '—' }}</div>
+              <div class="egress-cell tabular">
+                <div class="cell-primary">
+                  {{ primaryEgress(record) || '—' }}
+                </div>
                 <div
                   v-if="secondaryEgress(record)"
                   class="sub-text"
@@ -273,70 +309,98 @@
                 <span class="metric-label">CPU</span>
                 <a-progress
                   :percent="roundPct(record.snapshot.cpuPercent)"
+                  :show-info="false"
                   size="small"
                   :stroke-color="barColor(record.snapshot.cpuPercent)"
-                  style="flex: 1; margin: 0;"
+                  class="metric-bar"
                 />
+                <span class="metric-pct tabular">
+                  {{ roundPct(record.snapshot.cpuPercent).toFixed(1) }}%
+                </span>
               </div>
               <div class="metric-row">
                 <span class="metric-label">MEM</span>
                 <a-progress
                   :percent="memPct(record.snapshot)"
+                  :show-info="false"
                   size="small"
                   :stroke-color="barColor(memPct(record.snapshot))"
-                  style="flex: 1; margin: 0;"
+                  class="metric-bar"
                 />
+                <span class="metric-pct tabular">
+                  {{ memPct(record.snapshot).toFixed(1) }}%
+                </span>
               </div>
-              <div class="sub-text">
+              <div class="sub-text tabular metric-detail">
                 {{ formatMem(record.snapshot.memUsed, record.snapshot.memTotal) }}
                 <span v-if="record.snapshot.diskTotal > 0">
                   · Disk {{ formatMem(record.snapshot.diskUsed, record.snapshot.diskTotal) }}
                 </span>
               </div>
             </div>
-            <span v-else>—</span>
+            <span
+              v-else
+              class="sub-text"
+            >—</span>
           </template>
 
           <template v-else-if="column.key === 'bandwidth'">
             <div
               v-if="record.snapshot"
-              class="bw-cell"
+              class="bw-cell tabular"
             >
-              <div>↑ {{ formatRate(record.snapshot.netUpBps) }}</div>
-              <div>↓ {{ formatRate(record.snapshot.netDownBps) }}</div>
+              <div class="bw-line">
+                ↑ {{ formatRate(record.snapshot.netUpBps) }}
+              </div>
+              <div class="bw-line">
+                ↓ {{ formatRate(record.snapshot.netDownBps) }}
+              </div>
               <div class="sub-text">
                 Σ ↑{{ formatBytes(record.snapshot.netSentTotal) }} / ↓{{ formatBytes(record.snapshot.netRecvTotal) }}
-              </div>
-            </div>
-            <span v-else>—</span>
-          </template>
-
-          <template v-else-if="column.key === 'uptime'">
-            <div v-if="record.snapshot">
-              <div>{{ formatUptime(record.snapshot.uptimeSeconds) }}</div>
-              <a-tag
-                v-if="record.capability !== 'monitor'"
-                :color="record.snapshot.coreRunning ? 'success' : 'default'"
-                style="margin-top: 2px;"
-              >
-                {{ record.snapshot.coreRunning ? $t('nodes.running') : $t('nodes.stopped') }}
-              </a-tag>
-              <div
-                v-if="record.snapshot.appVersion"
-                class="sub-text"
-              >
-                v{{ record.snapshot.appVersion }}
               </div>
             </div>
             <span
               v-else
               class="sub-text"
+            >—</span>
+          </template>
+
+          <template v-else-if="column.key === 'uptime'">
+            <div
+              v-if="record.snapshot"
+              class="uptime-cell tabular"
+            >
+              <div class="uptime-row">
+                <span class="cell-primary">{{ formatUptime(record.snapshot.uptimeSeconds) }}</span>
+              </div>
+              <div class="uptime-meta">
+                <a-tag
+                  v-if="record.capability !== 'monitor'"
+                  :color="record.snapshot.coreRunning ? 'success' : 'default'"
+                  class="tight-tag"
+                >
+                  {{ record.snapshot.coreRunning ? $t('nodes.running') : $t('nodes.stopped') }}
+                </a-tag>
+                <span
+                  v-if="record.snapshot.appVersion"
+                  class="sub-text"
+                >
+                  v{{ record.snapshot.appVersion }}
+                </span>
+              </div>
+            </div>
+            <span
+              v-else
+              class="sub-text tabular"
             >{{ record.lastSeenAt ? formatTime(record.lastSeenAt) : '—' }}</span>
           </template>
 
           <template v-else-if="column.key === 'summary'">
-            <div v-if="record.capability !== 'monitor' && record.snapshot">
-              <div>
+            <div
+              v-if="record.capability !== 'monitor' && record.snapshot"
+              class="summary-cell tabular"
+            >
+              <div class="cell-primary">
                 {{ $t('nodes.clientsOnline') }}:
                 <strong>{{ record.snapshot.clientsOnline }}</strong> / {{ record.snapshot.clientsTotal }}
               </div>
@@ -344,14 +408,14 @@
                 {{ $t('nodes.outbounds') }}: {{ record.snapshot.outboundsTotal }}
               </div>
             </div>
-            <span v-else>—</span>
+            <span
+              v-else
+              class="sub-text"
+            >—</span>
           </template>
 
           <template v-else-if="column.key === 'actions'">
-            <a-space
-              wrap
-              :size="4"
-            >
+            <div class="actions-cell">
               <a-button
                 v-if="record.capability !== 'monitor' && record.enabled"
                 type="primary"
@@ -401,7 +465,7 @@
                   </a-menu>
                 </template>
               </a-dropdown>
-            </a-space>
+            </div>
           </template>
         </template>
       </a-table>
@@ -665,6 +729,12 @@ const { t } = useI18n()
 const router = useRouter()
 const nodesStore = useNodesStore()
 
+const isCompact = ref(typeof window !== 'undefined' ? window.innerWidth < 768 : false)
+const onWindowResize = () => {
+  if (typeof window === 'undefined') return
+  isCompact.value = window.innerWidth < 768
+}
+
 const search = ref('')
 const groupFilter = ref<string | undefined>(undefined)
 
@@ -712,13 +782,19 @@ const filteredNodes = computed(() => {
 })
 
 const columns = computed(() => [
-  { title: t('nodes.colName'), key: 'name', width: 220 },
-  { title: t('nodes.colEgress'), key: 'egress', width: 165 },
-  { title: t('nodes.colCpuMem'), key: 'cpuMem', width: 200 },
-  { title: t('nodes.colBandwidth'), key: 'bandwidth', width: 165 },
-  { title: t('nodes.colUptime'), key: 'uptime', width: 120 },
+  { title: t('nodes.colName'), key: 'name', width: 230 },
+  { title: t('nodes.colEgress'), key: 'egress', width: 155 },
+  { title: t('nodes.colCpuMem'), key: 'cpuMem', width: 245 },
+  { title: t('nodes.colBandwidth'), key: 'bandwidth', width: 170 },
+  { title: t('nodes.colUptime'), key: 'uptime', width: 130 },
   { title: t('nodes.colSummary'), key: 'summary', width: 130 },
-  { title: t('nodes.colActions'), key: 'actions', width: 185, fixed: 'right' as const },
+  {
+    title: t('nodes.colActions'),
+    key: 'actions',
+    width: 215,
+    align: 'right' as const,
+    fixed: isCompact.value ? undefined : ('right' as const),
+  },
 ])
 
 const roundPct = (v: number): number => Math.min(100, Math.max(0, Math.round(v * 10) / 10))
@@ -1029,11 +1105,17 @@ const stopPoll = () => {
 }
 
 onMounted(() => {
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', onWindowResize)
+  }
   void nodesStore.fetchNodes()
   startPoll()
 })
 
 onUnmounted(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', onWindowResize)
+  }
   stopPoll()
 })
 </script>
@@ -1043,22 +1125,200 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.tight-tag {
+  margin-inline-end: 0;
+  line-height: 20px;
+}
+
+/* 1. KPI Grid: 5 equal-width, equal-height cards flush with content below */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+  align-items: stretch;
+  width: 100%;
+}
+
+.kpi-card {
+  height: 100%;
+  min-width: 0;
+}
+
+.kpi-card :deep(.ant-card-body) {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 14px 16px;
+}
+
+.kpi-title {
+  font-size: 13px;
+  line-height: 20px;
+  opacity: 0.65;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-value {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 30px;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+}
+
+.kpi-value.is-success {
+  color: #52c41a;
+}
+
+.kpi-value.is-danger {
+  color: #ff4d4f;
+}
+
+.kpi-value--bw {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  align-content: center;
+}
+
+.bw-pair {
+  white-space: nowrap;
+}
+
+/* 2. Local Hub Summary Bar */
+.local-card :deep(.ant-card-body) {
+  padding: 10px 16px;
 }
 
 .local-summary {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 16px;
   flex-wrap: wrap;
 }
 
+.local-items {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.local-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.local-host {
+  line-height: 22px;
+}
+
+.local-meta {
+  font-size: 13px;
+  line-height: 22px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.meta-key {
+  opacity: 0.6;
+}
+
+.local-sep {
+  display: inline-block;
+  width: 1px;
+  height: 14px;
+  background-color: rgba(128, 128, 128, 0.28);
+  flex-shrink: 0;
+}
+
+/* 3. Toolbar */
 .toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 12px;
   flex-wrap: wrap;
+}
+
+.toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.toolbar-search {
+  width: 240px;
+}
+
+.toolbar-select {
+  width: 160px;
+}
+
+.toolbar-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+}
+
+/* 4-7. Table Alignment & Precision */
+.table-card {
+  width: 100%;
+  min-width: 0;
+}
+
+.nodes-table :deep(.ant-table-cell) {
+  vertical-align: middle;
+}
+
+.node-name-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.node-name-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.node-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 22px;
+}
+
+.node-tags-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .status-dot {
@@ -1066,6 +1326,7 @@ onUnmounted(() => {
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  flex-shrink: 0;
 }
 
 .status-dot.online {
@@ -1077,27 +1338,105 @@ onUnmounted(() => {
   background-color: #bfbfbf;
 }
 
-.metric-cell {
+.cell-primary {
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.egress-cell {
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
-.metric-row {
+/* Fixed-grid CPU / MEM cell with clear gap before Bandwidth column */
+.metric-cell {
   display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 16px;
+}
+
+.metric-row {
+  display: grid;
+  grid-template-columns: 34px minmax(88px, 1fr) 52px;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .metric-label {
   font-size: 11px;
-  width: 30px;
+  line-height: 16px;
   opacity: 0.7;
+  white-space: nowrap;
+}
+
+.metric-bar {
+  margin: 0;
+  line-height: 1;
+}
+
+.metric-bar :deep(.ant-progress-outer) {
+  display: flex;
+  align-items: center;
+}
+
+.metric-pct {
+  font-size: 12px;
+  line-height: 16px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.metric-detail {
+  line-height: 18px;
+}
+
+.bw-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 4px;
+}
+
+.bw-line {
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.uptime-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.uptime-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.summary-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Right-aligned actions keep Trend & More buttons vertically stacked across rows */
+.actions-cell {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  white-space: nowrap;
 }
 
 .sub-text {
   font-size: 12px;
+  line-height: 18px;
   opacity: 0.65;
+  white-space: nowrap;
 }
 
 .cmd-blocks {
@@ -1132,5 +1471,55 @@ onUnmounted(() => {
 
 .chart-box {
   height: 220px;
+}
+
+/* Responsive Breakpoints */
+@media (max-width: 1200px) {
+  .kpi-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 767px) {
+  .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .kpi-card--bw {
+    grid-column: span 2;
+  }
+
+  .kpi-card :deep(.ant-card-body) {
+    padding: 12px;
+  }
+
+  .kpi-value {
+    font-size: 20px;
+    line-height: 26px;
+    min-height: 26px;
+  }
+
+  .local-sep {
+    display: none;
+  }
+
+  .toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .toolbar-left {
+    width: 100%;
+  }
+
+  .toolbar-search,
+  .toolbar-select {
+    width: 100%;
+  }
+
+  .toolbar-btn {
+    justify-content: center;
+  }
 }
 </style>
