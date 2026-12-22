@@ -183,6 +183,7 @@ func (a *APP) start() (coreErr error, err error) {
 	fleetCtx := a.webServer.GetCtx()
 	service.EnsureLocalNodeCollector(fleetCtx)
 	service.StartPullPoller(fleetCtx, 10*time.Second)
+	service.StartFleetBackupScheduler(fleetCtx, 30*time.Second)
 	a.startEmbeddedAgent(fleetCtx)
 
 	// StartCore does nothing while maintenance is on, so say why rather than
@@ -323,6 +324,7 @@ func (a *APP) Stop(ctx context.Context) error {
 		return finish(errors.New("stop app: cronjob is not initialized"))
 	}
 	a.stopEmbeddedAgent()
+	service.StopFleetBackupScheduler()
 	service.StopPullPoller()
 	service.StopLocalNodeCollector()
 	if err := a.cronJob.StopAndWait(stopCtx); err != nil {

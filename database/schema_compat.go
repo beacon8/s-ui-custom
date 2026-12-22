@@ -14,11 +14,11 @@ import (
 	"gorm.io/gorm"
 )
 
-// currentBackupLayout identifies the exact 22-table schema written by current
+// currentBackupLayout identifies the exact 25-table schema written by current
 // BuildBackup/BuildBackupFromDB output. It is independent from the release
-// version (which intentionally stayed 1.9.0 across phases 02/03/06B), so a new
-// package missing a table can never be mistaken for a historical layout.
-const currentBackupLayout = "s-ui-22"
+// version, so a new package missing a table can never be mistaken for a
+// historical layout.
+const currentBackupLayout = "s-ui-23"
 
 // legacyBaseTables is the confirmed 01F/16-table layout (before client_inbounds).
 var legacyBaseTables = []string{
@@ -55,6 +55,7 @@ func legacyLayouts() []*backupLayout {
 		mk("19", "client_inbounds", "client_egress_bindings", "client_usage"),
 		mk("20", "client_inbounds", "client_egress_bindings", "client_usage", "client_idempotencies"),
 		mk("21", "client_inbounds", "client_egress_bindings", "client_usage", "client_idempotencies", "traffic_checkpoints"),
+		mk("22", "client_inbounds", "client_egress_bindings", "client_usage", "client_idempotencies", "traffic_checkpoints", "managed_nodes"),
 	}
 }
 
@@ -186,7 +187,20 @@ func resolveBackupLayout(manifest *BackupManifest, specs []backupTableSpec) (*ba
 			if err := validateCurrentLayoutExclusionSet(excluded, true); err != nil {
 				return nil, err
 			}
-			return &backupLayout{Key: "22", Tables: currentSet, Legacy: false}, nil
+			return &backupLayout{Key: "23", Tables: currentSet, Legacy: false}, nil
+		case "s-ui-22":
+			layout22 := legacyLayoutByKey("22")
+			if !sameTableSet(seen, layout22.Tables) {
+				missing := missingTableNames(layout22.Tables, seen)
+				if len(missing) > 0 {
+					return nil, fmt.Errorf("backup manifest is missing tables: %s", strings.Join(missing, ", "))
+				}
+				return nil, errors.New("backup manifest table set does not match its schema layout")
+			}
+			if err := validateCurrentLayoutExclusionSet(excluded, true); err != nil {
+				return nil, err
+			}
+			return layout22, nil
 		case "s-ui-21":
 			layout21 := legacyLayoutByKey("21")
 			if !sameTableSet(seen, layout21.Tables) {
@@ -222,7 +236,9 @@ func resolveBackupLayout(manifest *BackupManifest, specs []backupTableSpec) (*ba
 		if !sameTableSet(seen, layout.Tables) {
 			continue
 		}
-		if layout.Key == "21" {
+		if layout.Key == "22" {
+			return nil, errors.New(`unlabeled 22-table backup is not accepted; schemaLayout "s-ui-22" marker is required`)
+		} else if layout.Key == "21" {
 			return nil, errors.New(`unlabeled 21-table backup is not accepted; schemaLayout "s-ui-21" marker is required`)
 		} else if layout.Key == "20" {
 			// An unlabeled 20-table package is old current only when the
@@ -243,7 +259,7 @@ func resolveBackupLayout(manifest *BackupManifest, specs []backupTableSpec) (*ba
 		return layout, nil
 	}
 	if sameTableSet(seen, currentSet) {
-		return nil, fmt.Errorf("unlabeled 22-table backup is not accepted; schemaLayout %q marker is required", currentBackupLayout)
+		return nil, fmt.Errorf("unlabeled 25-table backup is not accepted; schemaLayout %q marker is required", currentBackupLayout)
 	}
 	missing := missingTableNames(currentSet, seen)
 	if len(missing) > 0 {
@@ -289,7 +305,7 @@ func normalizeLegacyBackup(path string, manifest *BackupManifest, specs []backup
 	if !layout.Legacy {
 		return path, manifest, nil, nil
 	}
-	if layout.Key != "20" && layout.Key != "21" {
+	if layout.Key != "20" && layout.Key != "21" && layout.Key != "22" {
 		if err := legacyExclusionsSafeForRebuild(manifest); err != nil {
 			return "", nil, nil, err
 		}
@@ -329,7 +345,7 @@ func normalizeLegacyBackup(path string, manifest *BackupManifest, specs []backup
 	// 02 business backfills, even if the old package carried no migration markers.
 	// Layouts 16-19 continue to clear markers only for tables absent from that
 	// historical layout and run the existing controlled backfill.
-	if layout.Key != "20" && layout.Key != "21" {
+	if layout.Key != "20" && layout.Key != "21" && layout.Key != "22" {
 		var clearMarkers []string
 		if !layout.has("client_inbounds") {
 			clearMarkers = append(clearMarkers, dataMarker02A)

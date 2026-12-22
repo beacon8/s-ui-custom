@@ -64,7 +64,7 @@ func TestManagedNodesCRUDAndSuibakRoundtrip(t *testing.T) {
 		}
 
 		path, manifest := writeSuibakToFile(t, "")
-		if manifest.SchemaLayout != "s-ui-22" || len(manifest.Tables) != 22 {
+		if manifest.SchemaLayout != "s-ui-23" || len(manifest.Tables) != 25 {
 			t.Fatalf("unexpected manifest: layout=%q tables=%d", manifest.SchemaLayout, len(manifest.Tables))
 		}
 		if !backupManifestHasTable(manifest, "managed_nodes") {
@@ -125,8 +125,8 @@ func TestLegacy21BackupRestoresInto22WithEmptyManagedNodes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("restore legacy s-ui-21: %v", err)
 		}
-		if res.Manifest.SchemaLayout != "s-ui-22" || len(res.Manifest.Tables) != 22 {
-			t.Fatalf("normalized manifest = layout:%q tables:%d, want s-ui-22/22", res.Manifest.SchemaLayout, len(res.Manifest.Tables))
+		if res.Manifest.SchemaLayout != "s-ui-23" || len(res.Manifest.Tables) != 25 {
+			t.Fatalf("normalized manifest = layout:%q tables:%d, want s-ui-23/22", res.Manifest.SchemaLayout, len(res.Manifest.Tables))
 		}
 		var count int64
 		database.GetDB().Model(&model.ManagedNode{}).Count(&count)

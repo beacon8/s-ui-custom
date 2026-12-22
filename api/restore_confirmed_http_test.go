@@ -126,7 +126,7 @@ func runCookieRestoreSwapCase(t *testing.T, aBytes, bBytes []byte, wantTables in
 	if wantLayout != "" && preview.Manifest.SchemaLayout != wantLayout {
 		t.Fatalf("preview layout=%q want %q", preview.Manifest.SchemaLayout, wantLayout)
 	}
-	if wantLayout == "s-ui-22" && !apiManifestHasTable(preview.Manifest, "traffic_checkpoints") {
+	if wantLayout == "s-ui-23" && !apiManifestHasTable(preview.Manifest, "traffic_checkpoints") {
 		t.Fatalf("preview manifest missing checkpoint table: %+v", preview.Manifest)
 	}
 	if wantTables > 0 && len(preview.Manifest.Tables) != wantTables {
@@ -213,7 +213,7 @@ func TestCookieHTTPRestoreConfirmedRejectsReplacementAtOuterBoundary(t *testing.
 		wantTables int
 		wantLayout string
 	}{
-		{name: "current", a: currentA, b: currentB, wantTables: 22, wantLayout: "s-ui-22"},
+		{name: "current", a: currentA, b: currentB, wantTables: 25, wantLayout: "s-ui-23"},
 		{name: "legacy16", a: legacyA, b: legacyB, wantTables: 16, wantLayout: ""},
 	} {
 		for _, stage := range []string{"before_confirm", "after_revalidate"} {
@@ -314,7 +314,7 @@ func TestCookieHTTPRestoreConfirmedCurrentSuccessAndSafetyBackup(t *testing.T) {
 		Manifest   database.BackupManifest `json:"manifest"`
 	}
 	iv5DecodeObj(t, previewMsg, &preview)
-	if preview.UploadID == "" || !preview.Compatible || preview.Manifest.SchemaLayout != "s-ui-22" || !apiManifestHasTable(preview.Manifest, "traffic_checkpoints") {
+	if preview.UploadID == "" || !preview.Compatible || preview.Manifest.SchemaLayout != "s-ui-23" || !apiManifestHasTable(preview.Manifest, "traffic_checkpoints") {
 		t.Fatalf("preview = %+v", preview)
 	}
 	status, confirmMsg, confirmRaw := iv5PostAction(t, client, srv.URL, "restoreConfirm", url.Values{"uploadId": {preview.UploadID}})
@@ -333,10 +333,10 @@ func TestCookieHTTPRestoreConfirmedCurrentSuccessAndSafetyBackup(t *testing.T) {
 		t.Fatalf("safety backup missing: %v", err)
 	}
 	safetyManifest, err := database.InspectBackup(confirmed.SafetyBackup)
-	if err != nil || safetyManifest.SchemaLayout != "s-ui-22" || len(safetyManifest.Tables) != 22 || !apiManifestHasTable(*safetyManifest, "traffic_checkpoints") {
+	if err != nil || safetyManifest.SchemaLayout != "s-ui-23" || len(safetyManifest.Tables) != 25 || !apiManifestHasTable(*safetyManifest, "traffic_checkpoints") {
 		t.Fatalf("safety backup manifest = %+v err=%v", safetyManifest, err)
 	}
-	if confirmed.Manifest.SchemaLayout != "s-ui-22" || len(confirmed.Manifest.Tables) != 22 || !apiManifestHasTable(confirmed.Manifest, "traffic_checkpoints") {
+	if confirmed.Manifest.SchemaLayout != "s-ui-23" || len(confirmed.Manifest.Tables) != 25 || !apiManifestHasTable(confirmed.Manifest, "traffic_checkpoints") {
 		t.Fatalf("confirmed manifest = %+v", confirmed.Manifest)
 	}
 	var restored model.Client
@@ -432,7 +432,7 @@ func TestCookieHTTPRestoreConfirmedExcludedManifestRepresentations(t *testing.T)
 				Manifest     database.BackupManifest `json:"manifest"`
 			}
 			iv5DecodeObj(t, confirmMsg, &confirmed)
-			if confirmed.SafetyBackup == "" || confirmed.Manifest.SchemaLayout != "s-ui-22" || !apiManifestHasTable(confirmed.Manifest, "traffic_checkpoints") {
+			if confirmed.SafetyBackup == "" || confirmed.Manifest.SchemaLayout != "s-ui-23" || !apiManifestHasTable(confirmed.Manifest, "traffic_checkpoints") {
 				t.Fatalf("confirm %s = %+v", tc.name, confirmed)
 			}
 			if _, err := os.Stat(confirmed.SafetyBackup); err != nil {

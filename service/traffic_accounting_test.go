@@ -36,8 +36,8 @@ func setupTrafficAccountingDB(t *testing.T) *gorm.DB {
 			t.Fatal(err)
 		}
 	}
-	if tableCount != 22 {
-		t.Fatalf("production InitDB schema tables = %d, want 22", tableCount)
+	if tableCount != 25 {
+		t.Fatalf("production InitDB schema tables = %d, want 25", tableCount)
 	}
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {

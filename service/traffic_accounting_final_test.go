@@ -149,8 +149,8 @@ func finalFixture(t *testing.T, smux bool, name, uuid string) (*gorm.DB, *model.
 		inboundOptions = map[string]any{"multiplex": map[string]any{"enabled": true}}
 	}
 	db, inbound, inboundPort := setupProductionApplyCore(t, inboundOptions)
-	if count := v7b6ProductionTableCount(t, db); count != 22 {
-		t.Fatalf("production InitDB tables = %d, want 22", count)
+	if count := v7b6ProductionTableCount(t, db); count != 25 {
+		t.Fatalf("production InitDB tables = %d, want 25", count)
 	}
 	echoPort := iv306aStartEcho(t)
 	row := saveVLESSClientNew(t, name, uuid, []uint{inbound.Id})
@@ -1488,11 +1488,11 @@ func TestTrafficAccountingFinalSettlementRestoredSnapshotBothBackends(t *testing
 		if err := f.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if manifest.SchemaLayout != "s-ui-22" {
-			t.Fatalf("backup layout = %q, want s-ui-22", manifest.SchemaLayout)
+		if manifest.SchemaLayout != "s-ui-23" {
+			t.Fatalf("backup layout = %q, want s-ui-23", manifest.SchemaLayout)
 		}
 		inspected, err := database.InspectBackup(backupPath)
-		if err != nil || inspected.SchemaLayout != "s-ui-22" {
+		if err != nil || inspected.SchemaLayout != "s-ui-23" {
 			t.Fatalf("InspectBackup layout=%q err=%v", inspected.SchemaLayout, err)
 		}
 

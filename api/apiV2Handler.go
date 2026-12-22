@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/subtle"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/database"
+	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util/common"
 
@@ -45,8 +47,9 @@ func NewAPIv2Handler(g *gin.RouterGroup, guard ...func(context.Context, string, 
 // NewInternalAPIv2Handler mounts the full apiv2 route surface for trusted
 // in-process callers (specifically the embedded panel-mode reverse tunnel
 // agent). Callers are already authenticated at the hub by HMAC-SHA256 + admin
-// session, so no child API token is required; the hub actor is read from
-// X-SUI-Hub-User.
+// session, so no child API token is required; if X-SUI-Hub-User does not exist
+// locally, it resolves the first local admin user so database admin operations
+// (getdb/restorePreview/restoreConfirm) work across hubs with different usernames.
 func NewInternalAPIv2Handler(g *gin.RouterGroup, guard ...func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error)) *APIv2Handler {
 	a := &APIv2Handler{}
 	if len(guard) > 0 {
@@ -54,15 +57,33 @@ func NewInternalAPIv2Handler(g *gin.RouterGroup, guard ...func(context.Context, 
 	}
 	g.Use(databaseSwitchFenceMiddleware(g.BasePath()))
 	g.Use(func(c *gin.Context) {
-		actor := c.GetHeader(HeaderHubUser)
-		if actor == "" {
-			actor = "hub-admin"
-		}
+		actor := resolveInternalTunnelActor(c.GetHeader(HeaderHubUser))
 		c.Set(tokenUserKey, actor)
 		c.Next()
 	})
 	a.registerRoutes(g)
 	return a
+}
+
+func resolveInternalTunnelActor(hubUser string) string {
+	db := database.GetDB()
+	candidate := strings.TrimSpace(hubUser)
+	if db != nil {
+		if candidate != "" {
+			var u model.User
+			if err := db.Model(&model.User{}).Select("username").Where("username = ?", candidate).Order("id ASC").First(&u).Error; err == nil && u.Username != "" {
+				return u.Username
+			}
+		}
+		var first model.User
+		if err := db.Model(&model.User{}).Select("username").Order("id ASC").First(&first).Error; err == nil && first.Username != "" {
+			return first.Username
+		}
+	}
+	if candidate != "" {
+		return candidate
+	}
+	return "hub-admin"
 }
 
 func (a *APIv2Handler) initRouter(g *gin.RouterGroup) {
@@ -78,6 +99,7 @@ func (a *APIv2Handler) registerRoutes(g *gin.RouterGroup) {
 	g.POST("/:postAction", a.postHandler)
 	g.GET("/:getAction", a.getHandler)
 	registerNodeRoutes(g)
+	registerFleetBackupRoutes(g, &a.ApiService)
 	registerClientResourceRoutes(g, func(c *gin.Context) string { return a.tokenUsername(c) })
 	registerOutboundPageRoutes(g)
 	registerInboundPageRoutes(g)

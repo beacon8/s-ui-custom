@@ -120,7 +120,7 @@ func TestTrafficProtectedRestoreRejectsOldBackupAndPassesFreshBothBackends(t *te
 		if res.SafetyBackup == "" {
 			t.Fatal("failed protected restore did not preserve safety backup result path")
 		}
-		if safetyManifest, inspectErr := database.InspectBackup(res.SafetyBackup); inspectErr != nil || safetyManifest.SchemaLayout != "s-ui-22" {
+		if safetyManifest, inspectErr := database.InspectBackup(res.SafetyBackup); inspectErr != nil || safetyManifest.SchemaLayout != "s-ui-23" {
 			t.Fatalf("safety backup after failed restore = %+v err=%v", safetyManifest, inspectErr)
 		}
 		requireUsage(t, db, client.Id, 12, 14, "old backup rollback")
@@ -148,7 +148,7 @@ func TestTrafficProtectedRestoreRejectsOldBackupAndPassesFreshBothBackends(t *te
 		if okRes.SafetyBackup == "" {
 			t.Fatal("fresh protected restore returned no safety backup")
 		}
-		if safetyManifest, inspectErr := database.InspectBackup(okRes.SafetyBackup); inspectErr != nil || safetyManifest.SchemaLayout != "s-ui-22" {
+		if safetyManifest, inspectErr := database.InspectBackup(okRes.SafetyBackup); inspectErr != nil || safetyManifest.SchemaLayout != "s-ui-23" {
 			t.Fatalf("fresh safety backup = %+v err=%v", safetyManifest, inspectErr)
 		}
 		requireUsage(t, db, client.Id, 12, 14, "fresh protected restore")

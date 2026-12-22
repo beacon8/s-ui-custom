@@ -60,11 +60,11 @@ func TestTrafficAccountingRestoreBackupConfirmedRejectsStaleLedgerBothBackends(t
 		if err != nil {
 			t.Fatalf("InspectBackup: %v", err)
 		}
-		if inspected.SchemaLayout != "s-ui-22" {
-			t.Fatalf("backup schema layout = %q, want s-ui-22", inspected.SchemaLayout)
+		if inspected.SchemaLayout != "s-ui-23" {
+			t.Fatalf("backup schema layout = %q, want s-ui-23", inspected.SchemaLayout)
 		}
-		if manifest.SchemaLayout != "s-ui-22" {
-			t.Fatalf("build manifest layout = %q, want s-ui-22", manifest.SchemaLayout)
+		if manifest.SchemaLayout != "s-ui-23" {
+			t.Fatalf("build manifest layout = %q, want s-ui-23", manifest.SchemaLayout)
 		}
 
 		// Submit newer batch2 after the backup (DB + ledger move to 12/14).

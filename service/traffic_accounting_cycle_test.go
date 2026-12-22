@@ -424,8 +424,8 @@ func cycleRequireNoPending(t *testing.T, acc *TrafficAccounting, tracker *core.S
 func cycleProductionFixture(t *testing.T, name, uuid string) (*gorm.DB, *model.Inbound, *core.Box, *core.SessionTracker, *iv306aEchoConn, int, int) {
 	t.Helper()
 	db, inbound, inboundPort := setupProductionApplyCore(t, nil)
-	if count := v7b6ProductionTableCount(t, db); count != 22 {
-		t.Fatalf("production InitDB tables = %d, want 22", count)
+	if count := v7b6ProductionTableCount(t, db); count != 25 {
+		t.Fatalf("production InitDB tables = %d, want 25", count)
 	}
 	echoPort := iv306aStartEcho(t)
 	row := saveVLESSClientNew(t, name, uuid, []uint{inbound.Id})
@@ -1426,8 +1426,8 @@ func TestTrafficAccountingCycleReconcileNoTrackerReopenBothBackends(t *testing.T
 				_ = sqlConn.Close()
 			}
 		})
-		if count := v7b6ProductionTableCount(t, db); count != 22 {
-			t.Fatalf("reopened InitDB tables = %d, want 22", count)
+		if count := v7b6ProductionTableCount(t, db); count != 25 {
+			t.Fatalf("reopened InitDB tables = %d, want 25", count)
 		}
 		reopened, err := NewTrafficAccounting(spoolDir)
 		if err != nil {
@@ -1741,8 +1741,8 @@ func cycleOpenOtherDatabase(t *testing.T) *gorm.DB {
 			_ = sqlDB.Close()
 		}
 	})
-	if count := v7b6ProductionTableCount(t, db); count != 22 {
-		t.Fatalf("other target InitDB tables = %d, want 22", count)
+	if count := v7b6ProductionTableCount(t, db); count != 25 {
+		t.Fatalf("other target InitDB tables = %d, want 25", count)
 	}
 	return db
 }
@@ -1847,8 +1847,8 @@ func TestTrafficAccountingCycleSafetyBasicsBothBackends(t *testing.T) {
 		publishOnlineResources(&onlines{Inbound: []string{"sentinel-in"}, Outbound: []string{"sentinel-out"}, User: []string{"sentinel-user"}})
 
 		db, _, _ := setupProductionApplyCore(t, nil)
-		if count := v7b6ProductionTableCount(t, db); count != 22 {
-			t.Fatalf("production InitDB tables = %d, want 22", count)
+		if count := v7b6ProductionTableCount(t, db); count != 25 {
+			t.Fatalf("production InitDB tables = %d, want 25", count)
 		}
 		box := corePtr.GetInstance()
 		if box == nil || box.SessionTracker() == nil {
@@ -2074,11 +2074,11 @@ func TestTrafficAccountingCycleOldBackupRestoreRejectedBothBackends(t *testing.T
 		if err := f.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if manifest.SchemaLayout != "s-ui-22" {
-			t.Fatalf("build manifest layout = %q, want s-ui-22", manifest.SchemaLayout)
+		if manifest.SchemaLayout != "s-ui-23" {
+			t.Fatalf("build manifest layout = %q, want s-ui-23", manifest.SchemaLayout)
 		}
 		inspected, err := database.InspectBackup(backupPath)
-		if err != nil || inspected.SchemaLayout != "s-ui-22" {
+		if err != nil || inspected.SchemaLayout != "s-ui-23" {
 			t.Fatalf("InspectBackup layout=%q err=%v", inspected.SchemaLayout, err)
 		}
 

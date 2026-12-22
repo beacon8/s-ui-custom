@@ -44,6 +44,7 @@ func (s *NodeService) registry() *NodeRegistry {
 // NodeView is the sanitized API projection returned by GET /nodes.
 type NodeView struct {
 	model.ManagedNode
+	Role        string               `json:"role"`
 	Online      bool                 `json:"online"`
 	ConnectedAt int64                `json:"connectedAt"`
 	Snapshot    *NodeMetricsSnapshot `json:"snapshot,omitempty"`
@@ -53,8 +54,9 @@ type NodeView struct {
 
 // NodeListResponse bundles managed nodes and the hub's own local snapshot.
 type NodeListResponse struct {
-	Nodes []NodeView           `json:"nodes"`
-	Local *NodeMetricsSnapshot `json:"local"`
+	Nodes     []NodeView           `json:"nodes"`
+	Local     *NodeMetricsSnapshot `json:"local"`
+	LocalRole string               `json:"localRole"`
 }
 
 // NodeCreateRequest carries fields allowed when creating a node.
@@ -165,6 +167,7 @@ func (s *NodeService) toView(n model.ManagedNode) NodeView {
 	n.LastSeenAt = lastSeen
 	return NodeView{
 		ManagedNode: n,
+		Role:        model.NodeRoleSecondary,
 		Online:      st.Online && n.Enabled,
 		ConnectedAt: st.ConnectedAt,
 		Snapshot:    st.Snapshot,
@@ -188,8 +191,9 @@ func (s *NodeService) ListNodes() (NodeListResponse, error) {
 	}
 	localSnap := LocalNodeSnapshot()
 	return NodeListResponse{
-		Nodes: views,
-		Local: &localSnap,
+		Nodes:     views,
+		Local:     &localSnap,
+		LocalRole: model.NodeRolePrimary,
 	}, nil
 }
 

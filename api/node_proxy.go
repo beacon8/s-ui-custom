@@ -37,10 +37,10 @@ func isReservedLocalRoute(relPath string) bool {
 		relPath = "/" + relPath
 	}
 	switch relPath {
-	case "/login", "/logout", "/nodes", "/users", "/addToken", "/deleteToken", "/changePass":
+	case "/login", "/logout", "/nodes", "/fleetBackups", "/users", "/addToken", "/deleteToken", "/changePass":
 		return true
 	}
-	if strings.HasPrefix(relPath, "/nodes/") {
+	if strings.HasPrefix(relPath, "/nodes/") || strings.HasPrefix(relPath, "/fleetBackups/") {
 		return true
 	}
 	return false

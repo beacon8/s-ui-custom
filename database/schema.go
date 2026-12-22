@@ -42,6 +42,9 @@ func schema() []table {
 		{"client_usage", &model.ClientUsage{}, copyClientUsage},
 		{"traffic_checkpoints", &model.TrafficCheckpoint{}, copyRows[model.TrafficCheckpoint]},
 		{"managed_nodes", &model.ManagedNode{}, copyRows[model.ManagedNode]},
+		{"fleet_backup_plans", &model.FleetBackupPlan{}, copyRows[model.FleetBackupPlan]},
+		{"fleet_backups", &model.FleetBackup{}, copyRows[model.FleetBackup]},
+		{"fleet_backup_logs", &model.FleetBackupLog{}, copyRows[model.FleetBackupLog]},
 	}
 }
 

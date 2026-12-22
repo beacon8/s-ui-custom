@@ -98,7 +98,7 @@ func TestSuibakRoundTripBothBackends(t *testing.T) {
 		if manifest.PayloadSHA256 == "" || manifest.PayloadBytes == 0 {
 			t.Fatal("manifest missing payload checksum/size")
 		}
-		if manifest.SchemaLayout != "s-ui-22" || len(manifest.Tables) != 22 || !backupManifestHasTable(manifest, "traffic_checkpoints") {
+		if manifest.SchemaLayout != "s-ui-23" || len(manifest.Tables) != 25 || !backupManifestHasTable(manifest, "traffic_checkpoints") {
 			t.Fatalf("current manifest = layout:%q tables:%d checkpoint:%v", manifest.SchemaLayout, len(manifest.Tables), backupManifestHasTable(manifest, "traffic_checkpoints"))
 		}
 		inspected, err := database.InspectBackup(backupPath)
@@ -108,8 +108,8 @@ func TestSuibakRoundTripBothBackends(t *testing.T) {
 		if len(inspected.Tables) != len(manifest.Tables) {
 			t.Fatalf("inspected tables = %d, want %d", len(inspected.Tables), len(manifest.Tables))
 		}
-		if inspected.SchemaLayout != "s-ui-22" || !backupManifestHasTable(*inspected, "traffic_checkpoints") {
-			t.Fatalf("inspected manifest missing s-ui-22 checkpoint table: %+v", inspected)
+		if inspected.SchemaLayout != "s-ui-23" || !backupManifestHasTable(*inspected, "traffic_checkpoints") {
+			t.Fatalf("inspected manifest missing s-ui-23 checkpoint table: %+v", inspected)
 		}
 
 		db := database.GetDB()
@@ -217,6 +217,7 @@ var allBackupTables = []string{
 	"subscription_groups", "subscription_members", "relay_plans",
 	"subscription_relay_bindings", "client_inbounds", "client_egress_bindings", "client_usage",
 	"client_idempotencies", "traffic_checkpoints", "managed_nodes",
+	"fleet_backup_plans", "fleet_backups", "fleet_backup_logs",
 }
 
 func backupManifestHasTable(m database.BackupManifest, name string) bool {
@@ -259,7 +260,7 @@ func writeCraftedBackupOpt(t *testing.T, manifest map[string]any, ndjson string,
 			}
 		}
 		manifest["tables"] = tables
-		manifest["schemaLayout"] = "s-ui-22"
+		manifest["schemaLayout"] = "s-ui-23"
 	}
 	var compressed bytes.Buffer
 	gz := gzip.NewWriter(&compressed)

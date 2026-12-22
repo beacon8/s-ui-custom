@@ -45,6 +45,9 @@ func seedEveryTable(t *testing.T) {
 		&model.ClientIdempotency{ActorId: 1, IdemKey: "seed-key", RequestHash: "seed-hash", Kind: "test", Result: "{}", CreatedAt: 1},
 		&model.TrafficCheckpoint{Instance: "seed-instance", LastBatchID: 1, LastDigest: strings.Repeat("a", 64), UpdatedAt: 1},
 		&model.ManagedNode{NodeKey: "nd_seed", Name: "seed-node", ConnectMode: model.NodeConnectAgent, Capability: model.NodeCapabilityPanel, SecretHash: "seedhash", Enabled: true, CreatedAt: 1, UpdatedAt: 1},
+		&model.FleetBackupPlan{Name: "plan-seed", Enabled: true, TargetsJson: `["local"]`, ScheduleType: model.FleetScheduleDaily, TimeOfDay: "03:00", Retention: 7, CreatedAt: 1, UpdatedAt: 1},
+		&model.FleetBackup{BackupUid: "arc_seed", TargetKey: "local", TargetRole: model.NodeRolePrimary, TargetName: "hub", Trigger: model.FleetTriggerManual, FileName: "local/manual-1-abcd.suibak", SizeBytes: 123, PayloadSha256: strings.Repeat("b", 64), DbType: "sqlite", SchemaVersion: "1.10.7", SchemaLayout: "s-ui-23", CreatedAt: 1},
+		&model.FleetBackupLog{RunId: "bk_seed", Action: model.FleetActionBackup, Trigger: model.FleetTriggerManual, TargetKey: "local", TargetRole: model.NodeRolePrimary, TargetName: "hub", BackupId: 1, Status: model.FleetStatusSuccess, SizeBytes: 123, DurationMs: 10, Actor: "admin", StartedAt: 1, FinishedAt: 2},
 	}
 	for _, row := range rows {
 		if err := db.Create(row).Error; err != nil {

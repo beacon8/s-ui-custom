@@ -1510,7 +1510,7 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		// them must not rerun 02 backfills merely because a migration marker is
 		// absent. Older layouts were normalized with their required backfill
 		// above (and carry markers), so only keep the legacy re-check there.
-		if sourceLayout.Key != "20" && sourceLayout.Key != "21" && sourceLayout.Key != "22" {
+		if sourceLayout.Key != "20" && sourceLayout.Key != "21" && sourceLayout.Key != "22" && sourceLayout.Key != "23" {
 			if err := runDataMigration(workDB, config.DBSQLite); err != nil {
 				return fail(err)
 			}

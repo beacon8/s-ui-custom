@@ -228,7 +228,7 @@ func TestRestorePreviewConfirmOldVersionExcludedClearHTTP(t *testing.T) {
 		if preview.UploadID == "" || !preview.Compatible || preview.CurrentDBType != mustCurrentDBType(t) {
 			t.Fatalf("old version preview = %+v raw=%s", preview, raw)
 		}
-		if preview.Manifest.SchemaVersion != "1.10.5" || preview.Manifest.SchemaLayout != "s-ui-22" || len(preview.Manifest.Excluded) != 2 {
+		if preview.Manifest.SchemaVersion != "1.10.5" || preview.Manifest.SchemaLayout != "s-ui-23" || len(preview.Manifest.Excluded) != 2 {
 			t.Fatalf("old version preview manifest = %+v", preview.Manifest)
 		}
 		var sentinelBefore int64

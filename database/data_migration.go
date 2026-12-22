@@ -105,7 +105,7 @@ func authoritativeLayoutMarkerValue(layoutKey string) string {
 // still recorded even when settings was excluded; controlled migration keeps
 // its explicit preserve semantics and leaves target settings untouched.
 func ensureAuthoritativeLayoutMarkers(tx *gorm.DB, layoutKey string, excludedNames []string, settingsCleared bool) error {
-	if layoutKey != "20" && layoutKey != "21" && layoutKey != "22" {
+	if layoutKey != "20" && layoutKey != "21" && layoutKey != "22" && layoutKey != "23" {
 		return nil
 	}
 	if !settingsCleared {
