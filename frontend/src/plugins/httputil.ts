@@ -4,6 +4,7 @@ import router from '@/router'
 import { push } from 'notivue'
 import { clearAuthenticated } from './auth'
 import Data from '@/store/modules/data'
+import useNodesStore from '@/store/modules/nodes'
 import axios from 'axios'
 import type { AxiosRequestConfig } from 'axios'
 
@@ -24,6 +25,7 @@ export interface Msg<T = unknown> {
 interface RequestError {
   response?: {
     status?: number
+    headers?: Record<string, string | undefined>
     data?: {
       success?: boolean
       msg?: string
@@ -116,12 +118,50 @@ function isMsg(obj: unknown): obj is Msg {
 // Keep that envelope instead of collapsing it to "AxiosError", so the caller
 // can show obj.code and bounded failure details. Old callers only ever saw a
 // false result and still do.
+const PROXY_ERROR_CODES = new Set([
+  'NODE_OFFLINE',
+  'UPSTREAM_AUTH_FAILED',
+  'NODE_MONITOR_ONLY',
+  'NODE_DISABLED',
+  'PROXY_LOOP',
+  'UPSTREAM_ERROR',
+])
+
+function _extractProxyErrorCode(err: RequestError): string | null {
+  const hdr = err?.response?.headers?.['x-sui-proxy-error']
+  if (hdr) return hdr.toUpperCase()
+  const obj = err?.response?.data?.obj
+  if (obj && typeof obj === 'object' && 'code' in obj) {
+    const code = String((obj as Record<string, unknown>).code ?? '')
+    if (PROXY_ERROR_CODES.has(code)) return code
+  }
+  return null
+}
+
 function _errorToMsg<T>(e: unknown): Msg<T> | null {
   if (axios.isCancel(e)) {
     return _objectlessMsg<T>(false, "")
   }
   const err = e as RequestError
   const status = err?.response?.status
+  const proxyCode = _extractProxyErrorCode(err)
+  if (proxyCode) {
+    const rawMsg = err?.response?.data?.msg || proxyCode
+    try {
+      const nodesStore = useNodesStore()
+      if (proxyCode === 'NODE_OFFLINE' || proxyCode === 'UPSTREAM_AUTH' || proxyCode === 'UPSTREAM_AUTH_FAILED' || proxyCode === 'NODE_MONITOR_ONLY') {
+        nodesStore.setProxyError(proxyCode === 'UPSTREAM_AUTH' ? 'UPSTREAM_AUTH_FAILED' : proxyCode, rawMsg)
+      }
+    } catch {
+      // ignore if pinia is not active in unit tests
+    }
+    return {
+      success: false,
+      msg: rawMsg,
+      obj: (err?.response?.data?.obj ?? { code: proxyCode }) as T,
+      status,
+    }
+  }
   if (_sessionExpired(status, err?.response?.data?.msg)) {
     push.error({ title: i18n.global.t('invalidLogin') })
     logout()

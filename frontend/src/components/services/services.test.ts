@@ -74,14 +74,14 @@ describe('/services bounded data', () => {
     expect(Data().services).toHaveLength(0)
     const view = await mountedServices(true)
     expect(view.text()).toContain(row.tag)
-    expectOnly('api/checkUpdate', 'api/status', 'api/clients/bootstrap', 'api/services/page')
+    expectOnly('api/checkUpdate', 'api/nodes', 'api/status', 'api/clients/bootstrap', 'api/services/page')
     expect(transport.find('GET', 'api/services/page')[0].params).toEqual({ page: 1, q: '', limit: 20 })
     await vi.advanceTimersByTimeAsync(9999)
     expect(transport.find('GET', 'api/services/page')).toHaveLength(1)
     await vi.advanceTimersByTimeAsync(1)
     expect(transport.find('GET', 'api/services/page')).toHaveLength(2)
     expect(transport.find('GET', 'api/clients/bootstrap')).toHaveLength(2)
-    expectOnly('api/checkUpdate', 'api/status', 'api/clients/bootstrap', 'api/services/page')
+    expectOnly('api/checkUpdate', 'api/nodes', 'api/status', 'api/clients/bootstrap', 'api/services/page')
   })
 
   it('shows a placeholder for null or omitted ports and preserves numeric ports including zero', async () => {
@@ -120,7 +120,7 @@ describe('/services bounded data', () => {
     await router.push('/services')
     await flushPromises()
     expect(wrapper!.findComponent(Service).exists()).toBe(false)
-    expectOnly('api/checkUpdate', 'api/status', 'api/clients/bootstrap', 'api/services/page', 'api/services/7/detail')
+    expectOnly('api/checkUpdate', 'api/nodes', 'api/status', 'api/clients/bootstrap', 'api/services/page', 'api/services/7/detail')
   })
 
   it('uses a cursor for the next page, reacts to limits and search, and falls back after deleting the final row', async () => {

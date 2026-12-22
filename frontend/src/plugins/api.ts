@@ -1,5 +1,6 @@
 import axios from 'axios'
 import type { CancelTokenSource } from 'axios'
+import { ACTIVE_NODE_STORAGE_KEY, isReservedHubApiPath } from '@/types/nodes'
 
 // Everything below is configured on the instance this module exports. It used
 // to be set on the global axios default and the exported instance was created
@@ -57,6 +58,20 @@ api.interceptors.request.use(
 
         if (config.data instanceof FormData) {
             config.headers['Content-Type'] = 'multipart/form-data'
+        }
+
+        // Attach X-SUI-Node-ID for transparent hub proxy when managing a remote node.
+        try {
+            const activeNodeId = typeof sessionStorage !== 'undefined'
+                ? sessionStorage.getItem(ACTIVE_NODE_STORAGE_KEY)
+                : null
+            if (activeNodeId && activeNodeId !== 'local' && !isReservedHubApiPath(config.url)) {
+                config.headers['X-SUI-Node-ID'] = activeNodeId
+            } else if (config.headers && 'X-SUI-Node-ID' in config.headers) {
+                delete config.headers['X-SUI-Node-ID']
+            }
+        } catch {
+            // ignore sessionStorage access errors
         }
         return config
     },

@@ -10,6 +10,34 @@
         :is-mobile="isMobile"
         @toggle-drawer="toggleDrawer"
       />
+      <a-alert
+        v-if="nodesStore.isRemote"
+        banner
+        :type="nodesStore.proxyError ? 'error' : 'info'"
+        show-icon
+      >
+        <template #message>
+          <div class="remote-node-banner">
+            <span>
+              {{ $t('nodes.managingRemote', { name: nodesStore.activeNode?.name || `#${nodesStore.activeNodeId}` }) }}
+              <template v-if="nodesStore.activeNodeEgress">
+                ({{ nodesStore.activeNodeEgress }})
+              </template>
+              <template v-if="nodesStore.proxyError">
+                — {{ nodesStore.proxyError.message }}
+              </template>
+            </span>
+            <a-button
+              size="small"
+              type="primary"
+              ghost
+              @click="returnToLocal"
+            >
+              {{ $t('nodes.returnLocal') }}
+            </a-button>
+          </div>
+        </template>
+      </a-alert>
       <core-banner />
       <default-view />
     </a-layout>
@@ -23,9 +51,17 @@ import DefaultBar from './AppBar.vue'
 import Drawer from './Drawer.vue'
 import DefaultView from './View.vue'
 import Data from '@/store/modules/data'
+import useNodesStore from '@/store/modules/nodes'
 import UpdateModal from '@/layouts/modals/Update.vue'
 import CoreBanner from '@/components/CoreBanner.vue'
 import { storeToRefs } from 'pinia'
+
+const nodesStore = useNodesStore()
+const returnToLocal = () => {
+  nodesStore.selectNode('local')
+  void Data().loadClientsBootstrap()
+  void Data().loadOnlineSummary()
+}
 
 const isMobile = ref(typeof window !== 'undefined' ? window.innerWidth < 960 : false)
 const displayDrawer = ref(!isMobile.value)
@@ -53,3 +89,13 @@ onUnmounted(() => {
   window.removeEventListener('resize', handleResize)
 })
 </script>
+
+<style scoped>
+.remote-node-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+</style>

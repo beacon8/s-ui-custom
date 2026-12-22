@@ -24,6 +24,29 @@
     </a-typography-title>
 
     <a-space align="center">
+      <a-select
+        v-if="!isMobile"
+        :value="nodesStore.activeNodeId"
+        size="small"
+        style="min-width: 140px; max-width: 210px;"
+        :dropdown-match-select-width="false"
+        @change="onSwitchNode"
+      >
+        <a-select-option value="local">
+          {{ $t('nodes.local') }}
+        </a-select-option>
+        <a-select-option
+          v-for="node in nodesStore.manageableNodes"
+          :key="String(node.id)"
+          :value="String(node.id)"
+        >
+          <span
+            class="node-dot"
+            :class="node.online ? 'online' : 'offline'"
+          />
+          {{ node.name }}
+        </a-select-option>
+      </a-select>
       <CoreStatus />
       <a-tooltip
         v-if="maintenance"
@@ -135,6 +158,8 @@ import { languages } from '@/locales'
 import { useThemeSwitcher } from '@/composables/useThemeSwitcher'
 import { computed } from 'vue'
 import Data from '@/store/modules/data'
+import useNodesStore from '@/store/modules/nodes'
+import { onMounted } from 'vue'
 
 defineProps<{ isMobile: boolean }>()
 defineEmits<{ toggleDrawer: [] }>()
@@ -142,6 +167,20 @@ defineEmits<{ toggleDrawer: [] }>()
 const route = useRoute()
 const { locale: i18nLocale } = useI18n()
 const { themes, changeTheme, isActiveTheme } = useThemeSwitcher()
+const nodesStore = useNodesStore()
+
+const onSwitchNode = (value: unknown) => {
+  const id = String(value ?? 'local')
+  nodesStore.selectNode(id)
+  void Data().loadClientsBootstrap()
+  if (route.path === '/') {
+    void Data().loadOnlineSummary()
+  }
+}
+
+onMounted(() => {
+  void nodesStore.fetchNodes()
+})
 
 // Pages can opt into a start-aligned title; every other page stays centered.
 const titleAlign = computed((): 'start' | 'center' =>
@@ -167,6 +206,22 @@ const update = computed(() => Data().update)
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.node-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 6px;
+}
+
+.node-dot.online {
+  background: #52c41a;
+}
+
+.node-dot.offline {
+  background: #bfbfbf;
 }
 
 @media (max-width: 767px) {

@@ -41,8 +41,10 @@ func (a *APIHandler) initRouter(g *gin.RouterGroup) {
 			checkLogin(c)
 		}
 	})
+	g.Use(nodeProxyMiddleware(g.BasePath(), func(c *gin.Context) string { return GetLoginUser(c) }, nil, nil))
 	g.POST("/:postAction", a.postHandler)
 	g.GET("/:getAction", a.getHandler)
+	registerNodeRoutes(g)
 	registerClientResourceRoutes(g, func(c *gin.Context) string { return GetLoginUser(c) })
 	registerOutboundPageRoutes(g)
 	registerInboundPageRoutes(g)

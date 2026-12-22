@@ -552,7 +552,7 @@ func TestRestoreInvalidatesSelectionsContinuationsBatchAndPreviews(t *testing.T)
 			Manifest     database.BackupManifest `json:"manifest"`
 		}
 		iv5DecodeObj(t, confirmMsg, &confirmed)
-		if confirmed.SafetyBackup == "" || confirmed.Manifest.SchemaLayout != "s-ui-21" {
+		if confirmed.SafetyBackup == "" || confirmed.Manifest.SchemaLayout != "s-ui-22" {
 			t.Fatalf("success response contract changed: %+v", confirmed)
 		}
 		if _, err := os.Stat(confirmed.SafetyBackup); err != nil {

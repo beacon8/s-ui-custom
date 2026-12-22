@@ -500,7 +500,7 @@ func TestIntegrationV604ClientAndDbAdminRoutesAuthDualBackend(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildBackup: %v", err)
 		}
-		if manifest.SchemaLayout != "s-ui-21" || len(manifest.Tables) != 21 || manifest.DBType != backend {
+		if manifest.SchemaLayout != "s-ui-22" || len(manifest.Tables) != 22 || manifest.DBType != backend {
 			t.Fatalf("current backup manifest = %+v", manifest)
 		}
 		for _, tc := range []struct {
@@ -524,7 +524,7 @@ func TestIntegrationV604ClientAndDbAdminRoutesAuthDualBackend(t *testing.T) {
 				Manifest      database.BackupManifest `json:"manifest"`
 			}
 			iv5DecodeObj(t, msg, &preview)
-			if preview.UploadID == "" || !preview.Compatible || preview.CurrentDBType != backend || preview.Manifest.SchemaLayout != "s-ui-21" || len(preview.Manifest.Tables) != 21 {
+			if preview.UploadID == "" || !preview.Compatible || preview.CurrentDBType != backend || preview.Manifest.SchemaLayout != "s-ui-22" || len(preview.Manifest.Tables) != 22 {
 				t.Fatalf("%s preview = %+v raw=%s", tc.name, preview, raw)
 			}
 			uploadID := preview.UploadID

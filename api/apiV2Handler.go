@@ -42,13 +42,42 @@ func NewAPIv2Handler(g *gin.RouterGroup, guard ...func(context.Context, string, 
 	return a
 }
 
+// NewInternalAPIv2Handler mounts the full apiv2 route surface for trusted
+// in-process callers (specifically the embedded panel-mode reverse tunnel
+// agent). Callers are already authenticated at the hub by HMAC-SHA256 + admin
+// session, so no child API token is required; the hub actor is read from
+// X-SUI-Hub-User.
+func NewInternalAPIv2Handler(g *gin.RouterGroup, guard ...func(context.Context, string, *database.BackupManifest) (database.RestoreResult, error)) *APIv2Handler {
+	a := &APIv2Handler{}
+	if len(guard) > 0 {
+		a.ApiService.trafficRestoreGuard = guard[0]
+	}
+	g.Use(databaseSwitchFenceMiddleware(g.BasePath()))
+	g.Use(func(c *gin.Context) {
+		actor := c.GetHeader(HeaderHubUser)
+		if actor == "" {
+			actor = "hub-admin"
+		}
+		c.Set(tokenUserKey, actor)
+		c.Next()
+	})
+	a.registerRoutes(g)
+	return a
+}
+
 func (a *APIv2Handler) initRouter(g *gin.RouterGroup) {
 	g.Use(databaseSwitchFenceMiddleware(g.BasePath()))
 	g.Use(func(c *gin.Context) {
 		a.checkToken(c)
 	})
+	g.Use(nodeProxyMiddleware(g.BasePath(), func(c *gin.Context) string { return a.tokenUsername(c) }, nil, nil))
+	a.registerRoutes(g)
+}
+
+func (a *APIv2Handler) registerRoutes(g *gin.RouterGroup) {
 	g.POST("/:postAction", a.postHandler)
 	g.GET("/:getAction", a.getHandler)
+	registerNodeRoutes(g)
 	registerClientResourceRoutes(g, func(c *gin.Context) string { return a.tokenUsername(c) })
 	registerOutboundPageRoutes(g)
 	registerInboundPageRoutes(g)

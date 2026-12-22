@@ -308,3 +308,21 @@ git -C /Users/yuzai/orca/workspaces/主agent/s-ui-custom checkout 主agent
 # 或从验证过的 bundle 恢复：
 # ../backups/s-ui-custom-before-multi-node-20261223-042233-d97a1f3/s-ui-custom.bundle
 ```
+
+---
+
+## 八、实施记录与已知限制
+
+### 实施摘要（分支 `feat/multi-node-fleet`）
+- **数据层与备份兼容**：新增 `database/model/nodes.go`（`managed_nodes`，仅含 `uint/int/int64/string/bool` 列）并纳入 `database/schema.go`；`.suibak` 当前布局升级为 `s-ui-22`（22 表），同时保留对 `s-ui-21` 历史备份的严格兼容与自动升级（不重跑 02 期回填，保持 `managed_nodes` 为空）。
+- **采集与注册表**：新增 `service/node_collector.go`（后台平滑 CPU/内存/磁盘/过滤虚拟网卡实时带宽/开机时长/低频双栈公网出口 IP 探测与 `netip.ParseAddr` 校验/面板业务摘要）与 `service/node_registry.go`（`SHA-256(secret)` 派生 HMAC-SHA256 握手校验、±120s 时间窗、有界 Nonce 防重放缓存、360 点 1h 内存环形缓冲、会话指针防误标离线）。
+- **Agent 长连与 Pull 纳管**：新增 `service/node_service.go`（节点 CRUD、一次性密钥与轮换、一键接入命令模板、Pull 定时拉取器）与 `service/node_agent.go`（复用 `coder/websocket` + `hashicorp/yamux` 实现 `panel` 内嵌直调、`monitor` 纯探针、`relay` 独立代理三种模式与指数退避重连），新增 `cmd/agent.go` 并在 `app/app.go` 支持 `SUI_HUB_*` 环境变量联动启停。
+- **管理接口与透明代理**：新增 `api/nodes.go` 与 `api/node_proxy.go`，`agent/ws` 绕过 gzip/SameOrigin/Session 并清除初始读写 deadline；`X-SUI-Node-ID` 透明代理支持 Agent `yamux` Stream（`FlushInterval: -1` 流式转发）与 Pull 受控 HTTP 客户端，保护 `/login` `/logout` `/nodes*` `/users` `/addToken` `/deleteToken` `/changePass` 不被代理，内置 `X-SUI-Proxy-Hop` 防环路、纯探针 501、离线 503、上游 401 映射为 502（不触发主控误登出）。
+- **前端界面与切换器**：新增 `frontend/src/types/nodes.ts`、`store/modules/nodes.ts`、`views/Nodes.vue`（KPI 汇总、本地主控摘要、分组筛选、公网出口 IP/CPU/内存/实时带宽/开机时长/业务摘要、新增编辑与一键命令弹窗、1h Chart.js 趋势抽屉）、顶部 `AppBar.vue` 全局节点切换器与 `Default.vue` 远程管理提示横条；`plugins/api.ts` 自动注入 `X-SUI-Node-ID`，`plugins/httputil.ts` 区分代理错误不误登出；已补齐 `en`/`zhcn`/`zhtw` 全量文案及 `fa`/`ru`/`vi` 菜单标题。
+
+### 已知限制
+- 本地未配置 `SUI_TEST_PG_DSN`，PostgreSQL 双库用例在本次本地回归中跳过（schema 设计与列类型严格遵循 SQLite/PostgreSQL 双库规范，待接有 PG 的 CI 环境复跑）。
+- 前端 `Nodes.vue` 的 `1h` 趋势数据与节点在线状态仅驻留主控内存（符合规划“零高频写库”目标），主控重启后趋势图需重新积累。
+- `Pull` 模式仅支持子面板提供 `apiv2` `status`/`onlineSummary` 接口的存量实例，默认不主动探测远程公网出口 IP（可通过节点编辑页「覆盖展示出口 IP」手动标注）。
+- 未在本机实测 Linux `systemd` 实机部署与公网跨境长连弱网抖动，仅通过本地回环 `httptest.Server` + 真实 WebSocket/`yamux` 完成端到端验证。
+- `relay` 模式与 `panel` 模式的透明代理透传未单独覆盖非幂等 multipart 大文件上传断线续传边界，属于非阻塞后续增强项。

@@ -451,14 +451,14 @@ func TestIntegrationV503HistoricalBackupHTTPRestore(t *testing.T) {
 			if _, err := os.Stat(confirmed.SafetyBackup); err != nil {
 				t.Fatalf("safety backup missing: %v", err)
 			}
-			wantNormalizedTables := 21
+			wantNormalizedTables := 22
 			if len(tc.previewExcluded) > 0 {
 				// Excluded tables are listed under Excluded, not Tables; the
-				// normalized layout still covers the full 21-table set.
-				wantNormalizedTables = 21 - len(tc.previewExcluded)
+				// normalized layout still covers the full 22-table set.
+				wantNormalizedTables = 22 - len(tc.previewExcluded)
 			}
-			if confirmed.Manifest.SchemaLayout != "s-ui-21" || len(confirmed.Manifest.Tables) != wantNormalizedTables || !apiManifestHasTable(confirmed.Manifest, "traffic_checkpoints") {
-				t.Fatalf("normalized confirm manifest = layout:%q tables:%d (want s-ui-21/%d) checkpoint:%v excluded=%v",
+			if confirmed.Manifest.SchemaLayout != "s-ui-22" || len(confirmed.Manifest.Tables) != wantNormalizedTables || !apiManifestHasTable(confirmed.Manifest, "traffic_checkpoints") {
+				t.Fatalf("normalized confirm manifest = layout:%q tables:%d (want s-ui-22/%d) checkpoint:%v excluded=%v",
 					confirmed.Manifest.SchemaLayout, len(confirmed.Manifest.Tables), wantNormalizedTables, apiManifestHasTable(confirmed.Manifest, "traffic_checkpoints"), confirmed.Manifest.Excluded)
 			}
 			if len(tc.previewExcluded) > 0 && fmt.Sprint(confirmed.Manifest.Excluded) != fmt.Sprint(tc.previewExcluded) {
@@ -470,7 +470,7 @@ func TestIntegrationV503HistoricalBackupHTTPRestore(t *testing.T) {
 			if err != nil {
 				t.Fatalf("InspectBackup safety: %v", err)
 			}
-			if safetyManifest.SchemaLayout != "s-ui-21" || len(safetyManifest.Tables) != 21 || !apiManifestHasTable(*safetyManifest, "traffic_checkpoints") {
+			if safetyManifest.SchemaLayout != "s-ui-22" || len(safetyManifest.Tables) != 22 || !apiManifestHasTable(*safetyManifest, "traffic_checkpoints") {
 				t.Fatalf("safety backup manifest = layout:%q tables:%d checkpoint:%v", safetyManifest.SchemaLayout, len(safetyManifest.Tables), apiManifestHasTable(*safetyManifest, "traffic_checkpoints"))
 			}
 			safetyIdem := iv5DecodeTableRows(t, confirmed.SafetyBackup, "client_idempotencies")

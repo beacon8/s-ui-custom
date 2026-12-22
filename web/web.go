@@ -128,12 +128,17 @@ func (s *Server) initRouter(guard func(context.Context, string, *database.Backup
 		engine.Use(middleware.DomainValidator(webDomain))
 	}
 
+	// Agent reverse-tunnel WebSocket endpoint MUST bypass gzip (which breaks
+	// http.Hijacker), SameOrigin, and browser session middleware.
+	agentWSPath := base_url + "agent/ws"
+	engine.GET(agentWSPath, api.AgentWSHandler(nil, nil))
+
 	authKey, encKey, err := api.PanelSessionStoreKeys()
 	if err != nil {
 		return nil, err
 	}
 
-	engine.Use(gzip.Gzip(gzip.DefaultCompression))
+	engine.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedPaths([]string{agentWSPath})))
 	assetsBasePath := base_url + "assets/"
 
 	sessionMaxAge, err := s.settingService.GetSessionMaxAge()
@@ -147,7 +152,14 @@ func (s *Server) initRouter(guard func(context.Context, string, *database.Backup
 	// response rewrote the cookie as a session cookie, so "remember me" lasted
 	// until the browser was closed whatever the operator configured.
 	store.Options(api.BaseSessionOptions(sessionMaxAge))
-	engine.Use(sessions.Sessions("s-ui", store))
+	sessionsMW := sessions.Sessions("s-ui", store)
+	engine.Use(func(c *gin.Context) {
+		if c.Request.URL.Path == agentWSPath {
+			c.Next()
+			return
+		}
+		sessionsMW(c)
+	})
 
 	// The panel is an admin surface: nothing may frame it, guess its
 	// content types, or learn panel URLs from a Referer. A page the
@@ -213,6 +225,19 @@ func (s *Server) initRouter(guard func(context.Context, string, *database.Backup
 	})
 
 	return engine, nil
+}
+
+// InternalAPIv2Handler builds an in-process HTTP handler exposing all apiv2
+// endpoints at "/" for the embedded panel-mode reverse-tunnel agent.
+func (s *Server) InternalAPIv2Handler() http.Handler {
+	s.mu.Lock()
+	guard := s.trafficRestoreGuard
+	s.mu.Unlock()
+
+	engine := gin.New()
+	engine.Use(gin.Recovery())
+	api.NewInternalAPIv2Handler(engine.Group("/"), guard)
+	return engine
 }
 
 func (s *Server) Start() error {
