@@ -220,3 +220,54 @@ type FleetBackupLog struct {
 - 定时计划调度依赖主服务器进程运行；若主服务器停机跨过计划窗口，将在下次启动后按 `NextRunAt <= now` 补触发一次。
 - 下载 `.suibak` 通过浏览器直接打开 `./api/fleetBackups/archives/:id/download` 依赖当前管理员同域 Cookie 会话。
 - 跨机恢复执行 `restoreConfirm` 后目标副服务器会自动重载服务（`SIGHUP`），短时间内隧道会短暂重连；日志已完整记录发起与结果状态。
+
+
+---
+
+## 八、备份中心一期增强（高优先 1~5 项）
+
+本节在既有备份中心（`519946e`）基础上，完成 5 项高价值日常运维增强，所有接口均继续保留在 `isReservedLocalRoute` 内（仅主服务器本地执行）：
+
+### 1. 上传外部 `.suibak` 备份档案入库
+- **接口**：`POST /fleetBackups/archives/upload`（`multipart/form-data`：字段 `file` 必填，可选 `targetKey`、`remark`）。
+- **逻辑**：限制合理单文件大小上限（复用既有备份上传上限），流式写临时文件 → 调用 `database.InspectBackup` 严格校验魔数、JSON 清单、表行与 SHA256（非法/损坏文件一律拒绝并清理临时文件）→ 校验通过后原子移入 `<SUI_DB_FOLDER>/fleet-backups/<safe_dir>/upload-<ts>-<rand8>.suibak`（权限 `0600`）→ 写入 `fleet_backups`（`trigger = "upload"`，若未选归属目标则 `targetKey = "external"`、`targetRole = "external"`、`targetName = "外部导入"` 或按所选目标写入）及一条 `fleet_backup_logs`（`action = "backup"`, `trigger = "upload"`, `status = "success"`）。
+- **前端**：档案 Tab 工具栏新增 **「上传备份」** 按钮与弹窗（拖拽/选择 `.suibak` 文件、可选归属服务器或“外部导入”、备注）；入库后可直接查看明细、校验、下载，并用于原机或跨机恢复。
+
+### 2. 查看备份内容明细 + 一键磁盘完整性校验
+- **接口**：`POST /fleetBackups/archives/:id/verify`
+- **逻辑**：根据档案定位主服务器受控磁盘路径，重新核验文件存在性、实际字节数、重新执行 `database.InspectBackup` 校验载荷 SHA256 是否与 `fleet_backups.payload_sha256` 完全一致，返回 `{ valid, checkedAt, sizeBytes, payloadSha256, tables, error }`。
+- **前端**：档案表格新增 **「详情」** 操作（打开侧边抽屉或弹窗），展示完整元信息、解析 `tablesSummary` 以表格列出各表行数（`clients`、`inbounds`、`outbounds`、`subscription_groups`、`managed_nodes` 等），并提供 **「立即校验磁盘文件」** 按钮显示实时复验结果。
+
+### 3. 定时计划「动态包含全部可用服务器」+ 备份覆盖健康度提醒
+- **动态全选模式**：
+  - `fleet_backup_plans` 复用现有 `targets_json` 字段：约定 `["*"]` 表示「动态包含全部可用服务器（含主服务器 + 所有具备面板/数据库能力的副服务器，自动涵盖未来新增节点）」，API 读写层同时支持清晰的 `allTargets: bool` 映射（不破坏既有表结构）。
+  - 定时触发或「立即执行」时，若 `allTargets == true`（或 `targets_json` 含 `"*"`），实时解析当前所有 `backupSupported` 目标执行备份。
+- **覆盖健康度**：
+  - `GET /fleetBackups/targets`（或新增 `GET /fleetBackups/coverage`）附带每台 `backupSupported` 服务器的覆盖状态：`lastSuccessAt`、`neverBackedUp`、`staleOver7Days`（超过 7 天未成功备份）、`coveredByPlan`（是否被任一已启用定时计划或动态全选计划覆盖）。
+- **前端**：
+  - 备份中心顶部增加轻量「备份覆盖健康度」提醒条：仅当存在从未备份、超过 7 天未备、或未被定时计划覆盖的可用服务器时提示，列出服务器名称并提供「立即补备」快捷入口；全部覆盖健康时简洁提示“全部可用服务器备份正常”。
+  - 定时计划弹窗新增 **「自动包含全部可用服务器（含未来新增副机）」** 开关，开启时禁用/隐藏手动多选框并说明原因；计划列表展示醒目的 `全部可用服务器（动态）` 标签。
+
+### 4. 档案保护锁（防误删/防轮换）+ 编辑备注 + 批量删除
+- **数据模型**：在 `database/model/fleet_backups.go` 的 `FleetBackup` 中新增 `Locked bool` 字段（仍属 `s-ui-23`，`AutoMigrate` 自动补列，保持向后兼容）。
+- **后端接口与保护**：
+  - `PATCH /fleetBackups/archives/:id`：更新 `locked`（保护锁）和 `remark`（备注）。
+  - `DELETE /fleetBackups/archives/:id`：若档案 `locked == true`，拒绝删除并返回 `409 Conflict`（`{"code":"ARCHIVE_LOCKED"}`）。
+  - `POST /fleetBackups/archives/batchDelete`：Body `{"ids":[1,2,3]}`；逐条校验，自动跳过 `locked == true` 的档案并返回 `{ deletedIds, skippedLockedIds, notFoundIds }`，同步删除已删档案的磁盘文件。
+  - **轮换保护**：定时轮换清理超额 `scheduled` 档案时，**严格排除 `locked == true` 的档案**，绝不自动删除加锁备份或手工/上传备份。
+- **前端**：
+  - 档案表开启多选复选框（加锁行禁选并提示“已加锁，需先解锁”），勾选后工具栏展示 **「批量删除 (N)」**（带二次确认）。
+  - 档案行支持一键点击锁按钮切换加锁/解锁状态，以及快速编辑备注。
+
+### 5. 日志与计划体验升级（一键重试 + 触发筛选 + 清理旧日志 + 时间/时区选择）
+- **后端**：
+  - `GET /fleetBackups/logs` 完整支持 `trigger`（`manual` / `scheduled` / `upload`）与 `runId` 过滤。
+  - 新增 `POST /fleetBackups/logs/prune`（Body `{"olderThanDays":30}`，范围 `0..365`，删除早于 N 天的历史日志，返回 `{ deletedCount }`）。
+- **前端**：
+  - 日志 Tab 补齐 **「触发方式」** 筛选下拉（手工 / 定时 / 上传）；对 `action === 'backup' && status === 'failed'` 且目标可用的日志行直接提供 **「重试」** 按钮（一键触发该 `targetKey` 的补备并刷新）；工具栏右上角新增 **「清理旧日志」** 按钮（可选 7 / 30 / 90 天前，带二次确认）。
+  - 定时计划弹窗将「执行时间」升级为 `<a-time-picker format="HH:mm" value-format="HH:mm" />`；「时区」升级为可搜索/可手动输入的常用时区预设（`Asia/Shanghai`、`Asia/Hong_Kong`、`Asia/Tokyo`、`Asia/Singapore`、`UTC`、`America/Los_Angeles`、`America/New_York`、`Europe/London`）。
+
+### 验收要求
+1. 后端补齐单测与集成测试（含 `-race`）：上传合法 `.suibak` 入库并成功远端恢复、上传非法文件被拒、`verify` 正常通过与磁盘篡改/丢失检出、`allTargets` 动态包含新接入副机、覆盖健康度计算、加锁防删/防轮换/批量跳过、日志 `trigger` 过滤与 `prune` 清理；`go vet ./...` 与相关包 `go test -count=1` 全部通过。
+2. 前端补齐单测，`npm --prefix frontend test`、`npx --prefix frontend vue-tsc --noEmit`、`npm --prefix frontend run build` 同步 `web/html/` 后 `go build ./...` 通过。
+3. 刷新 22095 隔离演示环境（重编 `/tmp/sui-fleet-demo/sui` 并重启 Hub 22095，验证两台副机重连在线，严禁触碰 2095 现场进程或数据）。
