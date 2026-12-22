@@ -81,8 +81,8 @@ func TestIntegrationV706BProductionTrackerSampleRenameSettle(t *testing.T) {
 		if !db.Migrator().HasTable(&model.TrafficCheckpoint{}) {
 			t.Fatal("production InitDB is missing traffic_checkpoints")
 		}
-		if count := v7b6ProductionTableCount(t, db); count != 21 {
-			t.Fatalf("production InitDB tables = %d, want 21", count)
+		if count := v7b6ProductionTableCount(t, db); count != 22 {
+			t.Fatalf("production InitDB tables = %d, want 22", count)
 		}
 		echoPort := iv306aStartEcho(t)
 

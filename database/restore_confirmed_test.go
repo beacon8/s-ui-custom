@@ -94,8 +94,8 @@ func TestRestoreBackupConfirmedBindsCurrentAndLegacyManifest(t *testing.T) {
 		if legacyManifestA.SchemaLayout != "" || len(legacyManifestA.Tables) != 16 {
 			t.Fatalf("legacy manifest = layout:%q tables:%d", legacyManifestA.SchemaLayout, len(legacyManifestA.Tables))
 		}
-		if currentManifestA.SchemaLayout != "s-ui-21" || !backupManifestHasTable(currentManifestA, "traffic_checkpoints") {
-			t.Fatalf("current manifest missing s-ui-21 checkpoint table: %+v", currentManifestA)
+		if currentManifestA.SchemaLayout != "s-ui-22" || !backupManifestHasTable(currentManifestA, "traffic_checkpoints") {
+			t.Fatalf("current manifest missing s-ui-22 checkpoint table: %+v", currentManifestA)
 		}
 
 		copyToPath := func(t *testing.T, data []byte) string {
@@ -120,11 +120,11 @@ func TestRestoreBackupConfirmedBindsCurrentAndLegacyManifest(t *testing.T) {
 		cases := []tc{
 			{
 				name: "current", aBytes: backupBytes(t, currentA), bBytes: backupBytes(t, currentB),
-				confirmed: &currentManifestA, wantLayout: "s-ui-21",
+				confirmed: &currentManifestA, wantLayout: "s-ui-22",
 			},
 			{
 				name: "legacy16", aBytes: backupBytes(t, legacyA), bBytes: backupBytes(t, legacyB),
-				confirmed: legacyManifestA, wantLayout: "s-ui-21",
+				confirmed: legacyManifestA, wantLayout: "s-ui-22",
 			},
 		}
 		for _, tc := range cases {
@@ -289,7 +289,7 @@ func TestRestoreBackupConfirmedExcludedManifestRepresentations(t *testing.T) {
 				if err != nil {
 					t.Fatalf("RestoreBackupConfirmed(%s) failed without a swap: %v", tc.name, err)
 				}
-				if result.Manifest.SchemaLayout != "s-ui-21" || !backupManifestHasTable(result.Manifest, "traffic_checkpoints") || result.SafetyBackup == "" {
+				if result.Manifest.SchemaLayout != "s-ui-22" || !backupManifestHasTable(result.Manifest, "traffic_checkpoints") || result.SafetyBackup == "" {
 					t.Fatalf("restore result %s = %+v", tc.name, result)
 				}
 				var fixture model.Client

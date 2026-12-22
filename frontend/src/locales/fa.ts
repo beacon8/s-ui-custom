@@ -64,6 +64,7 @@ export default {
     basics: "ترازها",
     dns: "DNS",
     admins: "ادمین‌ها",
+    nodes: "سرورها",
     settings: "پیکربندی",
   },
   main: {

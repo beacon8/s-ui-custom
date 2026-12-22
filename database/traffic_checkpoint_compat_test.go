@@ -307,8 +307,8 @@ func TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback(t *testing.T
 		}
 		rows := insertCheckpointFixtures(t, db)
 		currentPath, manifest := writeSuibakToFile(t, "")
-		if manifest.SchemaLayout != "s-ui-21" || len(manifest.Tables) != 21 {
-			t.Fatalf("current manifest layout=%q tables=%d, want s-ui-21/21", manifest.SchemaLayout, len(manifest.Tables))
+		if manifest.SchemaLayout != "s-ui-22" || len(manifest.Tables) != 22 {
+			t.Fatalf("current manifest layout=%q tables=%d, want s-ui-22/22", manifest.SchemaLayout, len(manifest.Tables))
 		}
 		if !backupContainsTable(t, currentPath, "traffic_checkpoints") {
 			t.Fatal("current backup manifest missing explicit traffic_checkpoints table")
@@ -330,7 +330,7 @@ func TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		if inspected.SchemaLayout != "s-ui-21" || len(inspected.Tables) != 21 {
+		if inspected.SchemaLayout != "s-ui-22" || len(inspected.Tables) != 22 {
 			t.Fatalf("inspected manifest = %+v", inspected)
 		}
 
@@ -350,7 +350,7 @@ func TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback(t *testing.T
 		if err != nil {
 			t.Fatalf("RestoreBackupConfirmed current: %v", err)
 		}
-		if result.Manifest.SchemaLayout != "s-ui-21" || result.SafetyBackup == "" {
+		if result.Manifest.SchemaLayout != "s-ui-22" || result.SafetyBackup == "" {
 			t.Fatalf("restore result = %+v", result)
 		}
 		assertTrafficCheckpoints(t, db, rows)
@@ -365,7 +365,7 @@ func TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback(t *testing.T
 			t.Fatalf("current restore did not replace client: %+v err=%v", restoredClient, err)
 		}
 		safetyManifest, err := database.InspectBackup(result.SafetyBackup)
-		if err != nil || safetyManifest.SchemaLayout != "s-ui-21" || len(safetyManifest.Tables) != 21 {
+		if err != nil || safetyManifest.SchemaLayout != "s-ui-22" || len(safetyManifest.Tables) != 22 {
 			t.Fatalf("safety manifest = %+v err=%v", safetyManifest, err)
 		}
 		safetyRows, _ := checkpointBackupRows(t, result.SafetyBackup)
@@ -389,7 +389,7 @@ func TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback(t *testing.T
 			t.Fatal(err)
 		}
 		excludeStatsPath, excludeStatsManifest := writeSuibakToFile(t, "stats")
-		if excludeStatsManifest.SchemaLayout != "s-ui-21" || len(excludeStatsManifest.Tables) != 20 || len(excludeStatsManifest.Excluded) != 1 || excludeStatsManifest.Excluded[0] != "stats" {
+		if excludeStatsManifest.SchemaLayout != "s-ui-22" || len(excludeStatsManifest.Tables) != 21 || len(excludeStatsManifest.Excluded) != 1 || excludeStatsManifest.Excluded[0] != "stats" {
 			t.Fatalf("exclude stats manifest = %+v", excludeStatsManifest)
 		}
 		if !backupContainsTable(t, excludeStatsPath, "traffic_checkpoints") {
@@ -411,7 +411,7 @@ func TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback(t *testing.T
 			t.Fatal(err)
 		}
 		excludeChangesPath, excludeChangesManifest := writeSuibakToFile(t, "changes")
-		if excludeChangesManifest.SchemaLayout != "s-ui-21" || len(excludeChangesManifest.Tables) != 20 || len(excludeChangesManifest.Excluded) != 1 || excludeChangesManifest.Excluded[0] != "changes" {
+		if excludeChangesManifest.SchemaLayout != "s-ui-22" || len(excludeChangesManifest.Tables) != 21 || len(excludeChangesManifest.Excluded) != 1 || excludeChangesManifest.Excluded[0] != "changes" {
 			t.Fatalf("exclude changes manifest = %+v", excludeChangesManifest)
 		}
 		if err := db.Model(&model.TrafficCheckpoint{}).Where("instance = ?", "inst-retired").Update("last_batch_id", 456).Error; err != nil {
@@ -445,7 +445,7 @@ func TestTrafficCheckpointCurrentBackupRestoreExclusionsAndRollback(t *testing.T
 		if err != nil {
 			t.Fatalf("BuildBackup all coupled excluded: %v", err)
 		}
-		if coupledManifest.SchemaLayout != "s-ui-21" || len(coupledManifest.Excluded) != len(allCoupled) {
+		if coupledManifest.SchemaLayout != "s-ui-22" || len(coupledManifest.Excluded) != len(allCoupled) {
 			t.Fatalf("coupled manifest = %+v", coupledManifest)
 		}
 		coupledPath := filepath.Join(t.TempDir(), "coupled-21.suibak")
@@ -635,7 +635,7 @@ func TestTrafficCheckpointLegacy20AndOldLayouts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("restore s-ui-20 marked: %v", err)
 		}
-		if result.Manifest.SchemaLayout != "s-ui-21" || len(result.Manifest.Tables) != 21 || len(result.Manifest.Excluded) != 0 {
+		if result.Manifest.SchemaLayout != "s-ui-22" || len(result.Manifest.Tables) != 22 || len(result.Manifest.Excluded) != 0 {
 			t.Fatalf("normalized old20 result = %+v", result.Manifest)
 		}
 		var cpCount int64
@@ -677,7 +677,7 @@ func TestTrafficCheckpointLegacy20AndOldLayouts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("restore unlabeled old20: %v", err)
 		}
-		if result.Manifest.SchemaLayout != "s-ui-21" {
+		if result.Manifest.SchemaLayout != "s-ui-22" {
 			t.Fatalf("unlabeled old20 result layout=%q", result.Manifest.SchemaLayout)
 		}
 		db.Model(&model.TrafficCheckpoint{}).Count(&cpCount)
@@ -759,7 +759,7 @@ func TestTrafficCheckpointLegacy20AndOldLayouts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("restore legacy16 with checkpoint target: %v", err)
 		}
-		if result.Manifest.SchemaLayout != "s-ui-21" {
+		if result.Manifest.SchemaLayout != "s-ui-22" {
 			t.Fatalf("legacy16 normalized layout=%q", result.Manifest.SchemaLayout)
 		}
 		db.Model(&model.TrafficCheckpoint{}).Count(&cpCount)
@@ -851,7 +851,7 @@ func TestTrafficCheckpointLargeNonContiguousBackupRestore(t *testing.T) {
 			t.Fatalf("seed large checkpoints: %v", err)
 		}
 		backupPath, manifest := writeSuibakToFile(t, "")
-		if manifest.SchemaLayout != "s-ui-21" || len(manifest.Tables) != 21 {
+		if manifest.SchemaLayout != "s-ui-22" || len(manifest.Tables) != 22 {
 			t.Fatalf("large manifest = %+v", manifest)
 		}
 		backupRows, _ := checkpointBackupRows(t, backupPath)
@@ -919,7 +919,7 @@ func TestTrafficCheckpointBackupMigrationBothDirectionsAndSafety(t *testing.T) {
 	rows := insertCheckpointFixtures(t, database.GetDB())
 	sourceSQLite := config.GetDBPath()
 	statsBackup, statsManifest := writeSuibakToFile(t, "stats")
-	if statsManifest.SchemaLayout != "s-ui-21" || len(statsManifest.Tables) != 20 || len(statsManifest.Excluded) != 1 {
+	if statsManifest.SchemaLayout != "s-ui-22" || len(statsManifest.Tables) != 21 || len(statsManifest.Excluded) != 1 {
 		t.Fatalf("source stats backup = %+v", statsManifest)
 	}
 	fullBackup, _ := writeSuibakToFile(t, "")
@@ -1066,7 +1066,7 @@ func TestTrafficCheckpointBackupMigrationBothDirectionsAndSafety(t *testing.T) {
 				t.Fatalf("existing sqlite excluded stats sentinel = %d", stats)
 			}
 			safetyManifest, err := database.InspectBackup(res.SafetyBackup)
-			if err != nil || safetyManifest.SchemaLayout != "s-ui-21" {
+			if err != nil || safetyManifest.SchemaLayout != "s-ui-22" {
 				t.Fatalf("existing sqlite safety manifest = %+v err=%v", safetyManifest, err)
 			}
 			safetyRows, _ := checkpointBackupRows(t, res.SafetyBackup)
@@ -1116,7 +1116,7 @@ func TestTrafficCheckpointBackupMigrationBothDirectionsAndSafety(t *testing.T) {
 				t.Fatalf("existing pg excluded stats sentinel = %d", stats)
 			}
 			safetyManifest, err := database.InspectBackup(res.SafetyBackup)
-			if err != nil || safetyManifest.SchemaLayout != "s-ui-21" {
+			if err != nil || safetyManifest.SchemaLayout != "s-ui-22" {
 				t.Fatalf("existing pg safety manifest = %+v err=%v", safetyManifest, err)
 			}
 			safetyRows, _ := checkpointBackupRows(t, res.SafetyBackup)
@@ -1190,7 +1190,7 @@ func TestTrafficCheckpointV5Fixtures(t *testing.T) {
 		if err != nil {
 			t.Fatalf("restore v5 full: %v", err)
 		}
-		if result.Manifest.SchemaLayout != "s-ui-21" || len(result.Manifest.Tables) != 21 {
+		if result.Manifest.SchemaLayout != "s-ui-22" || len(result.Manifest.Tables) != 22 {
 			t.Fatalf("v5 full normalized manifest = %+v", result.Manifest)
 		}
 		verifyV5Base(t, db)
@@ -1243,7 +1243,7 @@ func TestTrafficCheckpointV5Fixtures(t *testing.T) {
 		if err != nil {
 			t.Fatalf("restore v5 no-stats: %v", err)
 		}
-		if result.Manifest.SchemaLayout != "s-ui-21" || len(result.Manifest.Excluded) != 1 || result.Manifest.Excluded[0] != "stats" {
+		if result.Manifest.SchemaLayout != "s-ui-22" || len(result.Manifest.Excluded) != 1 || result.Manifest.Excluded[0] != "stats" {
 			t.Fatalf("v5 no-stats normalized manifest = %+v", result.Manifest)
 		}
 		verifyV5Base(t, db)

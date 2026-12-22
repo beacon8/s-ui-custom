@@ -386,7 +386,7 @@ func TestAuthoritativeMarkersLegacy20RestoreAndReopen(t *testing.T) {
 				got := snapshotAllSettings(t, db)
 				joined := strings.Join(got, "\n")
 				if len(got) != 4 ||
-					!strings.Contains(joined, authMarkerValue("s-ui-21")) ||
+					!strings.Contains(joined, authMarkerValue("s-ui-22")) ||
 					!strings.Contains(joined, "version|"+config.GetVersion()) ||
 					strings.Contains(joined, "target-settings-sentinel") {
 					t.Fatalf("coupled excluded old20 did not clear target settings or maintain current structure markers:\nbefore=%v\nafter=%v", settingsBefore, got)
@@ -412,7 +412,7 @@ func TestAuthoritativeMarkersCurrent21RestoreAndExcludedSettings(t *testing.T) {
 	forEachBackend(t, func(t *testing.T) {
 		t.Run("current21-all-missing-stats-excluded-checkpoint-restored", func(t *testing.T) {
 			backup, manifest, cps := buildAuthoritativeCurrentBackup(t, []uint{10, 12}, nil, "stats", true)
-			if manifest.SchemaLayout != "s-ui-21" || len(manifest.Excluded) != 1 || manifest.Excluded[0] != "stats" {
+			if manifest.SchemaLayout != "s-ui-22" || len(manifest.Excluded) != 1 || manifest.Excluded[0] != "stats" {
 				t.Fatalf("current21 stats-excluded manifest = %+v", manifest)
 			}
 			target := resetAuthoritativeTestTarget(t)
@@ -431,7 +431,7 @@ func TestAuthoritativeMarkersCurrent21RestoreAndExcludedSettings(t *testing.T) {
 			}
 			check := func(db *gorm.DB) {
 				verifyAuthoritativeBusiness(t, db, []uint{10, 12})
-				assertAuthoritativeMarkers(t, db, "s-ui-21", nil)
+				assertAuthoritativeMarkers(t, db, "s-ui-22", nil)
 				assertTrafficCheckpoints(t, db, cps)
 				var stats []model.Stats
 				if err := db.Find(&stats).Error; err != nil {
@@ -463,7 +463,7 @@ func TestAuthoritativeMarkersCurrent21RestoreAndExcludedSettings(t *testing.T) {
 			}
 			check := func(db *gorm.DB) {
 				verifyAuthoritativeBusiness(t, db, []uint{12, 10})
-				assertAuthoritativeMarkers(t, db, "s-ui-21", existing)
+				assertAuthoritativeMarkers(t, db, "s-ui-22", existing)
 			}
 			check(target)
 			reopenAuthoritativeTwice(t, check)
@@ -472,7 +472,7 @@ func TestAuthoritativeMarkersCurrent21RestoreAndExcludedSettings(t *testing.T) {
 		t.Run("current21-coupled-excluded-settings-checkpoint-preserved", func(t *testing.T) {
 			allCoupled := append(append([]string(nil), authCoupledOld20...), "traffic_checkpoints")
 			backup, manifest, _ := buildAuthoritativeCurrentBackup(t, []uint{12, 10}, nil, strings.Join(allCoupled, ","), true)
-			if manifest.SchemaLayout != "s-ui-21" || len(manifest.Excluded) != 13 {
+			if manifest.SchemaLayout != "s-ui-22" || len(manifest.Excluded) != 13 {
 				t.Fatalf("current21 coupled excluded manifest = %+v", manifest)
 			}
 			target := resetAuthoritativeTestTarget(t)
@@ -505,7 +505,7 @@ func TestAuthoritativeMarkersCurrent21RestoreAndExcludedSettings(t *testing.T) {
 				got := snapshotAllSettings(t, db)
 				joined := strings.Join(got, "\n")
 				if len(got) != 4 ||
-					!strings.Contains(joined, authMarkerValue("s-ui-21")) ||
+					!strings.Contains(joined, authMarkerValue("s-ui-22")) ||
 					!strings.Contains(joined, "version|"+config.GetVersion()) ||
 					strings.Contains(joined, "target-coupled-settings") {
 					t.Fatalf("coupled excluded current21 did not clear target settings or maintain current structure markers:\nbefore=%v\nafter=%v", settingsBefore, got)
@@ -590,7 +590,7 @@ func TestAuthoritativeMarkersMigrationReopenBothTargets(t *testing.T) {
 				}
 				pkg = filterBackup(t, current, authOld20Tables, excl, layout)
 			}
-			markerLayout := "s-ui-21"
+			markerLayout := "s-ui-22"
 			wantCP := cps
 			if tc.old20 {
 				markerLayout = "s-ui-20"
@@ -721,7 +721,7 @@ func TestAuthoritativeMarkersLateFailureAndLegacyBackfillRegression(t *testing.T
 			}
 			check := func(db *gorm.DB) {
 				verifyAuthoritativeBusiness(t, db, []uint{12, 10})
-				assertAuthoritativeMarkers(t, db, "s-ui-21", nil)
+				assertAuthoritativeMarkers(t, db, "s-ui-22", nil)
 			}
 			check(database.GetDB())
 			reopenAuthoritativeTwice(t, check)

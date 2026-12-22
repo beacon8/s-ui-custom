@@ -41,6 +41,7 @@ func schema() []table {
 		{"client_egress_bindings", &model.ClientEgressBinding{}, copyClientEgressBindings},
 		{"client_usage", &model.ClientUsage{}, copyClientUsage},
 		{"traffic_checkpoints", &model.TrafficCheckpoint{}, copyRows[model.TrafficCheckpoint]},
+		{"managed_nodes", &model.ManagedNode{}, copyRows[model.ManagedNode]},
 	}
 }
 

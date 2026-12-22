@@ -222,8 +222,8 @@ func restoreCompatTarget(t *testing.T, targetBackend, backupPath string, expectB
 	if result.SafetyBackup == "" {
 		t.Fatal("restore did not create safety backup")
 	}
-	if result.Manifest.SchemaLayout != "s-ui-21" {
-		t.Fatalf("restored layout = %q, want s-ui-21", result.Manifest.SchemaLayout)
+	if result.Manifest.SchemaLayout != "s-ui-22" {
+		t.Fatalf("restored layout = %q, want s-ui-22", result.Manifest.SchemaLayout)
 	}
 	verifyCompatRestored(t, db, expectBinding, expectHistory)
 	// Normal startup after restore must reopen and keep everything intact.

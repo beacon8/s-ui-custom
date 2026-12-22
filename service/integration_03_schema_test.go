@@ -215,8 +215,8 @@ func TestIntegrationV503IdempotencyBackupAndMigration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("InspectBackup include: %v", err)
 		}
-		if includeManifest.SchemaLayout != "s-ui-21" || len(includeManifest.Tables) != 21 || !iv5ManifestHasTable(*includeManifest, "traffic_checkpoints") {
-			t.Fatalf("include backup manifest = layout:%q tables:%d checkpoint:%v, want s-ui-21/21 with checkpoint", includeManifest.SchemaLayout, len(includeManifest.Tables), iv5ManifestHasTable(*includeManifest, "traffic_checkpoints"))
+		if includeManifest.SchemaLayout != "s-ui-22" || len(includeManifest.Tables) != 22 || !iv5ManifestHasTable(*includeManifest, "traffic_checkpoints") {
+			t.Fatalf("include backup manifest = layout:%q tables:%d checkpoint:%v, want s-ui-22/22 with checkpoint", includeManifest.SchemaLayout, len(includeManifest.Tables), iv5ManifestHasTable(*includeManifest, "traffic_checkpoints"))
 		}
 		includeIdemRows := iv5DecodeSuibakRows(t, includePath, "client_idempotencies")
 		if len(includeIdemRows) != len(expectedIdem) {
@@ -234,7 +234,7 @@ func TestIntegrationV503IdempotencyBackupAndMigration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("InspectBackup exclude: %v", err)
 		}
-		if excludeManifest.SchemaLayout != "s-ui-21" || len(excludeManifest.Tables) != 20 || len(excludeManifest.Excluded) != 1 || excludeManifest.Excluded[0] != "stats" || !iv5ManifestHasTable(*excludeManifest, "traffic_checkpoints") {
+		if excludeManifest.SchemaLayout != "s-ui-22" || len(excludeManifest.Tables) != 21 || len(excludeManifest.Excluded) != 1 || excludeManifest.Excluded[0] != "stats" || !iv5ManifestHasTable(*excludeManifest, "traffic_checkpoints") {
 			t.Fatalf("exclude backup manifest = layout:%q tables:%d excluded=%v checkpoint:%v", excludeManifest.SchemaLayout, len(excludeManifest.Tables), excludeManifest.Excluded, iv5ManifestHasTable(*excludeManifest, "traffic_checkpoints"))
 		}
 		excludeIdemRows := iv5DecodeSuibakRows(t, excludePath, "client_idempotencies")

@@ -1506,11 +1506,11 @@ func prepareSource(opts MigrationOptions, srcPath string) (*preparedSource, erro
 		if _, err := restoreBackupInTransactionOnDB(workDB, config.DBSQLite, normPath, normManifest, specs, workDir, false, false, nil, nil, nil, nil, false); err != nil {
 			return fail(fmt.Errorf("staging source backup: %w", err))
 		}
-		// Layout 20/21 backups already contain all phase-02 tables; staging
+		// Layout 20/21/22 backups already contain all phase-02 tables; staging
 		// them must not rerun 02 backfills merely because a migration marker is
 		// absent. Older layouts were normalized with their required backfill
 		// above (and carry markers), so only keep the legacy re-check there.
-		if sourceLayout.Key != "20" && sourceLayout.Key != "21" {
+		if sourceLayout.Key != "20" && sourceLayout.Key != "21" && sourceLayout.Key != "22" {
 			if err := runDataMigration(workDB, config.DBSQLite); err != nil {
 				return fail(err)
 			}

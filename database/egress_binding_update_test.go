@@ -614,7 +614,7 @@ func TestEgressBindingUpdateInitDBReopenAndAuthoritativeMarkers(t *testing.T) {
 		clients, outbounds := seedEgressUpdateRows(t, db, 2, 2)
 		createEgressUpdateBinding(t, db, clients[0].Id, outbounds[0].Id)
 		for _, key := range []string{"migration_02a_client_inbounds", "migration_02b_client_egress_bindings", "migration_02c_client_usage"} {
-			setEgressUpdateSetting(t, db, key, "authoritative_layout=s-ui-21")
+			setEgressUpdateSetting(t, db, key, "authoritative_layout=s-ui-22")
 		}
 		setEgressUpdateSetting(t, db, "migration_02b_conflicts", `[{"kind":"fixture"}]`)
 
@@ -692,7 +692,7 @@ func TestEgressBindingUpdateSQLiteLegacyOrphansSurviveInstallAndCanBeRepaired(t 
 		db := database.GetDB()
 		clients, outbounds := seedEgressUpdateRows(t, db, 2, 2)
 		for _, key := range []string{"migration_02a_client_inbounds", "migration_02b_client_egress_bindings", "migration_02c_client_usage"} {
-			setEgressUpdateSetting(t, db, key, "authoritative_layout=s-ui-21")
+			setEgressUpdateSetting(t, db, key, "authoritative_layout=s-ui-22")
 		}
 		setEgressUpdateSetting(t, db, "migration_02b_conflicts", `[{"kind":"legacy"}]`)
 		initialOldTriggers := sqliteTriggerSQL(t, db)

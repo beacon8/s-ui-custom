@@ -69,6 +69,7 @@ func ParseCmd() {
 		fmt.Println("    backup         create a database backup (.suibak)")
 		fmt.Println("    dbtype         print the configured database backend (sqlite or postgres)")
 		fmt.Println("    restore        restore a database backup (.suibak)")
+		fmt.Println("    agent          connect this server to a hub panel as a managed node")
 		fmt.Println()
 		adminCmd.Usage()
 		fmt.Println()
@@ -189,6 +190,10 @@ func ParseCmd() {
 			return
 		}
 		restoreDb(restoreInput, restoreYes)
+	case "agent":
+		if code := runAgentCommand(os.Args[2:]); code != 0 {
+			os.Exit(code)
+		}
 	default:
 		fmt.Println("Invalid subcommands")
 		flag.Usage()

@@ -48,6 +48,9 @@ type APP struct {
 	// InjectTrafficCycle call. Default NewApp/Init leaves it nil so cron keeps
 	// the legacy SaveStats consumer and all stop/restart paths are unchanged.
 	trafficCycle *appTrafficCycleState
+
+	agentCancel context.CancelFunc
+	agentWG     sync.WaitGroup
 }
 
 func NewApp() *APP {
@@ -174,6 +177,13 @@ func (a *APP) start() (coreErr error, err error) {
 	a.mu.Lock()
 	a.started = true
 	a.mu.Unlock()
+
+	// Start multi-node hub telemetry collector, pull poller, and optional
+	// embedded reverse-tunnel agent (when SUI_HUB_* env vars are configured).
+	fleetCtx := a.webServer.GetCtx()
+	service.EnsureLocalNodeCollector(fleetCtx)
+	service.StartPullPoller(fleetCtx, 10*time.Second)
+	a.startEmbeddedAgent(fleetCtx)
 
 	// StartCore does nothing while maintenance is on, so say why rather than
 	// leave the operator looking at a panel that came up with no core.
@@ -312,6 +322,9 @@ func (a *APP) Stop(ctx context.Context) error {
 	if a.cronJob == nil {
 		return finish(errors.New("stop app: cronjob is not initialized"))
 	}
+	a.stopEmbeddedAgent()
+	service.StopPullPoller()
+	service.StopLocalNodeCollector()
 	if err := a.cronJob.StopAndWait(stopCtx); err != nil {
 		return finish(fmt.Errorf("stop app: cron: %w", err))
 	}
@@ -386,4 +399,40 @@ func (a *APP) RestartApp(ctx context.Context) error {
 
 func (a *APP) GetCore() *core.Core {
 	return a.core
+}
+
+func (a *APP) startEmbeddedAgent(parent context.Context) {
+	if a.webServer == nil {
+		return
+	}
+	cfg, ok := service.LoadEmbeddedAgentConfigFromEnv(a.webServer.InternalAPIv2Handler())
+	if !ok {
+		return
+	}
+	agent, err := service.NewNodeAgent(*cfg)
+	if err != nil {
+		logger.Warning("embedded node agent init failed:", err)
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	a.mu.Lock()
+	a.agentCancel = cancel
+	a.mu.Unlock()
+	a.agentWG.Add(1)
+	go func() {
+		defer a.agentWG.Done()
+		logger.Infof("starting embedded node agent (nodeKey=%s, hub=%s)", cfg.NodeKey, cfg.HubURL)
+		_ = agent.Run(ctx)
+	}()
+}
+
+func (a *APP) stopEmbeddedAgent() {
+	a.mu.Lock()
+	cancel := a.agentCancel
+	a.agentCancel = nil
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.agentWG.Wait()
 }

@@ -314,7 +314,7 @@ func TestSchemaCompatLegacyLayoutRestoreAndNormalization(t *testing.T) {
 			if err != nil {
 				t.Fatalf("restore legacy 16 backup: %v", err)
 			}
-			if restoreResult.Manifest.SchemaLayout != "s-ui-21" || restoreResult.Manifest.DBType != mustDBType(t) || !backupManifestHasTable(restoreResult.Manifest, "traffic_checkpoints") {
+			if restoreResult.Manifest.SchemaLayout != "s-ui-22" || restoreResult.Manifest.DBType != mustDBType(t) || !backupManifestHasTable(restoreResult.Manifest, "traffic_checkpoints") {
 				t.Fatalf("normalized restore result manifest = %+v", restoreResult.Manifest)
 			}
 			verifyFixtureClientState(t, database.GetDB(), false)
@@ -392,8 +392,8 @@ func TestSchemaCompatProvenBindingNormalization(t *testing.T) {
 		if err != nil {
 			t.Fatalf("restore proven-binding legacy backup: %v", err)
 		}
-		if result.Manifest.SchemaLayout != "s-ui-21" || !backupManifestHasTable(result.Manifest, "traffic_checkpoints") {
-			t.Fatalf("restored normalized manifest missing s-ui-21 checkpoint layout: %+v", result.Manifest)
+		if result.Manifest.SchemaLayout != "s-ui-22" || !backupManifestHasTable(result.Manifest, "traffic_checkpoints") {
+			t.Fatalf("restored normalized manifest missing s-ui-22 checkpoint layout: %+v", result.Manifest)
 		}
 		verifyFixtureClientState(t, database.GetDB(), true)
 		var stale int64
@@ -757,8 +757,8 @@ func TestSchemaCompatPlannedFixtures(t *testing.T) {
 				if err != nil {
 					t.Fatalf("restore %s: %v", tc.name, err)
 				}
-				if restoreResult.Manifest.SchemaLayout != "s-ui-21" || !backupManifestHasTable(restoreResult.Manifest, "traffic_checkpoints") {
-					t.Fatalf("normalized fixture manifest missing s-ui-21 checkpoint layout: %+v", restoreResult.Manifest)
+				if restoreResult.Manifest.SchemaLayout != "s-ui-22" || !backupManifestHasTable(restoreResult.Manifest, "traffic_checkpoints") {
+					t.Fatalf("normalized fixture manifest missing s-ui-22 checkpoint layout: %+v", restoreResult.Manifest)
 				}
 				verifyFixtureClientState(t, database.GetDB(), false)
 				var stale int64
@@ -1112,8 +1112,8 @@ func TestSchemaCompatExclusionPolicyAndWriteSide(t *testing.T) {
 				if err != nil {
 					t.Fatalf("BuildBackup exclude %q failed: %v", exclude, err)
 				}
-				if manifest.SchemaLayout != "s-ui-21" || !backupManifestHasTable(manifest, "traffic_checkpoints") {
-					t.Fatalf("writer s-ui-21 checkpoint layout missing for exclude %q: %+v", exclude, manifest)
+				if manifest.SchemaLayout != "s-ui-22" || !backupManifestHasTable(manifest, "traffic_checkpoints") {
+					t.Fatalf("writer s-ui-22 checkpoint layout missing for exclude %q: %+v", exclude, manifest)
 				}
 				// Generated package must round-trip preview compatibility.
 				path := filepath.Join(t.TempDir(), "writer-ok.suibak")

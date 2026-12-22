@@ -289,7 +289,7 @@ func TestCLIRestoreConfirmedLegacySuccessAndSafetyBackup(t *testing.T) {
 		t.Fatalf("CLI success safety backups = %v, want 1", preRestore)
 	}
 	manifest, err := database.InspectBackup(preRestore[0])
-	if err != nil || manifest.SchemaLayout != "s-ui-21" || len(manifest.Tables) != 21 {
+	if err != nil || manifest.SchemaLayout != "s-ui-22" || len(manifest.Tables) != 22 {
 		t.Fatalf("CLI safety backup manifest = %+v err=%v", manifest, err)
 	}
 	hasCheckpoint := false

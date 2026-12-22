@@ -64,6 +64,7 @@ export default {
     basics: "Основы",
     dns: "DNS",
     admins: "Администраторы",
+    nodes: "Серверы",
     settings: "Настройки",
   },
   main: {

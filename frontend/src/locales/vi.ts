@@ -64,6 +64,7 @@ export default {
     basics: "Cơ bản",
     dns: "DNS",
     admins: "Quản trị viên",
+    nodes: "Máy chủ",
     settings: "Cài đặt",
   },
   main: {

@@ -14,11 +14,11 @@ import (
 	"gorm.io/gorm"
 )
 
-// currentBackupLayout identifies the exact 21-table schema written by current
+// currentBackupLayout identifies the exact 22-table schema written by current
 // BuildBackup/BuildBackupFromDB output. It is independent from the release
 // version (which intentionally stayed 1.9.0 across phases 02/03/06B), so a new
 // package missing a table can never be mistaken for a historical layout.
-const currentBackupLayout = "s-ui-21"
+const currentBackupLayout = "s-ui-22"
 
 // legacyBaseTables is the confirmed 01F/16-table layout (before client_inbounds).
 var legacyBaseTables = []string{
@@ -54,6 +54,7 @@ func legacyLayouts() []*backupLayout {
 		mk("18", "client_inbounds", "client_egress_bindings"),
 		mk("19", "client_inbounds", "client_egress_bindings", "client_usage"),
 		mk("20", "client_inbounds", "client_egress_bindings", "client_usage", "client_idempotencies"),
+		mk("21", "client_inbounds", "client_egress_bindings", "client_usage", "client_idempotencies", "traffic_checkpoints"),
 	}
 }
 
@@ -89,11 +90,11 @@ func missingTableNames(current map[string]bool, seen map[string]bool) []string {
 }
 
 // resolveBackupLayout determines the exact historical/current schema layout of
-// a validated manifest. Explicit current s-ui-21 manifests stay strict;
-// s-ui-20 manifests are accepted only as the exact 20-table historical layout
-// (normalized to 21 during restore/migration); old unlabeled manifests are
+// a validated manifest. Explicit current s-ui-22 manifests stay strict;
+// s-ui-21 and s-ui-20 manifests are accepted only as exact historical layouts
+// (normalized to 22 during restore/migration); old unlabeled manifests are
 // accepted only when their included+excluded table set exactly equals one
-// confirmed released layout (16/17/18/19/20). Unlabeled 21-table packages are
+// confirmed released layout (16/17/18/19/20). Unlabeled 22-table packages are
 // never guessed as current.
 //
 // currentCoupledStateTables are the customer/admin state tables that must stay
@@ -185,7 +186,20 @@ func resolveBackupLayout(manifest *BackupManifest, specs []backupTableSpec) (*ba
 			if err := validateCurrentLayoutExclusionSet(excluded, true); err != nil {
 				return nil, err
 			}
-			return &backupLayout{Key: "21", Tables: currentSet, Legacy: false}, nil
+			return &backupLayout{Key: "22", Tables: currentSet, Legacy: false}, nil
+		case "s-ui-21":
+			layout21 := legacyLayoutByKey("21")
+			if !sameTableSet(seen, layout21.Tables) {
+				missing := missingTableNames(layout21.Tables, seen)
+				if len(missing) > 0 {
+					return nil, fmt.Errorf("backup manifest is missing tables: %s", strings.Join(missing, ", "))
+				}
+				return nil, errors.New("backup manifest table set does not match its schema layout")
+			}
+			if err := validateCurrentLayoutExclusionSet(excluded, true); err != nil {
+				return nil, err
+			}
+			return layout21, nil
 		case "s-ui-20":
 			layout20 := legacyLayoutByKey("20")
 			if !sameTableSet(seen, layout20.Tables) {
@@ -208,7 +222,9 @@ func resolveBackupLayout(manifest *BackupManifest, specs []backupTableSpec) (*ba
 		if !sameTableSet(seen, layout.Tables) {
 			continue
 		}
-		if layout.Key == "20" {
+		if layout.Key == "21" {
+			return nil, errors.New(`unlabeled 21-table backup is not accepted; schemaLayout "s-ui-21" marker is required`)
+		} else if layout.Key == "20" {
 			// An unlabeled 20-table package is old current only when the
 			// idempotency table and all required phase-02 tables are really
 			// present in payload; otherwise it is indistinguishable from an old
@@ -227,7 +243,7 @@ func resolveBackupLayout(manifest *BackupManifest, specs []backupTableSpec) (*ba
 		return layout, nil
 	}
 	if sameTableSet(seen, currentSet) {
-		return nil, fmt.Errorf("unlabeled 21-table backup is not accepted; schemaLayout %q marker is required", currentBackupLayout)
+		return nil, fmt.Errorf("unlabeled 22-table backup is not accepted; schemaLayout %q marker is required", currentBackupLayout)
 	}
 	missing := missingTableNames(currentSet, seen)
 	if len(missing) > 0 {
@@ -273,7 +289,7 @@ func normalizeLegacyBackup(path string, manifest *BackupManifest, specs []backup
 	if !layout.Legacy {
 		return path, manifest, nil, nil
 	}
-	if layout.Key != "20" {
+	if layout.Key != "20" && layout.Key != "21" {
 		if err := legacyExclusionsSafeForRebuild(manifest); err != nil {
 			return "", nil, nil, err
 		}
@@ -308,12 +324,12 @@ func normalizeLegacyBackup(path string, manifest *BackupManifest, specs []backup
 	if _, err := restoreBackupInTransactionOnDB(stagingDB, config.DBSQLite, path, manifest, specs, workDir, false, false, nil, nil, nil, nil, false); err != nil {
 		return fail(fmt.Errorf("staging legacy backup for upgrade: %w", err))
 	}
-	// Layout 20 already contains every phase-02 table: upgrading it to layout
-	// 21 only adds traffic_checkpoints and must never rerun 02 business
-	// backfills, even if the old package carried no migration markers.
+	// Layouts 20 and 21 already contain every phase-02 table: upgrading them to
+	// layout 22 only adds traffic_checkpoints/managed_nodes and must never rerun
+	// 02 business backfills, even if the old package carried no migration markers.
 	// Layouts 16-19 continue to clear markers only for tables absent from that
 	// historical layout and run the existing controlled backfill.
-	if layout.Key != "20" {
+	if layout.Key != "20" && layout.Key != "21" {
 		var clearMarkers []string
 		if !layout.has("client_inbounds") {
 			clearMarkers = append(clearMarkers, dataMarker02A)

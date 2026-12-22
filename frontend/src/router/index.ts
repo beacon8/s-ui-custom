@@ -21,6 +21,12 @@ const routes = [
         component: () => import('@/views/Home.vue'),
       },
       {
+        path: '/nodes',
+        name: 'pages.nodes',
+        component: () => import('@/views/Nodes.vue'),
+        meta: { boundedBootstrap: true },
+      },
+      {
         path: '/inbounds',
         name: 'pages.inbounds',
         component: () => import('@/views/Inbounds.vue'),
