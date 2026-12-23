@@ -117,6 +117,11 @@ var defaultValueMap = map[string]string{
 	"globalResetLast":    "0",
 	"config":             defaultConfig,
 	"version":            config.GetVersion(),
+	"hubEnabled":         "false",
+	"hubUrl":             "",
+	"hubNodeKey":         "",
+	"hubSecret":          "",
+	"hubInsecure":        "false",
 }
 
 type SettingService struct {
