@@ -267,17 +267,6 @@ func (s *udpSource) Close() {
 	})
 }
 
-func freeTCPPort(t *testing.T) int {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
-	return port
-}
-
 func startE2ECore(t *testing.T) (*Core, string, string) {
 	t.Helper()
 	port1 := freeTCPPort(t)
@@ -1266,4 +1255,161 @@ func TestRateLimitE2EDynamicCombinedConnections(t *testing.T) {
 	if restored < 20 {
 		t.Fatalf("limit was not released after expiry: %.3f Mbps", restored)
 	}
+}
+
+// TestRateLimitE2EVlessUploadDownload drives real plain-TCP VLESS traffic
+// through a managed route and checks that the upload cap is not inflated by
+// kernel receive buffering during a short speed test, while download follows
+// its own cap and a live download change.
+func TestRateLimitE2EVlessUploadDownload(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long rate-limit E2E test")
+	}
+	const vlessUUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
+	serverPort := freeTCPPort(t)
+	socksPort := freeTCPPort(t)
+	serverConfig := fmt.Sprintf(`{
+  "log": {"level": "error"},
+  "inbounds": [{
+    "type": "vless",
+    "tag": "vless-in",
+    "listen": "127.0.0.1",
+    "listen_port": %d,
+    "users": [{"name": "alice", "uuid": "%s"}]
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}]
+}`, serverPort, vlessUUID)
+	server := NewCore()
+	if err := server.StartWithRuntimeState([]byte(serverConfig), nil, map[string]string{"alice": "direct"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Stop() })
+	server.SetUserRates(map[string]UserRate{"alice": {UpMbps: 6, DownMbps: 10}})
+
+	clientConfig := fmt.Sprintf(`{
+  "log": {"level": "error"},
+  "inbounds": [{
+    "type": "socks",
+    "tag": "socks-in",
+    "listen": "127.0.0.1",
+    "listen_port": %d
+  }],
+  "outbounds": [{
+    "type": "vless",
+    "tag": "vless-out",
+    "server": "127.0.0.1",
+    "server_port": %d,
+    "uuid": "%s"
+  }]
+}`, socksPort, serverPort, vlessUUID)
+	client := NewCore()
+	if err := client.Start([]byte(clientConfig)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Stop() })
+
+	sink := startTCPSink(t)
+	defer sink.Close()
+	source := startTCPSource(t)
+	defer source.Close()
+
+	dial := func(target string) net.Conn {
+		addr, err := net.ResolveTCPAddr("tcp", target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		socksNegotiateNoAuth(t, conn)
+		if err = socksConnect(t, conn, addr); err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+		return conn
+	}
+	upConn := dial(sink.Addr())
+	defer upConn.Close()
+	downConn := dial(source.Addr())
+	defer downConn.Close()
+
+	var clientSent, clientRecv atomic.Int64
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		payload := make([]byte, 32*1024)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			n, err := upConn.Write(payload)
+			if n > 0 {
+				clientSent.Add(int64(n))
+			}
+			if err != nil {
+				if !errors.Is(err, net.ErrClosed) {
+					t.Logf("upload write ended: %v", err)
+				}
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		buffer := make([]byte, 32*1024)
+		for {
+			n, err := downConn.Read(buffer)
+			if n > 0 {
+				clientRecv.Add(int64(n))
+			}
+			if err != nil {
+				if !errors.Is(err, net.ErrClosed) && err != io.EOF {
+					t.Logf("download read ended: %v", err)
+				}
+				return
+			}
+		}
+	}()
+	waitForUserSession(t, server, "alice")
+	time.Sleep(1 * time.Second)
+
+	measure := func(seconds int) (upSent, upSink, downRecv float64) {
+		sinkStart := sink.bytes.Load()
+		sentStart := clientSent.Load()
+		recvStart := clientRecv.Load()
+		time.Sleep(time.Duration(seconds) * time.Second)
+		upSink = float64(sink.bytes.Load()-sinkStart) * 8 / float64(seconds) / 1e6
+		upSent = float64(clientSent.Load()-sentStart) * 8 / float64(seconds) / 1e6
+		downRecv = float64(clientRecv.Load()-recvStart) * 8 / float64(seconds) / 1e6
+		return
+	}
+
+	upSent, upSink, downRecv := measure(4)
+	t.Logf("vless 6/10 Mbps: clientSent=%.3f sinkRecv=%.3f downRecv=%.3f Mbps", upSent, upSink, downRecv)
+	if upSink < 4.8 || upSink > 7.2 {
+		t.Fatalf("upload sink outside 6 Mbps tolerance: %.3f Mbps", upSink)
+	}
+	if downRecv < 8.0 || downRecv > 12.0 {
+		t.Fatalf("download outside 10 Mbps tolerance: %.3f Mbps", downRecv)
+	}
+
+	server.SetUserRates(map[string]UserRate{"alice": {UpMbps: 6, DownMbps: 20}})
+	time.Sleep(1 * time.Second)
+	upSent, upSink, downRecv = measure(4)
+	t.Logf("vless 6/20 Mbps: clientSent=%.3f sinkRecv=%.3f downRecv=%.3f Mbps", upSent, upSink, downRecv)
+	if upSink < 4.8 || upSink > 7.2 {
+		t.Fatalf("upload sink after download change outside 6 Mbps tolerance: %.3f Mbps", upSink)
+	}
+	if downRecv < 16.0 || downRecv > 24.0 {
+		t.Fatalf("download after 20 Mbps update outside tolerance: %.3f Mbps", downRecv)
+	}
+	close(stop)
+	_ = upConn.Close()
+	_ = downConn.Close()
+	wg.Wait()
 }
