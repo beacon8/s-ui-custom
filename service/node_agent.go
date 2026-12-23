@@ -48,6 +48,9 @@ type NodeAgentConfig struct {
 	// Optional backoff bounds for tests.
 	MinBackoff time.Duration
 	MaxBackoff time.Duration
+	// Optional lifecycle callbacks for live hub-link status reporting.
+	OnConnected    func()
+	OnDisconnected func(err error)
 }
 
 // LoadEmbeddedAgentConfigFromEnv reads optional embedded Hub-link settings.
@@ -330,16 +333,28 @@ func (a *NodeAgent) connectOnce(ctx context.Context) error {
 		_ = session.Close()
 	}()
 
+	unregister := func(err error) {
+		if a.cfg.OnDisconnected != nil {
+			a.cfg.OnDisconnected(err)
+		}
+	}
+	if a.cfg.OnConnected != nil {
+		a.cfg.OnConnected()
+	}
+
 	for {
 		stream, err := session.AcceptStream()
 		if err != nil {
 			if sessionCtx.Err() != nil {
+				unregister(nil)
 				return sessionCtx.Err()
 			}
 			select {
 			case cerr := <-ctrlDone:
+				unregister(cerr)
 				return cerr
 			default:
+				unregister(err)
 				return err
 			}
 		}

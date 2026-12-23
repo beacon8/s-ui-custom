@@ -592,12 +592,12 @@
       </a-form>
     </a-modal>
 
-    <!-- One-Time Secret & Install Commands Modal -->
+    <!-- One-Time Secret & Install Commands Modal (Tabbed: UI / Panel systemd / Monitor systemd / Advanced) -->
     <a-modal
       v-model:open="secretModalOpen"
       :title="$t('nodes.installTitle')"
       :footer="null"
-      :width="680"
+      :width="720"
     >
       <a-alert
         type="warning"
@@ -605,49 +605,151 @@
         :message="$t('nodes.secretOnceWarning')"
         style="margin-bottom: 12px;"
       />
-      <div
+      <a-tabs
         v-if="secretResult"
-        class="cmd-blocks"
+        size="small"
       >
-        <div class="cmd-item">
-          <div class="cmd-label">
-            <span>{{ $t('nodes.cmdPanelEnv') }}</span>
-            <a-button
-              size="small"
-              @click="copyText(secretResult.installCommands?.panelEnv || '')"
-            >
-              {{ $t('nodes.copy') }}
-            </a-button>
+        <a-tab-pane
+          key="ui"
+          :tab="$t('nodes.tabPanelUi')"
+        >
+          <a-typography-paragraph type="secondary">
+            {{ $t('nodes.panelUiGuide') }}
+          </a-typography-paragraph>
+          <div class="cmd-blocks">
+            <div class="cmd-item">
+              <div class="cmd-label">
+                <span>Hub URL</span>
+                <a-button
+                  size="small"
+                  @click="copyText(parsedHubUrlFromEnv)"
+                >
+                  {{ $t('nodes.copy') }}
+                </a-button>
+              </div>
+              <pre class="cmd-pre">{{ parsedHubUrlFromEnv }}</pre>
+            </div>
+            <div class="cmd-item">
+              <div class="cmd-label">
+                <span>Node Key</span>
+                <a-button
+                  size="small"
+                  @click="copyText(secretResult.node.nodeKey)"
+                >
+                  {{ $t('nodes.copy') }}
+                </a-button>
+              </div>
+              <pre class="cmd-pre">{{ secretResult.node.nodeKey }}</pre>
+            </div>
+            <div class="cmd-item">
+              <div class="cmd-label">
+                <span>Node Secret</span>
+                <a-button
+                  size="small"
+                  @click="copyText(secretResult.secret || '')"
+                >
+                  {{ $t('nodes.copy') }}
+                </a-button>
+              </div>
+              <pre class="cmd-pre">{{ secretResult.secret }}</pre>
+            </div>
           </div>
-          <pre class="cmd-pre">{{ secretResult.installCommands?.panelEnv }}</pre>
-        </div>
+        </a-tab-pane>
 
-        <div class="cmd-item">
-          <div class="cmd-label">
-            <span>{{ $t('nodes.cmdMonitor') }}</span>
-            <a-button
-              size="small"
-              @click="copyText(secretResult.installCommands?.monitor || '')"
-            >
-              {{ $t('nodes.copy') }}
-            </a-button>
+        <a-tab-pane
+          key="panel-systemd"
+          :tab="$t('nodes.tabPanelSystemd')"
+        >
+          <div class="cmd-item">
+            <div class="cmd-label">
+              <span>{{ $t('nodes.cmdPanelSystemd') }}</span>
+              <a-button
+                size="small"
+                @click="copyText(secretResult.installCommands?.panelSystemd || '')"
+              >
+                {{ $t('nodes.copy') }}
+              </a-button>
+            </div>
+            <pre class="cmd-pre">{{ secretResult.installCommands?.panelSystemd }}</pre>
           </div>
-          <pre class="cmd-pre">{{ secretResult.installCommands?.monitor }}</pre>
-        </div>
+        </a-tab-pane>
 
-        <div class="cmd-item">
-          <div class="cmd-label">
-            <span>{{ $t('nodes.cmdRelay') }}</span>
-            <a-button
-              size="small"
-              @click="copyText(secretResult.installCommands?.relay || '')"
-            >
-              {{ $t('nodes.copy') }}
-            </a-button>
+        <a-tab-pane
+          key="monitor-systemd"
+          :tab="$t('nodes.tabMonitorSystemd')"
+        >
+          <div class="cmd-blocks">
+            <div class="cmd-item">
+              <div class="cmd-label">
+                <span>{{ $t('nodes.cmdMonitorSystemd') }}</span>
+                <a-button
+                  size="small"
+                  @click="copyText(secretResult.installCommands?.monitorSystemd || '')"
+                >
+                  {{ $t('nodes.copy') }}
+                </a-button>
+              </div>
+              <pre class="cmd-pre">{{ secretResult.installCommands?.monitorSystemd }}</pre>
+            </div>
+            <div class="cmd-item">
+              <div class="cmd-label">
+                <span>{{ $t('nodes.cmdUninstallAgent') }}</span>
+                <a-button
+                  size="small"
+                  @click="copyText(secretResult.installCommands?.uninstallAgent || '')"
+                >
+                  {{ $t('nodes.copy') }}
+                </a-button>
+              </div>
+              <pre class="cmd-pre">{{ secretResult.installCommands?.uninstallAgent }}</pre>
+            </div>
           </div>
-          <pre class="cmd-pre">{{ secretResult.installCommands?.relay }}</pre>
-        </div>
-      </div>
+        </a-tab-pane>
+
+        <a-tab-pane
+          key="advanced"
+          :tab="$t('nodes.tabAdvanced')"
+        >
+          <div class="cmd-blocks">
+            <div class="cmd-item">
+              <div class="cmd-label">
+                <span>{{ $t('nodes.cmdPanelEnv') }}</span>
+                <a-button
+                  size="small"
+                  @click="copyText(secretResult.installCommands?.panelEnv || '')"
+                >
+                  {{ $t('nodes.copy') }}
+                </a-button>
+              </div>
+              <pre class="cmd-pre">{{ secretResult.installCommands?.panelEnv }}</pre>
+            </div>
+            <div class="cmd-item">
+              <div class="cmd-label">
+                <span>{{ $t('nodes.cmdMonitor') }}</span>
+                <a-button
+                  size="small"
+                  @click="copyText(secretResult.installCommands?.monitor || '')"
+                >
+                  {{ $t('nodes.copy') }}
+                </a-button>
+              </div>
+              <pre class="cmd-pre">{{ secretResult.installCommands?.monitor }}</pre>
+            </div>
+            <div class="cmd-item">
+              <div class="cmd-label">
+                <span>{{ $t('nodes.cmdRelay') }}</span>
+                <a-button
+                  size="small"
+                  @click="copyText(secretResult.installCommands?.relay || '')"
+                >
+                  {{ $t('nodes.copy') }}
+                </a-button>
+              </div>
+              <pre class="cmd-pre">{{ secretResult.installCommands?.relay }}</pre>
+            </div>
+          </div>
+        </a-tab-pane>
+      </a-tabs>
     </a-modal>
 
     <!-- 1-Hour Trend Drawer -->
@@ -770,6 +872,11 @@ const form = reactive({
 
 const secretModalOpen = ref(false)
 const secretResult = ref<NodeSecretResult | null>(null)
+const parsedHubUrlFromEnv = computed(() => {
+  const env = secretResult.value?.installCommands?.panelEnv || ''
+  const line = env.split('\n').find((l) => l.startsWith('SUI_HUB_URL='))
+  return line ? line.slice('SUI_HUB_URL='.length) : window.location.origin
+})
 
 const historyOpen = ref(false)
 const historyLoading = ref(false)

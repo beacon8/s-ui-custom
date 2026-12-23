@@ -79,6 +79,23 @@ export interface InstallCommands {
   monitor: string
   relay: string
   panelEnv: string
+  panelSystemd?: string
+  monitorSystemd?: string
+  uninstallAgent?: string
+}
+
+export interface HubLinkStatus {
+  source: 'env' | 'file' | 'db' | 'none'
+  envControlled: boolean
+  overriddenByEnv?: boolean
+  enabled: boolean
+  hubUrl: string
+  nodeKey: string
+  hasSecret: boolean
+  insecure: boolean
+  connected: boolean
+  connectedAt: number
+  lastError: string
 }
 
 export interface NodeSecretResult {

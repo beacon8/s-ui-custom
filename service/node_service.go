@@ -92,9 +92,12 @@ type NodeUpdateRequest struct {
 
 // InstallCommands provides copy-paste setup snippets for an agent node.
 type InstallCommands struct {
-	Monitor  string `json:"monitor"`
-	Relay    string `json:"relay"`
-	PanelEnv string `json:"panelEnv"`
+	Monitor        string `json:"monitor"`
+	Relay          string `json:"relay"`
+	PanelEnv       string `json:"panelEnv"`
+	PanelSystemd   string `json:"panelSystemd"`
+	MonitorSystemd string `json:"monitorSystemd"`
+	UninstallAgent string `json:"uninstallAgent"`
 }
 
 // NodeSecretResult is returned ONLY when creating an agent node or rotating its secret.
@@ -120,7 +123,18 @@ func GenerateNodeSecret() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// BuildInstallCommands renders CLI and env snippets pointing at hubBaseURL.
+// shellSingleQuote safely quotes arbitrary strings for POSIX shell commands.
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// envSingleQuote formats a systemd EnvironmentFile value safely.
+func envSingleQuote(s string) string {
+	cleaned := strings.ReplaceAll(strings.ReplaceAll(s, "\r", ""), "\n", "")
+	return shellSingleQuote(cleaned)
+}
+
+// BuildInstallCommands renders CLI, env, and persistent systemd snippets pointing at hubBaseURL.
 func BuildInstallCommands(hubBaseURL, nodeKey, rawSecret string, insecure bool) InstallCommands {
 	base := strings.TrimRight(strings.TrimSpace(hubBaseURL), "/")
 	if base == "" {
@@ -132,11 +146,49 @@ func BuildInstallCommands(hubBaseURL, nodeKey, rawSecret string, insecure bool) 
 		insecureFlag = " --insecure"
 		insecureEnv = "\nSUI_HUB_INSECURE=true"
 	}
+	panelEnv := fmt.Sprintf("SUI_HUB_URL=%s\nSUI_HUB_NODE_KEY=%s\nSUI_HUB_SECRET=%s%s",
+		base, nodeKey, rawSecret, insecureEnv)
+	panelEnvQuoted := fmt.Sprintf("SUI_HUB_URL=%s\nSUI_HUB_NODE_KEY=%s\nSUI_HUB_SECRET=%s%s",
+		envSingleQuote(base), envSingleQuote(nodeKey), envSingleQuote(rawSecret), insecureEnv)
+
+	panelSystemd := fmt.Sprintf(`sudo mkdir -p /etc/s-ui && sudo sh -c 'umask 077; cat > /etc/s-ui/hub.env <<'\''EOF'\''
+%s
+EOF' && sudo systemctl restart s-ui`, panelEnvQuoted)
+
+	agentExec := "/usr/local/s-ui/sui agent"
+	if insecure {
+		agentExec += " --insecure"
+	}
+	monitorSystemd := fmt.Sprintf(`sudo mkdir -p /etc/s-ui && sudo sh -c 'umask 077; cat > /etc/s-ui/agent.env <<'\''EOF'\''
+%s
+EOF
+cat > /etc/systemd/system/s-ui-agent.service <<'\''UNIT'\''
+[Unit]
+Description=S-UI Fleet Monitor Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/s-ui/agent.env
+ExecStart=%s
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload && systemctl enable --now s-ui-agent'`, panelEnvQuoted, agentExec)
+
+	uninstallAgent := `sudo systemctl disable --now s-ui-agent 2>/dev/null || true; sudo rm -f /etc/systemd/system/s-ui-agent.service /etc/s-ui/agent.env && sudo systemctl daemon-reload`
+
 	return InstallCommands{
-		Monitor: fmt.Sprintf("sui agent --hub %s --node-key %s --secret %s --monitor-only%s", base, nodeKey, rawSecret, insecureFlag),
-		Relay:   fmt.Sprintf("sui agent --hub %s --node-key %s --secret %s --local-api http://127.0.0.1:2095/app/apiv2 --local-token <TOKEN>%s", base, nodeKey, rawSecret, insecureFlag),
-		PanelEnv: fmt.Sprintf("SUI_HUB_URL=%s\nSUI_HUB_NODE_KEY=%s\nSUI_HUB_SECRET=%s%s",
-			base, nodeKey, rawSecret, insecureEnv),
+		Monitor:        fmt.Sprintf("sui agent --hub %s --node-key %s --secret %s --monitor-only%s", shellSingleQuote(base), shellSingleQuote(nodeKey), shellSingleQuote(rawSecret), insecureFlag),
+		Relay:          fmt.Sprintf("sui agent --hub %s --node-key %s --secret %s --local-api http://127.0.0.1:2095/app/apiv2 --local-token <TOKEN>%s", shellSingleQuote(base), shellSingleQuote(nodeKey), shellSingleQuote(rawSecret), insecureFlag),
+		PanelEnv:       panelEnv,
+		PanelSystemd:   panelSystemd,
+		MonitorSystemd: monitorSystemd,
+		UninstallAgent: uninstallAgent,
 	}
 }
 

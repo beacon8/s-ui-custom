@@ -48,9 +48,6 @@ type APP struct {
 	// InjectTrafficCycle call. Default NewApp/Init leaves it nil so cron keeps
 	// the legacy SaveStats consumer and all stop/restart paths are unchanged.
 	trafficCycle *appTrafficCycleState
-
-	agentCancel context.CancelFunc
-	agentWG     sync.WaitGroup
 }
 
 func NewApp() *APP {
@@ -407,34 +404,9 @@ func (a *APP) startEmbeddedAgent(parent context.Context) {
 	if a.webServer == nil {
 		return
 	}
-	cfg, ok := service.LoadEmbeddedAgentConfigFromEnv(a.webServer.InternalAPIv2Handler())
-	if !ok {
-		return
-	}
-	agent, err := service.NewNodeAgent(*cfg)
-	if err != nil {
-		logger.Warning("embedded node agent init failed:", err)
-		return
-	}
-	ctx, cancel := context.WithCancel(parent)
-	a.mu.Lock()
-	a.agentCancel = cancel
-	a.mu.Unlock()
-	a.agentWG.Add(1)
-	go func() {
-		defer a.agentWG.Done()
-		logger.Infof("starting embedded node agent (nodeKey=%s, hub=%s)", cfg.NodeKey, cfg.HubURL)
-		_ = agent.Run(ctx)
-	}()
+	service.DefaultEmbeddedAgentManager.Start(parent, a.webServer.InternalAPIv2Handler())
 }
 
 func (a *APP) stopEmbeddedAgent() {
-	a.mu.Lock()
-	cancel := a.agentCancel
-	a.agentCancel = nil
-	a.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	a.agentWG.Wait()
+	service.DefaultEmbeddedAgentManager.Stop()
 }

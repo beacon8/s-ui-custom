@@ -65,6 +65,11 @@ var protectedSettings = map[string]bool{
 	"version":         true,
 	"globalResetLast": true,
 	"maintenance":     true,
+	"hubEnabled":      true,
+	"hubUrl":          true,
+	"hubNodeKey":      true,
+	"hubSecret":       true,
+	"hubInsecure":     true,
 }
 
 var defaultValueMap = map[string]string{

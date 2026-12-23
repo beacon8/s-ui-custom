@@ -98,3 +98,25 @@
    - 测试完成后务必 `pg_ctl -D <dir> stop -m fast` 并删除临时 PG 数据目录。
 4. **文档收口**：
    - 在本文件末尾记录：PG 版本、实际运行命令、各包通过/跳过情况、修复项（如有）、以及未在真实 Linux systemd 机器上运行 `systemctl` 的未测边界。
+
+---
+
+## 三、实施记录与实测结果
+
+### A1 真机持久化接入
+- `s-ui.service` 增加可选 `EnvironmentFile=-/etc/s-ui/hub.env`（不破坏单机无文件启动）。
+- `service/embedded_agent_manager.go` 实现 `env > file (/etc/s-ui/hub.env / SUI_HUB_ENV_FILE) > db (settings)` 优先级解析与免重启热连接控制器（不重启 sing-box 核心）；5 个 `hub*` 键均加入 `service/setting.go` 的 `protectedSettings`，防止通用 settings 接口回显或覆盖密钥。
+- `api/hub_link.go` 在 v1/v2 注册 `GET /hubLink` 与 `POST /hubLink`；`frontend/src/components/HubLinkPanel.vue` 挂载到 `Settings.vue` 的 `t7` 标签页。
+- `service/node_service.go` 扩展 `InstallCommands`（保留原有 `Monitor`/`Relay`/`PanelEnv`，新增 `PanelSystemd`/`MonitorSystemd`/`UninstallAgent` 并做 POSIX 单引号转义）；`Nodes.vue` 接入命令弹窗升级为 4 标签展示。
+- 补齐 `service/hub_link_test.go`、`api/hub_link_e2e_test.go` 及 `en`/`zhcn`/`zhtw` 文案。
+
+### C6 PostgreSQL 双库实测结果
+- **环境**：本机私有 Unix socket 临时实例 **PostgreSQL 17.10 (Homebrew)**（`listen_addresses=''`，禁用 TCP，启动时需 `LC_ALL=C LANG=C` 避免 macOS locale 多线程告警），测完已 `pg_ctl stop -m fast` 并删除临时目录 `/tmp/sui-pg-c6-PNmYUF`（未触碰系统 PG 5432）。
+- **实跑结果（全绿，零 PG 用例跳过）**：
+  - `go test -count=1 ./database` → **PASS**（`52.799s`，SQLite + PostgreSQL 17.10 双库含 `managed_nodes`、`fleet_backup_*`、`s-ui-21`/`s-ui-22` → `s-ui-23` 升级与跨引擎备份恢复）
+  - `go test -race -count=1 -v ./service -run 'Node|Fleet|Backup|HubLink'` → **PASS**（`10.872s`）
+  - `go test -race -count=1 -v ./api -run 'Node|Fleet|Backup|HubLink'` → **PASS**（`7.101s`；仅 `TestIntegrationV503HistoricalBackupHTTPRestore` 因未设 `SUI_SCHEMA_FIXTURE_DIR` 跳过）
+- **方言修复项**：无（`s-ui-23` 全部表结构与 SQL 查询均一次性通过 PostgreSQL 17.10 严格校验）。
+
+### 未测边界
+- 本机为 macOS，未在真实 Linux `systemd` 主机实跑 `systemctl restart s-ui` 与 `s-ui-agent.service` 安装/卸载/开机自启路径（已通过静态检查、POSIX 转义单测及 `s-ui.service` 语法审阅）。
